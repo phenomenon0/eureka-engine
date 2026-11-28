@@ -11,7 +11,7 @@ Windows), and NVIDIA Vulkan.
   `VK_KHR_shader_integer_dot_product` (`dp4a`), and `BM=8` batched prefill
   (`F32`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`), falling back to portable SPIR-V 1.3
   on Vulkan 1.2 drivers. Source: `backends/vulkan/llb_vulkan_gemv.c`,
-  `backends/vulkan/shaders/`, and `backends/vulkan/llb_vulkan_turbo*_spv.h`.
+  `backends/vulkan/shaders/`, and `backends/vulkan/generated/llb_vulkan_*spv.h`.
 - **Creative Studio stack (`eureka-creative-serve`, `ec-bench`)**: runs
   GPU-resident SPIR-V 1.3 glue shaders (`ec_glue.comp`) and runtime-probed
   `VK_KHR_cooperative_matrix` Tensor Core / WMMA / XMX kernels

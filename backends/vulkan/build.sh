@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # backends/vulkan/build.sh — Build Native Cross-Vendor Vulkan 1.2+ LLM Engine (`engine_vulkan`)
 # Accelerates Qwen3.5 (0.8B..27B) on AMD Radeon (RADV), Intel Arc (ANV), and NVIDIA Vulkan
-# using DEVICE_LOCAL VRAM weight slabs + Naga-compiled SPIR-V 1.3 GEMV shaders (llb_vulkan_spv.h).
+# using DEVICE_LOCAL VRAM weight slabs + Naga-compiled SPIR-V 1.3 GEMV shaders (generated/llb_vulkan_spv.h).
 set -euo pipefail
 SRC=${SRC:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
 OUT=${OUT:-/tmp/eureka-vulkan-llm}

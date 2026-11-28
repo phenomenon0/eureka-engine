@@ -177,7 +177,11 @@ static uint64_t gg_val(GgRd *r, uint32_t t) {
     uint64_t n = gg_u64(r);
     if (et == 9 || et > 12) { r->bad = 1; return 0; }
     if (et == 8) for (uint64_t i = 0; i < n && !r->bad; i++) gg_str(r, 0);
-    else gg_rd_get(r, NULL, n * (uint64_t)GG_KV[et]);
+    else {
+      uint64_t esz = (uint64_t)GG_KV[et];
+      if (esz == 0 || n > UINT64_MAX / esz) { r->bad = 1; return 0; }
+      gg_rd_get(r, NULL, n * esz);
+    }
     return 0;
   }
   uint64_t v = 0;
@@ -466,7 +470,7 @@ static int gg_fill(const GgFile *g, uint64_t lo, uint64_t n, uint8_t *dst, int t
 // sidecar is for another GGUF), or GG_VIRT = virtual pack.bin [off, off + n).
 static int gg_region(const GgFile *g, uint32_t which, uint64_t off, uint64_t n, uint64_t *lo, char *err) {
   if (which == GG_VIRT) {
-    if (off + n > g->pack_bytes) return gg_fail(err, "pack.bin [%llu, +%llu) past its %llu bytes: stale sidecar?",
+    if (off > g->pack_bytes || n > g->pack_bytes - off) return gg_fail(err, "pack.bin [%llu, +%llu) past its %llu bytes: stale sidecar?",
                                                 (unsigned long long)off, (unsigned long long)n, (unsigned long long)g->pack_bytes);
     *lo = off;
     return 0;
@@ -483,8 +487,9 @@ static int gg_region(const GgFile *g, uint32_t which, uint64_t off, uint64_t n, 
 static int gg_manifest_sha(const char *m, const char *name, char out[65]) {
   char key[512];
   snprintf(key, sizeof key, "\n  \"%s\": {", name);
-  const char *p = strstr(m, key), *s;
-  if (!p || !(s = strstr(p, "\"sha256\": \"")) || strchr(p + 1, '}') < s) return 0;
+  const char *p = strstr(m, key), *s, *end;
+  if (!p || !(s = strstr(p, "\"sha256\": \"")) || !(end = strchr(p + 1, '}')) || end < s) return 0;
+  if (strlen(s + 11) < 64) return 0;
   memcpy(out, s + 11, 64), out[64] = 0;
   return out[0] != '"';  // an empty sha (sidecar without --sha) is no sha
 }

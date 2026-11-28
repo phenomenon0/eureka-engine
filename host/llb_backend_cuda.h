@@ -186,13 +186,19 @@ static void llb_graph_end(void) {
 static inline llb_dptr llb_alloc_zero(size_t bytes) {
   llb_graph_bail();
   CUdeviceptr p = 0;
-  return cuMemAlloc(&p, bytes) == CUDA_SUCCESS
-    && cuMemsetD32(p, 0, bytes / 4) == CUDA_SUCCESS ? p : 0;
+  if (cuMemAlloc(&p, bytes) != CUDA_SUCCESS) {
+    return 0;
+  }
+  if (cuMemsetD8(p, 0, bytes) != CUDA_SUCCESS) {
+    cuMemFree(p);
+    return 0;
+  }
+  return p;
 }
 
 static inline bool llb_zero(llb_dptr p, size_t bytes) {
   llb_graph_bail();
-  return cuMemsetD32(p, 0, bytes / 4) == CUDA_SUCCESS;
+  return cuMemsetD8(p, 0, bytes) == CUDA_SUCCESS;
 }
 
 static inline bool llb_read(void* h, llb_dptr p, size_t bytes) {

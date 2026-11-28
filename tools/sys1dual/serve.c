@@ -76,6 +76,7 @@
 #include "serve_structured.h"
 #include "mm.h"
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -1438,11 +1439,66 @@ static const char *media_stage(Req *r) {
     return NULL;
 }
 
+static void rm_rf_dir(const char *path) {
+    if (!path || !*path) return;
+    DIR *d = opendir(path);
+    if (!d) {
+        unlink(path);
+        return;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char *sub = NULL;
+        if (asprintf(&sub, "%s/%s", path, e->d_name) < 0 || !sub) continue;
+        struct stat st;
+        if (lstat(sub, &st) == 0 && S_ISDIR(st.st_mode)) rm_rf_dir(sub);
+        else unlink(sub);
+        free(sub);
+    }
+    closedir(d);
+    rmdir(path);
+}
+
+static int sha256_file_exec(const char *path, char out[65]) {
+    int pp[2];
+    if (!path || !*path || pipe(pp) != 0) return -1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        dup2(pp[1], 1);
+        close_extra_fds();
+        char *av[] = {"sha256sum", "--", (char *)path, NULL};
+        execvp("sha256sum", av);
+        _exit(127);
+    }
+    close(pp[1]);
+    if (pid < 0) {
+        close(pp[0]);
+        return -1;
+    }
+    char buf[128];
+    size_t got = 0;
+    while (got + 1 < sizeof buf) {
+        ssize_t n = read(pp[0], buf + got, sizeof buf - 1 - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    buf[got] = 0;
+    close(pp[0]);
+    int ws = 0;
+    while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) return -1;
+    if (sscanf(buf, "%64[0-9a-fA-F]", out) != 1 || strlen(out) != 64) return -1;
+    return 0;
+}
+
 static void media_done(Req *r) {
     if (r->visdir) { // MIMG: the tower's rows, stamps and log
-        char c[700];
-        snprintf(c, sizeof c, "rm -rf '%s'", r->visdir);
-        if (system(c)) {}
+        rm_rf_dir(r->visdir);
         free(r->visdir), r->visdir = NULL;
     }
     free(r->vis), r->vis = NULL;
@@ -1525,8 +1581,9 @@ static int vis_attach(Req *r, const char **msg) {
         snprintf(lg, sizeof lg, "%s/tower.log", r->visdir);
         mkdir(r->visdir, 0700);
         int fd = open(lg, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-        dup2(pp[1], 1), close(pp[0]), close(pp[1]);
+        dup2(pp[1], 1);
         if (fd >= 0) dup2(fd, 2);
+        close_extra_fds();
         execv(vis_tower, av);
         _exit(127);
     }
@@ -2231,6 +2288,11 @@ static void handle_transcription(Conn *c, const char *body_s) {
         return;
     }
     const jv *tx = json_get(h, "text"), *as = json_get(h, "audio_s");
+    if (!tx || tx->type != J_STR) {
+        err_reply(c, 502, "server_error", "transcription returned no text");
+        json_free(h);
+        return;
+    }
     char xh[256];
     snprintf(xh, sizeof xh, "X-LLB-Ear-Ms: %.1f\r\nX-LLB-Audio-Seconds: %.3f\r\nX-LLB-Audio-Sha256: %s\r\n", (now() - t0) * 1000,
         as && as->type == J_NUM ? as->num : -1, sha);
@@ -2829,11 +2891,7 @@ int main(int argc, char **argv) {
     if (vis_tower) { // MIMG: images need the exact tier (dual.c refuses them on fast prefill) and --mm image
         if (decide_path) fprintf(stderr, "serve: --vis-tower needs --exact (images run on the exact tier only)\n"), exit(2);
         mmc.images = 1;
-        char c[4200];
-        snprintf(c, sizeof c, "sha256sum '%s'", vis_mmproj);
-        FILE *pf = popen(c, "r");
-        if (!pf || fscanf(pf, "%64s", vis_mmsha) != 1 || strlen(vis_mmsha) != 64) fprintf(stderr, "serve: cannot hash --vis-mmproj %s\n", vis_mmproj), exit(2);
-        pclose(pf);
+        if (sha256_file_exec(vis_mmproj, vis_mmsha) != 0) fprintf(stderr, "serve: cannot hash --vis-mmproj %s\n", vis_mmproj), exit(2);
         setenv("LLB_VIS_MMPROJ_SHA256", vis_mmsha, 1);
         fprintf(stderr, "serve: vision tower %s, mmproj %s (sha256 %.12s...)\n", vis_tower, vis_mmproj, vis_mmsha);
     } else unsetenv("LLB_VIS_MMPROJ_SHA256");

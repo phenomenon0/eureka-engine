@@ -457,7 +457,7 @@ static void init(const char *dir) {
             double th=now();
             clef_head_open(&hreg[hreg_n],eq+1);
             head_width(&hreg[hreg_n],eq+1);
-            strcpy(hreg_name[hreg_n++],e);
+            snprintf(hreg_name[hreg_n++],sizeof hreg_name[0],"%s",e);
             fprintf(stderr,"sys1: registry head %s = %s ready %.3f ms\n",e,eq+1,(now()-th)*1000);
         }
         free(spec);
@@ -527,7 +527,7 @@ static int sess_check(const char *id,int m,const int *ids,int n,int gen_n) {
             memcpy(rt_req_ids,ids,sizeof *ids*n);
             rt_req_n=n;
             rt_gen_n=gen_n;
-            strcpy(cur_session,id);
+            snprintf(cur_session,sizeof cur_session,"%s",id);
             fprintf(stderr,"sys1: continuation session %s pos %d tokens %d\n",id,cont_pos,n);
             return 1;
         }
@@ -544,7 +544,7 @@ static int sess_check(const char *id,int m,const int *ids,int n,int gen_n) {
     rt_req_n=n;
     rt_mode=m;
     rt_gen_n=gen_n;
-    strcpy(cur_session,id);
+    snprintf(cur_session,sizeof cur_session,"%s",id);
     return 1;
 }
 
@@ -553,7 +553,7 @@ static void sess_commit(const char *response) {
     if (cur_session[0]) {
         free(rt_response);
         rt_response=strdup(response);
-        strcpy(rt_session,cur_session);
+        snprintf(rt_session,sizeof rt_session,"%s",cur_session);
         rt_head=sel_head;
         rt_valid=1;
     } else {
@@ -668,7 +668,7 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
             if (tot>16384) return free(w.p),refuse("images total more than 16384 rows"),0;
             static char im_buf[16384];
             if (!w.p || strlen(w.p)>=sizeof im_buf) return free(w.p),refuse("images rows paths are too long"),0;
-            strcpy(im_buf,w.p), free(w.p);
+            snprintf(im_buf,sizeof im_buf,"%s",w.p), free(w.p);
             im_k=(unsigned)ims->n, im_spec=im_buf;
         }
         if (img) {

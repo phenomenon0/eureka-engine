@@ -278,8 +278,12 @@ static size_t load_sidecar(const char *dir, int threads) {
   const jv *cfg = json_get(m, "config"), *ts = json_get(m, "tensors");
   if (!cfg || cfg->type != J_OBJ || !ts || ts->type != J_OBJ) ecpu_die("%s has no config / tensors", path);
   const jv *arch = json_get(cfg, "architecture");
-  if (!arch || arch->type != J_STR || strcmp(arch->str, "qwen3_5"))
-    ecpu_die("%s: the CPU engine runs dense qwen3_5 models only (architecture %s)", arch && arch->type == J_STR ? arch->str : "?");
+  if (!arch || arch->type != J_STR || strcmp(arch->str, "qwen3_5")) {
+    char msg[4352];
+    snprintf(msg, sizeof msg, "%s: the CPU engine runs dense qwen3_5 models only (architecture %s)",
+             path, arch && arch->type == J_STR ? arch->str : "?");
+    ecpu_die("%s", msg);
+  }
   cfg_from_manifest(cfg);
   for (size_t i = 0; i < ts->n; i++) {
     const jv *t = ts->items[i], *sh = json_get(t, "shape"), *of = json_get(t, "offset"), *by = json_get(t, "bytes"),
@@ -290,21 +294,23 @@ static size_t load_sidecar(const char *dir, int threads) {
     TInfo r;
     memset(&r, 0, sizeof r);
     if (strlen(ts->keys[i]) >= sizeof r.name) ecpu_die("tensor name too long: %s", ts->keys[i]);
-    strcpy(r.name, ts->keys[i]);
+    snprintf(r.name, sizeof r.name, "%s", ts->keys[i]);
     r.off = (u64)of->num, r.bytes = (u64)by->num;
     r.rows = sh->n == 2 ? (int)sh->items[0]->num : 1;
     r.cols = sh->n == 2 ? (int)sh->items[1]->num : (int)sh->items[0]->num;
     r.is_f32 = !strcmp(st->str, "F32");
     r.fmt = (int)fm->num;
     if (r.fmt != fmt_of_type(st->str)) ecpu_die("%s: fmt does not match its src_type", r.name);
+    if (r.rows <= 0) ecpu_die("%s: non-positive tensor row count", r.name);
     r.row_bytes = r.is_f32 ? 0 : (int)(r.bytes / (u64)r.rows);
     gT[gNT++] = r;
   }
   if (find("output.weight") < 0) { /* tied embeddings: the head is token_embd (gguf2pack's alias) */
     int e = find("token_embd.weight");
     if (e < 0) ecpu_die("%s: no token_embd.weight", path);
+    if (gNT >= (int)(sizeof gT / sizeof gT[0])) ecpu_die("more than %s tensors", "1024");
     gT[gNT] = gT[e];
-    strcpy(gT[gNT].name, "output.weight");
+    snprintf(gT[gNT].name, sizeof gT[gNT].name, "output.weight");
     gNT++;
   }
   json_free(m);
@@ -316,7 +322,7 @@ static size_t load_sidecar(const char *dir, int threads) {
   char e2[256];
   if (ecpu_gguf_load(gguf, threads, &pack, &bytes, ecpu_check_tensor, NULL, e2)) ecpu_die("%s", e2);
   for (int i = 0; i < gNT; i++)
-    if (gT[i].off + gT[i].bytes > bytes) ecpu_die("%s lies past the GGUF's weights: stale sidecar?", gT[i].name);
+    if (gT[i].off > bytes || gT[i].bytes > bytes - gT[i].off) ecpu_die("%s lies past the GGUF's weights: stale sidecar?", gT[i].name);
   gPack = pack;
   return (size_t)bytes;
 }

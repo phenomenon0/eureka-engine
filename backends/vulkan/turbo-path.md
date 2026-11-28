@@ -98,7 +98,7 @@ T5 (Persistent VkPipelineCache + dedicated transfer queue + zero-redundant-D2H s
 
 **Source files:**
 - `backends/vulkan/shaders/llm_ops.comp` compiled to
-  `backends/vulkan/llb_vulkan_turbo_spv.h` (portable SPIR-V 1.3).
+  `backends/vulkan/generated/llb_vulkan_turbo_spv.h` (portable SPIR-V 1.3).
 - `backends/vulkan/llb_vulkan_gemv.h`, `backends/vulkan/llb_vulkan_gemv.c`, and
   `backends/windows/engine_cpu.c`.
 
@@ -123,8 +123,8 @@ T5 (Persistent VkPipelineCache + dedicated transfer queue + zero-redundant-D2H s
 **Source files:**
 - `backends/vulkan/shaders/llm_gemv_dp4a.comp` and
   `backends/vulkan/shaders/llm_gemv_fp32.comp` compiled to
-  `backends/vulkan/llb_vulkan_turbo_ext_spv.h` (SPIR-V 1.6) and
-  `backends/vulkan/llb_vulkan_turbo_spv.h` (Tier-0 SPIR-V 1.3 fallback).
+  `backends/vulkan/generated/llb_vulkan_turbo_ext_spv.h` (SPIR-V 1.6) and
+  `backends/vulkan/generated/llb_vulkan_turbo_spv.h` (Tier-0 SPIR-V 1.3 fallback).
 
 **Implemented design:**
 1. Runtime probe checks Vulkan 1.3, `VK_SUBGROUP_FEATURE_ARITHMETIC_BIT`,
@@ -225,10 +225,11 @@ using system `libshaderc_shared.so.1` with `SHADERC_OPT_PERFORMANCE`:
 | Tier 0 (universal baseline, shipped) | WGSL -> `naga` (`ZeroInitializeWorkgroupMemoryMode::None`) and GLSL 4.60 -> `compile_spv.py --vulkan 1.2` | SPIR-V 1.3 | Always available on any Vulkan 1.2+ ICD |
 | Tier 1 (Turbo extensions, T2 and T4) | GLSL 4.60 -> `compile_spv.py --vulkan 1.3` | SPIR-V 1.6 | Enabled only after runtime `vkGetPhysicalDeviceFeatures2` and `vkEnumerateDeviceExtensionProperties` checks pass |
 
-Precompiled C headers (`llb_vulkan_spv.h`, `llb_vulkan_turbo_spv.h`,
-`llb_vulkan_turbo_ext_spv.h`, `ec_vulkan_spv.h`, `ec_vulkan_glue_spv.h`,
-`ec_vulkan_coop_spv.h`) are committed alongside the shader sources so C11 builds
-require no shader compiler at build time.
+Precompiled C headers (`backends/vulkan/generated/llb_vulkan_spv.h`,
+`backends/vulkan/generated/llb_vulkan_turbo_spv.h`,
+`backends/vulkan/generated/llb_vulkan_turbo_ext_spv.h`, `ec_vulkan_spv.h`,
+`ec_vulkan_glue_spv.h`, `ec_vulkan_coop_spv.h`) are committed alongside the
+shader sources so C11 builds require no shader compiler at build time.
 
 ## Vulkan driver invariants
 

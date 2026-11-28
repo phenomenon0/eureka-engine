@@ -26,8 +26,9 @@ static void llb_smp_preset(LlbSmpParams* p, const char* v) {
 int llb_smp_parse(LlbSmpParams* p, const char* spec, char* err, int errlen) {
   char buf[1024];
   if (!spec) return 0;
-  if (strlen(spec) >= sizeof buf) { snprintf(err, (size_t)errlen, "sampler spec too long"); return -1; }
-  strcpy(buf, spec);
+  size_t slen = strlen(spec);
+  if (slen >= sizeof buf) { snprintf(err, (size_t)errlen, "sampler spec too long"); return -1; }
+  memcpy(buf, spec, slen + 1);
   for (char* kv = strtok(buf, ","); kv; kv = strtok(NULL, ",")) {
     char* eq = strchr(kv, '=');
     if (!eq) { snprintf(err, (size_t)errlen, "sampler: '%s' is not key=value", kv); return -1; }

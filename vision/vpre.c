@@ -2,6 +2,7 @@
 // name the C++ it mirrors. The gate (V2) is byte equality of vpre_image's output with clip's inp_raw.
 #include "vpre.h"
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -56,10 +57,18 @@ int vpre_decode(const char *path, VImg *out, char *err) {
   size_t got = buf ? fread(buf, 1, (size_t)n, f) : 0;
   fclose(f);
   if (got != (size_t)n) { free(buf); return snprintf(err, 256, "%s: read failed", path), -1; }
-  int nx, ny, nc;
+  int nx = 0, ny = 0, nc = 0;
+  if (stbi_info_from_memory(buf, (int)n, &nx, &ny, &nc) && (nx <= 0 || ny <= 0 || nx > 16384 || ny > 16384)) {
+    free(buf);
+    return snprintf(err, 256, "%s: image dimensions %dx%d exceed 16384 limit", path, nx, ny), -1;
+  }
   unsigned char *d = stbi_load_from_memory(buf, (int)n, &nx, &ny, &nc, 3);
   free(buf);
   if (!d) return snprintf(err, 256, "%s: stb_image: %s", path, stbi_failure_reason()), -1;
+  if (nx <= 0 || ny <= 0 || nx > 16384 || ny > 16384) {
+    stbi_image_free(d);
+    return snprintf(err, 256, "%s: image dimensions %dx%d exceed 16384 limit", path, nx, ny), -1;
+  }
   out->nx = nx, out->ny = ny, out->rgb = malloc((size_t)nx * ny * 3);
   if (!out->rgb) { stbi_image_free(d); return snprintf(err, 256, "%s: out of memory", path), -1; }
   memcpy(out->rgb, d, (size_t)nx * ny * 3);
@@ -85,12 +94,12 @@ void vpre_target(const VPreCfg *c, int width, int height, int *tw, int *th) {
   int w_bar = ROUND_BY((float)width), h_bar = ROUND_BY((float)height);
   if (w_bar < f) w_bar = f;
   if (h_bar < f) h_bar = f;
-  if (c->max_px > 0 && h_bar * w_bar > c->max_px) {
+  if (c->max_px > 0 && (int64_t)h_bar * (int64_t)w_bar > (int64_t)c->max_px) {
     const float beta = sqrtf((float)height * width / c->max_px);  // static_cast<float>(height) * width / max_pixels
     h_bar = FLOOR_BY(height / beta), w_bar = FLOOR_BY(width / beta);
     if (h_bar < f) h_bar = f;
     if (w_bar < f) w_bar = f;
-  } else if (c->min_px > 0 && h_bar * w_bar < c->min_px) {
+  } else if (c->min_px > 0 && (int64_t)h_bar * (int64_t)w_bar < (int64_t)c->min_px) {
     const float beta = sqrtf((float)c->min_px / ((float)height * width));
     h_bar = CEIL_BY(height * beta), w_bar = CEIL_BY(width * beta);
   }

@@ -6,9 +6,9 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "llb_vulkan_gemv.h"
-#include "llb_vulkan_spv.h"
-#include "llb_vulkan_turbo_spv.h"
-#include "llb_vulkan_turbo_ext_spv.h"
+#include "generated/llb_vulkan_spv.h"
+#include "generated/llb_vulkan_turbo_spv.h"
+#include "generated/llb_vulkan_turbo_ext_spv.h"
 #include "../../host/llb_formats.h"
 
 #include <math.h>

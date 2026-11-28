@@ -6,10 +6,34 @@
 // --repeat R: R encodes in one process; prints each, the warm median (2..R) and whether every embd is BYTE-IDENTICAL.
 #include "vitc.h"
 #include "vpre.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
+
+static int mkdir_p(const char *dir) {
+  if (!dir || !*dir) return -1;
+  size_t n = strlen(dir);
+  char *tmp = malloc(n + 1);
+  if (!tmp) return -1;
+  memcpy(tmp, dir, n + 1);
+  for (char *p = tmp + 1; *p; p++) {
+    if (*p == '/') {
+      *p = 0;
+      if (mkdir(tmp, 0755) != 0 && errno != EEXIST) { free(tmp); return -1; }
+      *p = '/';
+    }
+  }
+  int rc = (mkdir(tmp, 0755) != 0 && errno != EEXIST) ? -1 : 0;
+  free(tmp);
+  if (rc == 0) {
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) rc = -1;
+  }
+  return rc;
+}
 
 void vitc_mem_info(size_t *fr, size_t *tot);  // vitc.cu: cudaMemGetInfo
 
@@ -51,8 +75,7 @@ static int batch_main(int argc, char **argv) {
   if (n < 1) { fprintf(stderr, "--batch: no images\n"); return 1; }
   if (mb <= 0 || mb > n) mb = n;
   char err[256] = {0}, p[1200];
-  snprintf(p, sizeof p, "mkdir -p '%s'", dir);
-  if (system(p)) return 2;
+  if (mkdir_p(dir) != 0) return 2;
   VitcW *w = vitc_load(mm, 0, err);
   if (!w) { fprintf(stderr, "vitc_load: %s\n", err); return 2; }
   float **pl = calloc(n, sizeof *pl), **es = calloc(n, sizeof *es), **eb = calloc(n, sizeof *eb);
@@ -173,11 +196,24 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--nodes-from") && i + 1 < argc) {  // the names column of a goldens manifest.tsv
       FILE *f = fopen(argv[++i], "r");
       char line[512];
-      list = calloc(1 << 16, 1);
+      size_t lcap = 1 << 16, llen = 0;
+      list = calloc(lcap, 1);
+      if (!list) { if (f) fclose(f); return 2; }
       while (f && fgets(line, sizeof line, f)) {
         char *t = strchr(line, '\t');
         if (!t || !strncmp(line, "name\t", 5)) continue;
-        *t = 0, strcat(list, line), strcat(list, ",");
+        *t = 0;
+        size_t slen = (size_t)(t - line);
+        if (llen + slen + 2 > lcap) {
+          while (llen + slen + 2 > lcap) lcap *= 2;
+          char *nl = realloc(list, lcap);
+          if (!nl) { free(list); fclose(f); return 2; }
+          list = nl;
+        }
+        memcpy(list + llen, line, slen);
+        llen += slen;
+        list[llen++] = ',';
+        list[llen] = 0;
       }
       if (f) fclose(f);
     } else { fprintf(stderr, "unknown argument %s\n", argv[i]); return 1; }
@@ -185,11 +221,11 @@ int main(int argc, char **argv) {
   if (list) for (char *s = strtok(list, ","); s; s = strtok(NULL, ",")) { c.names = realloc(c.names, sizeof(char *) * (c.nn + 1)); c.names[c.nn++] = s; }
   VitOpt o = {1, 0, NULL, &c, want};
   if (c.dir) {
-    char cmd[1100], mp[1100];
-    snprintf(cmd, sizeof cmd, "mkdir -p '%s'", c.dir);
-    if (system(cmd)) return 2;
+    char mp[1100];
+    if (mkdir_p(c.dir) != 0) return 2;
     snprintf(mp, sizeof mp, "%s/manifest.tsv", c.dir);
     c.man = fopen(mp, "w");
+    if (!c.man) return 2;
     fprintf(c.man, "name\tne0\tne1\tne2\tne3\n");
     o.dump = dumpf;
   }

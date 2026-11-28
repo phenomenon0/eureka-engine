@@ -18,6 +18,7 @@ This directory holds the Eureka Engine documentation. Start with the
 
 | Page | Description |
 |---|---|
+| [Architecture](ARCHITECTURE.md) | Unified LLM + Creative HAL layout, module invariants, and verification entrypoints. |
 | [HTTP API](reference/http-api.md) | Wire format of `llb-serve`, the OpenAI-compatible server. |
 | [Multimodal content](reference/multimodal-content.md) | Image, audio, and video content in chat requests. |
 | [Decide configuration](reference/decide-configuration.md) | Served configuration of the decide path and its signed bound. |

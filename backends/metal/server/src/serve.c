@@ -33,6 +33,7 @@
 #include "speak_route.h" // M2: POST /v1/speak (separate translation unit)
 #include <arpa/inet.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -644,7 +645,8 @@ static void run_generate(Slot *s, Conn *c, const jv *body, const Req *r) {
         const jv *tk = json_get(v, "token"), *e = json_get(v, "error");
         if (tk) {
             if (!t1) t1 = now();
-            const char *piece = json_get(v, "text")->str;
+            const jv *tx = json_get(v, "text");
+            const char *piece = (tx && tx->type == J_STR) ? tx->str : "";
             sb_add(&g.text, piece);
             if (r->stream && *piece) stream_piece(&g, piece);
             c->gen_n++;
@@ -963,7 +965,7 @@ static void handle_see(Conn *c, const char *body_s) {
         json_free(body);
         return;
     }
-    char tpl[1024], py[1024], cli[1024], model[1024], cmd[8192];
+    char tpl[1024], py[1024], cli[1024], model[1024];
     const char *td = getenv("TMPDIR");
     snprintf(tpl, sizeof tpl, "%s/llb-see-XXXXXX", (td && *td) ? td : "/tmp");
     int fd = mkstemp(tpl);
@@ -990,16 +992,36 @@ static void handle_see(Conn *c, const char *body_s) {
     see_path(py, sizeof py, "LLB_SEE_PY", "/.eureka/see/.venv/bin/python");
     see_path(cli, sizeof cli, "LLB_SEE_CLI", "/.eureka/see/detect_cli.py");
     see_path(model, sizeof model, "LLB_SEE_MODEL", "/macops/workroom/E-METAL-LEAD/see/dfine_n_hf.onnx");
-    snprintf(cmd, sizeof cmd, "'%s' '%s' --model '%s' --image '%s' 2>/dev/null", py, cli, model, tpl);
     double t0 = now();
-    FILE *f = popen(cmd, "r");
     sb out = {0};
-    if (f) {
-        char buf[4096];
-        size_t k;
-        while ((k = fread(buf, 1, sizeof buf, f)) > 0) sb_addn(&out, buf, k);
-        int rc = pclose(f);
-        if (rc != 0) out.n = 0;
+    int pp[2];
+    if (pipe(pp) == 0) {
+        pid_t pid = fork();
+        if (pid == 0) {
+            dup2(pp[1], 1);
+            int devnull = open("/dev/null", O_WRONLY);
+            if (devnull >= 0) dup2(devnull, 2);
+            long maxfd = sysconf(_SC_OPEN_MAX);
+            if (maxfd < 0 || maxfd > 65536) maxfd = 65536;
+            for (int kfd = 3; kfd < (int)maxfd; kfd++) close(kfd);
+            char *av[] = {py, cli, "--model", model, "--image", tpl, NULL};
+            execvp(py, av);
+            _exit(127);
+        }
+        close(pp[1]);
+        if (pid > 0) {
+            char buf[4096];
+            ssize_t k;
+            while ((k = read(pp[0], buf, sizeof buf)) > 0 || (k < 0 && errno == EINTR)) {
+                if (k > 0) sb_addn(&out, buf, (size_t)k);
+            }
+            close(pp[0]);
+            int ws = 0;
+            while (waitpid(pid, &ws, 0) < 0 && errno == EINTR) {}
+            if (!WIFEXITED(ws) || WEXITSTATUS(ws) != 0) out.n = 0;
+        } else {
+            close(pp[0]);
+        }
     }
     unlink(tpl);
     while (out.n && (out.p[out.n - 1] == '\n' || out.p[out.n - 1] == '\r')) out.p[--out.n] = 0;
@@ -1232,7 +1254,7 @@ static char *whisper_infer(const unsigned char *wav, size_t wn, const char *lang
         free(r.p);
         return NULL;
     }
-    *st_out = atoi(r.p + 9);
+    *st_out = r.n >= 9 ? atoi(r.p + 9) : 0;
     char *body = strdup(he + 4);
     free(r.p);
     return body;
