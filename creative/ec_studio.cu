@@ -18,14 +18,19 @@
 #include "ec_recipes.h"
 #include "ec_storage.h"
 #include "ec_trellis2.h"
+#include "ec_idol.h"
 #include "ec_vram_pool.h"
 #include "ec_wan22.h"
 #include "ec_hal.h"
+#include "ec_ltx2.h"
+#include "ec_zimage.h"
+#include "ec_studio_util.h"
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -55,22 +60,29 @@ struct ec_studio {
   ec_storage_vault_t  vault;
   ec_recipe_lib_t     recipes;
   ec_flux2_t         *flux2;
+  ec_zimage_t        *zimage;
   ec_acestep_t       *acestep;
   ec_trellis2_t      *trellis2;
+  ec_idol_t          *idol;
   ec_wan22_t         *wan22;
+  ec_ltx2_t          *ltx2;
   char                dag_model_sha[65];
+  uint64_t            artifact_seq;
   int                 active_engine_mask;
   int                 initialized;
 };
 
-// Evicts resident GPU weights from all flagship engines EXCEPT keep_id (1=FLUX.2, 2=ACE-Step, 3=TRELLIS.2, 4=Wan2.2, 0=ALL).
+// Evicts resident GPU weights from all flagship engines EXCEPT keep_id (1=FLUX.2, 2=ACE-Step, 3=TRELLIS.2, 4=Wan2.2, 5=Z-Image, 6=LTX-2.3, 7=Idol, 0=ALL).
 // Lightweight mmap handles & tokenizers stay open so switching modalities incurs zero file re-parsing!
 static void studio_evict_other_engines_locked(ec_studio_t *st, int keep_id) {
   if (keep_id != 1 && st->flux2)    ec_flux2_unload_vram(st->flux2);
   if (keep_id != 2 && st->acestep)  ec_acestep_unload_vram(st->acestep);
   if (keep_id != 3 && st->trellis2) ec_trellis2_unload_vram(st->trellis2);
   if (keep_id != 4 && st->wan22)    ec_wan22_unload_vram(st->wan22);
-  st->active_engine_mask = (keep_id >= 1 && keep_id <= 4) ? (1 << (keep_id - 1)) : 0;
+  if (keep_id != 5 && st->zimage)   ec_zimage_unload_vram(st->zimage);
+  if (keep_id != 6 && st->ltx2)     ec_ltx2_unload_vram(st->ltx2);
+  if (keep_id != 7 && st->idol)     ec_idol_unload_vram(st->idol);
+  st->active_engine_mask = (keep_id >= 1 && keep_id <= 7) ? (1 << (keep_id - 1)) : 0;
 }
 
 extern "C" int ec_studio_unload_all_vram(ec_studio_t *st, double *out_ms, double *out_free_mb) {
@@ -80,13 +92,10 @@ extern "C" int ec_studio_unload_all_vram(ec_studio_t *st, double *out_ms, double
   pthread_mutex_lock(&st->gpu_mu);
   studio_evict_other_engines_locked(st, 0);
   cudaDeviceSynchronize();
-  size_t free_b = 0, tot_b = 0;
-  if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && out_free_mb) {
-    *out_free_mb = (double)free_b / (1024.0 * 1024.0);
-  }
+  if (out_free_mb) st_query_vram_free_mb(out_free_mb);
   pthread_mutex_unlock(&st->gpu_mu);
   clock_gettime(CLOCK_MONOTONIC, &ts1);
-  if (out_ms) *out_ms = ((double)(ts1.tv_sec - ts0.tv_sec) * 1000.0) + ((double)(ts1.tv_nsec - ts0.tv_nsec) / 1e6);
+  if (out_ms) *out_ms = st_elapsed_ms(&ts0, &ts1);
   return 0;
 }
 
@@ -111,6 +120,26 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
     }
   }
 
+  // 1b. Photoreal Image: Tongyi-MAI Z-Image-Turbo (6.15B S3-DiT + FLUX.1 16ch VAE + shared Qwen3-4B!)
+  if (!st->zimage || !ec_zimage_is_ready(st->zimage)) {
+    const ec_storage_asset_t *dit = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "z_image_turbo");
+    const ec_storage_asset_t *vae = ec_storage_find(&st->vault, EC_ASSET_VAE, "flux1_ae");
+    if (!vae) vae = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "flux1_ae");
+    const ec_storage_asset_t *te  = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "qwen_3_4b");
+    if (!te) te = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "qwen3_4b");
+    const ec_storage_asset_t *tok = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "qwen3_tokenizer");
+    if (!tok) tok = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "tokenizer");
+    if (dit && vae && te && tok) {
+      ec_zimage_paths_t zp = {};
+      snprintf(zp.dit_path,          sizeof zp.dit_path,          "%s", dit->path);
+      snprintf(zp.vae_path,          sizeof zp.vae_path,          "%s", vae->path);
+      snprintf(zp.text_encoder_path, sizeof zp.text_encoder_path, "%s", te->path);
+      snprintf(zp.tokenizer_path,    sizeof zp.tokenizer_path,    "%s", tok->path);
+      if (st->zimage) { ec_zimage_destroy(st->zimage); st->zimage = NULL; }
+      st->zimage = ec_zimage_create(&zp);
+    }
+  }
+
   // 2. AI Music + 4 Stems: ACE-Step 1.5 Turbo
   if (!st->acestep || !ec_acestep_is_ready(st->acestep)) {
     const ec_storage_asset_t *dit = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "acestep_v15_turbo");
@@ -130,7 +159,7 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
     }
   }
 
-  // 3. Native 3D Asset Generation: TRELLIS.2 (DINOv3-L/16 + 1.3B Flow + 64^3 3D Conv Decoder)
+  // 3. Native 3D Asset Generation: TRELLIS.2 (Stage-1 1.3B + optional v17.2 Full 3-Stage 512^3 O-Voxel PBR!)
   if (!st->trellis2 || !ec_trellis2_is_ready(st->trellis2)) {
     const ec_storage_asset_t *dino = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "dinov3_vitl16");
     const ec_storage_asset_t *flow = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_ss_flow");
@@ -140,6 +169,16 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
       snprintf(p.dino_path,    sizeof p.dino_path,    "%s", dino->path);
       snprintf(p.ss_flow_path, sizeof p.ss_flow_path, "%s", flow->path);
       snprintf(p.ss_dec_path,  sizeof p.ss_dec_path,  "%s", dec->path);
+      const ec_storage_asset_t *s_fl = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_slat_shape_flow");
+      const ec_storage_asset_t *t_fl = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_slat_tex_flow");
+      const ec_storage_asset_t *s_dc = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_shape_dec");
+      const ec_storage_asset_t *t_dc = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_tex_dec");
+      if (s_fl && t_fl && s_dc && t_dc) {
+        snprintf(p.slat_shape_flow_path, sizeof p.slat_shape_flow_path, "%s", s_fl->path);
+        snprintf(p.slat_tex_flow_path,   sizeof p.slat_tex_flow_path,   "%s", t_fl->path);
+        snprintf(p.shape_dec_path,       sizeof p.shape_dec_path,       "%s", s_dc->path);
+        snprintf(p.tex_dec_path,         sizeof p.tex_dec_path,         "%s", t_dc->path);
+      }
       if (st->trellis2) { ec_trellis2_destroy(st->trellis2); st->trellis2 = NULL; }
       st->trellis2 = ec_trellis2_create(&p);
     }
@@ -162,6 +201,46 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
     }
   }
 
+  // 5. v17.3 Joint Synchronized Audio+Video Frontier: Lightricks LTX-2.3 (22B Distilled FP8 + Gemma-3-12B-IT)
+  if (!st->ltx2 || !ec_ltx2_is_ready(st->ltx2)) {
+    const ec_storage_asset_t *ckpt = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "ltx-2.3");
+    if (!ckpt) ckpt = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "ltx2");
+    const ec_storage_asset_t *te   = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "gemma_3_12B");
+    if (!te) te = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "gemma");
+    const ec_storage_asset_t *tok  = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "gemma3_tokenizer");
+    if (ckpt && te && tok) {
+      ec_ltx2_paths_t lp = {};
+      snprintf(lp.checkpoint_path,   sizeof lp.checkpoint_path,   "%s", ckpt->path);
+      snprintf(lp.text_encoder_path, sizeof lp.text_encoder_path, "%s", te->path);
+      snprintf(lp.tokenizer_path,    sizeof lp.tokenizer_path,    "%s", tok->path);
+      if (st->ltx2) { ec_ltx2_destroy(st->ltx2); st->ltx2 = NULL; }
+      st->ltx2 = ec_ltx2_create(&lp);
+    }
+  }
+
+  // 6. v18 Single Image -> 1M 3D Gaussian Splats Frontier: speridlabs/idol (Apache-2.0)
+  if (!st->idol || !ec_idol_is_ready(st->idol)) {
+    const char *bases[18];
+    int nb = 0;
+    if (st->models_dir[0]) bases[nb++] = st->models_dir;
+    for (int r = 0; r < st->vault.n_roots && nb < 18; r++) {
+      if (st->vault.roots[r].exists && st->vault.roots[r].path[0]) bases[nb++] = st->vault.roots[r].path;
+    }
+    for (int bi = 0; bi < nb; bi++) {
+      ec_idol_paths_t ip = {};
+      snprintf(ip.dinov3_path,     sizeof ip.dinov3_path,     "%s/idol/dinov3_vith16plus.safetensors", bases[bi]);
+      snprintf(ip.denoiser_path,   sizeof ip.denoiser_path,   "%s/idol/denoiser.safetensors",          bases[bi]);
+      snprintf(ip.decoder_path,    sizeof ip.decoder_path,    "%s/idol/decoder.safetensors",           bases[bi]);
+      snprintf(ip.decoder_gs_path, sizeof ip.decoder_gs_path, "%s/idol/decoder_gs.safetensors",        bases[bi]);
+      if (access(ip.dinov3_path, R_OK) == 0 && access(ip.denoiser_path, R_OK) == 0 &&
+          access(ip.decoder_path, R_OK) == 0 && access(ip.decoder_gs_path, R_OK) == 0) {
+        if (st->idol) { ec_idol_destroy(st->idol); st->idol = NULL; }
+        st->idol = ec_idol_create(&ip);
+        if (st->idol) break;
+      }
+    }
+  }
+
   // Compute composite 64-hex model contract SHA for persistent Cowrie ComfyUI DAG StatePages
   char fp_flux[65] = "none", fp_ace[65] = "none", fp_tr[65] = "none", fp_wan[65] = "none";
   const ec_storage_asset_t *a_fl = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "flux2_klein_4b");
@@ -176,29 +255,8 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
   ec_cowrie_composite_sha(parts, 5, st->dag_model_sha);
 }
 
-static double st_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
-
-static uint64_t hash_prompt_seed(const char *prompt, uint32_t seed) {
-  uint64_t h = 14695981039346656037ULL ^ ((uint64_t)seed * 0x9E3779B97F4A7C15ULL);
-  if (prompt) {
-    for (const unsigned char *p = (const unsigned char *)prompt; *p; p++) {
-      h ^= (uint64_t)*p;
-      h *= 1099511628211ULL;
-    }
-  }
-  return h;
-}
-
-static float prng_next(uint64_t *s) {
-  uint64_t x = *s;
-  x ^= x >> 12; x ^= x << 25; x ^= x >> 27;
-  *s = x;
-  uint32_t v = (uint32_t)((x * 2685821657736338717ULL) >> 40);
-  return ((float)v / 8388608.0f) - 1.0f;
+static uint32_t next_artifact_hash32(ec_studio_t *st, uint64_t h) {
+  return st_next_artifact_hash32(&st->artifact_seq, h);
 }
 
 static int ec_studio_init_impl(ec_studio_t *st, const char *artifact_dir, const char *models_dir, size_t vram_budget_mb) {
@@ -207,12 +265,8 @@ static int ec_studio_init_impl(ec_studio_t *st, const char *artifact_dir, const 
   snprintf(st->models_dir, sizeof st->models_dir, "%s", models_dir ? models_dir : "");
   pthread_mutex_init(&st->gpu_mu, NULL);
 
-  cudaDeviceProp prop;
-  if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return -1;
-  snprintf(st->gpu_name, sizeof st->gpu_name, "%s", prop.name);
-  st->sm_major = prop.major;
-  st->sm_minor = prop.minor;
-  st->vram_total_gb = (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0);
+  if (st_query_gpu_device_info(st->gpu_name, sizeof st->gpu_name, &st->sm_major, &st->sm_minor, &st->vram_total_gb) != 0)
+    return -1;
 
   if (cudaStreamCreate(&st->compute_stream) != cudaSuccess) return -1;
   if (ec_vram_pool_init(&st->vram_pool, vram_budget_mb * 1024ULL * 1024ULL) != 0) return -1;
@@ -290,9 +344,12 @@ extern "C" void ec_studio_destroy(ec_studio_t *st) {
   if (st->initialized) {
     pthread_mutex_lock(&st->gpu_mu);
     if (st->flux2)    { ec_flux2_destroy(st->flux2);       st->flux2 = NULL; }
+    if (st->zimage)   { ec_zimage_destroy(st->zimage);     st->zimage = NULL; }
     if (st->acestep)  { ec_acestep_destroy(st->acestep);   st->acestep = NULL; }
     if (st->trellis2) { ec_trellis2_destroy(st->trellis2); st->trellis2 = NULL; }
+    if (st->idol)     { ec_idol_destroy(st->idol);         st->idol = NULL; }
     if (st->wan22)    { ec_wan22_destroy(st->wan22);       st->wan22 = NULL; }
+    if (st->ltx2)     { ec_ltx2_destroy(st->ltx2);         st->ltx2 = NULL; }
     ec_registry_free(&st->registry);
     ec_flow_free(&st->flow_graph);
     ec_vram_pool_free(&st->vram_pool);
@@ -318,18 +375,18 @@ extern "C" void ec_studio_get_info(const ec_studio_t *st, ec_studio_info_t *out)
   out->sm_major = st->sm_major;
   out->sm_minor = st->sm_minor;
   out->vram_total_gb = st->vram_total_gb;
-  size_t free_b = 0, tot_b = 0;
-  if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess) {
-    out->vram_free_mb = (double)free_b / (1024.0 * 1024.0);
-  }
+  st_query_vram_free_mb(&out->vram_free_mb);
   out->vram_pool_used_mb = (double)st->vram_pool.used_bytes / (1024.0 * 1024.0);
   out->vram_pool_budget_mb = (double)st->vram_pool.budget_bytes / (1024.0 * 1024.0);
   out->engines_resident_mask = st->active_engine_mask;
   out->models_discovered = st->registry.n_models;
   out->photoreal_ready = (st->flux2    && ec_flux2_is_ready(st->flux2))       ? 1 : 0;
+  out->zimage_ready    = (st->zimage   && ec_zimage_is_ready(st->zimage))     ? 1 : 0;
   out->acestep_ready   = (st->acestep  && ec_acestep_is_ready(st->acestep))   ? 1 : 0;
   out->trellis2_ready  = (st->trellis2 && ec_trellis2_is_ready(st->trellis2)) ? 1 : 0;
+  out->idol_ready      = (st->idol     && ec_idol_is_ready(st->idol) && st->flux2 && ec_flux2_is_ready(st->flux2)) ? 1 : 0;
   out->wan22_ready     = (st->wan22    && ec_wan22_is_ready(st->wan22))       ? 1 : 0;
+  out->ltx2_ready      = (st->ltx2     && ec_ltx2_is_ready(st->ltx2))         ? 1 : 0;
   out->storage_roots = st->vault.n_roots;
   out->recipes_count = st->recipes.count;
   for (int i = 0; i < st->vault.n_assets; i++) {
@@ -359,36 +416,12 @@ static int tr_ref_progress_bridge(int step, int total, const char *stage, void *
 static int tr_flow_progress_bridge(int step, int total, const char *stage, void *ctx);
 
 static int resolve_studio_media_path(const ec_studio_t *st, const char *raw, char *out, size_t cap) {
-  out[0] = '\0';
-  if (!raw || !raw[0]) return -1;
-  if (!strncmp(raw, "/artifacts/", 11)) {
-    const char *bn = raw + 11;
-    if (strstr(bn, "..") || strchr(bn, '/')) return -1;
-    snprintf(out, cap, "%s/%s", st->artifact_dir, bn);
-    return access(out, R_OK) == 0 ? 0 : -1;
-  }
-  if (raw[0] == '/') {
-    snprintf(out, cap, "%s", raw);
-    return access(out, R_OK) == 0 ? 0 : -1;
-  }
-  if (!strstr(raw, "..") && !strchr(raw, '/')) {
-    snprintf(out, cap, "%s/%s", st->artifact_dir, raw);
-    return access(out, R_OK) == 0 ? 0 : -1;
-  }
-  return -1;
+  return st_resolve_media_path(st->artifact_dir, raw, out, cap);
 }
 
 static int resolve_lora_stack(
     const ec_studio_t *st, const ec_studio_lora_t *in, int n_in, ec_lora_spec_t out[EC_LORA_MAX_STACK]) {
-  int nl = 0;
-  for (int i = 0; i < n_in && nl < EC_LORA_MAX_STACK; i++) {
-    if (!in[i].path[0]) continue;
-    const ec_storage_asset_t *la = ec_storage_find(&st->vault, EC_ASSET_LORA, in[i].path);
-    snprintf(out[nl].path, sizeof out[nl].path, "%s", la ? la->path : in[i].path);
-    out[nl].strength = in[i].strength;
-    nl++;
-  }
-  return nl;
+  return st_resolve_lora_stack(&st->vault, in, n_in, out);
 }
 
 extern "C" int ec_studio_gen_image_v8(
@@ -396,6 +429,57 @@ extern "C" int ec_studio_gen_image_v8(
     ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
   memset(res, 0, sizeof *res);
   if (!st || !st->initialized || !req) return -1;
+
+  // Route Tongyi-MAI Z-Image-Turbo (6.15B S3-DiT) when explicitly selected and no Img2Img/Inpaint input!
+  int want_zimage = (req->photoreal && st->zimage && ec_zimage_is_ready(st->zimage) &&
+                     req->checkpoint_query &&
+                     (ci_substr(req->checkpoint_query, "z_image") || ci_substr(req->checkpoint_query, "zimage")) &&
+                     !(req->init_image_path && req->init_image_path[0]) &&
+                     !(req->mask_image_path && req->mask_image_path[0]));
+  if (want_zimage) {
+    ec_lora_spec_t lstack[EC_LORA_MAX_STACK];
+    int nl = resolve_lora_stack(st, req->loras, req->n_loras, lstack);
+    int W = (req->width  >= 512) ? req->width  : 1024;
+    int H = (req->height >= 512) ? req->height : 1024;
+    if (req->tile_upscale) {
+      W = (W * 3) / 2; H = (H * 3) / 2;
+      if (W > 1536) W = 1536; if (H > 1536) H = 1536;
+    }
+    ec_zimage_req_t zreq = {};
+    zreq.prompt = req->prompt;
+    zreq.seed = req->seed;
+    zreq.width = W; zreq.height = H;
+    zreq.steps = (req->steps >= 4 && req->steps <= 20) ? req->steps : 8;
+    zreq.shift = 3.0f;
+    zreq.loras = nl > 0 ? lstack : NULL;
+    zreq.n_loras = nl;
+    zreq.tile_upscale = req->tile_upscale;
+
+    uint64_t h = hash_prompt_seed(req->prompt, req->seed);
+    h = hash_mix_str(h, req->checkpoint_query);
+    for (int i = 0; i < nl; i++) h = hash_mix_str(h, lstack[i].path);
+    h ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ (uint64_t)zreq.steps;
+    uint32_t tag32 = next_artifact_hash32(st, h);
+    snprintf(res->file_main, sizeof res->file_main, "%s/zimage_%u_%08x.png", st->artifact_dir, req->seed, tag32);
+
+    fx_cb_bridge_t bridge = { cb, cb_ctx };
+    ec_zimage_res_t zres = {};
+    pthread_mutex_lock(&st->gpu_mu);
+    studio_evict_other_engines_locked(st, 5);
+    int rc = ec_zimage_generate_png(st->zimage, &zreq, res->file_main, cb ? fx_progress_bridge : NULL, &bridge, &zres);
+    pthread_mutex_unlock(&st->gpu_mu);
+    if (rc == -2) { res->cancelled = 1; return 0; }
+    if (rc == 0 && zres.ok) {
+      snprintf(res->engine_mode, sizeof res->engine_mode, "z_image_turbo_6b");
+      snprintf(res->checkpoint_used, sizeof res->checkpoint_used, "%s", zres.checkpoint_used);
+      res->width = zres.width; res->height = zres.height;
+      res->steps_run = zres.steps_run; res->lora_tensors_fused = zres.lora_tensors_fused;
+      res->text_enc_ms = zres.text_enc_ms; res->dit_ms = zres.dit_ms;
+      res->vae_ms = zres.vae_ms; res->gpu_ms = zres.total_ms;
+      return 0;
+    }
+    return -1;
+  }
 
   if (req->photoreal && st->flux2 && ec_flux2_is_ready(st->flux2)) {
     char ckpt_path[512] = {0};
@@ -406,8 +490,8 @@ extern "C" int ec_studio_gen_image_v8(
     ec_lora_spec_t lstack[EC_LORA_MAX_STACK];
     int nl = resolve_lora_stack(st, req->loras, req->n_loras, lstack);
 
-    int W = (req->width  >= 256) ? req->width  : 512;
-    int H = (req->height >= 256) ? req->height : 512;
+    int W = (req->width  >= 256) ? req->width  : 1024;
+    int H = (req->height >= 256) ? req->height : 1024;
     uint8_t *init_rgb = NULL;
     int init_w = 0, init_h = 0;
     float *mask_gray = NULL;
@@ -435,7 +519,7 @@ extern "C" int ec_studio_gen_image_v8(
     freq.seed = req->seed;
     freq.width = W;
     freq.height = H;
-    freq.steps = (req->steps >= 1 && req->steps <= 50) ? req->steps : 4;
+    freq.steps = (req->steps >= 1 && req->steps <= 64) ? req->steps : 4;
     freq.cfg_scale = req->cfg_scale;
     freq.checkpoint_override = ckpt_path[0] ? ckpt_path : NULL;
     freq.loras = nl > 0 ? lstack : NULL;
@@ -449,11 +533,16 @@ extern "C" int ec_studio_gen_image_v8(
     freq.tier = req->tier;
 
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed);
+    tag = hash_mix_str(tag, ckpt_path);
+    tag = hash_mix_str(tag, req->neg_prompt);
+    for (int i = 0; i < nl; i++) tag = hash_mix_str(tag, lstack[i].path);
+    tag ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ ((uint64_t)freq.steps << 8) ^ (uint64_t)(int)(req->cfg_scale * 100.0f);
     if (init_rgb) tag ^= 0x12101210ULL;
     if (mask_gray) tag ^= 0xA1B2C3D4ULL;
     if (req->tile_upscale) tag ^= 0x20002000ULL;
-    snprintf(res->file_main, sizeof res->file_main, "%s/flux2_%u_%04x.png",
-             st->artifact_dir, req->seed, (unsigned)(tag & 0xFFFFu));
+    uint32_t tag32 = next_artifact_hash32(st, tag);
+    snprintf(res->file_main, sizeof res->file_main, "%s/flux2_%u_%08x.png",
+             st->artifact_dir, req->seed, tag32);
 
     fx_cb_bridge_t bridge = { cb, cb_ctx };
     ec_flux2_res_t fres = {};
@@ -462,9 +551,11 @@ extern "C" int ec_studio_gen_image_v8(
     int rc = ec_flux2_generate_png(st->flux2, &freq, res->file_main, cb ? fx_progress_bridge : NULL, &bridge, &fres);
     pthread_mutex_unlock(&st->gpu_mu);
     free(init_rgb); free(mask_gray);
+    if (rc == -2) { res->cancelled = 1; return 0; }
     if (rc == 0 && fres.ok) {
+      int is_base = ci_substr(fres.checkpoint_used, "base");
       snprintf(res->engine_mode, sizeof res->engine_mode, "%s",
-               has_outpaint ? "flux2_outpaint" : (mask_gray ? "flux2_inpaint" : (init_rgb ? "flux2_img2img" : "flux2_photoreal")));
+               has_outpaint ? "flux2_outpaint" : (mask_gray ? "flux2_inpaint" : (init_rgb ? "flux2_img2img" : (is_base ? "flux2_base_4b" : "flux2_photoreal"))));
       snprintf(res->checkpoint_used, sizeof res->checkpoint_used, "%s", fres.checkpoint_used);
       res->width = fres.width; res->height = fres.height;
       res->steps_run = fres.steps_run; res->lora_tensors_fused = fres.lora_tensors_fused;
@@ -485,6 +576,117 @@ extern "C" int ec_studio_gen_3d_v8(
   memset(res, 0, sizeof *res);
   if (!st || !st->initialized || !req) return -1;
 
+  // v18 Frontier 3D Gaussian Splatting: speridlabs/idol (Single Image -> 262K..1M 3DGS .ply, Apache-2.0)
+  int want_idol = (req->full_model && st->idol && ec_idol_is_ready(st->idol) &&
+                   st->flux2 && ec_flux2_is_ready(st->flux2) &&
+                   req->checkpoint_query && ci_substr(req->checkpoint_query, "idol")) ? 1 : 0;
+  if (want_idol) {
+    uint8_t *in_rgb = NULL, *in_alpha = NULL;
+    int in_w = 0, in_h = 0, has_photo = 0;
+    if (req->n_input_images > 0 && req->input_images[0]) {
+      char pbuf[512];
+      if (resolve_studio_media_path(st, req->input_images[0], pbuf, sizeof pbuf) == 0) {
+        uint8_t *rgba = NULL; int has_a = 0;
+        if (ec_load_image_rgba(pbuf, &rgba, &in_w, &in_h, &has_a) == 0 && rgba) {
+          size_t np = (size_t)in_w * (size_t)in_h;
+          in_rgb = (uint8_t *)malloc(np * 3u);
+          if (has_a) in_alpha = (uint8_t *)malloc(np);
+          if (in_rgb) {
+            for (size_t i = 0; i < np; i++) {
+              in_rgb[i*3+0] = rgba[i*4+0]; in_rgb[i*3+1] = rgba[i*4+1]; in_rgb[i*3+2] = rgba[i*4+2];
+              if (in_alpha) in_alpha[i] = rgba[i*4+3];
+            }
+            has_photo = 1;
+          }
+          free(rgba);
+        } else if (ec_load_image_rgb(pbuf, &in_rgb, &in_w, &in_h) == 0 && in_rgb) {
+          has_photo = 1;
+        }
+      }
+    }
+
+    uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ 0x49444F4C3344ULL ^ (uint64_t)req->num_gaussians;
+    uint32_t tag32 = next_artifact_hash32(st, tag);
+    snprintf(res->file_main, sizeof res->file_main, "%s/idol_%u_%08x.glb", st->artifact_dir, req->seed, tag32);
+    snprintf(res->file_aux,  sizeof res->file_aux,  "%s/idol_%u_%08x.ply", st->artifact_dir, req->seed, tag32);
+
+    fx_cb_bridge_t bridge = { cb, cb_ctx };
+    double ref_ms = 0.0;
+    if (!in_rgb && ((st->zimage && ec_zimage_is_ready(st->zimage)) || (st->flux2 && ec_flux2_is_ready(st->flux2)))) {
+      char hero_prompt[1536], ref_png[256];
+      snprintf(hero_prompt, sizeof hero_prompt,
+          "Single isolated 3D turntable product cutout of %s, three-quarter front-elevated view, 100mm telephoto lens with zero distortion, full object floating cleanly centered with 18%% empty margin on all four sides, even shadowless neutral softbox lighting, flat solid uniform neutral medium-gray #888888 void background with zero gradient and zero cast shadows, crisp true material albedo, no studio wall, no table, no floor, no horizon, no props, no text",
+          (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
+      snprintf(ref_png, sizeof ref_png, "%s/idol_%u_%08x_ref.png", st->artifact_dir, req->seed, tag32);
+      int rc_ref = -1;
+      if (st->zimage && ec_zimage_is_ready(st->zimage)) {
+        ec_zimage_req_t zreq = {};
+        zreq.prompt = hero_prompt; zreq.seed = req->seed; zreq.width = 1024; zreq.height = 1024; zreq.steps = 8; zreq.shift = 3.0f;
+        ec_zimage_res_t zres = {};
+        pthread_mutex_lock(&st->gpu_mu);
+        studio_evict_other_engines_locked(st, 5);
+        rc_ref = ec_zimage_generate_rgb(st->zimage, &zreq, &in_rgb, ref_png,
+                                        cb ? tr_ref_progress_bridge : NULL, &bridge, &zres);
+        ec_zimage_unload_vram(st->zimage);
+        pthread_mutex_unlock(&st->gpu_mu);
+        if (rc_ref == 0 && in_rgb) { in_w = zres.width; in_h = zres.height; ref_ms = zres.total_ms; }
+      }
+      if ((rc_ref != 0 || !in_rgb) && rc_ref != -2 && st->flux2 && ec_flux2_is_ready(st->flux2)) {
+        ec_flux2_req_t freq = {};
+        freq.prompt = hero_prompt; freq.seed = req->seed; freq.width = 1024; freq.height = 1024; freq.steps = 4; freq.tier = EC_TIER_EXACT;
+        ec_flux2_res_t fres = {};
+        pthread_mutex_lock(&st->gpu_mu);
+        studio_evict_other_engines_locked(st, 1);
+        rc_ref = ec_flux2_generate_rgb(st->flux2, &freq, &in_rgb, ref_png,
+                                       cb ? tr_ref_progress_bridge : NULL, &bridge, &fres);
+        ec_flux2_unload_vram(st->flux2);
+        pthread_mutex_unlock(&st->gpu_mu);
+        if (rc_ref == 0 && in_rgb) { in_w = fres.width; in_h = fres.height; ref_ms = fres.total_ms; }
+      }
+      if (rc_ref != 0 || !in_rgb) {
+        free(in_rgb); free(in_alpha);
+        if (rc_ref == -2) { res->cancelled = 1; return 0; }
+        return -1;
+      }
+    }
+
+    if (in_rgb) {
+      ec_idol_req_t ireq = {};
+      ireq.rgb = in_rgb; ireq.alpha = in_alpha;
+      ireq.img_w = in_w; ireq.img_h = in_h;
+      ireq.seed = req->seed;
+      ireq.steps = (req->steps >= 4 && req->steps <= 80) ? req->steps : 32;
+      ireq.cfg_scale = (req->cfg_scale > 0.0f && req->cfg_scale <= 10.0f) ? req->cfg_scale : 3.0f;
+      ireq.rescale_t = (req->rescale_t > 0.1f && req->rescale_t <= 10.0f) ? req->rescale_t : 3.0f;
+      ireq.crop_margin = 1.2f;
+      ireq.num_gaussians = (req->num_gaussians >= 32768 && req->num_gaussians <= 1048576) ? req->num_gaussians : 262144;
+      ireq.skip_matte = req->isolate_fg ? 0 : 1;
+
+      ec_idol_res_t ires = {};
+      pthread_mutex_lock(&st->gpu_mu);
+      studio_evict_other_engines_locked(st, 7);
+      int rc_id = ec_idol_generate_splats(st->idol, st->flux2, &ireq, res->file_aux, res->file_main,
+                                          cb ? tr_flow_progress_bridge : NULL, &bridge, &ires);
+      pthread_mutex_unlock(&st->gpu_mu);
+      free(in_rgb); free(in_alpha);
+      if (rc_id == -2) { res->cancelled = 1; return 0; }
+      if (rc_id == 0 && ires.ok) {
+        snprintf(res->engine_mode, sizeof res->engine_mode, "%s", has_photo ? "idol_3dgs_photo" : "idol_3dgs");
+        snprintf(res->checkpoint_used, sizeof res->checkpoint_used, "speridlabs/idol");
+        int proxy_a = (ires.n_anchors > 4096) ? 4096 : ires.n_anchors;
+        res->n_verts = proxy_a * 6; res->n_tris = proxy_a * 8;
+        res->n_splats = ires.n_splats;
+        res->steps_run = ires.steps_run;
+        res->text_enc_ms = ref_ms + ires.enc_ms;
+        res->dit_ms = ires.flow_ms;
+        res->vae_ms = ires.dec_ms;
+        res->gpu_ms = ref_ms + ires.total_ms;
+        return 0;
+      }
+      return -1;
+    }
+  }
+
   if (req->full_model && st->trellis2 && ec_trellis2_is_ready(st->trellis2)) {
     uint8_t *views[4] = {0};
     int vw[4] = {0}, vh[4] = {0}, n_loaded = 0;
@@ -492,42 +694,60 @@ extern "C" int ec_studio_gen_3d_v8(
       char pbuf[512];
       if (req->input_images[i] && resolve_studio_media_path(st, req->input_images[i], pbuf, sizeof pbuf) == 0) {
         if (ec_load_image_rgb(pbuf, &views[n_loaded], &vw[n_loaded], &vh[n_loaded]) == 0) {
-          if (req->isolate_fg) ec_rgb_isolate_foreground(views[n_loaded], vw[n_loaded], vh[n_loaded]);
+          // NOTE: Do NOT call legacy radial ec_rgb_isolate_foreground() here — ec_trellis2's
+          // Coons-patch 2D bilinear studio backdrop matte + hole punch + largest-CC handles
+          // background isolation cleanly without carving a circular rad=0.35 halo into the photo!
           n_loaded++;
         }
       }
     }
 
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ ((uint64_t)n_loaded * 0x9E3779B9ULL);
-    snprintf(res->file_main, sizeof res->file_main, "%s/trellis2_%u_%04x.glb",
-             st->artifact_dir, req->seed, (unsigned)(tag & 0xFFFFu));
-    snprintf(res->file_aux, sizeof res->file_aux, "%s/trellis2_%u_%04x.ply",
-             st->artifact_dir, req->seed, (unsigned)(tag & 0xFFFFu));
+    uint32_t tag32 = next_artifact_hash32(st, tag);
+    snprintf(res->file_main, sizeof res->file_main, "%s/trellis2_%u_%08x.glb",
+             st->artifact_dir, req->seed, tag32);
+    snprintf(res->file_aux, sizeof res->file_aux, "%s/trellis2_%u_%08x.ply",
+             st->artifact_dir, req->seed, tag32);
 
     fx_cb_bridge_t bridge = { cb, cb_ctx };
     double ref_ms = 0.0;
-    if (n_loaded == 0 && st->flux2 && ec_flux2_is_ready(st->flux2)) {
+    if (n_loaded == 0 && ((st->zimage && ec_zimage_is_ready(st->zimage)) || (st->flux2 && ec_flux2_is_ready(st->flux2)))) {
       char hero_prompt[1536], ref_png[256];
+      // v16 Studio 3D Reference Standard: 1024x1024 Telephoto 3/4 Softbox floating cutout on flat shadowless neutral gray!
       snprintf(hero_prompt, sizeof hero_prompt,
-          "Isolated centered 3D studio product render of %s, single object floating centered on pure solid matte black background, even neutral softbox studio lighting, full object visible in frame, no room, no table, no background clutter",
+          "Single isolated 3D turntable product cutout of %s, three-quarter front-elevated view, 100mm telephoto lens with zero distortion, full object floating cleanly centered with 18%% empty margin on all four sides, even shadowless neutral softbox lighting, flat solid uniform neutral medium-gray #888888 void background with zero gradient and zero cast shadows, crisp true material albedo, no studio wall, no table, no floor, no horizon, no props, no text",
           (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
-      snprintf(ref_png, sizeof ref_png, "%s/trellis2_%u_%04x_ref.png",
-               st->artifact_dir, req->seed, (unsigned)(tag & 0xFFFFu));
-      ec_flux2_req_t freq = {};
-      freq.prompt = hero_prompt; freq.seed = req->seed; freq.width = 512; freq.height = 512; freq.steps = 4;
-      ec_flux2_res_t fres = {};
-      pthread_mutex_lock(&st->gpu_mu);
-      studio_evict_other_engines_locked(st, 1);
-      int rc_ref = ec_flux2_generate_rgb(st->flux2, &freq, &views[0], ref_png,
-                                         cb ? tr_ref_progress_bridge : NULL, &bridge, &fres);
-      ec_flux2_unload_vram(st->flux2);
-      pthread_mutex_unlock(&st->gpu_mu);
+      snprintf(ref_png, sizeof ref_png, "%s/trellis2_%u_%08x_ref.png",
+               st->artifact_dir, req->seed, tag32);
+      int rc_ref = -1;
+      if (st->zimage && ec_zimage_is_ready(st->zimage)) {
+        ec_zimage_req_t zreq = {};
+        zreq.prompt = hero_prompt; zreq.seed = req->seed; zreq.width = 1024; zreq.height = 1024; zreq.steps = 8; zreq.shift = 3.0f;
+        ec_zimage_res_t zres = {};
+        pthread_mutex_lock(&st->gpu_mu);
+        studio_evict_other_engines_locked(st, 5);
+        rc_ref = ec_zimage_generate_rgb(st->zimage, &zreq, &views[0], ref_png,
+                                        cb ? tr_ref_progress_bridge : NULL, &bridge, &zres);
+        ec_zimage_unload_vram(st->zimage);
+        pthread_mutex_unlock(&st->gpu_mu);
+        if (rc_ref == 0 && views[0]) { vw[0] = zres.width; vh[0] = zres.height; n_loaded = 1; ref_ms = zres.total_ms; }
+      } else {
+        ec_flux2_req_t freq = {};
+        freq.prompt = hero_prompt; freq.seed = req->seed; freq.width = 1024; freq.height = 1024; freq.steps = 4; freq.tier = EC_TIER_EXACT;
+        ec_flux2_res_t fres = {};
+        pthread_mutex_lock(&st->gpu_mu);
+        studio_evict_other_engines_locked(st, 1);
+        rc_ref = ec_flux2_generate_rgb(st->flux2, &freq, &views[0], ref_png,
+                                       cb ? tr_ref_progress_bridge : NULL, &bridge, &fres);
+        ec_flux2_unload_vram(st->flux2);
+        pthread_mutex_unlock(&st->gpu_mu);
+        if (rc_ref == 0 && views[0]) { vw[0] = fres.width; vh[0] = fres.height; n_loaded = 1; ref_ms = fres.total_ms; }
+      }
       if (rc_ref != 0 || !views[0]) {
         free(views[0]);
         if (rc_ref == -2) { res->cancelled = 1; return 0; }
         return -1;
       }
-      vw[0] = fres.width; vh[0] = fres.height; n_loaded = 1; ref_ms = fres.total_ms;
     }
 
     if (n_loaded > 0) {
@@ -580,9 +800,18 @@ extern "C" int ec_studio_gen_music_v8(
   if (!st || !st->initialized || !req) return -1;
 
   if (req->full_model && st->acestep && ec_acestep_is_ready(st->acestep)) {
+    char ckpt_path[512] = {0};
+    if (req->checkpoint_query && req->checkpoint_query[0]) {
+      const ec_storage_asset_t *a = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, req->checkpoint_query);
+      snprintf(ckpt_path, sizeof ckpt_path, "%s", a ? a->path : req->checkpoint_query);
+    }
+    int is_sft = ci_substr(ckpt_path, "sft") || (req->checkpoint_query && ci_substr(req->checkpoint_query, "sft"));
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ ((uint64_t)req->stem_mode << 12);
-    snprintf(res->file_main, sizeof res->file_main, "%s/acestep_%u_%04x_master.wav",
-             st->artifact_dir, req->seed, (unsigned)(tag & 0xFFFFu));
+    tag = hash_mix_str(tag, ckpt_path);
+    tag = hash_mix_str(tag, req->lyrics);
+    uint32_t tag32 = next_artifact_hash32(st, tag);
+    snprintf(res->file_main, sizeof res->file_main, "%s/acestep_%u_%08x_master.wav",
+             st->artifact_dir, req->seed, tag32);
 
     float *src_pcm = NULL; int src_samples = 0;
     char apath[512] = {0};
@@ -597,9 +826,11 @@ extern "C" int ec_studio_gen_music_v8(
     areq.lyrics = (req->lyrics && req->lyrics[0]) ? req->lyrics : "";
     areq.seed = req->seed;
     areq.bpm = (req->bpm >= 40 && req->bpm <= 240) ? req->bpm : 120;
-    areq.duration_sec = (req->duration_sec >= 4.0f && req->duration_sec <= 120.0f) ? req->duration_sec : 10.0f;
-    areq.steps = (req->steps >= 1 && req->steps <= 8) ? req->steps : 8;
-    areq.shift = (req->shift >= 0.5f && req->shift <= 4.0f) ? req->shift : 3.0f;
+    areq.duration_sec = (req->duration_sec >= 4.0f && req->duration_sec <= 120.0f) ? req->duration_sec : 20.0f;
+    areq.steps = (req->steps >= 1 && req->steps <= 64) ? req->steps : (is_sft ? 32 : 8);
+    areq.shift = (req->shift >= 0.5f && req->shift <= 6.0f) ? req->shift : 3.0f;
+    areq.cfg_scale = req->cfg_scale;
+    areq.checkpoint_override = ckpt_path[0] ? ckpt_path : NULL;
     areq.key_scale = req->key_scale;
     areq.time_sig = req->time_sig;
     areq.vocal_mode = req->vocal_mode;
@@ -624,7 +855,8 @@ extern "C" int ec_studio_gen_music_v8(
 
     if (rc == -2) { res->cancelled = 1; return 0; }
     if (rc == 0 && ares.ok) {
-      snprintf(res->engine_mode, sizeof res->engine_mode, "acestep_1.5_turbo");
+      snprintf(res->engine_mode, sizeof res->engine_mode, "%s", is_sft ? "acestep_1.5_sft" : "acestep_1.5_turbo");
+      snprintf(res->checkpoint_used, sizeof res->checkpoint_used, "%s", ckpt_path[0] ? ckpt_path : "acestep_v15_turbo_bf16.safetensors");
       res->sample_rate = ares.sample_rate;
       res->frames = ares.num_samples;
       res->steps_run = ares.steps_run;
@@ -673,17 +905,71 @@ extern "C" int ec_studio_gen_video_v8(
   memset(res, 0, sizeof *res);
   if (!st || !st->initialized || !req) return -1;
 
+  // v17.3 Joint Synchronized Audio+Video Frontier: Lightricks LTX-2.3 (22B Distilled FP8)
+  int want_ltx2 = (req->checkpoint_query && ci_substr(req->checkpoint_query, "ltx")) ? 1 : 0;
+  if (req->full_model && st->ltx2 && ec_ltx2_is_ready(st->ltx2) &&
+      (want_ltx2 || (!st->wan22 && !req->start_frame_path && !req->end_frame_path))) {
+    int W = (req->width  >= 256) ? ((req->width  + 16) / 32) * 32 : 768;
+    int H = (req->height >= 256) ? ((req->height + 16) / 32) * 32 : 512;
+    int F = (req->n_frames >= 9) ? req->n_frames : 49;
+    int afps = (req->fps >= 8 && req->fps <= 60) ? req->fps : 24;
+    int asteps = (req->steps >= 2 && req->steps <= 8) ? req->steps : 8;
+
+    uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ 0x4C54583233ULL;
+    tag ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ (uint64_t)F;
+    uint32_t tag32 = next_artifact_hash32(st, tag);
+    snprintf(res->file_mp4, sizeof res->file_mp4, "%s/ltx23_%u_%08x%s.mp4",
+             st->artifact_dir, req->seed, tag32, req->with_audio ? "_av" : "");
+    snprintf(res->file_aux, sizeof res->file_aux, "%s/ltx23_%u_%08x_kf0.png",
+             st->artifact_dir, req->seed, tag32);
+    snprintf(res->file_last, sizeof res->file_last, "%s/ltx23_%u_%08x_last.png",
+             st->artifact_dir, req->seed, tag32);
+    snprintf(res->stem_files[0], sizeof res->stem_files[0], "%s/ltx23_%u_%08x_48k.wav",
+             st->artifact_dir, req->seed, tag32);
+    snprintf(res->file_main, sizeof res->file_main, "%s", res->file_mp4);
+
+    ec_ltx2_req_t lreq = {};
+    lreq.prompt = (req->prompt && req->prompt[0]) ? req->prompt : "Dramatic ocean waves crashing onto volcanic basalt cliffs at sunset with roaring surf and mist";
+    lreq.seed = req->seed;
+    lreq.width = W; lreq.height = H;
+    lreq.n_frames = F; lreq.fps = afps;
+    lreq.steps = asteps; lreq.with_audio = req->with_audio ? 1 : 0;
+
+    fx_cb_bridge_t bridge = { cb, cb_ctx };
+    ec_ltx2_stats_t lstats = {};
+    pthread_mutex_lock(&st->gpu_mu);
+    studio_evict_other_engines_locked(st, 6);
+    int rc = ec_ltx2_generate(st->ltx2, &lreq, res->file_mp4,
+                              req->with_audio ? res->stem_files[0] : NULL,
+                              res->file_aux, res->file_last,
+                              cb ? fx_progress_bridge : NULL, &bridge, &lstats);
+    pthread_mutex_unlock(&st->gpu_mu);
+    if (rc == 0) {
+      snprintf(res->engine_mode, sizeof res->engine_mode, "ltx2.3_22b_joint_av");
+      snprintf(res->encoder_used, sizeof res->encoder_used, "%s", lstats.encoder_used);
+      res->width = lstats.width; res->height = lstats.height; res->frames = lstats.n_frames;
+      res->steps_run = lstats.steps_run;
+      res->sample_rate = lstats.sample_rate;
+      res->text_enc_ms = lstats.text_enc_ms; res->dit_ms = lstats.dit_ms;
+      res->vae_ms = lstats.video_vae_ms + lstats.audio_vae_ms;
+      res->gpu_ms = lstats.total_ms;
+      res->fps = (double)lstats.n_frames / ((lstats.total_ms > 1.0 ? lstats.total_ms : 1.0) * 1e-3);
+      return 0;
+    }
+    return -1;
+  }
+
   if (req->full_model && st->wan22 && ec_wan22_is_ready(st->wan22)) {
-    int W = (req->width  >= 320) ? ((req->width  + 31) & ~31) : 832;
+    int W = (req->width  >= 320) ? ((req->width  + 31) & ~31) : 1280;
     if (W > 1280) W = 1280;
-    int H = (req->height >= 320) ? ((req->height + 31) & ~31) : 480;
+    int H = (req->height >= 320) ? ((req->height + 31) & ~31) : 704;
     if (H > 1024) H = 1024;
-    int req_f = (req->n_frames >= 5) ? req->n_frames : 17;
+    int req_f = (req->n_frames >= 5) ? req->n_frames : 49;
     int F_lat = (req_f - 1) / 4 + 1;
-    if (F_lat < 2) F_lat = 2; if (F_lat > 21) F_lat = 21;
+    if (F_lat < 2) F_lat = 2; if (F_lat > 31) F_lat = 31;
     int actual_f = 1 + 4 * (F_lat - 1);
-    int afps = (req->fps >= 8 && req->fps <= 60) ? req->fps : 16;
-    int asteps = (req->steps >= 4 && req->steps <= 50) ? req->steps : 20;
+    int afps = (req->fps >= 8 && req->fps <= 60) ? req->fps : 24;
+    int asteps = (req->steps >= 4 && req->steps <= 50) ? req->steps : 30;
 
     char wav_path[256] = {0};
     double audio_ms = 0.0;
@@ -700,7 +986,8 @@ extern "C" int ec_studio_gen_video_v8(
     }
 
     uint8_t *start_rgb = NULL, *end_rgb = NULL;
-    int sw = 0, sh = 0, ew = 0, eh = 0;
+    int sw = 0, sh = 0, ew = 0, eh = 0, used_hero_i2v = 0;
+    double hero_ms = 0.0;
     char spath[512] = {0}, epath[512] = {0};
     if (req->start_frame_path && resolve_studio_media_path(st, req->start_frame_path, spath, sizeof spath) == 0) {
       ec_load_image_rgb(spath, &start_rgb, &sw, &sh);
@@ -708,16 +995,55 @@ extern "C" int ec_studio_gen_video_v8(
     if (req->end_frame_path && resolve_studio_media_path(st, req->end_frame_path, epath, sizeof epath) == 0) {
       ec_load_image_rgb(epath, &end_rgb, &ew, &eh);
     }
+    // Optional v16 Hero-Keyframe -> Wan 2.2 I2V Cinema Mode: synthesize ultra-sharp photoreal opening frame first!
+    const char *env_hero = getenv("EC_VIDEO_HERO_I2V");
+    int want_hero = (!start_rgb && (req->hero_keyframe_i2v || (env_hero && env_hero[0] == '1')));
+    if (want_hero && ((st->zimage && ec_zimage_is_ready(st->zimage)) || (st->flux2 && ec_flux2_is_ready(st->flux2)))) {
+      if (cb && cb(0, asteps + 4, 0, "hero_keyframe_gen", cb_ctx) != 0) { res->cancelled = 1; return 0; }
+      const char *hp = (req->prompt && req->prompt[0]) ? req->prompt : "35mm cinema still frame, natural lighting";
+      int rc_h = -1;
+      if (st->zimage && ec_zimage_is_ready(st->zimage)) {
+        ec_zimage_req_t zreq = {};
+        // Z-Image S3-DiT is trained at ~1 MP (e.g. 1280x720 or 1024x576); generate hero keyframe at >=1024 long edge
+        // matching the target video aspect ratio, then Lanczos-3 downsample crisply into Wan 2.2 I2V!
+        int zw = W, zh = H;
+        if (zw < 1024 && zh < 1024) {
+          if (zw >= zh) { zh = ((H * 1024 / W + 15) & ~15); zw = 1024; }
+          else          { zw = ((W * 1024 / H + 15) & ~15); zh = 1024; }
+        }
+        if (zw < 512) zw = 512; if (zh < 512) zh = 512;
+        zreq.prompt = hp; zreq.seed = req->seed; zreq.width = zw; zreq.height = zh; zreq.steps = 8; zreq.shift = 3.0f;
+        ec_zimage_res_t zres = {};
+        pthread_mutex_lock(&st->gpu_mu);
+        studio_evict_other_engines_locked(st, 5);
+        rc_h = ec_zimage_generate_rgb(st->zimage, &zreq, &start_rgb, NULL, NULL, NULL, &zres);
+        ec_zimage_unload_vram(st->zimage);
+        pthread_mutex_unlock(&st->gpu_mu);
+        if (rc_h == 0 && start_rgb) { sw = zres.width; sh = zres.height; hero_ms = zres.total_ms; used_hero_i2v = 1; }
+      } else {
+        ec_flux2_req_t freq = {};
+        freq.prompt = hp; freq.seed = req->seed; freq.width = W; freq.height = H; freq.steps = 4; freq.tier = EC_TIER_EXACT;
+        ec_flux2_res_t fres = {};
+        pthread_mutex_lock(&st->gpu_mu);
+        studio_evict_other_engines_locked(st, 1);
+        rc_h = ec_flux2_generate_rgb(st->flux2, &freq, &start_rgb, NULL, NULL, NULL, &fres);
+        ec_flux2_unload_vram(st->flux2);
+        pthread_mutex_unlock(&st->gpu_mu);
+        if (rc_h == 0 && start_rgb) { sw = fres.width; sh = fres.height; hero_ms = fres.total_ms; used_hero_i2v = 1; }
+      }
+    }
     ec_lora_spec_t lstack[EC_LORA_MAX_STACK];
     int nl = resolve_lora_stack(st, req->loras, req->n_loras, lstack);
 
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ (start_rgb ? 0x1111ULL : 0ULL) ^ (end_rgb ? 0x2222ULL : 0ULL);
-    snprintf(res->file_mp4, sizeof res->file_mp4, "%s/wan22_%u_%04x%s.mp4",
-             st->artifact_dir, req->seed, (unsigned)(tag & 0xFFFFu), req->with_audio ? "_av" : "");
-    snprintf(res->file_aux, sizeof res->file_aux, "%s/wan22_%u_%04x_kf0.png",
-             st->artifact_dir, req->seed, (unsigned)(tag & 0xFFFFu));
-    snprintf(res->file_last, sizeof res->file_last, "%s/wan22_%u_%04x_last.png",
-             st->artifact_dir, req->seed, (unsigned)(tag & 0xFFFFu));
+    tag ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ (uint64_t)actual_f;
+    uint32_t tag32 = next_artifact_hash32(st, tag);
+    snprintf(res->file_mp4, sizeof res->file_mp4, "%s/wan22_%u_%08x%s.mp4",
+             st->artifact_dir, req->seed, tag32, req->with_audio ? "_av" : "");
+    snprintf(res->file_aux, sizeof res->file_aux, "%s/wan22_%u_%08x_kf0.png",
+             st->artifact_dir, req->seed, tag32);
+    snprintf(res->file_last, sizeof res->file_last, "%s/wan22_%u_%08x_last.png",
+             st->artifact_dir, req->seed, tag32);
     snprintf(res->file_main, sizeof res->file_main, "%s", res->file_mp4);
 
     ec_wan22_req_t wreq = {};
@@ -726,8 +1052,8 @@ extern "C" int ec_studio_gen_video_v8(
     wreq.seed = req->seed;
     wreq.width = W; wreq.height = H; wreq.num_frames = actual_f;
     wreq.fps = afps; wreq.steps = asteps;
-    wreq.cfg_scale = (req->cfg_scale > 0.0f) ? req->cfg_scale : 5.0f;
-    wreq.shift = req->shift; // 0 -> ec_wan22 picks 5.0f for base Wan 2.2 TI2V-5B or 3.0f for Turbo LoRA!
+    wreq.cfg_scale = (req->cfg_scale > 0.0f) ? req->cfg_scale : 4.0f;
+    wreq.shift = req->shift; // 0 -> ec_wan22 picks 5.0f cleanly!
     wreq.start_rgb = start_rgb; wreq.start_w = sw; wreq.start_h = sh;
     wreq.end_rgb = end_rgb; wreq.end_w = ew; wreq.end_h = eh;
     wreq.denoise = req->denoise;
@@ -748,13 +1074,13 @@ extern "C" int ec_studio_gen_video_v8(
     if (rc == -2) { res->cancelled = 1; return 0; }
     if (rc == 0 && wres.ok) {
       snprintf(res->engine_mode, sizeof res->engine_mode, "%s",
-               (start_rgb && end_rgb) ? "wan2.2_flf2v" : (start_rgb ? "wan2.2_i2v" : "wan2.2_ti2v_5b"));
+               used_hero_i2v ? "wan2.2_hero_i2v" : ((start_rgb && end_rgb) ? "wan2.2_flf2v" : (start_rgb ? "wan2.2_i2v" : "wan2.2_ti2v_5b")));
       snprintf(res->encoder_used, sizeof res->encoder_used, "%s", wres.encoder_used);
       res->width = wres.width; res->height = wres.height; res->frames = wres.num_frames;
       res->steps_run = wres.steps_run;
       res->lora_tensors_fused = wres.lora_tensors_fused;
-      res->text_enc_ms = wres.text_enc_ms; res->dit_ms = wres.dit_ms;
-      res->vae_ms = wres.vae_ms; res->gpu_ms = wres.total_ms + audio_ms;
+      res->text_enc_ms = wres.text_enc_ms + hero_ms; res->dit_ms = wres.dit_ms;
+      res->vae_ms = wres.vae_ms; res->gpu_ms = wres.total_ms + audio_ms + hero_ms;
       res->fps = (double)wres.num_frames / ((wres.total_ms > 1.0 ? wres.total_ms : 1.0) * 1e-3);
       return 0;
     }
@@ -771,65 +1097,18 @@ extern "C" int ec_studio_gen_image_ex(
     const char *checkpoint_query,
     const ec_studio_lora_t *loras, int n_loras,
     ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
-  memset(res, 0, sizeof *res);
-  if (!st || !st->initialized) return -1;
-
-  if (photoreal && st->flux2 && ec_flux2_is_ready(st->flux2)) {
-    char ckpt_path[512] = {0};
-    if (checkpoint_query && checkpoint_query[0]) {
-      const ec_storage_asset_t *a = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, checkpoint_query);
-      if (a) snprintf(ckpt_path, sizeof ckpt_path, "%s", a->path);
-      else snprintf(ckpt_path, sizeof ckpt_path, "%s", checkpoint_query);
-    }
-
-    ec_lora_spec_t lstack[EC_LORA_MAX_STACK];
-    int nl = 0;
-    for (int i = 0; i < n_loras && nl < EC_LORA_MAX_STACK; i++) {
-      if (!loras[i].path[0]) continue;
-      const ec_storage_asset_t *la = ec_storage_find(&st->vault, EC_ASSET_LORA, loras[i].path);
-      snprintf(lstack[nl].path, sizeof lstack[nl].path, "%s", la ? la->path : loras[i].path);
-      lstack[nl].strength = loras[i].strength;
-      nl++;
-    }
-
-    ec_flux2_req_t freq = {};
-    freq.prompt = prompt;
-    freq.seed = seed;
-    freq.width = (width >= 256) ? width : 512;
-    freq.height = (height >= 256) ? height : 512;
-    freq.steps = (steps >= 1 && steps <= 50) ? steps : 4;
-    freq.checkpoint_override = ckpt_path[0] ? ckpt_path : NULL;
-    freq.loras = nl > 0 ? lstack : NULL;
-    freq.n_loras = nl;
-
-    uint64_t tag = hash_prompt_seed(prompt, seed);
-    snprintf(res->file_main, sizeof res->file_main, "%s/flux2_%u_%04x.png",
-             st->artifact_dir, seed, (unsigned)(tag & 0xFFFFu));
-
-    fx_cb_bridge_t bridge = { cb, cb_ctx };
-    ec_flux2_res_t fres = {};
-    pthread_mutex_lock(&st->gpu_mu);
-    studio_evict_other_engines_locked(st, 1);
-    int rc = ec_flux2_generate_png(st->flux2, &freq, res->file_main, cb ? fx_progress_bridge : NULL, &bridge, &fres);
-    pthread_mutex_unlock(&st->gpu_mu);
-    if (rc == 0 && fres.ok) {
-      snprintf(res->engine_mode, sizeof res->engine_mode, "flux2_photoreal");
-      snprintf(res->checkpoint_used, sizeof res->checkpoint_used, "%s", fres.checkpoint_used);
-      res->width = fres.width;
-      res->height = fres.height;
-      res->steps_run = fres.steps_run;
-      res->lora_tensors_fused = fres.lora_tensors_fused;
-      res->text_enc_ms = fres.text_enc_ms;
-      res->dit_ms = fres.dit_ms;
-      res->vae_ms = fres.vae_ms;
-      res->gpu_ms = fres.total_ms;
-      return 0;
-    }
-    return -1;
-  }
-
-  snprintf(res->engine_mode, sizeof res->engine_mode, "dit_smoke");
-  return ec_studio_gen_image(st, prompt, seed, width, height, steps, tier, cb, cb_ctx, res);
+  ec_studio_image_v8_t req = {};
+  req.prompt = prompt;
+  req.seed = seed;
+  req.width = width;
+  req.height = height;
+  req.steps = steps;
+  req.tier = tier;
+  req.photoreal = photoreal;
+  req.checkpoint_query = checkpoint_query;
+  req.loras = loras;
+  req.n_loras = n_loras;
+  return ec_studio_gen_image_v8(st, &req, cb, cb_ctx, res);
 }
 
 // ===========================================================================
@@ -965,83 +1244,16 @@ static int tr_flow_progress_bridge(int step, int total, const char *stage, void 
 extern "C" int ec_studio_gen_3d_ex(
     ec_studio_t *st, const char *prompt, uint32_t seed, int grid_res,
     ec_tier_t tier, int full_model, ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
-  memset(res, 0, sizeof *res);
-  if (!st || !st->initialized) return -1;
-
-  if (full_model && st->trellis2 && ec_trellis2_is_ready(st->trellis2) &&
-      st->flux2 && ec_flux2_is_ready(st->flux2)) {
-    uint64_t tag = hash_prompt_seed(prompt, seed);
-    char hero_prompt[1536];
-    snprintf(hero_prompt, sizeof hero_prompt,
-        "Isolated centered 3D studio product render of %s, single object floating centered on pure solid matte black background, even neutral softbox studio lighting, full object visible in frame, no room, no table, no background clutter",
-        (prompt && prompt[0]) ? prompt : "sculptural matte-white porcelain teapot with bamboo handle");
-
-    char ref_png[256];
-    snprintf(ref_png, sizeof ref_png, "%s/trellis2_%u_%04x_ref.png",
-             st->artifact_dir, seed, (unsigned)(tag & 0xFFFFu));
-    snprintf(res->file_main, sizeof res->file_main, "%s/trellis2_%u_%04x.glb",
-             st->artifact_dir, seed, (unsigned)(tag & 0xFFFFu));
-    snprintf(res->file_aux, sizeof res->file_aux, "%s/trellis2_%u_%04x.ply",
-             st->artifact_dir, seed, (unsigned)(tag & 0xFFFFu));
-
-    ec_flux2_req_t freq = {};
-    freq.prompt = hero_prompt;
-    freq.seed = seed;
-    freq.width = 512;
-    freq.height = 512;
-    freq.steps = 4;
-
-    fx_cb_bridge_t bridge = { cb, cb_ctx };
-    uint8_t *ref_rgb = NULL;
-    ec_flux2_res_t fres = {};
-    ec_trellis2_res_t tres = {};
-
-    pthread_mutex_lock(&st->gpu_mu);
-    studio_evict_other_engines_locked(st, 1);
-    int rc_ref = ec_flux2_generate_rgb(st->flux2, &freq, &ref_rgb, ref_png,
-                                       cb ? tr_ref_progress_bridge : NULL, &bridge, &fres);
-    // Evict FLUX.2 immediately so TRELLIS.2 DINOv3 + 30-block Flow + 3D Conv Decoder run with ample VRAM!
-    ec_flux2_unload_vram(st->flux2);
-    if (rc_ref != 0 || !ref_rgb) {
-      pthread_mutex_unlock(&st->gpu_mu);
-      if (ref_rgb) free(ref_rgb);
-      if (rc_ref == -2) { res->cancelled = 1; return 0; }
-      return -1;
-    }
-
-    ec_trellis2_req_t treq = {};
-    treq.rgb = ref_rgb;
-    treq.img_w = fres.width;
-    treq.img_h = fres.height;
-    treq.seed = seed;
-    treq.steps = 12;
-    treq.cfg_scale = 7.5f;
-    treq.rescale_t = 5.0f;
-
-    int rc_3d = ec_trellis2_generate_3d(st->trellis2, &treq, res->file_main, res->file_aux,
-                                        cb ? tr_flow_progress_bridge : NULL, &bridge, &tres);
-    pthread_mutex_unlock(&st->gpu_mu);
-    free(ref_rgb);
-
-    if (rc_3d == -2) { res->cancelled = 1; return 0; }
-    if (rc_3d == 0 && tres.ok) {
-      snprintf(res->engine_mode, sizeof res->engine_mode, "trellis2_1.3b");
-      res->n_verts = tres.n_verts;
-      res->n_tris = tres.n_tris;
-      res->n_splats = tres.n_splats;
-      res->steps_run = tres.steps_run;
-      res->text_enc_ms = fres.total_ms;
-      res->dit_ms = tres.dino_ms + tres.flow_ms;
-      res->vae_ms = tres.dec_ms + tres.mesh_ms;
-      res->gpu_ms = fres.total_ms + tres.total_ms;
-      return 0;
-    }
-    return -1;
-  }
-
-  int rc = ec_studio_gen_3d(st, prompt, seed, grid_res, tier, cb, cb_ctx, res);
-  snprintf(res->engine_mode, sizeof res->engine_mode, "dit_smoke");
-  return rc;
+  ec_studio_3d_v8_t req = {};
+  req.prompt = prompt;
+  req.seed = seed;
+  req.grid_res = grid_res;
+  req.steps = 12;
+  req.cfg_scale = 7.5f;
+  req.rescale_t = 5.0f;
+  req.tier = tier;
+  req.full_model = full_model;
+  return ec_studio_gen_3d_v8(st, &req, cb, cb_ctx, res);
 }
 
 extern "C" int ec_studio_gen_3d(
@@ -1564,7 +1776,7 @@ typedef struct {
   char vocal_mode[24];
   char audio_mode[24];
   float denoise, repaint_start, repaint_end;
-  int  stem_mode, tile_upscale, isolate_fg;
+  int  stem_mode, stem_mode_set, tile_upscale, isolate_fg;
   char engine_mode[32];
   double gpu_ms;
 } ec_node_val_t;
@@ -1582,12 +1794,6 @@ typedef struct {
   char                  cur_node_id[32];
   char                  cur_class_type[64];
 } flow_exec_ctx_t;
-
-static const char *flow_bname(const char *p) {
-  if (!p || !p[0]) return "";
-  const char *s = strrchr(p, '/');
-  return s ? s + 1 : p;
-}
 
 static const ec_node_val_t *flow_get_up_val(
     const ec_flow_graph_t *g, const ec_flow_node_t *nd,
@@ -1642,7 +1848,7 @@ static void flow_merge_val(ec_node_val_t *dst, const ec_node_val_t *src) {
   if (src->denoise > 0.0f && dst->denoise <= 0.0f) dst->denoise = src->denoise;
   if (src->repaint_start > 0.0f && dst->repaint_start <= 0.0f) dst->repaint_start = src->repaint_start;
   if (src->repaint_end > 0.0f && dst->repaint_end <= 0.0f) dst->repaint_end = src->repaint_end;
-  if (src->stem_mode > 0 && dst->stem_mode <= 0) dst->stem_mode = src->stem_mode;
+  if (src->stem_mode_set && !dst->stem_mode_set) { dst->stem_mode = src->stem_mode; dst->stem_mode_set = 1; }
   if (src->tile_upscale && !dst->tile_upscale) dst->tile_upscale = src->tile_upscale;
   if (src->isolate_fg && !dst->isolate_fg) dst->isolate_fg = src->isolate_fg;
   for (int i = 0; i < 8; i++) {
@@ -1848,8 +2054,9 @@ static int studio_dag_cb(
     const ec_flow_input_t *in_vm = ec_flow_get_input(nd, "vocal_mode");
     if (in_vm && in_vm->kind == EC_VAL_STRING && in_vm->str_val[0]) snprintf(val->vocal_mode, sizeof val->vocal_mode, "%s", in_vm->str_val);
     const ec_flow_input_t *in_sm = ec_flow_get_input(nd, "stem_mode");
-    if (in_sm && in_sm->kind == EC_VAL_NUMBER) val->stem_mode = (int)in_sm->num_val;
+    if (in_sm && in_sm->kind == EC_VAL_NUMBER) { val->stem_mode = (int)in_sm->num_val; val->stem_mode_set = 1; }
     else if (in_sm && in_sm->kind == EC_VAL_STRING) {
+      val->stem_mode_set = 1;
       if (!strcmp(in_sm->str_val, "8stem") || !strcmp(in_sm->str_val, "8")) val->stem_mode = 8;
       else if (!strcmp(in_sm->str_val, "4stem") || !strcmp(in_sm->str_val, "4")) val->stem_mode = 4;
       else if (!strcmp(in_sm->str_val, "2stem") || !strcmp(in_sm->str_val, "2")) val->stem_mode = 2;
@@ -1891,9 +2098,11 @@ static int studio_dag_cb(
       ec_studio_music_v8_t mq = {};
       mq.prompt = prompt; mq.lyrics = val->lyrics; mq.seed = seed;
       mq.bpm = (val->bpm >= 40 && val->bpm <= 240) ? val->bpm : 124;
-      mq.duration_sec = (val->duration_sec >= 2.0f && val->duration_sec <= 120.0f) ? val->duration_sec : 10.0f;
-      mq.steps = (val->steps >= 1 && val->steps <= 8) ? val->steps : 8;
-      mq.stem_mode = val->stem_mode > 0 ? val->stem_mode : 4;
+      mq.duration_sec = (val->duration_sec >= 2.0f && val->duration_sec <= 120.0f) ? val->duration_sec : 20.0f;
+      mq.steps = (val->steps >= 1 && val->steps <= 64) ? val->steps : 8;
+      mq.cfg_scale = val->cfg;
+      mq.checkpoint_query = val->checkpoint[0] ? val->checkpoint : NULL;
+      mq.stem_mode = val->stem_mode_set ? val->stem_mode : 4;
       mq.key_scale = val->key_scale[0] ? val->key_scale : NULL;
       mq.vocal_mode = val->vocal_mode[0] ? val->vocal_mode : NULL;
       mq.audio_mode = val->audio_mode[0] ? val->audio_mode : NULL;
@@ -1958,11 +2167,11 @@ static int studio_dag_cb(
     } else {
       ec_studio_image_v8_t iq = {};
       iq.prompt = prompt; iq.neg_prompt = val->neg_prompt[0] ? val->neg_prompt : NULL; iq.seed = seed;
-      iq.width = val->width >= 256 ? val->width : 512;
-      iq.height = val->height >= 256 ? val->height : 512;
-      iq.steps = (val->steps >= 1 && val->steps <= 28) ? val->steps : 4;
+      iq.width = val->width >= 256 ? val->width : 1024;
+      iq.height = val->height >= 256 ? val->height : 1024;
+      iq.steps = (val->steps >= 1 && val->steps <= 64) ? val->steps : 4;
       iq.cfg_scale = val->cfg;
-      iq.tier = EC_TIER_FAST;
+      iq.tier = EC_TIER_EXACT;
       iq.photoreal = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((iq.width >= 512 && fc->st->flux2) ? 1 : 0);
       iq.checkpoint_query = val->checkpoint[0] ? val->checkpoint : NULL;
       iq.loras = val->n_loras > 0 ? val->loras : NULL; iq.n_loras = val->n_loras;
@@ -2124,14 +2333,7 @@ static int studio_dag_cb(
       const ec_flow_input_t *in_pre = ec_flow_get_input(nd, "filename_prefix");
       const char *pre = (in_pre && in_pre->kind == EC_VAL_STRING && in_pre->str_val[0]) ? in_pre->str_val : "EurekaFlow";
       char safe_pre[48];
-      size_t j = 0;
-      for (size_t i = 0; pre[i] && j + 1 < sizeof safe_pre; i++) {
-        char ch = pre[i];
-        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-')
-          safe_pre[j++] = ch;
-      }
-      safe_pre[j] = '\0';
-      if (!safe_pre[0]) snprintf(safe_pre, sizeof safe_pre, "EurekaFlow");
+      st_sanitize_prefix(pre, safe_pre, sizeof safe_pre, "EurekaFlow");
       char dst[256];
       snprintf(dst, sizeof dst, "%s/%s_%s_%04x.png", fc->st->artifact_dir, safe_pre, nd->id, (unsigned)(tag & 0xFFFFu));
       if (fc->api_json && ec_png_inject_comfy_metadata(val->image_path, dst, fc->api_json, NULL) == 0) {
@@ -2155,8 +2357,6 @@ static int studio_dag_cb(
   }
   return 0;
 }
-
-static void st_json_esc(const char *s, char *d, size_t cap);
 
 static int flow_val_artifacts_exist(const ec_node_val_t *v) {
   if (!v) return 0;
@@ -2303,15 +2503,7 @@ extern "C" int ec_studio_upload_media(
     char *out_filename, size_t cap) {
   if (!st || !st->initialized || !bytes || len < 8 || len > 32 * 1024 * 1024) return -1;
   uint32_t crc = ec_crc32_fast(bytes, len);
-  const char *e = "png";
-  if (ext) {
-    if (!strcmp(ext, "jpg") || !strcmp(ext, "jpeg")) e = "jpg";
-    else if (!strcmp(ext, "webp")) e = "webp";
-    else if (!strcmp(ext, "wav"))  e = "wav";
-    else if (!strcmp(ext, "mp3"))  e = "mp3";
-    else if (!strcmp(ext, "flac")) e = "flac";
-    else if (!strcmp(ext, "ogg"))  e = "ogg";
-  }
+  const char *e = st_detect_upload_ext(ext);
   char fname[96], fpath[384];
   snprintf(fname, sizeof fname, "upload_%08x.%s", crc, e);
   snprintf(fpath, sizeof fpath, "%s/%s", st->artifact_dir, fname);
@@ -2344,7 +2536,7 @@ extern "C" int ec_studio_flow_object_info_json(ec_studio_t *st, char *buf, size_
 
   // Build live dropdown arrays for checkpoints & LoRAs from Multi-Drive Storage Vault
   char ckpt_opts[8192], lora_opts[4096];
-  int cp = snprintf(ckpt_opts, sizeof ckpt_opts, "[\"flux2_klein_4b_bf16.safetensors\",\"acestep_v15_turbo_bf16.safetensors\",\"trellis2_ss_flow_1.3b_bf16.safetensors\",\"wan2.2_ti2v_5b_fp16.safetensors\"");
+  int cp = snprintf(ckpt_opts, sizeof ckpt_opts, "[\"z_image_turbo_bf16.safetensors\",\"flux2_klein_4b_bf16.safetensors\",\"flux2_klein_base_4b_bf16.safetensors\",\"acestep_v15_sft_bf16.safetensors\",\"acestep_v15_turbo_bf16.safetensors\",\"trellis2_ss_flow_1.3b_bf16.safetensors\",\"wan2.2_ti2v_5b_fp16.safetensors\"");
   int lp = snprintf(lora_opts, sizeof lora_opts, "[\"None\"");
   pthread_mutex_lock(&st->gpu_mu);
   for (int i = 0; i < st->vault.n_assets; i++) {
@@ -2360,305 +2552,13 @@ extern "C" int ec_studio_flow_object_info_json(ec_studio_t *st, char *buf, size_
   pthread_mutex_unlock(&st->gpu_mu);
   snprintf(ckpt_opts + cp, sizeof(ckpt_opts) - (size_t)cp, "]");
   snprintf(lora_opts + lp, sizeof(lora_opts) - (size_t)lp, "]");
-
-  return snprintf(buf, cap,
-      "{"
-      "\"UNETLoader\":{\"category\":\"loaders\",\"title\":\"Load Diffusion Model\",\"outputs\":[\"MODEL\"],\"inputs\":{\"unet_name\":{\"type\":\"COMBO\",\"options\":%s,\"default\":\"flux2_klein_4b_bf16.safetensors\"}}},"
-      "\"CheckpointLoaderSimple\":{\"category\":\"loaders\",\"title\":\"Load Checkpoint\",\"outputs\":[\"MODEL\",\"CLIP\",\"VAE\"],\"inputs\":{\"ckpt_name\":{\"type\":\"COMBO\",\"options\":%s,\"default\":\"flux2_klein_4b_bf16.safetensors\"}}},"
-      "\"LoraLoader\":{\"category\":\"loaders\",\"title\":\"Load LoRA / QLoRA (BF16/NF4/FP8/DoRA/LoKr)\",\"outputs\":[\"MODEL\",\"CLIP\"],\"inputs\":{\"model\":{\"type\":\"MODEL\"},\"lora_name\":{\"type\":\"COMBO\",\"options\":%s,\"default\":\"None\"},\"strength_model\":{\"type\":\"FLOAT\",\"default\":0.85,\"min\":-2,\"max\":2,\"step\":0.05}}},"
-      "\"QLoRALoader\":{\"category\":\"loaders\",\"title\":\"Load QLoRA / DoRA / LoHa / LoKr\",\"outputs\":[\"MODEL\"],\"inputs\":{\"model\":{\"type\":\"MODEL\"},\"lora_name\":{\"type\":\"COMBO\",\"options\":%s,\"default\":\"None\"},\"strength_model\":{\"type\":\"FLOAT\",\"default\":0.85,\"min\":-2,\"max\":2,\"step\":0.05}}},"
-      "\"LoadImage\":{\"category\":\"loaders\",\"title\":\"Load Image\",\"outputs\":[\"IMAGE\"],\"inputs\":{\"image\":{\"type\":\"IMAGE_UPLOAD\",\"default\":\"\"}}},"
-      "\"LoadAudio\":{\"category\":\"audio\",\"title\":\"Load Audio (WAV/MP3/FLAC)\",\"outputs\":[\"AUDIO\"],\"inputs\":{\"audio\":{\"type\":\"AUDIO_UPLOAD\",\"default\":\"\"}}},"
-      "\"VAEEncode\":{\"category\":\"latent\",\"title\":\"VAE Encode (FLUX.2 Img2Img)\",\"outputs\":[\"LATENT\"],\"inputs\":{\"pixels\":{\"type\":\"IMAGE\"},\"denoise\":{\"type\":\"FLOAT\",\"default\":0.65,\"min\":0.05,\"max\":1.0,\"step\":0.05}}},"
-      "\"ImageInpaintMask\":{\"category\":\"latent\",\"title\":\"Image + Inpaint Mask\",\"outputs\":[\"LATENT\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"mask\":{\"type\":\"IMAGE_UPLOAD\",\"default\":\"\"}}},"
-      "\"WanFirstLastFrameToVideo\":{\"category\":\"video\",\"title\":\"Wan 2.2 First + Last Frame (FLF2V)\",\"outputs\":[\"LATENT\"],\"inputs\":{\"start_image\":{\"type\":\"IMAGE\"},\"end_image\":{\"type\":\"IMAGE\"},\"width\":{\"type\":\"INT\",\"default\":832,\"min\":480,\"max\":1280,\"step\":32},\"height\":{\"type\":\"INT\",\"default\":480,\"min\":480,\"max\":1024,\"step\":32},\"length\":{\"type\":\"INT\",\"default\":17,\"min\":17,\"max\":81,\"step\":4},\"camera_motion\":{\"type\":\"COMBO\",\"options\":[\"auto\",\"orbit\",\"dolly_in\",\"pan_left\",\"pan_right\",\"crane_up\",\"fpv\",\"static\"],\"default\":\"auto\"}}},"
-      "\"TrellisImageTo3D\":{\"category\":\"3d\",\"title\":\"TRELLIS.2 Direct Photo -> 3D\",\"outputs\":[\"MESH3D\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"steps\":{\"type\":\"INT\",\"default\":12,\"min\":4,\"max\":30},\"cfg\":{\"type\":\"FLOAT\",\"default\":7.5,\"min\":1,\"max\":12,\"step\":0.5},\"isolate_fg\":{\"type\":\"BOOL\",\"default\":true},\"seed\":{\"type\":\"INT\",\"default\":101},\"full_model\":{\"type\":\"BOOL\",\"default\":true}}},"
-      "\"AceStepAudioEncode\":{\"category\":\"audio\",\"title\":\"ACE-Step Oobleck VAE Encode (Cover)\",\"outputs\":[\"LATENT\"],\"inputs\":{\"audio\":{\"type\":\"AUDIO\"},\"audio_mode\":{\"type\":\"COMBO\",\"options\":[\"cover\",\"repaint\",\"extend\"],\"default\":\"cover\"},\"denoise\":{\"type\":\"FLOAT\",\"default\":0.65,\"min\":0.1,\"max\":1.0,\"step\":0.05}}},"
-      "\"AceStepRepaint\":{\"category\":\"audio\",\"title\":\"ACE-Step Audio Repaint [t0..t1]\",\"outputs\":[\"LATENT\"],\"inputs\":{\"audio\":{\"type\":\"AUDIO\"},\"start_sec\":{\"type\":\"FLOAT\",\"default\":4.0,\"min\":0,\"max\":115,\"step\":0.5},\"end_sec\":{\"type\":\"FLOAT\",\"default\":8.0,\"min\":0.5,\"max\":120,\"step\":0.5}}},"
-      "\"AceStepExtend\":{\"category\":\"audio\",\"title\":\"ACE-Step Song Extender (up to 120s)\",\"outputs\":[\"LATENT\"],\"inputs\":{\"audio\":{\"type\":\"AUDIO\"},\"target_seconds\":{\"type\":\"FLOAT\",\"default\":45.0,\"min\":8,\"max\":120,\"step\":1}}},"
-      "\"CLIPTextEncode\":{\"category\":\"conditioning\",\"title\":\"CLIP Text Encode (Prompt)\",\"outputs\":[\"CONDITIONING\"],\"inputs\":{\"clip\":{\"type\":\"CLIP\"},\"text\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"Candid editorial portrait in a sunlit Kyoto ceramic workshop, 85mm f/1.4, Kodak Portra 400, photorealistic\"}}},"
-      "\"ConditioningZeroOut\":{\"category\":\"conditioning\",\"title\":\"Conditioning Zero Out\",\"outputs\":[\"CONDITIONING\"],\"inputs\":{\"conditioning\":{\"type\":\"CONDITIONING\"}}},"
-      "\"FluxGuidance\":{\"category\":\"conditioning\",\"title\":\"FLUX Guidance\",\"outputs\":[\"CONDITIONING\"],\"inputs\":{\"conditioning\":{\"type\":\"CONDITIONING\"},\"guidance\":{\"type\":\"FLOAT\",\"default\":3.5,\"min\":1,\"max\":12,\"step\":0.5}}},"
-      "\"TextEncodeAceStepAudio\":{\"category\":\"audio\",\"title\":\"ACE-Step 1.5 Tags + Lyrics\",\"outputs\":[\"CONDITIONING\"],\"inputs\":{\"tags\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"warm upbeat jazz house groove, electric rhodes chords, funky bassline, crisp acoustic percussion\"},\"lyrics\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"\"},\"bpm\":{\"type\":\"INT\",\"default\":124,\"min\":50,\"max\":220}}},"
-      "\"EmptyFlux2LatentImage\":{\"category\":\"latent\",\"title\":\"Empty FLUX.2 Latent\",\"outputs\":[\"LATENT\"],\"inputs\":{\"width\":{\"type\":\"INT\",\"default\":512,\"min\":256,\"max\":1536,\"step\":64},\"height\":{\"type\":\"INT\",\"default\":512,\"min\":256,\"max\":1536,\"step\":64}}},"
-      "\"EmptyLatentImage\":{\"category\":\"latent\",\"title\":\"Empty Latent Image\",\"outputs\":[\"LATENT\"],\"inputs\":{\"width\":{\"type\":\"INT\",\"default\":512,\"min\":256,\"max\":1536,\"step\":64},\"height\":{\"type\":\"INT\",\"default\":512,\"min\":256,\"max\":1536,\"step\":64}}},"
-      "\"EmptyAceStepLatentAudio\":{\"category\":\"audio\",\"title\":\"Empty ACE-Step Latent Audio\",\"outputs\":[\"LATENT\"],\"inputs\":{\"seconds\":{\"type\":\"FLOAT\",\"default\":10,\"min\":2,\"max\":30,\"step\":1}}},"
-      "\"Wan22ImageToVideoLatent\":{\"category\":\"video\",\"title\":\"Wan 2.2 TI2V Latent\",\"outputs\":[\"LATENT\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"width\":{\"type\":\"INT\",\"default\":832,\"min\":480,\"max\":1280,\"step\":32},\"height\":{\"type\":\"INT\",\"default\":480,\"min\":480,\"max\":1024,\"step\":32},\"length\":{\"type\":\"INT\",\"default\":17,\"min\":17,\"max\":81,\"step\":4}}},"
-      "\"KSampler\":{\"category\":\"sampling\",\"title\":\"KSampler (Native CUDA PTX)\",\"outputs\":[\"LATENT\"],\"inputs\":{\"model\":{\"type\":\"MODEL\"},\"positive\":{\"type\":\"CONDITIONING\"},\"negative\":{\"type\":\"CONDITIONING\"},\"latent_image\":{\"type\":\"LATENT\"},\"seed\":{\"type\":\"INT\",\"default\":1042,\"min\":0,\"max\":9999999},\"steps\":{\"type\":\"INT\",\"default\":4,\"min\":1,\"max\":36},\"cfg\":{\"type\":\"FLOAT\",\"default\":3.5,\"min\":1,\"max\":12,\"step\":0.5},\"full_model\":{\"type\":\"BOOL\",\"default\":true}}},"
-      "\"VAEDecode\":{\"category\":\"decoders\",\"title\":\"VAE Decode (Image)\",\"outputs\":[\"IMAGE\"],\"inputs\":{\"samples\":{\"type\":\"LATENT\"},\"vae\":{\"type\":\"VAE\"}}},"
-      "\"VAEDecodeAudio\":{\"category\":\"audio\",\"title\":\"Oobleck 48kHz Audio Decode\",\"outputs\":[\"AUDIO\"],\"inputs\":{\"samples\":{\"type\":\"LATENT\"}}},"
-      "\"ImageColorGrade\":{\"category\":\"image_fx\",\"title\":\"Film Color Grade (Pure C11)\",\"outputs\":[\"IMAGE\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"contrast\":{\"type\":\"FLOAT\",\"default\":1.08,\"min\":0.4,\"max\":2.0,\"step\":0.02},\"warmth\":{\"type\":\"FLOAT\",\"default\":0.15,\"min\":-1,\"max\":1,\"step\":0.05},\"saturation\":{\"type\":\"FLOAT\",\"default\":1.12,\"min\":0,\"max\":2.0,\"step\":0.05},\"vignette\":{\"type\":\"FLOAT\",\"default\":0.25,\"min\":0,\"max\":1,\"step\":0.05},\"sharpen\":{\"type\":\"FLOAT\",\"default\":0.30,\"min\":0,\"max\":1.5,\"step\":0.05}}},"
-      "\"ImageGrayscale\":{\"category\":\"image_fx\",\"title\":\"Monochrome B&W Film\",\"outputs\":[\"IMAGE\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"contrast\":{\"type\":\"FLOAT\",\"default\":1.18,\"min\":0.5,\"max\":2.0,\"step\":0.02}}},"
-      "\"ImageInvert\":{\"category\":\"image_fx\",\"title\":\"Invert Image\",\"outputs\":[\"IMAGE\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"}}},"
-      "\"TRELLIS2ImageTo3D\":{\"category\":\"3d\",\"title\":\"TRELLIS.2 1.3B (Image/Text -> 3D)\",\"outputs\":[\"MESH3D\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"prompt\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"sculptural matte-white porcelain teapot with curved spout and warm bamboo handle\"},\"seed\":{\"type\":\"INT\",\"default\":777,\"min\":0,\"max\":9999999},\"full_model\":{\"type\":\"BOOL\",\"default\":true}}},"
-      "\"ACEStepMusic\":{\"category\":\"audio\",\"title\":\"ACE-Step 1.5 Direct Music\",\"outputs\":[\"AUDIO\"],\"inputs\":{\"prompt\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"warm jazz house groove, rhodes chords, funky bass\"},\"bpm\":{\"type\":\"INT\",\"default\":124,\"min\":50,\"max\":220},\"duration_sec\":{\"type\":\"FLOAT\",\"default\":10,\"min\":2,\"max\":30},\"seed\":{\"type\":\"INT\",\"default\":4242},\"full_model\":{\"type\":\"BOOL\",\"default\":true}}},"
-      "\"Wan22VideoGen\":{\"category\":\"video\",\"title\":\"Wan 2.2 TI2V-5B Cinema Video\",\"outputs\":[\"VIDEO\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"audio\":{\"type\":\"AUDIO\"},\"prompt\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"Aerial drone footage along black basalt sea cliffs in Iceland at golden sunset, 35mm film\"},\"width\":{\"type\":\"INT\",\"default\":832},\"height\":{\"type\":\"INT\",\"default\":480},\"frames\":{\"type\":\"INT\",\"default\":17},\"steps\":{\"type\":\"INT\",\"default\":20},\"seed\":{\"type\":\"INT\",\"default\":42},\"with_audio\":{\"type\":\"BOOL\",\"default\":true},\"full_model\":{\"type\":\"BOOL\",\"default\":true}}},"
-      "\"SaveImage\":{\"category\":\"output\",\"title\":\"Save Image (+Embed ComfyUI PNG)\",\"outputs\":[],\"inputs\":{\"images\":{\"type\":\"IMAGE\"},\"filename_prefix\":{\"type\":\"STRING\",\"default\":\"EurekaFlow\"}}},"
-      "\"SaveAudio\":{\"category\":\"output\",\"title\":\"Save 48kHz Audio + Stems\",\"outputs\":[],\"inputs\":{\"audio\":{\"type\":\"AUDIO\"}}},"
-      "\"Save3D\":{\"category\":\"output\",\"title\":\"Save 3D GLB + 3DGS PLY\",\"outputs\":[],\"inputs\":{\"mesh\":{\"type\":\"MESH3D\"}}},"
-      "\"SaveVideo\":{\"category\":\"output\",\"title\":\"Save NVENC H.264 MP4\",\"outputs\":[],\"inputs\":{\"video\":{\"type\":\"VIDEO\"}}},"
-      "\"EurekaImageGen\":{\"category\":\"sampling\",\"title\":\"Eureka Photoreal Image\",\"outputs\":[\"IMAGE\"],\"inputs\":{\"prompt\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"Brutalist concrete architectural pavilion at dawn\"},\"seed\":{\"type\":\"INT\",\"default\":2026},\"width\":{\"type\":\"INT\",\"default\":512},\"height\":{\"type\":\"INT\",\"default\":512},\"full_model\":{\"type\":\"BOOL\",\"default\":false}}},"
-      "\"Eureka3DGen\":{\"category\":\"3d\",\"title\":\"Eureka 3D O-Voxel / TRELLIS.2\",\"outputs\":[\"MESH3D\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"prompt\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"Sculptural architectural artifact\"},\"seed\":{\"type\":\"INT\",\"default\":2026},\"full_model\":{\"type\":\"BOOL\",\"default\":false}}},"
-      "\"EurekaMusicGen\":{\"category\":\"audio\",\"title\":\"Eureka 4-Stem Music\",\"outputs\":[\"AUDIO\"],\"inputs\":{\"prompt\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"Nordic ambient analog synth soundtrack\"},\"seed\":{\"type\":\"INT\",\"default\":2026},\"bpm\":{\"type\":\"INT\",\"default\":118},\"duration_sec\":{\"type\":\"FLOAT\",\"default\":2},\"full_model\":{\"type\":\"BOOL\",\"default\":false}}},"
-      "\"EurekaVideoGen\":{\"category\":\"video\",\"title\":\"Eureka NVENC Cinema Video\",\"outputs\":[\"VIDEO\"],\"inputs\":{\"image\":{\"type\":\"IMAGE\"},\"audio\":{\"type\":\"AUDIO\"},\"prompt\":{\"type\":\"STRING\",\"multiline\":true,\"default\":\"Architectural dawn timelapse\"},\"seed\":{\"type\":\"INT\",\"default\":2026},\"width\":{\"type\":\"INT\",\"default\":320},\"height\":{\"type\":\"INT\",\"default\":180},\"frames\":{\"type\":\"INT\",\"default\":16},\"full_model\":{\"type\":\"BOOL\",\"default\":false}}}"
-      "}",
-      ckpt_opts, ckpt_opts, lora_opts, lora_opts);
+  return st_format_flow_object_info_json(ckpt_opts, lora_opts, buf, cap);
 }
 
 // 24 Pre-Seeded Ready-to-Run Multi-Modal ComfyUI Workflow Templates (6 per modality!)
 extern "C" int ec_studio_flow_templates_json(ec_studio_t *st, char *buf, size_t cap) {
   (void)st;
-  return snprintf(buf, cap, "%s",
-      "{\"templates\":["
-      // ==================== PHOTOREAL IMAGE (6) ====================
-      "{\"id\":\"flux2-photoreal-grade\",\"name\":\"FLUX.2-klein-4B + LoRA + Film Color Grade\",\"modality\":\"image\","
-      "\"desc\":\"Full native ComfyUI photoreal pipeline with hot-fused LoRA/QLoRA, pure-C11 Film Color Grade (instant Merkle cache hits!), and PNG tEXt workflow embedding.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[310,40],\"3\":[40,210],\"4\":[310,270],\"5\":[610,110],\"6\":[900,110],\"7\":[1150,90],\"8\":[1440,110]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"flux2_klein_4b_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"LoraLoader\",\"inputs\":{\"model\":[\"1\",0],\"lora_name\":\"None\",\"strength_model\":0.85}},"
-      "\"3\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Candid editorial portrait of a ceramic artist in a sunlit Kyoto workshop, natural window sidelight, 85mm f/1.4, Kodak Portra 400, photorealistic\"}},"
-      "\"4\":{\"class_type\":\"EmptyFlux2LatentImage\",\"inputs\":{\"width\":768,\"height\":1024}},"
-      "\"5\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"2\",0],\"positive\":[\"3\",0],\"latent_image\":[\"4\",0],\"seed\":1042,\"steps\":4,\"cfg\":1.0,\"full_model\":true}},"
-      "\"6\":{\"class_type\":\"VAEDecode\",\"inputs\":{\"samples\":[\"5\",0]}},"
-      "\"7\":{\"class_type\":\"ImageColorGrade\",\"inputs\":{\"image\":[\"6\",0],\"contrast\":1.08,\"warmth\":0.12,\"saturation\":1.10,\"vignette\":0.20,\"sharpen\":0.25}},"
-      "\"8\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"7\",0],\"filename_prefix\":\"Flux2Studio\"}}"
-      "}},"
-      "{\"id\":\"flux2-img2img-restyle\",\"name\":\"FLUX.2 Photo-to-Photo Img2Img Restyle\",\"modality\":\"image\","
-      "\"desc\":\"Load any photograph, encode through native AutoencoderKLFlux2 VAE Encoder, and re-render style & lighting with adjustable denoise strength.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[340,210],\"4\":[340,40],\"5\":[660,110],\"6\":[950,110],\"7\":[1210,110]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"flux2_klein_4b_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":\"\"}},"
-      "\"3\":{\"class_type\":\"VAEEncode\",\"inputs\":{\"pixels\":[\"2\",0],\"denoise\":0.65}},"
-      "\"4\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Transformed into golden-hour 35mm Leica cinema still with warm sun flare and Kodak Portra 400 grain, photorealistic\"}},"
-      "\"5\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"4\",0],\"latent_image\":[\"3\",0],\"seed\":2042,\"steps\":6,\"cfg\":1.0,\"denoise\":0.65,\"full_model\":true}},"
-      "\"6\":{\"class_type\":\"VAEDecode\",\"inputs\":{\"samples\":[\"5\",0]}},"
-      "\"7\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"6\",0],\"filename_prefix\":\"Flux2Img2Img\"}}"
-      "}},"
-      "{\"id\":\"flux2-masked-inpaint\",\"name\":\"FLUX.2 Precision Masked Inpainting\",\"modality\":\"image\","
-      "\"desc\":\"Paint a mask region over any photo and selectively repaint only the masked area via exact flow-matching latent projection.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[340,210],\"4\":[340,40],\"5\":[660,110],\"6\":[960,110]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"flux2_klein_4b_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":\"\"}},"
-      "\"3\":{\"class_type\":\"ImageInpaintMask\",\"inputs\":{\"image\":[\"2\",0],\"mask\":\"\"}},"
-      "\"4\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Replace masked region seamlessly with weathered handmade stoneware vase holding wild eucalyptus branches, matching ambient lighting\"}},"
-      "\"5\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"4\",0],\"latent_image\":[\"3\",0],\"seed\":3033,\"steps\":6,\"cfg\":1.0,\"denoise\":0.92,\"full_model\":true}},"
-      "\"6\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"5\",0],\"filename_prefix\":\"Flux2Inpaint\"}}"
-      "}},"
-      "{\"id\":\"flux2-2x-tile-upscale\",\"name\":\"FLUX.2 2x Latent Detail Tile Upscaler\",\"modality\":\"image\","
-      "\"desc\":\"Generates or loads a base frame and runs overlapping 2x tiled VAE-encode + flow-detail refinement for razor-sharp 1536px+ editorial prints.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[340,120],\"4\":[650,120],\"5\":[960,120],\"6\":[1240,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"flux2_klein_4b_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Commercial macro photograph of a brushed titanium mechanical chronograph on dark wet slate, strip softbox lighting, Canon R5 100mm macro\"}},"
-      "\"3\":{\"class_type\":\"EmptyFlux2LatentImage\",\"inputs\":{\"width\":512,\"height\":512}},"
-      "\"4\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"seed\":777,\"steps\":4,\"tile_upscale\":true,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"ImageColorGrade\",\"inputs\":{\"image\":[\"4\",0],\"contrast\":1.05,\"sharpen\":0.30}},"
-      "\"6\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"5\",0],\"filename_prefix\":\"Flux2Upscale2x\"}}"
-      "}},"
-      "{\"id\":\"flux2-monochrome-darkroom\",\"name\":\"Leica Monochrom Silver Gelatin Darkroom\",\"modality\":\"image\","
-      "\"desc\":\"High-contrast documentary street photography pipeline with native C11 monochrome silver-gelatin darkroom finishing.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[340,240],\"4\":[640,120],\"5\":[940,120],\"6\":[1220,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"flux2_klein_4b_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Street documentary photograph of a jazz saxophonist under a rainy Paris cafe awning at twilight, Leica M11 50mm Summilux f/1.4, Ilford HP5 film grain\"}},"
-      "\"3\":{\"class_type\":\"EmptyFlux2LatentImage\",\"inputs\":{\"width\":1024,\"height\":768}},"
-      "\"4\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"seed\":314,\"steps\":4,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"ImageGrayscale\",\"inputs\":{\"image\":[\"4\",0],\"contrast\":1.22}},"
-      "\"6\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"5\",0],\"filename_prefix\":\"LeicaMono\"}}"
-      "}},"
-      "{\"id\":\"flux2-qlora-style-stack\",\"name\":\"FLUX.2 Multi-LoRA / QLoRA NF4 Style Stack\",\"modality\":\"image\","
-      "\"desc\":\"Hot-fuses chained LoRA / QLoRA NF4 / DoRA / LoKr adapters on GPU into BF16 DiT weights with zero Python or PEFT overhead.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[310,40],\"3\":[40,210],\"4\":[310,270],\"5\":[610,110],\"6\":[910,110]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"flux2_klein_4b_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"QLoRALoader\",\"inputs\":{\"model\":[\"1\",0],\"lora_name\":\"None\",\"strength_model\":0.85}},"
-      "\"3\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Anamorphic 65mm film still of a lone astronaut walking across an obsidian volcanic plain under two crescent moons, ARRI Alexa 65\"}},"
-      "\"4\":{\"class_type\":\"EmptyFlux2LatentImage\",\"inputs\":{\"width\":1024,\"height\":576}},"
-      "\"5\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"2\",0],\"positive\":[\"3\",0],\"latent_image\":[\"4\",0],\"seed\":2049,\"steps\":4,\"full_model\":true}},"
-      "\"6\":{\"class_type\":\"SaveImage\",\"inputs\":{\"images\":[\"5\",0],\"filename_prefix\":\"Flux2QLoRA\"}}"
-      "}},"
-      // ==================== CINEMA VIDEO (6) ====================
-      "{\"id\":\"wan22-cinema-av\",\"name\":\"Wan 2.2 TI2V-5B Cinema Video + Synced Audio\",\"modality\":\"video\","
-      "\"desc\":\"30-block 3D RoPE Wan 2.2 TI2V-5B with isolated positive/negative prompts, 832x480x17f latent, and hardware NVENC H.264 + 48 kHz AAC mux.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,190],\"3\":[40,390],\"4\":[370,320],\"5\":[680,140],\"6\":[990,140]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"wan2.2_ti2v_5b_fp16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Aerial drone footage flying slowly along dramatic black volcanic basalt sea cliffs in Iceland at golden sunset, turquoise ocean waves, cinematic 35mm film\"}},"
-      "\"3\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"blurry, static, overexposed, distorted, watermark, low quality\"}},"
-      "\"4\":{\"class_type\":\"Wan22ImageToVideoLatent\",\"inputs\":{\"width\":832,\"height\":480,\"length\":17}},"
-      "\"5\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"2\",0],\"negative\":[\"3\",0],\"latent_image\":[\"4\",0],\"seed\":42,\"steps\":20,\"cfg\":5.0,\"full_model\":true}},"
-      "\"6\":{\"class_type\":\"SaveVideo\",\"inputs\":{\"video\":[\"5\",0]}}"
-      "}},"
-      "{\"id\":\"wan22-start-frame-i2v\",\"name\":\"Wan 2.2 Start-Frame Image-to-Video (I2V)\",\"modality\":\"video\","
-      "\"desc\":\"Animate any uploaded photo or FLUX.2 hero still by encoding Frame 0 via native Causal 3D VAE and anchoring the opening frame cleanly.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[340,210],\"4\":[340,40],\"5\":[680,120],\"6\":[990,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"wan2.2_ti2v_5b_fp16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":\"\"}},"
-      "\"3\":{\"class_type\":\"Wan22ImageToVideoLatent\",\"inputs\":{\"image\":[\"2\",0],\"width\":832,\"height\":480,\"length\":17,\"camera_motion\":\"dolly_in\"}},"
-      "\"4\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Gentle atmospheric motion, soft breeze and shifting natural cinema light, smooth camera dolly-in, 35mm film\"}},"
-      "\"5\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"4\",0],\"latent_image\":[\"3\",0],\"seed\":808,\"steps\":20,\"cfg\":5.0,\"full_model\":true}},"
-      "\"6\":{\"class_type\":\"SaveVideo\",\"inputs\":{\"video\":[\"5\",0]}}"
-      "}},"
-      "{\"id\":\"wan22-first-last-frame\",\"name\":\"Wan 2.2 First + Last Frame Keyframe Bridge (FLF2V)\",\"modality\":\"video\","
-      "\"desc\":\"Pin BOTH Start Frame and End Frame in Wan 2.2 Causal 3D latent space to synthesize seamless transitions, camera orbits, or morph shots.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,190],\"3\":[40,360],\"4\":[360,240],\"5\":[690,140],\"6\":[1000,140]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"wan2.2_ti2v_5b_fp16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":\"\"}},"
-      "\"3\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":\"\"}},"
-      "\"4\":{\"class_type\":\"WanFirstLastFrameToVideo\",\"inputs\":{\"start_image\":[\"2\",0],\"end_image\":[\"3\",0],\"width\":832,\"height\":480,\"length\":17,\"camera_motion\":\"orbit\"}},"
-      "\"5\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"latent_image\":[\"4\",0],\"prompt\":\"Seamless continuous camera glide transitioning fluidly from start frame to closing frame, 35mm cinema\",\"seed\":515,\"steps\":20,\"cfg\":5.0,\"full_model\":true}},"
-      "\"6\":{\"class_type\":\"SaveVideo\",\"inputs\":{\"video\":[\"5\",0]}}"
-      "}},"
-      "{\"id\":\"wan22-seamless-loop\",\"name\":\"Wan 2.2 Seamless Infinite Loop (Cinemagraph)\",\"modality\":\"video\","
-      "\"desc\":\"Locks Start Frame == End Frame on a 1:1 canvas for hypnotic infinitely-looping ambient backdrops and product cinemagraphs.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[350,150],\"4\":[670,120],\"5\":[980,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"wan2.2_ti2v_5b_fp16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":\"\"}},"
-      "\"3\":{\"class_type\":\"WanFirstLastFrameToVideo\",\"inputs\":{\"start_image\":[\"2\",0],\"end_image\":[\"2\",0],\"width\":640,\"height\":640,\"length\":17,\"camera_motion\":\"static\"}},"
-      "\"4\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"latent_image\":[\"3\",0],\"prompt\":\"Hypnotic seamless loop, gentle ambient light shimmer and curling steam, locked tripod camera\",\"seed\":108,\"steps\":18,\"cfg\":5.0,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"SaveVideo\",\"inputs\":{\"video\":[\"4\",0]}}"
-      "}},"
-      "{\"id\":\"wan22-vertical-9x16\",\"name\":\"Wan 2.2 Vertical 9:16 Social Reel (480x832)\",\"modality\":\"video\","
-      "\"desc\":\"Native vertical 480x832 portrait cinema pipeline with synced ACE-Step 1.5 soundtrack for Reels, Shorts, and fashion stories.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[350,240],\"4\":[670,120],\"5\":[980,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"wan2.2_ti2v_5b_fp16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Vertical 9:16 editorial fashion film of silk trench coat billowing on a sunlit Milan rooftop, slow tracking shot, 35mm cinema\"}},"
-      "\"3\":{\"class_type\":\"Wan22ImageToVideoLatent\",\"inputs\":{\"width\":480,\"height\":832,\"length\":17,\"camera_motion\":\"orbit\"}},"
-      "\"4\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"seed\":916,\"steps\":20,\"cfg\":5.0,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"SaveVideo\",\"inputs\":{\"video\":[\"4\",0]}}"
-      "}},"
-      "{\"id\":\"flux2-to-wan22-hero\",\"name\":\"FLUX.2 Concept Still -> Wan 2.2 I2V Cinema Shot\",\"modality\":\"video\","
-      "\"desc\":\"Two-model director chain: synthesize a crisp FLUX.2 hero still first, then animate it live through Wan 2.2 Causal 3D VAE I2V.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[350,120],\"4\":[660,120],\"5\":[980,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"flux2_klein_4b_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"Rain-beaded vintage bronze astrolabe glowing softly by warm candlelight inside a wood-paneled observatory, 35mm cinema\"}},"
-      "\"3\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"2\",0],\"width\":832,\"height\":480,\"seed\":303,\"steps\":4,\"full_model\":true}},"
-      "\"4\":{\"class_type\":\"Wan22VideoGen\",\"inputs\":{\"image\":[\"3\",0],\"prompt\":\"Slow orbital camera dolly around glowing bronze astrolabe, flickering candlelight reflections\",\"width\":832,\"height\":480,\"frames\":17,\"steps\":18,\"seed\":303,\"with_audio\":true,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"SaveVideo\",\"inputs\":{\"video\":[\"4\",0]}}"
-      "}},"
-      // ==================== 3D ASSETS (6) ====================
-      "{\"id\":\"trellis2-hero-3d\",\"name\":\"FLUX.2 Hero -> TRELLIS.2 1.3B 3D GLB + PLY\",\"modality\":\"3d\","
-      "\"desc\":\"Two-stage multimodal graph: FLUX.2 generates a studio concept image, then TRELLIS.2 lifts it to a watertight GLB 2.0 + 3DGS PLY.\","
-      "\"positions\":{\"1\":[40,60],\"2\":[40,230],\"3\":[360,120],\"4\":[660,120],\"5\":[960,100],\"6\":[1280,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"UNETLoader\",\"inputs\":{\"unet_name\":\"flux2_klein_4b_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"CLIPTextEncode\",\"inputs\":{\"text\":\"sculptural matte-white porcelain teapot with curved spout and warm bamboo handle\"}},"
-      "\"3\":{\"class_type\":\"EmptyFlux2LatentImage\",\"inputs\":{\"width\":512,\"height\":512}},"
-      "\"4\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"seed\":777,\"steps\":4,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"TRELLIS2ImageTo3D\",\"inputs\":{\"image\":[\"4\",0],\"prompt\":\"sculptural matte-white porcelain teapot with curved spout and warm bamboo handle\",\"seed\":777,\"full_model\":true}},"
-      "\"6\":{\"class_type\":\"Save3D\",\"inputs\":{\"mesh\":[\"5\",0]}}"
-      "}},"
-      "{\"id\":\"trellis2-direct-photo\",\"name\":\"Direct Photo-to-3D Upload (Skip FLUX.2!)\",\"modality\":\"3d\","
-      "\"desc\":\"Upload any product photo directly into DINOv3-ViT-L/16 + TRELLIS.2 1.3B with automatic studio backdrop isolation -> watertight GLB 2.0 + 3DGS PLY.\","
-      "\"positions\":{\"1\":[40,120],\"2\":[380,120],\"3\":[740,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"LoadImage\",\"inputs\":{\"image\":\"\"}},"
-      "\"2\":{\"class_type\":\"TrellisImageTo3D\",\"inputs\":{\"image\":[\"1\",0],\"steps\":12,\"cfg\":7.5,\"isolate_fg\":true,\"seed\":101,\"full_model\":true}},"
-      "\"3\":{\"class_type\":\"Save3D\",\"inputs\":{\"mesh\":[\"2\",0]}}"
-      "}},"
-      "{\"id\":\"trellis2-game-prop-cad\",\"name\":\"Hard-Surface Sci-Fi Game Prop (GLB + PLY)\",\"modality\":\"3d\","
-      "\"desc\":\"Clean symmetric hard-surface prop generation tuned for Unity, Unreal Engine 5, and Blender PBR asset pipelines.\","
-      "\"positions\":{\"1\":[40,120],\"2\":[420,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"TRELLIS2ImageTo3D\",\"inputs\":{\"prompt\":\"hard-surface orbital pilot helmet in weathered titanium and dark amber visor glass, studio product render\",\"seed\":2099,\"steps\":14,\"full_model\":true}},"
-      "\"2\":{\"class_type\":\"Save3D\",\"inputs\":{\"mesh\":[\"1\",0]}}"
-      "}},"
-      "{\"id\":\"trellis2-archviz-furniture\",\"name\":\"ArchViz Mid-Century Furniture 3D Asset\",\"modality\":\"3d\","
-      "\"desc\":\"Architectural visualization furniture generator exporting clean glTF 2.0 meshes with auto-sampled PBR base albedo.\","
-      "\"positions\":{\"1\":[40,120],\"2\":[420,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"TRELLIS2ImageTo3D\",\"inputs\":{\"prompt\":\"Danish mid-century sculpted walnut lounge chair with saddle tan leather cushion, neutral studio turntable\",\"seed\":1958,\"steps\":12,\"full_model\":true}},"
-      "\"2\":{\"class_type\":\"Save3D\",\"inputs\":{\"mesh\":[\"1\",0]}}"
-      "}},"
-      "{\"id\":\"trellis2-fast-ovoxel-draft\",\"name\":\"Fast O-Voxel 3D Concept Draft (< 150ms)\",\"modality\":\"3d\","
-      "\"desc\":\"Ultra-fast GPU sparse O-Voxel hash-grid + Surface Nets draft for instant silhouette ideation before committing to full 1.3B flow.\","
-      "\"positions\":{\"1\":[40,120],\"2\":[420,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"Eureka3DGen\",\"inputs\":{\"prompt\":\"Brutalist concrete architectural sculpture\",\"seed\":2026,\"full_model\":false}},"
-      "\"2\":{\"class_type\":\"Save3D\",\"inputs\":{\"mesh\":[\"1\",0]}}"
-      "}},"
-      "{\"id\":\"director-4-modality\",\"name\":\"4-Modality Director Master Graph (Image+3D+Music+MP4)\",\"modality\":\"3d\","
-      "\"desc\":\"All 4 creative modalities linked in one compiled Merkle-cached DAG — tweak any downstream node and upstream nodes hit cache in 0 ms.\","
-      "\"positions\":{\"1\":[40,150],\"2\":[360,30],\"3\":[360,270],\"4\":[690,150],\"5\":[980,30],\"6\":[980,270]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"EurekaImageGen\",\"inputs\":{\"prompt\":\"Brutalist concrete architectural pavilion over misty Norwegian fjord at dawn\",\"seed\":2026,\"width\":256,\"height\":256,\"full_model\":false}},"
-      "\"2\":{\"class_type\":\"Eureka3DGen\",\"inputs\":{\"image\":[\"1\",0],\"prompt\":\"Brutalist fjord pavilion sculpture\",\"seed\":2026,\"full_model\":false}},"
-      "\"3\":{\"class_type\":\"EurekaMusicGen\",\"inputs\":{\"prompt\":\"Nordic ambient analog synth soundtrack\",\"seed\":2026,\"bpm\":118,\"duration_sec\":2.0,\"full_model\":false}},"
-      "\"4\":{\"class_type\":\"EurekaVideoGen\",\"inputs\":{\"image\":[\"1\",0],\"audio\":[\"3\",0],\"prompt\":\"Brutalist fjord pavilion dawn timelapse\",\"seed\":2026,\"width\":320,\"height\":180,\"frames\":16,\"full_model\":false}},"
-      "\"5\":{\"class_type\":\"Save3D\",\"inputs\":{\"mesh\":[\"2\",0]}},"
-      "\"6\":{\"class_type\":\"SaveVideo\",\"inputs\":{\"video\":[\"4\",0]}}"
-      "}},"
-      // ==================== MUSIC & AUDIO (6) ====================
-      "{\"id\":\"acestep-15-8stem-band\",\"name\":\"ACE-Step 1.5 Turbo — 8-Stem Full Band Master\",\"modality\":\"music\","
-      "\"desc\":\"24L GQA Sliding-Window DiT + Oobleck 48 kHz stereo decoder exporting 8 complementary stems (Drums, Bass, Vocals, Guitar, Piano, Synth, Strings, FX).\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[360,310],\"4\":[660,120],\"5\":[950,120],\"6\":[1210,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"CheckpointLoaderSimple\",\"inputs\":{\"ckpt_name\":\"acestep_v15_turbo_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"TextEncodeAceStepAudio\",\"inputs\":{\"tags\":\"warm upbeat jazz house groove, electric rhodes chords, funky bassline, crisp acoustic percussion, studio mix\",\"lyrics\":\"\",\"bpm\":124,\"key_scale\":\"D minor\",\"stem_mode\":8}},"
-      "\"3\":{\"class_type\":\"EmptyAceStepLatentAudio\",\"inputs\":{\"seconds\":15}},"
-      "\"4\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"seed\":4242,\"steps\":8,\"cfg\":1.0,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"VAEDecodeAudio\",\"inputs\":{\"samples\":[\"4\",0]}},"
-      "\"6\":{\"class_type\":\"SaveAudio\",\"inputs\":{\"audio\":[\"5\",0]}}"
-      "}},"
-      "{\"id\":\"acestep-15-vocal-2stem\",\"name\":\"ACE-Step 1.5 Vocal Song — 2-Stem (Vocals + Inst)\",\"modality\":\"music\","
-      "\"desc\":\"Structured lyric-to-song pipeline with [Verse]/[Chorus] tags and clean 2-stem Vocals + Instrumental separation.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[360,310],\"4\":[660,120],\"5\":[950,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"CheckpointLoaderSimple\",\"inputs\":{\"ckpt_name\":\"acestep_v15_turbo_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"TextEncodeAceStepAudio\",\"inputs\":{\"tags\":\"shimmering indie dream-pop anthem, airy female vocals, jangly electric guitar, warm analog synths\",\"lyrics\":\"[Verse 1]\\nNeon rain on window glass tonight\\nChasing echoes in the city light\\n[Chorus]\\nHold the skyline till the morning comes\",\"bpm\":118,\"key_scale\":\"A major\",\"vocal_mode\":\"female\",\"stem_mode\":2}},"
-      "\"3\":{\"class_type\":\"EmptyAceStepLatentAudio\",\"inputs\":{\"seconds\":20}},"
-      "\"4\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"1\",0],\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"seed\":404,\"steps\":8,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"SaveAudio\",\"inputs\":{\"audio\":[\"4\",0]}}"
-      "}},"
-      "{\"id\":\"acestep-15-audio-cover\",\"name\":\"ACE-Step 1.5 Audio-to-Audio Cover / Remix\",\"modality\":\"music\","
-      "\"desc\":\"Upload a reference WAV/MP3 loop, encode via native Oobleck 1D Audio VAE, and transform genre & instrumentation while keeping melody & groove.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[350,210],\"4\":[680,120],\"5\":[980,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"LoadAudio\",\"inputs\":{\"audio\":\"\"}},"
-      "\"2\":{\"class_type\":\"TextEncodeAceStepAudio\",\"inputs\":{\"tags\":\"lush orchestral jazz arrangement with warm Fender Rhodes, brushed snare, upright bass, vinyl warmth\",\"bpm\":112,\"stem_mode\":8}},"
-      "\"3\":{\"class_type\":\"AceStepAudioEncode\",\"inputs\":{\"audio\":[\"1\",0],\"audio_mode\":\"cover\",\"denoise\":0.65}},"
-      "\"4\":{\"class_type\":\"ACEStepMusic\",\"inputs\":{\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"duration_sec\":15,\"seed\":505,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"SaveAudio\",\"inputs\":{\"audio\":[\"4\",0]}}"
-      "}},"
-      "{\"id\":\"acestep-15-repaint-section\",\"name\":\"ACE-Step 1.5 Precision Audio Repaint [t0..t1]\",\"modality\":\"music\","
-      "\"desc\":\"Keep intro and outro 100% locked while repainting a target time window (e.g. 4s–8s) using native ACE-Step ctx_d mask conditioning.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[360,140],\"4\":[690,140],\"5\":[980,140]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"LoadAudio\",\"inputs\":{\"audio\":\"\"}},"
-      "\"2\":{\"class_type\":\"TextEncodeAceStepAudio\",\"inputs\":{\"tags\":\"explosive synth lead solo with crisp drum fill transition\",\"bpm\":124,\"stem_mode\":4}},"
-      "\"3\":{\"class_type\":\"AceStepRepaint\",\"inputs\":{\"audio\":[\"1\",0],\"start_sec\":4.0,\"end_sec\":8.0}},"
-      "\"4\":{\"class_type\":\"ACEStepMusic\",\"inputs\":{\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"duration_sec\":12,\"seed\":606,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"SaveAudio\",\"inputs\":{\"audio\":[\"4\",0]}}"
-      "}},"
-      "{\"id\":\"acestep-15-extend-track\",\"name\":\"ACE-Step 1.5 Long-Form Song Extender (up to 120s)\",\"modality\":\"music\","
-      "\"desc\":\"Lock an existing 10s–30s clip in context latents and seamlessly compose a continuous chorus, bridge, and outro up to 2 minutes.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[40,210],\"3\":[360,140],\"4\":[690,140],\"5\":[980,140]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"LoadAudio\",\"inputs\":{\"audio\":\"\"}},"
-      "\"2\":{\"class_type\":\"TextEncodeAceStepAudio\",\"inputs\":{\"tags\":\"evolving build into soaring euphoric chorus and warm fadeout outro\",\"bpm\":124,\"stem_mode\":8}},"
-      "\"3\":{\"class_type\":\"AceStepExtend\",\"inputs\":{\"audio\":[\"1\",0],\"target_seconds\":45.0}},"
-      "\"4\":{\"class_type\":\"ACEStepMusic\",\"inputs\":{\"positive\":[\"2\",0],\"latent_image\":[\"3\",0],\"duration_sec\":45,\"seed\":707,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"SaveAudio\",\"inputs\":{\"audio\":[\"4\",0]}}"
-      "}},"
-      "{\"id\":\"acestep-15-lokr-master\",\"name\":\"ACE-Step 1.5 + LoKr Mastering Adapter (Full Mix)\",\"modality\":\"music\","
-      "\"desc\":\"Clean full-mix 48 kHz studio track with hot-fused Kronecker LoKr / QLoRA adapter support and zero stem split overhead.\","
-      "\"positions\":{\"1\":[40,40],\"2\":[310,40],\"3\":[40,210],\"4\":[620,120],\"5\":[940,120]},"
-      "\"workflow\":{"
-      "\"1\":{\"class_type\":\"CheckpointLoaderSimple\",\"inputs\":{\"ckpt_name\":\"acestep_v15_turbo_bf16.safetensors\"}},"
-      "\"2\":{\"class_type\":\"QLoRALoader\",\"inputs\":{\"model\":[\"1\",0],\"lora_name\":\"None\",\"strength_model\":0.85}},"
-      "\"3\":{\"class_type\":\"TextEncodeAceStepAudio\",\"inputs\":{\"tags\":\"cinematic Hans Zimmer orchestral trailer, deep resonant cellos, French horns, taiko drums, soaring piano\",\"bpm\":96,\"key_scale\":\"G minor\",\"stem_mode\":0}},"
-      "\"4\":{\"class_type\":\"KSampler\",\"inputs\":{\"model\":[\"2\",0],\"positive\":[\"3\",0],\"duration_sec\":20,\"seed\":609,\"steps\":8,\"full_model\":true}},"
-      "\"5\":{\"class_type\":\"SaveAudio\",\"inputs\":{\"audio\":[\"4\",0]}}"
-      "}}"
-      "]}");
+  return st_format_flow_templates_json(buf, cap);
 }
 
 // ===========================================================================
@@ -2768,34 +2668,33 @@ extern "C" int ec_studio_loras_json(ec_studio_t *st, char *buf, size_t cap) {
   return n;
 }
 
-static int is_compatible_flux2_klein4b_ckpt(const char *path) {
-  if (!path || !path[0]) return 0;
-  ec_safetensors_t st;
-  char err[128] = {0};
-  if (ec_st_open(&st, path, err, sizeof err) != 0) return 0;
-  const ec_st_entry_t *qkv = ec_st_find(&st, "double_blocks.0.img_attn.qkv.weight");
-  const ec_st_entry_t *s19 = ec_st_find(&st, "single_blocks.19.linear1.weight");
-  int ok = (qkv && s19 && qkv->rank == 2 && qkv->shape[0] == 9216 && qkv->shape[1] == 3072 &&
-            s19->rank == 2 && s19->shape[0] == 27648 && s19->shape[1] == 3072 &&
-            (qkv->dtype == EC_DTYPE_BF16 || qkv->dtype == EC_DTYPE_F16 || qkv->dtype == EC_DTYPE_F32)) ? 1 : 0;
-  ec_st_close(&st);
-  return ok;
-}
-
 extern "C" int ec_studio_checkpoints_json(ec_studio_t *st, char *buf, size_t cap) {
   if (!st || !st->initialized || !buf) return -1;
   pthread_mutex_lock(&st->gpu_mu);
   int n = snprintf(buf, cap, "{\"checkpoints\":[");
   int cnt = 0;
-  for (int i = 0; i < st->vault.n_assets && (size_t)n < cap - 320; i++) {
+  char seen_ids[64][128];
+  int n_seen = 0;
+  for (int i = 0; i < st->vault.n_assets && (size_t)n < cap - 420; i++) {
     const ec_storage_asset_t *a = &st->vault.assets[i];
     if (a->kind != EC_ASSET_CHECKPOINT) continue;
-    if (!is_compatible_flux2_klein4b_ckpt(a->path)) continue;
+    int dup = 0;
+    for (int j = 0; j < n_seen; j++) {
+      if (!strcmp(seen_ids[j], a->id)) { dup = 1; break; }
+    }
+    if (dup) continue;
+    const char *fam = "", *mod = "", *var = "";
+    int rec_steps = 4, supports_neg = 0;
+    float rec_cfg = 1.0f;
+    if (!inspect_supported_ckpt(a->path, a->name, &fam, &mod, &var, &rec_steps, &rec_cfg, &supports_neg)) continue;
+    if (n_seen < 64) snprintf(seen_ids[n_seen++], sizeof seen_ids[0], "%s", a->id);
     n += snprintf(buf + n, cap - (size_t)n,
         "%s{\"id\":\"%s\",\"name\":\"%s\",\"path\":\"%s\",\"root\":\"%s\","
-        "\"bytes\":%llu,\"is_network\":%s}",
+        "\"bytes\":%llu,\"is_network\":%s,\"family\":\"%s\",\"modality\":\"%s\","
+        "\"variant\":\"%s\",\"rec_steps\":%d,\"rec_cfg\":%.1f,\"supports_neg\":%s}",
         cnt ? "," : "", a->id, a->name, a->path, a->root_label,
-        (unsigned long long)a->bytes, a->is_network ? "true" : "false");
+        (unsigned long long)a->bytes, a->is_network ? "true" : "false",
+        fam, mod, var, rec_steps, rec_cfg, supports_neg ? "true" : "false");
     cnt++;
   }
   n += snprintf(buf + n, cap - (size_t)n, "],\"count\":%d}", cnt);
@@ -2850,19 +2749,6 @@ extern "C" int ec_studio_recipe_delete(ec_studio_t *st, const char *id) {
   int rc = ec_recipes_delete_user(&st->recipes, id);
   pthread_mutex_unlock(&st->gpu_mu);
   return rc;
-}
-
-static void st_json_esc(const char *src, char *dst, size_t cap) {
-  size_t ej = 0;
-  for (size_t i = 0; src && src[i] && ej + 2 < cap; i++) {
-    unsigned char c = (unsigned char)src[i];
-    if (c == '"' || c == '\\') { dst[ej++] = '\\'; dst[ej++] = (char)c; }
-    else if (c == '\n') { dst[ej++] = '\\'; dst[ej++] = 'n'; }
-    else if (c == '\r') { dst[ej++] = '\\'; dst[ej++] = 'r'; }
-    else if (c == '\t') { dst[ej++] = '\\'; dst[ej++] = 't'; }
-    else if (c >= 0x20) dst[ej++] = (char)c;
-  }
-  dst[ej] = '\0';
 }
 
 extern "C" int ec_studio_import_comfy_ex(

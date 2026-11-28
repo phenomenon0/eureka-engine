@@ -813,6 +813,110 @@ int ec_launch_modality_cfg(
   return 0;
 }
 
+// v16 Portable Pure IEEE FP32 SGEMM: Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N]
+int ec_ops_gemm_f32(
+    const float *X, const float *W, const float *bias,
+    float *Y_f32, int M, int N, int K, cudaStream_t stream) {
+  if (!X || !W || !Y_f32 || M <= 0 || N <= 0 || K <= 0) return -1;
+  ec_hal_sync_all_for_cpu(stream);
+  if (M >= 32) {
+    EC_PAR_FOR_BEGIN(m, M)
+      const float *xr = X + (long)m * K;
+      float *yr = Y_f32 + (long)m * N;
+      for (int n = 0; n < N; n++) {
+        const float *wr = W + (long)n * K;
+        float acc = bias ? bias[n] : 0.0f;
+        for (int k = 0; k < K; k++) acc += xr[k] * wr[k];
+        yr[n] = acc;
+      }
+    EC_PAR_FOR_END
+  } else {
+    const long total = (long)M * N;
+    EC_PAR_FOR_BEGIN(idx, total)
+      int m = (int)(idx / N);
+      int n = (int)(idx % N);
+      const float *xr = X + (long)m * K;
+      const float *wr = W + (long)n * K;
+      float acc = bias ? bias[n] : 0.0f;
+      for (int k = 0; k < K; k++) acc += xr[k] * wr[k];
+      Y_f32[idx] = acc;
+    EC_PAR_FOR_END
+  }
+  ec_hal_mark_host_dirty(Y_f32);
+  return 0;
+}
+
+// v16 Portable CFG-Zero* Optimal Scalar Projection (exact match to creative/ec_ops.cu)
+int ec_ops_cfg_zerostar_vel(
+    const float *vp, const float *vn, float *v_out,
+    long n, float cfg_scale, int zero_init_step, cudaStream_t stream) {
+  if (!vp || !vn || !v_out || n <= 0) return -1;
+  ec_hal_sync_all_for_cpu(stream);
+  if (zero_init_step) {
+    EC_PAR_FOR_BEGIN(i, n) v_out[i] = 0.0f; EC_PAR_FOR_END
+    ec_hal_mark_host_dirty(v_out);
+    return 0;
+  }
+  double dot = 0.0, nrm = 0.0;
+  #pragma omp parallel for reduction(+:dot,nrm) schedule(static)
+  for (long i = 0; i < n; i++) {
+    double p = (double)vp[i], u = (double)vn[i];
+    dot += p * u;
+    nrm += u * u;
+  }
+  float s_star = (nrm > 1e-12) ? (float)(dot / (nrm + 1e-12)) : 1.0f;
+  if (s_star < 0.5f) s_star = 0.5f;
+  if (s_star > 1.5f) s_star = 1.5f;
+  EC_PAR_FOR_BEGIN(i, n)
+    float us = s_star * vn[i];
+    v_out[i] = us + cfg_scale * (vp[i] - us);
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(v_out);
+  return 0;
+}
+
+// v16 Portable Exact RES-Multistep Exponential Integrator in log-sigma space (exact match to creative/ec_ops.cu)
+int ec_ops_res_multistep_step(
+    float *xt, const float *v_cur, float *old_x0,
+    long n, float sigma_cur, float sigma_next, float h_prev, int has_prev,
+    cudaStream_t stream) {
+  if (!xt || !v_cur || n <= 0) return -1;
+  ec_hal_sync_all_for_cpu(stream);
+  int use_2nd = (has_prev && old_x0 != NULL && sigma_cur > 1e-5f && sigma_next > 1e-5f && h_prev > 1e-5f) ? 1 : 0;
+  float exp_neg_h = 1.0f, c_cur = 0.0f, c_prev = 0.0f;
+  if (use_2nd) {
+    double h = log((double)sigma_cur / (double)sigma_next);
+    if (h > 1e-5) {
+      double emh = exp(-h);
+      double phi1 = (1.0 - emh) / h;
+      double phi2 = (h - 1.0 + emh) / (h * h);
+      double c2 = -(double)h_prev / h;
+      double b2 = phi2 / c2;
+      double b1 = phi1 - b2;
+      exp_neg_h = (float)emh;
+      c_cur  = (float)(h * b1);
+      c_prev = (float)(h * b2);
+    } else {
+      use_2nd = 0;
+    }
+  }
+  EC_PAR_FOR_BEGIN(i, n)
+    float x = xt[i];
+    float v = v_cur[i];
+    float x0 = x - sigma_cur * v;
+    if (use_2nd) {
+      float prev = old_x0[i];
+      xt[i] = exp_neg_h * x + c_cur * x0 + c_prev * prev;
+    } else {
+      xt[i] = x + (sigma_next - sigma_cur) * v;
+    }
+    if (old_x0) old_x0[i] = x0;
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(xt);
+  if (old_x0) ec_hal_mark_host_dirty(old_x0);
+  return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

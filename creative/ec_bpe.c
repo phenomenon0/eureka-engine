@@ -147,7 +147,7 @@ static int32_t merge_get(const ec_bpe_t *t, const char *a, size_t la, const char
   char key[512];
   if (la + 1 + lb >= sizeof key) return -1;
   memcpy(key, a, la);
-  key[la] = ' ';
+  key[la] = '\x1F';
   memcpy(key + la + 1, b, lb);
   size_t n = la + 1 + lb;
   uint32_t idx = (uint32_t)(fnv1a_bytes(key, n) & t->merge_mask);
@@ -225,7 +225,7 @@ ec_bpe_t *ec_bpe_load(const char *path) {
   fseek(fp, 0, SEEK_END);
   long sz = ftell(fp);
   fseek(fp, 0, SEEK_SET);
-  if (sz <= 0 || sz > 64 * 1024 * 1024) { fclose(fp); return NULL; }
+  if (sz <= 0 || sz > 96 * 1024 * 1024) { fclose(fp); return NULL; }
   char *js = (char *)malloc((size_t)sz + 1);
   if (!js || fread(js, 1, (size_t)sz, fp) != (size_t)sz) { free(js); fclose(fp); return NULL; }
   js[sz] = '\0';
@@ -234,13 +234,13 @@ ec_bpe_t *ec_bpe_load(const char *path) {
   ec_bpe_t *t = (ec_bpe_t *)calloc(1, sizeof *t);
   init_gpt2_byte_table(t);
   t->pad_id = 151643;
-  // 524,288 slots for vocab (~152k entries -> load 0.29) and merges (~151k entries)
-  uint32_t vcap = 1U << 19;
+  // Scale open-addressing hash tables for large tokenizers (e.g. Gemma-3: 262K vocab, 515K merges!)
+  uint32_t vcap = (sz > 16 * 1024 * 1024) ? (1U << 20) : (1U << 19);
   t->vocab_mask = vcap - 1;
   t->vocab_tab = (ec_vocab_slot_t *)malloc(vcap * sizeof(ec_vocab_slot_t));
   for (uint32_t i = 0; i < vcap; i++) t->vocab_tab[i].id = -1;
 
-  uint32_t mcap = 1U << 19;
+  uint32_t mcap = (sz > 16 * 1024 * 1024) ? (1U << 21) : (1U << 19);
   t->merge_mask = mcap - 1;
   t->merge_tab = (ec_merge_slot_t *)malloc(mcap * sizeof(ec_merge_slot_t));
   for (uint32_t i = 0; i < mcap; i++) t->merge_tab[i].rank = -1;
@@ -325,6 +325,8 @@ ec_bpe_t *ec_bpe_load(const char *path) {
         if (*mg == ',') { mg++; continue; }
         if (*mg == '"') {
           if (parse_json_str(&mg, comb, sizeof comb, &l1) != 0) break;
+          char *sp = (char *)memchr(comb, ' ', l1);
+          if (sp) *sp = '\x1F';
           merge_put(t, comb, l1, rank++);
         } else if (*mg == '[') {
           mg = skip_ws(mg + 1);
@@ -336,7 +338,7 @@ ec_bpe_t *ec_bpe_load(const char *path) {
           if (*mg == ']') mg++;
           if (l1 + 1 + l2 < sizeof comb) {
             memcpy(comb, s1, l1);
-            comb[l1] = ' ';
+            comb[l1] = '\x1F';
             memcpy(comb + l1 + 1, s2, l2);
             comb[l1 + 1 + l2] = '\0';
             merge_put(t, comb, l1 + 1 + l2, rank++);
@@ -423,53 +425,165 @@ static int bpe_encode_chunk(const ec_bpe_t *t, const char *s, size_t len, int32_
   return written;
 }
 
-static int is_ascii_letter(unsigned char c) { return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c >= 0x80; }
-static int is_ascii_digit(unsigned char c)  { return (c >= '0' && c <= '9'); }
-static int is_space_ch(unsigned char c)     { return c == ' ' || c == '\t'; }
+// Decode single UTF-8 codepoint at s[pos..len), advancing *next_pos
+static uint32_t bpe_utf8_next(const char *s, size_t len, size_t pos, size_t *next_pos) {
+  unsigned char c0 = (unsigned char)s[pos];
+  if (c0 < 0x80) { *next_pos = pos + 1; return c0; }
+  if ((c0 & 0xE0) == 0xC0 && pos + 1 < len) {
+    *next_pos = pos + 2;
+    return ((uint32_t)(c0 & 0x1F) << 6) | (uint32_t)((unsigned char)s[pos + 1] & 0x3F);
+  }
+  if ((c0 & 0xF0) == 0xE0 && pos + 2 < len) {
+    *next_pos = pos + 3;
+    return ((uint32_t)(c0 & 0x0F) << 12) |
+           ((uint32_t)((unsigned char)s[pos + 1] & 0x3F) << 6) |
+           (uint32_t)((unsigned char)s[pos + 2] & 0x3F);
+  }
+  if ((c0 & 0xF8) == 0xF0 && pos + 3 < len) {
+    *next_pos = pos + 4;
+    return ((uint32_t)(c0 & 0x07) << 18) |
+           ((uint32_t)((unsigned char)s[pos + 1] & 0x3F) << 12) |
+           ((uint32_t)((unsigned char)s[pos + 2] & 0x3F) << 6) |
+           (uint32_t)((unsigned char)s[pos + 3] & 0x3F);
+  }
+  *next_pos = pos + 1;
+  return c0;
+}
 
-// Qwen2/Qwen3 pre-tokenizer splitter (faithful ASCII + UTF-8 letter/digit/punct/newline segmentation)
+static int bpe_is_letter(uint32_t cp) {
+  if ((cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z')) return 1;
+  if (cp < 0x80) return 0;
+  // Latin-1 Supplement letters (exclude punctuation/symbols like ©, °, ×, ÷)
+  if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x02AF)) return 1;
+  // Greek, Cyrillic, Armenian, Hebrew, Arabic, Devanagari, Thai, Hangul, Kana, CJK Ideographs
+  if (cp >= 0x0370 && cp <= 0x1FFF) return 1;
+  if (cp >= 0x3040 && cp <= 0x30FF) return 1;
+  if (cp >= 0x3400 && cp <= 0x9FFF) return 1;
+  if (cp >= 0xAC00 && cp <= 0xD7AF) return 1;
+  if (cp >= 0xF900 && cp <= 0xFAFF) return 1;
+  if (cp >= 0x20000 && cp <= 0x2FA1F) return 1;
+  return 0; // Punctuation (em-dash 0x2014, curly quotes 0x201C/D, CJK punct 0x3000..0x303F, fullwidth punct) -> NOT letter!
+}
+
+static int bpe_is_digit(uint32_t cp) {
+  return (cp >= '0' && cp <= '9') || (cp >= 0xFF10 && cp <= 0xFF19);
+}
+
+static int bpe_is_ws(uint32_t cp) {
+  return cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r' || cp == '\f' || cp == '\v' || cp == 0x00A0 || cp == 0x3000;
+}
+
+static int bpe_is_crlf(uint32_t cp) { return cp == '\r' || cp == '\n'; }
+
+// Exact Qwen2/Qwen3 pre-tokenizer regex:
+// (?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+
 static int encode_plain_segment(const ec_bpe_t *t, const char *s, size_t len, int32_t *out, int max_out) {
   int total = 0;
   size_t i = 0;
   while (i < len && total < max_out) {
-    size_t start = i;
-    unsigned char c = (unsigned char)s[i];
-    // Contractions: 's 't 're 've 'm 'll 'd (case-insensitive)
-    if (c == '\'' && i + 1 < len) {
+    size_t start = i, nxt = i;
+    uint32_t cp = bpe_utf8_next(s, len, i, &nxt);
+
+    // 1. Contractions: (?i:'s|'t|'re|'ve|'m|'ll|'d)
+    if (cp == '\'' && i + 1 < len) {
       char c1 = (char)tolower((unsigned char)s[i + 1]);
       char c2 = (i + 2 < len) ? (char)tolower((unsigned char)s[i + 2]) : 0;
       if (c1 == 's' || c1 == 't' || c1 == 'm' || c1 == 'd') {
         i += 2;
+        total += bpe_encode_chunk(t, s + start, i - start, out + total, max_out - total);
+        continue;
       } else if ((c1 == 'r' && c2 == 'e') || (c1 == 'v' && c2 == 'e') || (c1 == 'l' && c2 == 'l')) {
         i += 3;
-      } else {
-        i++;
+        total += bpe_encode_chunk(t, s + start, i - start, out + total, max_out - total);
+        continue;
       }
-    } else if (c == '\r' || c == '\n') {
-      while (i < len && (s[i] == '\r' || s[i] == '\n')) i++;
-    } else if (is_ascii_digit(c)) {
-      // Qwen3 splits digits individually (\p{N})!
-      i++;
-    } else if (is_ascii_letter(c)) {
-      while (i < len && is_ascii_letter((unsigned char)s[i])) i++;
-    } else if (is_space_ch(c)) {
-      // Leading single space attaches to following letters or punctuation (standard GPT-2 / Qwen3 rule)
-      if (i + 1 < len && is_ascii_letter((unsigned char)s[i + 1])) {
-        i++;
-        while (i < len && is_ascii_letter((unsigned char)s[i])) i++;
-      } else if (i + 1 < len && !is_space_ch((unsigned char)s[i + 1]) && s[i + 1] != '\r' && s[i + 1] != '\n' && !is_ascii_digit((unsigned char)s[i + 1])) {
-        i++;
-        while (i < len && !is_space_ch((unsigned char)s[i]) && !is_ascii_letter((unsigned char)s[i]) &&
-               !is_ascii_digit((unsigned char)s[i]) && s[i] != '\r' && s[i] != '\n') i++;
-      } else {
-        while (i < len && is_space_ch((unsigned char)s[i])) i++;
-      }
-    } else {
-      // Punctuation run
-      while (i < len && !is_space_ch((unsigned char)s[i]) && !is_ascii_letter((unsigned char)s[i]) &&
-             !is_ascii_digit((unsigned char)s[i]) && s[i] != '\r' && s[i] != '\n' && s[i] != '\'') i++;
-      if (i == start) i++;
     }
+
+    // 2. [^\r\n\p{L}\p{N}]?\p{L}+
+    if (bpe_is_letter(cp)) {
+      i = nxt;
+      while (i < len) {
+        size_t n2; uint32_t c2 = bpe_utf8_next(s, len, i, &n2);
+        if (!bpe_is_letter(c2)) break;
+        i = n2;
+      }
+      total += bpe_encode_chunk(t, s + start, i - start, out + total, max_out - total);
+      continue;
+    }
+    if (!bpe_is_crlf(cp) && !bpe_is_digit(cp) && nxt < len) {
+      size_t n2; uint32_t c2 = bpe_utf8_next(s, len, nxt, &n2);
+      if (bpe_is_letter(c2)) {
+        i = n2;
+        while (i < len) {
+          size_t n3; uint32_t c3 = bpe_utf8_next(s, len, i, &n3);
+          if (!bpe_is_letter(c3)) break;
+          i = n3;
+        }
+        total += bpe_encode_chunk(t, s + start, i - start, out + total, max_out - total);
+        continue;
+      }
+    }
+
+    // 3. \p{N} (single digit!)
+    if (bpe_is_digit(cp)) {
+      i = nxt;
+      total += bpe_encode_chunk(t, s + start, i - start, out + total, max_out - total);
+      continue;
+    }
+
+    // 4.  ?[^\s\p{L}\p{N}]+[\r\n]*
+    {
+      size_t p = i;
+      if (cp == ' ' && nxt < len) p = nxt;
+      if (p < len) {
+        size_t p2; uint32_t pc = bpe_utf8_next(s, len, p, &p2);
+        if (!bpe_is_ws(pc) && !bpe_is_letter(pc) && !bpe_is_digit(pc)) {
+          i = p2;
+          while (i < len) {
+            size_t n3; uint32_t c3 = bpe_utf8_next(s, len, i, &n3);
+            if (bpe_is_ws(c3) || bpe_is_letter(c3) || bpe_is_digit(c3)) break;
+            i = n3;
+          }
+          while (i < len && (s[i] == '\r' || s[i] == '\n')) i++;
+          total += bpe_encode_chunk(t, s + start, i - start, out + total, max_out - total);
+          continue;
+        }
+      }
+    }
+
+    // 5. \s*[\r\n]+ | 6. \s+(?!\S) | 7. \s+
+    if (bpe_is_ws(cp)) {
+      size_t p = i;
+      size_t last_crlf_end = 0;
+      while (p < len) {
+        size_t n2; uint32_t c2 = bpe_utf8_next(s, len, p, &n2);
+        if (!bpe_is_ws(c2)) break;
+        if (bpe_is_crlf(c2)) last_crlf_end = n2;
+        p = n2;
+      }
+      if (last_crlf_end > start) {
+        i = last_crlf_end;
+      } else {
+        // \s+(?!\S): if followed by non-ws AND run has >1 whitespace char, leave the final space for next token!
+        if (p < len && p > nxt) {
+          // Back up one UTF-8 char (typically single ' ') before p
+          size_t prev_p = start, cur_p = start;
+          while (cur_p < p) {
+            prev_p = cur_p;
+            size_t n2; bpe_utf8_next(s, len, cur_p, &n2);
+            cur_p = n2;
+          }
+          i = (prev_p > start) ? prev_p : p;
+        } else {
+          i = p;
+        }
+      }
+      total += bpe_encode_chunk(t, s + start, i - start, out + total, max_out - total);
+      continue;
+    }
+
+    // Fallback single codepoint
+    i = nxt;
     total += bpe_encode_chunk(t, s + start, i - start, out + total, max_out - total);
   }
   return total;
@@ -481,12 +595,12 @@ int ec_bpe_encode(const ec_bpe_t *t, const char *text, int32_t *out_ids, int max
   int total = 0;
   size_t pos = 0, seg_start = 0;
   while (pos < len && total < max_out) {
-    int matched = -1;
+    int matched = -1, best_len = 0;
     for (int s = 0; s < t->n_specials; s++) {
       int sl = t->specials[s].len;
-      if (pos + (size_t)sl <= len && memcmp(text + pos, t->specials[s].text, (size_t)sl) == 0) {
+      if (sl > best_len && pos + (size_t)sl <= len && memcmp(text + pos, t->specials[s].text, (size_t)sl) == 0) {
         matched = s;
-        break;
+        best_len = sl;
       }
     }
     if (matched >= 0) {
@@ -526,4 +640,106 @@ int ec_bpe_encode_flux2_qwen3(
     }
   }
   return n;
+}
+
+// Gemma-3 SentencePiece BPE encoder (Replace ' ' -> '▁' U+2581, raw UTF-8 + <0xXX> fallback, prepend <bos>=2)
+int ec_bpe_encode_gemma3(
+    const ec_bpe_t *tok, const char *prompt,
+    int32_t *out_ids, int max_out) {
+  if (!tok || !out_ids || max_out <= 1) return -1;
+  int written = 0;
+  int32_t bos_id = vocab_get(tok, "<bos>", 5);
+  out_ids[written++] = (bos_id >= 0) ? bos_id : 2;
+  if (!prompt || !prompt[0]) return written;
+
+  // Normalize: replace every ASCII space ' ' with UTF-8 '▁' (\xE2\x96\x81)
+  size_t plen = strlen(prompt);
+  size_t ncap = plen * 3 + 8;
+  char *norm = (char *)malloc(ncap);
+  if (!norm) return -1;
+  size_t nlen = 0;
+  for (size_t i = 0; i < plen; i++) {
+    if (prompt[i] == ' ') {
+      norm[nlen++] = '\xE2'; norm[nlen++] = '\x96'; norm[nlen++] = '\x81';
+    } else {
+      norm[nlen++] = prompt[i];
+    }
+  }
+  norm[nlen] = '\0';
+
+  // Split into UTF-8 codepoint symbols (with <0xXX> byte fallback for unknown chars)
+  enum { MAX_GSYMS = 2048 };
+  char **syms = (char **)malloc(MAX_GSYMS * sizeof(char *));
+  size_t *slens = (size_t *)malloc(MAX_GSYMS * sizeof(size_t));
+  size_t arena_cap = nlen * 8 + 65536;
+  char *arena = (char *)malloc(arena_cap);
+  if (!syms || !slens || !arena) { free(norm); free(syms); free(slens); free(arena); return -1; }
+  size_t arena_used = 0;
+  int n = 0;
+  size_t pos = 0;
+  while (pos < nlen && n < MAX_GSYMS) {
+    size_t nxt = pos;
+    bpe_utf8_next(norm, nlen, pos, &nxt);
+    size_t clen = nxt - pos;
+    if (vocab_get(tok, norm + pos, clen) >= 0) {
+      if (arena_used + clen + 1 > arena_cap) break;
+      syms[n] = arena + arena_used;
+      memcpy(syms[n], norm + pos, clen);
+      syms[n][clen] = '\0';
+      slens[n] = clen;
+      arena_used += clen + 1;
+      n++;
+    } else {
+      // Byte fallback: <0xXX>
+      for (size_t b = 0; b < clen && n < MAX_GSYMS; b++) {
+        char bf[8];
+        snprintf(bf, sizeof bf, "<0x%02X>", (unsigned char)norm[pos + b]);
+        if (arena_used + 7 > arena_cap) break;
+        syms[n] = arena + arena_used;
+        memcpy(syms[n], bf, 7);
+        slens[n] = 6;
+        arena_used += 7;
+        n++;
+      }
+    }
+    pos = nxt;
+  }
+
+  // Standard greedy lowest-rank BPE merge loop
+  while (n > 1) {
+    int best_i = -1;
+    int32_t best_rank = 0x7fffffff;
+    for (int i = 0; i + 1 < n; i++) {
+      int32_t r = merge_get(tok, syms[i], slens[i], syms[i + 1], slens[i + 1]);
+      if (r >= 0 && r < best_rank) {
+        best_rank = r;
+        best_i = i;
+      }
+    }
+    if (best_i < 0) break;
+    size_t nl = slens[best_i] + slens[best_i + 1];
+    if (arena_used + nl + 1 > arena_cap) break;
+    char *merged = arena + arena_used;
+    memcpy(merged, syms[best_i], slens[best_i]);
+    memcpy(merged + slens[best_i], syms[best_i + 1], slens[best_i + 1]);
+    merged[nl] = '\0';
+    arena_used += nl + 1;
+    syms[best_i] = merged;
+    slens[best_i] = nl;
+    for (int j = best_i + 1; j + 1 < n; j++) {
+      syms[j] = syms[j + 1];
+      slens[j] = slens[j + 1];
+    }
+    n--;
+  }
+
+  int32_t unk_id = vocab_get(tok, "<unk>", 5);
+  if (unk_id < 0) unk_id = 3;
+  for (int i = 0; i < n && written < max_out; i++) {
+    int32_t id = vocab_get(tok, syms[i], slens[i]);
+    out_ids[written++] = (id >= 0) ? id : unk_id;
+  }
+
+  free(norm); free(syms); free(slens); free(arena);
+  return written;
 }

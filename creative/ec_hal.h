@@ -238,6 +238,14 @@
   static inline cudaError_t cudaMemGetInfo(size_t *f, size_t *t) { return ec_hal_mem_get_info(f, t); }
   static inline cudaError_t cudaGetDeviceProperties(cudaDeviceProp *p, int d) { return ec_hal_get_device_props(p, d); }
   static inline cudaError_t cudaGetLastError(void) { return cudaSuccess; }
+  static inline const char *cudaGetErrorString(cudaError_t err) {
+    switch (err) {
+      case cudaSuccess:               return "no error";
+      case cudaErrorMemoryAllocation: return "out of memory";
+      case cudaErrorNotSupported:     return "operation not supported";
+      default:                        return "backend error";
+    }
+  }
   static inline cudaError_t cudaFuncSetAttribute(const void *fn, int attr, int val) {
     (void)fn; (void)attr; (void)val;
     return cudaSuccess;

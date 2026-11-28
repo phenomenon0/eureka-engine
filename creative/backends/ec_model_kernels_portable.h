@@ -255,6 +255,44 @@ static inline void ec_port_k_flux2_pack_qkv_rope(
   ec_hal_mark_host_dirty(V_out);
 }
 
+static inline void ec_port_k_flux2_pack_qkv_rope_bf16(
+    cudaStream_t s, const float *qkv, int row_stride,
+    const float *q_norm_w, const float *k_norm_w,
+    const float *rope_cos, const float *rope_sin,
+    uint16_t *Q_out, uint16_t *K_out, uint16_t *V_out,
+    int n_tok, int tok_off, int n_pad, int H, int D, float eps) {
+  ec_hal_sync_all_for_cpu(s);
+  const int E = H * D;
+  EC_PAR_FOR_BEGIN(pair, (long)n_tok * H)
+    int h = (int)(pair % H), t = (int)(pair / H);
+    const float *base = qkv + (long)t * row_stride;
+    const float *qs = base + h * D, *ks = base + E + h * D, *vs = base + 2 * E + h * D;
+    float sq = 0.0f, sk = 0.0f;
+    for (int d = 0; d < D; d++) { sq += qs[d] * qs[d]; sk += ks[d] * ks[d]; }
+    float inv_q = rsqrtf(sq / (float)D + eps), inv_k = rsqrtf(sk / (float)D + eps);
+    int gtok = tok_off + t;
+    const float *rc = rope_cos + (long)gtok * (D >> 1);
+    const float *rs = rope_sin + (long)gtok * (D >> 1);
+    long out_base = ((long)h * n_pad + gtok) * D;
+    uint16_t *qo = Q_out + out_base, *ko = K_out + out_base, *vo = V_out + out_base;
+    for (int p = 0; p < (D >> 1); p++) {
+      int d0 = 2 * p, d1 = d0 + 1;
+      float q0 = qs[d0] * inv_q * q_norm_w[d0], q1 = qs[d1] * inv_q * q_norm_w[d1];
+      float k0 = ks[d0] * inv_k * k_norm_w[d0], k1 = ks[d1] * inv_k * k_norm_w[d1];
+      float cs = rc[p], sn = rs[p];
+      qo[d0] = ecp_f32_to_bf16(q0 * cs - q1 * sn);
+      qo[d1] = ecp_f32_to_bf16(q0 * sn + q1 * cs);
+      ko[d0] = ecp_f32_to_bf16(k0 * cs - k1 * sn);
+      ko[d1] = ecp_f32_to_bf16(k0 * sn + k1 * cs);
+      vo[d0] = ecp_f32_to_bf16(vs[d0]);
+      vo[d1] = ecp_f32_to_bf16(vs[d1]);
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(Q_out);
+  ec_hal_mark_host_dirty(K_out);
+  ec_hal_mark_host_dirty(V_out);
+}
+
 static inline void ec_port_k_flux2_single_cat_q8g64(
     cudaStream_t s, const float *attn_out, const float *lin1,
     int8_t *dst_q8, float *dst_sc, int N_tot, int E, int F) {
@@ -592,7 +630,41 @@ static inline void ec_port_k_as_gqa_attn(
   ec_hal_mark_host_dirty(O_bf16);
 }
 
-// --- 4. TRELLIS.2 Per-Head 3D RoPE & Cross-Norm ---
+static inline void ec_port_k_as_apg_step(
+    cudaStream_t s, float *v_cond, const float *v_uncond,
+    float *mom_buf, int T, float cfg_scale, float momentum, float norm_thresh, float eta) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(c, 64)
+    double s_d2 = 0.0, s_vc2 = 0.0, s_dot = 0.0;
+    for (int t = 0; t < T; t++) {
+      long idx = (long)t * 64 + c;
+      double vc = (double)v_cond[idx];
+      double vu = (double)v_uncond[idx];
+      double m = (vc - vu) + (double)momentum * (double)mom_buf[idx];
+      mom_buf[idx] = (float)m;
+      s_d2  += m * m;
+      s_vc2 += vc * vc;
+      s_dot += m * vc;
+    }
+    double dnorm = sqrt(s_d2 + 1e-12);
+    double dscale = (norm_thresh > 0.0f && dnorm > (double)norm_thresh) ? ((double)norm_thresh / dnorm) : 1.0;
+    double vc_norm2 = s_vc2 + 1e-12;
+    double proj_coeff = (s_dot * dscale) / vc_norm2;
+    double w = (double)(cfg_scale - 1.0f);
+    double eta_m1 = (double)eta - 1.0;
+    for (int t = 0; t < T; t++) {
+      long idx = (long)t * 64 + c;
+      double vc = (double)v_cond[idx];
+      double d_scaled = (double)mom_buf[idx] * dscale;
+      double upd = d_scaled + eta_m1 * proj_coeff * vc;
+      v_cond[idx] = (float)(vc + w * upd);
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(v_cond);
+  ec_hal_mark_host_dirty(mom_buf);
+}
+
+// --- 4. TRELLIS.2 Per-Head 3D RoPE, Sparse Hash & Cross-Norm ---
 static inline void ec_port_k_ss_self_qkv_rope(
     cudaStream_t s, const float *qkv, const float *q_gamma, const float *k_gamma,
     uint16_t *Q, uint16_t *K, uint16_t *V, int N, int H, int res) {
@@ -662,6 +734,60 @@ static inline void ec_port_k_ss_cross_kv_norm(
   EC_PAR_FOR_END
   ec_hal_mark_host_dirty(K);
   ec_hal_mark_host_dirty(V);
+}
+
+static inline void ec_port_k_slat_self_qkv_rope(
+    cudaStream_t s, const float *qkv, const float *q_gamma, const float *k_gamma,
+    const int32_t *coords3, uint16_t *Q, uint16_t *K, uint16_t *V, int N, int H) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(idx, (long)N * H)
+    int tok = (int)(idx / H), h = (int)(idx % H);
+    const float *base = qkv + (long)tok * (3 * H * 128);
+    const float *qs = base + (0 * H + h) * 128, *ks = base + (1 * H + h) * 128, *vs = base + (2 * H + h) * 128;
+    const float *qg = q_gamma + (long)h * 128, *kg = k_gamma + (long)h * 128;
+    uint16_t *qo = Q + ((long)h * N + tok) * 128, *ko = K + ((long)h * N + tok) * 128, *vo = V + ((long)h * N + tok) * 128;
+    float sq = 0.0f, sk = 0.0f;
+    for (int d = 0; d < 128; d++) { sq += qs[d] * qs[d]; sk += ks[d] * ks[d]; }
+    float inv_q = rsqrtf(sq / 128.0f + 1e-12f), inv_k = rsqrtf(sk / 128.0f + 1e-12f);
+    int ci = coords3[tok * 3 + 0], cj = coords3[tok * 3 + 1], ck = coords3[tok * 3 + 2];
+    for (int p = 0; p < 64; p++) {
+      int d0 = 2 * p, d1 = d0 + 1;
+      float q0 = qs[d0] * inv_q * qg[d0], q1 = qs[d1] * inv_q * qg[d1];
+      float k0 = ks[d0] * inv_k * kg[d0], k1 = ks[d1] * inv_k * kg[d1];
+      float cs = 1.0f, sn = 0.0f;
+      if (p < 63) {
+        int axis = p / 21, fi = p % 21;
+        float coord = (axis == 0) ? (float)ci : ((axis == 1) ? (float)cj : (float)ck);
+        double ang = (double)coord / pow(10000.0, (double)fi / 21.0);
+        cs = (float)cos(ang); sn = (float)sin(ang);
+      }
+      qo[d0] = ecp_f32_to_bf16(q0 * cs - q1 * sn); qo[d1] = ecp_f32_to_bf16(q0 * sn + q1 * cs);
+      ko[d0] = ecp_f32_to_bf16(k0 * cs - k1 * sn); ko[d1] = ecp_f32_to_bf16(k0 * sn + k1 * cs);
+      vo[d0] = ecp_f32_to_bf16(vs[d0]); vo[d1] = ecp_f32_to_bf16(vs[d1]);
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(Q);
+  ec_hal_mark_host_dirty(K);
+  ec_hal_mark_host_dirty(V);
+}
+
+static inline void ec_port_k_tr_sp_hash_insert(
+    cudaStream_t s, const int32_t *coords3, int N,
+    unsigned long long *keys, int32_t *vals, uint32_t mask) {
+  ec_hal_sync_all_for_cpu(s);
+  for (int i = 0; i < N; i++) {
+    uint64_t k = (((uint64_t)(uint32_t)coords3[i * 3 + 0] << 20) |
+                  ((uint64_t)(uint32_t)coords3[i * 3 + 1] << 10) |
+                  (uint64_t)(uint32_t)coords3[i * 3 + 2]) + 1ULL;
+    uint32_t slot = (uint32_t)((k * 0x9E3779B97F4A7C15ULL) >> 32) & mask;
+    while (keys[slot] != 0ULL && keys[slot] != (unsigned long long)k) {
+      slot = (slot + 1u) & mask;
+    }
+    keys[slot] = (unsigned long long)k;
+    vals[slot] = i;
+  }
+  ec_hal_mark_host_dirty(keys);
+  ec_hal_mark_host_dirty(vals);
 }
 
 // --- 5. Wan 2.2 UMT5 Relative-Bias Attention, 3D RoPE & VAE Spatial Attention ---

@@ -16,9 +16,9 @@
 
 #include "../ec_hal.h"
 #include "ec_ops_common.h"
-#include "ec_vulkan_spv.h"
-#include "ec_vulkan_glue_spv.h"
-#include "ec_vulkan_coop_spv.h"
+#include "generated/ec_vulkan_spv.h"
+#include "generated/ec_vulkan_glue_spv.h"
+#include "generated/ec_vulkan_coop_spv.h"
 
 #include <pthread.h>
 #include <stdio.h>

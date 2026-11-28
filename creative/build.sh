@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Scratch-only Unified Multi-Backend Build for Eureka Creative Engine v16
+# Scratch-only Unified Multi-Backend Build for Eureka Creative Engine v18 Frontier Peak
 # Supports:
-#   EC_BACKEND=cuda   (default on Linux/Windows w/ nvcc — 100% Native PTX TensorCore)
+#   EC_BACKEND=cuda   (default on Linux/Windows w/ nvcc — 100% Native PTX TensorCore, all 7 frontier engines)
 #   EC_BACKEND=metal  (default on macOS Darwin — Native Apple Silicon Metal 3.1 simdgroup_matrix + Unified Memory)
 #   EC_BACKEND=vulkan (Cross-Vendor Linux/Windows AMD Radeon, Intel Arc, NVIDIA, Lavapipe SPIR-V Compute)
 set -euo pipefail
@@ -20,13 +20,38 @@ mkdir -p "$OUT/obj" "$OUT/artifacts" "$OUT/receipts"
 
 CC=${CC:-cc}
 CXX=${CXX:-c++}
+EC_JOBS=${EC_JOBS:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
 
-echo "=== Building Eureka Creative Engine v16 [EC_BACKEND=$EC_BACKEND] in $OUT ==="
+PIDS=()
+wait_jobs() {
+  local rc=0
+  local pid
+  for pid in "${PIDS[@]+"${PIDS[@]}"}"; do
+    if ! wait "$pid"; then
+      rc=1
+    fi
+  done
+  PIDS=()
+  if [ "$rc" -ne 0 ]; then
+    echo "ERROR: one or more parallel compilation jobs failed!" >&2
+    exit "$rc"
+  fi
+}
+
+run_job() {
+  "$@" &
+  PIDS+=($!)
+  if [ "${#PIDS[@]}" -ge "$EC_JOBS" ]; then
+    wait_jobs
+  fi
+}
+
+echo "=== Building Eureka Creative Engine v18 [EC_BACKEND=$EC_BACKEND, jobs=$EC_JOBS] in $OUT ==="
 
 # 1. Shared Pure C11 Runtime, Server, ComfyUI Graph, Tokenizers, Safetensors & Media
 C_FLAGS=(-std=c11 -O3 -Wall -Wextra -Wno-unused-parameter -I"$SRC")
 for cf in ec_safetensors ec_cowrie ec_flow ec_media ec_nvenc ec_storage ec_bpe ec_unigram ec_recipes ec_serve; do
-  "$CC" "${C_FLAGS[@]}" -c "$SRC/${cf}.c" -o "$OUT/obj/${cf}.o"
+  run_job "$CC" "${C_FLAGS[@]}" -c "$SRC/${cf}.c" -o "$OUT/obj/${cf}.o"
 done
 
 C_OBJS=(
@@ -41,7 +66,8 @@ C_OBJS=(
   "$OUT/obj/ec_recipes.o"
 )
 
-MODEL_CUS=(ec_dit ec_vram_pool ec_models ec_lora ec_flux2 ec_acestep ec_trellis2 ec_wan22)
+PORTABLE_CUS=(ec_dit ec_vram_pool ec_models ec_lora ec_flux2 ec_acestep ec_trellis2 ec_wan22)
+CUDA_FRONTIER_CUS=(ec_zimage ec_idol ec_ltx2)
 
 if [ "$EC_BACKEND" = "cuda" ]; then
   NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
@@ -51,40 +77,49 @@ if [ "$EC_BACKEND" = "cuda" ]; then
         -gencode arch=compute_90,code=sm_90
         -gencode arch=compute_120,code=[sm_120,compute_120])
 
-  for kf in ec_kernels ec_kernels_v2 ec_ops "${MODEL_CUS[@]}" ec_studio ec_bench; do
-    "$NVCC" -O3 -std=c++17 -DEC_BACKEND_CUDA=1 "${GENC[@]}" -I"$SRC" -c "$SRC/${kf}.cu" -o "$OUT/obj/${kf}.o"
+  for kf in ec_kernels ec_kernels_v2 ec_ops "${PORTABLE_CUS[@]}" "${CUDA_FRONTIER_CUS[@]}" ec_studio ec_bench; do
+    run_job "$NVCC" -O3 -std=c++17 -DEC_BACKEND_CUDA=1 "${GENC[@]}" -I"$SRC" \
+      -c "$SRC/${kf}.cu" -o "$OUT/obj/${kf}.o"
   done
+  wait_jobs
 
   GPU_OBJS=(
     "$OUT/obj/ec_kernels.o" "$OUT/obj/ec_kernels_v2.o" "$OUT/obj/ec_ops.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
-    "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
+    "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_zimage.o" "$OUT/obj/ec_acestep.o"
+    "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_idol.o" "$OUT/obj/ec_wan22.o" "$OUT/obj/ec_ltx2.o"
   )
 
-  "$NVCC" -O3 "${GENC[@]}" -cudart static "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
+  run_job "$NVCC" -O3 "${GENC[@]}" -cudart static "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
     -lm -lrt -lpthread -ldl -o "$OUT/ec-bench"
-  "$NVCC" -O3 "${GENC[@]}" -cudart static "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
+  run_job "$NVCC" -O3 "${GENC[@]}" -cudart static "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
     -lm -lrt -lpthread -ldl -o "$OUT/eureka-creative-serve"
+  wait_jobs
 
 elif [ "$EC_BACKEND" = "vulkan" ]; then
-  "$CC" -std=c11 -O3 -fopenmp -DEC_BACKEND_VULKAN=1 -I"$SRC" \
+  run_job "$CC" -std=c11 -O3 -fopenmp -DEC_BACKEND_VULKAN=1 -I"$SRC" \
     -c "$SRC/backends/ec_backend_vulkan.c" -o "$OUT/obj/ec_backend_vulkan.o"
+  run_job "$CC" "${C_FLAGS[@]}" -DEC_BACKEND_VULKAN=1 \
+    -c "$SRC/backends/ec_frontier_stubs.c" -o "$OUT/obj/ec_frontier_stubs.o"
 
-  for mf in "${MODEL_CUS[@]}" ec_studio ec_bench; do
-    "$CXX" -O3 -std=c++17 -fopenmp -DEC_BACKEND_VULKAN=1 -x c++ -I"$SRC" \
+  for mf in "${PORTABLE_CUS[@]}" ec_studio ec_bench; do
+    run_job "$CXX" -O3 -std=c++17 -fopenmp -DEC_BACKEND_VULKAN=1 -x c++ -I"$SRC" \
       -c "$SRC/${mf}.cu" -o "$OUT/obj/${mf}.o"
   done
+  wait_jobs
 
   GPU_OBJS=(
     "$OUT/obj/ec_backend_vulkan.o"
+    "$OUT/obj/ec_frontier_stubs.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
     "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
   )
 
-  "$CXX" -O3 -fopenmp "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
+  run_job "$CXX" -O3 -fopenmp "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
     -lvulkan -lm -lpthread -ldl -o "$OUT/ec-bench"
-  "$CXX" -O3 -fopenmp "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
+  run_job "$CXX" -O3 -fopenmp "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
     -lvulkan -lm -lpthread -ldl -o "$OUT/eureka-creative-serve"
+  wait_jobs
 
 elif [ "$EC_BACKEND" = "metal" ]; then
   CLANGXX=${CLANGXX:-clang++}
@@ -111,27 +146,32 @@ elif [ "$EC_BACKEND" = "metal" ]; then
     cp "$SRC/backends/ec_creative.metal" "$OUT/ec_creative.metal"
   fi
 
-  "$CLANGXX" -O3 -std=c++17 -fobjc-arc -DEC_BACKEND_METAL=1 \
+  run_job "$CLANGXX" -O3 -std=c++17 -fobjc-arc -DEC_BACKEND_METAL=1 \
     -DEC_METAL_SHADER_SRC_PATH="\"$SRC/backends/ec_creative.metal\"" \
     "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" -I"$SRC" \
     -c "$SRC/backends/ec_backend_metal.mm" -o "$OUT/obj/ec_backend_metal.o"
+  run_job "$CC" "${C_FLAGS[@]}" -DEC_BACKEND_METAL=1 \
+    -c "$SRC/backends/ec_frontier_stubs.c" -o "$OUT/obj/ec_frontier_stubs.o"
 
-  for mf in "${MODEL_CUS[@]}" ec_studio ec_bench; do
-    "$CLANGXX" -O3 -std=c++17 -DEC_BACKEND_METAL=1 -Wno-unknown-pragmas \
+  for mf in "${PORTABLE_CUS[@]}" ec_studio ec_bench; do
+    run_job "$CLANGXX" -O3 -std=c++17 -DEC_BACKEND_METAL=1 -Wno-unknown-pragmas \
       "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" -x c++ -I"$SRC" \
       -c "$SRC/${mf}.cu" -o "$OUT/obj/${mf}.o"
   done
+  wait_jobs
 
   GPU_OBJS=(
     "$OUT/obj/ec_backend_metal.o"
+    "$OUT/obj/ec_frontier_stubs.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
     "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
   )
 
-  "$CLANGXX" -O3 "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
+  run_job "$CLANGXX" -O3 "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
     -framework Metal -framework Foundation -lm -lpthread -ldl -o "$OUT/ec-bench"
-  "$CLANGXX" -O3 "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
+  run_job "$CLANGXX" -O3 "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
     -framework Metal -framework Foundation -lm -lpthread -ldl -o "$OUT/eureka-creative-serve"
+  wait_jobs
 else
   echo "Unknown EC_BACKEND=$EC_BACKEND (expected cuda, vulkan, or metal)" >&2
   exit 1
