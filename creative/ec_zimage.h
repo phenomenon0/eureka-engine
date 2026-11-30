@@ -29,10 +29,11 @@ typedef struct {
   int                   width;         // multiple of 16 (default 1024)
   int                   height;        // multiple of 16 (default 1024)
   int                   steps;         // 8 default (4..20 for Turbo; 28..50 for Base)
-  float                 shift;         // 3.0 default (3.0..7.0 AuraFlow shift)
+  float                 shift;         // 3.0 default (1.0..8.0 AuraFlow shift; <= 0.0 = auto)
   const ec_lora_spec_t *loras;
   int                   n_loras;
   int                   tile_upscale;  // 1 -> 1.5x Lanczos3 Pixel-Space HiRes Detail Refine
+  float                 diversity;     // 0.0..1.0 (default 0.0 = 100% deterministic legacy replay)
 } ec_zimage_req_t;
 
 typedef struct {

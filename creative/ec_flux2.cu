@@ -1610,9 +1610,15 @@ static void fill_gaussian(float *dst, size_t n, uint32_t seed) {
   }
 }
 
+// Pure white i.i.d. Gaussian initial latent [H_p, W_p, 128] (exact FLUX.2 RF prior — zero low-freq color blobs!).
+static void fill_spectral_gaussian(float *dst, int H_p, int W_p, uint32_t seed, float diversity) {
+  (void)diversity;
+  fill_gaussian(dst, (size_t)H_p * (size_t)W_p * 128u, seed);
+}
+
 static int run_flux2_dit(
     ec_flux2_t *fx, const uint16_t *prompt_embeds_bf16, const uint16_t *neg_embeds_bf16,
-    int H_p, int W_p, int steps, float cfg_scale, uint32_t seed,
+    int H_p, int W_p, int steps, float cfg_scale, uint32_t seed, float diversity,
     const float *z0_init_d, const float *mask_p_d, float denoise,
     float *out_latents_gpu_f32, ec_flux2_progress_fn cb, void *cb_ctx, double *out_ms) {
   double t0 = fx_now_ms();
@@ -1750,10 +1756,13 @@ static int run_flux2_dit(
   float  *sage_q_sc  = use_sage ? (float *)carve((size_t)H * N_pad * 4)  : NULL;
   float  *sage_k_sc  = use_sage ? (float *)carve((size_t)H * N_pad * 4)  : NULL;
 
-  // Initial unit Gaussian noise eps [N_img, 128]
+  // Initial unit Gaussian noise eps [N_img, 128] (with optional txt2img spectral diversity)
+  float eff_div = (!z0_init_d) ? diversity : 0.0f;
+  if (!(eff_div >= 0.0f)) eff_div = 0.0f;
+  if (eff_div > 1.0f) eff_div = 1.0f;
   float *eps_h = (float *)malloc((size_t)N_img * 128 * 4);
   if (!eps_h) return -1;
-  fill_gaussian(eps_h, (size_t)N_img * 128, seed);
+  fill_spectral_gaussian(eps_h, H_p, W_p, seed, eff_div);
   cudaMemcpyAsync(eps_d, eps_h, (size_t)N_img * 128 * 4, cudaMemcpyHostToDevice, s);
   free(eps_h);
 
@@ -1909,7 +1918,38 @@ static int run_flux2_dit(
       int zero_init = (step == s0 && steps >= 16) ? 1 : 0;
       ec_ops_cfg_zerostar_vel(v_pred, v_neg, v_pred, (long)N_img * 128, cfg_scale, zero_init, s);
     }
-    if (use_res_ms) {
+    if (!z0_init_d && eff_div > 1e-4f && step < 2 && sigma_next > 0.45f) {
+      // Early-step pure-white i.i.d. variance-preserving RF-SDE churn (identical on CUDA, Metal & Vulkan!)
+      size_t n_lat = (size_t)N_img * 128u;
+      float *x_h   = (float *)malloc(n_lat * sizeof(float));
+      float *v_h   = (float *)malloc(n_lat * sizeof(float));
+      float *eta_h = (float *)malloc(n_lat * sizeof(float));
+      if (x_h && v_h && eta_h) {
+        cudaMemcpyAsync(x_h, out_latents_gpu_f32, n_lat * sizeof(float), cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(v_h, v_pred,              n_lat * sizeof(float), cudaMemcpyDeviceToHost, s);
+        cudaStreamSynchronize(s);
+        uint32_t eta_seed = seed ^ ((uint32_t)(step + 1) * 0x9E3779B9u) ^ 0xD1AE5701u;
+        fill_gaussian(eta_h, n_lat, eta_seed);
+        float gamma = 0.30f * eff_div * (1.0f - 0.45f * (float)step);
+        if (gamma > 0.999f) gamma = 0.999f;
+        float c_keep = sqrtf(fmaxf(0.0f, 1.0f - gamma * gamma));
+        float one_m_s = 1.0f - sigma;
+        float one_m_sn = 1.0f - sigma_next;
+        for (size_t i = 0; i < n_lat; i++) {
+          float x = x_h[i], v = v_h[i];
+          float x0_hat  = x - sigma * v;
+          float eps_hat = x + one_m_s * v;
+          x_h[i] = one_m_sn * x0_hat + sigma_next * (c_keep * eps_hat + gamma * eta_h[i]);
+        }
+        cudaMemcpyAsync(out_latents_gpu_f32, x_h, n_lat * sizeof(float), cudaMemcpyHostToDevice, s);
+        cudaStreamSynchronize(s);
+      } else {
+        ec_launch_flow_cfg_euler(out_latents_gpu_f32, v_pred, NULL, out_latents_gpu_f32, N_img * 128, dt, 1.0f, s);
+      }
+      free(x_h); free(v_h); free(eta_h);
+      has_prev = 0;
+      h_prev = 0.0f;
+    } else if (use_res_ms) {
       ec_ops_res_multistep_step(out_latents_gpu_f32, v_pred, old_x0, (long)N_img * 128, sigma, sigma_next, h_prev, has_prev, s);
       if (sigma > 1e-5f && sigma_next > 1e-5f) {
         h_prev = (float)log((double)sigma / (double)sigma_next);
@@ -2951,7 +2991,7 @@ extern "C" int ec_flux2_generate_rgb(
   // 3. Denoise latents [H/16 * W/16, 128]
   float *latents_d = NULL;
   cudaMalloc(&latents_d, (size_t)H_p * W_p * 128 * 4);
-  int dit_rc = run_flux2_dit(fx, prompt_emb_d, neg_emb_d, H_p, W_p, steps, cfg, req->seed,
+  int dit_rc = run_flux2_dit(fx, prompt_emb_d, neg_emb_d, H_p, W_p, steps, cfg, req->seed, req->diversity,
                              z0_init_d, mask_p_d, denoise, latents_d, cb, cb_ctx, &res->dit_ms);
   if (dit_rc != 0) {
     cudaFree(prompt_emb_d); cudaFree(neg_emb_d); cudaFree(z0_init_d); cudaFree(mask_p_d); cudaFree(latents_d);
@@ -3013,7 +3053,7 @@ extern "C" int ec_flux2_generate_rgb(
           double e_ms = 0, d_ms = 0, v_ms = 0;
           if (run_flux2_vae_encode(fx, tile_in, TH, TW, tz0, &e_ms) == 0 &&
               run_flux2_dit(fx, use_tile_emb, is_base_ckpt ? neg_emb_d : NULL, T_hp, T_wp, tile_steps, tile_cfg,
-                            req->seed + ty * 2 + tx + 11, tz0, NULL, 0.26f, tlat, NULL, NULL, &d_ms) == 0 &&
+                            req->seed + ty * 2 + tx + 11, 0.0f, tz0, NULL, 0.26f, tlat, NULL, NULL, &d_ms) == 0 &&
               run_flux2_vae_decode(fx, tlat, T_hp, T_wp, tile_out, &v_ms) == 0) {
             res->dit_ms += d_ms; res->vae_ms += e_ms + v_ms;
             for (int y = 0; y < TH; y++) {

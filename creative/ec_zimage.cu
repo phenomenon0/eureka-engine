@@ -342,6 +342,22 @@ __global__ void k_zi_fill_pad_rows(float *dst, const float *pad_vec, int start_r
   dst[(long)(start_row + r) * D + c] = pad_vec[c];
 }
 
+// Variance-preserving early-step RF-SDE ancestral churn:
+//   x0_hat  = x_t - sigma * v
+//   eps_hat = x_t + (1 - sigma) * v
+//   x_next  = (1 - sigma_next) * x0_hat + sigma_next * (sqrt(1 - gamma^2) * eps_hat + gamma * eta)
+__global__ void k_zi_rf_sde_step(
+    float *__restrict__ xt, const float *__restrict__ v_cur, const float *__restrict__ eta,
+    long n, float sigma, float sigma_next, float c_keep, float gamma) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n) return;
+  float x = xt[i];
+  float v = v_cur[i];
+  float x0_hat  = x - sigma * v;
+  float eps_hat = x + (1.0f - sigma) * v;
+  xt[i] = (1.0f - sigma_next) * x0_hat + sigma_next * (c_keep * eps_hat + gamma * eta[i]);
+}
+
 // ===========================================================================
 // 2. FLUX.1 16-Channel AutoencoderKL VAE Kernels (NHWC [H*W, C] -> RGB24!)
 // ===========================================================================
@@ -837,9 +853,15 @@ static void zi_fill_gaussian(float *dst, size_t n, uint32_t seed) {
   }
 }
 
+// Pure white i.i.d. Gaussian initial latent [C, H, W] (preserves exact distilled RF prior — zero low-freq color blobs!).
+static void zi_fill_spectral_gaussian(float *dst, int C, int H, int W, uint32_t seed, float diversity) {
+  (void)diversity;
+  zi_fill_gaussian(dst, (size_t)C * (size_t)H * (size_t)W, seed);
+}
+
 static int run_zimage_dit(
     ec_zimage_t *zi, const float *cap_2560_d, int L_cap,
-    int H_lat, int W_lat, int steps, float shift, uint32_t seed,
+    int H_lat, int W_lat, int steps, float shift, uint32_t seed, float diversity,
     float *out_lat_chw_d, ec_zimage_progress_fn cb, void *cb_ctx, double *out_ms) {
   double t0 = zi_now_ms();
   const zi_dit_res_t *d = &zi->dit;
@@ -940,12 +962,28 @@ static int run_zimage_dit(
   run_block(&d->ctx_ref[0], cap_ref_d, L_cap_pad, 0);
   run_block(&d->ctx_ref[1], cap_ref_d, L_cap_pad, 0);
 
-  // 4. Initial Gaussian latent [16, H_lat, W_lat] + AuraFlow shift=3.0 sigma schedule
+  // 4. Initial Gaussian latent [16, H_lat, W_lat] + AuraFlow shifted sigma schedule
+  float div = diversity;
+  if (!(div >= 0.0f)) div = 0.0f;
+  if (div > 1.0f) div = 1.0f;
+  if (shift <= 0.0f) {
+    shift = (div > 1e-4f) ? (3.0f - 0.45f * div) : 3.0f;
+    if (shift < 2.50f) shift = 2.50f;
+    if (shift > 3.0f) shift = 3.0f;
+  }
+
   long lat_elems = (long)16 * H_lat * W_lat;
   float *eps_h = (float *)malloc((size_t)lat_elems * 4);
-  zi_fill_gaussian(eps_h, (size_t)lat_elems, seed);
+  zi_fill_spectral_gaussian(eps_h, 16, H_lat, W_lat, seed, div);
   cudaMemcpyAsync(out_lat_chw_d, eps_h, (size_t)lat_elems * 4, cudaMemcpyHostToDevice, s);
   free(eps_h);
+
+  float *eta_d = NULL;
+  float *eta_h = NULL;
+  if (div > 1e-4f) {
+    cudaMalloc(&eta_d, (size_t)lat_elems * 4);
+    eta_h = (float *)malloc((size_t)lat_elems * 4);
+  }
 
   float sigmas[65];
   for (int i = 0; i < steps; i++) {
@@ -996,7 +1034,19 @@ static int run_zimage_dit(
     ec_ops_gemm_bf16(xn_bf, d->fin_lin_w, d->fin_lin_b, fin_out64, NULL, N_img, 64, DIM, s);
     k_zi_unpatchify_neg<<<((long)N_img * 64 + 255) / 256, 256, 0, s>>>(fin_out64, v_chw, Hp, Wp);
 
-    if (use_res) {
+    if (div > 1e-4f && step < 2 && sigma_next > 0.45f && eta_d && eta_h) {
+      // Early-step pure-white i.i.d. variance-preserving RF-SDE churn (on-manifold diversity, zero blur/grid artifacts!)
+      uint32_t eta_seed = seed ^ ((uint32_t)(step + 1) * 0x9E3779B9u) ^ 0xD1AE5701u;
+      zi_fill_gaussian(eta_h, (size_t)lat_elems, eta_seed);
+      cudaMemcpyAsync(eta_d, eta_h, (size_t)lat_elems * 4, cudaMemcpyHostToDevice, s);
+      float gamma = 0.36f * div * (1.0f - 0.45f * (float)step);
+      if (gamma > 0.999f) gamma = 0.999f;
+      float c_keep = sqrtf(fmaxf(0.0f, 1.0f - gamma * gamma));
+      k_zi_rf_sde_step<<<(int)((lat_elems + 255) / 256), 256, 0, s>>>(
+          out_lat_chw_d, v_chw, eta_d, lat_elems, sigma, sigma_next, c_keep, gamma);
+      has_prev = 0;
+      h_prev = 0.0f;
+    } else if (use_res) {
       ec_ops_res_multistep_step(out_lat_chw_d, v_chw, old_x0, lat_elems, sigma, sigma_next, h_prev, has_prev, s);
       if (sigma > 1e-5f && sigma_next > 1e-5f) { h_prev = (float)log((double)sigma / (double)sigma_next); has_prev = 1; }
     } else {
@@ -1005,6 +1055,7 @@ static int run_zimage_dit(
   }
   cudaStreamSynchronize(s);
 
+  cudaFree(eta_d); free(eta_h);
   cudaFree(rope_cos); cudaFree(rope_sin);
   cudaFree(cap_ref_d); cudaFree(x_tok_d); cudaFree(h_cat);
   cudaFree(cap_in_bf); cudaFree(x_in_bf); cudaFree(xn_bf); cudaFree(ao_bf); cudaFree(mlp_bf);
@@ -1288,7 +1339,7 @@ extern "C" int ec_zimage_generate_rgb(
   if (W < 512) W = 512; if (W > 1536) W = 1536;
   if (H < 512) H = 512; if (H > 1536) H = 1536;
   int steps = (req->steps >= 4 && req->steps <= 20) ? req->steps : 8;
-  float shift = (req->shift >= 1.0f && req->shift <= 8.0f) ? req->shift : 3.0f;
+  float shift = (req->shift >= 1.0f && req->shift <= 8.0f) ? req->shift : 0.0f;
 
   // Stage 1: Qwen3-4B Text Encode (streamed -> ~0.3 GB VRAM peak!)
   if (cb) cb(0, steps + 2, "zimage_qwen3_encode", cb_ctx);
@@ -1310,7 +1361,7 @@ extern "C" int ec_zimage_generate_rgb(
   int H_lat = H / 8, W_lat = W / 8;
   float *lat_d = NULL;
   cudaMalloc(&lat_d, (size_t)16 * H_lat * W_lat * 4);
-  int drc = run_zimage_dit(zi, cap_d, L_cap, H_lat, W_lat, steps, shift, req->seed, lat_d, cb, cb_ctx, &res->dit_ms);
+  int drc = run_zimage_dit(zi, cap_d, L_cap, H_lat, W_lat, steps, shift, req->seed, req->diversity, lat_d, cb, cb_ctx, &res->dit_ms);
   cudaFree(cap_d);
   if (drc != 0) {
     cudaFree(lat_d);

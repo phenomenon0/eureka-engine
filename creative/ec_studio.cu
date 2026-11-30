@@ -450,7 +450,8 @@ extern "C" int ec_studio_gen_image_v8(
     zreq.seed = req->seed;
     zreq.width = W; zreq.height = H;
     zreq.steps = (req->steps >= 4 && req->steps <= 20) ? req->steps : 8;
-    zreq.shift = 3.0f;
+    zreq.shift = (req->shift >= 1.0f && req->shift <= 8.0f) ? req->shift : 0.0f;
+    zreq.diversity = req->diversity;
     zreq.loras = nl > 0 ? lstack : NULL;
     zreq.n_loras = nl;
     zreq.tile_upscale = req->tile_upscale;
@@ -459,6 +460,13 @@ extern "C" int ec_studio_gen_image_v8(
     h = hash_mix_str(h, req->checkpoint_query);
     for (int i = 0; i < nl; i++) h = hash_mix_str(h, lstack[i].path);
     h ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ (uint64_t)zreq.steps;
+    {
+      float div_c = (req->diversity > 0.0f) ? (req->diversity < 1.0f ? req->diversity : 1.0f) : 0.0f;
+      uint32_t div_bits = 0, sh_bits = 0;
+      memcpy(&div_bits, &div_c, 4);
+      memcpy(&sh_bits, &zreq.shift, 4);
+      h ^= ((uint64_t)div_bits * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)sh_bits * 0xBF58476D1CE4E5B9ULL);
+    }
     uint32_t tag32 = next_artifact_hash32(st, h);
     snprintf(res->file_main, sizeof res->file_main, "%s/zimage_%u_%08x.png", st->artifact_dir, req->seed, tag32);
 
@@ -531,12 +539,21 @@ extern "C" int ec_studio_gen_image_v8(
     freq.denoise = req->denoise;
     freq.tile_upscale = req->tile_upscale;
     freq.tier = req->tier;
+    freq.diversity = req->diversity;
 
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed);
     tag = hash_mix_str(tag, ckpt_path);
     tag = hash_mix_str(tag, req->neg_prompt);
     for (int i = 0; i < nl; i++) tag = hash_mix_str(tag, lstack[i].path);
     tag ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ ((uint64_t)freq.steps << 8) ^ (uint64_t)(int)(req->cfg_scale * 100.0f);
+    {
+      float div_c = (req->diversity > 0.0f) ? (req->diversity < 1.0f ? req->diversity : 1.0f) : 0.0f;
+      float sh_v = (req->shift >= 1.0f && req->shift <= 8.0f) ? req->shift : 0.0f;
+      uint32_t div_bits = 0, sh_bits = 0;
+      memcpy(&div_bits, &div_c, 4);
+      memcpy(&sh_bits, &sh_v, 4);
+      tag ^= ((uint64_t)div_bits * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)sh_bits * 0xBF58476D1CE4E5B9ULL);
+    }
     if (init_rgb) tag ^= 0x12101210ULL;
     if (mask_gray) tag ^= 0xA1B2C3D4ULL;
     if (req->tile_upscale) tag ^= 0x20002000ULL;

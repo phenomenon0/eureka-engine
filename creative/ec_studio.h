@@ -93,6 +93,8 @@ typedef struct {
   float                   denoise;           // 0.05..1.0
   int                     outpaint_pad[4];   // left, top, right, bottom pixels
   int                     tile_upscale;      // 1 -> 2x overlapping tiled latent detail upscale
+  float                   shift;             // 0.0 = auto (1.0..8.0 AuraFlow shift override)
+  float                   diversity;         // 0.0..1.0 (default 0.0 = 100% deterministic legacy replay)
 } ec_studio_image_v8_t;
 
 typedef struct {

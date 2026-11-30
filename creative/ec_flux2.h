@@ -43,6 +43,7 @@ typedef struct {
   float                 denoise;             // 0.05..1.0 (default 1.0 for txt2img, 0.72 for img2img)
   int                   tile_upscale;        // 1 -> run 2x overlapping tiled latent detail upscale
   ec_tier_t             tier;                // EC_TIER_FAST (Q8_G64 + SageAttn-I8) or EC_TIER_EXACT (BF16 + FA2 oracle)
+  float                 diversity;           // 0.0..1.0 (default 0.0 = 100% deterministic legacy replay)
 } ec_flux2_req_t;
 
 typedef struct {

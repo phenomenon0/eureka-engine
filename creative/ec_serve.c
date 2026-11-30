@@ -236,7 +236,7 @@ typedef struct {
   int           full_model;
   uint32_t      seed;
   int           width, height, steps, frames, bpm, with_audio, grid_res, fps, num_gaussians;
-  float         duration_sec, cfg_scale, shift, denoise, repaint_start, repaint_end, rescale_t;
+  float         duration_sec, cfg_scale, shift, diversity, denoise, repaint_start, repaint_end, rescale_t;
   // v8 Multimodal Inputs
   char          init_image[256];
   char          mask_image[256];
@@ -329,6 +329,17 @@ static int parse_stem_mode(const char *j, int def) {
   double n = json_get_num(j, "stem_mode", (double)def);
   int iv = (int)n;
   return (iv == 0 || iv == 2 || iv == 4 || iv == 8) ? iv : def;
+}
+
+static float parse_diversity(const char *j) {
+  double d = json_get_num(j, "diversity", -1e9);
+  if (d <= -1e8) {
+    double v = json_get_num(j, "variety", -1e9);
+    d = (v > -1e8) ? (v / 100.0) : 0.0;
+  }
+  if (!(d >= 0.0)) d = 0.0;
+  if (d > 1.0) d = 1.0;
+  return (float)d;
 }
 
 // Parse JSON array "loras": [ { "path": "...", "strength": 0.8 }, ... ]
@@ -427,7 +438,8 @@ static void *job_runner_thread(void *arg) {
     ec_studio_image_v8_t iq = {};
     iq.prompt = j->prompt; iq.neg_prompt = j->neg_prompt[0] ? j->neg_prompt : NULL;
     iq.seed = j->seed; iq.width = j->width; iq.height = j->height; iq.steps = j->steps;
-    iq.cfg_scale = j->cfg_scale; iq.tier = tier; iq.photoreal = j->photoreal;
+    iq.cfg_scale = j->cfg_scale; iq.shift = j->shift; iq.diversity = j->diversity;
+    iq.tier = tier; iq.photoreal = j->photoreal;
     iq.checkpoint_query = j->checkpoint[0] ? j->checkpoint : NULL;
     iq.loras = j->n_loras > 0 ? j->loras : NULL; iq.n_loras = j->n_loras;
     iq.init_image_path = j->init_image[0] ? j->init_image : NULL;
@@ -801,6 +813,7 @@ static void *client_thread(void *arg) {
     j->duration_sec = (float)json_get_num(body, "duration_sec", req_full == 1 ? 10.0 : 2.0);
     j->cfg_scale = (float)json_get_num(body, "cfg_scale", 0.0);
     j->shift = (float)json_get_num(body, "shift", 0.0);
+    j->diversity = parse_diversity(body);
     j->denoise = (float)json_get_num(body, "denoise", 0.0);
     j->repaint_start = (float)json_get_num(body, "repaint_start", 0.0);
     j->repaint_end = (float)json_get_num(body, "repaint_end", 0.0);
@@ -934,6 +947,8 @@ static void *client_thread(void *arg) {
     iq.neg_prompt = neg_prompt[0] ? neg_prompt : NULL;
     iq.seed = seed; iq.width = w; iq.height = h; iq.steps = steps;
     iq.cfg_scale = (float)json_get_num(body, "cfg_scale", 1.0);
+    iq.shift = (float)json_get_num(body, "shift", 0.0);
+    iq.diversity = parse_diversity(body);
     iq.tier = tier; iq.photoreal = photoreal;
     iq.checkpoint_query = ckpt[0] ? ckpt : NULL;
     iq.loras = n_loras > 0 ? loras : NULL; iq.n_loras = n_loras;

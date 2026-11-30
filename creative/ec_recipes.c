@@ -38,9 +38,9 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "Z-Image-Turbo 6B · Technicolor LoRA · 8 steps", "z_image_turbo_bf16", "zimage-technically-color", 0.55f, 1280, 720, 8, 1954, 1
   },
   {
-    "zimage-old-master-oil", "Museum Old Master Chiaroscuro Oil Painting", "Fine Art", "image",
-    "class1cpa1nt, baroque museum oil painting on linen canvas of a glass decanter, sliced blood oranges, and tarnished silver goblet on a dark walnut table, dramatic Vermeer window chiaroscuro, visible impasto brushwork and subtle varnish craquelure",
-    "Z-Image-Turbo 6B · Classic Painting LoRA · 8 steps", "z_image_turbo_bf16", "zimage-classic-painting", 0.85f, 896, 1152, 8, 1665, 1
+    "zimage-old-master-oil", "Old Master Chiaroscuro Oil Painting", "Fine Art", "image",
+    "class1cpa1nt, full-bleed oil painting of a glass decanter, sliced blood oranges, and tarnished silver goblet on a dark walnut table, soft north-window sidelight, rich umber chiaroscuro shadows, warm ochre highlights, visible impasto brushwork",
+    "Z-Image-Turbo 6B · Classic Painting LoRA · 8 steps", "z_image_turbo_bf16", "zimage-classic-painting", 0.58f, 896, 1152, 8, 1665, 1
   },
   {
     "flux2-base-fine-art-28", "FLUX.2 Base 4B — 28-Step CFG-Zero* Editorial", "Fine Art", "image",
@@ -368,9 +368,9 @@ static const ec_lora_catalog_item_t ELITE_LORA_CATALOG[] = {
   {"zimage-technically-color", "1950s 3-Strip Technicolor (t3chnic4lly)", "zimage", "lora", 32, 0.55f,
    "t3chnic4lly", "ostris/zimage_technically_color", "zimage-technically-color.safetensors",
    "Lush dye-transfer 3-strip Technicolor palettes with rich emerald shadows and cinema tungsten density."},
-  {"zimage-classic-painting", "Museum Old Master Oil (class1cpa1nt)", "zimage", "lora", 32, 0.85f,
+  {"zimage-classic-painting", "Museum Old Master Oil (class1cpa1nt)", "zimage", "lora", 32, 0.58f,
    "class1cpa1nt", "ostris/zimage_classic_painting", "zimage-classic-painting.safetensors",
-   "Baroque & Dutch Golden Age impasto brushwork, Vermeer chiaroscuro lighting, linen canvas texture."},
+   "Baroque & Dutch Golden Age impasto brushwork, soft north-window chiaroscuro lighting, linen canvas texture."},
   // --- FLUX.2-klein-4B Photoreal Image LoRAs ---
   {"flux2-consistence-edit-4b", "Identity & Subject Consistency (r128)", "flux2", "lora", 128, 0.85f,
    "consistent subject, natural lighting", "xocialize/consistence-edit-FLUX.2-klein-4B-lora", "flux2-consistence-edit-4b.safetensors",
