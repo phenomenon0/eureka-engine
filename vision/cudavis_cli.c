@@ -9,10 +9,19 @@
 #include "vpre.h"
 #include <ctype.h>
 #include <errno.h>
+#ifndef _WIN32
 #include <poll.h>
+#else
+#include <io.h>
+#include <fcntl.h>
+__declspec(dllimport) void* __stdcall GetStdHandle(unsigned long nStdHandle);
+__declspec(dllimport) int __stdcall PeekNamedPipe(void* h, void* buf, unsigned long sz, unsigned long* nread, unsigned long* avail, unsigned long* left);
+__declspec(dllimport) void __stdcall Sleep(unsigned long ms);
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -24,10 +33,11 @@ static int mkdir_p(const char *dir) {
   if (!tmp) return -1;
   memcpy(tmp, dir, n + 1);
   for (char *p = tmp + 1; *p; p++) {
-    if (*p == '/') {
+    if (*p == '/' || *p == '\\') {
+      char sep = *p;
       *p = 0;
       if (mkdir(tmp, 0755) != 0 && errno != EEXIST) { free(tmp); return -1; }
-      *p = '/';
+      *p = sep;
     }
   }
   int rc = (mkdir(tmp, 0755) != 0 && errno != EEXIST) ? -1 : 0;
@@ -434,12 +444,28 @@ static int daemon_main(int argc, char **argv) {
         timeout_ms = (int)(rem * 1000.0) + 10;
       }
     }
+    int pr = 1;
+#ifndef _WIN32
     struct pollfd pfd = {STDIN_FILENO, POLLIN, 0};
-    int pr = poll(&pfd, 1, timeout_ms);
+    pr = poll(&pfd, 1, timeout_ms);
     if (pr < 0) {
       if (errno == EINTR) continue;
       break;
     }
+#else
+    if (timeout_ms >= 0) {
+      void *hin = GetStdHandle((unsigned long)-10);  // STD_INPUT_HANDLE
+      double deadline = now() + (double)timeout_ms / 1000.0;
+      pr = 0;
+      for (;;) {
+        unsigned long avail = 0;
+        if (!PeekNamedPipe(hin, NULL, 0, NULL, &avail, NULL)) { pr = 1; break; }  // EOF or non-pipe -> let read() decide
+        if (avail > 0) { pr = 1; break; }
+        if (now() >= deadline) { pr = 0; break; }
+        Sleep(10);
+      }
+    }
+#endif
     if (pr == 0) {
       if (ds.w && ds.idle_sec > 0.0 && (now() - ds.last_used) >= ds.idle_sec) daemon_unload(&ds, "idle-timeout");
       continue;

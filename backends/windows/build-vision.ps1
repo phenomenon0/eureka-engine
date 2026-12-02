@@ -48,7 +48,12 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
   cmd /c "`"$bat`" >nul && set" | ForEach-Object { if ($_ -match '^([^=]+)=(.*)$') { Set-Item -Path "Env:$($matches[1])" -Value $matches[2] } }
 }
 $nv = Join-Path $CudaPath 'bin\nvcc.exe'
-Run $nv @('-O3', '-fmad=false', "-arch=$Arch", '-std=c++17', '-DVITC_NO_CUBLAS', '-I', $Vis, '-I', (Join-Path $Root 'host'), '-c', (Join-Path $Vis 'vitc.cu'), '-o', (Join-Path $Obj 'vitc.obj'))
+$genc = if ($Arch -eq 'multi') {
+  @('-gencode=arch=compute_75,code=sm_75', '-gencode=arch=compute_80,code=sm_80',
+    '-gencode=arch=compute_86,code=sm_86', '-gencode=arch=compute_89,code=sm_89',
+    '-gencode=arch=compute_90,code=sm_90', '-gencode=arch=compute_120,code=compute_120')
+} else { @("-arch=$Arch") }
+Run $nv (@('-O3', '-fmad=false') + $genc + @('-std=c++17', '-DVITC_NO_CUBLAS', '-I', $Vis, '-I', (Join-Path $Root 'host'), '-c', (Join-Path $Vis 'vitc.cu'), '-o', (Join-Path $Obj 'vitc.obj')))
 $exe = Join-Path $Out 'cudavis-cli.exe'
 $rt = Get-ChildItem (Join-Path $env:ProgramFiles 'LLVM\lib\clang') -Recurse -Filter 'clang_rt.builtins-x86_64.lib' | Select-Object -First 1
 Run $Clang @('-O3', '-o', $exe, (Join-Path $Obj 'cudavis_cli.o'), (Join-Path $Obj 'vpre.o'), (Join-Path $Obj 'vmm.o'), (Join-Path $Obj 'vitc.obj'),

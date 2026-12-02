@@ -77,21 +77,46 @@ static bool cowrie_init_api(void) {
   if (cowrie_api.loaded != 0) {
     return cowrie_api.loaded > 0;
   }
-  const char* cands[5] = {
+  char user_cand[1024] = {0};
+#if defined(_WIN32)
+  const char* la = getenv("LOCALAPPDATA");
+  if (la && la[0]) snprintf(user_cand, sizeof user_cand, "%s\\Eureka\\cowrie_core.dll", la);
+  const char* cands[6] = {
     getenv("COWRIE_LIB"),
-    "/tmp/cowrie-cargo-target/release/libcowrie_core.so",
-    "/home/omen/.local/lib/libcowrie_core.so",
-    "libcowrie_core.so",
-    NULL
+    user_cand[0] ? user_cand : NULL,
+    "cowrie_core.dll",
+    "libcowrie_core.dll",
+    NULL, NULL
   };
+#elif defined(__APPLE__)
+  const char* home = getenv("HOME");
+  if (home && home[0]) snprintf(user_cand, sizeof user_cand, "%s/.local/lib/libcowrie_core.dylib", home);
+  const char* cands[6] = {
+    getenv("COWRIE_LIB"),
+    user_cand[0] ? user_cand : NULL,
+    "libcowrie_core.dylib",
+    "/usr/local/lib/libcowrie_core.dylib",
+    NULL, NULL
+  };
+#else
+  const char* home = getenv("HOME");
+  if (home && home[0]) snprintf(user_cand, sizeof user_cand, "%s/.local/lib/libcowrie_core.so", home);
+  const char* cands[6] = {
+    getenv("COWRIE_LIB"),
+    user_cand[0] ? user_cand : NULL,
+    "libcowrie_core.so",
+    "/usr/local/lib/libcowrie_core.so",
+    NULL, NULL
+  };
+#endif
   void* dl = NULL;
-  for (int i = 0; cands[i] != NULL; i += 1) {
-    if (cands[i][0] == 0) continue;
+  for (int i = 0; i < 6; i += 1) {
+    if (!cands[i] || cands[i][0] == 0) continue;
     dl = dlopen(cands[i], RTLD_LAZY | RTLD_LOCAL);
     if (dl != NULL) break;
   }
   if (!dl) {
-    fprintf(stderr, "cowrie: libcowrie_core.so not found (set COWRIE_LIB); StatePage persistence off\n");
+    fprintf(stderr, "cowrie: cowrie_core library not found (set COWRIE_LIB); StatePage persistence off\n");
     cowrie_api.loaded = -1;
     return false;
   }
@@ -126,7 +151,9 @@ static const char* cowrie_state_dir(void) {
     if (d && d[0] != 0) {
       if (cowrie_init_api()) {
         mkdir(d, 0700);
+#ifndef _WIN32
         chmod(d, 0700);
+#endif
         cowrie_dir_cached = d;
       }
     }

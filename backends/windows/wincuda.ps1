@@ -119,7 +119,7 @@ $lines.InsertRange($i + 1, [string[]]$pad)
 #    image is llb_img_req with an empty llb_img_spec; llb_img_state == 1 (no rows) is still required, so an image
 #    request (state 2) keeps one step a bang.
 $i = Find-One '    && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()' 'gen_ok'
-$lines[$i] = '    && !llb_hidden_path && !llb_img_dump && (!llb_img_req || llb_img_spec[0] == 0) && llb_img_state == 1 && !llb_pfx_on() /* XPLAT-WIN: wincuda.ps1 */'
+$lines[$i] = '    && !llb_hidden_path && !llb_img_dump && (llb_img_state == 1 || (llb_img_state == 2 && llb_img_cur + 1 >= llb_img_k && llb_img_seen == llb_img_n)) && !llb_pfx_on() /* XPLAT-WIN: wincuda.ps1 (vision post-prefill parity) */'
 
 # 4. the corpus. Measured (RTX 3090, driver 610.88, Windows 11): a process that ends without cuMemFree on its
 #    cuMemAllocManaged block (a plain return, _exit, abort, or a kill) leaves the block's size charged to the system
@@ -208,12 +208,90 @@ $lines.InsertRange($i + 2, [string[]]$map)
 #    engine names an event, Local\llb-engine-exit-<its pid>; setting it makes a thread free the corpus and end the
 #    process (exit code 3), even mid-request. llb-serve sets it before any TerminateProcess and waits for the exit.
 #
-# 5. the kernel cache. gpu_load maps <exe>.gpu and, when its key is stale, gpu_make rewrites it with fopen("wb") while
-#    the old file is still open and mapped. POSIX allows that; Windows refuses to truncate a mapped file, so the write
-#    failed silently and every start compiled the kernels again (~80 s on an RTX 3090). Unmap and close it first.
-$i = Find-One '    gpu_note(path);' 'gpu_load''s stale branch'
-$lines[$i] = '    if (bin != NULL && bin != MAP_FAILED) munmap(bin, st.st_size);  // XPLAT-WIN (wincuda.ps1): Windows keeps a mapped file' + $nl +
-  '    if (fd >= 0) close(fd), fd = -1;  // from being rewritten' + $nl + $lines[$i]
+# 5. the kernel cache (writable user dir %BEND_GPU_CACHE_DIR% -> %LOCALAPPDATA%\Eureka\nvrtc -> %TEMP%\eureka-nvrtc-cache,
+#    keyed by gpu_hash() + sm_XY, with bundled <exe>.gpu read fallback; avoids read-only Program Files failures AND Windows
+#    locked-mmap truncation failures).
+$i = Find-One '  cuDeviceTotalMem(&span, gpu_dev);' 'gpu_span body'
+$cacheHelpers = @(
+  '// XPLAT-WIN (backends/windows/wincuda.ps1): writable per-user NVRTC kernel cache keyed by gpu_hash() + sm_XY',
+  'static void gpu_win_mkdirs(const char* dir) {',
+  '  char tmp[4096];',
+  '  size_t n = strlen(dir);',
+  '  if (n == 0 || n >= sizeof tmp) return;',
+  '  memcpy(tmp, dir, n + 1);',
+  '  for (size_t k = 1; k < n; k += 1) {',
+  '    if (tmp[k] == ''/'' || tmp[k] == ''\\'') {',
+  '      if (k == 2 && tmp[1] == '':'') continue;',
+  '      char sep = tmp[k];',
+  '      tmp[k] = 0;',
+  '      mkdir(tmp, 0755);',
+  '      tmp[k] = sep;',
+  '    }',
+  '  }',
+  '  mkdir(tmp, 0700);',
+  '}',
+  'static const char* gpu_user_cache_path(void) {',
+  '  static char out[4096];',
+  '  char base[3800];',
+  '  int ok = 0;',
+  '  const char* explicit_dir = getenv("BEND_GPU_CACHE_DIR");',
+  '  if (explicit_dir != NULL && explicit_dir[0] != 0 && snprintf(base, sizeof base, "%s", explicit_dir) < (int)sizeof base) {',
+  '    gpu_win_mkdirs(base); ok = 1;',
+  '  }',
+  '  if (!ok) {',
+  '    const char* la = getenv("LOCALAPPDATA");',
+  '    if (la != NULL && la[0] != 0 && snprintf(base, sizeof base, "%s\\Eureka\\nvrtc", la) < (int)sizeof base) {',
+  '      gpu_win_mkdirs(base); ok = 1;',
+  '    }',
+  '  }',
+  '  if (!ok) {',
+  '    const char* td = getenv("TEMP");',
+  '    if (td == NULL || td[0] == 0) td = getenv("TMP");',
+  '    if (td != NULL && td[0] != 0 && snprintf(base, sizeof base, "%s\\eureka-nvrtc-cache", td) < (int)sizeof base) {',
+  '      gpu_win_mkdirs(base); ok = 1;',
+  '    }',
+  '  }',
+  '  if (!ok) return NULL;',
+  '  int cc[2] = {0, 0};',
+  '  cuDeviceGetAttribute(cc, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, gpu_dev);',
+  '  cuDeviceGetAttribute(cc + 1, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, gpu_dev);',
+  '  u64 h = gpu_hash();',
+  '  if (snprintf(out, sizeof out, "%s\\engine_gpu-%016llx-sm%d%d.gpu", base, (unsigned long long)h, cc[0], cc[1]) >= (int)sizeof out) return NULL;',
+  '  return out;',
+  '}',
+  'static bool gpu_try_load_file(const char* p) {',
+  '  if (p == NULL) return false;',
+  '  int fd = open(p, O_RDONLY);',
+  '  struct stat st = { 0 };',
+  '  if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 8) {',
+  '    if (fd >= 0) close(fd);',
+  '    return false;',
+  '  }',
+  '  char* bin = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);',
+  '  close(fd);',
+  '  if (bin == NULL || bin == MAP_FAILED) return false;',
+  '  u64 key = 0;',
+  '  memcpy(&key, bin, 8);',
+  '  bool ok = (key == gpu_hash()) && (cuModuleLoadData(&gpu_lib, bin + 8) == CUDA_SUCCESS);',
+  '  munmap(bin, (size_t)st.st_size);',
+  '  return ok;',
+  '}'
+)
+$lines.InsertRange($i + 3, [string[]]$cacheHelpers)
+
+$iPath = Find-One '  const char* path = gpu_path();' 'gpu_load path'
+$iMake = Find-One '    gpu_make(path);' 'gpu_load gpu_make'
+$lines.RemoveRange($iPath, ($iMake + 2) - $iPath)
+$loadBlock = @(
+  '  const char* cache = gpu_user_cache_path();',
+  '  const char* bundled = gpu_path();',
+  '  if (!gpu_try_load_file(cache) && !gpu_try_load_file(bundled)) {',
+  '    const char* dest = cache != NULL ? cache : bundled;',
+  '    gpu_note(dest);',
+  '    gpu_make(dest);',
+  '  }'
+)
+$lines.InsertRange($iPath, [string[]]$loadBlock)
 
 # 7. the weight copies. io_put sends a file read into the managed corpus through the copy engine (cuMemcpyHtoD) only
 #    from 16 MiB up; smaller ones are a CPU memcpy. Under WDDM a CPU write to managed memory faults page by page:

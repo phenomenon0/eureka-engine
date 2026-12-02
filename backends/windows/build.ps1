@@ -456,7 +456,8 @@ if ($NoCuda) {
       $rtLib = Join-Path $rtDir 'lib\windows\clang_rt.builtins-x86_64.lib'
       $cl = Join-Path $Cuda 'lib\x64'
       $o = Join-Path $CudaObj 'llb-engine.o'
-      $rc = Run $ClangExe @('-DBEND_CUDA=1', '-I', (Join-Path $Cuda 'include'), '-std=c11', '-O3', '-ffp-contract=off',
+      $rc = Run $ClangExe @('-DBEND_CUDA=1', '-I', (Join-Path $Cuda 'include'), '-I', (Join-Path $tree 'host'),
+                            '-std=c11', '-O3', '-ffp-contract=off',
                             '-D_CRT_SECURE_NO_WARNINGS', '-D_CRT_DECLARE_NONSTDC_NAMES=0', '-I', $Compat,
                             '-Wno-deprecated-declarations', '-c', $winC, '-o', $o)
       if ($rc -eq 0) {
@@ -571,9 +572,9 @@ if ($NoVulkan) {
       $crCObjs = @()
       $crCFlags = @('-std=c11', '-O3', '-DEC_BACKEND_VULKAN=1', '-D_POSIX_C_SOURCE=200809L',
                     '-D_CRT_SECURE_NO_WARNINGS', $nonstd, '-I', $Compat, '-I', $CrSrc, '-I', $vkInc)
-      $crCFiles = @('ec_safetensors.c', 'ec_flow.c', 'ec_media.c', 'ec_cowrie.c', 'ec_director.c',
-                    'ec_storage.c', 'ec_nvenc.c', 'ec_serve.c', 'ec_tokenizer.c', 'ec_tokenizer_umt5.c',
-                    'backends\ec_backend_vulkan.c')
+      $crCFiles = @('ec_safetensors.c', 'ec_cowrie.c', 'ec_flow.c', 'ec_media.c', 'ec_nvenc.c',
+                    'ec_storage.c', 'ec_bpe.c', 'ec_unigram.c', 'ec_recipes.c', 'ec_serve.c',
+                    'backends\ec_backend_vulkan.c', 'backends\ec_frontier_stubs.c')
       $rcCr = 0
       foreach ($f in $crCFiles) {
         if ($rcCr -ne 0) { break }
@@ -584,8 +585,8 @@ if ($NoVulkan) {
       $crCppFlags = @('-std=c++17', '-O3', '-DEC_BACKEND_VULKAN=1', '-D_POSIX_C_SOURCE=200809L',
                       '-D_CRT_SECURE_NO_WARNINGS', $nonstd, '-Wno-unknown-pragmas', '-x', 'c++',
                       '-I', $Compat, '-I', $CrSrc, '-I', $vkInc)
-      $crCuFiles = @('ec_dit.cu', 'ec_vram.cu', 'ec_models.cu', 'ec_flux2.cu',
-                     'ec_acestep.cu', 'ec_wan22.cu', 'ec_trellis2.cu', 'ec_lora.cu')
+      $crCuFiles = @('ec_dit.cu', 'ec_vram_pool.cu', 'ec_models.cu', 'ec_lora.cu',
+                     'ec_flux2.cu', 'ec_acestep.cu', 'ec_trellis2.cu', 'ec_wan22.cu', 'ec_studio.cu')
       foreach ($f in $crCuFiles) {
         if ($rcCr -ne 0) { break }
         $o = Join-Path $VkObj ('cr_' + ([IO.Path]::GetFileNameWithoutExtension($f)) + '.o')
