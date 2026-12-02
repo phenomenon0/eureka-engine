@@ -575,7 +575,8 @@ extern "C" int ec_studio_gen_image_v8(
                has_outpaint ? "flux2_outpaint" : (mask_gray ? "flux2_inpaint" : (init_rgb ? "flux2_img2img" : (is_base ? "flux2_base_4b" : "flux2_photoreal"))));
       snprintf(res->checkpoint_used, sizeof res->checkpoint_used, "%s", fres.checkpoint_used);
       res->width = fres.width; res->height = fres.height;
-      res->steps_run = fres.steps_run; res->lora_tensors_fused = fres.lora_tensors_fused;
+      res->steps_run = fres.steps_run; res->steps_skipped = fres.steps_skipped;
+      res->lora_tensors_fused = fres.lora_tensors_fused;
       res->text_enc_ms = fres.text_enc_ms; res->dit_ms = fres.dit_ms;
       res->vae_ms = fres.vae_ms; res->gpu_ms = fres.total_ms;
       return 0;

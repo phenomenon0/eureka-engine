@@ -147,6 +147,32 @@ int ec_ops_split_d_attn_bf16(
     const uint16_t *Q_bf, const uint16_t *K_bf, const uint16_t *V_bf,
     uint16_t *O_bf, int S, int D, float scale, cudaStream_t stream);
 
+// 8. v19 Per-Row/Per-Channel W8A8 INT8 TensorCore GEMM (3-stage cp.async, 225+ TOPS on sm_86!)
+int ec_ops_quantize_bf16_i8_row(
+    const uint16_t *src_bf16, int8_t *dst_i8, float *dst_sc,
+    int rows, int cols, cudaStream_t stream);
+
+int ec_ops_f32_to_i8_row(
+    const float *src_f32, int8_t *dst_i8, float *dst_sc,
+    int rows, int cols, cudaStream_t stream);
+
+int ec_ops_rmsnorm_adaln_i8_row(
+    const float *x, const float *w, const float *scale, const float *shift,
+    int8_t *dst_i8, float *dst_sc,
+    int rows, int dim, float eps, cudaStream_t stream);
+
+int ec_ops_layernorm_adaln_i8_row(
+    const float *x, const float *w, const float *b,
+    const float *scale, const float *shift,
+    int8_t *dst_i8, float *dst_sc,
+    int rows, int dim, float eps, cudaStream_t stream);
+
+int ec_ops_gemm_w8a8(
+    const int8_t *X_i8, const float *x_sc,
+    const int8_t *W_i8, const float *w_sc,
+    const float *bias, float *Y_f32, uint16_t *Y_bf16,
+    int M, int N, int K, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
