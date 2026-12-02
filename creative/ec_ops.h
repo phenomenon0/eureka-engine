@@ -173,6 +173,23 @@ int ec_ops_gemm_w8a8(
     const float *bias, float *Y_f32, uint16_t *Y_bf16,
     int M, int N, int K, cudaStream_t stream);
 
+// 9. Shared NHWC AutoencoderKL VAE & RF-SDE Primitives (deduplicated across FLUX.2 & Z-Image)
+int ec_ops_nhwc_gn_silu_bf16(
+    const float *x_nhwc, float *stats64_d, const float *gamma, const float *beta,
+    uint16_t *y_bf16, int M, int C, float eps, int apply_silu, cudaStream_t stream);
+
+int ec_ops_upsample2x_nhwc_bf16(
+    const float *x_nhwc, uint16_t *y_bf16, int H, int W, int C, cudaStream_t stream);
+
+int ec_ops_vae_conv_out_rgb8_nhwc(
+    const uint16_t *X_nhwc, const uint16_t *W_ohwi, const float *bias,
+    uint8_t *out_rgb, int H, int W, cudaStream_t stream);
+
+int ec_ops_rf_sde_step(
+    float *xt, const float *vt, long n,
+    float sigma, float sigma_next, float c_keep, float gamma, uint32_t eta_seed,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

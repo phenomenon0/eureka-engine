@@ -12,44 +12,16 @@
 #include "ec_media.h"
 #include "ec_ops.h"
 #include "ec_safetensors.h"
+#include "ec_dit_common.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
-static double zi_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
-
-static inline uint16_t zi_f32_to_bf16_h(float f) {
-  uint32_t u; memcpy(&u, &f, 4);
-  u += 0x7FFFu + ((u >> 16) & 1u);
-  return (uint16_t)(u >> 16);
-}
-static inline float zi_bf16_to_f32_h(uint16_t b) {
-  uint32_t u = ((uint32_t)b) << 16;
-  float f; memcpy(&f, &u, 4);
-  return f;
-}
-static __device__ __forceinline__ uint16_t zi_f32_to_bf16_d(float f) {
-  __nv_bfloat16 b = __float2bfloat16_rn(f);
-  uint16_t u; memcpy(&u, &b, 2);
-  return u;
-}
-static __device__ __forceinline__ float zi_bf16_to_f32_d(uint16_t b) {
-  uint32_t u = ((uint32_t)b) << 16;
-  return __uint_as_float(u);
-}
-static __device__ __forceinline__ float zi_warp_sum(float v) {
-  #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  return v;
-}
+#define zi_now_ms ec_now_ms
+#define zi_f32_to_bf16_h ec_f32_to_bf16_h
+#define zi_bf16_to_f32_h ec_bf16_to_f32_h
+#define zi_f32_to_bf16_d ec_f32_to_bf16_d
+#define zi_bf16_to_f32_d ec_bf16_to_f32_d
+#define zi_warp_sum ec_warp_sum_d
 
 // ===========================================================================
 // 1. CUDA Kernels (Qwen3-4B, Z-Image S3-DiT NextDiT, & FLUX.1 16ch NHWC VAE)
@@ -354,36 +326,6 @@ __global__ void k_zi_fill_pad_rows(float *dst, const float *pad_vec, int start_r
   dst[(long)(start_row + (int)(idx / D)) * D + (int)(idx % D)] = pad_vec[idx % D];
 }
 
-// Zero-sync GPU-resident SplitMix64 Box-Muller RF-SDE churn
-static __device__ __forceinline__ uint64_t zi_sm64_dev(uint64_t x) {
-  x += 0x9E3779B97F4A7C15ULL;
-  x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-  return x ^ (x >> 31);
-}
-__global__ void k_zi_rf_sde_step_gpu(
-    float *__restrict__ xt, const float *__restrict__ v_cur,
-    long n, float sigma, float sigma_next, float c_keep, float gamma, uint32_t seed) {
-  long p = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  long i0 = p * 2;
-  if (i0 >= n) return;
-  uint64_t h1 = zi_sm64_dev(((uint64_t)seed << 32) ^ (uint64_t)i0 ^ 0x21A6E002026ULL);
-  uint64_t h2 = zi_sm64_dev(h1 ^ 0xD1AE57019E3779B9ULL);
-  float u1 = ((float)(h1 >> 40) + 0.5f) * (1.0f / 16777216.0f);
-  float u2 = ((float)(h2 >> 40) + 0.5f) * (1.0f / 16777216.0f);
-  float r = sqrtf(-2.0f * logf(fmaxf(u1, 1e-7f)));
-  float ang = 6.28318530718f * u2;
-  float e0 = r * cosf(ang), e1 = r * sinf(ang);
-  {
-    float x = xt[i0], v = v_cur[i0];
-    xt[i0] = (1.0f - sigma_next) * (x - sigma * v) + sigma_next * (c_keep * (x + (1.0f - sigma) * v) + gamma * e0);
-  }
-  if (i0 + 1 < n) {
-    float x = xt[i0 + 1], v = v_cur[i0 + 1];
-    xt[i0 + 1] = (1.0f - sigma_next) * (x - sigma * v) + sigma_next * (c_keep * (x + (1.0f - sigma) * v) + gamma * e1);
-  }
-}
-
 // ===========================================================================
 // 2. High-Speed NHWC FLUX.1 16ch AutoencoderKL VAE Kernels (Zero im2col, Zero h_buf!)
 // ===========================================================================
@@ -403,182 +345,14 @@ __global__ void k_zi_vae_latent_scale_pad32_bf16(
   }
 }
 
-// Multi-CTA vectorized float4 GroupNorm stats over NHWC [M, C] (num_groups=32, C in {128, 256, 512})
-__global__ void __launch_bounds__(256) k_zi_nhwc_gn_stats(
-    const float *__restrict__ x_nhwc, float *__restrict__ stats64, int M, int C) {
-  const int grp   = blockIdx.x;
-  const int gc    = C >> 5;
-  const int gc4   = gc >> 2;
-  const int shift = (gc4 == 4) ? 2 : ((gc4 == 2) ? 1 : 0);
-  const int mask  = gc4 - 1;
-  const int c0    = grp * gc;
-  double s1 = 0.0, s2 = 0.0;
-  const long total_work = (long)M * gc4;
-  const long stride = (long)gridDim.y * blockDim.x;
-  for (long i = (long)blockIdx.y * blockDim.x + threadIdx.x; i < total_work; i += stride) {
-    const int m   = (int)(i >> shift);
-    const int dc4 = (int)(i & mask);
-    const float4 v = *(const float4 *)(x_nhwc + (long)m * C + c0 + (dc4 << 2));
-    s1 += (double)v.x + (double)v.y + (double)v.z + (double)v.w;
-    s2 += (double)v.x * (double)v.x + (double)v.y * (double)v.y +
-          (double)v.z * (double)v.z + (double)v.w * (double)v.w;
-  }
-  for (int o = 16; o > 0; o >>= 1) {
-    s1 += __shfl_xor_sync(0xffffffffu, s1, o);
-    s2 += __shfl_xor_sync(0xffffffffu, s2, o);
-  }
-  __shared__ double sm1[8], sm2[8];
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  if (lane == 0) { sm1[warp] = s1; sm2[warp] = s2; }
-  __syncthreads();
-  if (warp == 0) {
-    double a = (lane < 8) ? sm1[lane] : 0.0;
-    double b = (lane < 8) ? sm2[lane] : 0.0;
-    for (int o = 16; o > 0; o >>= 1) {
-      a += __shfl_xor_sync(0xffffffffu, a, o);
-      b += __shfl_xor_sync(0xffffffffu, b, o);
-    }
-    if (lane == 0) {
-      atomicAdd(&stats64[grp],      (float)a);
-      atomicAdd(&stats64[32 + grp], (float)b);
-    }
-  }
-}
-
-__global__ void __launch_bounds__(256) k_zi_nhwc_gn_apply_bf16(
-    const float *__restrict__ x_nhwc, const float *__restrict__ stats64,
-    const float *__restrict__ gamma, const float *__restrict__ beta,
-    uint16_t *__restrict__ y_bf16, int M, int C, float eps, int apply_silu) {
-  const int gc = C >> 5;
-  const float inv_n = 1.0f / ((float)M * (float)gc);
-  __shared__ float s_mean[32], s_rstd[32];
-  if (threadIdx.x < 32) {
-    const int g = threadIdx.x;
-    const float mean = stats64[g] * inv_n;
-    const float var  = fmaxf(stats64[32 + g] * inv_n - mean * mean, 0.0f);
-    s_mean[g] = mean;
-    s_rstd[g] = rsqrtf(var + eps);
-  }
-  __syncthreads();
-  const int c4_per_row = C >> 2;
-  const long idx4 = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  const long tot4 = (long)M * c4_per_row;
-  if (idx4 >= tot4) return;
-  const int c = (int)((idx4 % c4_per_row) << 2);
-  const int g = c / gc;
-  const float mean = s_mean[g], rstd = s_rstd[g];
-  const float4 xv = *(const float4 *)(x_nhwc + (idx4 << 2));
-  const float4 gv = *(const float4 *)(gamma + c);
-  const float4 bv = *(const float4 *)(beta  + c);
-  float v0 = (xv.x - mean) * rstd * gv.x + bv.x;
-  float v1 = (xv.y - mean) * rstd * gv.y + bv.y;
-  float v2 = (xv.z - mean) * rstd * gv.z + bv.z;
-  float v3 = (xv.w - mean) * rstd * gv.w + bv.w;
-  if (apply_silu) {
-    v0 = v0 / (1.0f + expf(-v0)); v1 = v1 / (1.0f + expf(-v1));
-    v2 = v2 / (1.0f + expf(-v2)); v3 = v3 / (1.0f + expf(-v3));
-  }
-  uint2 pack;
-  pack.x = (uint32_t)zi_f32_to_bf16_d(v0) | ((uint32_t)zi_f32_to_bf16_d(v1) << 16);
-  pack.y = (uint32_t)zi_f32_to_bf16_d(v2) | ((uint32_t)zi_f32_to_bf16_d(v3) << 16);
-  *(uint2 *)(y_bf16 + (idx4 << 2)) = pack;
-}
-
-__global__ void __launch_bounds__(256) k_zi_upsample2x_nhwc_bf16(
-    const float *__restrict__ x, uint16_t *__restrict__ y_bf16, int H, int W, int C) {
-  const int H2 = H * 2, W2 = W * 2;
-  const int c2_row = C >> 1;
-  const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= (long)H2 * W2 * c2_row) return;
-  const int c = (int)((idx % c2_row) << 1);
-  const long p = idx / c2_row;
-  const int oy = (int)(p / W2), ox = (int)(p - (long)oy * W2);
-  const float2 v = *(const float2 *)(x + ((long)(oy >> 1) * W + (ox >> 1)) * C + c);
-  *(uint32_t *)(y_bf16 + (idx << 1)) = (uint32_t)zi_f32_to_bf16_d(v.x) | ((uint32_t)zi_f32_to_bf16_d(v.y) << 16);
-}
-
-// Fused conv_out 3x3 (128->3) + [-1,1]->[0,255] RGB24 (16 pixels/CTA, 16 threads/pixel)
-__global__ void __launch_bounds__(256) k_zi_vae_conv_out_rgb8_nhwc(
-    const uint16_t *__restrict__ x_bf, const uint16_t *__restrict__ w_ohwi,
-    const float *__restrict__ bias, uint8_t *__restrict__ rgb_out, int H, int W) {
-  const int pix = (int)blockIdx.x * 16 + (threadIdx.x >> 4);
-  const int sub = threadIdx.x & 15;
-  if (pix >= H * W) return;
-  const int y = pix / W, x = pix - y * W;
-  float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f;
-  const int c0 = sub * 8;
-  for (int dy = -1; dy <= 1; dy++) {
-    const int iy = y + dy;
-    if ((unsigned)iy >= (unsigned)H) continue;
-    for (int dx = -1; dx <= 1; dx++) {
-      const int ix = x + dx;
-      if ((unsigned)ix >= (unsigned)W) continue;
-      const int tap = (dy + 1) * 3 + (dx + 1);
-      const uint16_t *xp = x_bf + ((long)(iy * W + ix) * 128 + c0);
-      const uint16_t *w0 = w_ohwi + ((0L * 9 + tap) * 128 + c0);
-      const uint16_t *w1 = w_ohwi + ((1L * 9 + tap) * 128 + c0);
-      const uint16_t *w2 = w_ohwi + ((2L * 9 + tap) * 128 + c0);
-      #pragma unroll
-      for (int k = 0; k < 8; k++) {
-        const float xv = zi_bf16_to_f32_d(xp[k]);
-        acc0 = fmaf(xv, zi_bf16_to_f32_d(w0[k]), acc0);
-        acc1 = fmaf(xv, zi_bf16_to_f32_d(w1[k]), acc1);
-        acc2 = fmaf(xv, zi_bf16_to_f32_d(w2[k]), acc2);
-      }
-    }
-  }
-  for (int o = 8; o > 0; o >>= 1) {
-    acc0 += __shfl_xor_sync(0xffffffffu, acc0, o);
-    acc1 += __shfl_xor_sync(0xffffffffu, acc1, o);
-    acc2 += __shfl_xor_sync(0xffffffffu, acc2, o);
-  }
-  if (sub == 0) {
-    float r = ((acc0 + bias[0]) * 0.5f + 0.5f) * 255.0f;
-    float g = ((acc1 + bias[1]) * 0.5f + 0.5f) * 255.0f;
-    float b = ((acc2 + bias[2]) * 0.5f + 0.5f) * 255.0f;
-    rgb_out[(long)pix * 3 + 0] = (uint8_t)fminf(fmaxf(r + 0.5f, 0.0f), 255.0f);
-    rgb_out[(long)pix * 3 + 1] = (uint8_t)fminf(fmaxf(g + 0.5f, 0.0f), 255.0f);
-    rgb_out[(long)pix * 3 + 2] = (uint8_t)fminf(fmaxf(b + 0.5f, 0.0f), 255.0f);
-  }
-}
-
 // ===========================================================================
 // 3. Weight Structs, Caches & Safetensors Upload Helpers
 // ===========================================================================
 static uint16_t *zi_upload_bf16(const ec_safetensors_t *st, const char *name) {
-  const ec_st_entry_t *t = ec_st_find(st, name);
-  if (!t) { fprintf(stderr, "[zimage] missing tensor: %s\n", name); return NULL; }
-  size_t nelem = t->nbytes / (t->dtype == EC_DTYPE_F32 ? 4 : 2);
-  uint16_t *d = NULL;
-  if (cudaMalloc(&d, nelem * 2) != cudaSuccess) return NULL;
-  if (t->dtype == EC_DTYPE_BF16) {
-    cudaMemcpy(d, ec_st_ptr(st, t), nelem * 2, cudaMemcpyHostToDevice);
-  } else if (t->dtype == EC_DTYPE_F32) {
-    const float *src = (const float *)ec_st_ptr(st, t);
-    uint16_t *tmp = (uint16_t *)malloc(nelem * 2);
-    for (size_t i = 0; i < nelem; i++) tmp[i] = zi_f32_to_bf16_h(src[i]);
-    cudaMemcpy(d, tmp, nelem * 2, cudaMemcpyHostToDevice);
-    free(tmp);
-  } else { cudaFree(d); return NULL; }
-  return d;
+  return ec_st_upload_bf16_ex(st, name, 0, "zimage");
 }
-
 static float *zi_upload_f32(const ec_safetensors_t *st, const char *name) {
-  const ec_st_entry_t *t = ec_st_find(st, name);
-  if (!t) { fprintf(stderr, "[zimage] missing f32 tensor: %s\n", name); return NULL; }
-  size_t nelem = t->nbytes / (t->dtype == EC_DTYPE_F32 ? 4 : 2);
-  float *d = NULL;
-  if (cudaMalloc(&d, nelem * 4) != cudaSuccess) return NULL;
-  if (t->dtype == EC_DTYPE_F32) {
-    cudaMemcpy(d, ec_st_ptr(st, t), nelem * 4, cudaMemcpyHostToDevice);
-  } else if (t->dtype == EC_DTYPE_BF16) {
-    const uint16_t *src = (const uint16_t *)ec_st_ptr(st, t);
-    float *tmp = (float *)malloc(nelem * 4);
-    for (size_t i = 0; i < nelem; i++) tmp[i] = zi_bf16_to_f32_h(src[i]);
-    cudaMemcpy(d, tmp, nelem * 4, cudaMemcpyHostToDevice);
-    free(tmp);
-  } else { cudaFree(d); return NULL; }
-  return d;
+  return ec_st_upload_f32_ex(st, name, "zimage");
 }
 
 static int zi_stream_bf16_into(const ec_safetensors_t *st, const char *name, uint16_t *dst_d, size_t expected_n, cudaStream_t s) {
@@ -1538,9 +1312,7 @@ static int run_zimage_dit(
       uint32_t eta_seed = seed ^ ((uint32_t)(step + 1) * 0x9E3779B9u) ^ 0xD1AE5701u;
       float gamma = fminf(0.36f * div * (1.0f - 0.45f * (float)step), 0.999f);
       float c_keep = sqrtf(fmaxf(0.0f, 1.0f - gamma * gamma));
-      long n_pairs = (lat_elems + 1) / 2;
-      k_zi_rf_sde_step_gpu<<<(int)((n_pairs + 255) / 256), 256, 0, s>>>(
-          x_lat_d, v_chw, lat_elems, sigma, sigma_next, c_keep, gamma, eta_seed);
+      ec_ops_rf_sde_step(x_lat_d, v_chw, lat_elems, sigma, sigma_next, c_keep, gamma, eta_seed, s);
       has_prev = 0; h_prev = 0.0f;
     } else if (use_res && !skip_mag) {
       ec_ops_res_multistep_step(x_lat_d, v_chw, old_x0, lat_elems, sigma, sigma_next, h_prev, has_prev, s);
@@ -1637,15 +1409,7 @@ static int zi_vae_gn_silu_nhwc(
   float *g = zi_vae_get_f32(zi, kw);
   float *b = zi_vae_get_f32(zi, kb);
   if (!g || !b) return -1;
-  cudaMemsetAsync(stats64, 0, 64 * sizeof(float), s);
-  int gc4 = (C >> 5) >> 2;
-  int blocks_y = (int)(((long)M * gc4 + 255) / 256);
-  if (blocks_y > 16) blocks_y = 16;
-  if (blocks_y < 1) blocks_y = 1;
-  k_zi_nhwc_gn_stats<<<dim3(32, blocks_y), 256, 0, s>>>(x_nhwc, stats64, M, C);
-  long tot4 = (long)M * (C >> 2);
-  k_zi_nhwc_gn_apply_bf16<<<(int)((tot4 + 255) / 256), 256, 0, s>>>(x_nhwc, stats64, g, b, y_bf16, M, C, 1e-6f, apply_silu);
-  return 0;
+  return ec_ops_nhwc_gn_silu_bf16(x_nhwc, stats64, g, b, y_bf16, M, C, 1e-6f, apply_silu, s);
 }
 
 static int zi_vae_conv3x3_nhwc(
@@ -1779,8 +1543,7 @@ static int run_flux1_vae_decode(
     }
     if (uid > 0) {
       int H2 = H * 2, W2 = W * 2;
-      long n_pairs = ((long)H2 * W2 * co) >> 1;
-      k_zi_upsample2x_nhwc_bf16<<<(int)((n_pairs + 255) / 256), 256, 0, s>>>(cur, tmp_bf, H, W, co);
+      ec_ops_upsample2x_nhwc_bf16(cur, tmp_bf, H, W, co, s);
       // For the final 1024x1024x256 upsample (1.0 GB F32!), always write into buf_big!
       float *up_dst = (uid == 1) ? buf_big : nxt;
       snprintf(pfx, sizeof pfx, "decoder.up.%d.upsample.conv", uid);
@@ -1796,7 +1559,7 @@ static int run_flux1_vae_decode(
   uint16_t *wo = zi_vae_get_ohwi_3x3_bf16(zi, "decoder.conv_out.weight", 3, 128, 0);
   float    *bo = zi_vae_get_f32(zi,           "decoder.conv_out.bias");
   if (!wo || !bo) return -1;
-  k_zi_vae_conv_out_rgb8_nhwc<<<(H * W + 15) / 16, 256, 0, s>>>(tmp_bf, wo, bo, rgb_d, H, W);
+  ec_ops_vae_conv_out_rgb8_nhwc(tmp_bf, wo, bo, rgb_d, H, W, s);
   #undef SWAP_NHWC
 
   cudaMemcpyAsync(out_rgb_h, rgb_d, (size_t)H * W * 3, cudaMemcpyDeviceToHost, s);

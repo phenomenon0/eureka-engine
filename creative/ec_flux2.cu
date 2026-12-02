@@ -17,38 +17,14 @@
 #include "ec_ops.h"
 #include "ec_safetensors.h"
 #include "ec_hal.h"
+#include "ec_dit_common.cuh"
 #include "backends/ec_model_kernels_portable.h"
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
-static double fx_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
-
-static __device__ __forceinline__ float bf16_to_f32_dev(uint16_t b) {
-  return __uint_as_float(((uint32_t)b) << 16);
-}
-static __device__ __forceinline__ uint16_t f32_to_bf16_dev(float f) {
-  uint32_t u = __float_as_uint(f);
-  uint32_t lsb = (u >> 16) & 1U;
-  u += 0x7FFFU + lsb;
-  return (uint16_t)(u >> 16);
-}
-static __device__ __forceinline__ float silu_dev(float x) {
-  return x / (1.0f + expf(-x));
-}
-#ifdef __CUDACC__
-static __device__ __forceinline__ float warp_sum_dev(float v) {
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-  return v;
-}
-#endif
+#define fx_now_ms ec_now_ms
+#define bf16_to_f32_dev ec_bf16_to_f32_d
+#define f32_to_bf16_dev ec_f32_to_bf16_d
+#define silu_dev ec_silu_d
+#define warp_sum_dev ec_warp_sum_d
 
 // ===========================================================================
 // 1. Unified High-Throughput BF16 TensorCore GEMM (via shared ec_ops.cu)
@@ -459,37 +435,6 @@ __global__ void __launch_bounds__(256) k_flux2_single_cat_q8g64(
   if (sub_lane == 0) dst_sc[hw_id] = sc;
 }
 #endif
-
-// Zero-sync GPU-resident RF-SDE variance-preserving churn step (eliminates D2H/H2D roundtrip!)
-__global__ void k_flux2_rf_sde_step(
-    float *__restrict__ xt, const float *__restrict__ vt, long n,
-    float sigma, float sigma_next, float c_keep, float gamma, uint32_t eta_seed) {
-  long pair = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  long i0 = pair * 2;
-  if (i0 >= n) return;
-  uint64_t z0 = ((uint64_t)eta_seed * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)pair * 0xBF58476D1CE4E5B9ULL) ^ 0xD1AE5701ULL;
-  z0 = (z0 ^ (z0 >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z0 = (z0 ^ (z0 >> 27)) * 0x94D049BB133111EBULL;
-  z0 ^= (z0 >> 31);
-  uint64_t z1 = z0 + 0x9E3779B97F4A7C15ULL;
-  z1 = (z1 ^ (z1 >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z1 = (z1 ^ (z1 >> 27)) * 0x94D049BB133111EBULL;
-  z1 ^= (z1 >> 31);
-  float u1 = ((float)(z0 >> 40) + 0.5f) * (1.0f / 16777216.0f);
-  float u2 = ((float)(z1 >> 40) + 0.5f) * (1.0f / 16777216.0f);
-  float r  = sqrtf(-2.0f * logf(fmaxf(u1, 1e-7f)));
-  float ang = 6.283185307179586f * u2;
-  float eta0 = r * cosf(ang), eta1 = r * sinf(ang);
-  float one_m_s = 1.0f - sigma, one_m_sn = 1.0f - sigma_next;
-  {
-    float x = xt[i0], v = vt[i0];
-    xt[i0] = one_m_sn * (x - sigma * v) + sigma_next * (c_keep * (x + one_m_s * v) + gamma * eta0);
-  }
-  if (i0 + 1 < n) {
-    float x = xt[i0 + 1], v = vt[i0 + 1];
-    xt[i0 + 1] = one_m_sn * (x - sigma * v) + sigma_next * (c_keep * (x + one_m_s * v) + gamma * eta1);
-  }
-}
 
 // FasterCache CFG-delta save/apply + velocity copy helpers
 __global__ void k_flux2_cfg_delta_save(
@@ -2024,9 +1969,7 @@ static int run_flux2_dit(
       float gamma = 0.30f * eff_div * (1.0f - 0.45f * (float)step);
       if (gamma > 0.999f) gamma = 0.999f;
       float c_keep = sqrtf(fmaxf(0.0f, 1.0f - gamma * gamma));
-      long n_pairs = (n_lat + 1) / 2;
-      EC_LAUNCH_1D(k_flux2_rf_sde_step, (int)((n_pairs + 255) / 256), 256, s,
-                   x_lat_d, v_pred, n_lat, sigma, sigma_next, c_keep, gamma, eta_seed);
+      ec_ops_rf_sde_step(x_lat_d, v_pred, n_lat, sigma, sigma_next, c_keep, gamma, eta_seed, s);
       has_prev = 0;
       h_prev = 0.0f;
     } else if (use_res_ms && !skip_mag) {
@@ -2092,163 +2035,6 @@ __global__ void k_flux2_bn_unpatchify_nhwc_bf16(
   out_nhwc_bf[idx] = f32_to_bf16_dev(v);
 }
 
-// Vectorized float4 GroupNorm stats over NHWC [M, C] (num_groups = 32, C in {128, 256, 512})
-#ifdef __CUDACC__
-__global__ void __launch_bounds__(256) k_nhwc_gn_stats(
-    const float *__restrict__ x_nhwc, float *__restrict__ stats64, int M, int C) {
-  const int grp   = blockIdx.x; // 0..31
-  const int gc    = C >> 5;     // 4, 8, or 16 channels per group
-  const int gc4   = gc >> 2;    // 1, 2, or 4 float4s per group
-  const int shift = (gc4 == 4) ? 2 : ((gc4 == 2) ? 1 : 0);
-  const int mask  = gc4 - 1;
-  const int c0    = grp * gc;
-  double s1 = 0.0, s2 = 0.0;
-
-  const long total_work = (long)M * gc4;
-  const long stride = (long)gridDim.y * blockDim.x;
-  for (long i = (long)blockIdx.y * blockDim.x + threadIdx.x; i < total_work; i += stride) {
-    const int m   = (int)(i >> shift);
-    const int dc4 = (int)(i & mask);
-    const float4 v = *(const float4 *)(x_nhwc + (long)m * C + c0 + (dc4 << 2));
-    s1 += (double)v.x + (double)v.y + (double)v.z + (double)v.w;
-    s2 += (double)v.x * (double)v.x + (double)v.y * (double)v.y +
-          (double)v.z * (double)v.z + (double)v.w * (double)v.w;
-  }
-
-  for (int o = 16; o > 0; o >>= 1) {
-    s1 += __shfl_xor_sync(0xffffffffu, s1, o);
-    s2 += __shfl_xor_sync(0xffffffffu, s2, o);
-  }
-  __shared__ double sm1[8], sm2[8];
-  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-  if (lane == 0) { sm1[warp] = s1; sm2[warp] = s2; }
-  __syncthreads();
-  if (warp == 0) {
-    double a = (lane < 8) ? sm1[lane] : 0.0;
-    double b = (lane < 8) ? sm2[lane] : 0.0;
-    for (int o = 16; o > 0; o >>= 1) {
-      a += __shfl_xor_sync(0xffffffffu, a, o);
-      b += __shfl_xor_sync(0xffffffffu, b, o);
-    }
-    if (lane == 0) {
-      atomicAdd(&stats64[grp],      (float)a);
-      atomicAdd(&stats64[32 + grp], (float)b);
-    }
-  }
-}
-#endif
-
-#ifdef __CUDACC__
-__global__ void __launch_bounds__(256) k_nhwc_gn_apply_bf16(
-    const float *__restrict__ x_nhwc, const float *__restrict__ stats64,
-    const float *__restrict__ gamma, const float *__restrict__ beta,
-    uint16_t *__restrict__ y_bf16, int M, int C, float eps, int apply_silu) {
-  const int gc = C >> 5;
-  const float inv_n = 1.0f / ((float)M * (float)gc);
-  __shared__ float s_mean[32], s_rstd[32];
-  if (threadIdx.x < 32) {
-    const int g = threadIdx.x;
-    const float mean = stats64[g] * inv_n;
-    const float var  = fmaxf(0.0f, stats64[32 + g] * inv_n - mean * mean);
-    s_mean[g] = mean;
-    s_rstd[g] = rsqrtf(var + eps);
-  }
-  __syncthreads();
-
-  const long n_quads = ((long)M * C) >> 2;
-  const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= n_quads) return;
-  const long off = idx << 2;
-  const int c0 = (int)(off & (C - 1));
-  const int g0 = c0 >> ((C == 512) ? 4 : ((C == 256) ? 3 : 2));
-  const float mn = s_mean[g0], rs = s_rstd[g0];
-  const float4 xv = *(const float4 *)(x_nhwc + off);
-  const float4 gv = *(const float4 *)(gamma + c0);
-  const float4 bv = *(const float4 *)(beta  + c0);
-  float v0 = (xv.x - mn) * rs * gv.x + bv.x;
-  float v1 = (xv.y - mn) * rs * gv.y + bv.y;
-  float v2 = (xv.z - mn) * rs * gv.z + bv.z;
-  float v3 = (xv.w - mn) * rs * gv.w + bv.w;
-  if (apply_silu) { v0 = silu_dev(v0); v1 = silu_dev(v1); v2 = silu_dev(v2); v3 = silu_dev(v3); }
-  __nv_bfloat162 b0 = __floats2bfloat162_rn(v0, v1);
-  __nv_bfloat162 b1 = __floats2bfloat162_rn(v2, v3);
-  uint2 out;
-  memcpy(&out.x, &b0, 4);
-  memcpy(&out.y, &b1, 4);
-  *(uint2 *)(y_bf16 + off) = out;
-}
-#endif
-
-#ifdef __CUDACC__
-__global__ void __launch_bounds__(256) k_upsample2x_nhwc_bf16(
-    const float *__restrict__ x_nhwc, uint16_t *__restrict__ y_bf16, int H, int W, int C) {
-  const int H2 = H * 2, W2 = W * 2;
-  const long n_pairs = ((long)H2 * W2 * C) >> 1;
-  const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= n_pairs) return;
-  const long off = idx << 1;
-  const int c0 = (int)(off & (C - 1));
-  const int pix = (int)(off / C);
-  const int y2 = pix / W2, x2 = pix - y2 * W2;
-  const float2 xv = *(const float2 *)(x_nhwc + ((long)((y2 >> 1) * W + (x2 >> 1)) * C + c0));
-  __nv_bfloat162 b2 = __floats2bfloat162_rn(xv.x, xv.y);
-  *(uint32_t *)(y_bf16 + off) = *(const uint32_t *)&b2;
-}
-#endif
-
-// Fast fused final 3x3 Conv (Cin=128 -> Cout=3) + clamp ((v * 0.5 + 0.5) * 255) -> RGB24 uint8!
-#ifdef __CUDACC__
-__global__ void __launch_bounds__(256) k_vae_conv_out_rgb8_nhwc(
-    const uint16_t *__restrict__ X_nhwc, const uint16_t *__restrict__ W_ohwi, const float *__restrict__ bias,
-    uint8_t *__restrict__ out_rgb, int H, int W) {
-  __shared__ float sW[3][9 * 128];
-  for (int i = threadIdx.x; i < 3 * 9 * 128; i += 256) {
-    sW[i / (9 * 128)][i % (9 * 128)] = bf16_to_f32_dev(W_ohwi[i]);
-  }
-  __syncthreads();
-
-  const int pix = (blockIdx.x * 16) + (threadIdx.x >> 4);
-  if (pix >= H * W) return;
-  const int sub = threadIdx.x & 15;
-  const int oy = pix / W, ox = pix - oy * W;
-  const int ci0 = sub * 8;
-
-  float r_acc = 0.0f, g_acc = 0.0f, b_acc = 0.0f;
-  #pragma unroll
-  for (int tap = 0; tap < 9; tap++) {
-    const int iy = oy + (tap / 3) - 1;
-    const int ix = ox + (tap % 3) - 1;
-    if ((unsigned)iy < (unsigned)H && (unsigned)ix < (unsigned)W) {
-      const uint4 xv = *(const uint4 *)(X_nhwc + ((long)(iy * W + ix) * 128 + ci0));
-      const uint16_t *xb = (const uint16_t *)&xv;
-      const int woff = tap * 128 + ci0;
-      #pragma unroll
-      for (int j = 0; j < 8; j++) {
-        const float xf = bf16_to_f32_dev(xb[j]);
-        r_acc = fmaf(xf, sW[0][woff + j], r_acc);
-        g_acc = fmaf(xf, sW[1][woff + j], g_acc);
-        b_acc = fmaf(xf, sW[2][woff + j], b_acc);
-      }
-    }
-  }
-  #pragma unroll
-  for (int o = 8; o > 0; o >>= 1) {
-    r_acc += __shfl_xor_sync(0xffffffffu, r_acc, o);
-    g_acc += __shfl_xor_sync(0xffffffffu, g_acc, o);
-    b_acc += __shfl_xor_sync(0xffffffffu, b_acc, o);
-  }
-  if (sub == 0) {
-    auto to_u8 = [](float v) -> uint8_t {
-      float c = (v * 0.5f + 0.5f) * 255.0f + 0.5f;
-      return (uint8_t)(c < 0.0f ? 0.0f : (c > 255.0f ? 255.0f : c));
-    };
-    out_rgb[(long)pix * 3 + 0] = to_u8(r_acc + (bias ? bias[0] : 0.0f));
-    out_rgb[(long)pix * 3 + 1] = to_u8(g_acc + (bias ? bias[1] : 0.0f));
-    out_rgb[(long)pix * 3 + 2] = to_u8(b_acc + (bias ? bias[2] : 0.0f));
-  }
-}
-#endif
-
 static int vae_gn_silu_nhwc(
     ec_flux2_t *fx, const char *prefix,
     const float *x_nhwc, uint16_t *y_bf16, float *stats64_d,
@@ -2259,14 +2045,7 @@ static int vae_gn_silu_nhwc(
   float *g = get_vae_f32(fx, kw);
   float *b = get_vae_f32(fx, kb);
   if (!g || !b) return -1;
-  cudaMemsetAsync(stats64_d, 0, 64 * sizeof(float), s);
-  int y_blocks = (M * (C >> 7) + 1023) / 1024;
-  if (y_blocks < 4) y_blocks = 4;
-  if (y_blocks > 64) y_blocks = 64;
-  EC_DISPATCH_PORT(k_nhwc_gn_stats, dim3(32, y_blocks), 256, 0, s, x_nhwc, stats64_d, M, C);
-  const long n_quads = ((long)M * C) >> 2;
-  EC_DISPATCH_PORT(k_nhwc_gn_apply_bf16, (int)((n_quads + 255) / 256), 256, 0, s, x_nhwc, stats64_d, g, b, y_bf16, M, C, 1e-6f, apply_silu);
-  return 0;
+  return ec_ops_nhwc_gn_silu_bf16(x_nhwc, stats64_d, g, b, y_bf16, M, C, 1e-6f, apply_silu, s);
 }
 
 static int vae_conv3x3_nhwc(
@@ -2508,8 +2287,7 @@ static int run_flux2_vae_decode(
     C = Cout;
     if (u < 3) {
       int nH = H * 2, nW = W * 2;
-      long n_pairs = ((long)nH * nW * C) >> 1;
-      EC_DISPATCH_PORT(k_upsample2x_nhwc_bf16, (int)((n_pairs + 255) / 256), 256, 0, s, cur, tmp_bf, H, W, C);
+      ec_ops_upsample2x_nhwc_bf16(cur, tmp_bf, H, W, C, s);
       snprintf(pref, sizeof pref, "decoder.up_blocks.%d.upsamplers.0.conv", u);
       if (vae_conv3x3_nhwc(fx, pref, tmp_bf, NULL, nxt, NULL, nH, nW, C, C, s) != 0) return -1;
       SWAP_NHWC();
@@ -2522,7 +2300,7 @@ static int run_flux2_vae_decode(
     uint16_t *wo = get_vae_ohwi_3x3_bf16(fx, "decoder.conv_out.weight", 3, 128);
     float    *bo = get_vae_f32(fx, "decoder.conv_out.bias");
     if (!wo || !bo) return -1;
-    EC_DISPATCH_PORT(k_vae_conv_out_rgb8_nhwc, (H * W + 15) / 16, 256, 0, s, tmp_bf, wo, bo, rgb_d, H, W);
+    ec_ops_vae_conv_out_rgb8_nhwc(tmp_bf, wo, bo, rgb_d, H, W, s);
   }
   #undef SWAP_NHWC
 

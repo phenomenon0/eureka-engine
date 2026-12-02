@@ -14,63 +14,16 @@
 #include "ec_ops.h"
 #include "ec_safetensors.h"
 #include "ec_hal.h"
+#include "ec_dit_common.cuh"
 #include "backends/ec_model_kernels_portable.h"
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
-static double tr_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
-
-static __device__ __forceinline__ uint16_t tr_f32_to_bf16(float f) {
-  uint32_t u = __float_as_uint(f);
-  uint32_t lsb = (u >> 16) & 1U;
-  u += 0x7FFFU + lsb;
-  return (uint16_t)(u >> 16);
-}
-static inline float tr_bf16_to_f32_h(uint16_t b) {
-  uint32_t u = ((uint32_t)b) << 16;
-  float f;
-  memcpy(&f, &u, sizeof f);
-  return f;
-}
-static inline uint16_t tr_f32_to_bf16_h(float f) {
-  uint32_t u;
-  memcpy(&u, &f, sizeof u);
-  uint32_t lsb = (u >> 16) & 1U;
-  u += 0x7FFFU + lsb;
-  return (uint16_t)(u >> 16);
-}
-static inline float tr_f16_to_f32_h(uint16_t h) {
-  uint32_t sign = (uint32_t)(h >> 15) << 31;
-  uint32_t exp  = (h >> 10) & 0x1F;
-  uint32_t mant = h & 0x3FF;
-  uint32_t u;
-  if (exp == 0) {
-    if (mant == 0) u = sign;
-    else {
-      exp = 1;
-      while (!(mant & 0x400)) { mant <<= 1; exp--; }
-      mant &= 0x3FF;
-      u = sign | ((exp + 112) << 23) | (mant << 13);
-    }
-  } else if (exp == 31) {
-    u = sign | 0x7F800000U | (mant << 13);
-  } else {
-    u = sign | ((exp + 112) << 23) | (mant << 13);
-  }
-  float f;
-  memcpy(&f, &u, sizeof f);
-  return f;
-}
-static __device__ __forceinline__ float tr_silu(float x) {
-  return x / (1.0f + expf(-x));
-}
+#define tr_now_ms ec_now_ms
+#define tr_f32_to_bf16 ec_f32_to_bf16_d
+#define tr_bf16_to_f32_h ec_bf16_to_f32_h
+#define tr_f32_to_bf16_h ec_f32_to_bf16_h
+#define tr_f16_to_f32_h ec_f16_to_f32_h
+#define tr_silu ec_silu_d
+#define tr_warp_sum ec_warp_sum_d
 static __device__ __forceinline__ float tr_gelu_erf(float x) {
   return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
 }
@@ -78,13 +31,6 @@ static __device__ __forceinline__ float tr_gelu_tanh(float x) {
   float c = 0.7978845608028654f * (x + 0.044715f * x * x * x);
   return 0.5f * x * (1.0f + tanhf(c));
 }
-#ifdef __CUDACC__
-static __device__ __forceinline__ float tr_warp_sum(float v) {
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-  return v;
-}
-#endif
 // ===========================================================================
 // 1. Unified High-Throughput BF16 TensorCore GEMM (via shared ec_ops.cu)
 // ===========================================================================
@@ -122,10 +68,6 @@ __global__ void k_tr_gelu_erf_bf16(const float *src, uint16_t *dst, long n) {
 __global__ void k_tr_gelu_tanh_bf16(const float *src, uint16_t *dst, long n) {
   long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = tr_f32_to_bf16(tr_gelu_tanh(src[i]));
-}
-__global__ void k_tr_silu_f32(const float *src, float *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = tr_silu(src[i]);
 }
 
 // Unified LayerNorm (optional affine w/b, optional AdaLN scale/shift, optional SiLU)
@@ -390,60 +332,13 @@ __global__ void k_tr_pixel_shuffle_3d(
 // 6. Safetensors Loaders (supports F32, F16, BF16 cleanly!)
 // ===========================================================================
 static int st_load_f32_host(const ec_safetensors_t *st, const char *name, float **out, size_t *out_n) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e) { fprintf(stderr, "[trellis2] missing tensor: %s\n", name); return -1; }
-  size_t esz = (e->dtype == EC_DTYPE_F32) ? 4 : 2;
-  size_t n = e->nbytes / esz;
-  float *buf = (float *)malloc(n * 4);
-  if (!buf) return -1;
-  const void *p = ec_st_ptr(st, e);
-  if (e->dtype == EC_DTYPE_F32) {
-    memcpy(buf, p, n * 4);
-  } else if (e->dtype == EC_DTYPE_BF16) {
-    const uint16_t *s = (const uint16_t *)p;
-    for (size_t i = 0; i < n; i++) buf[i] = tr_bf16_to_f32_h(s[i]);
-  } else if (e->dtype == EC_DTYPE_F16) {
-    const uint16_t *s = (const uint16_t *)p;
-    for (size_t i = 0; i < n; i++) buf[i] = tr_f16_to_f32_h(s[i]);
-  } else {
-    free(buf);
-    return -1;
-  }
-  *out = buf;
-  if (out_n) *out_n = n;
-  return 0;
+  return ec_st_read_host_f32_ex(st, name, out, out_n, "trellis2");
 }
-
 static float *tr_upload_f32(const ec_safetensors_t *st, const char *name) {
-  float *h = NULL;
-  size_t n = 0;
-  if (st_load_f32_host(st, name, &h, &n) != 0) return NULL;
-  float *d = NULL;
-  if (cudaMalloc(&d, n * 4) != cudaSuccess) { free(h); return NULL; }
-  cudaMemcpy(d, h, n * 4, cudaMemcpyHostToDevice);
-  free(h);
-  return d;
+  return ec_st_upload_f32_ex(st, name, "trellis2");
 }
-
 static uint16_t *tr_upload_bf16(const ec_safetensors_t *st, const char *name) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e) { fprintf(stderr, "[trellis2] missing tensor: %s\n", name); return NULL; }
-  size_t esz = (e->dtype == EC_DTYPE_F32) ? 4 : 2;
-  size_t n = e->nbytes / esz;
-  uint16_t *d = NULL;
-  if (cudaMalloc(&d, n * 2) != cudaSuccess) return NULL;
-  if (e->dtype == EC_DTYPE_BF16) {
-    cudaMemcpy(d, ec_st_ptr(st, e), n * 2, cudaMemcpyHostToDevice);
-  } else {
-    float *h = NULL;
-    if (st_load_f32_host(st, name, &h, &n) != 0) { cudaFree(d); return NULL; }
-    uint16_t *b = (uint16_t *)malloc(n * 2);
-    for (size_t i = 0; i < n; i++) b[i] = tr_f32_to_bf16_h(h[i]);
-    free(h);
-    cudaMemcpy(d, b, n * 2, cudaMemcpyHostToDevice);
-    free(b);
-  }
-  return d;
+  return ec_st_upload_bf16_ex(st, name, 0, "trellis2");
 }
 
 // Read-only zero-copy safetensors mmap bind on Apple Silicon Unified Memory; falls back to tr_upload_bf16 elsewhere
@@ -2416,9 +2311,10 @@ static int run_sparse_unet_decoder(
         for (int p = 0; p < N; p++) { sub_h[p * 8] = 1.0f; }
         n_child = N; thresh = 0.0f;
       }
-      int32_t *cc = (int32_t *)malloc((size_t)n_child * 3 * sizeof(int32_t));
-      int32_t *cp = (int32_t *)malloc((size_t)n_child * sizeof(int32_t));
-      uint8_t *cs = (uint8_t *)malloc((size_t)n_child);
+      size_t nc = (n_child > 0) ? (size_t)n_child : 1u;
+      int32_t *cc = (int32_t *)malloc(nc * 3 * sizeof(int32_t));
+      int32_t *cp = (int32_t *)malloc(nc * sizeof(int32_t));
+      uint8_t *cs = (uint8_t *)malloc(nc);
       int ci = 0;
       for (int p = 0; p < N; p++) {
         int px = cur_coords_h[p * 3 + 0] * 2;
@@ -2910,14 +2806,6 @@ extern "C" void ec_trellis2_destroy(ec_trellis2_t *tr) {
 
 extern "C" int ec_trellis2_is_ready(const ec_trellis2_t *tr) {
   return (tr && tr->dino_open && tr->flow_open && tr->dec_open) ? 1 : 0;
-}
-
-// Average BF16 DINOv3 patch features across multiple camera views in F32
-__global__ void k_tr_accum_bf16_f32(float *acc_f32, const uint16_t *src_bf16, long n, float weight) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  float v = __uint_as_float(((uint32_t)src_bf16[i]) << 16);
-  acc_f32[i] += v * weight;
 }
 
 extern "C" int ec_trellis2_generate_3d(

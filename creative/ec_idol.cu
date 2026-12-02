@@ -6,42 +6,18 @@
 #include "ec_media.h"
 #include "ec_ops.h"
 #include "ec_safetensors.h"
+#include "ec_dit_common.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
-static double id_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
-
-static __device__ __forceinline__ uint16_t id_f32_to_bf16_d(float f) {
-  uint32_t u = __float_as_uint(f);
-  u += 0x7FFFU + ((u >> 16) & 1U);
-  return (uint16_t)(u >> 16);
-}
-static inline uint16_t id_f32_to_bf16_h(float f) {
-  uint32_t u; memcpy(&u, &f, 4);
-  u += 0x7FFFU + ((u >> 16) & 1U);
-  return (uint16_t)(u >> 16);
-}
-static inline float id_bf16_to_f32_h(uint16_t b) {
-  uint32_t u = ((uint32_t)b) << 16;
-  float f; memcpy(&f, &u, 4); return f;
-}
-static __device__ __forceinline__ float id_silu(float x) { return x / (1.0f + expf(-x)); }
+#define id_now_ms ec_now_ms
+#define id_f32_to_bf16_d ec_f32_to_bf16_d
+#define id_f32_to_bf16_h ec_f32_to_bf16_h
+#define id_bf16_to_f32_h ec_bf16_to_f32_h
+#define id_silu ec_silu_d
+#define id_warp_sum ec_warp_sum_d
 static __device__ __forceinline__ float id_gelu_tanh(float x) {
   return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-}
-static __device__ __forceinline__ float id_warp_sum(float v) {
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-  return v;
 }
 
 // ===========================================================================

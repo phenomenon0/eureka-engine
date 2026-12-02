@@ -18,60 +18,18 @@
 #include "ec_safetensors.h"
 #include "ec_unigram.h"
 #include "ec_hal.h"
+#include "ec_dit_common.cuh"
 #include "backends/ec_model_kernels_portable.h"
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
-static double wn_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
-
-static __device__ __forceinline__ uint16_t wn_f32_to_bf16(float f) {
-  uint32_t u = __float_as_uint(f);
-  uint32_t lsb = (u >> 16) & 1U;
-  u += 0x7FFFU + lsb;
-  return (uint16_t)(u >> 16);
-}
-static inline uint16_t wn_f32_to_bf16_h(float f) {
-  uint32_t u;
-  memcpy(&u, &f, sizeof u);
-  uint32_t lsb = (u >> 16) & 1U;
-  u += 0x7FFFU + lsb;
-  return (uint16_t)(u >> 16);
-}
-static inline float wn_f16_to_f32_h(uint16_t h) {
-  uint32_t sign = (uint32_t)(h >> 15) << 31;
-  uint32_t exp  = (h >> 10) & 0x1F;
-  uint32_t mant = h & 0x3FF;
-  uint32_t u;
-  if (exp == 0) {
-    if (mant == 0) u = sign;
-    else {
-      exp = 1;
-      while (!(mant & 0x400)) { mant <<= 1; exp--; }
-      mant &= 0x3FF;
-      u = sign | ((exp + 112) << 23) | (mant << 13);
-    }
-  } else if (exp == 31) {
-    u = sign | 0x7F800000U | (mant << 13);
-  } else {
-    u = sign | ((exp + 112) << 23) | (mant << 13);
-  }
-  float f;
-  memcpy(&f, &u, sizeof f);
-  return f;
-}
-static inline float wn_bf16_to_f32_h(uint16_t b) {
-  uint32_t u = ((uint32_t)b) << 16;
-  float f;
-  memcpy(&f, &u, sizeof f);
-  return f;
-}
+#define wn_now_ms ec_now_ms
+#define wn_f32_to_bf16 ec_f32_to_bf16_d
+#define wn_f32_to_bf16_h ec_f32_to_bf16_h
+#define wn_f16_to_f32_h ec_f16_to_f32_h
+#define wn_bf16_to_f32_h ec_bf16_to_f32_h
+#define wn_silu ec_silu_d
+#define wn_warp_sum ec_warp_sum_d
+#define wn_splitmix64 ec_sm64
+#define wn_randn ec_randn
 
 // Exact OCP FP8 E4M3FN -> F32 LUT (bias=7, no inf, 0x7F/0xFF=NaN -> 0.0)
 static float g_fp8_lut[256];
@@ -79,36 +37,17 @@ static int   g_fp8_lut_ready = 0;
 static void wn_init_fp8_lut(void) {
   if (g_fp8_lut_ready) return;
   for (int i = 0; i < 256; i++) {
-    int sign = (i >> 7) & 1;
-    int exp  = (i >> 3) & 0xF;
-    int mant = i & 0x7;
-    float v = 0.0f;
-    if (exp == 15 && mant == 7) {
-      v = 0.0f;
-    } else if (exp == 0) {
-      v = ldexpf((float)mant, -9); // subnormal: mant * 2^-9
-    } else {
-      v = ldexpf(1.0f + (float)mant / 8.0f, exp - 7);
-    }
+    int sign = (i >> 7) & 1, exp = (i >> 3) & 0xF, mant = i & 0x7;
+    float v = (exp == 15 && mant == 7) ? 0.0f : (exp == 0 ? ldexpf((float)mant, -9) : ldexpf(1.0f + (float)mant / 8.0f, exp - 7));
     g_fp8_lut[i] = sign ? -v : v;
   }
   g_fp8_lut_ready = 1;
 }
 
-static __device__ __forceinline__ float wn_silu(float x) {
-  return x / (1.0f + expf(-x));
-}
 static __device__ __forceinline__ float wn_gelu_tanh(float x) {
   float c = 0.7978845608028654f * (x + 0.044715f * x * x * x);
   return 0.5f * x * (1.0f + tanhf(c));
 }
-#ifdef __CUDACC__
-static __device__ __forceinline__ float wn_warp_sum(float v) {
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-  return v;
-}
-#endif
 // ===========================================================================
 // 1. Unified High-Throughput BF16 TensorCore GEMM (via shared ec_ops.cu)
 // ===========================================================================
@@ -729,33 +668,10 @@ __global__ void k_wn_norm_latent_mu(const float *z96, float *z48, const float *m
 // 6. Safetensors Weight Helpers (F16 / BF16 / F32 / FP8_E4M3-scaled)
 // ===========================================================================
 static int wn_load_f32_host(const ec_safetensors_t *st, const char *name, float **out, size_t *out_n) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e) { fprintf(stderr, "[wan22] missing tensor: %s\n", name); return -1; }
-  size_t esz = (e->dtype == EC_DTYPE_F32) ? 4 : 2;
-  size_t n = e->nbytes / esz;
-  float *buf = (float *)malloc(n * 4);
-  const void *p = ec_st_ptr(st, e);
-  if (e->dtype == EC_DTYPE_F32) memcpy(buf, p, n * 4);
-  else if (e->dtype == EC_DTYPE_F16) {
-    const uint16_t *s = (const uint16_t *)p;
-    for (size_t i = 0; i < n; i++) buf[i] = wn_f16_to_f32_h(s[i]);
-  } else if (e->dtype == EC_DTYPE_BF16) {
-    const uint16_t *s = (const uint16_t *)p;
-    for (size_t i = 0; i < n; i++) buf[i] = wn_bf16_to_f32_h(s[i]);
-  } else { free(buf); return -1; }
-  *out = buf;
-  if (out_n) *out_n = n;
-  return 0;
+  return ec_st_read_host_f32_ex(st, name, out, out_n, "wan22");
 }
-
 static float *wn_upload_f32(const ec_safetensors_t *st, const char *name) {
-  float *h = NULL; size_t n = 0;
-  if (wn_load_f32_host(st, name, &h, &n) != 0) return NULL;
-  float *d = NULL;
-  if (cudaMalloc(&d, n * 4) != cudaSuccess) { free(h); return NULL; }
-  cudaMemcpy(d, h, n * 4, cudaMemcpyHostToDevice);
-  free(h);
-  return d;
+  return ec_st_upload_f32_ex(st, name, "wan22");
 }
 
 // Fast GPU F16->BF16 conversion kernel so loading 9.4 GB WanModel F16 weights takes < 300ms!
@@ -1409,17 +1325,6 @@ static int run_umt5_xxl(
 // ===========================================================================
 // 9. Stage 2: Native CUDA 30-Block WanModel TI2V-5B DiT (Shift=5.0 Euler + CFG)
 // ===========================================================================
-static uint64_t wn_splitmix64(uint64_t *s) {
-  uint64_t z = (*s += 0x9e3779b97f4a7c15ULL);
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
-}
-static float wn_randn(uint64_t *rng) {
-  double u1 = ((double)(wn_splitmix64(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-  double u2 = ((double)(wn_splitmix64(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-  return (float)(sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2));
-}
 
 typedef struct {
   uint16_t *patch_bf16, *xn_bf16, *qr_b, *kr_b, *vr_b, *ao_bf16, *ffn_bf16;

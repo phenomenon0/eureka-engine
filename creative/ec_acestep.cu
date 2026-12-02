@@ -16,48 +16,18 @@
 #include "ec_ops.h"
 #include "ec_safetensors.h"
 #include "ec_hal.h"
+#include "ec_dit_common.cuh"
 #include "backends/ec_model_kernels_portable.h"
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
-static double as_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
-
-static __device__ __forceinline__ uint16_t as_f32_to_bf16(float f) {
-  uint32_t u = __float_as_uint(f);
-  uint32_t lsb = (u >> 16) & 1U;
-  u += 0x7FFFU + lsb;
-  return (uint16_t)(u >> 16);
-}
-static inline float as_bf16_to_f32_host(uint16_t b) {
-  uint32_t u = ((uint32_t)b) << 16;
-  float f;
-  memcpy(&f, &u, sizeof f);
-  return f;
-}
-static inline uint16_t as_f32_to_bf16_host(float f) {
-  uint32_t u;
-  memcpy(&u, &f, sizeof u);
-  uint32_t lsb = (u >> 16) & 1U;
-  u += 0x7FFFU + lsb;
-  return (uint16_t)(u >> 16);
-}
-static __device__ __forceinline__ float as_silu(float x) {
-  return x / (1.0f + expf(-x));
-}
-#ifdef __CUDACC__
-static __device__ __forceinline__ float as_warp_sum(float v) {
-  #pragma unroll
-  for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
-  return v;
-}
-#endif
+#define as_now_ms ec_now_ms
+#define as_f32_to_bf16 ec_f32_to_bf16_d
+#define as_bf16_to_f32 ec_bf16_to_f32_d
+#define as_bf16_to_f32_host ec_bf16_to_f32_h
+#define as_f32_to_bf16_host ec_f32_to_bf16_h
+#define as_silu ec_silu_d
+#define as_warp_sum ec_warp_sum_d
+#define as_splitmix64 ec_sm64
+#define as_randn ec_randn
 // ===========================================================================
 // 1. Unified High-Throughput BF16 TensorCore GEMM (via shared ec_ops.cu)
 // ===========================================================================
@@ -390,23 +360,6 @@ __global__ void k_as_convt_pairs_f32(
   pairs_f32[idx] = (t_in >= 0 && t_in < L_in) ? x[(long)t_in * Cin + ic] : 0.0f;
 }
 
-// Im2Col for dilated 1D Conv (k=7, pad=3*dil) on chunk [t0 .. t0+chunk-1] of x[L, Cin]
-// Output: col_bf16[chunk, 7 * Cin] ordered as [k=0..6][ic=0..Cin-1]
-__global__ void k_as_im2col_1d_k7(
-    const float *__restrict__ x, uint16_t *__restrict__ col_bf16,
-    int L, int Cin, int dil, int t0, int chunk) {
-  long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  long tot = (long)chunk * 7 * Cin;
-  if (idx >= tot) return;
-  int row = (int)(idx / (7 * Cin));
-  int rem = (int)(idx % (7 * Cin));
-  int k = rem / Cin;
-  int ic = rem % Cin;
-  int t = t0 + row + (k - 3) * dil;
-  float v = (t >= 0 && t < L) ? x[(long)t * Cin + ic] : 0.0f;
-  col_bf16[idx] = as_f32_to_bf16(v);
-}
-
 // General strided 1D im2col for Oobleck Encoder (arbitrary K, stride, pad) on chunk [q0 .. q0+chunk-1]
 __global__ void k_as_im2col_1d_strided(
     const float *__restrict__ x, uint16_t *__restrict__ col_bf16,
@@ -432,27 +385,7 @@ __global__ void k_as_slice_mu64(const float *in128, float *out64, int T) {
   out64[idx] = in128[(long)t * 128 + c];
 }
 
-// Build input pairs for ConvTranspose1d (k=2*s, stride=s, pad=s/2) on chunk [q0 .. q0+q_chunk-1]
-// Row r = cat(x[q], x[q-1]) of width 2*Cin, zero outside [0, L_in-1].
-__global__ void k_as_convt_pairs(
-    const float *__restrict__ x, uint16_t *__restrict__ pairs_bf16,
-    int L_in, int Cin, int q0, int q_chunk) {
-  long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  long tot = (long)q_chunk * (2 * Cin);
-  if (idx >= tot) return;
-  int row = (int)(idx / (2 * Cin));
-  int col = (int)(idx % (2 * Cin));
-  int q = q0 + row;
-  int t_in = (col < Cin) ? q : (q - 1);
-  int ic = (col < Cin) ? col : (col - Cin);
-  float v = (t_in >= 0 && t_in < L_in) ? x[(long)t_in * Cin + ic] : 0.0f;
-  pairs_bf16[idx] = as_f32_to_bf16(v);
-}
-
 #ifdef __CUDACC__
-__device__ __forceinline__ float as_bf16_to_f32(uint16_t b) {
-  return __int_as_float(((uint32_t)b) << 16);
-}
 // GPU Weight-Norm Fold + Transpose for Conv1d(Cout, Cin, K) -> [Cout, K * Cin] F32 or BF16!
 // 1 block per oc (256 threads): exact double-precision L2 norm + 800 GB/s transposed write.
 __global__ void k_as_wn_conv1d_fold(
@@ -530,69 +463,21 @@ __global__ void k_as_wn_convt1d_fold(
 // 4. Safetensors Weight Loading Helpers
 // ===========================================================================
 static uint16_t *st_upload_bf16(const ec_safetensors_t *st, const char *name) {
-  const ec_st_entry_t *t = ec_st_find(st, name);
-  if (!t) { fprintf(stderr, "[acestep] missing tensor: %s\n", name); return NULL; }
-  size_t nelem = t->nbytes / (t->dtype == EC_DTYPE_F32 ? 4 : 2);
-  uint16_t *d = NULL;
-  if (cudaMalloc(&d, nelem * 2) != cudaSuccess) return NULL;
-  if (t->dtype == EC_DTYPE_BF16) {
-    cudaMemcpy(d, ec_st_ptr(st, t), nelem * 2, cudaMemcpyHostToDevice);
-  } else if (t->dtype == EC_DTYPE_F32) {
-    const float *src = (const float *)ec_st_ptr(st, t);
-    uint16_t *tmp = (uint16_t *)malloc(nelem * 2);
-    for (size_t i = 0; i < nelem; i++) tmp[i] = as_f32_to_bf16_host(src[i]);
-    cudaMemcpy(d, tmp, nelem * 2, cudaMemcpyHostToDevice);
-    free(tmp);
-  } else {
-    cudaFree(d);
-    return NULL;
-  }
-  return d;
+  return ec_st_upload_bf16_ex(st, name, 0, "acestep");
 }
-
-// Read-only zero-copy safetensors mmap bind on Apple Silicon Unified Memory; falls back to st_upload_bf16 elsewhere
 static uint16_t *st_upload_bf16_ro(const ec_safetensors_t *st, const char *name) {
   const ec_st_entry_t *t = ec_st_find(st, name);
   if (t && t->dtype == EC_DTYPE_BF16) {
     void *mapped = ec_hal_mmap_bind(ec_st_ptr(st, t), t->nbytes);
     if (mapped) return (uint16_t *)mapped;
   }
-  return st_upload_bf16(st, name);
+  return ec_st_upload_bf16_ex(st, name, 0, "acestep");
 }
-
 static float *st_upload_f32(const ec_safetensors_t *st, const char *name) {
-  const ec_st_entry_t *t = ec_st_find(st, name);
-  if (!t) { fprintf(stderr, "[acestep] missing tensor: %s\n", name); return NULL; }
-  size_t nelem = t->nbytes / (t->dtype == EC_DTYPE_F32 ? 4 : 2);
-  float *tmp = (float *)malloc(nelem * 4);
-  if (t->dtype == EC_DTYPE_BF16) {
-    const uint16_t *src = (const uint16_t *)ec_st_ptr(st, t);
-    for (size_t i = 0; i < nelem; i++) tmp[i] = as_bf16_to_f32_host(src[i]);
-  } else {
-    memcpy(tmp, ec_st_ptr(st, t), nelem * 4);
-  }
-  float *d = NULL;
-  if (cudaMalloc(&d, nelem * 4) != cudaSuccess) { free(tmp); return NULL; }
-  cudaMemcpy(d, tmp, nelem * 4, cudaMemcpyHostToDevice);
-  free(tmp);
-  return d;
+  return ec_st_upload_f32_ex(st, name, "acestep");
 }
-
 static int st_read_host_f32(const ec_safetensors_t *st, const char *name, float **out, size_t *out_n) {
-  const ec_st_entry_t *t = ec_st_find(st, name);
-  if (!t) { fprintf(stderr, "[acestep] missing tensor: %s\n", name); return -1; }
-  size_t nelem = t->nbytes / (t->dtype == EC_DTYPE_F32 ? 4 : 2);
-  float *buf = (float *)malloc(nelem * 4);
-  if (!buf) return -1;
-  if (t->dtype == EC_DTYPE_BF16) {
-    const uint16_t *src = (const uint16_t *)ec_st_ptr(st, t);
-    for (size_t i = 0; i < nelem; i++) buf[i] = as_bf16_to_f32_host(src[i]);
-  } else {
-    memcpy(buf, ec_st_ptr(st, t), nelem * 4);
-  }
-  *out = buf;
-  if (out_n) *out_n = nelem;
-  return 0;
+  return ec_st_read_host_f32_ex(st, name, out, out_n, "acestep");
 }
 
 // ===========================================================================
@@ -1659,18 +1544,6 @@ __global__ void k_as_add_vec(const float *a, const float *b, float *out, int n) 
 __global__ void k_as_add_out_mod(const float *table2, const float *temb, float *out2, int dim) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < 2 * dim) out2[i] = table2[i] + temb[i % dim];
-}
-
-static uint64_t as_splitmix64(uint64_t *s) {
-  uint64_t z = (*s += 0x9e3779b97f4a7c15ULL);
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
-}
-static float as_randn(uint64_t *rng) {
-  double u1 = ((double)(as_splitmix64(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-  double u2 = ((double)(as_splitmix64(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-  return (float)(sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2));
 }
 
 static int run_acestep_dit(

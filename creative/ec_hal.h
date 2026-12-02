@@ -114,7 +114,7 @@
         return h;
       }
       mant = (mant | 0x800000u) >> (1 - exp);
-      if ((mant & 0x1000u) && ((mant & 0x2fffu) != 0x1000u)) mant += 0x1000u;
+      if ((mant & 0x1000u) && ((mant & 0x2fffu) != 0u)) mant += 0x1000u;
       h.__x = (uint16_t)(sign | (mant >> 13));
       return h;
     } else if (exp == 0xff - 127 + 15) {
@@ -124,7 +124,7 @@
       h.__x = (uint16_t)(sign | 0x7c00u);
       return h;
     }
-    if ((mant & 0x1000u) && ((mant & 0x2fffu) != 0x1000u)) {
+    if ((mant & 0x1000u) && ((mant & 0x2fffu) != 0u)) {
       mant += 0x1000u;
       if (mant & 0x800000u) { mant = 0; exp++; if (exp > 30) { h.__x = (uint16_t)(sign | 0x7c00u); return h; } }
     }

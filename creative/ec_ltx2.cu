@@ -16,13 +16,9 @@
 #include "ec_nvenc.h"
 #include "ec_ops.h"
 #include "ec_safetensors.h"
+#include "ec_dit_common.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
-#include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -31,44 +27,22 @@
 // ===========================================================================
 // 0. Helpers, Timing, FP8 E4M3FN LUT, Deterministic PRNG
 // ===========================================================================
-
-static double ltx_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
-
-static inline float ltx_bf16_to_f32_host(uint16_t b) {
-  uint32_t u = (uint32_t)b << 16;
-  float f;
-  memcpy(&f, &u, 4);
-  return f;
-}
-
-static inline uint16_t ltx_f32_to_bf16_host(float f) {
-  uint32_t u;
-  memcpy(&u, &f, 4);
-  uint32_t lsb = (u >> 16) & 1u;
-  u += 0x7FFFu + lsb;
-  return (uint16_t)(u >> 16);
-}
-
-static inline uint64_t ltx_splitmix64(uint64_t *s) {
-  uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31);
-}
+#define ltx_now_ms ec_now_ms
+#define ltx_bf16_to_f32_host ec_bf16_to_f32_h
+#define ltx_f32_to_bf16_host ec_f32_to_bf16_h
+#define ltx_splitmix64 ec_sm64
+#define d_bf16_to_f32 ec_bf16_to_f32_d
+#define d_f32_to_bf16 ec_f32_to_bf16_d
+#define d_silu ec_silu_d
 
 static void ltx_fill_randn(float *dst, size_t n, uint64_t seed) {
   uint64_t st = seed ^ 0x4C545832334156ULL;
   for (size_t i = 0; i < n; i += 2) {
-    double u1 = ((double)(ltx_splitmix64(&st) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-    double u2 = ((double)(ltx_splitmix64(&st) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    double u1 = ((double)(ec_sm64(&st) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+    double u2 = ((double)(ec_sm64(&st) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
     double r = sqrt(-2.0 * log(u1));
-    double th = 2.0 * M_PI * u2;
-    dst[i] = (float)(r * cos(th));
-    if (i + 1 < n) dst[i + 1] = (float)(r * sin(th));
+    dst[i] = (float)(r * cos(2.0 * M_PI * u2));
+    if (i + 1 < n) dst[i + 1] = (float)(r * sin(2.0 * M_PI * u2));
   }
 }
 
@@ -79,40 +53,17 @@ static void ltx_init_fp8_lut(void) {
   if (g_fp8_lut_ready) return;
   float lut[256];
   for (int v = 0; v < 256; v++) {
-    int s = (v >> 7) & 1;
-    int e = (v >> 3) & 15;
-    int m = v & 7;
-    float val = 0.0f;
-    if (e == 0) {
-      val = (float)m * (1.0f / 512.0f);
-    } else if (e == 15 && m == 7) {
-      val = 0.0f; // NaN sentinel in OCP E4M3FN
-    } else {
-      val = (1.0f + (float)m * 0.125f) * ldexpf(1.0f, e - 7);
-    }
+    int s = (v >> 7) & 1, e = (v >> 3) & 15, m = v & 7;
+    float val = (e == 0) ? ((float)m * (1.0f / 512.0f)) : ((e == 15 && m == 7) ? 0.0f : ((1.0f + (float)m * 0.125f) * ldexpf(1.0f, e - 7)));
     lut[v] = s ? -val : val;
   }
   cudaMemcpyToSymbol(c_fp8_e4m3_lut, lut, sizeof(lut));
   g_fp8_lut_ready = 1;
 }
 
-__device__ __forceinline__ float d_bf16_to_f32(uint16_t b) {
-  return __uint_as_float((uint32_t)b << 16);
-}
-
-__device__ __forceinline__ uint16_t d_f32_to_bf16(float f) {
-  uint32_t u = __float_as_uint(f);
-  u += 0x7FFFu + ((u >> 16) & 1u);
-  return (uint16_t)(u >> 16);
-}
-
 __device__ __forceinline__ float d_gelu_tanh(float x) {
   float x3 = x * x * x;
   return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x3)));
-}
-
-__device__ __forceinline__ float d_silu(float x) {
-  return x / (1.0f + expf(-x));
 }
 
 // ===========================================================================
@@ -142,20 +93,9 @@ __global__ void k_f32_to_bf16(const float *__restrict__ src, uint16_t *__restric
   if (i < n) dst[i] = d_f32_to_bf16(src[i]);
 }
 
-__global__ void k_bf16_to_f32(const uint16_t *__restrict__ src, float *__restrict__ dst, size_t n) {
-  size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = d_bf16_to_f32(src[i]);
-}
-
 __global__ void k_f32_add_inplace(float *__restrict__ dst, const float *__restrict__ src, size_t n) {
   size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] += src[i];
-}
-
-__global__ void k_f32_add_bias_rows(float *__restrict__ y, const float *__restrict__ b, int rows, int cols) {
-  size_t idx = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  size_t tot = (size_t)rows * cols;
-  if (idx < tot) y[idx] += b[idx % cols];
 }
 
 __global__ void k_f32_euler_step(float *__restrict__ x, const float *__restrict__ v, float dt, size_t n) {
