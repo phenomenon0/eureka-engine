@@ -96,9 +96,15 @@ static bool llb_fd_run(u32 nh, u64 q, u64 kc, u64 vc, u64 att, u64 pr, u32 c, u3
 
 // Parse LLB_KV_TYPE and configure YaRN RoPE scaling for long-context runs.
 static void llb_kv_init(u32 dT, u32 cap, float* yfac_out, float* ymscale_out) {
-  // Parse LLB_KV_TYPE (f32 default when unset; auto -> q8 past 256K else f16; f16; q8 / q8_0)
+  // Parse LLB_KV_TYPE:
+  //   Fast tier default (Tolerance Doctrine): f16 (2x lower KV VRAM + FlashDecoding).
+  //   Exact oracle (LLB_EXACT=1 / --exact) or LLB_MTP: f32.
+  //   Explicit env (f32 | f16 | q8 | q8_0 | auto) always overrides.
   const char* kve = getenv("LLB_KV_TYPE");
-  if (kve == NULL || kve[0] == 0 || strcmp(kve, "f32") == 0) {
+  if (kve == NULL || kve[0] == 0) {
+    const char* mtp_e = getenv("LLB_MTP");
+    llb_kv_type = (llb_exact_mode() || (mtp_e != NULL && mtp_e[0] != 0)) ? 0 : (cap > 262144 ? 2 : 1);
+  } else if (strcmp(kve, "f32") == 0) {
     llb_kv_type = 0;
   } else if (strcmp(kve, "f16") == 0) {
     llb_kv_type = 1;

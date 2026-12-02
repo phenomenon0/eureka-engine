@@ -25,6 +25,26 @@ typedef struct {
 // so the legacy kinds 17 / 18 / 22 run the 9B
 static LlbShape llb_sh = { 4096, 12288, 16, 4, 256, 16, 32, 128 };
 
+// Tolerance Doctrine + Verdict Gates v2:
+//   Default = fast tier (FP16 KV + FlashDecoding, fast prefill + SSMQ8, prefix cache, DP4A decode).
+//   LLB_EXACT=1 (--exact) or any dump oracle (LLB_DUMP / LLB_DUMP_HIDDEN / LLB_PF_DUMP) = bit-exact FP32 oracle.
+static int llb_exact_env = -1;
+static int llb_exact_override = -1;
+void llb_set_exact(int exact) {
+  llb_exact_override = exact ? 1 : 0;
+}
+static bool llb_exact_mode(void) {
+  if (llb_exact_override >= 0) return llb_exact_override != 0;
+  if (llb_exact_env < 0) {
+    const char* e = getenv("LLB_EXACT");
+    llb_exact_env = (e != NULL && atoi(e) == 1)
+      || (getenv("LLB_DUMP") != NULL && getenv("LLB_DUMP")[0] != 0)
+      || (getenv("LLB_DUMP_HIDDEN") != NULL && getenv("LLB_DUMP_HIDDEN")[0] != 0)
+      || (getenv("LLB_PF_DUMP") != NULL && getenv("LLB_PF_DUMP")[0] != 0);
+  }
+  return llb_exact_env != 0;
+}
+
 // tools/payload-anyshape.patch: a full-attention layer is one whose table row holds attn_q
 // (Offs word 14), pass_mail's rule, so any full_attention_interval (was (i + 1) % 4 == 0)
 #define llb_full(i) (gpu_mail->pt[(i)][14] != 0)
@@ -569,11 +589,14 @@ static void pass_kv(u32 i, u32 pos, LlbShape sh) {
   pass_kcap[i] = n;
 }
 
+#include "llb_cowrie.h"
+
 static void pass_layer(u32 i, bool full, u32 pos, u32 dT, LlbShape sh) {
   u32 cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd;
   (void)dT;
   pf_dump(i, full, pos, sh);
   pfx_restore(i, full, pos, sh);  // W1-KVPFX
+  cowrie_restore_layer(i, full, pos, sh);  // Cowrie v1.2 persistent StatePage restore
   if (i >= LLB_MAXL) {
     err_fail("warp pass: more layers than LLB_MAXL");
   }
@@ -609,6 +632,7 @@ static void pass_layer(u32 i, bool full, u32 pos, u32 dT, LlbShape sh) {
   pass_pos[i] = pos;
 
   pfx_take(i, full, pos, sh);  // W1-KVPFX
+  cowrie_save_layer(i, full, pos, sh);  // Cowrie v1.2 persistent StatePage save
 }
 
 #include "llb_sampler_impl.h"
@@ -869,10 +893,15 @@ static void smp_pick(u64 yp, llb_dptr lg, u32 nv, u32 pos, int draft) {
   }
 }
 
+static bool llb_img_is_start(u32 tok);
+static bool llb_img_step(u32 tok, u32 pos, llb_dptr x, u32 d);
+static void llb_img_seen_row(u32 pos, llb_dptr x, u32 d);
 #include "llb_pf.h"
 #include "llb_spec_impl.h"
 #include "llb_vision_impl.h"
 #include "llb_batch_impl.h"
+#include "llb_turbo_impl.h"
+#include "llb_draft_impl.h"
 
 // tools/payload-anyshape.patch: a device scratch buffer at least n bytes (zeroed when grown:
 // the GEMV bodies read x's pad tail to the next power of two, so every pad must be finite)
@@ -900,17 +929,24 @@ static u64 llb_p2(u64 n) {
   return p;
 }
 
-// the shapes LLB_SPEC / LLB_MTP / LLB_BATCH were gated on (the 9B and 27B: d_model 4096 /
-// 5120, 4 kv heads, GQA 4 or 6, lvh 2 or 3 lkh, full_attention_interval 4, 2^17 score
-// planes): llb_t_attn4's 1024-float kv stride, the spec embed's rows and the bx_* scratch
-// are sized for them
+// Legacy MTP27 shapes (9B / 27B mode-9 + f32 KV + LLB_MTP drafter pack)
 static bool llb_legacy(LlbShape sh, u32 dT, u32 nl) {
   u32 qa = sh.nh * sh.hd, lv = sh.lvh * sh.sd;
   bool ok = (sh.d == 4096 || sh.d == 5120) && sh.f > 8192 && sh.f <= 17408 && sh.hd == 256 && sh.sd == 128
     && (sh.nh == 4 * sh.nkv || sh.nh == 6 * sh.nkv) && sh.nkv == 4 && sh.lkh * sh.sd == 2048
     && (sh.lvh == 2 * sh.lkh || sh.lvh == 3 * sh.lkh) && qa == lv && dT <= 17 && nl <= 64;
   for (u32 i = 0; ok && i < nl; i += 1) {
-    ok = llb_full(i) == ((i + 1) % 4 == 0) && gpu_mail->pt[i][26] == 0;  // a MoE layer (payload-moeany): not these shapes
+    ok = llb_full(i) == ((i + 1) % 4 == 0) && gpu_mail->pt[i][26] == 0;
+  }
+  return ok;
+}
+
+// Universal dense Qwen3.5 shapes (0.8B, 2B, 4B, 9B, 27B, etc.) — spec / batch / CUDA graphs ALL unlocked!
+static bool llb_dense_ready(LlbShape sh, u32 nl) {
+  bool ok = sh.d % 256 == 0 && sh.f % 256 == 0 && sh.hd == 256 && sh.sd == 128
+    && (sh.lvh * sh.sd) % 256 == 0 && (sh.nh * sh.hd) % 256 == 0 && nl <= LLB_MAXL;
+  for (u32 i = 0; ok && i < nl; i += 1) {
+    ok = gpu_mail->pt[i][26] == 0;
   }
   return ok;
 }
@@ -918,6 +954,7 @@ static bool llb_legacy(LlbShape sh, u32 dT, u32 nl) {
 // the first pass: the config words to the device (llb_cfg: eps, rope base, rope dims), the
 // scratch sized from the shape, one stderr line naming both
 static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
+  cowrie_nl = nl;
   u32 cf[4] = { gpu_mail->cfg[0], gpu_mail->cfg[1], gpu_mail->cfg[2], gpu_mail->cfg[3] };
   CUdeviceptr cp;
   size_t cz;
@@ -927,6 +964,10 @@ static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
   pass_cap = cf[3];
   float yfac = 1.0f, ymscale = 1.0f;
   llb_kv_init(dT, pass_cap, &yfac, &ymscale);
+  const char* t_yo = getenv("LLB_YARN_ORIG_CTX");
+  u32 t_orig_ctx = t_yo != NULL && atoi(t_yo) >= 4096 ? (u32)atoi(t_yo) : 262144u;
+  turbo_upload_rope_invf(cf[1], cf[2], yfac, t_orig_ctx);
+  if (llb_turbo_enabled()) turbo_load_kernels();
   u64 d = sh.d, f = sh.f, qa = (u64)sh.nh * sh.hd, kv = (u64)sh.nkv * sh.hd, lv = (u64)sh.lvh * sh.sd;
   u64 lvh = sh.lvh, cv = 2 * (u64)sh.lkh * sh.sd + lv, e18 = 4 * lv + 4 * lvh + cv, hb = e18 > 39040 ? e18 : 39040;
   // gpu_blk (floats): fbn x1 h2 g u silu (+ silu's pad), linb's rows to normed and hb18 (+ pads),
@@ -945,8 +986,8 @@ static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
   mc = mc > lv ? mc : lv;
   static size_t hblk = 81920 * 4, hq8b = 32768, hq8c = 40960, hhead = 8192 * 4, hatts = (size_t)2 * 24 * (1u << 17) * 4;
   llb_scratch(&gpu_blk, &hblk, nb * 4, "gpu_blk");
-  llb_scratch(&gpu_q8b, &hq8b, mc + mc / 32 * 4 + 256, "gpu_q8b");
-  llb_scratch(&gpu_q8c, &hq8c, 2 * mc + mc / 32 * 4 + 256, "gpu_q8c");
+  llb_scratch(&gpu_q8b, &hq8b, mc + mc / 32 * 8 + 256, "gpu_q8b");
+  llb_scratch(&gpu_q8c, &hq8c, 2 * mc + mc / 32 * 8 + 256, "gpu_q8c");
   llb_scratch(&gpu_headh, &hhead, llb_p2(d) * 4, "gpu_headh");
   // FlashDecoding (kv_type != f32 or dT > 17) needs only O(1) scratch: nh * 256 * 260 floats (~4-6 MiB)
   size_t fd_bytes = (size_t)sh.nh * 256 * 260 * 4;
@@ -954,10 +995,13 @@ static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
   llb_scratch(&gpu_atts, &hatts, atts_bytes, "gpu_atts");
   union { u32 u; float f; } ep = { cf[0] }, rb = { cf[1] };
   static const char* kv_nm[3] = { "f32", "f16", "q8" };
-  fprintf(stderr, "shape d_model %u d_ff %u heads %u kv %u layers %u lin %u/%u sd %u eps %g rope %g/%u kv_cap %u (dT %u) kv=%s(%zuB) yarn=%.2f(ms=%.4f)%s\n",
+  fprintf(stderr, "shape d_model %u d_ff %u heads %u kv %u layers %u lin %u/%u sd %u eps %g rope %g/%u kv_cap %u (dT %u) kv=%s(%zuB) yarn=%.2f(ms=%.4f) mode=%s turbo=%s spec=%d%s\n",
     sh.d, sh.f, sh.nh, sh.nkv, nl, sh.lkh, sh.lvh, sh.sd, (double)ep.f, (double)rb.f, cf[2], cf[3], dT,
     kv_nm[llb_kv_type], llb_kv_row_bytes(kv), (double)yfac, (double)ymscale,
-    llb_legacy(sh, dT, nl) ? "" : " [generic shape: spec / batch off]");
+    llb_exact_mode() ? "exact" : "fast",
+    llb_turbo_enabled() ? "on" : "off",
+    sa_max_k(),
+    llb_dense_ready(sh, nl) ? "" : " [moe]");
 }
 
 static void pass_fold(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos, bool dev);
@@ -1037,11 +1081,23 @@ static void llb_pass_run(volatile WarpOp* o, u64 yp, u32 grid) {
   if (pos >= pass_cap) {
     err_fail("warp pass: the position is past the KV capacity (prompt + steps); raise --steps");
   }
-  // LLB_SPEC / LLB_MTP / LLB_BATCH keep the shapes they were gated on (llb_legacy; the 0.8B,
-  // d_model 1024, was refused here before tools/payload-anyshape.patch too)
-  if ((spec_k >= 0 || spec_mtp || llb_bx_max() >= 2) && (!llb_legacy(sh, dT, s + k) || llb_kv_type != 0)) {
-    err_fail("LLB_SPEC / LLB_MTP / LLB_BATCH: gated on the 9B / 27B shapes only (d_model 4096 / 5120, 4 kv heads, "
-      "full_attention_interval 4, context <= 131072, f32 KV); run without them");
+  // Unlock spec & batch across ALL dense Qwen3.5 shapes (0.8B/2B/4B/9B/27B) & all KV types!
+  // Only LLB_MTP drafter packs still require legacy 9B/27B mode-9 shapes + f32 KV.
+  if (spec_mtp && (!llb_legacy(sh, dT, s + k) || llb_kv_type != 0)) {
+    err_fail("LLB_MTP: drafter pack requires 9B / 27B mode-9 shape and f32 KV");
+  }
+  if (llb_bx_max() >= 2 && !llb_dense_ready(sh, s + k)) {
+    err_fail("LLB_BATCH: requires a dense Qwen3.5 shape (non-MoE, widths multiple of 256)");
+  }
+  if (spec_k >= 0 && !spec_mtp && (!llb_legacy(sh, dT, s + k) || llb_kv_type != 0 || llb_q4dp != 127)) {
+    // Route generic shapes / mixed quants / FP16/Q8 KV cleanly to universal LLB_SPEC_AUTO engine!
+    if (sa_shape_ok(sh, s + k, o->bb, o->bg)) {
+      sa_k = spec_k > 7 ? 7 : (spec_k < 1 ? 0 : spec_k);
+      sa_cur_k = sa_k > 5 ? 5u : (u32)sa_k;
+      spec_k = -1;
+    } else {
+      err_fail("LLB_SPEC: unsupported model shape or quant format");
+    }
   }
   llb_hidden_init();
   if (llb_hidden_path && !o->w) err_fail("LLB_DUMP_HIDDEN: folded pass required");
@@ -1060,6 +1116,9 @@ static void llb_pass_run(volatile WarpOp* o, u64 yp, u32 grid) {
   u32 cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd;
   if (pos == 0 && s == 0) {
     llb_dump_k += 1;
+    if (draft_enabled() && sa_shape_ok(sh, o->d, o->bb, o->bg)) {
+      draft_init(o->gm, pass_cap);
+    }
   }
   u64 cur = o->x;
   bool fold = o->w != 0;
@@ -1148,6 +1207,12 @@ static void pass_fold(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos,
   u32 s = o->n, k = o->d, c = dT | pos << 5;
   u32 cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd;
   llb_graph_begin();
+  u64 lg = gpu_logit;
+  u32 nh = o->gm;
+  if (s == 0 && llb_turbo_can_run(sh, k, o->bg)) {
+    turbo_pass_emit(o, yp, grid, sh, dT, pos, dev, false, turbo_fd_nc(turbo_fd_tier(pos)));
+    goto pass_fold_sample;
+  }
   // the folded step: the token's embedding row into pass_x[0] (o->bb its
   // format, pass_mail admits Q8_0 and Q4_K; Q6_K the 0.8B's, tools/payload-w1024.patch)
   u64 er = o->w, x0 = pass_x[0], cur;
@@ -1235,8 +1300,8 @@ static void pass_fold(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos,
   }
   // the head bang's chain (kind 14): rms_final -> gpu_headh, the head GEMV
   // (o->bg its format) into gpu_logit, llb_amax's four words into y
-  u64 wn = o->k, wo = o->v, op2 = gpu_headh, lg = gpu_logit;
-  u32 n4 = sh.d, nh = o->gm, rq = o->bq, cg = o->bq / 17 * 4, dh = llb_cdepth(sh.d);
+  u64 wn = o->k, wo = o->v, op2 = gpu_headh;
+  u32 n4 = sh.d, rq = o->bq, cg = o->bq / 17 * 4, dh = llb_cdepth(sh.d);
   bool q8 = o->bg == LLB_FM_Q8_0 && llb_tuned(LLB_FM_Q8_0, sh.d);
   if (!LLB_LAUNCH(gpu_rnorm, 1, 1, 1024, &cur, &wn, &op2, &n4)
     || (q8 && !LLB_LAUNCH(gpu_warpq, grid, 1, 128, &wo, &rq, &cg, &op2, &lg, &nh, &dh))) {
@@ -1250,6 +1315,7 @@ static void pass_fold(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos,
     || !LLB_LAUNCH(gpu_amax, 1, 1, AMAX_G, &lg, &nh, &yp)) {
     err_fail("device launch failed");
   }
+pass_fold_sample:
   if (smp_gpu_temp_ok()) {
     // Runs INSIDE CUDA Graph replay: zero 1MB D2H copy, zero graph bail!
     if (!gpu_smp_loaded) {
@@ -1288,6 +1354,11 @@ static bool gen_ok(volatile WarpOp* o) {
     const char* e = getenv("LLB_GEN");
     env = e == NULL || atoi(e) != 0;
   }
+  if (env && spec_k < 0 && !spec_mtp && llb_bx_max() < 2 && !llb_dump
+    && !llb_hidden_path && !llb_img_dump && (!llb_img_req || llb_img_spec[0] == 0) && llb_img_state == 1
+    && o->n == 0) {
+    return true;
+  }
   return env && spec_k < 0 && !spec_mtp && llb_bx_max() < 2 && !llb_dump
     && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()
     && o->n == 0;
@@ -1320,32 +1391,102 @@ static void gen_run(volatile WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u
   }
   struct timespec t0;
   clock_gettime(CLOCK_MONOTONIC, &t0);
-  if (sa_can_run(sh, o->d, o->bb, o->bg) && (!smp_on() || smp_gpu_temp_ok())) {
-    if (smp_gpu_temp_ok()) smp_gpu_init();
+  if ((sa_can_run(sh, o->d, o->bb, o->bg) || (draft_enabled() && sa_shape_ok(sh, o->d, o->bb, o->bg)))
+      && (!smp_on() || smp_gpu_temp_ok())) {
+    bool smp_gpu = smp_gpu_temp_ok();
+    if (smp_gpu) smp_gpu_init();
+    bool turbo_ok = llb_turbo_can_run(sh, op.d, op.bg);
+    bool use_draft = draft_init(op.gm, pass_cap);
     u32 rbe = LLB_FM_RB(op.bb, sh.d);
     u32 cur_tok = (u32)((op.w - op.r) / rbe);
     u32 q = 0;
+    bool pipe_on = false;   // true when step q is ALREADY queued on GPU in slot (q & 1)
+    bool dev_g = false;     // true when gpu_dev_step is live for zero-update Turbo graph replay
+
+    // Queue one T=1 step at position (pos + idx) into slot (idx & 1).
+    // When dev == true and dev_g is ready, runs zero-update Turbo CUDA Graph!
+    #define SA_QUEUE_T1(idx, is_dev, tok_id) do { \
+      u32 _idx = (idx); bool _dev = (is_dev); \
+      if (_idx > 0) step_us(pos + _idx); \
+      if (_dev && !dev_g && turbo_ok && cnt - _idx >= 2) { \
+        u32 _r0 = 0; \
+        if (turbo_dev_graph_ready(sh, op.d, pos + _idx, cnt - _idx, &_r0)) { \
+          turbo_load_kernels(); \
+          if (cuMemsetD32Async(gpu_dev_step, pos + _idx, 1, NULL) != CUDA_SUCCESS \
+            || cuMemsetD32Async(gpu_dev_step + 4u, _r0, 1, NULL) != CUDA_SUCCESS) \
+            err_fail("turbo: dev_step set failed"); \
+          dev_g = true; \
+        } \
+      } \
+      if (_dev && dev_g) { \
+        turbo_dev_graph_launch(&op, gy, grid, sh, dT, pos + _idx, smp_gpu); \
+        for (u32 _li = 0; _li < op.d; _li += 1) { \
+          pass_pos[_li] = pos + _idx; \
+          if (!llb_full(_li)) pass_r[_li] += 1u; \
+        } \
+      } else { \
+        if (!_dev) op.w = op.r + (u64)(tok_id) * rbe; \
+        llb_gforce = 1; \
+        pass_fold(&op, gy, grid, sh, dT, pos + _idx, _dev); \
+        llb_gforce = 0; \
+      } \
+      if (cuMemcpyDtoHAsync(tp + 4 * (_idx & 1), gy, 16, NULL) != CUDA_SUCCESS \
+        || cuEventRecord(ev[_idx & 1], NULL) != CUDA_SUCCESS) \
+        err_fail("decode run: cannot queue the pick's copy"); \
+      sa_t1_steps += 1; \
+    } while (0)
+
     while (q < cnt) {
-      u32 tin[SA_MAXT];
-      tin[0] = cur_tok;
-      u32 rem = cnt - q;
-      u32 max_k = (u32)sa_max_k();
-      if (rem <= 1) max_k = 0;
-      else if (max_k > rem - 1) max_k = rem - 1;
-      u32 dk = sa_draft(pos + q, cur_tok, tin, max_k, pass_cap);
       float yrows[SA_MAXT * 4];
       u32 n_acc = 1;
-      if (dk >= 2) {
-        n_acc = sa_verify_and_commit(&op, sh, dT, pos + q, 1 + dk, tin, yrows);
+      u32 rem = cnt - q;
+      u32 max_k = (u32)sa_max_k();
+      if (use_draft && dr_max_k > max_k) max_k = dr_max_k;
+      if (rem <= 1) max_k = 0;
+      else if (max_k > rem - 1) max_k = rem - 1;
+      bool can_spec = (q > 0) && !(pfx_on == 1 && pos + q <= pfx_n)
+        && !(cowrie_save_K >= pos + q && cowrie_save_K <= pos + q + max_k);
+
+      if (!pipe_on) {
+        u32 tin[SA_MAXT];
+        tin[0] = cur_tok;
+        u32 dk = (can_spec && sa_max_k() > 0) ? sa_draft(pos + q, cur_tok, tin, max_k, pass_cap) : 0u;
+        bool used_draft = false;
+        if (dk < 2u && can_spec && use_draft) {
+          dk = draft_sync_and_propose(pos + q, cur_tok, tin, max_k, pass_cap);
+          used_draft = (dk >= 2u);
+        }
+        if (dk >= 2u) {
+          dev_g = false;
+          n_acc = sa_verify_and_commit(&op, sh, dT, pos + q, 1u + dk, tin, yrows);
+          if (used_draft) {
+            draft_commit(pos + q, dk, n_acc, tin[dk]);
+          }
+        } else {
+          SA_QUEUE_T1(q, false, cur_tok);
+          if (q + 1 < cnt && !use_draft) {
+            SA_QUEUE_T1(q + 1, true, 0u);
+            pipe_on = true;
+          }
+          if (cuEventSynchronize(ev[q & 1]) != CUDA_SUCCESS) err_fail("device fault");
+          memcpy(yrows, tp + 4 * (q & 1), 16);
+        }
       } else {
-        if (q > 0) step_us(pos + q);
-        op.w = op.r + (u64)cur_tok * rbe;
-        llb_gforce = 1;
-        pass_fold(&op, gy, grid, sh, dT, pos + q, false);
-        llb_gforce = 0;
-        if (!llb_read(yrows, gy, 16)) err_fail("LLB_SPEC_AUTO: read step failed");
-        sa_t1_steps += 1;
+        // Step q is ALREADY in flight on GPU! Check if an N-gram match is active before overlapping q + 1.
+        bool keep_pipe = (q + 1 < cnt) && !use_draft;
+        if (keep_pipe && can_spec && sa_draft_peek(pos + q, cur_tok, max_k, pass_cap) >= 2u) {
+          keep_pipe = false;
+        }
+        if (keep_pipe) {
+          SA_QUEUE_T1(q + 1, true, 0u);
+        } else {
+          pipe_on = false;
+          dev_g = false;
+        }
+        if (cuEventSynchronize(ev[q & 1]) != CUDA_SUCCESS) err_fail("device fault");
+        memcpy(yrows, tp + 4 * (q & 1), 16);
       }
+
       for (u32 r = 0; r < n_acc && q < cnt; r++, q++) {
         const float* tr = yrows + (size_t)r * 4;
         union { float f; u32 u; } v = { tr[0] }, w = { tr[2] };
@@ -1394,6 +1535,7 @@ static void gen_run(volatile WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u
         sa_hist_note(pos + q + 1, cur_tok);
       }
     }
+    #undef SA_QUEUE_T1
     return;
   }
   if (smp_on() && !smp_gpu_temp_ok()) {
@@ -1458,15 +1600,37 @@ static void gen_run(volatile WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u
     }
     return;
   }
-  if (smp_gpu_temp_ok()) smp_gpu_init();
+  bool smp_gpu = smp_gpu_temp_ok();
+  if (smp_gpu) smp_gpu_init();
+  bool dev_g_active = false;
+  bool turbo_ok = llb_turbo_can_run(sh, op.d, op.bg);
   for (u32 s = 0; s <= cnt; s += 1) {
     if (s < cnt) {
       if (s > 0) {
         step_us(pos + s);
       }
-      llb_gforce = 1;
-      pass_fold(&op, gy, grid, sh, dT, pos + s, s > 0);
-      llb_gforce = 0;
+      if (!dev_g_active && s >= 1 && turbo_ok && cnt - s >= 2) {
+        u32 r0 = 0;
+        if (turbo_dev_graph_ready(sh, op.d, pos + s, cnt - s, &r0)) {
+          turbo_load_kernels();
+          if (cuMemsetD32Async(gpu_dev_step, pos + s, 1, NULL) != CUDA_SUCCESS
+            || cuMemsetD32Async(gpu_dev_step + 4u, r0, 1, NULL) != CUDA_SUCCESS) {
+            err_fail("turbo: dev_step set failed");
+          }
+          dev_g_active = true;
+        }
+      }
+      if (dev_g_active) {
+        turbo_dev_graph_launch(&op, gy, grid, sh, dT, pos + s, smp_gpu);
+        for (u32 i = 0; i < op.d; i += 1) {
+          pass_pos[i] = pos + s;
+          if (!llb_full(i)) pass_r[i] += 1u;
+        }
+      } else {
+        llb_gforce = 1;
+        pass_fold(&op, gy, grid, sh, dT, pos + s, s > 0);
+        llb_gforce = 0;
+      }
       if (cuMemcpyDtoHAsync(tp + 4 * (s & 1), gy, 16, NULL) != CUDA_SUCCESS
         || cuEventRecord(ev[s & 1], NULL) != CUDA_SUCCESS) {
         err_fail("decode run: cannot queue the pick's copy");
@@ -1548,8 +1712,9 @@ static bool warp_serve(Corpus H) {
   const char* qg   = getenv("LLB_Q4GLUE");
   llb_q4glue = qg != NULL ? (u32)atoi(qg) : 3;
   const char* qd   = getenv("LLB_Q4_DP4A");
-  llb_q4dp = qd == NULL ? 0 : atoi(qd) == 1 ? 3 : atoi(qd) == 2 ? 1 : atoi(qd) == 3 ? 2
-    : atoi(qd) == 4 ? 15 : atoi(qd) == 5 ? 11 : atoi(qd) == 6 ? 7 : atoi(qd) == 7 ? 31 : atoi(qd) == 8 ? 63 : atoi(qd) == 9 ? 127 : atoi(qd) == 10 ? 255 : 0;
+  int qdi = qd == NULL ? (llb_exact_mode() ? 0 : 10) : atoi(qd);
+  llb_q4dp = qdi == 1 ? 3 : qdi == 2 ? 1 : qdi == 3 ? 2
+    : qdi == 4 ? 15 : qdi == 5 ? 11 : qdi == 6 ? 7 : qdi == 7 ? 31 : qdi == 8 ? 63 : qdi == 9 ? 127 : qdi == 10 ? 255 : 0;
   const char* dp = getenv("LLB_DUMP");
   llb_dump = dp != NULL && *dp ? dp : NULL;
   const char* dpp = getenv("LLB_DUMP_POS");

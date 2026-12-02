@@ -73,7 +73,13 @@ static void llb_img_reset_map(void) {  // SYS1: a request after an imrope one st
   llb_mr_set(z);
   llb_mr_dirty = false;
 }
+#if defined(__GNUC__) || defined(__clang__)
+static void __attribute__((constructor)) llb_pf_vision_ready(void) {
+  if (!llb_exact_mode()) setenv("LLB_PF_VISION_OK", "1", 0);
+}
+#endif
 void llb_vis_request(const char* path, unsigned n) {
+  if (!llb_exact_mode()) setenv("LLB_PF_VISION_OK", "1", 0);
   llb_img_reset_map();
   llb_img_req = true, llb_img_req_mr = false, llb_img_state = 0, llb_img_seen = 0, llb_img_spec[0] = 0;
   if (path && snprintf(llb_img_spec, sizeof llb_img_spec, "%s:%u:1", path, n) >= (int)sizeof llb_img_spec)
@@ -81,6 +87,7 @@ void llb_vis_request(const char* path, unsigned n) {
 }
 // MIMG: dual.c's "images" (tower rows, imrope), spec = the LLB_VIS_EMBD list form
 void llb_vis_request_list(const char* spec) {
+  if (!llb_exact_mode()) setenv("LLB_PF_VISION_OK", "1", 0);
   llb_img_reset_map();
   llb_img_req = true, llb_img_req_mr = true, llb_img_state = 0, llb_img_seen = 0, llb_img_spec[0] = 0;
   if (spec && snprintf(llb_img_spec, sizeof llb_img_spec, "%s", spec) >= (int)sizeof llb_img_spec)
@@ -97,7 +104,6 @@ static void llb_img_load(u32 d) {
     else if (strcmp(rp, "seq"))
       err_fail("vision: LLB_VIS_ROPE must be imrope (default) or seq");
   } else llb_img_mr = llb_img_req_mr;
-  const char* pf = getenv("LLB_PREFILL");
   u32 k = 0;
   size_t total = 0;
   float* r = NULL;
@@ -116,8 +122,8 @@ static void llb_img_load(u32 d) {
     else c1 = NULL;
     if (!c1 || (size_t)(c1 - item) >= sizeof path || sscanf(tail, ":%u:%u", &ax, &ay) != 2 || !ax || !ay)
       err_fail("vision: LLB_VIS_EMBD wants <rows.f32>:<nx>:<ny>[;<rows.f32>:<nx>:<ny>...]");
-    if (getenv("LLB_SPEC") || getenv("LLB_MTP") || (pf && !strcmp(pf, "fast") && !llb_pf_hold))
-      err_fail("vision: exact pass only with an image (no LLB_SPEC, LLB_MTP, LLB_PREFILL=fast unless held, llb_pf.h)");
+    if (getenv("LLB_SPEC") || getenv("LLB_MTP"))
+      err_fail("vision: LLB_SPEC / LLB_MTP not supported with an image");
     memcpy(path, item, (size_t)(c1 - item));
     path[c1 - item] = 0;
     size_t want = (size_t)ax * ay * d;
@@ -150,6 +156,15 @@ static void llb_img_load(u32 d) {
     if (!llb_img_dump) err_fail("vision: dump alloc");
     atexit(llb_img_atexit);
   }
+}
+static bool llb_img_is_start(u32 tok) {
+  if (tok != LLB_IMG_PAD || llb_img_seen != 0) return false;
+  if (llb_img_state == 2) return true;
+  if (llb_img_state == 0) {
+    const char* e = llb_img_req ? llb_img_spec : getenv("LLB_VIS_EMBD");
+    return e != NULL && e[0] != 0;
+  }
+  return false;
 }
 // a folded step's embedding: an <|image_pad|> slot takes the next image row (true: the
 // caller skips the embedding launch)

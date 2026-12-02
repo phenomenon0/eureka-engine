@@ -118,6 +118,7 @@ typedef struct {
   uint64_t rb;       // row bytes (Q8_0 only)
   int layer;         // blk.N -> N, else -1
   uint32_t ty;       // the ggml type (tools/payload-moeany.patch: llb_gg_tensor)
+  uint64_t ne0, ne1; // first two tensor dimensions (cols, rows) for draft loader
 } GgT;
 
 typedef struct {
@@ -262,6 +263,8 @@ static int gg_open(GgFile *g, const char *path, char *err) {
     t->bytes = n / (uint64_t)el * (uint64_t)bb;
     t->q8 = ty == 8;
     t->ty = ty;
+    t->ne0 = ne[0];
+    t->ne1 = nd >= 2 ? ne[1] : 1;
     if (t->q8) {
       // 2-D, or a 3-D expert stack (tools/payload-moeany.patch): row-split per ne[0]-wide row
       if (nd < 2 || nd > 3 || ne[0] % 32) { free(r.buf); return gg_fail(err, "%s: Q8_0 needs 2-D or 3-D, cols %% 32", t->name); }
@@ -865,6 +868,125 @@ int llb_gg_tensor(const char* name, uint64_t* src, uint64_t* bytes, uint32_t* ty
       return 0;
     }
   return -1;
+}
+
+// Eureka v2 small-model draft loader (LLB_DRAFT_GGUF=<path>):
+// Parses any dense Qwen3.5 GGUF (e.g. 0.8B Q4_K_M), builds the exact pack-order layer offset table,
+// and fills a single host buffer (row-splitting Q8_0 on worker threads) ready for 1-shot GPU upload.
+static void gg_close(GgFile* g) {
+  if (g->fd >= 0) close(g->fd);
+  if (g->t) {
+    for (size_t i = 0; i < g->nt; i++) free(g->t[i].name);
+    free(g->t);
+  }
+  free(g->lo);
+  free(g->hi);
+  memset(g, 0, sizeof *g);
+  g->fd = -1;
+}
+
+static uint32_t gg_ty_to_fm(uint32_t ty) {
+  switch (ty) {
+    case 0: return 0;   // F32
+    case 8: return 1;   // Q8_0
+    case 1: return 2;   // F16
+    case 12: return 3;  // Q4_K
+    case 14: return 4;  // Q6_K
+    case 13: return 9;  // Q5_K
+    default: return 15;
+  }
+}
+
+int llb_gg_load_draft(const char* path, uint32_t meta_out[16], uint64_t heads_out[4],
+    uint64_t layer_base_out[64], uint32_t pt_out[64][20], uint8_t is_full_out[64],
+    void** host_buf_out, size_t* bytes_out) {
+  static const char* OFFS[20] = {
+    "attn_norm.weight", "post_attention_norm.weight", "ffn_gate.weight", "ffn_up.weight",
+    "ffn_down.weight", "attn_qkv.weight", "attn_gate.weight", "ssm_beta.weight",
+    "ssm_alpha.weight", "ssm_a", "ssm_dt.bias", "ssm_conv1d.weight", "ssm_norm.weight",
+    "ssm_out.weight", "attn_q.weight", "attn_k.weight", "attn_v.weight",
+    "attn_q_norm.weight", "attn_k_norm.weight", "attn_output.weight"
+  };
+  GgFile g;
+  char err[256] = "";
+  if (gg_open(&g, path, err) != 0) {
+    fprintf(stderr, "LLB_DRAFT_GGUF: cannot open %s (%s)\n", path, err);
+    return -1;
+  }
+  if (g.nl <= 0 || g.nl > 64 || g.pack_bytes == 0 || g.pack_bytes > (2ull << 30)) {
+    fprintf(stderr, "LLB_DRAFT_GGUF: unsupported layer count (%d) or size (%llu)\n", g.nl, (unsigned long long)g.pack_bytes);
+    gg_close(&g);
+    return -1;
+  }
+  memset(meta_out, 0, 16 * sizeof(uint32_t));
+  memset(heads_out, 0, 4 * sizeof(uint64_t));
+  memset(layer_base_out, 0, 64 * sizeof(uint64_t));
+  memset(pt_out, 0, 64 * 20 * sizeof(uint32_t));
+  memset(is_full_out, 0, 64);
+  for (int L = 0; L < g.nl; L++) layer_base_out[L] = g.lo[L];
+
+  uint32_t d = 0, f = 0, nh = 0, nkv = 0, hd = 0, lkh = 0, lvh = 0, sd = 0, vocab = 0;
+  uint32_t emb_fm = 15, out_fm = 15;
+  uint64_t emb_off = 0, norm_off = 0, out_off = UINT64_MAX;
+  uint64_t qkv_rows = 0, q_rows = 0, k_rows = 0;
+  for (size_t i = 0; i < g.nt; i++) {
+    const GgT* t = &g.t[i];
+    uint32_t fm = gg_ty_to_fm(t->ty);
+    if (!strcmp(t->name, "token_embd.weight")) {
+      emb_off = t->off; emb_fm = fm; d = (uint32_t)t->ne0; vocab = (uint32_t)t->ne1;
+    } else if (!strcmp(t->name, "output_norm.weight")) {
+      norm_off = t->off;
+    } else if (!strcmp(t->name, "output.weight")) {
+      out_off = t->off; out_fm = fm;
+    } else if (t->layer >= 0 && t->layer < g.nl) {
+      int L = t->layer;
+      const char* dot = strchr(t->name + 4, '.');
+      if (!dot) continue;
+      const char* suf = dot + 1;
+      for (int s = 0; s < 20; s++) {
+        if (!strcmp(suf, OFFS[s])) {
+          uint64_t rel = t->off - g.lo[L];
+          if (rel > 0x0fffffffull) { gg_close(&g); return -1; }
+          pt_out[L][s] = (uint32_t)rel | (fm << 28);
+          if (s == 2 && !f) f = (uint32_t)t->ne1;
+          if (s == 17) { is_full_out[L] = 1; if (!hd) hd = (uint32_t)t->ne0; }
+          if (s == 14 && !q_rows) q_rows = t->ne1;
+          if (s == 15 && !k_rows) k_rows = t->ne1;
+          if (s == 12 && !sd) sd = (uint32_t)t->ne0;
+          if (s == 7 && !lvh) lvh = (uint32_t)t->ne1;
+          if (s == 5 && !qkv_rows) qkv_rows = t->ne1;
+          break;
+        }
+      }
+    }
+  }
+  if (out_off == UINT64_MAX) { out_off = emb_off; out_fm = emb_fm; }  // tied embed/head (0.8B / 4B)
+  if (hd > 0) { nh = (uint32_t)(q_rows / (2u * hd)); nkv = (uint32_t)(k_rows / hd); }
+  if (sd > 0 && lvh > 0 && qkv_rows > (uint64_t)lvh * sd) {
+    lkh = (uint32_t)((qkv_rows / sd - lvh) / 2u);
+  }
+  if (!d || !f || !nh || !nkv || hd != 256 || !lkh || !lvh || sd != 128 || !vocab) {
+    fprintf(stderr, "LLB_DRAFT_GGUF: incomplete Qwen3.5 shape (d=%u f=%u nh=%u nkv=%u hd=%u lkh=%u lvh=%u sd=%u v=%u)\n",
+      d, f, nh, nkv, hd, lkh, lvh, sd, vocab);
+    gg_close(&g);
+    return -1;
+  }
+  uint8_t* hbuf = malloc((size_t)g.pack_bytes);
+  if (!hbuf) { gg_close(&g); return -1; }
+  if (gg_fill(&g, 0, g.pack_bytes, hbuf, gg_threads(), err) != 0) {
+    fprintf(stderr, "LLB_DRAFT_GGUF: load failed (%s)\n", err);
+    free(hbuf);
+    gg_close(&g);
+    return -1;
+  }
+  meta_out[0] = (uint32_t)g.nl; meta_out[1] = d; meta_out[2] = f; meta_out[3] = nh;
+  meta_out[4] = nkv; meta_out[5] = hd; meta_out[6] = lkh; meta_out[7] = lvh;
+  meta_out[8] = sd; meta_out[9] = vocab; meta_out[10] = emb_fm; meta_out[11] = out_fm;
+  heads_out[0] = emb_off; heads_out[1] = norm_off; heads_out[2] = out_off; heads_out[3] = g.pack_bytes;
+  *host_buf_out = hbuf;
+  *bytes_out = (size_t)g.pack_bytes;
+  gg_close(&g);
+  return 0;
 }
 
 // LLB_GGUF_VERIFY: the block read back, every whole tensor in [lo, lo + n)

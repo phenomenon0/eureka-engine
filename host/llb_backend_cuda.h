@@ -224,5 +224,73 @@ static inline bool llb_sync(void) {
   return cuCtxSynchronize() == CUDA_SUCCESS;
 }
 
+// Static zero-update CUDA Graph slots for Eureka v2 Turbo steady-state decode & draft model (0 node updates/token!)
+#define LLB_SGSLOT 16
+static CUgraph     llb_sgg[LLB_SGSLOT];
+static CUgraphExec llb_sge[LLB_SGSLOT];
+static CUgraphNode llb_sgupd[LLB_SGSLOT];
+static u64         llb_sgkey[LLB_SGSLOT];
+static u64         llb_sgstat[3];  // built, zero-update launches, single-node smp updates
+
+static void llb_sgraph_stat(void) {
+  if (llb_sgstat[0] > 0) {
+    fprintf(stderr, "LLB_TURBO_GRAPH: built %llu, replays %llu, smp_updates %llu\n",
+      (unsigned long long)llb_sgstat[0], (unsigned long long)llb_sgstat[1], (unsigned long long)llb_sgstat[2]);
+  }
+}
+
+static bool llb_sgraph_hit(u32 slot, u64 key) {
+  return slot < LLB_SGSLOT && llb_sge[slot] != NULL && llb_sgkey[slot] == key;
+}
+
+static void llb_sgraph_build(u32 slot, u64 key, int upd_idx) {
+  if (slot >= LLB_SGSLOT) llb_graph_fail("sgraph slot out of range");
+  if (llb_sgstat[0] == 0) atexit(llb_sgraph_stat);
+  if (llb_sge[slot] != NULL) {
+    cuGraphExecDestroy(llb_sge[slot]);
+    cuGraphDestroy(llb_sgg[slot]);
+    llb_sge[slot] = NULL;
+    llb_sgg[slot] = NULL;
+    llb_sgupd[slot] = NULL;
+  }
+  if (cuGraphCreate(&llb_sgg[slot], 0) != CUDA_SUCCESS) llb_graph_fail("sgraph create failed");
+  CUgraphNode prev = NULL;
+  for (u32 n = 0; n < llb_gn; n += 1) {
+    void* a[64];
+    CUDA_KERNEL_NODE_PARAMS p;
+    if (llb_gq[n].na > 64) llb_graph_fail("sgraph too many args");
+    llb_gparams(&p, &llb_gq[n], llb_gqb, a);
+    CUgraphNode nd = NULL;
+    if (cuGraphAddKernelNode(&nd, llb_sgg[slot], prev ? &prev : NULL, prev ? 1 : 0, &p) != CUDA_SUCCESS) {
+      llb_graph_fail("sgraph add node failed");
+    }
+    if ((int)n == upd_idx) llb_sgupd[slot] = nd;
+    prev = nd;
+  }
+  if (cuGraphInstantiate(&llb_sge[slot], llb_sgg[slot], 0) != CUDA_SUCCESS) {
+    llb_graph_fail("sgraph instantiate failed");
+  }
+  llb_sgkey[slot] = key;
+  llb_sgstat[0] += 1;
+}
+
+static void llb_sgraph_update(u32 slot, CUfunction f, u32 gx, u32 gy, u32 bx, u32 sm, void** a) {
+  if (slot >= LLB_SGSLOT || llb_sge[slot] == NULL || llb_sgupd[slot] == NULL) return;
+  CUDA_KERNEL_NODE_PARAMS p;
+  memset(&p, 0, sizeof p);
+  p.func = f; p.gridDimX = gx; p.gridDimY = gy; p.gridDimZ = 1;
+  p.blockDimX = bx; p.blockDimY = 1; p.blockDimZ = 1;
+  p.sharedMemBytes = sm; p.kernelParams = a;
+  if (cuGraphExecKernelNodeSetParams(llb_sge[slot], llb_sgupd[slot], &p) != CUDA_SUCCESS) {
+    llb_graph_fail("sgraph node update failed");
+  }
+  llb_sgstat[2] += 1;
+}
+
+static void llb_sgraph_launch(u32 slot) {
+  if (cuGraphLaunch(llb_sge[slot], NULL) != CUDA_SUCCESS) llb_graph_fail("sgraph launch failed");
+  llb_sgstat[1] += 1;
+}
+
 #define llb_dev(p) ((llb_dptr)(uintptr_t)(p))
 #endif

@@ -28,8 +28,9 @@
 #define BX_K 256
 typedef struct {
   u32 kvcap;
-  llb_dptr b[64], S[64], kc[64], vc[64], x[3], blk, hid, y, atts;
-  u32 r[64];
+  size_t blk_bytes, atts_bytes;
+  llb_dptr b[LLB_MAXL], S[LLB_MAXL], kc[LLB_MAXL], vc[LLB_MAXL], x[3], blk, hid, y, atts;
+  u32 r[LLB_MAXL];
   CUstream st;  // the row's launches; rows join only at the T-row GEMVs (bx_issue)
   CUevent ev;
 } BxSeq;
@@ -266,16 +267,39 @@ static void bx_keep(BxRec* rc) {
   llb_grec = 0, llb_gn = 0, llb_gb = 0;
 }
 
+static u64 bx_p2(u64 n) {
+  u64 p = 1;
+  while (p < n) p <<= 1;
+  return p;
+}
+
+static size_t bx_blk_bytes(LlbShape sh) {
+  u64 d = sh.d, f = sh.f, qa = (u64)sh.nh * sh.hd, kv = (u64)sh.nkv * sh.hd, lv = (u64)sh.lvh * sh.sd;
+  u64 lvh = sh.lvh, cv = 2 * (u64)sh.lkh * sh.sd + lv, e18 = 4 * lv + 4 * lvh + cv, hb = e18 > 39040 ? e18 : 39040;
+  u64 nb = 2 * d + 3 * f;
+  nb = nb > 2 * d + 2 * f + bx_p2(f) ? nb : 2 * d + 2 * f + bx_p2(f);
+  nb = nb > d + bx_p2(d) ? nb : d + bx_p2(d);
+  nb = nb > hb + bx_p2(d) ? nb : hb + bx_p2(d);
+  nb = nb > e18 + bx_p2(lv) ? nb : e18 + bx_p2(lv);
+  nb = nb > e18 + lv ? nb : e18 + lv;
+  nb = nb > 6 * qa + d + 3 * kv ? nb : 6 * qa + d + 3 * kv;
+  nb = nb > 2 * qa + bx_p2(d) ? nb : 2 * qa + bx_p2(d);
+  nb = nb > qa + bx_p2(qa) ? nb : qa + bx_p2(qa);
+  if (nb < 81920) nb = 81920;
+  return (size_t)nb * 4;
+}
+
 // a row's (or the snapshot's) state for items of up to mx positions; row: also its x ping-pong,
-// scratch, head words and attention scratch
+// scratch, head words and attention scratch (works on ALL dense Qwen3.5 shapes & all KV types)
 static void bx_alloc(BxSeq* q, u32 mx, u32 nl, LlbShape sh, bool row) {
   u32 d = sh.d, cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd, kv = sh.nkv * sh.hd;
+  size_t rbytes = llb_kv_row_bytes(kv);
   bool grow = mx > q->kvcap;
   for (u32 i = 0; i < nl; i += 1) {
-    if ((i + 1) % 4 == 0) {
+    if (llb_full(i)) {
       if (grow && q->kc[i]) cuMemFree(q->kc[i]), cuMemFree(q->vc[i]), q->kc[i] = q->vc[i] = 0;
-      q->kc[i] = bx_need(q->kc[i], (size_t)mx * kv * 4, false);
-      q->vc[i] = bx_need(q->vc[i], (size_t)mx * kv * 4, false);
+      q->kc[i] = bx_need(q->kc[i], (size_t)mx * rbytes, false);
+      q->vc[i] = bx_need(q->vc[i], (size_t)mx * rbytes, false);
     } else {
       q->b[i] = bx_need(q->b[i], 4 * (size_t)cv * 4, false);
       q->S[i] = bx_need(q->S[i], (size_t)sh.lvh * sh.sd * sh.sd * 4, false);
@@ -285,10 +309,17 @@ static void bx_alloc(BxSeq* q, u32 mx, u32 nl, LlbShape sh, bool row) {
   q->kvcap = grow ? mx : q->kvcap;
   q->hid = bx_need(q->hid, (size_t)q->kvcap * d * 4, false);
   if (row) {
+    size_t blkb = bx_blk_bytes(sh);
+    size_t fd_bytes = (size_t)sh.nh * 256 * 260 * 4;
+    size_t attb = (llb_kv_type != 0 || pass_dT > 17) ? fd_bytes : (size_t)2 * sh.nh * ((size_t)1 << (pass_dT > 17 ? pass_dT : 17)) * 4;
     for (u32 b = 0; b < 3; b += 1) q->x[b] = bx_need(q->x[b], (size_t)d * 4, false);
-    q->blk = bx_need(q->blk, 81920 * 4, false);
+    if (q->blk && blkb > q->blk_bytes) cuMemFree(q->blk), q->blk = 0;
+    q->blk = bx_need(q->blk, blkb, false);
+    q->blk_bytes = blkb;
     q->y = bx_need(q->y, 16, false);
-    q->atts = bx_need(q->atts, (size_t)2 * 24 * (1u << 17) * 4, false);  // the row's own attention scratch
+    if (q->atts && attb > q->atts_bytes) cuMemFree(q->atts), q->atts = 0;
+    q->atts = bx_need(q->atts, attb, false);
+    q->atts_bytes = attb;
   }
 }
 
@@ -298,11 +329,12 @@ static void bx_alloc(BxSeq* q, u32 mx, u32 nl, LlbShape sh, bool row) {
 static void bx_admit(u32 r, u32 j, u32 nl, LlbShape sh) {
   BxSeq* q = &bx_s[r];
   u32 d = sh.d, cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd, kv = sh.nkv * sh.hd, L = j > 0 ? bx_L : 0;
-  bool ok = llb_zero(q->blk, 81920 * 4);
+  size_t rbytes = llb_kv_row_bytes(kv);
+  bool ok = llb_zero(q->blk, q->blk_bytes);
   for (u32 i = 0; ok && i < nl; i += 1) {
-    if ((i + 1) % 4 == 0) {
-      ok = llb_zero(q->kc[i], (size_t)q->kvcap * kv * 4) && llb_zero(q->vc[i], (size_t)q->kvcap * kv * 4)
-        && (!L || (llb_copy(q->kc[i], bx_pf.kc[i], (size_t)L * kv * 4) && llb_copy(q->vc[i], bx_pf.vc[i], (size_t)L * kv * 4)));
+    if (llb_full(i)) {
+      ok = llb_zero(q->kc[i], (size_t)q->kvcap * rbytes) && llb_zero(q->vc[i], (size_t)q->kvcap * rbytes)
+        && (!L || (llb_copy(q->kc[i], bx_pf.kc[i], (size_t)L * rbytes) && llb_copy(q->vc[i], bx_pf.vc[i], (size_t)L * rbytes)));
     } else {
       ok = L ? llb_copy(q->b[i], bx_pf.b[i], 4 * (size_t)cv * 4) && llb_copy(q->S[i], bx_pf.S[i], (size_t)sh.lvh * sh.sd * sh.sd * 4)
         : llb_zero(q->b[i], 4 * (size_t)cv * 4) && llb_zero(q->S[i], (size_t)sh.lvh * sh.sd * sh.sd * 4);
@@ -350,11 +382,11 @@ static void bx_step(volatile WarpOp* o, u32 dT, LlbShape sh, u32 grid, u32 na, c
     u32 c4 = d;
     llb_dptr x0 = q->x[0];
     void* ea[] = { &er, &c4, &x0 };
-    bx_go(q->st, o->bb == LLB_FM_Q4_K ? gpu_embedk : gpu_embed, (c4 + 255) / 256, 1, 256, 0, ea);
+    bx_go(q->st, o->bb == LLB_FM_Q4_K ? gpu_embedk : o->bb == LLB_FM_Q6_K ? gpu_embed6 : gpu_embed, (c4 + 255) / 256, 1, 256, 0, ea);
     cur[a] = x0;
   }
   for (u32 i = 0; i < nl; i += 1) {
-    bool full = (i + 1) % 4 == 0;
+    bool full = llb_full(i);
     u64 base = gpu_mail->pw[i];
     u32 p[20];
     for (u32 f = 0; f < 20; f += 1) {
@@ -511,8 +543,9 @@ static void bx_snap(u32 nl, LlbShape sh) {
   if (!llb_sync()) err_fail("native batch: the shared prefix failed on the device");
   bool ok = llb_copy(bx_pf.hid, q0->hid, (size_t)L * d * 4);
   for (u32 i = 0; ok && i < nl; i += 1) {
-    if ((i + 1) % 4 == 0) {
-      ok = llb_copy(bx_pf.kc[i], q0->kc[i], (size_t)L * kv * 4) && llb_copy(bx_pf.vc[i], q0->vc[i], (size_t)L * kv * 4);
+    if (llb_full(i)) {
+      size_t rbytes = llb_kv_row_bytes(kv);
+      ok = llb_copy(bx_pf.kc[i], q0->kc[i], (size_t)L * rbytes) && llb_copy(bx_pf.vc[i], q0->vc[i], (size_t)L * rbytes);
     } else {
       ok = llb_copy(bx_pf.b[i], q0->b[i], 4 * (size_t)cv * 4) && llb_copy(bx_pf.S[i], q0->S[i], (size_t)sh.lvh * sh.sd * sh.sd * 4);
       bx_pf.r[i] = q0->r[i];

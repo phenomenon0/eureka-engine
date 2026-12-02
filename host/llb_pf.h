@@ -56,7 +56,7 @@ static llb_dptr pf_sw[LLB_MAXL][2];
 static bool pf_sq8_on(void) {
   if (pf_sq8 == 2) {
     const char* e = getenv("LLB_PF_SSMQ8");
-    pf_sq8 = e != NULL && atoi(e) == 1;
+    pf_sq8 = e != NULL ? (atoi(e) == 1) : (!llb_exact_mode());
   }
   return pf_sq8 == 1;
 }
@@ -150,13 +150,20 @@ static bool pf_formats(u32 k, LlbShape sh) {
   return true;
 }
 
+static bool pf_want_fast(void) {
+  const char* e = getenv("LLB_PREFILL");
+  if (e != NULL && e[0] != 0) {
+    return strcmp(e, "fast") == 0 || strcmp(e, "1") == 0;
+  }
+  return !llb_exact_mode();
+}
+
 static bool pf_fast(u32 k, LlbShape sh) {
   if (pf_mode == 2) {
-    const char* e = getenv("LLB_PREFILL");
-    // tools/payload-anyshape.patch: any shape the formats admit (the 0.8B's d 1024 was refused:
-    // its Q6_K embedding rows went through llb_embed's Q8_0 body in pf_push; now llb_embed6)
-    pf_mode = e != NULL && strcmp(e, "fast") == 0 && pf_formats(k, sh);
+    // Default fast prefill tier when !llb_exact_mode() (Tolerance Doctrine); exact oracle via LLB_EXACT=1 / LLB_PREFILL=exact.
+    pf_mode = pf_want_fast() && pf_formats(k, sh);
     if (pf_mode) {
+      setenv("LLB_PF_VISION_OK", "1", 0);
       const char* t = getenv("LLB_PF_T");
       pf_T = t != NULL && atoi(t) > 0 ? (u32)atoi(t) : 512;
       // a chunk writes KV slots up to pos0 + T: pass_kv's slack is 4096
@@ -309,7 +316,7 @@ static void pf_moe(u32 i, u32 T, LlbShape sh, u64 base, const u32* fm, u64 post,
   llb_dptr aq = act + (u64)ns * ef * 4, ad = (aq + (u64)ns * cw + 255) & ~(llb_dptr)255;
   llb_dptr out = (ad + (u64)ns * cw / 32 * 8 + 255) & ~(llb_dptr)255, shd = out + (u64)ns * dm * 4;
   u64 nul = 0;
-  u32 one = 1, gr = (nr + 3) / 4, gu = (ef + 3) / 4, gd = ef / 32 <= 16 ? (dm + 7) / 8 : (dm + 3) / 4;
+  u32 one = 1, gu = (ef + 3) / 4, gd = ef / 32 <= 16 ? (dm + 7) / 8 : (dm + 3) / 4;
   u32 gc = (dm + 255) / 256, ga = ns * ef / 256;
   if (!LLB_LAUNCH(gpu_pfrms, T, 1, 1024, &pf_x1, &post, &pf_h, &dm)
     || !LLB_LAUNCH(mx_frg, (T + 63) / 64, (nr + 63) / 64, 256, &rp, &nr, &dm, &pf_h, &T, &lg)
@@ -531,6 +538,10 @@ static void pf_push(u64 er, u32 fm, u32 pos, u32 tok, u32 k, u32 dT, LlbShape sh
     pf_chunk(pf_n, k, dT, sh);  // W1-KVPFX: a chunk starts at each boundary (its snapshot)
     pf_n = 0;
   }
+  if (pf_n != 0 && llb_img_is_start(tok)) {
+    pf_chunk(pf_n, k, dT, sh);  // IMG-FAST: flush before image start so llb_mr never changes mid-chunk
+    pf_n = 0;
+  }
   if (pf_n == 0) {
     pf_pos0 = pos;
   } else if (pos != pf_pos0 + pf_n) {
@@ -538,9 +549,11 @@ static void pf_push(u64 er, u32 fm, u32 pos, u32 tok, u32 k, u32 dT, LlbShape sh
   }
   u32 c4 = sh.d;
   llb_dptr row = pf_x[0] + (llb_dptr)pf_n * sh.d * 4;
-  if (!LLB_LAUNCH(fm == LLB_FM_Q4_K ? gpu_embedk : fm == LLB_FM_Q6_K ? gpu_embed6 : gpu_embed, (c4 + 255) / 256, 1, 256, &er, &c4, &row)) {
+  if (!llb_img_step(tok, pos, row, c4)
+    && !LLB_LAUNCH(fm == LLB_FM_Q4_K ? gpu_embedk : fm == LLB_FM_Q6_K ? gpu_embed6 : gpu_embed, (c4 + 255) / 256, 1, 256, &er, &c4, &row)) {
     err_fail("device launch failed");
   }
+  llb_img_seen_row(pos, row, c4);
   pf_tk[pf_n] = tok;
   pf_er[pf_n] = er;
   pf_n += 1;
@@ -556,9 +569,11 @@ static void pf_push(u64 er, u32 fm, u32 pos, u32 tok, u32 k, u32 dT, LlbShape sh
 static bool pf_take(volatile WarpOp* o, u32 pos, u32 dT, LlbShape sh, u64 yp) {
   // Check the embedding before pf_fast can admit any deferred position.
   const char* mode = getenv("LLB_PREFILL");
-  if (mode != NULL && strcmp(mode, "fast") == 0
-    && o->bb != LLB_FM_Q8_0 && o->bb != LLB_FM_Q4_K && o->bb != LLB_FM_Q6_K) {
-    err_fail("fast prefill: unsupported token_embd format; refused before defer; run exact");
+  if (o->bb != LLB_FM_Q8_0 && o->bb != LLB_FM_Q4_K && o->bb != LLB_FM_Q6_K) {
+    if (mode != NULL && strcmp(mode, "fast") == 0) {
+      err_fail("fast prefill: unsupported token_embd format; refused before defer; run exact");
+    }
+    pf_mode = 0;
   }
   if (!pf_fast(o->d, sh)) {
     return false;

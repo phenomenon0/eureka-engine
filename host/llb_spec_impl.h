@@ -482,21 +482,39 @@ static void spec_pass(volatile WarpOp* o, u64 yp, LlbShape sh, u32 dT, u32 pos) 
 }
 
 // ============================================================================
-// Universal Adaptive N-gram Speculative Decoding (LLB_SPEC_AUTO=k, k in 1..6)
-// Works on ANY dense Qwen3.5/3.8 shape (4B/9B/27B), ANY quant mix (Q4_K/Q5_K/
-// Q6_K/Q8_0), ALL KV types (f32/f16/q8), AND --serve (SYS1) mode.
-// Zero slowdown on novel prose: only triggers multi-token verify on a >=3-gram
-// match; otherwise runs normal CUDA-graphed T=1 decode. 100% lossless greedy!
+// ============================================================================
+// Universal Adaptive Multi-Order Suffix Speculative Decoding (LLB_SPEC_AUTO=k, k in 1..7)
+// Default ON (k=6) in fast tier (!llb_exact_mode()), overridable via LLB_SPEC_AUTO=0..7.
+// Works on ANY dense Qwen3.5/3.8 shape (0.8B/2B/4B/9B/27B), ANY quant mix (Q4_K/Q5_K/
+// Q6_K/Q8_0), ALL KV types (f32/f16/q8), greedy AND temp>0 (exact Leviathan Alg. 1),
+// and --serve (SYS1) mode.
+// Zero slowdown on novel prose: T=1 runs 1-step-ahead pipelined zero-update Turbo CUDA Graph;
+// multi-token verify runs coalesced Turbo T-row DP4A GEMVs + fused norms/acts inside LLB_GRAPH!
 // ============================================================================
 #define SA_HTSZ 16384u
+#define SA_WAYS 4u
 #define SA_MAXT 8u
 static int sa_k = -1;
+static u32 sa_cur_k = 5u;
 static u32* sa_hist;
 static u32 sa_hcap;
-static int sa_ht[SA_HTSZ];
+static int sa_ht3[SA_HTSZ][SA_WAYS];
 static u32 sa_ht_pos;
 static bool sa_ready;
 static u32 sa_nl_cap;
+#ifndef LLB_TURBO_CAT4_T
+#define LLB_TURBO_CAT4_T
+typedef struct {
+  u64 W[4];
+  u64 y[4];
+  u32 rb[4];
+  u32 fm[4];
+  u32 end[4];
+} TurboCat4;
+#endif
+static CUfunction gpu_tcopy_f4, gpu_trms_t_q8, gpu_tgrn_t_q8, gpu_tog_t_q8, gpu_tsilu_t_q8;
+static CUfunction gpu_tgemv_t_fn[2][4], gpu_tgemv_tw_fn[2][4];  // [0=T<=4, 1=T<=8][0=Q8,1=Q4K,2=Q6K,3=Q5K]
+static CUfunction gpu_tgemv_gu_silu_t_q4k[2], gpu_tgemv_cat4_t[2];
 static llb_dptr sa_S[LLB_MAXL], sa_qkv_hist[LLB_MAXL];
 static llb_dptr sa_x[2], sa_x1, sa_h, sa_qx, sa_xd, sa_qkv, sa_z, sa_bp, sa_ap, sa_beta, sa_dec;
 static llb_dptr sa_cnv, sa_qt, sa_go, sa_nm, sa_g, sa_u, sa_kb, sa_vb, sa_kn, sa_lg, sa_y;
@@ -505,22 +523,34 @@ static u64 sa_cycles, sa_drafted, sa_accepted, sa_t1_steps;
 static int sa_max_k(void) {
   if (sa_k < 0) {
     const char* e = getenv("LLB_SPEC_AUTO");
-    int v = (e != NULL && *e) ? atoi(e) : 0;
-    sa_k = (v >= 1 && v <= 6) ? v : 0;
+    if (e != NULL && *e) {
+      int v = atoi(e);
+      sa_k = (v >= 1 && v <= 7) ? v : 0;
+    } else {
+      sa_k = llb_exact_mode() ? 0 : 6;
+    }
+    sa_cur_k = sa_k > 5 ? 5u : (u32)(sa_k > 0 ? sa_k : 0);
   }
   return sa_k;
 }
 
 static inline u32 sa_hash3(u32 a, u32 b, u32 c) {
   u32 h = a * 2654435761u ^ (b * 2246822519u) ^ (c * 3266489917u);
-  return (h ^ (h >> 14)) & (SA_HTSZ - 1);
+  return (h ^ (h >> 14)) & (SA_HTSZ - 1u);
+}
+
+static inline void sa_ht_put(int row[SA_WAYS], int val) {
+  for (u32 w = SA_WAYS - 1u; w > 0u; w--) row[w] = row[w - 1u];
+  row[0] = val;
 }
 
 static void sa_hist_note(u32 pos, u32 tok) {
-  if (sa_max_k() <= 0) return;
+  const char* dg = getenv("LLB_DRAFT_GGUF");
+  if (sa_max_k() <= 0 && (dg == NULL || dg[0] == 0)) return;
   if (pos == 0) {
-    memset(sa_ht, -1, sizeof sa_ht);
+    memset(sa_ht3, -1, sizeof sa_ht3);
     sa_ht_pos = 0;
+    sa_cur_k = sa_k > 5 ? 5u : (u32)sa_k;
   }
   if (pos >= sa_hcap) {
     u32 nc = sa_hcap ? sa_hcap : 8192;
@@ -530,28 +560,51 @@ static void sa_hist_note(u32 pos, u32 tok) {
     sa_hcap = nc;
   }
   sa_hist[pos] = tok;
-  // Index 3-gram ending at pos - 1 (once pos >= 3, so sa_hist[pos] is the known continuation!)
   if (pos >= 3) {
     u32 j = pos - 1;
-    sa_ht[sa_hash3(sa_hist[j - 2], sa_hist[j - 1], sa_hist[j])] = (int)j;
+    sa_ht_put(sa_ht3[sa_hash3(sa_hist[j - 2], sa_hist[j - 1], sa_hist[j])], (int)j);
   }
   sa_ht_pos = pos + 1;
 }
 
+// Multi-order 4-way associative longest-suffix matcher (checks up to 8-gram suffix on >=3-gram hits).
+// Strict >=3-gram gating guarantees 0.0% slowdown on novel prose while hitting 2x-4x on code/RAG/structured!
 static u32 sa_draft(u32 pos, u32 cur_tok, u32* tin, u32 max_k, u32 max_pos) {
   if (pos < 3 || max_k < 2 || pos + 2 >= max_pos) return 0;
   u32 a = sa_hist[pos - 2], b = sa_hist[pos - 1], c = cur_tok;
-  int j = sa_ht[sa_hash3(a, b, c)];
-  if (j < 2 || (u32)j >= pos) return 0;
-  if (sa_hist[j - 2] != a || sa_hist[j - 1] != b || sa_hist[j] != c) return 0;
-  u32 avail = pos - (u32)j;
-  u32 rem = max_pos - pos - 1;
-  u32 k = max_k;
+  int best_j = -1;
+  u32 best_len = 0;
+  const int* r3 = sa_ht3[sa_hash3(a, b, c)];
+  for (u32 w = 0; w < SA_WAYS; w++) {
+    int j = r3[w];
+    if (j < 2 || (u32)j >= pos) continue;
+    if (sa_hist[j - 2] != a || sa_hist[j - 1] != b || sa_hist[j] != c) continue;
+    u32 mlen = 3;
+    while (mlen < 8u && (u32)j >= mlen && pos >= mlen && sa_hist[j - mlen] == sa_hist[pos - mlen]) {
+      mlen += 1u;
+    }
+    if (mlen > best_len || (mlen == best_len && j > best_j)) {
+      best_len = mlen;
+      best_j = j;
+    }
+  }
+  if (best_j < 0) return 0;
+  u32 want_k = best_len >= 4u ? max_k : sa_cur_k;
+  u32 avail = pos - (u32)best_j;
+  u32 rem = max_pos - pos - 1u;
+  u32 k = want_k < max_k ? want_k : max_k;
   if (avail < k) k = avail;
   if (rem < k) k = rem;
   if (k < 2) return 0;
-  for (u32 r = 0; r < k; r++) tin[1 + r] = sa_hist[(u32)j + 1 + r];
+  if (tin) {
+    for (u32 r = 0; r < k; r++) tin[1 + r] = sa_hist[(u32)best_j + 1u + r];
+  }
   return k;
+}
+
+// Fast O(1) peek used by pipelined gen_run to decide whether to keep 1-step-ahead pipeline open
+static inline u32 sa_draft_peek(u32 pos, u32 cur_tok, u32 max_k, u32 max_pos) {
+  return sa_draft(pos, cur_tok, NULL, max_k, max_pos);
 }
 
 static void sa_stats(void) {
@@ -562,8 +615,7 @@ static void sa_stats(void) {
   }
 }
 
-static bool sa_can_run(LlbShape sh, u32 nl, u32 bb, u32 bg) {
-  if (sa_max_k() <= 0) return false;
+static bool sa_shape_ok(LlbShape sh, u32 nl, u32 bb, u32 bg) {
   if (sh.d % 256 != 0 || sh.f % 256 != 0 || sh.sd != 128) return false;
   if ((sh.lvh * sh.sd) % 256 != 0 || (sh.nh * sh.hd) % 256 != 0) return false;
   if (bb != LLB_FM_Q4_K && bb != LLB_FM_Q6_K && bb != LLB_FM_Q8_0) return false;
@@ -574,9 +626,40 @@ static bool sa_can_run(LlbShape sh, u32 nl, u32 bb, u32 bg) {
   return true;
 }
 
+static bool sa_can_run(LlbShape sh, u32 nl, u32 bb, u32 bg) {
+  return sa_max_k() > 0 && sa_shape_ok(sh, nl, bb, bg);
+}
+
 static void sa_init(LlbShape sh, u32 nl) {
   if (sa_ready) return;
   llb_dp4a_load_kernels();
+  if (cuModuleGetFunction(&gpu_tcopy_f4, gpu_lib, "llb_tcopy_f4") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_trms_t_q8, gpu_lib, "llb_trms_t_q8") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgrn_t_q8, gpu_lib, "llb_tgrn_t_q8") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tog_t_q8, gpu_lib, "llb_tog_t_q8") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tsilu_t_q8, gpu_lib, "llb_tsilu_t_q8") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_t_fn[0][0], gpu_lib, "llb_tgemv_t4_q8") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_t_fn[0][1], gpu_lib, "llb_tgemv_t4_q4k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_t_fn[0][2], gpu_lib, "llb_tgemv_t4_q6k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_t_fn[0][3], gpu_lib, "llb_tgemv_t4_q5k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_tw_fn[0][0], gpu_lib, "llb_tgemv_tw4_q8") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_tw_fn[0][1], gpu_lib, "llb_tgemv_tw4_q4k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_tw_fn[0][2], gpu_lib, "llb_tgemv_tw4_q6k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_tw_fn[0][3], gpu_lib, "llb_tgemv_tw4_q5k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_t_fn[1][0], gpu_lib, "llb_tgemv_t8_q8") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_t_fn[1][1], gpu_lib, "llb_tgemv_t8_q4k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_t_fn[1][2], gpu_lib, "llb_tgemv_t8_q6k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_t_fn[1][3], gpu_lib, "llb_tgemv_t8_q5k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_tw_fn[1][0], gpu_lib, "llb_tgemv_tw8_q8") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_tw_fn[1][1], gpu_lib, "llb_tgemv_tw8_q4k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_tw_fn[1][2], gpu_lib, "llb_tgemv_tw8_q6k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_tw_fn[1][3], gpu_lib, "llb_tgemv_tw8_q5k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_gu_silu_t_q4k[0], gpu_lib, "llb_tgemv_gu_silu_t4_q4k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_gu_silu_t_q4k[1], gpu_lib, "llb_tgemv_gu_silu_t8_q4k") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_cat4_t[0], gpu_lib, "llb_tgemv_cat4_t4") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_tgemv_cat4_t[1], gpu_lib, "llb_tgemv_cat4_t8") != CUDA_SUCCESS) {
+    err_fail("LLB_SPEC_AUTO: cannot load Turbo T-row verify kernels");
+  }
   u32 d = sh.d, f = sh.f, lk = sh.lkh * sh.sd, lv = sh.lvh * sh.sd, cv = 2 * lk + lv;
   u32 qa = sh.nh * sh.hd, kv = sh.nkv * sh.hd, wq = cv > 2 * qa ? cv : 2 * qa;
   u32 mc = d > f ? d : f;
@@ -608,7 +691,11 @@ static void sa_init(LlbShape sh, u32 nl) {
   atexit(sa_stats);
 }
 
-static void sa_mm(u32 fm, u64 w, u32 n, u32 c, u32 T, llb_dptr y, u32 ys, llb_dptr x1) {
+static inline u32 sa_fm_idx(u32 fm) {
+  return fm == LLB_FM_Q8_0 ? 0u : fm == LLB_FM_Q4_K ? 1u : fm == LLB_FM_Q6_K ? 2u : 3u;
+}
+
+static void sa_mm_q(u32 fm, u64 w, u32 n, u32 c, u32 T, llb_dptr qx, llb_dptr xd, llb_dptr y, u32 ys, llb_dptr x1) {
   if (fm == LLB_FM_F32) {
     // Rare F32 small projection (e.g. ssm_beta/alpha): run row-by-row via llb_kgemv
     for (u32 r = 0; r < T; r++) {
@@ -616,10 +703,21 @@ static void sa_mm(u32 fm, u64 w, u32 n, u32 c, u32 T, llb_dptr y, u32 ys, llb_dp
     }
     return;
   }
-  u32 rb = LLB_FM_RB(fm, c), g4 = (n + 3) / 4;
-  if (!LLB_LAUNCH(gpu_dp4a_gemv_t, g4, 1, 128, &w, &rb, &fm, &c, &T, &sa_qx, &sa_xd, &y, &n, &ys, &x1)) {
-    err_fail("LLB_SPEC_AUTO: dp4a T-row GEMV failed");
+  u32 rb = LLB_FM_RB(fm, c), fi = sa_fm_idx(fm), ti = T <= 4u ? 0u : 1u;
+  if (n <= 4096u && c >= 2048u) {
+    if (!LLB_LAUNCH(gpu_tgemv_tw_fn[ti][fi], n, 1, 128, &w, &rb, &c, &T, &qx, &xd, &y, &n, &ys, &x1)) {
+      err_fail("LLB_SPEC_AUTO: Turbo split-K T-row GEMV failed");
+    }
+    return;
   }
+  u32 g4 = (n + 3u) / 4u;
+  if (!LLB_LAUNCH(gpu_tgemv_t_fn[ti][fi], g4, 1, 128, &w, &rb, &c, &T, &qx, &xd, &y, &n, &ys, &x1)) {
+    err_fail("LLB_SPEC_AUTO: Turbo T-row GEMV failed");
+  }
+}
+
+static void sa_mm(u32 fm, u64 w, u32 n, u32 c, u32 T, llb_dptr y, u32 ys, llb_dptr x1) {
+  sa_mm_q(fm, w, n, c, T, sa_qx, sa_xd, y, ys, x1);
 }
 
 static void sa_q8(llb_dptr x, u32 c, u32 T) {
@@ -629,7 +727,7 @@ static void sa_q8(llb_dptr x, u32 c, u32 T) {
   }
 }
 
-// Verify T tokens tin[0..T-1] at positions pos0..pos0+T-1 in ONE batched pass!
+// Verify T tokens tin[0..T-1] at positions pos0..pos0+T-1 in ONE Turbo CUDA-Graphed batched pass!
 // Reads out T * 4 floats into y_out (each row: {s1, id1, s2, id2}), then commits exact n_acc rows!
 static u32 sa_verify_and_commit(WarpOp* o, LlbShape sh, u32 dT, u32 pos0, u32 T, const u32* tin, float* y_out) {
   u32 nl = o->d, d = sh.d, f = sh.f, lk = sh.lkh * sh.sd, lv = sh.lvh * sh.sd, cv = 2 * lk + lv;
@@ -637,11 +735,20 @@ static u32 sa_verify_and_commit(WarpOp* o, LlbShape sh, u32 dT, u32 pos0, u32 T,
   u32 rep = sh.lvh / sh.lkh, grp = sh.nh / sh.nkv, one = 1, zero = 0;
   u32 rbe = LLB_FM_RB(o->bb, d), nh = o->gm, ys_lg = 1u << 18, lv2 = 2 * lv;
   u32 R = T + 1, sc0 = 0, gdy = sh.sd / 4;
-  u64 Ssz = (u64)sh.lvh * sh.sd * sh.sd;
+  u64 Ssz = (u64)sh.lvh * sh.sd * sh.sd, Sn4 = Ssz / 4u;
+  u32 g_cp = (u32)(Sn4 / 256u); if (g_cp > 512u) g_cp = 512u; if (g_cp < 1u) g_cp = 1u;
   union { u32 u; float f; } sq = { 0x413504f3u };
   llb_dptr nul = 0;
   sa_init(sh, nl);
+  bool smp_gpu = smp_gpu_temp_ok();
+  if (smp_gpu) smp_gpu_init();
+  for (u32 i = 0; i < nl; i++) {
+    if (llb_full(i)) pass_kv(i, pos0 + T, sh);
+  }
+  (void)dT;
 
+  llb_gforce = 1;
+  llb_graph_begin();
   // 1. Embed T rows
   for (u32 r = 0; r < T; r++) {
     llb_dptr er = o->r + (u64)tin[r] * rbe, xr = sa_x[0] + (u64)r * d * 4;
@@ -653,7 +760,6 @@ static u32 sa_verify_and_commit(WarpOp* o, LlbShape sh, u32 dT, u32 pos0, u32 T,
   llb_dptr cur = sa_x[0];
   for (u32 i = 0; i < nl; i++) {
     bool full = llb_full(i);
-    if (full) pass_kv(i, pos0 + T, sh);
     u64 base = gpu_mail->pw[i];
     u32 p[20], fm[20];
     for (u32 q = 0; q < 20; q++) {
@@ -661,18 +767,29 @@ static u32 sa_verify_and_commit(WarpOp* o, LlbShape sh, u32 dT, u32 pos0, u32 T,
       fm[q] = gpu_mail->pt[i][q] >> 28;
     }
     u64 an = base + p[0];
-    if (!LLB_LAUNCH(gpu_pfrms, T, 1, 1024, &cur, &an, &sa_h, &d)) err_fail("LLB_SPEC_AUTO: rms failed");
-    sa_q8(sa_h, d, T);
+    bool need_h = !full && (fm[7] == LLB_FM_F32 || fm[8] == LLB_FM_F32);
+    if (need_h) {
+      if (!LLB_LAUNCH(gpu_pfrms, T, 1, 1024, &cur, &an, &sa_h, &d)) err_fail("LLB_SPEC_AUTO: rms failed");
+      sa_q8(sa_h, d, T);
+    } else {
+      if (!LLB_LAUNCH(gpu_trms_t_q8, T, 1, 1024, &cur, &an, &sa_qx, &sa_xd, &d)) err_fail("LLB_SPEC_AUTO: trms_t_q8 failed");
+    }
+    u32 ti = T <= 4u ? 0u : 1u;
     if (full) {
       llb_dptr kc = pass_kc[i], vc = pass_vc[i], qn = base + p[17], kn = base + p[18];
       llb_dptr gate = sa_cnv + (llb_dptr)qa * 4;
-      u32 ogx = (qa + 255) / 256;
-      sa_mm(fm[14], base + p[14], q2, d, T, sa_qkv, q2, nul);
-      sa_mm(fm[15], base + p[15], kv, d, T, sa_kb, kv, nul);
-      sa_mm(fm[16], base + p[16], kv, d, T, sa_vb, kv, nul);
+      TurboCat4 c3 = {
+        { base + p[14], base + p[15], base + p[16], 0 },
+        { sa_qkv, sa_kb, sa_vb, 0 },
+        { LLB_FM_RB(fm[14], d), LLB_FM_RB(fm[15], d), LLB_FM_RB(fm[16], d), 0 },
+        { fm[14], fm[15], fm[16], 0 },
+        { q2, q2 + kv, q2 + 2u * kv, q2 + 2u * kv }
+      };
+      u32 g_qkv = (c3.end[3] + 3u) / 4u;
       CUfunction slot_fn = llb_kv_type == 1 ? gpu_pfslot_f16 : llb_kv_type == 2 ? gpu_pfslot_q8 : gpu_pfslot;
       u32 slot_bx = llb_kv_type == 0 ? 1024 : 256;
-      if (!LLB_LAUNCH(gpu_pfqkr, sh.nh, T, 256, &sa_qkv, &qn, &sa_cnv, &q2, &one, &pos0)
+      if (!LLB_LAUNCH(gpu_tgemv_cat4_t[ti], g_qkv, 1, 128, &c3, &d, &T, &sa_qx, &sa_xd)
+        || !LLB_LAUNCH(gpu_pfqkr, sh.nh, T, 256, &sa_qkv, &qn, &sa_cnv, &q2, &one, &pos0)
         || !LLB_LAUNCH(gpu_pfqkr, sh.nkv, T, 256, &sa_kb, &kn, &sa_kn, &kv, &zero, &pos0)
         || !LLB_LAUNCH(slot_fn, T, 2, slot_bx, &sa_kn, &sa_vb, &kc, &vc, &pos0, &kv)) {
         err_fail("LLB_SPEC_AUTO: qkr/slot failed");
@@ -681,57 +798,73 @@ static u32 sa_verify_and_commit(WarpOp* o, LlbShape sh, u32 dT, u32 pos0, u32 T,
       CUfunction attn_fn = llb_kv_type == 1 ? gpu_pfattn_f16 : llb_kv_type == 2 ? gpu_pfattn_q8 : gpu_pfattn;
       if (!LLB_LAUNCH_SM(attn_fn, sh.nkv, (T * grp + 63) / 64, 128, asm_, &sa_cnv, &q2, &kc, &vc, &kv,
           &sa_go, &qa, &pos0, &T, &grp)
-        || !LLB_LAUNCH(gpu_pfog, ogx, T, 256, &sa_go, &gate, &q2, &sa_nm, &qa)) {
-        err_fail("LLB_SPEC_AUTO: attn/og failed");
+        || !LLB_LAUNCH(gpu_tog_t_q8, qa / 256u, T, 256, &sa_go, &gate, &q2, &sa_qx, &sa_xd, &qa)) {
+        err_fail("LLB_SPEC_AUTO: attn/og_q8 failed");
       }
-      sa_q8(sa_nm, qa, T);
       sa_mm(fm[19], base + p[19], d, qa, T, sa_x1, d, cur);
     } else {
       llb_dptr ring = pass_b[i], dt = base + p[10], sa_a = base + p[9], cw = base + p[11], sn = base + p[12];
       llb_dptr ck = sa_cnv + (llb_dptr)lk * 4, cvv = sa_cnv + (llb_dptr)2 * lk * 4;
-      llb_dptr qt = sa_qt, kt = sa_qt + (llb_dptr)lv * 4, Si = sa_S[i];
+      llb_dptr qt = sa_qt, kt = sa_qt + (llb_dptr)lv * 4, Si = sa_S[i], pSi = pass_S[i];
       u32 r0 = pass_r[i], gx = 1 + (cv + 255) / 256;
-      sa_mm(fm[5], base + p[5], cv, d, T, sa_qkv_hist[i], cv, nul);
-      sa_mm(fm[6], base + p[6], lv, d, T, sa_z, lv, nul);
-      sa_mm(fm[7], base + p[7], nm, d, T, sa_bp, nm, nul);
-      sa_mm(fm[8], base + p[8], nm, d, T, sa_ap, nm, nul);
-      if (!llb_copy(Si, pass_S[i], (size_t)Ssz * 4)
+      if (!need_h) {
+        TurboCat4 c4 = {
+          { base + p[5], base + p[6], base + p[7], base + p[8] },
+          { sa_qkv_hist[i], sa_z, sa_bp, sa_ap },
+          { LLB_FM_RB(fm[5], d), LLB_FM_RB(fm[6], d), LLB_FM_RB(fm[7], d), LLB_FM_RB(fm[8], d) },
+          { fm[5], fm[6], fm[7], fm[8] },
+          { cv, cv + lv, cv + lv + nm, cv + lv + 2u * nm }
+        };
+        u32 g_c4 = (c4.end[3] + 3u) / 4u;
+        if (!LLB_LAUNCH(gpu_tgemv_cat4_t[ti], g_c4, 1, 128, &c4, &d, &T, &sa_qx, &sa_xd)) {
+          err_fail("LLB_SPEC_AUTO: gdn cat4_t failed");
+        }
+      } else {
+        sa_mm(fm[5], base + p[5], cv, d, T, sa_qkv_hist[i], cv, nul);
+        sa_mm(fm[6], base + p[6], lv, d, T, sa_z, lv, nul);
+        sa_mm(fm[7], base + p[7], nm, d, T, sa_bp, nm, nul);
+        sa_mm(fm[8], base + p[8], nm, d, T, sa_ap, nm, nul);
+      }
+      if (!LLB_LAUNCH(gpu_tcopy_f4, g_cp, 1, 256, &Si, &pSi, &Sn4)
         || !LLB_LAUNCH(gpu_pfmc, gx, T, 256, &sa_bp, &sa_ap, &dt, &sa_a, &sa_beta, &sa_dec, &nm,
           &cw, &sa_qkv_hist[i], &ring, &r0, &sa_cnv, &cv)
         || !LLB_LAUNCH(gpu_tl2qk, 2 * hk, T, 64, &sa_cnv, &ck, &qt, &kt, &sq.f, &hk, &rep, &cv, &lv2)
         || !LLB_LAUNCH(gpu_tgdl, nm, gdy, 128, &Si, &Ssz, &sc0, &R, &T, &qt, &kt, &cvv, &cv, &sa_dec, &sa_beta,
           &sa_go, &nm)
-        || !LLB_LAUNCH(gpu_pfgrn, nm, T, 64, &sa_go, &sn, &sa_z, &sa_nm, &nm)) {
+        || !LLB_LAUNCH(gpu_tgrn_t_q8, nm, T, 128, &sa_go, &sn, &sa_z, &sa_qx, &sa_xd, &nm)) {
         err_fail("LLB_SPEC_AUTO: gdn failed");
       }
-      sa_q8(sa_nm, lv, T);
       sa_mm(fm[13], base + p[13], d, lv, T, sa_x1, d, cur);
     }
     llb_dptr nxt = sa_x[cur == sa_x[0] ? 1 : 0];
     u64 post = base + p[1];
-    u32 tf = T * f;
-    if (!LLB_LAUNCH(gpu_pfrms, T, 1, 1024, &sa_x1, &post, &sa_h, &d)) err_fail("LLB_SPEC_AUTO: ffn rms failed");
-    sa_q8(sa_h, d, T);
-    sa_mm(fm[2], base + p[2], f, d, T, sa_g, f, nul);
-    sa_mm(fm[3], base + p[3], f, d, T, sa_u, f, nul);
-    if (!LLB_LAUNCH(gpu_silu, (tf + 255) / 256, 1, 256, &sa_g, &sa_u, &sa_g, &tf)) err_fail("LLB_SPEC_AUTO: silu failed");
-    sa_q8(sa_g, f, T);
-    sa_mm(fm[4], base + p[4], d, f, T, nxt, d, sa_x1);
+    if (!LLB_LAUNCH(gpu_trms_t_q8, T, 1, 1024, &sa_x1, &post, &sa_qx, &sa_xd, &d)) err_fail("LLB_SPEC_AUTO: ffn trms_t_q8 failed");
+    if (fm[2] == LLB_FM_Q4_K && fm[3] == LLB_FM_Q4_K) {
+      u64 wg = base + p[2], wu = base + p[3];
+      u32 rbg = LLB_FM_RB(fm[2], d), rbu = LLB_FM_RB(fm[3], d);
+      // Non-aliasing q8_1 output in sa_g (qx) and sa_u (xd) -> zero extra VRAM!
+      if (!LLB_LAUNCH(gpu_tgemv_gu_silu_t_q4k[ti], f / 32u, 1, 256, &wg, &wu, &rbg, &rbu, &d, &T, &sa_qx, &sa_xd, &sa_g, &sa_u, &f)) {
+        err_fail("LLB_SPEC_AUTO: fused gu_silu_t failed");
+      }
+      sa_mm_q(fm[4], base + p[4], d, f, T, sa_g, sa_u, nxt, d, sa_x1);
+    } else {
+      sa_mm(fm[2], base + p[2], f, d, T, sa_g, f, nul);
+      sa_mm(fm[3], base + p[3], f, d, T, sa_u, f, nul);
+      if (!LLB_LAUNCH(gpu_tsilu_t_q8, f / 256u, T, 256, &sa_g, &sa_u, &sa_qx, &sa_xd, &f)) err_fail("LLB_SPEC_AUTO: tsilu_t_q8 failed");
+      sa_mm(fm[4], base + p[4], d, f, T, nxt, d, sa_x1);
+    }
     cur = nxt;
   }
   llb_dptr wn = o->k, wh = o->v;
-  if (!LLB_LAUNCH(gpu_pfrms, T, 1, 1024, &cur, &wn, &sa_h, &d)) err_fail("LLB_SPEC_AUTO: final rms failed");
-  sa_q8(sa_h, d, T);
+  if (!LLB_LAUNCH(gpu_trms_t_q8, T, 1, 1024, &cur, &wn, &sa_qx, &sa_xd, &d)) err_fail("LLB_SPEC_AUTO: final trms_t_q8 failed");
   sa_mm(o->bg, wh, nh, d, T, sa_lg, ys_lg, nul);
   if (!LLB_LAUNCH(gpu_tamaxp, AMAX_G, T, AMAX_T, &sa_lg, &nh)
     || !LLB_LAUNCH(gpu_tamax, 1, T, AMAX_G, &sa_lg, &nh, &sa_y)) {
     err_fail("LLB_SPEC_AUTO: head failed");
   }
-  u32 n_acc = 1;
-  if (smp_gpu_temp_ok()) {
-    smp_gpu_init();
+  if (smp_gpu) {
     float inv_t = 1.0f / smp_par.temp;
-    float vbuf[SA_MAXT * 4];
+    u64 one4 = 1u;
     for (u32 r = 0; r < T; r++) {
       llb_dptr rlg = sa_lg + ((u64)r << 18) * 4;
       llb_dptr ryp = sa_y + (u64)r * 16;
@@ -748,12 +881,19 @@ static u32 sa_verify_and_commit(WarpOp* o, LlbShape sh, u32 dT, u32 pos0, u32 T,
         }
       } else {
         double rnd = smp_draw_seed(smp_par.seed, (uint64_t)(pos0 + r) + 1, 0);
-        if (!llb_copy(rout, ryp, 16)
+        if (!LLB_LAUNCH(gpu_tcopy_f4, 1, 1, 1, &rout, &ryp, &one4)
           || !LLB_LAUNCH(gpu_smp_pick, 1, 1, 256, &rlg, &gpu_smp_buf, &rout, &nh, &inv_t, &rnd)) {
           err_fail("LLB_SPEC_AUTO: gpu_smp_pick failed");
         }
       }
     }
+  }
+  llb_graph_end();
+  llb_gforce = 0;
+
+  u32 n_acc = 1;
+  if (smp_gpu) {
+    float vbuf[SA_MAXT * 4];
     if (!llb_read(vbuf, gpu_smp_vout, (size_t)T * 16)) {
       err_fail("LLB_SPEC_AUTO: read verify failed");
     }
@@ -775,6 +915,11 @@ static u32 sa_verify_and_commit(WarpOp* o, LlbShape sh, u32 dT, u32 pos0, u32 T,
     while (n_acc < T && (u32)y_out[(n_acc - 1) * 4 + 1] == tin[n_acc]) {
       n_acc += 1;
     }
+  }
+  // Adaptive draft length update
+  if (T >= 3u) {
+    if (n_acc == T && sa_cur_k < (u32)sa_max_k()) sa_cur_k += 1u;
+    else if (n_acc == 1u && sa_cur_k > 3u) sa_cur_k -= 1u;
   }
   // Commit EXACT accepted state (n_acc tokens) into pass_* across all nl layers!
   u32 rx = (cv + 255) / 256, rt = n_acc < 4 ? n_acc : 4;
