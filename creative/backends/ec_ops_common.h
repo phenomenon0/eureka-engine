@@ -917,6 +917,174 @@ int ec_ops_res_multistep_step(
   return 0;
 }
 
+// v19 Portable Fused Q8_G64 Quantizers, BF16 SageAttention Fallback & Split-D Mid-Attention
+static inline void ec_cmn_quant64_row(const float *vals, int8_t *dst_q8, float *dst_sc, int groups) {
+  for (int g = 0; g < groups; g++) {
+    const float *vg = vals + g * 64;
+    float amax = 0.0f;
+    for (int i = 0; i < 64; i++) { float a = fabsf(vg[i]); if (a > amax) amax = a; }
+    float sc = amax * (1.0f / 127.0f);
+    float inv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+    dst_sc[g] = sc;
+    int8_t *dq = dst_q8 + g * 64;
+    for (int i = 0; i < 64; i++) {
+      int q = (int)lrintf(fminf(127.0f, fmaxf(-127.0f, vg[i] * inv)));
+      dq[i] = (int8_t)q;
+    }
+  }
+}
+
+int ec_ops_f32_to_q8g64(
+    const float *src_f32, int8_t *dst_q8, float *dst_sc,
+    int rows, int cols, cudaStream_t stream) {
+  if (!src_f32 || !dst_q8 || !dst_sc || rows <= 0 || cols <= 0 || (cols & 63)) return -1;
+  ec_hal_sync_all_for_cpu(stream);
+  const int groups = cols >> 6;
+  EC_PAR_FOR_BEGIN(r, rows)
+    ec_cmn_quant64_row(src_f32 + (long)r * cols, dst_q8 + (long)r * cols, dst_sc + (long)r * groups, groups);
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(dst_q8);
+  ec_hal_mark_host_dirty(dst_sc);
+  return 0;
+}
+
+int ec_ops_rmsnorm_adaln_q8g64(
+    const float *x, const float *w, const float *scale, const float *shift,
+    int8_t *dst_q8, float *dst_sc, int rows, int dim, float eps, cudaStream_t stream) {
+  if (!x || !dst_q8 || !dst_sc || rows <= 0 || dim <= 0 || (dim & 63)) return -1;
+  ec_hal_sync_all_for_cpu(stream);
+  const int groups = dim >> 6;
+  EC_PAR_FOR_BEGIN(r, rows)
+    const float *xr = x + (long)r * dim;
+    float ss = 0.0f;
+    for (int c = 0; c < dim; c++) ss += xr[c] * xr[c];
+    float inv = rsqrtf(ss / (float)dim + eps);
+    for (int g = 0; g < groups; g++) {
+      float buf[64], amax = 0.0f;
+      int c0 = g * 64;
+      for (int i = 0; i < 64; i++) {
+        int c = c0 + i;
+        float v = xr[c] * inv * (w ? w[c] : 1.0f);
+        if (scale) v *= (1.0f + scale[c]);
+        if (shift) v += shift[c];
+        buf[i] = v;
+        float a = fabsf(v); if (a > amax) amax = a;
+      }
+      float sc = amax * (1.0f / 127.0f), qinv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+      dst_sc[(long)r * groups + g] = sc;
+      int8_t *dq = dst_q8 + (long)r * dim + c0;
+      for (int i = 0; i < 64; i++) dq[i] = (int8_t)lrintf(fminf(127.0f, fmaxf(-127.0f, buf[i] * qinv)));
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(dst_q8);
+  ec_hal_mark_host_dirty(dst_sc);
+  return 0;
+}
+
+int ec_ops_layernorm_adaln_q8g64(
+    const float *x, const float *w, const float *b, const float *scale, const float *shift,
+    int8_t *dst_q8, float *dst_sc, int rows, int dim, float eps, cudaStream_t stream) {
+  if (!x || !dst_q8 || !dst_sc || rows <= 0 || dim <= 0 || (dim & 63)) return -1;
+  ec_hal_sync_all_for_cpu(stream);
+  const int groups = dim >> 6;
+  EC_PAR_FOR_BEGIN(r, rows)
+    const float *xr = x + (long)r * dim;
+    float s1 = 0.0f, s2 = 0.0f;
+    for (int c = 0; c < dim; c++) { float v = xr[c]; s1 += v; s2 += v * v; }
+    float mean = s1 / (float)dim;
+    float var = fmaxf(0.0f, s2 / (float)dim - mean * mean);
+    float inv = rsqrtf(var + eps);
+    for (int g = 0; g < groups; g++) {
+      float buf[64], amax = 0.0f;
+      int c0 = g * 64;
+      for (int i = 0; i < 64; i++) {
+        int c = c0 + i;
+        float v = (xr[c] - mean) * inv;
+        if (w) v *= w[c];
+        if (b) v += b[c];
+        if (scale) v *= (1.0f + scale[c]);
+        if (shift) v += shift[c];
+        buf[i] = v;
+        float a = fabsf(v); if (a > amax) amax = a;
+      }
+      float sc = amax * (1.0f / 127.0f), qinv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+      dst_sc[(long)r * groups + g] = sc;
+      int8_t *dq = dst_q8 + (long)r * dim + c0;
+      for (int i = 0; i < 64; i++) dq[i] = (int8_t)lrintf(fminf(127.0f, fmaxf(-127.0f, buf[i] * qinv)));
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(dst_q8);
+  ec_hal_mark_host_dirty(dst_sc);
+  return 0;
+}
+
+int ec_ops_swiglu_q8g64(
+    const float *gate, const float *up, int8_t *dst_q8, float *dst_sc,
+    int rows, int cols, int interleaved_2h, cudaStream_t stream) {
+  if (!gate || (!interleaved_2h && !up) || !dst_q8 || !dst_sc || rows <= 0 || cols <= 0 || (cols & 63)) return -1;
+  ec_hal_sync_all_for_cpu(stream);
+  const int groups = cols >> 6;
+  EC_PAR_FOR_BEGIN(r, rows)
+    const float *gr = interleaved_2h ? (gate + (long)r * (2 * cols)) : (gate + (long)r * cols);
+    const float *ur = interleaved_2h ? (gr + cols)                   : (up   + (long)r * cols);
+    for (int g = 0; g < groups; g++) {
+      float buf[64], amax = 0.0f;
+      int c0 = g * 64;
+      for (int i = 0; i < 64; i++) {
+        float v = ec_cmn_silu(gr[c0 + i]) * ur[c0 + i];
+        buf[i] = v;
+        float a = fabsf(v); if (a > amax) amax = a;
+      }
+      float sc = amax * (1.0f / 127.0f), qinv = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+      dst_sc[(long)r * groups + g] = sc;
+      int8_t *dq = dst_q8 + (long)r * cols + c0;
+      for (int i = 0; i < 64; i++) dq[i] = (int8_t)lrintf(fminf(127.0f, fmaxf(-127.0f, buf[i] * qinv)));
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(dst_q8);
+  ec_hal_mark_host_dirty(dst_sc);
+  return 0;
+}
+
+int ec_ops_sage_attn_bf16(
+    const uint16_t *Q, const uint16_t *K, const uint16_t *V,
+    int8_t *q_i8_opt, int8_t *k_i8_opt, float *q_sc_opt, float *k_sc_opt, float *k_mean_opt,
+    float *O_f32, uint16_t *O_bf16,
+    int Lq, int Lkv, int Lq_pad, int Lkv_pad,
+    int Hq, int Hkv, int D, float scale, int window, cudaStream_t stream) {
+  (void)q_i8_opt; (void)k_i8_opt; (void)q_sc_opt; (void)k_sc_opt; (void)k_mean_opt;
+  return ec_ops_fa2_bf16(Q, K, V, O_f32, O_bf16, Lq, Lkv, Lq_pad, Lkv_pad, Hq, Hkv, D, scale, window, stream);
+}
+
+int ec_ops_split_d_attn_bf16(
+    const uint16_t *Q_bf, const uint16_t *K_bf, const uint16_t *V_bf,
+    uint16_t *O_bf, int S, int D, float scale, cudaStream_t stream) {
+  if (!Q_bf || !K_bf || !V_bf || !O_bf || S <= 0 || D <= 0) return -1;
+  ec_hal_sync_all_for_cpu(stream);
+  EC_PAR_FOR_BEGIN(q, S)
+    const uint16_t *qv = Q_bf + (long)q * D;
+    float *acc = (float *)calloc((size_t)D, sizeof(float));
+    float m_max = -1e30f, l_sum = 0.0f;
+    for (int k = 0; k < S; k++) {
+      const uint16_t *kv = K_bf + (long)k * D;
+      float dot = 0.0f;
+      for (int d = 0; d < D; d++) dot += ec_cmn_bf16_to_f32(qv[d]) * ec_cmn_bf16_to_f32(kv[d]);
+      dot *= scale;
+      float nm = fmaxf(m_max, dot);
+      float al = expf(m_max - nm), p = expf(dot - nm);
+      l_sum = l_sum * al + p; m_max = nm;
+      const uint16_t *vv = V_bf + (long)k * D;
+      for (int d = 0; d < D; d++) acc[d] = acc[d] * al + p * ec_cmn_bf16_to_f32(vv[d]);
+    }
+    float inv = 1.0f / fmaxf(l_sum, 1e-20f);
+    uint16_t *ob = O_bf + (long)q * D;
+    for (int d = 0; d < D; d++) ob[d] = ec_cmn_f32_to_bf16(acc[d] * inv);
+    free(acc);
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(O_bf);
+  return 0;
+}
+
 #ifdef __cplusplus
 }
 #endif

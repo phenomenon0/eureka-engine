@@ -1500,6 +1500,109 @@ static void test_v2_kernels_and_models(const char *art_dir) {
 #else
     check_gate("G-C5 ec_ops BF16 FA2 D=128 (GQA + Self/Cross)", ma.cos_sim >= 0.9999 && ma.rel_l2 <= 5e-3 && tf_a > 0.005, buf);
 #endif
+
+    // 5c. v19 Native BF16 SageAttention-I8 (D=128, GQA accuracy + H=12 L=4096 TFLOPS)
+    {
+      uint16_t *Sq = (uint16_t *)malloc((size_t)Hq * Lq * Da * 2);
+      uint16_t *Sk = (uint16_t *)malloc((size_t)Hkv * Lkv * Da * 2);
+      uint16_t *Sv = (uint16_t *)malloc((size_t)Hkv * Lkv * Da * 2);
+      for (size_t i = 0; i < (size_t)Hq * Lq * Da; i++) Sq[i] = f32_to_bf16_u(randf_sym(0.7f));
+      for (size_t i = 0; i < (size_t)Hkv * Lkv * Da; i++) { Sk[i] = f32_to_bf16_u(randf_sym(0.7f) + 0.5f); Sv[i] = f32_to_bf16_u(randf_sym(0.7f)); }
+      uint16_t *Qsd, *Ksd, *Vsd, *Obs; float *Ofs, *Oref_d;
+      cudaMalloc(&Qsd, (size_t)Hq * Lq * Da * 2); cudaMalloc(&Ksd, (size_t)Hkv * Lkv * Da * 2);
+      cudaMalloc(&Vsd, (size_t)Hkv * Lkv * Da * 2); cudaMalloc(&Ofs, (size_t)Lq * Hq * Da * 4);
+      cudaMalloc(&Oref_d, (size_t)Lq * Hq * Da * 4); cudaMalloc(&Obs, (size_t)Lq * Hq * Da * 2);
+      cudaMemcpy(Qsd, Sq, (size_t)Hq * Lq * Da * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(Ksd, Sk, (size_t)Hkv * Lkv * Da * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(Vsd, Sv, (size_t)Hkv * Lkv * Da * 2, cudaMemcpyHostToDevice);
+      ec_ops_fa2_bf16(Qsd, Ksd, Vsd, Oref_d, nullptr, Lq, Lkv, Lq, Lkv, Hq, Hkv, Da, sc, 0, 0);
+      ec_ops_sage_attn_bf16(Qsd, Ksd, Vsd, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            Ofs, Obs, Lq, Lkv, Lq, Lkv, Hq, Hkv, Da, sc, 0, 0);
+      float *Or_h = (float *)malloc((size_t)Lq * Hq * Da * 4);
+      float *Os_h = (float *)malloc((size_t)Lq * Hq * Da * 4);
+      double *Or_d64 = (double *)malloc((size_t)Lq * Hq * Da * 8);
+      cudaMemcpy(Or_h, Oref_d, (size_t)Lq * Hq * Da * 4, cudaMemcpyDeviceToHost);
+      cudaMemcpy(Os_h, Ofs, (size_t)Lq * Hq * Da * 4, cudaMemcpyDeviceToHost);
+      for (size_t i = 0; i < (size_t)Lq * Hq * Da; i++) Or_d64[i] = Or_h[i];
+      err_metrics_t ms = compare_arrays(Os_h, Or_d64, (size_t)Lq * Hq * Da);
+      cudaFree(Qsd); cudaFree(Ksd); cudaFree(Vsd); cudaFree(Ofs); cudaFree(Oref_d); cudaFree(Obs);
+      free(Sq); free(Sk); free(Sv); free(Or_h); free(Os_h); free(Or_d64);
+
+      cudaMalloc(&Qsd, (size_t)Hb * Lb * Da * 2); cudaMalloc(&Ksd, (size_t)Hb * Lb * Da * 2);
+      cudaMalloc(&Vsd, (size_t)Hb * Lb * Da * 2); cudaMalloc(&Obs, (size_t)Lb * Hb * Da * 2);
+      cudaMemset(Qsd, 0x3E, (size_t)Hb * Lb * Da * 2); cudaMemset(Ksd, 0x3E, (size_t)Hb * Lb * Da * 2); cudaMemset(Vsd, 0x3E, (size_t)Hb * Lb * Da * 2);
+      ec_ops_sage_attn_bf16(Qsd, Ksd, Vsd, nullptr, nullptr, nullptr, nullptr, nullptr,
+                            nullptr, Obs, Lb, Lb, Lb, Lb, Hb, Hb, Da, sc, 0, 0);
+      cudaDeviceSynchronize();
+      cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+      cudaEventRecord(e0);
+      for (int it = 0; it < 10; it++)
+        ec_ops_sage_attn_bf16(Qsd, Ksd, Vsd, nullptr, nullptr, nullptr, nullptr, nullptr,
+                              nullptr, Obs, Lb, Lb, Lb, Lb, Hb, Hb, Da, sc, 0, 0);
+      cudaEventRecord(e1); cudaEventSynchronize(e1);
+      float ms_s = 0.0f; cudaEventElapsedTime(&ms_s, e0, e1); ms_s /= 10.0f;
+      double tf_s = (4.0 * Hb * Lb * Lb * Da) / (ms_s * 1e9);
+      cudaFree(Qsd); cudaFree(Ksd); cudaFree(Vsd); cudaFree(Obs);
+      cudaEventDestroy(e0); cudaEventDestroy(e1);
+      snprintf(buf, sizeof buf, "H=12 L=4096 D=128: %.2f TF (%.2fms, %.2fx vs FA2) GQA_cos=%.6f rel=%.4f",
+               tf_s, ms_s, tf_s / fmax(tf_a, 1e-6), ms.cos_sim, ms.rel_l2);
+      check_gate("G-C5c ec_ops BF16 SageAttn-I8 (GQA + K-smooth)", ms.cos_sim >= 0.999 && ms.rel_l2 <= 0.05, buf);
+    }
+
+    // 5d. v19 Q8_G64 swizzled ldmatrix GEMM + Pure IEEE FP32 128x128 SGEMM + Fused Q8 quantizers
+    {
+      const int MQ = 4096, NQ = 3072, KQ = 3072;
+      int8_t *Xq, *Wq; float *Xqs, *Wqs, *Yq;
+      cudaMalloc(&Xq, (size_t)MQ * KQ); cudaMalloc(&Wq, (size_t)NQ * KQ);
+      cudaMalloc(&Xqs, (size_t)MQ * (KQ / 64) * 4); cudaMalloc(&Wqs, (size_t)NQ * (KQ / 64) * 4);
+      cudaMalloc(&Yq, (size_t)MQ * NQ * 4);
+      cudaMemset(Xq, 3, (size_t)MQ * KQ); cudaMemset(Wq, 2, (size_t)NQ * KQ);
+      float one = 0.01f;
+      size_t n_sc = (size_t)MQ * (KQ / 64);
+      float *hsc = (float *)malloc(n_sc * 4);
+      for (size_t i = 0; i < n_sc; i++) hsc[i] = one;
+      cudaMemcpy(Xqs, hsc, n_sc * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(Wqs, hsc, (size_t)NQ * (KQ / 64) * 4, cudaMemcpyHostToDevice);
+      free(hsc);
+      ec_ops_gemm_q8g64(Xq, Xqs, Wq, Wqs, nullptr, Yq, nullptr, MQ, NQ, KQ, 0);
+      cudaDeviceSynchronize();
+      cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
+      cudaEventRecord(e0);
+      for (int it = 0; it < 12; it++) ec_ops_gemm_q8g64(Xq, Xqs, Wq, Wqs, nullptr, Yq, nullptr, MQ, NQ, KQ, 0);
+      cudaEventRecord(e1); cudaEventSynchronize(e1);
+      float ms_q8 = 0.0f; cudaEventElapsedTime(&ms_q8, e0, e1); ms_q8 /= 12.0f;
+      double tops_q8 = (2.0 * MQ * NQ * KQ) / (ms_q8 * 1e9);
+      float y0 = 0.0f; cudaMemcpy(&y0, Yq, 4, cudaMemcpyDeviceToHost);
+      double expect_y0 = (double)KQ * 6.0 * (double)one * (double)one;
+      double rel_q8 = fabs((double)y0 - expect_y0) / expect_y0;
+      cudaFree(Xq); cudaFree(Wq); cudaFree(Xqs); cudaFree(Wqs); cudaFree(Yq);
+
+      // Pure IEEE FP32 128x128 SGEMM (M=2048, N=2048, K=2048)
+      const int MF = 2048, NF = 2048, KF = 2048;
+      float *Xf, *Wf, *Yf;
+      cudaMalloc(&Xf, (size_t)MF * KF * 4); cudaMalloc(&Wf, (size_t)NF * KF * 4); cudaMalloc(&Yf, (size_t)MF * NF * 4);
+      float *hxf = (float *)malloc((size_t)MF * KF * 4);
+      float *hwf = (float *)malloc((size_t)NF * KF * 4);
+      for (size_t i = 0; i < (size_t)MF * KF; i++) hxf[i] = 0.25f;
+      for (size_t i = 0; i < (size_t)NF * KF; i++) hwf[i] = 0.5f;
+      cudaMemcpy(Xf, hxf, (size_t)MF * KF * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(Wf, hwf, (size_t)NF * KF * 4, cudaMemcpyHostToDevice);
+      free(hxf); free(hwf);
+      ec_ops_gemm_f32(Xf, Wf, nullptr, Yf, MF, NF, KF, 0);
+      cudaDeviceSynchronize();
+      cudaEventRecord(e0);
+      for (int it = 0; it < 8; it++) ec_ops_gemm_f32(Xf, Wf, nullptr, Yf, MF, NF, KF, 0);
+      cudaEventRecord(e1); cudaEventSynchronize(e1);
+      float ms_f32 = 0.0f; cudaEventElapsedTime(&ms_f32, e0, e1); ms_f32 /= 8.0f;
+      double tf_f32 = (2.0 * MF * NF * KF) / (ms_f32 * 1e9);
+      float yf0 = 0.0f; cudaMemcpy(&yf0, Yf, 4, cudaMemcpyDeviceToHost);
+      double rel_f32 = fabs((double)yf0 - (double)KF * 0.125) / ((double)KF * 0.125);
+      cudaFree(Xf); cudaFree(Wf); cudaFree(Yf);
+      cudaEventDestroy(e0); cudaEventDestroy(e1);
+      snprintf(buf, sizeof buf, "Q8_G64: %.1f TOPS (%.2fms, rel=%.2e) | F32_128: %.2f TF (%.2fms, rel=%.2e)",
+               tops_q8, ms_q8, rel_q8, tf_f32, ms_f32, rel_f32);
+      check_gate("G-C5d ec_ops Q8_G64 + Pure FP32 128x128 GEMM", rel_q8 < 1e-4 && rel_f32 < 1e-5, buf);
+    }
   }
 
   // 6. G-C6: Tessera / Cowrie v2 SHA-NI StatePage + Canonical COWR + Trust Membrane
