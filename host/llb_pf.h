@@ -163,6 +163,7 @@ static bool pf_fast(u32 k, LlbShape sh) {
     // Default fast prefill tier when !llb_exact_mode() (Tolerance Doctrine); exact oracle via LLB_EXACT=1 / LLB_PREFILL=exact.
     pf_mode = pf_want_fast() && pf_formats(k, sh);
     if (pf_mode) {
+      setenv("LLB_PF_VISION_OK", "1", 0);
       const char* t = getenv("LLB_PF_T");
       pf_T = t != NULL && atoi(t) > 0 ? (u32)atoi(t) : 512;
       // a chunk writes KV slots up to pos0 + T: pass_kv's slack is 4096
@@ -537,6 +538,10 @@ static void pf_push(u64 er, u32 fm, u32 pos, u32 tok, u32 k, u32 dT, LlbShape sh
     pf_chunk(pf_n, k, dT, sh);  // W1-KVPFX: a chunk starts at each boundary (its snapshot)
     pf_n = 0;
   }
+  if (pf_n != 0 && llb_img_is_start(tok)) {
+    pf_chunk(pf_n, k, dT, sh);  // IMG-FAST: flush before image start so llb_mr never changes mid-chunk
+    pf_n = 0;
+  }
   if (pf_n == 0) {
     pf_pos0 = pos;
   } else if (pos != pf_pos0 + pf_n) {
@@ -544,9 +549,11 @@ static void pf_push(u64 er, u32 fm, u32 pos, u32 tok, u32 k, u32 dT, LlbShape sh
   }
   u32 c4 = sh.d;
   llb_dptr row = pf_x[0] + (llb_dptr)pf_n * sh.d * 4;
-  if (!LLB_LAUNCH(fm == LLB_FM_Q4_K ? gpu_embedk : fm == LLB_FM_Q6_K ? gpu_embed6 : gpu_embed, (c4 + 255) / 256, 1, 256, &er, &c4, &row)) {
+  if (!llb_img_step(tok, pos, row, c4)
+    && !LLB_LAUNCH(fm == LLB_FM_Q4_K ? gpu_embedk : fm == LLB_FM_Q6_K ? gpu_embed6 : gpu_embed, (c4 + 255) / 256, 1, 256, &er, &c4, &row)) {
     err_fail("device launch failed");
   }
+  llb_img_seen_row(pos, row, c4);
   pf_tk[pf_n] = tok;
   pf_er[pf_n] = er;
   pf_n += 1;

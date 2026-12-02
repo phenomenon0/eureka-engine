@@ -893,10 +893,14 @@ static void smp_pick(u64 yp, llb_dptr lg, u32 nv, u32 pos, int draft) {
   }
 }
 
+static bool llb_img_is_start(u32 tok);
+static bool llb_img_step(u32 tok, u32 pos, llb_dptr x, u32 d);
+static void llb_img_seen_row(u32 pos, llb_dptr x, u32 d);
 #include "llb_pf.h"
 #include "llb_spec_impl.h"
 #include "llb_vision_impl.h"
 #include "llb_batch_impl.h"
+#include "llb_turbo_impl.h"
 
 // tools/payload-anyshape.patch: a device scratch buffer at least n bytes (zeroed when grown:
 // the GEMV bodies read x's pad tail to the next power of two, so every pad must be finite)
@@ -959,6 +963,10 @@ static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
   pass_cap = cf[3];
   float yfac = 1.0f, ymscale = 1.0f;
   llb_kv_init(dT, pass_cap, &yfac, &ymscale);
+  const char* t_yo = getenv("LLB_YARN_ORIG_CTX");
+  u32 t_orig_ctx = t_yo != NULL && atoi(t_yo) >= 4096 ? (u32)atoi(t_yo) : 262144u;
+  turbo_upload_rope_invf(cf[1], cf[2], yfac, t_orig_ctx);
+  if (llb_turbo_enabled()) turbo_load_kernels();
   u64 d = sh.d, f = sh.f, qa = (u64)sh.nh * sh.hd, kv = (u64)sh.nkv * sh.hd, lv = (u64)sh.lvh * sh.sd;
   u64 lvh = sh.lvh, cv = 2 * (u64)sh.lkh * sh.sd + lv, e18 = 4 * lv + 4 * lvh + cv, hb = e18 > 39040 ? e18 : 39040;
   // gpu_blk (floats): fbn x1 h2 g u silu (+ silu's pad), linb's rows to normed and hb18 (+ pads),
@@ -977,8 +985,8 @@ static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
   mc = mc > lv ? mc : lv;
   static size_t hblk = 81920 * 4, hq8b = 32768, hq8c = 40960, hhead = 8192 * 4, hatts = (size_t)2 * 24 * (1u << 17) * 4;
   llb_scratch(&gpu_blk, &hblk, nb * 4, "gpu_blk");
-  llb_scratch(&gpu_q8b, &hq8b, mc + mc / 32 * 4 + 256, "gpu_q8b");
-  llb_scratch(&gpu_q8c, &hq8c, 2 * mc + mc / 32 * 4 + 256, "gpu_q8c");
+  llb_scratch(&gpu_q8b, &hq8b, mc + mc / 32 * 8 + 256, "gpu_q8b");
+  llb_scratch(&gpu_q8c, &hq8c, 2 * mc + mc / 32 * 8 + 256, "gpu_q8c");
   llb_scratch(&gpu_headh, &hhead, llb_p2(d) * 4, "gpu_headh");
   // FlashDecoding (kv_type != f32 or dT > 17) needs only O(1) scratch: nh * 256 * 260 floats (~4-6 MiB)
   size_t fd_bytes = (size_t)sh.nh * 256 * 260 * 4;
@@ -986,10 +994,11 @@ static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
   llb_scratch(&gpu_atts, &hatts, atts_bytes, "gpu_atts");
   union { u32 u; float f; } ep = { cf[0] }, rb = { cf[1] };
   static const char* kv_nm[3] = { "f32", "f16", "q8" };
-  fprintf(stderr, "shape d_model %u d_ff %u heads %u kv %u layers %u lin %u/%u sd %u eps %g rope %g/%u kv_cap %u (dT %u) kv=%s(%zuB) yarn=%.2f(ms=%.4f) mode=%s%s\n",
+  fprintf(stderr, "shape d_model %u d_ff %u heads %u kv %u layers %u lin %u/%u sd %u eps %g rope %g/%u kv_cap %u (dT %u) kv=%s(%zuB) yarn=%.2f(ms=%.4f) mode=%s turbo=%s%s\n",
     sh.d, sh.f, sh.nh, sh.nkv, nl, sh.lkh, sh.lvh, sh.sd, (double)ep.f, (double)rb.f, cf[2], cf[3], dT,
     kv_nm[llb_kv_type], llb_kv_row_bytes(kv), (double)yfac, (double)ymscale,
     llb_exact_mode() ? "exact" : "fast",
+    llb_turbo_enabled() ? "on" : "off",
     llb_dense_ready(sh, nl) ? "" : " [moe]");
 }
 
@@ -1192,6 +1201,12 @@ static void pass_fold(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos,
   u32 s = o->n, k = o->d, c = dT | pos << 5;
   u32 cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd;
   llb_graph_begin();
+  u64 lg = gpu_logit;
+  u32 nh = o->gm;
+  if (s == 0 && llb_turbo_can_run(sh, k, o->bg)) {
+    turbo_pass_emit(o, yp, grid, sh, dT, pos, dev, false, turbo_fd_nc(turbo_fd_tier(pos)));
+    goto pass_fold_sample;
+  }
   // the folded step: the token's embedding row into pass_x[0] (o->bb its
   // format, pass_mail admits Q8_0 and Q4_K; Q6_K the 0.8B's, tools/payload-w1024.patch)
   u64 er = o->w, x0 = pass_x[0], cur;
@@ -1279,8 +1294,8 @@ static void pass_fold(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos,
   }
   // the head bang's chain (kind 14): rms_final -> gpu_headh, the head GEMV
   // (o->bg its format) into gpu_logit, llb_amax's four words into y
-  u64 wn = o->k, wo = o->v, op2 = gpu_headh, lg = gpu_logit;
-  u32 n4 = sh.d, nh = o->gm, rq = o->bq, cg = o->bq / 17 * 4, dh = llb_cdepth(sh.d);
+  u64 wn = o->k, wo = o->v, op2 = gpu_headh;
+  u32 n4 = sh.d, rq = o->bq, cg = o->bq / 17 * 4, dh = llb_cdepth(sh.d);
   bool q8 = o->bg == LLB_FM_Q8_0 && llb_tuned(LLB_FM_Q8_0, sh.d);
   if (!LLB_LAUNCH(gpu_rnorm, 1, 1, 1024, &cur, &wn, &op2, &n4)
     || (q8 && !LLB_LAUNCH(gpu_warpq, grid, 1, 128, &wo, &rq, &cg, &op2, &lg, &nh, &dh))) {
@@ -1294,6 +1309,7 @@ static void pass_fold(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos,
     || !LLB_LAUNCH(gpu_amax, 1, 1, AMAX_G, &lg, &nh, &yp)) {
     err_fail("device launch failed");
   }
+pass_fold_sample:
   if (smp_gpu_temp_ok()) {
     // Runs INSIDE CUDA Graph replay: zero 1MB D2H copy, zero graph bail!
     if (!gpu_smp_loaded) {
@@ -1507,15 +1523,40 @@ static void gen_run(volatile WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u
     }
     return;
   }
-  if (smp_gpu_temp_ok()) smp_gpu_init();
+  bool smp_gpu = smp_gpu_temp_ok();
+  if (smp_gpu) smp_gpu_init();
+  bool dev_g_active = false;
+  bool turbo_ok = llb_turbo_can_run(sh, op.d, op.bg);
   for (u32 s = 0; s <= cnt; s += 1) {
     if (s < cnt) {
       if (s > 0) {
         step_us(pos + s);
       }
-      llb_gforce = 1;
-      pass_fold(&op, gy, grid, sh, dT, pos + s, s > 0);
-      llb_gforce = 0;
+      if (!dev_g_active && s >= 1 && turbo_ok && cnt - s >= 2) {
+        u32 r0 = 0;
+        if (turbo_dev_graph_ready(sh, op.d, pos + s, cnt - s, &r0)) {
+          turbo_load_kernels();
+          turbo_dev_step_pin[0] = pos + s;
+          turbo_dev_step_pin[1] = r0;
+          turbo_dev_step_pin[2] = dT;
+          turbo_dev_step_pin[3] = pass_cap;
+          if (cuMemcpyHtoDAsync(gpu_dev_step, turbo_dev_step_pin, 16, NULL) != CUDA_SUCCESS) {
+            err_fail("turbo: dev_step H2D failed");
+          }
+          dev_g_active = true;
+        }
+      }
+      if (dev_g_active) {
+        turbo_dev_graph_launch(&op, gy, grid, sh, dT, pos + s, smp_gpu);
+        for (u32 i = 0; i < op.d; i += 1) {
+          pass_pos[i] = pos + s;
+          if (!llb_full(i)) pass_r[i] += 1u;
+        }
+      } else {
+        llb_gforce = 1;
+        pass_fold(&op, gy, grid, sh, dT, pos + s, s > 0);
+        llb_gforce = 0;
+      }
       if (cuMemcpyDtoHAsync(tp + 4 * (s & 1), gy, 16, NULL) != CUDA_SUCCESS
         || cuEventRecord(ev[s & 1], NULL) != CUDA_SUCCESS) {
         err_fail("decode run: cannot queue the pick's copy");
