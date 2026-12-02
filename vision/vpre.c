@@ -162,36 +162,47 @@ static int weights(int in, int out, int **bounds, int32_t **kk) {
   return ksize;
 }
 
-static uint8_t *horiz(const uint8_t *src, int in_nx, int in_ny, int out_nx, int ksize, const int *b, const int32_t *w) {
-  uint8_t *out = malloc((size_t)out_nx * in_ny * 3);
+static uint8_t *horiz(const uint8_t *__restrict__ src, int in_nx, int in_ny, int out_nx, int ksize,
+                      const int *__restrict__ b, const int32_t *__restrict__ w) {
+  uint8_t *__restrict__ out = malloc((size_t)out_nx * in_ny * 3);
   for (int yy = 0; yy < in_ny; yy++) {
-    const uint8_t *row = src + (size_t)yy * in_nx * 3;
-    uint8_t *dst = out + (size_t)yy * out_nx * 3;
+    const uint8_t *__restrict__ row = src + (size_t)yy * in_nx * 3;
+    uint8_t *__restrict__ dst = out + (size_t)yy * out_nx * 3;
     for (int xx = 0; xx < out_nx; xx++) {
       const int xmin = b[xx * 2], xcnt = b[xx * 2 + 1];
-      const int32_t *k = &w[xx * ksize];
-      const uint8_t *p = row + (size_t)xmin * 3;
+      const int32_t *__restrict__ k = &w[xx * ksize];
+      const uint8_t *__restrict__ p = row + (size_t)xmin * 3;
       int32_t s0 = 1 << (PREC - 1), s1 = s0, s2 = s0;
-      for (int x = 0; x < xcnt; x++, p += 3) s0 += p[0] * k[x], s1 += p[1] * k[x], s2 += p[2] * k[x];
+      int x = 0;
+      for (; x + 3 < xcnt; x += 4, p += 12) {
+        const int32_t k0 = k[x], k1 = k[x + 1], k2 = k[x + 2], k3 = k[x + 3];
+        s0 += p[0] * k0 + p[3] * k1 + p[6] * k2 + p[9] * k3;
+        s1 += p[1] * k0 + p[4] * k1 + p[7] * k2 + p[10] * k3;
+        s2 += p[2] * k0 + p[5] * k1 + p[8] * k2 + p[11] * k3;
+      }
+      for (; x < xcnt; x++, p += 3) s0 += p[0] * k[x], s1 += p[1] * k[x], s2 += p[2] * k[x];
       dst[xx * 3 + 0] = clip8(s0 >> PREC), dst[xx * 3 + 1] = clip8(s1 >> PREC), dst[xx * 3 + 2] = clip8(s2 >> PREC);
     }
   }
   return out;
 }
 
-static uint8_t *vert(const uint8_t *src, int in_nx, int out_ny, int ksize, const int *b, const int32_t *w) {
+static uint8_t *vert(const uint8_t *__restrict__ src, int in_nx, int out_ny, int ksize,
+                     const int *__restrict__ b, const int32_t *__restrict__ w) {
   const size_t re = (size_t)in_nx * 3;
-  uint8_t *out = malloc(re * out_ny);
-  int32_t *acc = malloc(re * sizeof *acc);
+  uint8_t *__restrict__ out = malloc(re * out_ny);
+  int32_t *__restrict__ acc = malloc(re * sizeof *acc);
   for (int yy = 0; yy < out_ny; yy++) {
     const int ymin = b[yy * 2], ycnt = b[yy * 2 + 1];
-    const int32_t *k = &w[yy * ksize];
+    const int32_t *__restrict__ k = &w[yy * ksize];
     for (size_t i = 0; i < re; i++) acc[i] = 1 << (PREC - 1);
     for (int y = 0; y < ycnt; y++) {
-      const uint8_t *row = src + (size_t)(ymin + y) * re;
-      for (size_t i = 0; i < re; i++) acc[i] += row[i] * k[y];
+      const uint8_t *__restrict__ row = src + (size_t)(ymin + y) * re;
+      const int32_t ky = k[y];
+      for (size_t i = 0; i < re; i++) acc[i] += row[i] * ky;
     }
-    for (size_t i = 0; i < re; i++) out[(size_t)yy * re + i] = clip8(acc[i] >> PREC);
+    uint8_t *__restrict__ drow = out + (size_t)yy * re;
+    for (size_t i = 0; i < re; i++) drow[i] = clip8(acc[i] >> PREC);
   }
   free(acc);
   return out;
@@ -234,25 +245,38 @@ int vpre_resize(const VImg *src, int tw, int th, VImg *dst, char *err) {
   uint8_t *r = pillow(src, nw, nh);
   dst->rgb = calloc((size_t)tw * th * 3, 1);  // fill(pad_color = 0,0,0)
   const int ox = (tw - nw) / 2, oy = (th - nh) / 2;
-  for (int y = 0; y < nh; y++)
-    for (int x = 0; x < nw; x++) {
-      const int dx = x + ox, dy = y + oy;
-      if (dx < 0 || dy < 0 || dx >= tw || dy >= th) continue;
-      memcpy(dst->rgb + ((size_t)dy * tw + dx) * 3, r + ((size_t)y * nw + x) * 3, 3);
+  const int sx0 = ox < 0 ? -ox : 0;
+  const int dx0 = ox < 0 ? 0 : ox;
+  const int cw = (nw - sx0 < tw - dx0) ? (nw - sx0) : (tw - dx0);
+  if (cw > 0) {
+    for (int y = 0; y < nh; y++) {
+      const int dy = y + oy;
+      if (dy < 0 || dy >= th) continue;
+      memcpy(dst->rgb + ((size_t)dy * tw + dx0) * 3, r + ((size_t)y * nw + sx0) * 3, (size_t)cw * 3);
     }
+  }
   free(r);
   return 0;
 }
 
-// clip_image_f32::from_u8 + normalize, then clip.cpp's planar copy into inp_raw
+// clip_image_f32::from_u8 + normalize, then clip.cpp's planar copy into inp_raw (256-entry exact IEEE LUT)
 void vpre_normalize(const VPreCfg *c, const VImg *img, float *planar) {
-  const size_t n = (size_t)img->nx * img->ny;
-  for (size_t i = 0; i < n; i++)
-    for (int ch = 0; ch < 3; ch++) {
-      float v = (float)img->rgb[i * 3 + ch] / 255.0f;
-      v = (v - c->mean[ch]) / c->std[ch];
-      planar[ch * n + i] = v;
+  float lut[3][256];
+  for (int ch = 0; ch < 3; ch++) {
+    const float mn = c->mean[ch], sd = c->std[ch];
+    for (int u = 0; u < 256; u++) {
+      float v = (float)u / 255.0f;
+      lut[ch][u] = (v - mn) / sd;
     }
+  }
+  const size_t n = (size_t)img->nx * img->ny;
+  const uint8_t *__restrict__ rgb = img->rgb;
+  float *__restrict__ p0 = planar, *__restrict__ p1 = planar + n, *__restrict__ p2 = planar + 2 * n;
+  for (size_t i = 0; i < n; i++) {
+    p0[i] = lut[0][rgb[i * 3 + 0]];
+    p1[i] = lut[1][rgb[i * 3 + 1]];
+    p2[i] = lut[2][rgb[i * 3 + 2]];
+  }
 }
 
 void vpre_im2col(const VPreCfg *c, const float *planar, int nx, int ny, float *rows) {
@@ -273,16 +297,22 @@ void vpre_im2col(const VPreCfg *c, const float *planar, int nx, int ny, float *r
         }
 }
 
-int vpre_image(const VPreCfg *c, const char *path, float **planar, int *nx, int *ny, char *err) {
-  VImg src, rs;
+int vpre_image_rgb(const VPreCfg *c, const char *path, VImg *resized, char *err) {
+  VImg src;
   if (vpre_decode(path, &src, err)) return -1;
   int tw, th;
   vpre_target(c, src.nx, src.ny, &tw, &th);
-  if (vpre_resize(&src, tw, th, &rs, err)) { vpre_free(&src); return -1; }
+  if (vpre_resize(&src, tw, th, resized, err)) { vpre_free(&src); return -1; }
   vpre_free(&src);
-  *planar = malloc(sizeof(float) * 3 * (size_t)tw * th);
+  return 0;
+}
+
+int vpre_image(const VPreCfg *c, const char *path, float **planar, int *nx, int *ny, char *err) {
+  VImg rs;
+  if (vpre_image_rgb(c, path, &rs, err)) return -1;
+  *planar = malloc(sizeof(float) * 3 * (size_t)rs.nx * rs.ny);
   vpre_normalize(c, &rs, *planar);
+  *nx = rs.nx, *ny = rs.ny;
   vpre_free(&rs);
-  *nx = tw, *ny = th;
   return 0;
 }
