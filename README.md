@@ -7,6 +7,7 @@
 <p align="center">
   <img src="https://img.shields.io/badge/CUDA-76B900?style=flat&logo=nvidia&logoColor=white" alt="CUDA" />
   <img src="https://img.shields.io/badge/Metal-000000?style=flat&logo=apple&logoColor=white" alt="Metal" />
+  <img src="https://img.shields.io/badge/Vulkan-AC162C?style=flat&logo=vulkan&logoColor=white" alt="Vulkan" />
   <img src="https://img.shields.io/badge/Android-3DDC84?style=flat&logo=android&logoColor=white" alt="Android" />
   <img src="https://img.shields.io/badge/WebGPU-8A2BE2?style=flat&logo=googlechrome&logoColor=white" alt="WebGPU" />
 </p>
@@ -14,26 +15,39 @@
 <p align="center">
   <img src="https://img.shields.io/badge/API-OpenAI--compatible-412991?style=flat&logo=openai&logoColor=white" alt="OpenAI-compatible API" />
   <img src="https://img.shields.io/badge/Models-GGUF-blue?style=flat" alt="GGUF" />
-  <img src="https://img.shields.io/badge/Written%20in-Bend-orange?style=flat" alt="Written in Bend" />
+  <img src="https://img.shields.io/badge/Written%20in-Bend%20%2B%20C11-orange?style=flat" alt="Written in Bend + C11" />
 </p>
 
 <p align="center">
-<em>Your models, your device, no cloud. One API for chat, vision, speech, and transcription.</em>
+  <em>Your models, your device, no cloud. One unified local AI engine for LLM chat, vision, speech, transcription, and native GPU image/video/3D/music generation.</em>
+</p>
+
+<p align="center">
+  <a href="https://phenomenon0.github.io/eureka-engine/"><strong>Try Eureka Engine Live in Your Browser (WebGPU + GGUF Inspector + Local Bridge) →</strong></a>
 </p>
 
 <br>
+
+## Try It on the Web (Zero Install)
+
+Open **[phenomenon0.github.io/eureka-engine](https://phenomenon0.github.io/eureka-engine/)** in any WebGPU browser (Chrome, Edge, Safari 26+) to:
+
+- **Run Qwen3.5 GGUF models directly on your local GPU** over HTTP byte-ranges (1-click 0.8B / 2B / 4B / OmenWorks 4B Q8_0) or drag-and-drop any local `.gguf` file with 0 B uploaded and OPFS local caching.
+- **Inspect any GGUF header & VRAM footprint** across 2K–128K contexts (works in every browser, even without WebGPU).
+- **Bridge to a local native daemon** (`CUDA` / `Metal` / `Vulkan`) for full-speed `/v1/chat/completions` and Creative Studio `/v1/images/generations`.
 
 ## Backends
 
 <div align="center">
 
-| Backend | Runs on | Chat speed | Guide |
+| Backend | Runs on | Measured speed | Guide |
 | :---: | :---: | :---: | :---: |
-| **CUDA** | NVIDIA, Linux and Windows | `38.8 tok/s` 27B | [cuda](backends/cuda/README.md), [windows](backends/windows/BUILD.md) |
+| **CUDA** | NVIDIA, Linux and Windows | `144 tok/s` 35B-A3B · `94 tok/s` 9B · `38.8 tok/s` 27B | [cuda](backends/cuda/README.md), [windows](backends/windows/BUILD.md) |
 | **Metal** | macOS | `70.2 tok/s` 9B | [metal](backends/metal/README.md) |
+| **Vulkan** | AMD / Intel / NVIDIA SPIR-V | LLM + Creative T1–T5 HAL | [vulkan](backends/vulkan/README.md), [architecture](docs/ARCHITECTURE.md) |
 | **iOS** | iPhone | `20.6 tok/s` 4B | [ios](backends/ios/README.md) |
 | **Android** | Android phones | `3.2 s` per reply, 4B | [android](backends/android/README.md) |
-| **WebGPU** | WebGPU browsers | `35.8 tok/s` 9B | [webgpu](backends/webgpu/README.md) |
+| **WebGPU** | WebGPU browsers (live web app) | `169 tok/s` 0.8B · `35.8 tok/s` 9B | [webgpu](backends/webgpu/README.md), [live web](https://phenomenon0.github.io/eureka-engine/) |
 
 </div>
 
@@ -67,8 +81,17 @@ and the CPU computes the rest. This would run a 35B-A3B on 6 to 16 GB cards:
 | **see** | Object detection on an image | D-FINE-N |
 | **hear** | Speech to text | Whisper |
 | **speak** | Text to speech | Kokoro-82M |
+| **create** | Native GPU image, video, 3D PBR, 3DGS, and 8-stem music | Z-Image-Turbo 6.15B, FLUX.2, Wan 2.2, LTX-2.3 22B, TRELLIS.2 4B, ACE-Step 1.5-XL, IDOL 1M 3DGS |
 
 </div>
+
+## Unified Creative Stack (3-Backend HAL: CUDA · Metal · Vulkan)
+
+Eureka includes a zero-Python, single-binary creative engine (`creative/eureka-creative-serve`) sharing the same local HTTP surface and VRAM lease broker:
+
+- **Images:** Z-Image-Turbo 6.15B (8-step with on-manifold RF-SDE batch diversity + dynamic shift) and FLUX.2 Dev/HiRes (`1.99 s` 1024² via Q8_G64 DiT + SageAttn-I8).
+- **Video & Audio-Video:** Wan 2.2 (BT.709 / RES / Hero-I2V / Lightning) and LTX-2.3 22B Joint Audio+Video.
+- **3D & Music:** TRELLIS.2 4B 512³ O-Voxel Multi-Material PBR, IDOL 1M 3D Gaussian Splatting (`.ply`), and ACE-Step 1.5-XL 4B 8-stem music mastering.
 
 ## Results
 
@@ -135,14 +158,16 @@ Start the server with the [server quickstart](tools/sys1dual/README.md).
 
 ```text
 eureka-engine/
-├── engine_qwen35_gpu.bend   # The engine, in Bend
+├── engine_qwen35_gpu.bend   # The LLM engine, in Bend
 ├── kernels/                 # Bend kernels
-├── host/                    # C host: GGUF reader, sampler, grammar, tool calls
-├── backends/                # One folder per backend
+├── host/                    # Modular C11 host: GGUF reader, sampler, grammar, tool calls, Cowrie
+├── creative/                # Unified 3-backend Creative stack (CUDA PTX / Metal / Vulkan SPIR-V)
+├── backends/                # CUDA, Metal, Vulkan, iOS, Android, WebGPU, Windows, Linux
+├── web/                     # Hosted WebGPU Studio, GGUF Inspector & Local Native Bridge
 ├── tools/                   # Build, server (sys1dual/), CLI (llb/), gates
 ├── vision/                  # Vision encoder
 ├── release/                 # Release templates
-├── docs/                    # Guides, reference, records
+├── docs/                    # Architecture, guides, reference, records
 └── reports/, receipts/      # Measurements and raw logs
 ```
 
