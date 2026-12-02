@@ -1,1 +1,0 @@
-G-REG: 28/28 runs byte-identical (stdout ids + every logits line), base 4c7c24c10 vs candidate
