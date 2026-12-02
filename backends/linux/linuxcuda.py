@@ -67,6 +67,9 @@ static bool gen_cancel(void) {
   }
   return gen_cancelled != 0;
 }
+__attribute__((constructor)) static void gen_cancel_arm_boot(void) {
+  (void)gen_cancel();
+}
 """.split("\n")
 
 i = one("static void gen_run(volatile WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos, u32 n) {", "gen_run (cancel reset)")
@@ -92,10 +95,11 @@ lines[i + 1:i + 1] = """    if (gen_eog(id) || gen_cancel()) {  // LINUX-CUDA-V2
       return;
     }""".split("\n")
 
-# 3: gen_ok under SYS1 (and with LLB_PREFIX_CACHE=1: pfx_restore/pfx_take only touch pos <= pfx_n and bail the graph on those 1-2 boundary steps)
+# 3: gen_ok under SYS1 (including post-prefill vision decode once all <|image_pad|> rows are spliced and llb_mr is on device)
 i = one("    && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()", "gen_ok")
-lines[i] = ("    && !llb_hidden_path && !llb_img_dump && (!llb_img_req || llb_img_spec[0] == 0) && llb_img_state == 1"
-            " /* LINUX-PARITY: linuxcuda.py (wincuda.ps1 edit 3 + prefix-cache gen_run) */")
+lines[i] = ("    && !llb_hidden_path && !llb_img_dump"
+            " && (llb_img_state == 1 || (llb_img_state == 2 && llb_img_cur + 1 >= llb_img_k && llb_img_seen == llb_img_n))"
+            " /* LINUX-PARITY: linuxcuda.py (wincuda.ps1 edit 3 + prefix-cache + vision post-prefill gen_run) */")
 
 # 4: Writable XDG NVRTC kernel cache (reads user cache -> bundled <exe>.gpu -> compiles once to writable user cache)
 i = one("  cuDeviceTotalMem(&span, gpu_dev);", "gpu_span body")
