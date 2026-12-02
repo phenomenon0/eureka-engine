@@ -12,8 +12,12 @@
 // clocks from the id stream, cache = retained/continuation tokens); /metrics is
 // served when LLB_METRICS_PORT is set; "timings":true on a request (or
 // LLB_TIMINGS=1) appends a llama.cpp-style "timings" object to its response.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE /* W1-SERVER: fopencookie */
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "../clef3/head.h"
 #include "../metrics/metrics.h"
 int llb_grammar_configure(const char* kind, const char* text, unsigned at); /* host/llb_host.c (G1) */
@@ -25,8 +29,52 @@ int llb_grammar_configure(const char* kind, const char* text, unsigned at); /* h
 #include <time.h>
 #include <unistd.h>
 
+#define LLB_KEVHEAD_EMBEDDED 1
+#define tok kev_tok_
+#define head kev_matvec_
+#define rows kev_rows_
+#define build kev_build_
+#define render kev_render_
+#define escape kev_escape_
+#define piece kev_piece_
+#define push kev_push_
+#define qs kev_qs_
+#define nq kev_nq_
+#define total kev_total_
+#define temp kev_temp_
+#define D kev_D_
+#define N kev_N_
+#define DP kev_DP_
+#define RB kev_RB_
+#define sid kev_sid_
+#define wq kev_wq_
+#define bias kev_bias_
+#include "../../backends/metal/server/src/kevhead.c"
+#undef tok
+#undef head
+#undef rows
+#undef build
+#undef render
+#undef escape
+#undef piece
+#undef push
+#undef qs
+#undef nq
+#undef total
+#undef temp
+#undef D
+#undef N
+#undef DP
+#undef RB
+#undef sid
+#undef wq
+#undef bias
+
 static Q35Tokenizer tok;
 static Head head;
+static int head0_ok, kev_on, kev_qi;
+static char kev_why[256];
+static sb kev_ans;
 /* S3 twoheads: optional SECOND head ("head2") loaded from LLB_HEAD2_GGUF (any
  * GGUF holding a clef-joint-head tensor set; loader is path-parameterized).
  * When set, every decide request runs BOTH heads on the SAME engine pass's
@@ -117,19 +165,6 @@ static int bx_ooo=-1,*bxq_plan,*bxq_len;
 static char *bxq_took;
 static char **bxq;
 static int bxq_n,bxq_h;
-
-/* W1-SERVER: token streaming for the HTTP front-end (tools/sys1dual/serve.c).
- * LLB_SYS1_STREAM=1: during a generate request every id the engine prints is
- * also answered at once as an event line {"token":ID,"text":PIECE} on stdout
- * (PIECE = the id's decoded bytes, an incomplete UTF-8 tail held back for the
- * next event; the final line carries the full text as before). The final
- * response line is unchanged, so the env unset = the old protocol exactly.
- * "special":true on a generate request tokenizes the prompt with the special
- * (control) tokens parsed (chat templates); absent = the old encode. */
-static int stream_on;
-static FILE *scap;                 /* the cookie stream gen prints into */
-static char sline[32],spend[64];   /* partial id line / held-back UTF-8 bytes */
-static int slen,spn;
 
 /* W1-SERVER: token streaming for the HTTP front-end (tools/sys1dual/serve.c).
  * LLB_SYS1_STREAM=1: during a generate request every id the engine prints is
@@ -322,6 +357,12 @@ static void reply_timed(const char *s) {
 }
 
 static void drop(void) {
+    if (kev_on) {
+        kev_drop();
+        free(kev_ans.p);
+        kev_ans=(sb){0};
+        kev_qi=0;
+    }
     if (rec) {
         clef_record_free(rec);
         free(rec);
@@ -404,6 +445,23 @@ static void head_width(const Head *h,const char *path) {
     clef_fail(why);
 }
 
+// Check whether a GGUF carries the 161-tensor CLEF3 joint head (token_types.weight in header).
+static int gguf_has_clef_head(const char *path) {
+    if (!path || !*path) return 0;
+    FILE *f=fopen(path,"rb");
+    if (!f) return 0;
+    size_t cap=24u<<20;
+    char *b=malloc(cap);
+    if (!b) { fclose(f); return 0; }
+    size_t n=fread(b,1,cap,f);
+    fclose(f);
+    int has=0;
+    for (size_t i=0; i+18<n && !has; i++)
+        if (b[i]=='t' && !memcmp(b+i,"token_types.weight",18)) has=1;
+    free(b);
+    return has;
+}
+
 static void init(const char *dir) {
     double t0=now();
     const char *gguf=getenv("LLB_GGUF"),*tmp=getenv("TMPDIR");
@@ -421,47 +479,83 @@ static void init(const char *dir) {
     }
     const char *ltr=getenv("LLB_LOAD_TRACE");
     if (ltr && *ltr && strcmp(ltr,"0")) fprintf(stderr,"load: tokenizer %.1f ms\n",(now()-t0)*1000);
-    const char *nh=getenv("LLB_SYS1_NOHEAD");
-    nohead=nh && *nh && strcmp(nh,"0");
     if (getenv("LLB_VIS_EMBD")) clef_fail("sys1: the image is per request (\"image\"), unset LLB_VIS_EMBD");
-    /* glue_out (the NOHEAD readout rows) reads the width from the GGUF: output.weight, or token_embd.weight on a
-       tied-embedding trunk (SENSES-MATRIX), 256k cols <= 8192. Any other width serves generate requests and refuses
-       readout (tools/payload-anyshape.patch; was: refused at start) */
     trunk_d=clef_gguf_width(gguf);
-    glue_ok=nohead && trunk_d%256==0 && trunk_d<=8192;
+
+    /* Smarter decide head discovery on Linux CUDA / CPU:
+       - Enable native decide whenever a head checkpoint is supplied (LLB_HEAD_GGUF, LLB_HEAD2_GGUF, LLB_HEADS, or an
+         embedded CLEF3 / Kev head in LLB_GGUF), unless LLB_SYS1_NOHEAD=force explicitly disables all heads.
+       - Gracefully fall back to NOHEAD (generate-only, never crashing at startup) when no head file/tensors exist. */
+    const char *nh=getenv("LLB_SYS1_NOHEAD");
+    const int force_nohead=nh && (!strcmp(nh,"force") || !strcmp(nh,"2"));
+    const char *h0_env=getenv("LLB_HEAD_GGUF");
+    const char *gguf2=getenv("LLB_HEAD2_GGUF");
+    const char *hs=getenv("LLB_HEADS");
+    const char *h0_src=NULL;
+    if (!force_nohead) {
+        if (h0_env && *h0_env) {
+            if (access(h0_env,R_OK)==0) h0_src=h0_env;
+            else fprintf(stderr,"sys1: LLB_HEAD_GGUF %s not found; checking trunk/other heads\n",h0_env);
+        }
+        if (!h0_src && gguf_has_clef_head(gguf)) h0_src=gguf;
+        if (h0_src) {
+            if (gguf_has_clef_head(h0_src)) {
+                clef_head_open(&head,h0_src);
+                head_width(&head,h0_src);
+                head0_ok=1;
+            } else if (kev_head_probe(h0_src,kev_why,sizeof kev_why)) {
+                kev_head_open(h0_src,&tok);
+                kev_on=1;
+            } else {
+                fprintf(stderr,"sys1: %s has no usable CLEF/Kev head (%s)\n",h0_src,*kev_why?kev_why:"missing tensors");
+            }
+        } else if (kev_head_probe(gguf,kev_why,sizeof kev_why)) {
+            kev_head_open(gguf,&tok);
+            kev_on=1;
+        } else if (*kev_why) {
+            fprintf(stderr,"sys1: partial kev head ignored: %s\n",kev_why);
+        }
+        if (gguf2 && *gguf2) {
+            if (access(gguf2,R_OK)==0) {
+                clef_head_open(&head2,gguf2);
+                head_width(&head2,gguf2);
+                head2_on=1;
+                fprintf(stderr,"sys1: resident head2 (second head) ready %.3f ms\n",(now()-t0)*1000);
+            } else {
+                fprintf(stderr,"sys1: LLB_HEAD2_GGUF %s not found; skipping head2\n",gguf2);
+            }
+        }
+        if (hs && *hs) {
+            char *spec=strdup(hs),*save=NULL;
+            for (char *e=strtok_r(spec,",",&save); e; e=strtok_r(NULL,",",&save)) {
+                char *eq=strchr(e,'=');
+                if (!eq || eq==e || eq-e>=(long)sizeof hreg_name[0] || !eq[1]) clef_fail("LLB_HEADS: entries are name=gguf");
+                *eq=0;
+                if (strspn(e,"abcdefghijklmnopqrstuvwxyz0123456789_-")!=strlen(e)) clef_fail("LLB_HEADS: names are [a-z0-9_-]");
+                if (!strcmp(e,"head0") || !strcmp(e,"head2")) clef_fail("LLB_HEADS: head0/head2 are reserved names");
+                for (int j=0; j<hreg_n; j++) if (!strcmp(e,hreg_name[j])) clef_fail("LLB_HEADS: duplicate name");
+                if (hreg_n==HREG_MAX) clef_fail("LLB_HEADS: too many heads");
+                if (access(eq+1,R_OK)!=0) {
+                    fprintf(stderr,"sys1: LLB_HEADS %s=%s not found; skipping\n",e,eq+1);
+                    continue;
+                }
+                double th=now();
+                clef_head_open(&hreg[hreg_n],eq+1);
+                head_width(&hreg[hreg_n],eq+1);
+                snprintf(hreg_name[hreg_n++],sizeof hreg_name[0],"%s",e);
+                fprintf(stderr,"sys1: registry head %s = %s ready %.3f ms\n",e,eq+1,(now()-th)*1000);
+            }
+            free(spec);
+        }
+    }
+    nohead=(!head0_ok && !kev_on && !head2_on && !hreg_n);
+    glue_ok=!head0_ok && trunk_d%256==0 && trunk_d<=8192;
     if (glue_ok) glue_out_open(gguf);
     if (glue_ok && !glue_out_width()) glue_ok=0; /* LINUX-PARITY: an output matrix glue_out cannot read: readout off, generate on */
     if (glue_ok && glue_out_width()!=trunk_d) clef_fail("sys1: NOHEAD readout rows are not the trunk width (embedding_length)");
-    if (nohead) fprintf(stderr,"sys1: NOHEAD (no clef head; decide refused; readout %s, d %d)\n",glue_ok?"from output.weight":"off: glue_out reads rows of 256k cols <= 8192 only",trunk_d);
-    else clef_head_open(&head,gguf);
-    if (!nohead) head_width(&head,gguf);
-    const char *gguf2=getenv("LLB_HEAD2_GGUF");
-    if (gguf2 && *gguf2) {
-        clef_head_open(&head2,gguf2);
-        head_width(&head2,gguf2);
-        head2_on=1;
-        fprintf(stderr,"sys1: resident head2 (second head) ready %.3f ms\n",(now()-t0)*1000);
-    }
-    const char *hs=getenv("LLB_HEADS");
-    if (hs && *hs) {
-        if (nohead) clef_fail("LLB_HEADS needs the clef head (unset LLB_SYS1_NOHEAD)");
-        char *spec=strdup(hs),*save=NULL;
-        for (char *e=strtok_r(spec,",",&save); e; e=strtok_r(NULL,",",&save)) {
-            char *eq=strchr(e,'=');
-            if (!eq || eq==e || eq-e>=(long)sizeof hreg_name[0] || !eq[1]) clef_fail("LLB_HEADS: entries are name=gguf");
-            *eq=0;
-            if (strspn(e,"abcdefghijklmnopqrstuvwxyz0123456789_-")!=strlen(e)) clef_fail("LLB_HEADS: names are [a-z0-9_-]");
-            if (!strcmp(e,"head0") || !strcmp(e,"head2")) clef_fail("LLB_HEADS: head0/head2 are reserved names");
-            for (int j=0; j<hreg_n; j++) if (!strcmp(e,hreg_name[j])) clef_fail("LLB_HEADS: duplicate name");
-            if (hreg_n==HREG_MAX) clef_fail("LLB_HEADS: too many heads");
-            double th=now();
-            clef_head_open(&hreg[hreg_n],eq+1);
-            head_width(&hreg[hreg_n],eq+1);
-            snprintf(hreg_name[hreg_n++],sizeof hreg_name[0],"%s",e);
-            fprintf(stderr,"sys1: registry head %s = %s ready %.3f ms\n",e,eq+1,(now()-th)*1000);
-        }
-        free(spec);
-    }
+    if (nohead)
+        fprintf(stderr,"sys1: NOHEAD (no clef/kev head; decide refused; readout %s, d %d)\n",
+                glue_ok?"from output.weight":"off: glue_out reads rows of 256k cols <= 8192 only",trunk_d);
     const char *disc=getenv("LLB_DISCIPLINE");
     if (disc && *disc && strcmp(disc,"normal")) {
         if (strcmp(disc,"strict")) clef_fail("LLB_DISCIPLINE is strict or normal");
@@ -483,7 +577,8 @@ static void init(const char *dir) {
         if (llb_metrics_listen(mh,atoi(mp))) clef_fail("LLB_METRICS_PORT: cannot listen");
         fprintf(stderr,"sys1: metrics on http://%s:%s/metrics\n",mh&&*mh?mh:"127.0.0.1",mp);
     }
-    fprintf(stderr,"sys1: FP32 clef head + tokenizer ready %.3f ms\n",(now()-t0)*1000);
+    fprintf(stderr,"sys1: %s + tokenizer ready %.3f ms\n",
+            nohead?"headless (generate only)":kev_on?"kev head":"FP32 clef head",(now()-t0)*1000);
 }
 
 // one request line -> 1 (cmd set) or 0 (refused/retained, answered already)
@@ -619,7 +714,39 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
     mmode=m && m->type==J_STR && !strcmp(m->str,"generate")?"generate":"decide";
     if (m && m->type==J_STR && !strcmp(m->str,"generate")) {
         if (llb_bx_max()>1) llb_bx_select(NULL,0); /* BATCH-NATIVE */
-        jv *p=json_get(req,"prompt"),*k=json_get(req,"n");
+        jv *tier=json_get(req,"tier");
+        if (tier && tier->type==J_STR && !strcmp(tier->str,"exact")) llb_pf_hold_req=1;
+        jv *p=json_get(req,"prompt"),*k=json_get(req,"n"),*pi=json_get(req,"prompt_ids");
+        if (pi && pi->type==J_ARR && pi->n>=1 && k && k->type==J_NUM && k->num>=1 && k->num<=65536 && k->num==floor(k->num)) {
+            if (pi->n>ctx || (unsigned)pi->n+(unsigned)k->num-1>ctx)
+                return refuse("prompt + n exceeds the KV capacity fixed at launch"),0;
+            int c=(int)pi->n,*ids=malloc(sizeof *ids*(size_t)c);
+            if (!ids) return refuse("out of memory for the prompt ids"),0;
+            for (int i=0; i<c; i++) {
+                jv *v=pi->items[i];
+                if (v->type!=J_NUM || v->num<0 || v->num>=248320 || v->num!=floor(v->num))
+                    return free(ids),refuse("prompt_ids must be integers in [0,248320)"),0;
+                ids[i]=(int)v->num;
+            }
+            gram_req=0;
+            sel_head=0;
+            cur_session[0]=0;
+            if (!sess_check(NULL,2,ids,c,(int)k->num)) return free(ids),0;
+            mode=2;
+            steps=(int)k->num;
+            prompt_n=c;
+            prompt_ids=ids_fit(prompt_ids,&prompt_cap,c);
+            memcpy(prompt_ids,ids,sizeof *ids*c);
+            *n=(unsigned)c;
+            *hidden=NULL;
+            cached_n=0;
+            if (llb_pfx_on()) cached_n=(int)llb_pfx_begin(ids,(unsigned)c,0,1);
+            *cmd=command(ids+cached_n,c-cached_n,steps,cached_n);
+            jv *smp=json_get(req,"sampling");
+            if (smp && smp->type==J_OBJ && !sample_word(smp,cmd)) return free(ids),0;
+            free(ids);
+            return 1;
+        }
         if (!p || p->type!=J_STR || !k || k->type!=J_NUM || k->num<1 || k->num>65536 || k->num!=floor(k->num))
             return refuse("generate needs prompt (string) and n (integer 1..65536)"),0;
         /* G4 F1: image / readout validation (refused before any engine work) */
@@ -630,7 +757,7 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
         if (img && trunk_d!=4096) return refuse("image rows are 4096 wide (the 9B tower); this trunk is not"),0;
         if (ro) {
             if (ro->type!=J_ARR || ro->n<1 || ro->n>8) return refuse("readout must be an array of 1..8 token ids"),0;
-            if (nohead && !glue_ok) return refuse("readout needs a trunk of 256k cols <= 8192 under LLB_SYS1_NOHEAD (glue_out)"),0;
+            if (!head0_ok && !glue_ok) return refuse("readout needs a trunk of 256k cols <= 8192 under LLB_SYS1_NOHEAD (glue_out)"),0;
             for (size_t i=0; i<ro->n; i++) {
                 jv *v=ro->items[i];
                 if (v->type!=J_NUM || v->num<0 || v->num>=248320 || v->num!=floor(v->num)) return refuse("readout ids must be integers 0..248319"),0;
@@ -736,7 +863,11 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
         *n=(unsigned)c;
         *hidden=NULL;
         if (img) llb_vis_request(ir->str,(unsigned)in->num);
-        else if (ims) llb_vis_request_list(im_spec), llb_pf_hold_req=1;
+        else if (ims) {
+            llb_vis_request_list(im_spec);
+            const char *pfv=getenv("LLB_PF_VISION_OK");
+            if (!pfv || !*pfv || !strcmp(pfv,"0")) llb_pf_hold_req=1;
+        }
         if (ro) {
             ro_n=(int)ro->n;
             for (int i=0; i<ro_n; i++) ro_ids[i]=(int)ro->items[i]->num;
@@ -764,7 +895,29 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
         free(ids);
         return 1;
     }
-    if (nohead) return refuse("decide needs the clef head (LLB_SYS1_NOHEAD is set)"),0;
+    if (nohead) {
+        if (*kev_why) {
+            char m[400];
+            snprintf(m,sizeof m,"decide needs the clef or Kev head; this model's Kev head is unusable (%s)",kev_why);
+            return refuse(m),0;
+        }
+        return refuse("decide needs the clef head (LLB_SYS1_NOHEAD is set)"),0;
+    }
+    if (kev_on && !head0_ok && !head2_on && !hreg_n) {
+        const char *e=kev_request(req,ctx);
+        if (e) return refuse(e),0;
+        mode=3;
+        steps=1;
+        kev_qi=0;
+        int kn=0;
+        const int *kids=kev_ids(0,&kn);
+        *n=(unsigned)kn;
+        *hidden=hidden_path;
+        llb_pf_hold_req=1;
+        if (llb_pfx_on()) llb_pfx_begin(kids,(unsigned)kn,0,0);
+        *cmd=command(kids,kn,1,0);
+        return 1;
+    }
     // the clef-decide request checks (tools/clef3/decide.c main), as error lines
     jv *model=json_get(req,"model"),*qs=json_get(req,"questions");
     if (!model || model->type!=J_STR || !qs || qs->type!=J_OBJ) return refuse("model/questions required"),0;
@@ -783,9 +936,10 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
     if (hd && hk<0) {
         if (hd->type!=J_STR || (strcmp(hd->str,"head0") && strcmp(hd->str,"head2")))
             return refuse(hreg_n?"head must be \"head0\", \"head2\" or a name in LLB_HEADS":"head must be \"head0\" or \"head2\""),0;
+        if (!strcmp(hd->str,"head0") && !head0_ok) return refuse("head0 is not resident (set LLB_HEAD_GGUF)"),0;
         if (!strcmp(hd->str,"head2") && !head2_on) return refuse("head2 is not resident (set LLB_HEAD2_GGUF)"),0;
     }
-    sel_head=hk>=0?3+hk:hd?(hd->str[4]=='2'?2:1):0;
+    sel_head=hk>=0?3+hk:hd?(hd->str[4]=='2'?2:1):(!head0_ok?(hreg_n?3:2):0);
     // SERVE-BATCH: the inputs clef_encode rejects (spans.c clef_fail) are refused as error lines, the engine stays up
     rec=calloc(1,sizeof *rec);
     jmp_buf trap;
@@ -903,7 +1057,15 @@ static int bx_split(const char *line,unsigned ctx) {
 int dual_next(const char *dir,unsigned ctx,char **cmd,const char **hidden,unsigned *n) {
     if (!out) init(dir);
     llb_pf_hold_req=0;
-    for (;;) {
+    if (mode==3 && kev_qi<kev_count()) {
+        int kn=0;
+        const int *kids=kev_ids(kev_qi,&kn);
+        *n=(unsigned)kn;
+        *hidden=hidden_path;
+        llb_pf_hold_req=1;
+        if (llb_pfx_on()) llb_pfx_begin(kids,(unsigned)kn,0,0);
+        *cmd=command(kids,kn,1,0);
+    } else for (;;) {
         char *line=NULL;
         size_t len=0;
         if (bxq_h<bxq_n && bx_ooo<0) bx_ooo=getenv("LLB_BATCH_OOO")&&atoi(getenv("LLB_BATCH_OOO"))==1;
@@ -944,7 +1106,8 @@ int dual_next(const char *dir,unsigned ctx,char **cmd,const char **hidden,unsign
         drop();
     }
     if (mode==2) llb_req_start(&mreq,prompt_n,cached_n); /* integ: KVPFX hits count as cache (== cont_pos when off) */
-    else llb_req_start(&mreq,rec->n,0);
+    else if (mode==1) llb_req_start(&mreq,rec->n,0);
+    else if (mode==3 && kev_qi==0) llb_req_start(&mreq,(int)*n,0);
     /* W1-METRICS: the id stream stamps one token per printed line (generate) */
     cap=llb_token_stream(mode==2?&mreq:NULL,&capp,&capn);
     if (!cap) clef_fail("token stream failed");
@@ -1000,7 +1163,7 @@ void dual_done(void) {
             const float *last=h+(size_t)(prompt_n-1)*trunk_d;
             double lg[8],mx=-INFINITY,z=0;
             for (int j=0; j<ro_n; j++) {
-                if (nohead) glue_out_row(ro_ids[j],row); else clef_output_row(&head,ro_ids[j],row);
+                if (!head0_ok) glue_out_row(ro_ids[j],row); else clef_output_row(&head,ro_ids[j],row);
                 lg[j]=0;
                 for (int i=0; i<trunk_d; i++) lg[j]+=(double)row[i]*last[i];
                 if (lg[j]>mx) mx=lg[j];
@@ -1026,6 +1189,21 @@ void dual_done(void) {
         else
         fprintf(stderr,"{\"seq\":%d,\"mode\":\"generate\",\"prompt_tokens\":%d,\"n\":%d,\"forward_ms\":%.3f,\"total_ms\":%.3f}\n",
             seq,prompt_n,k,(t_ran-t_req)*1000,(now()-t_req)*1000);
+    } else if (mode==3) {
+        kev_answer(kev_qi,hidden_path,&kev_ans);
+        unlink(hidden_path);
+        if (++kev_qi<kev_count()) return;
+        const jv *model=json_get(req,"model");
+        sb_add(&o,"{\"model\":");
+        if (model) json_dump(&o,model); else sb_add(&o,"null");
+        sb_add(&o,",\"answers\":{");
+        sb_add(&o,kev_ans.p?kev_ans.p:"");
+        sb_fmt(&o,"},\"usage\":{\"input_tokens\":%d,\"output_tokens\":0}}",kev_tokens());
+        mend("ok");
+        reply_timed(o.p);
+        fprintf(stderr,"{\"seq\":%d,\"mode\":\"decide\",\"head\":\"kev\",\"questions\":%d,\"input_tokens\":%d,\"total_ms\":%.3f,\"raw\":%s}\n",
+            seq,kev_count(),kev_tokens(),(now()-t_req)*1000,kev_raw());
+        mode=0;
     } else {
         float *hidden=clef_hidden_read(hidden_path,rec->n,trunk_d);
         float *logits=calloc(rec->no,4);

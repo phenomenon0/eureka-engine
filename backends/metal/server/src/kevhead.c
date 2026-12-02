@@ -3,8 +3,12 @@
 // "mode" check stay in dualm.c's own parser. Render = assemble.py (fim/box markers), readout = kevhead.c (same f32 order).
 // The answer's numbers are kev.c's; its JSON is the Metal clef response's (and the capfix llama-server ruler rows'):
 // full precision, score with its legend, usage input/output tokens. kev.c's 4-decimal round_prob is not applied.
+#ifndef _DARWIN_C_SOURCE
 #define _DARWIN_C_SOURCE
+#endif
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "kevhead.h"
 #include <math.h>
 #include <stdint.h>
@@ -74,7 +78,7 @@ static int gguf_info(const char *path, GInfo *g) {
     memset(g, 0, sizeof *g);
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
-    int ok = 1;
+    int ok = 1, has_arch = 0;
     char magic[4];
     ok &= rd(f, magic, 4) && !memcmp(magic, "GGUF", 4);
     uint32_t ver = u32(f, &ok);
@@ -84,9 +88,12 @@ static int gguf_info(const char *path, GInfo *g) {
         char *k = gstr(f, &ok, 1);
         uint32_t t = u32(f, &ok);
         if (!ok) { free(k); break; }
+        const char *dec = k ? strstr(k, ".decision.") : NULL;
+        if (!*g->arch && dec && dec > k && (size_t)(dec - k) < sizeof g->arch)
+            snprintf(g->arch, sizeof g->arch, "%.*s", (int)(dec - k), k);
         if (!strcmp(k, "general.architecture") && t == 8) {
             char *v = gstr(f, &ok, 1);
-            if (v) snprintf(g->arch, sizeof g->arch, "%s", v);
+            if (v) snprintf(g->arch, sizeof g->arch, "%s", v), has_arch = 1;
             free(v);
         } else if (*g->arch && ends(k, g->arch, "decision.type") && t == 8) {
             char *v = gstr(f, &ok, 1);
@@ -120,6 +127,10 @@ static int gguf_info(const char *path, GInfo *g) {
     off_t pos = ftello(f);
     fclose(f);
     if (!ok || !align) return 0;
+    if (!has_arch && g->w.found && g->w.nd == 2) {
+        if (!g->d) g->d = g->w.dims[0];
+        if (!g->nout) g->nout = g->w.dims[1];
+    }
     g->data = ((uint64_t)pos + align - 1) / align * align;
     return 1;
 }
