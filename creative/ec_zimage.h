@@ -33,6 +33,7 @@ typedef struct {
   const ec_lora_spec_t *loras;
   int                   n_loras;
   int                   tile_upscale;  // 1 -> 1.5x Lanczos3 Pixel-Space HiRes Detail Refine
+  ec_tier_t             tier;          // EC_TIER_FAST (Hybrid W8A8/Q8_G64 + SageAttn) or EC_TIER_EXACT (BF16 + FA2)
   float                 diversity;     // 0.0..1.0 (default 0.0 = 100% deterministic legacy replay)
 } ec_zimage_req_t;
 
@@ -41,6 +42,7 @@ typedef struct {
   int    width;
   int    height;
   int    steps_run;
+  int    steps_skipped;
   int    lora_tensors_fused;
   double text_enc_ms;
   double dit_ms;

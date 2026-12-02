@@ -122,10 +122,10 @@ static void cw_load_once(void) {
   cands[nc++] = "cowrie_core.dll";
   cands[nc++] = "libcowrie_core.dll";
 #else
-  cands[nc++] = "/tmp/cowrie-cargo-target/release/libcowrie_core.so";
   cands[nc++] = "/home/omen/.local/lib/libcowrie_core.so";
   cands[nc++] = "/usr/local/lib/libcowrie_core.so";
   cands[nc++] = "libcowrie_core.so";
+  cands[nc++] = "/tmp/cowrie-cargo-target/release/libcowrie_core.so";
 #endif
 
   void *h = NULL;

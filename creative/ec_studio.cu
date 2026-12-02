@@ -455,6 +455,7 @@ extern "C" int ec_studio_gen_image_v8(
     zreq.loras = nl > 0 ? lstack : NULL;
     zreq.n_loras = nl;
     zreq.tile_upscale = req->tile_upscale;
+    zreq.tier = req->tier;
 
     uint64_t h = hash_prompt_seed(req->prompt, req->seed);
     h = hash_mix_str(h, req->checkpoint_query);
@@ -481,7 +482,8 @@ extern "C" int ec_studio_gen_image_v8(
       snprintf(res->engine_mode, sizeof res->engine_mode, "z_image_turbo_6b");
       snprintf(res->checkpoint_used, sizeof res->checkpoint_used, "%s", zres.checkpoint_used);
       res->width = zres.width; res->height = zres.height;
-      res->steps_run = zres.steps_run; res->lora_tensors_fused = zres.lora_tensors_fused;
+      res->steps_run = zres.steps_run; res->steps_skipped = zres.steps_skipped;
+      res->lora_tensors_fused = zres.lora_tensors_fused;
       res->text_enc_ms = zres.text_enc_ms; res->dit_ms = zres.dit_ms;
       res->vae_ms = zres.vae_ms; res->gpu_ms = zres.total_ms;
       return 0;
@@ -575,7 +577,8 @@ extern "C" int ec_studio_gen_image_v8(
                has_outpaint ? "flux2_outpaint" : (mask_gray ? "flux2_inpaint" : (init_rgb ? "flux2_img2img" : (is_base ? "flux2_base_4b" : "flux2_photoreal"))));
       snprintf(res->checkpoint_used, sizeof res->checkpoint_used, "%s", fres.checkpoint_used);
       res->width = fres.width; res->height = fres.height;
-      res->steps_run = fres.steps_run; res->lora_tensors_fused = fres.lora_tensors_fused;
+      res->steps_run = fres.steps_run; res->steps_skipped = fres.steps_skipped;
+      res->lora_tensors_fused = fres.lora_tensors_fused;
       res->text_enc_ms = fres.text_enc_ms; res->dit_ms = fres.dit_ms;
       res->vae_ms = fres.vae_ms; res->gpu_ms = fres.total_ms;
       return 0;

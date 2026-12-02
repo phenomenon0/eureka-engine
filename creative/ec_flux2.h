@@ -51,6 +51,7 @@ typedef struct {
   int    width;
   int    height;
   int    steps_run;
+  int    steps_skipped;
   int    lora_tensors_fused;
   double text_enc_ms;
   double dit_ms;
