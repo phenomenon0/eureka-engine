@@ -1,24 +1,5 @@
-// see_route.c — POST /v1/see for llb-serve: image in, detections out (D-FINE-N, COCO-80).
-// #include'd by serve.c just before route(); it uses serve.c's Conn / json_reply / sb / jv directly.
-//
-// The route is registered unconditionally, so an unconfigured server answers the
-// contract's 503 ("vision is not enabled on this backend"), never a 404.
-//
-// The detector is a child process: tools/see/see_worker.py (onnxruntime, one session for
-// the server's lifetime, one JSON line in / one line out). It is forked on the first
-// request and restarted on the next request after a timeout or a crash. Strict FIFO
-// under see_lock: one ORT session, one request at a time.
-//
-// Config (environment, read once at startup):
-//   LLB_SEE_SCRIPT          path to see_worker.py      (unset = vision disabled -> 503)
-//   LLB_SEE_MODEL           path to dfine_n_coco.onnx  (required with LLB_SEE_SCRIPT)
-//   LLB_SEE_LABELS          COCO-80 label JSON         (default: coco80.json beside the script)
-//   LLB_SEE_PYTHON          python3                    interpreter with onnxruntime + Pillow (or ffmpeg)
-//   LLB_SEE_EP              auto|cuda|cpu              default auto; cuda refuses a CPU fallback
-//   LLB_SEE_THREADS         4                          ORT intra-op threads
-//   LLB_SEE_TIMEOUT_MS      30000                      per-request detector budget
-//   LLB_SEE_MAX_IMAGE_BYTES 4194304                    decoded image cap (413 above)
-
+// see_route.c — POST /v1/see for llb-serve: image in, COCO-80 detections out (D-FINE-N).
+// #include'd by serve.c before route(); uses serve.c's Conn / json_reply / sb / jv / pipe_cloexec.
 #define SEE_RESP_MAX (1 << 20)
 
 typedef struct {
@@ -27,11 +8,7 @@ typedef struct {
     long max_image_bytes;
 } SeeCfg;
 
-typedef struct {
-    int in_fd, out_fd; // worker stdin / stdout
-    pid_t pid;
-    long next_id;
-} SeeWorker;
+typedef struct { int in_fd, out_fd; pid_t pid; long next_id; } SeeWorker;
 
 static SeeCfg see_cfg;
 static int see_cfg_done;
@@ -58,40 +35,29 @@ static void see_cfg_init(void) {
     if (see_cfg.max_image_bytes < 1024) see_cfg.max_image_bytes = 1024;
     see_cfg_done = 1;
     if (*see_cfg.script)
-        logf_("see: /v1/see on: %s %s --model %s --ep %s (forked on first request)", see_cfg.python, see_cfg.script,
-            *see_cfg.model ? see_cfg.model : "(LLB_SEE_MODEL unset)", see_cfg.ep);
+        logf_("see: /v1/see on: %s %s --model %s --ep %s", see_cfg.python, see_cfg.script,
+              *see_cfg.model ? see_cfg.model : "(LLB_SEE_MODEL unset)", see_cfg.ep);
 }
 
-// ---- small helpers ----------------------------------------------------------
-
-// the one error shape (OpenAI's)
 static char *see_err(int code, const char *msg) {
     sb e = {0};
-    sb_add(&e, "{\"error\":{\"message\":");
-    json_quote(&e, msg);
-    sb_fmt(&e, ",\"type\":\"%s\",\"param\":null,\"code\":%d}}",
-           code >= 500 ? "unavailable_error" : "invalid_request_error", code);
+    err_json(&e, code, code >= 500 ? "unavailable_error" : "invalid_request_error", msg);
     return e.p;
 }
 
-static int see_b64_val(const char *s, size_t n) {
+static int route_b64_ok(const char *s, size_t n) {
     if (n == 0 || n % 4) return 0;
     size_t pad = 0;
     for (size_t i = 0; i < n; i++) {
         unsigned char c = (unsigned char)s[i];
-        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                 c == '+' || c == '/';
+        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/';
         if (c == '=') {
             if (i < n - 2 || pad == 2) return 0;
             pad++;
-        } else if (!ok || pad) {
-            return 0;
-        }
+        } else if (!ok || pad) return 0;
     }
     return 1;
 }
-
-// ---- worker -----------------------------------------------------------------
 
 static void see_worker_stop(void) {
     if (see_w.out_fd >= 0) { close(see_w.out_fd); see_w.out_fd = -1; }
@@ -105,16 +71,11 @@ static void see_worker_stop(void) {
 
 static int see_worker_start(char *err, size_t errlen) {
     see_worker_stop();
-    if (!*see_cfg.model) {
-        snprintf(err, errlen, "vision is not configured (set LLB_SEE_MODEL)");
-        return -1;
-    }
+    if (!*see_cfg.model) return snprintf(err, errlen, "vision is not configured (set LLB_SEE_MODEL)"), -1;
     int pin[2], pout[2];
-    if (pipe2(pin, O_CLOEXEC) || pipe2(pout, O_CLOEXEC)) {
-        snprintf(err, errlen, "cannot create detector pipes: %s", strerror(errno));
-        return -1;
-    }
-    char tbuf[16], mbuf[32]; // formatted before fork: the child only dup2s, closes and execs
+    if (pipe_cloexec(pin) || pipe_cloexec(pout))
+        return snprintf(err, errlen, "cannot create detector pipes: %s", strerror(errno)), -1;
+    char tbuf[16], mbuf[32];
     snprintf(tbuf, sizeof tbuf, "%d", see_cfg.threads);
     snprintf(mbuf, sizeof mbuf, "%ld", see_cfg.max_image_bytes);
     pid_t pid = fork();
@@ -126,7 +87,7 @@ static int see_worker_start(char *err, size_t errlen) {
     if (pid == 0) {
         dup2(pin[0], 0);
         dup2(pout[1], 1);
-        close_extra_fds(); // the listen socket, client sockets and engine pipes stay with the server
+        close_extra_fds();
         if (*see_cfg.labels)
             execlp(see_cfg.python, see_cfg.python, "-u", see_cfg.script, "--model", see_cfg.model, "--labels",
                    see_cfg.labels, "--ep", see_cfg.ep, "--threads", tbuf, "--max-image-bytes", mbuf, (char *)NULL);
@@ -135,16 +96,12 @@ static int see_worker_start(char *err, size_t errlen) {
                    "--threads", tbuf, "--max-image-bytes", mbuf, (char *)NULL);
         _exit(127);
     }
-    close(pin[0]);
-    close(pout[1]);
-    see_w.in_fd = pin[1];
-    see_w.out_fd = pout[0];
-    see_w.pid = pid;
-    logf_("see: detector pid=%d (loading on first request)", (int)pid);
+    close(pin[0]), close(pout[1]);
+    see_w.in_fd = pin[1], see_w.out_fd = pout[0], see_w.pid = pid;
+    logf_("see: detector pid=%d", (int)pid);
     return 0;
 }
 
-// one line, with a wall-clock budget. 0 = ok, -1 = eof/error, -2 = timeout, -3 = too long
 static int see_read_line(int fd, char *buf, size_t cap, int timeout_ms) {
     size_t n = 0;
     double end = now() + timeout_ms / 1000.0;
@@ -169,80 +126,45 @@ static int see_read_line(int fd, char *buf, size_t cap, int timeout_ms) {
     }
 }
 
-// returns malloc'd response body, sets *status. Never NULL.
 static char *see_process(const char *body_s, int *status) {
     see_cfg_init();
     *status = 200;
-    if (!*see_cfg.script) {
-        *status = 503;
-        return see_err(503, "vision is not enabled on this backend");
-    }
+    if (!*see_cfg.script) return *status = 503, see_err(503, "vision is not enabled on this backend");
     const char *perr = NULL;
     jv *body = json_parse(body_s, &perr);
-    if (!body || body->type != J_OBJ) {
-        json_free(body);
-        *status = 400;
-        return see_err(400, perr ? perr : "body must be a JSON object");
-    }
-    const jv *img = json_get(body, "image");
-    if (!img) img = json_get(body, "image_b64");
-    const jv *task = json_get(body, "task"), *thr = json_get(body, "threshold"),
-             *md = json_get(body, "max_detections");
+    if (!body || body->type != J_OBJ) return json_free(body), *status = 400, see_err(400, perr ? perr : "body must be a JSON object");
+    const jv *img = json_get(body, "image") ? json_get(body, "image") : json_get(body, "image_b64");
+    const jv *task = json_get(body, "task"), *thr = json_get(body, "threshold"), *md = json_get(body, "max_detections");
     char msg[256];
     int code = 0;
-    double threshold = 0.4;
-    long max_det = 100;
-
+    double threshold = thr && thr->type == J_NUM ? thr->num : 0.4;
+    long max_det = md && md->type == J_NUM ? (long)md->num : 100;
     if (task && task->type != J_STR) code = 400, snprintf(msg, sizeof msg, "task must be a string");
-    else if (task && task->type == J_STR && strcmp(task->str, "detect") &&
-             strcmp(task->str, "describe")) code = 400, snprintf(msg, sizeof msg, "task must be detect or describe");
-    else if (task && task->type == J_STR && !strcmp(task->str, "describe")) {
-        json_free(body);
-        *status = 503;
-        return see_err(503, "vision describe is not enabled on this backend (detect-only build)");
-    }
+    else if (task && task->type == J_STR && strcmp(task->str, "detect") && strcmp(task->str, "describe"))
+        code = 400, snprintf(msg, sizeof msg, "task must be detect or describe");
+    else if (task && task->type == J_STR && !strcmp(task->str, "describe"))
+        return json_free(body), *status = 503, see_err(503, "vision describe is not enabled on this backend (detect-only build)");
     else if (!img || img->type != J_STR || !img->str[0]) code = 400, snprintf(msg, sizeof msg, "image must be a base64 string or data URL");
     else if (thr && (thr->type != J_NUM || thr->num < 0.0 || thr->num > 1.0)) code = 400, snprintf(msg, sizeof msg, "threshold must be a number in [0,1]");
-    else if (md && (md->type != J_NUM || md->num < 1 || md->num > 300 || md->num != (long)md->num)) code = 400, snprintf(msg, sizeof msg, "max_detections must be an integer in [1,300]");
-    if (code) {
-        json_free(body);
-        *status = code;
-        return see_err(code, msg);
-    }
-    if (thr) threshold = thr->num;
-    if (md) max_det = (long)md->num;
+    else if (md && (md->type != J_NUM || md->num < 1 || md->num > 300 || md->num != (long)md->num))
+        code = 400, snprintf(msg, sizeof msg, "max_detections must be an integer in [1,300]");
+    if (code) return json_free(body), *status = code, see_err(code, msg);
 
     const char *b64 = img->str;
     if (!strncmp(b64, "data:", 5)) {
         const char *comma = strchr(b64, ',');
-        if (!comma || !strstr(b64, ";base64")) {
-            json_free(body);
-            *status = 400;
-            return see_err(400, "image must be a base64 data URL");
-        }
+        if (!comma || !strstr(b64, ";base64")) return json_free(body), *status = 400, see_err(400, "image must be a base64 data URL");
         b64 = comma + 1;
     }
     size_t blen = strlen(b64);
-    long max_b64 = (see_cfg.max_image_bytes + 2) / 3 * 4 + 8;
-    if (blen > (size_t)max_b64) {
-        json_free(body);
-        *status = 413;
-        return see_err(413, "image is too large");
-    }
-    if (!see_b64_val(b64, blen)) {
-        json_free(body);
-        *status = 400;
-        return see_err(400, "image is not valid base64");
-    }
+    if (blen > (size_t)((see_cfg.max_image_bytes + 2) / 3 * 4 + 8)) return json_free(body), *status = 413, see_err(413, "image is too large");
+    if (!route_b64_ok(b64, blen)) return json_free(body), *status = 400, see_err(400, "image is not valid base64");
 
-    // one worker, one request at a time
     pthread_mutex_lock(&see_lock);
     char lerr[256] = {0};
     if (see_w.pid <= 0 && see_worker_start(lerr, sizeof lerr)) {
         pthread_mutex_unlock(&see_lock);
-        json_free(body);
-        *status = 503;
-        return see_err(503, lerr[0] ? lerr : "detector did not start");
+        return json_free(body), *status = 503, see_err(503, lerr[0] ? lerr : "detector did not start");
     }
     long id = ++see_w.next_id;
     sb req = {0};
@@ -260,52 +182,28 @@ static char *see_process(const char *body_s, int *status) {
     }
     int wrote = off == req.n;
     free(req.p);
-    if (!wrote) {
-        see_worker_stop();
-        pthread_mutex_unlock(&see_lock);
-        *status = 503;
-        return see_err(503, "detector is not running");
-    }
+    if (!wrote) { see_worker_stop(); pthread_mutex_unlock(&see_lock); return *status = 503, see_err(503, "detector is not running"); }
 
     char *line = malloc(SEE_RESP_MAX);
-    if (!line) {
-        pthread_mutex_unlock(&see_lock);
-        *status = 500;
-        return see_err(500, "out of memory");
-    }
+    if (!line) { pthread_mutex_unlock(&see_lock); return *status = 500, see_err(500, "out of memory"); }
     int r = see_read_line(see_w.out_fd, line, SEE_RESP_MAX, see_cfg.timeout_ms);
     if (r != 0) {
-        see_worker_stop(); // a timeout or a dead child: the next request starts fresh
+        see_worker_stop();
         pthread_mutex_unlock(&see_lock);
         free(line);
-        *status = 503;
-        return see_err(503, r == -2 ? "detector timed out" : r == -3 ? "detector reply too large"
-                                                                     : "detector is not running");
+        return *status = 503, see_err(503, r == -2 ? "detector timed out" : r == -3 ? "detector reply too large" : "detector is not running");
     }
     pthread_mutex_unlock(&see_lock);
 
-    // protocol line: "<id> <json>"; the JSON after the space is the response body
     char *sp = strchr(line, ' ');
-    if (!sp || strtol(line, NULL, 10) != id) {
-        free(line);
-        *status = 503;
-        return see_err(503, "detector protocol desync");
-    }
-    const char *rbody = sp + 1;
-    const char *e2 = NULL;
+    if (!sp || strtol(line, NULL, 10) != id) return free(line), *status = 503, see_err(503, "detector protocol desync");
+    const char *rbody = sp + 1, *e2 = NULL;
     jv *resp = json_parse(rbody, &e2);
-    if (!resp || resp->type != J_OBJ) {
-        free(line);
-        json_free(resp);
-        *status = 500;
-        return see_err(500, "detector produced invalid JSON");
-    }
+    if (!resp || resp->type != J_OBJ) return free(line), json_free(resp), *status = 500, see_err(500, "detector produced invalid JSON");
     const jv *er = json_get(resp, "error");
     if (er && er->type == J_OBJ) {
         const jv *ec = json_get(er, "code");
         *status = ec && ec->type == J_NUM ? (int)ec->num : 500;
-    } else {
-        *status = 200;
     }
     json_free(resp);
     char *out = strdup(rbody);
