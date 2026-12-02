@@ -112,8 +112,8 @@ def compile_glsl(lib, compiler, src_bytes, filename, env_ver, spv_ver, defines=N
 
 def format_c_array(name, words):
     lines = [f"static const uint32_t {name}[{len(words)}] = {{"]
-    for i in range(0, len(words), 8):
-        chunk = ", ".join(f"0x{w:08x}u" for w in words[i : i + 8])
+    for i in range(0, len(words), 32):
+        chunk = ",".join(f"0x{w:x}u" for w in words[i : i + 32])
         lines.append(f"  {chunk},")
     lines.append("};")
     return "\n".join(lines)
