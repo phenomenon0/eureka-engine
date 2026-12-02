@@ -224,8 +224,8 @@ static inline bool llb_sync(void) {
   return cuCtxSynchronize() == CUDA_SUCCESS;
 }
 
-// Static zero-update CUDA Graph slots for Eureka v2 Turbo steady-state decode (0 node updates/token!)
-#define LLB_SGSLOT 8
+// Static zero-update CUDA Graph slots for Eureka v2 Turbo steady-state decode & draft model (0 node updates/token!)
+#define LLB_SGSLOT 16
 static CUgraph     llb_sgg[LLB_SGSLOT];
 static CUgraphExec llb_sge[LLB_SGSLOT];
 static CUgraphNode llb_sgupd[LLB_SGSLOT];

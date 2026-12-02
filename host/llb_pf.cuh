@@ -2806,6 +2806,532 @@ extern "C" __global__ void __launch_bounds__(256) llb_tfd_comb_og_q8(
   turbo_q8_1_warp(out, qx_out, xd_out, idx);
 }
 
+// ============================================================================
+// EUREKA v2 TURBO MULTI-TOKEN (T=1..8) VERIFY KERNELS (for LLB_SPEC_AUTO & LLB_DRAFT_GGUF)
+//   - Graph-recordable D2D copy (llb_tcopy_f4 -> 0 LLB_GRAPH bails!)
+//   - Fused T-row RMSNorm+q8_1, gated_rmsnorm+q8_1, output_gate+q8_1, SiLU+q8_1
+//   - Coalesced 16-lane/superblock T-row DP4A GEMV (reads & dequants each weight ONCE for all T tokens!)
+//   - 4-warp-split-K T-row GEMV (llb_tgemv_tw_*) for 100% SM occupancy on wide/short projections!
+// ============================================================================
+
+extern "C" __global__ void __launch_bounds__(256) llb_tcopy_f4(
+  float4* __restrict__ dst, const float4* __restrict__ src, u64 n4) {
+  for (u64 i = (u64)blockIdx.x * 256u + threadIdx.x; i < n4; i += (u64)gridDim.x * 256u) {
+    dst[i] = src[i];
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(1024) llb_trms_t_q8(
+  const float* __restrict__ x0, const float* __restrict__ w,
+  signed char* __restrict__ qx0, float2* __restrict__ xd0, u32 n) {
+  __shared__ float sm[32];
+  const u32 r = blockIdx.x, tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+  const float* x = x0 + (u64)r * n;
+  signed char* qx = qx0 + (u64)r * n;
+  float2* xd = xd0 + (u64)r * (n >> 5);
+  float xv[8];
+  float ss = 0.0f;
+  if (n <= 8192u) {
+    #pragma unroll
+    for (u32 k = 0u; k < 8u; k++) {
+      const u32 i = (k << 10) + tid;
+      if (i < n) { const float v = x[i]; xv[k] = v; ss = fmaf(v, v, ss); }
+    }
+  } else {
+    for (u32 i = tid; i < n; i += 1024u) { const float v = x[i]; ss = fmaf(v, v, ss); }
+  }
+  #pragma unroll
+  for (u32 m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+  if (lane == 0u) sm[warp] = ss;
+  __syncthreads();
+  if (warp == 0u) {
+    float tot = sm[lane];
+    #pragma unroll
+    for (u32 m = 16; m > 0; m >>= 1) tot += __shfl_xor_sync(0xffffffffu, tot, m);
+    if (lane == 0u) sm[0] = rsqrtf(tot / (float)n + LLB_EPS);
+  }
+  __syncthreads();
+  const float s = sm[0];
+  if (n <= 8192u) {
+    #pragma unroll
+    for (u32 k = 0u; k < 8u; k++) {
+      const u32 i = (k << 10) + tid;
+      if (i < n) turbo_q8_1_warp(xv[k] * s * w[i], qx, xd, i);
+    }
+  } else {
+    for (u32 i = tid; i < n; i += 1024u) turbo_q8_1_warp(x[i] * s * w[i], qx, xd, i);
+  }
+}
+
+extern "C" __global__ void __launch_bounds__(128) llb_tgrn_t_q8(
+  const float* __restrict__ o, const float* __restrict__ w,
+  const float* __restrict__ z, signed char* __restrict__ qx, float2* __restrict__ xd, u32 heads) {
+  __shared__ float sm[4];
+  const u32 h = blockIdx.x, r = blockIdx.y, t = threadIdx.x;
+  if (h >= heads) return;
+  const u32 idx = ((r * heads + h) << 7) + t;
+  const float xv = o[idx];
+  float ss = xv * xv;
+  #pragma unroll
+  for (u32 m = 16; m > 0; m >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, m);
+  if ((t & 31u) == 0u) sm[t >> 5] = ss;
+  __syncthreads();
+  const float s = rsqrtf((sm[0] + sm[1] + sm[2] + sm[3]) * (1.0f / 128.0f) + LLB_EPS);
+  const float zv = z[idx];
+  turbo_q8_1_warp((xv * s * w[t]) * (zv / (1.0f + __expf(-zv))), qx, xd, idx);
+}
+
+extern "C" __global__ void __launch_bounds__(256) llb_tog_t_q8(
+  const float* __restrict__ att, const float* __restrict__ gate, u32 q2,
+  signed char* __restrict__ qx, float2* __restrict__ xd, u32 qa) {
+  const u32 r = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
+  if (i >= qa) return;
+  const u32 idx = r * qa + i;
+  const float g = gate[(u64)r * q2 + i];
+  turbo_q8_1_warp(att[idx] / (1.0f + __expf(-g)), qx, xd, idx);
+}
+
+extern "C" __global__ void __launch_bounds__(256) llb_tsilu_t_q8(
+  const float* __restrict__ g, const float* __restrict__ u,
+  signed char* __restrict__ qx, float2* __restrict__ xd, u32 f) {
+  const u32 r = blockIdx.y, i = blockIdx.x * 256u + threadIdx.x;
+  if (i >= f) return;
+  const u32 idx = r * f + i;
+  const float gv = g[idx];
+  turbo_q8_1_warp((gv / (1.0f + __expf(-gv))) * u[idx], qx, xd, idx);
+}
+
+template <int FM, int SPLIT4, int TCAP>
+__device__ __forceinline__ void tgemv_t_impl(
+  const u8* __restrict__ W, u32 rb, u32 c, u32 T,
+  const signed char* __restrict__ qx, const float2* __restrict__ xd,
+  float* __restrict__ y, u32 n, u32 ys, const float* __restrict__ x1) {
+  __shared__ float sm[4][TCAP];
+  const u32 w = threadIdx.x >> 5, l = threadIdx.x & 31u;
+  const u32 r = SPLIT4 ? blockIdx.x : (blockIdx.x * 4u + w);
+  if (r >= n) return;
+  const u8* row = W + (u64)r * rb;
+  const u32 nb = c >> 5;
+  float acc[TCAP];
+  #pragma unroll
+  for (u32 t = 0u; t < TCAP; t++) acc[t] = 0.0f;
+
+  if (FM == 3) {
+    const u32 nsb = c >> 8, sb0 = SPLIT4 ? (2u * w + (l >> 4)) : (l >> 4);
+    const u32 sbs = SPLIT4 ? 8u : 2u, g = (l >> 2) & 3u, k = l & 3u;
+    for (u32 sb = sb0; sb < nsb; sb += sbs) {
+      const u8* B = row + (u64)sb * 144u;
+      const u32 dm = *(const u32*)B;
+      const float df = llb_f16(dm & 0xffffu), mf = llb_f16(dm >> 16);
+      int sc0, sc1, m0, m1;
+      t_q45_scmin(B, g, &sc0, &sc1, &m0, &m1);
+      const float df_sc0 = df * (float)sc0, df_sc1 = df * (float)sc1;
+      const float mf_m0 = -mf * (float)m0, mf_m1 = -mf * (float)m1;
+      const int2 v = *(const int2*)(B + 16u + 32u * g + 8u * k);
+      const int wlo0 = v.x & 0x0F0F0F0F, wlo1 = v.y & 0x0F0F0F0F;
+      const int whi0 = (v.x >> 4) & 0x0F0F0F0F, whi1 = (v.y >> 4) & 0x0F0F0F0F;
+      const u32 j0 = 8u * sb + 2u * g;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const signed char* qxt = qx + (u64)t * c;
+          const float2* xdt = xd + (u64)t * nb;
+          const int2 u0 = *(const int2*)(qxt + 32u * j0 + 8u * k);
+          const int2 u1 = *(const int2*)(qxt + 32u * (j0 + 1u) + 8u * k);
+          const float2 e0 = xdt[j0], e1 = xdt[j0 + 1u];
+          const int t0 = __dp4a(wlo1, u0.y, __dp4a(wlo0, u0.x, 0));
+          const int t1 = __dp4a(whi1, u1.y, __dp4a(whi0, u1.x, 0));
+          float res = fmaf(df_sc1 * e1.x, (float)t1, df_sc0 * e0.x * (float)t0);
+          if (k == 0u) res = fmaf(mf_m1, e1.y, fmaf(mf_m0, e0.y, res));
+          acc[t] += res;
+        }
+      }
+    }
+  } else if (FM == 9) {
+    const u32 nsb = c >> 8, sb0 = SPLIT4 ? (2u * w + (l >> 4)) : (l >> 4);
+    const u32 sbs = SPLIT4 ? 8u : 2u, g = (l >> 2) & 3u, k = l & 3u, g2 = g << 1;
+    for (u32 sb = sb0; sb < nsb; sb += sbs) {
+      const u8* B = row + (u64)sb * 176u;
+      const u32 dm = *(const u32*)B;
+      const float df = llb_f16(dm & 0xffffu), mf = llb_f16(dm >> 16);
+      int sc0, sc1, m0, m1;
+      t_q45_scmin(B, g, &sc0, &sc1, &m0, &m1);
+      const float df_sc0 = df * (float)sc0, df_sc1 = df * (float)sc1;
+      const float mf_m0 = -mf * (float)m0, mf_m1 = -mf * (float)m1;
+      const uint2 qh = *(const uint2*)(B + 16u + 8u * k);
+      const int2 qs = *(const int2*)(B + 48u + 32u * g + 8u * k);
+      const int lo0 = (int)(((u32)qs.x & 0x0F0F0F0Fu) | (((qh.x >> g2) & 0x01010101u) << 4));
+      const int lo1 = (int)(((u32)qs.y & 0x0F0F0F0Fu) | (((qh.y >> g2) & 0x01010101u) << 4));
+      const int hi0 = (int)((((u32)qs.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> (g2 + 1u)) & 0x01010101u) << 4));
+      const int hi1 = (int)((((u32)qs.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> (g2 + 1u)) & 0x01010101u) << 4));
+      const u32 j0 = 8u * sb + 2u * g;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const signed char* qxt = qx + (u64)t * c;
+          const float2* xdt = xd + (u64)t * nb;
+          const int2 u0 = *(const int2*)(qxt + 32u * j0 + 8u * k);
+          const int2 u1 = *(const int2*)(qxt + 32u * (j0 + 1u) + 8u * k);
+          const float2 e0 = xdt[j0], e1 = xdt[j0 + 1u];
+          const int t0 = __dp4a(lo1, u0.y, __dp4a(lo0, u0.x, 0));
+          const int t1 = __dp4a(hi1, u1.y, __dp4a(hi0, u1.x, 0));
+          float res = fmaf(df_sc1 * e1.x, (float)t1, df_sc0 * e0.x * (float)t0);
+          if (k == 0u) res = fmaf(mf_m1, e1.y, fmaf(mf_m0, e0.y, res));
+          acc[t] += res;
+        }
+      }
+    }
+  } else if (FM == 4) {
+    const u32 nsb = c >> 8, sb0 = SPLIT4 ? (2u * w + (l >> 4)) : (l >> 4);
+    const u32 sbs = SPLIT4 ? 8u : 2u, hn = (l >> 3) & 1u, qp = (l >> 2) & 1u, k = l & 3u;
+    const u32 qsh0 = qp << 1, qsh2 = qsh0 + 4u;
+    for (u32 sb = sb0; sb < nsb; sb += sbs) {
+      const u8* B = row + (u64)sb * 210u;
+      const uint2 ql = t_ld_u64_u2(B + 64u * hn + 32u * qp + 8u * k);
+      const uint2 qh = t_ld_u64_u2(B + 128u + 32u * hn + 8u * k);
+      const int w00 = (int)__vsub4((ql.x & 0x0F0F0F0Fu) | (((qh.x >> qsh0) & 0x03030303u) << 4), 0x20202020u);
+      const int w01 = (int)__vsub4((ql.y & 0x0F0F0F0Fu) | (((qh.y >> qsh0) & 0x03030303u) << 4), 0x20202020u);
+      const int w20 = (int)__vsub4(((ql.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> qsh2) & 0x03030303u) << 4), 0x20202020u);
+      const int w21 = (int)__vsub4(((ql.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> qsh2) & 0x03030303u) << 4), 0x20202020u);
+      const float d = llb_f16(*(const unsigned short*)(B + 208));
+      const float ds0 = d * (float)(signed char)B[192u + 8u * hn + 2u * qp + (k >> 1)];
+      const float ds2 = d * (float)(signed char)B[192u + 8u * hn + 2u * (qp + 2u) + (k >> 1)];
+      const u32 j0 = 8u * sb + 4u * hn + qp, j2 = j0 + 2u;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const signed char* qxt = qx + (u64)t * c;
+          const float2* xdt = xd + (u64)t * nb;
+          const int2 u0 = *(const int2*)(qxt + 32u * j0 + 8u * k);
+          const int2 u2 = *(const int2*)(qxt + 32u * j2 + 8u * k);
+          const int d0 = __dp4a(w01, u0.y, __dp4a(w00, u0.x, 0));
+          const int d2 = __dp4a(w21, u2.y, __dp4a(w20, u2.x, 0));
+          acc[t] += fmaf(ds2 * xdt[j2].x, (float)d2, ds0 * xdt[j0].x * (float)d0);
+        }
+      }
+    }
+  } else {
+    const u32 o0 = SPLIT4 ? (512u * w + 16u * l) : (16u * l);
+    const u32 os = SPLIT4 ? 2048u : 512u;
+    for (u32 o = o0; o < c; o += os) {
+      const int4 w0 = *(const int4*)(row + o);
+      const float dw = llb_f16(*(const unsigned short*)(row + c + 2u * (o >> 5)));
+      const u32 bi = o >> 5;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const int4 u = *(const int4*)(qx + (u64)t * c + o);
+          const float ex = xd[(u64)t * nb + bi].x;
+          const int dp = __dp4a(w0.w, u.w, __dp4a(w0.z, u.z, __dp4a(w0.y, u.y, __dp4a(w0.x, u.x, 0))));
+          acc[t] = fmaf(dw * ex, (float)dp, acc[t]);
+        }
+      }
+    }
+  }
+
+  #pragma unroll
+  for (u32 t = 0u; t < TCAP; t++) {
+    if (t < T) {
+      #pragma unroll
+      for (u32 m = 16; m > 0; m >>= 1) acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], m);
+    }
+  }
+  if (SPLIT4) {
+    if (l == 0u) {
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) { if (t < T) sm[w][t] = acc[t]; }
+    }
+    __syncthreads();
+    if (threadIdx.x < T) {
+      const u32 t = threadIdx.x;
+      const float tot = sm[0][t] + sm[1][t] + sm[2][t] + sm[3][t];
+      y[(u64)t * ys + r] = x1 ? (tot + x1[(u64)t * n + r]) : tot;
+    }
+  } else if (l == 0u) {
+    #pragma unroll
+    for (u32 t = 0u; t < TCAP; t++) {
+      if (t < T) y[(u64)t * ys + r] = x1 ? (acc[t] + x1[(u64)t * n + r]) : acc[t];
+    }
+  }
+}
+
+// Fused T-row Q4_K FFN Gate + Up + FP32 SiLU + direct q8_1 quantize (zero intermediate DRAM traffic!)
+template <int TCAP>
+__device__ __forceinline__ void tgemv_gu_silu_t_q4k_impl(
+  const u8* __restrict__ Wg, const u8* __restrict__ Wu,
+  u32 rbg, u32 rbu, u32 c, u32 T,
+  const signed char* __restrict__ qx, const float2* __restrict__ xd,
+  signed char* __restrict__ qx_out, float2* __restrict__ xd_out, u32 f) {
+  __shared__ float sm_out[TCAP][32];
+  const u32 tid = threadIdx.x, w = tid >> 5, l = tid & 31u;
+  const u32 rb_base = blockIdx.x * 32u;
+  if (rb_base >= f) return;
+  const u32 nb = c >> 5, nsb = c >> 8, sb0 = l >> 4, g = (l >> 2) & 3u, k = l & 3u;
+  for (u32 p = 0u; p < 4u; p++) {
+    const u32 r = rb_base + w * 4u + p;
+    const u8* gr = Wg + (u64)r * rbg;
+    const u8* ur = Wu + (u64)r * rbu;
+    float gv[TCAP], uv[TCAP];
+    #pragma unroll
+    for (u32 t = 0u; t < TCAP; t++) { gv[t] = 0.0f; uv[t] = 0.0f; }
+    for (u32 sb = sb0; sb < nsb; sb += 2u) {
+      const u64 off = (u64)sb * 144u;
+      const u8* Bg = gr + off;
+      const u8* Bu = ur + off;
+      const u32 dmg = *(const u32*)Bg, dmu = *(const u32*)Bu;
+      const float dfg = llb_f16(dmg & 0xffffu), mfg = llb_f16(dmg >> 16);
+      const float dfu = llb_f16(dmu & 0xffffu), mfu = llb_f16(dmu >> 16);
+      int gsc0, gsc1, gm0, gm1, usc0, usc1, um0, um1;
+      t_q45_scmin(Bg, g, &gsc0, &gsc1, &gm0, &gm1);
+      t_q45_scmin(Bu, g, &usc0, &usc1, &um0, &um1);
+      const float gds0 = dfg * (float)gsc0, gds1 = dfg * (float)gsc1;
+      const float gmm0 = -mfg * (float)gm0, gmm1 = -mfg * (float)gm1;
+      const float uds0 = dfu * (float)usc0, uds1 = dfu * (float)usc1;
+      const float umm0 = -mfu * (float)um0, umm1 = -mfu * (float)um1;
+      const int2 vg = *(const int2*)(Bg + 16u + 32u * g + 8u * k);
+      const int2 vu = *(const int2*)(Bu + 16u + 32u * g + 8u * k);
+      const int glo0 = vg.x & 0x0F0F0F0F, glo1 = vg.y & 0x0F0F0F0F;
+      const int ghi0 = (vg.x >> 4) & 0x0F0F0F0F, ghi1 = (vg.y >> 4) & 0x0F0F0F0F;
+      const int ulo0 = vu.x & 0x0F0F0F0F, ulo1 = vu.y & 0x0F0F0F0F;
+      const int uhi0 = (vu.x >> 4) & 0x0F0F0F0F, uhi1 = (vu.y >> 4) & 0x0F0F0F0F;
+      const u32 j0 = 8u * sb + 2u * g;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const signed char* qxt = qx + (u64)t * c;
+          const float2* xdt = xd + (u64)t * nb;
+          const int2 x0 = *(const int2*)(qxt + 32u * j0 + 8u * k);
+          const int2 x1 = *(const int2*)(qxt + 32u * (j0 + 1u) + 8u * k);
+          const float2 e0 = xdt[j0], e1 = xdt[j0 + 1u];
+          const int gt0 = __dp4a(glo1, x0.y, __dp4a(glo0, x0.x, 0));
+          const int gt1 = __dp4a(ghi1, x1.y, __dp4a(ghi0, x1.x, 0));
+          const int ut0 = __dp4a(ulo1, x0.y, __dp4a(ulo0, x0.x, 0));
+          const int ut1 = __dp4a(uhi1, x1.y, __dp4a(uhi0, x1.x, 0));
+          float grs = fmaf(gds1 * e1.x, (float)gt1, gds0 * e0.x * (float)gt0);
+          float urs = fmaf(uds1 * e1.x, (float)ut1, uds0 * e0.x * (float)ut0);
+          if (k == 0u) {
+            grs = fmaf(gmm1, e1.y, fmaf(gmm0, e0.y, grs));
+            urs = fmaf(umm1, e1.y, fmaf(umm0, e0.y, urs));
+          }
+          gv[t] += grs;
+          uv[t] += urs;
+        }
+      }
+    }
+    #pragma unroll
+    for (u32 t = 0u; t < TCAP; t++) {
+      if (t < T) {
+        #pragma unroll
+        for (u32 m = 16; m > 0; m >>= 1) {
+          gv[t] += __shfl_xor_sync(0xffffffffu, gv[t], m);
+          uv[t] += __shfl_xor_sync(0xffffffffu, uv[t], m);
+        }
+      }
+    }
+    if (l == 0u) {
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) sm_out[t][w * 4u + p] = (gv[t] / (1.0f + __expf(-gv[t]))) * uv[t];
+      }
+    }
+  }
+  __syncthreads();
+  if (w < T) {
+    turbo_q8_1_warp(sm_out[w][l], qx_out, xd_out, w * f + rb_base + l);
+  }
+}
+
+// Fused T-row up-to-4-tensor mixed-quant GEMV (GDN qkv+z+b+a & Full q+k+v in 1 launch!)
+template <int TCAP>
+__device__ __forceinline__ void tgemv_cat4_t_impl(
+  TurboCat4 cc, u32 c, u32 T,
+  const signed char* __restrict__ qx, const float2* __restrict__ xd) {
+  const u32 w = threadIdx.x >> 5, l = threadIdx.x & 31u;
+  const u32 r = blockIdx.x * 4u + w;
+  if (r >= cc.end[3]) return;
+  const u32 km = (u32)(r >= cc.end[0]) + (u32)(r >= cc.end[1]) + (u32)(r >= cc.end[2]);
+  const u32 lo = km == 0u ? 0u : km == 1u ? cc.end[0] : km == 2u ? cc.end[1] : cc.end[2];
+  const u32 hi = km == 0u ? cc.end[0] : km == 1u ? cc.end[1] : km == 2u ? cc.end[2] : cc.end[3];
+  const u32 ri = r - lo, mn = hi - lo;
+  const u8* W = (const u8*)(km == 0u ? cc.W[0] : km == 1u ? cc.W[1] : km == 2u ? cc.W[2] : cc.W[3]);
+  const u32 rb = km == 0u ? cc.rb[0] : km == 1u ? cc.rb[1] : km == 2u ? cc.rb[2] : cc.rb[3];
+  const u32 fm = km == 0u ? cc.fm[0] : km == 1u ? cc.fm[1] : km == 2u ? cc.fm[2] : cc.fm[3];
+  float* y = (float*)(km == 0u ? cc.y[0] : km == 1u ? cc.y[1] : km == 2u ? cc.y[2] : cc.y[3]);
+  const u8* row = W + (u64)ri * rb;
+  const u32 nb = c >> 5;
+  float acc[TCAP];
+  #pragma unroll
+  for (u32 t = 0u; t < TCAP; t++) acc[t] = 0.0f;
+
+  if (fm == 3u) {
+    const u32 nsb = c >> 8, sb0 = l >> 4, g = (l >> 2) & 3u, k = l & 3u;
+    for (u32 sb = sb0; sb < nsb; sb += 2u) {
+      const u8* B = row + (u64)sb * 144u;
+      const u32 dm = *(const u32*)B;
+      const float df = llb_f16(dm & 0xffffu), mf = llb_f16(dm >> 16);
+      int sc0, sc1, m0, m1;
+      t_q45_scmin(B, g, &sc0, &sc1, &m0, &m1);
+      const float df_sc0 = df * (float)sc0, df_sc1 = df * (float)sc1;
+      const float mf_m0 = -mf * (float)m0, mf_m1 = -mf * (float)m1;
+      const int2 v = *(const int2*)(B + 16u + 32u * g + 8u * k);
+      const int wlo0 = v.x & 0x0F0F0F0F, wlo1 = v.y & 0x0F0F0F0F;
+      const int whi0 = (v.x >> 4) & 0x0F0F0F0F, whi1 = (v.y >> 4) & 0x0F0F0F0F;
+      const u32 j0 = 8u * sb + 2u * g;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const signed char* qxt = qx + (u64)t * c;
+          const float2* xdt = xd + (u64)t * nb;
+          const int2 u0 = *(const int2*)(qxt + 32u * j0 + 8u * k);
+          const int2 u1 = *(const int2*)(qxt + 32u * (j0 + 1u) + 8u * k);
+          const float2 e0 = xdt[j0], e1 = xdt[j0 + 1u];
+          const int t0 = __dp4a(wlo1, u0.y, __dp4a(wlo0, u0.x, 0));
+          const int t1 = __dp4a(whi1, u1.y, __dp4a(whi0, u1.x, 0));
+          float res = fmaf(df_sc1 * e1.x, (float)t1, df_sc0 * e0.x * (float)t0);
+          if (k == 0u) res = fmaf(mf_m1, e1.y, fmaf(mf_m0, e0.y, res));
+          acc[t] += res;
+        }
+      }
+    }
+  } else if (fm == 9u) {
+    const u32 nsb = c >> 8, sb0 = l >> 4, g = (l >> 2) & 3u, k = l & 3u, g2 = g << 1;
+    for (u32 sb = sb0; sb < nsb; sb += 2u) {
+      const u8* B = row + (u64)sb * 176u;
+      const u32 dm = *(const u32*)B;
+      const float df = llb_f16(dm & 0xffffu), mf = llb_f16(dm >> 16);
+      int sc0, sc1, m0, m1;
+      t_q45_scmin(B, g, &sc0, &sc1, &m0, &m1);
+      const float df_sc0 = df * (float)sc0, df_sc1 = df * (float)sc1;
+      const float mf_m0 = -mf * (float)m0, mf_m1 = -mf * (float)m1;
+      const uint2 qh = *(const uint2*)(B + 16u + 8u * k);
+      const int2 qs = *(const int2*)(B + 48u + 32u * g + 8u * k);
+      const int lo0 = (int)(((u32)qs.x & 0x0F0F0F0Fu) | (((qh.x >> g2) & 0x01010101u) << 4));
+      const int lo1 = (int)(((u32)qs.y & 0x0F0F0F0Fu) | (((qh.y >> g2) & 0x01010101u) << 4));
+      const int hi0 = (int)((((u32)qs.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> (g2 + 1u)) & 0x01010101u) << 4));
+      const int hi1 = (int)((((u32)qs.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> (g2 + 1u)) & 0x01010101u) << 4));
+      const u32 j0 = 8u * sb + 2u * g;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const signed char* qxt = qx + (u64)t * c;
+          const float2* xdt = xd + (u64)t * nb;
+          const int2 u0 = *(const int2*)(qxt + 32u * j0 + 8u * k);
+          const int2 u1 = *(const int2*)(qxt + 32u * (j0 + 1u) + 8u * k);
+          const float2 e0 = xdt[j0], e1 = xdt[j0 + 1u];
+          const int t0 = __dp4a(lo1, u0.y, __dp4a(lo0, u0.x, 0));
+          const int t1 = __dp4a(hi1, u1.y, __dp4a(hi0, u1.x, 0));
+          float res = fmaf(df_sc1 * e1.x, (float)t1, df_sc0 * e0.x * (float)t0);
+          if (k == 0u) res = fmaf(mf_m1, e1.y, fmaf(mf_m0, e0.y, res));
+          acc[t] += res;
+        }
+      }
+    }
+  } else if (fm == 4u) {
+    const u32 nsb = c >> 8, sb0 = l >> 4, hn = (l >> 3) & 1u, qp = (l >> 2) & 1u, k = l & 3u;
+    const u32 qsh0 = qp << 1, qsh2 = qsh0 + 4u;
+    for (u32 sb = sb0; sb < nsb; sb += 2u) {
+      const u8* B = row + (u64)sb * 210u;
+      const uint2 ql = t_ld_u64_u2(B + 64u * hn + 32u * qp + 8u * k);
+      const uint2 qh = t_ld_u64_u2(B + 128u + 32u * hn + 8u * k);
+      const int w00 = (int)__vsub4((ql.x & 0x0F0F0F0Fu) | (((qh.x >> qsh0) & 0x03030303u) << 4), 0x20202020u);
+      const int w01 = (int)__vsub4((ql.y & 0x0F0F0F0Fu) | (((qh.y >> qsh0) & 0x03030303u) << 4), 0x20202020u);
+      const int w20 = (int)__vsub4(((ql.x >> 4) & 0x0F0F0F0Fu) | (((qh.x >> qsh2) & 0x03030303u) << 4), 0x20202020u);
+      const int w21 = (int)__vsub4(((ql.y >> 4) & 0x0F0F0F0Fu) | (((qh.y >> qsh2) & 0x03030303u) << 4), 0x20202020u);
+      const float d = llb_f16(*(const unsigned short*)(B + 208));
+      const float ds0 = d * (float)(signed char)B[192u + 8u * hn + 2u * qp + (k >> 1)];
+      const float ds2 = d * (float)(signed char)B[192u + 8u * hn + 2u * (qp + 2u) + (k >> 1)];
+      const u32 j0 = 8u * sb + 4u * hn + qp, j2 = j0 + 2u;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const signed char* qxt = qx + (u64)t * c;
+          const float2* xdt = xd + (u64)t * nb;
+          const int2 u0 = *(const int2*)(qxt + 32u * j0 + 8u * k);
+          const int2 u2 = *(const int2*)(qxt + 32u * j2 + 8u * k);
+          const int d0 = __dp4a(w01, u0.y, __dp4a(w00, u0.x, 0));
+          const int d2 = __dp4a(w21, u2.y, __dp4a(w20, u2.x, 0));
+          acc[t] += fmaf(ds2 * xdt[j2].x, (float)d2, ds0 * xdt[j0].x * (float)d0);
+        }
+      }
+    }
+  } else {
+    for (u32 o = 16u * l; o < c; o += 512u) {
+      const int4 w0 = *(const int4*)(row + o);
+      const float dw = llb_f16(*(const unsigned short*)(row + c + 2u * (o >> 5)));
+      const u32 bi = o >> 5;
+      #pragma unroll
+      for (u32 t = 0u; t < TCAP; t++) {
+        if (t < T) {
+          const int4 u = *(const int4*)(qx + (u64)t * c + o);
+          const float ex = xd[(u64)t * nb + bi].x;
+          const int dp = __dp4a(w0.w, u.w, __dp4a(w0.z, u.z, __dp4a(w0.y, u.y, __dp4a(w0.x, u.x, 0))));
+          acc[t] = fmaf(dw * ex, (float)dp, acc[t]);
+        }
+      }
+    }
+  }
+  #pragma unroll
+  for (u32 t = 0u; t < TCAP; t++) {
+    if (t < T) {
+      #pragma unroll
+      for (u32 m = 16; m > 0; m >>= 1) acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], m);
+    }
+  }
+  if (l == 0u) {
+    #pragma unroll
+    for (u32 t = 0u; t < TCAP; t++) {
+      if (t < T) y[(u64)t * mn + ri] = acc[t];
+    }
+  }
+}
+
+#define TGT_K(nm, FM, SP, TC, LB) \
+extern "C" __global__ void __launch_bounds__(128, LB) nm( \
+  const u8* __restrict__ W, u32 rb, u32 c, u32 T, const signed char* __restrict__ qx, \
+  const float2* __restrict__ xd, float* __restrict__ y, u32 n, u32 ys, const float* __restrict__ x1) { \
+  tgemv_t_impl<FM, SP, TC>(W, rb, c, T, qx, xd, y, n, ys, x1); }
+
+TGT_K(llb_tgemv_t4_q8,  1, 0, 4, 6)
+TGT_K(llb_tgemv_t4_q4k, 3, 0, 4, 6)
+TGT_K(llb_tgemv_t4_q6k, 4, 0, 4, 6)
+TGT_K(llb_tgemv_t4_q5k, 9, 0, 4, 6)
+TGT_K(llb_tgemv_tw4_q8,  1, 1, 4, 6)
+TGT_K(llb_tgemv_tw4_q4k, 3, 1, 4, 6)
+TGT_K(llb_tgemv_tw4_q6k, 4, 1, 4, 6)
+TGT_K(llb_tgemv_tw4_q5k, 9, 1, 4, 6)
+
+TGT_K(llb_tgemv_t8_q8,  1, 0, 8, 4)
+TGT_K(llb_tgemv_t8_q4k, 3, 0, 8, 4)
+TGT_K(llb_tgemv_t8_q6k, 4, 0, 8, 4)
+TGT_K(llb_tgemv_t8_q5k, 9, 0, 8, 4)
+TGT_K(llb_tgemv_tw8_q8,  1, 1, 8, 4)
+TGT_K(llb_tgemv_tw8_q4k, 3, 1, 8, 4)
+TGT_K(llb_tgemv_tw8_q6k, 4, 1, 8, 4)
+TGT_K(llb_tgemv_tw8_q5k, 9, 1, 8, 4)
+#undef TGT_K
+
+extern "C" __global__ void __launch_bounds__(256, 3) llb_tgemv_gu_silu_t4_q4k(
+  const u8* __restrict__ Wg, const u8* __restrict__ Wu, u32 rbg, u32 rbu, u32 c, u32 T,
+  const signed char* __restrict__ qx, const float2* __restrict__ xd,
+  signed char* __restrict__ qx_out, float2* __restrict__ xd_out, u32 f) {
+  tgemv_gu_silu_t_q4k_impl<4>(Wg, Wu, rbg, rbu, c, T, qx, xd, qx_out, xd_out, f);
+}
+extern "C" __global__ void __launch_bounds__(256, 2) llb_tgemv_gu_silu_t8_q4k(
+  const u8* __restrict__ Wg, const u8* __restrict__ Wu, u32 rbg, u32 rbu, u32 c, u32 T,
+  const signed char* __restrict__ qx, const float2* __restrict__ xd,
+  signed char* __restrict__ qx_out, float2* __restrict__ xd_out, u32 f) {
+  tgemv_gu_silu_t_q4k_impl<8>(Wg, Wu, rbg, rbu, c, T, qx, xd, qx_out, xd_out, f);
+}
+extern "C" __global__ void __launch_bounds__(128, 6) llb_tgemv_cat4_t4(
+  TurboCat4 cc, u32 c, u32 T, const signed char* __restrict__ qx, const float2* __restrict__ xd) {
+  tgemv_cat4_t_impl<4>(cc, c, T, qx, xd);
+}
+extern "C" __global__ void __launch_bounds__(128, 4) llb_tgemv_cat4_t8(
+  TurboCat4 cc, u32 c, u32 T, const signed char* __restrict__ qx, const float2* __restrict__ xd) {
+  tgemv_cat4_t_impl<8>(cc, c, T, qx, xd);
+}
+
+
 
 
 

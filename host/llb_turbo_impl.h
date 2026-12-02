@@ -9,6 +9,8 @@
 #ifndef LLB_TURBO_IMPL_H
 #define LLB_TURBO_IMPL_H
 
+#ifndef LLB_TURBO_CAT4_T
+#define LLB_TURBO_CAT4_T
 typedef struct {
   u64 W[4];
   u64 y[4];
@@ -16,13 +18,13 @@ typedef struct {
   u32 fm[4];
   u32 end[4];
 } TurboCat4;
+#endif
 
 static CUfunction gpu_tstep_inc, gpu_trms_q8, gpu_tgemv_cat4, gpu_tgemv_gu_silu_q8, gpu_tgemv_gu_silu_q8_q4k;
 static CUfunction gpu_tgemv_1_fn[4], gpu_tgemv_1w_fn[4];  // 0=Q8_0, 1=Q4_K, 2=Q6_K, 3=Q5_K
-static CUfunction gpu_tmidconv_l2, gpu_tgdl, gpu_tgrn_q8, gpu_tqkr_slot, gpu_tfd_comb_og_q8;
+static CUfunction gpu_tmidconv_l2, gpu_turbo_gdl, gpu_tgrn_q8, gpu_tqkr_slot, gpu_tfd_comb_og_q8;
 static CUfunction gpu_tfd_f16[3], gpu_tfd_q8[3];  // 0=g4, 1=g6, 2=g8
 static llb_dptr gpu_dev_step;
-static u32* turbo_dev_step_pin;
 static bool turbo_loaded;
 static int turbo_env = -1;
 static int turbo_dev_graph_env = -1;
@@ -96,7 +98,7 @@ static void turbo_load_kernels(void) {
     || cuModuleGetFunction(&gpu_tgemv_gu_silu_q8_q4k, gpu_lib, "llb_tgemv_gu_silu_q8_q4k") != CUDA_SUCCESS
     || cuModuleGetFunction(&gpu_tgemv_gu_silu_q8, gpu_lib, "llb_tgemv_gu_silu_q8") != CUDA_SUCCESS
     || cuModuleGetFunction(&gpu_tmidconv_l2, gpu_lib, "llb_tmidconv_l2") != CUDA_SUCCESS
-    || cuModuleGetFunction(&gpu_tgdl, gpu_lib, "llb_tgdl") != CUDA_SUCCESS
+    || cuModuleGetFunction(&gpu_turbo_gdl, gpu_lib, "llb_tgdl") != CUDA_SUCCESS
     || cuModuleGetFunction(&gpu_tgrn_q8, gpu_lib, "llb_tgrn_q8") != CUDA_SUCCESS
     || cuModuleGetFunction(&gpu_tqkr_slot, gpu_lib, "llb_tqkr_slot") != CUDA_SUCCESS
     || cuModuleGetFunction(&gpu_tfd_comb_og_q8, gpu_lib, "llb_tfd_comb_og_q8") != CUDA_SUCCESS
@@ -109,7 +111,7 @@ static void turbo_load_kernels(void) {
     err_fail("turbo: cannot load Eureka v2 Turbo CUDA kernels");
   }
   gpu_dev_step = llb_alloc_zero(64);
-  if (!gpu_dev_step || cuMemHostAlloc((void**)&turbo_dev_step_pin, 16, 0) != CUDA_SUCCESS) {
+  if (!gpu_dev_step) {
     err_fail("turbo: cannot alloc dev_step");
   }
   turbo_loaded = true;
@@ -353,7 +355,7 @@ static void turbo_pass_emit(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u3
       u64 sap = base + p[9], dtp = base + p[10], cw = base + p[11], sn = base + p[12], so = base + p[13];
       if (!LLB_LAUNCH(gpu_tmidconv_l2, g_midconv, 1, 128, &bpre, &apre, &dtp, &sap, &beta, &dec, &lvh,
           &cw, &ring, &r_cur, &dev_sp, &qt, &kt, &vn, &inv_sq, &lkh, &rep, &cv)
-        || !LLB_LAUNCH(gpu_tgdl, lvh, gdy, 128, &S, &qt, &kt, &vn, &dec, &beta, &gout, &lvh)
+        || !LLB_LAUNCH(gpu_turbo_gdl, lvh, gdy, 128, &S, &qt, &kt, &vn, &dec, &beta, &gout, &lvh)
         || !LLB_LAUNCH(gpu_tgrn_q8, lvh, 1, 128, &gout, &sn, &zz, &qxb, &xdb_lv, &lvh)
         || !turbo_launch_gemv1(fm[13], so, lv, qxb, xdb_lv, x1, d, cur)) {
         err_fail("turbo: gdn body/out failed");

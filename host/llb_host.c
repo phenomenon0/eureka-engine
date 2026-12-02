@@ -901,6 +901,7 @@ static void llb_img_seen_row(u32 pos, llb_dptr x, u32 d);
 #include "llb_vision_impl.h"
 #include "llb_batch_impl.h"
 #include "llb_turbo_impl.h"
+#include "llb_draft_impl.h"
 
 // tools/payload-anyshape.patch: a device scratch buffer at least n bytes (zeroed when grown:
 // the GEMV bodies read x's pad tail to the next power of two, so every pad must be finite)
@@ -994,11 +995,12 @@ static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
   llb_scratch(&gpu_atts, &hatts, atts_bytes, "gpu_atts");
   union { u32 u; float f; } ep = { cf[0] }, rb = { cf[1] };
   static const char* kv_nm[3] = { "f32", "f16", "q8" };
-  fprintf(stderr, "shape d_model %u d_ff %u heads %u kv %u layers %u lin %u/%u sd %u eps %g rope %g/%u kv_cap %u (dT %u) kv=%s(%zuB) yarn=%.2f(ms=%.4f) mode=%s turbo=%s%s\n",
+  fprintf(stderr, "shape d_model %u d_ff %u heads %u kv %u layers %u lin %u/%u sd %u eps %g rope %g/%u kv_cap %u (dT %u) kv=%s(%zuB) yarn=%.2f(ms=%.4f) mode=%s turbo=%s spec=%d%s\n",
     sh.d, sh.f, sh.nh, sh.nkv, nl, sh.lkh, sh.lvh, sh.sd, (double)ep.f, (double)rb.f, cf[2], cf[3], dT,
     kv_nm[llb_kv_type], llb_kv_row_bytes(kv), (double)yfac, (double)ymscale,
     llb_exact_mode() ? "exact" : "fast",
     llb_turbo_enabled() ? "on" : "off",
+    sa_max_k(),
     llb_dense_ready(sh, nl) ? "" : " [moe]");
 }
 
@@ -1090,7 +1092,8 @@ static void llb_pass_run(volatile WarpOp* o, u64 yp, u32 grid) {
   if (spec_k >= 0 && !spec_mtp && (!llb_legacy(sh, dT, s + k) || llb_kv_type != 0 || llb_q4dp != 127)) {
     // Route generic shapes / mixed quants / FP16/Q8 KV cleanly to universal LLB_SPEC_AUTO engine!
     if (sa_shape_ok(sh, s + k, o->bb, o->bg)) {
-      sa_k = spec_k > 6 ? 6 : (spec_k < 1 ? 0 : spec_k);
+      sa_k = spec_k > 7 ? 7 : (spec_k < 1 ? 0 : spec_k);
+      sa_cur_k = sa_k > 5 ? 5u : (u32)sa_k;
       spec_k = -1;
     } else {
       err_fail("LLB_SPEC: unsupported model shape or quant format");
@@ -1113,6 +1116,9 @@ static void llb_pass_run(volatile WarpOp* o, u64 yp, u32 grid) {
   u32 cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd;
   if (pos == 0 && s == 0) {
     llb_dump_k += 1;
+    if (draft_enabled() && sa_shape_ok(sh, o->d, o->bb, o->bg)) {
+      draft_init(o->gm, pass_cap);
+    }
   }
   u64 cur = o->x;
   bool fold = o->w != 0;
@@ -1385,32 +1391,102 @@ static void gen_run(volatile WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u
   }
   struct timespec t0;
   clock_gettime(CLOCK_MONOTONIC, &t0);
-  if (sa_can_run(sh, o->d, o->bb, o->bg) && (!smp_on() || smp_gpu_temp_ok())) {
-    if (smp_gpu_temp_ok()) smp_gpu_init();
+  if ((sa_can_run(sh, o->d, o->bb, o->bg) || (draft_enabled() && sa_shape_ok(sh, o->d, o->bb, o->bg)))
+      && (!smp_on() || smp_gpu_temp_ok())) {
+    bool smp_gpu = smp_gpu_temp_ok();
+    if (smp_gpu) smp_gpu_init();
+    bool turbo_ok = llb_turbo_can_run(sh, op.d, op.bg);
+    bool use_draft = draft_init(op.gm, pass_cap);
     u32 rbe = LLB_FM_RB(op.bb, sh.d);
     u32 cur_tok = (u32)((op.w - op.r) / rbe);
     u32 q = 0;
+    bool pipe_on = false;   // true when step q is ALREADY queued on GPU in slot (q & 1)
+    bool dev_g = false;     // true when gpu_dev_step is live for zero-update Turbo graph replay
+
+    // Queue one T=1 step at position (pos + idx) into slot (idx & 1).
+    // When dev == true and dev_g is ready, runs zero-update Turbo CUDA Graph!
+    #define SA_QUEUE_T1(idx, is_dev, tok_id) do { \
+      u32 _idx = (idx); bool _dev = (is_dev); \
+      if (_idx > 0) step_us(pos + _idx); \
+      if (_dev && !dev_g && turbo_ok && cnt - _idx >= 2) { \
+        u32 _r0 = 0; \
+        if (turbo_dev_graph_ready(sh, op.d, pos + _idx, cnt - _idx, &_r0)) { \
+          turbo_load_kernels(); \
+          if (cuMemsetD32Async(gpu_dev_step, pos + _idx, 1, NULL) != CUDA_SUCCESS \
+            || cuMemsetD32Async(gpu_dev_step + 4u, _r0, 1, NULL) != CUDA_SUCCESS) \
+            err_fail("turbo: dev_step set failed"); \
+          dev_g = true; \
+        } \
+      } \
+      if (_dev && dev_g) { \
+        turbo_dev_graph_launch(&op, gy, grid, sh, dT, pos + _idx, smp_gpu); \
+        for (u32 _li = 0; _li < op.d; _li += 1) { \
+          pass_pos[_li] = pos + _idx; \
+          if (!llb_full(_li)) pass_r[_li] += 1u; \
+        } \
+      } else { \
+        if (!_dev) op.w = op.r + (u64)(tok_id) * rbe; \
+        llb_gforce = 1; \
+        pass_fold(&op, gy, grid, sh, dT, pos + _idx, _dev); \
+        llb_gforce = 0; \
+      } \
+      if (cuMemcpyDtoHAsync(tp + 4 * (_idx & 1), gy, 16, NULL) != CUDA_SUCCESS \
+        || cuEventRecord(ev[_idx & 1], NULL) != CUDA_SUCCESS) \
+        err_fail("decode run: cannot queue the pick's copy"); \
+      sa_t1_steps += 1; \
+    } while (0)
+
     while (q < cnt) {
-      u32 tin[SA_MAXT];
-      tin[0] = cur_tok;
-      u32 rem = cnt - q;
-      u32 max_k = (u32)sa_max_k();
-      if (rem <= 1) max_k = 0;
-      else if (max_k > rem - 1) max_k = rem - 1;
-      u32 dk = sa_draft(pos + q, cur_tok, tin, max_k, pass_cap);
       float yrows[SA_MAXT * 4];
       u32 n_acc = 1;
-      if (dk >= 2) {
-        n_acc = sa_verify_and_commit(&op, sh, dT, pos + q, 1 + dk, tin, yrows);
+      u32 rem = cnt - q;
+      u32 max_k = (u32)sa_max_k();
+      if (use_draft && dr_max_k > max_k) max_k = dr_max_k;
+      if (rem <= 1) max_k = 0;
+      else if (max_k > rem - 1) max_k = rem - 1;
+      bool can_spec = (q > 0) && !(pfx_on == 1 && pos + q <= pfx_n)
+        && !(cowrie_save_K >= pos + q && cowrie_save_K <= pos + q + max_k);
+
+      if (!pipe_on) {
+        u32 tin[SA_MAXT];
+        tin[0] = cur_tok;
+        u32 dk = (can_spec && sa_max_k() > 0) ? sa_draft(pos + q, cur_tok, tin, max_k, pass_cap) : 0u;
+        bool used_draft = false;
+        if (dk < 2u && can_spec && use_draft) {
+          dk = draft_sync_and_propose(pos + q, cur_tok, tin, max_k, pass_cap);
+          used_draft = (dk >= 2u);
+        }
+        if (dk >= 2u) {
+          dev_g = false;
+          n_acc = sa_verify_and_commit(&op, sh, dT, pos + q, 1u + dk, tin, yrows);
+          if (used_draft) {
+            draft_commit(pos + q, dk, n_acc, tin[dk]);
+          }
+        } else {
+          SA_QUEUE_T1(q, false, cur_tok);
+          if (q + 1 < cnt && !use_draft) {
+            SA_QUEUE_T1(q + 1, true, 0u);
+            pipe_on = true;
+          }
+          if (cuEventSynchronize(ev[q & 1]) != CUDA_SUCCESS) err_fail("device fault");
+          memcpy(yrows, tp + 4 * (q & 1), 16);
+        }
       } else {
-        if (q > 0) step_us(pos + q);
-        op.w = op.r + (u64)cur_tok * rbe;
-        llb_gforce = 1;
-        pass_fold(&op, gy, grid, sh, dT, pos + q, false);
-        llb_gforce = 0;
-        if (!llb_read(yrows, gy, 16)) err_fail("LLB_SPEC_AUTO: read step failed");
-        sa_t1_steps += 1;
+        // Step q is ALREADY in flight on GPU! Check if an N-gram match is active before overlapping q + 1.
+        bool keep_pipe = (q + 1 < cnt) && !use_draft;
+        if (keep_pipe && can_spec && sa_draft_peek(pos + q, cur_tok, max_k, pass_cap) >= 2u) {
+          keep_pipe = false;
+        }
+        if (keep_pipe) {
+          SA_QUEUE_T1(q + 1, true, 0u);
+        } else {
+          pipe_on = false;
+          dev_g = false;
+        }
+        if (cuEventSynchronize(ev[q & 1]) != CUDA_SUCCESS) err_fail("device fault");
+        memcpy(yrows, tp + 4 * (q & 1), 16);
       }
+
       for (u32 r = 0; r < n_acc && q < cnt; r++, q++) {
         const float* tr = yrows + (size_t)r * 4;
         union { float f; u32 u; } v = { tr[0] }, w = { tr[2] };
@@ -1459,6 +1535,7 @@ static void gen_run(volatile WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u
         sa_hist_note(pos + q + 1, cur_tok);
       }
     }
+    #undef SA_QUEUE_T1
     return;
   }
   if (smp_on() && !smp_gpu_temp_ok()) {
@@ -1536,12 +1613,9 @@ static void gen_run(volatile WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u
         u32 r0 = 0;
         if (turbo_dev_graph_ready(sh, op.d, pos + s, cnt - s, &r0)) {
           turbo_load_kernels();
-          turbo_dev_step_pin[0] = pos + s;
-          turbo_dev_step_pin[1] = r0;
-          turbo_dev_step_pin[2] = dT;
-          turbo_dev_step_pin[3] = pass_cap;
-          if (cuMemcpyHtoDAsync(gpu_dev_step, turbo_dev_step_pin, 16, NULL) != CUDA_SUCCESS) {
-            err_fail("turbo: dev_step H2D failed");
+          if (cuMemsetD32Async(gpu_dev_step, pos + s, 1, NULL) != CUDA_SUCCESS
+            || cuMemsetD32Async(gpu_dev_step + 4u, r0, 1, NULL) != CUDA_SUCCESS) {
+            err_fail("turbo: dev_step set failed");
           }
           dev_g_active = true;
         }
