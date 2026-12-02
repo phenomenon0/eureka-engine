@@ -947,15 +947,14 @@ static void free_qwen3_resident(fx_qwen3_resident_t *q) {
 
 static int try_load_qwen3_resident(ec_flux2_t *fx) {
   if (fx->qwen_res.loaded) return 1;
+  if (fx->dit.loaded && fx->dit.exact_mode) return 0;
   size_t free_b = 0, tot_b = 0;
   if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess) return 0;
-  // Require generous VRAM headroom (13 GB when DiT is already resident, 20 GB when DiT not yet loaded)
-  // so 5.4 GB Qwen3-4B resident weights NEVER starve FLUX.2 DiT (~2 GB workspace) or VAE (~1.8 GB) on 24 GB GPUs!
+  // Keep 5.4 GB exact BF16 Qwen3-4B resident alongside 4.0 GB fast DiT + arenas on 24 GB GPUs (~85ms new-prompt TE!)
 #ifdef EC_BACKEND_METAL
-  // On Apple Silicon Unified Memory, Qwen3-4B BF16 weights bind zero-copy directly from safetensors mmap (~1.1 MB F32 norms only)
   size_t need_b = 256ULL * 1024ULL * 1024ULL;
 #else
-  size_t need_b = fx->dit.loaded ? (13ULL * 1024ULL * 1024ULL * 1024ULL) : (20ULL * 1024ULL * 1024ULL * 1024ULL);
+  size_t need_b = fx->dit.loaded ? (7200ULL << 20) : (13000ULL << 20);
 #endif
   if (free_b < need_b) return 0;
   cudaStream_t s = fx->stream;
@@ -1233,6 +1232,7 @@ static int ensure_dit_loaded_ex(
 
   invalidate_dit_graphs(fx);
   free_dit_resident(&fx->dit);
+  if (want_exact) free_qwen3_resident(&fx->qwen_res);
 
   ec_safetensors_t st;
   if (ec_st_open(&st, ckpt_path, err, err_cap) != 0) return -1;
@@ -1594,12 +1594,12 @@ static int run_flux2_dit(
   cudaStream_t s = fx->stream;
   const fx_dit_resident_t *d = &fx->dit;
 
-  // Pre-evict resident Qwen3-4B (5.4 GB) or VAE cache if VRAM is below 3.8 GB so ~2.0 GB DiT workspaces never OOM!
+  // Pre-evict resident Qwen3-4B (5.4 GB) or VAE cache only if VRAM is below 2.4 GB (leaves 1.9+ GB headroom on 24 GB GPUs!)
   {
     size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < 3800ULL * 1024ULL * 1024ULL) {
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < (2400ULL << 20)) {
       free_qwen3_resident(&fx->qwen_res);
-      if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < 2800ULL * 1024ULL * 1024ULL) {
+      if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < (2000ULL << 20)) {
         free_vae_cache(&fx->vae_cache);
       }
     }
@@ -2052,13 +2052,13 @@ static int run_flux2_dit(
   cudaStreamSynchronize(s);
   if (cancelled) return -2;
 
-  // Keep DiT arena + CUDA Graphs hot across batches unless VRAM headroom drops below 2.0 GB!
+  // Keep DiT arena + CUDA Graphs + resident Qwen3 hot across batches unless VRAM headroom drops below 1.2 GB!
   if (fx->dit_arena && fx->dit_arena_cap > (512ULL << 20)) {
     size_t free_b = 0, tot_b = 0;
-    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < (2400ULL << 20) && fx->qwen_res.loaded) {
+    if (cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess && free_b < (1400ULL << 20) && fx->qwen_res.loaded) {
       free_qwen3_resident(&fx->qwen_res);
     }
-    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < (2000ULL << 20)) {
+    if (cudaMemGetInfo(&free_b, &tot_b) != cudaSuccess || free_b < (1200ULL << 20)) {
       invalidate_dit_graphs(fx);
       cudaFree(fx->dit_arena);
       fx->dit_arena = NULL;

@@ -777,7 +777,12 @@ static int run_ltx_connector_8l(
     k_ltx_qk_norm_rope_pack<<<S, 256, 0, eng->stream>>>(q_f, qnw, cos_d, sin_d, qp_b, S, S_pad, H, D, 1e-6f);
     k_ltx_qk_norm_rope_pack<<<S, 256, 0, eng->stream>>>(k_f, knw, cos_d, sin_d, kp_b, S, S_pad, H, D, 1e-6f);
     k_ltx_v_pack<<<((size_t)H * S_pad * D + 255) / 256, 256, 0, eng->stream>>>(v_f, vp_b, S, S_pad, H, D);
-    ec_ops_fa2_bf16(qp_b, kp_b, vp_b, tmp_f, NULL, S, S, S_pad, S_pad, H, H, D, scale, 0, eng->stream);
+    int use_sage = !(getenv("EC_FA2_EXACT") && atoi(getenv("EC_FA2_EXACT")) != 0);
+    if (use_sage && D == 128 && S >= 128) {
+      ec_ops_sage_attn_bf16(qp_b, kp_b, vp_b, NULL, NULL, NULL, NULL, NULL, tmp_f, NULL, S, S, S_pad, S_pad, H, H, D, scale, 0, eng->stream);
+    } else {
+      ec_ops_fa2_bf16(qp_b, kp_b, vp_b, tmp_f, NULL, S, S, S_pad, S_pad, H, H, D, scale, 0, eng->stream);
+    }
     k_ltx_apply_head_gate_bf16<<<((size_t)S * dim + 255) / 256, 256, 0, eng->stream>>>(tmp_f, g_f, ob_b, S, H, D);
     ltx_run_lin(eng, &eng->main_st, &lo, ob_b, tmp_f, NULL, S);
     k_f32_add_inplace<<<((size_t)S * dim + 255) / 256, 256, 0, eng->stream>>>(x_d, tmp_f, (size_t)S * dim);
@@ -1179,7 +1184,12 @@ static void ltx_run_attention(
   k_ltx_qk_norm_rope_pack<<<Lkv_pad, 256, 0, eng->stream>>>(ws->k_f, kn_w, k_cos, k_sin, ws->kp_b, Lkv, Lkv_pad, H, D, 1e-6f);
   k_ltx_v_pack<<<((size_t)H * Lkv_pad * D + 255) / 256, 256, 0, eng->stream>>>(ws->v_f, ws->vp_b, Lkv, Lkv_pad, H, D);
 
-  ec_ops_fa2_bf16(ws->qp_b, ws->kp_b, ws->vp_b, ws->ao_f, NULL, Lq, Lkv, Lq_pad, Lkv_pad, H, H, D, scale, 0, eng->stream);
+  int use_sage = !(getenv("EC_FA2_EXACT") && atoi(getenv("EC_FA2_EXACT")) != 0);
+  if (use_sage && D == 128 && Lkv >= 128) {
+    ec_ops_sage_attn_bf16(ws->qp_b, ws->kp_b, ws->vp_b, NULL, NULL, NULL, NULL, NULL, ws->ao_f, NULL, Lq, Lkv, Lq_pad, Lkv_pad, H, H, D, scale, 0, eng->stream);
+  } else {
+    ec_ops_fa2_bf16(ws->qp_b, ws->kp_b, ws->vp_b, ws->ao_f, NULL, Lq, Lkv, Lq_pad, Lkv_pad, H, H, D, scale, 0, eng->stream);
+  }
   k_ltx_apply_head_gate_bf16<<<((size_t)Lq * inner + 255) / 256, 256, 0, eng->stream>>>(ws->ao_f, ws->g_f, ws->ao_b, Lq, H, D);
   ltx_run_lin(eng, &eng->main_st, lo, ws->ao_b, out_f32, NULL, Lq);
 }
