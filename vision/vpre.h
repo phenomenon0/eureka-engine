@@ -32,3 +32,5 @@ void vpre_normalize(const VPreCfg *c, const VImg *img, float *planar);   // [3][
 void vpre_im2col(const VPreCfg *c, const float *planar, int nx, int ny, float *rows);
 // the whole host path: decode -> target -> resize -> normalize. *planar malloc'd, *nx/*ny set.
 int vpre_image(const VPreCfg *c, const char *path, float **planar, int *nx, int *ny, char *err);
+// fast host path for GPU towers: decode -> target -> resize only (u8 RGB, 12x smaller H2D; GPU normalizes via LUT).
+int vpre_image_rgb(const VPreCfg *c, const char *path, VImg *resized, char *err);

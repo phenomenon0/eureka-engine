@@ -1,14 +1,17 @@
 #!/usr/bin/env bash
 # Linux desktop engine build: eureka-engine -> EUREKA_LINUX_ENGINE contract dir (scratch builds only).
 #   SRC  engine clone (default: repo root of this script)
-#   APP  bend-app tree (serve.c with Linux CUDA tower + SIGUSR1 cancel), read-only; copied to OUT
-#   OUT  build scratch (default /tmp/lp-out)
+#   OUT  build scratch (default /tmp/lp-out; never builds inside $SRC)
 #   DEST contract dir (default /tmp/eureka-linux-engine)
 set -euo pipefail
 SRC=${SRC:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
-APP=${APP:-/home/omen/worktrees/eureka-linux-parity}
 OUT=${OUT:-/tmp/lp-out}
 DEST=${DEST:-/tmp/eureka-linux-engine}
+ARCH=$(uname -m)
+
+case "$OUT" in
+  "$SRC"|"$SRC"/*) echo "error: OUT ($OUT) must be a scratch directory outside SRC ($SRC)" >&2; exit 1 ;;
+esac
 
 # Auto-discover clang >= 19 (needed for #embed in Bend-emitted C)
 if [ -z "${CC:-}" ]; then
@@ -21,27 +24,55 @@ if [ -z "${CC:-}" ]; then
   : "${CC:?clang >= 19 is required (set CC=/path/to/clang-19)}"
 fi
 
-CUDA=${CUDA_HOME:-/usr/local/cuda}
+# Auto-discover CUDA toolkit across Fedora (/usr/local/cuda) and Debian/Ubuntu (/usr/lib/cuda, /usr)
+CUDA=""
+for cand in "${CUDA_HOME:-}" /usr/local/cuda /usr/lib/cuda /usr; do
+  if [ -n "$cand" ] && [ -x "$cand/bin/nvcc" ]; then CUDA="$cand"; break; fi
+done
+: "${CUDA:?nvcc not found (install CUDA toolkit or set CUDA_HOME)}"
 export PATH=$HOME/.bun/bin:$CUDA/bin:$PATH CC CUDA_HOME=$CUDA
 mkdir -p "$OUT/libshim"
 
-# Auto-discover libopenblas.so.0 across Fedora (/usr/lib64) and Debian/Ubuntu (/usr/lib/x86_64-linux-gnu, aarch64)
+# Auto-discover libopenblas.so.0 across Fedora (/usr/lib64) and Debian/Ubuntu multiarch (/usr/lib/<arch>-linux-gnu)
 OPENBLAS_SO=""
-for p in /usr/lib64/libopenblas.so.0 /usr/lib/x86_64-linux-gnu/libopenblas.so.0 /usr/lib/aarch64-linux-gnu/libopenblas.so.0 /usr/lib/libopenblas.so.0; do
+for p in \
+  "/usr/lib64/libopenblas.so.0" \
+  "/usr/lib/${ARCH}-linux-gnu/libopenblas.so.0" \
+  "/usr/lib/${ARCH}-linux-gnu/openblas-pthread/libopenblas.so.0" \
+  "/usr/lib/${ARCH}-linux-gnu/openblas-openmp/libopenblas.so.0" \
+  "/usr/lib/x86_64-linux-gnu/libopenblas.so.0" \
+  "/usr/lib/aarch64-linux-gnu/libopenblas.so.0" \
+  "/usr/lib/libopenblas.so.0"; do
   if [ -e "$p" ]; then OPENBLAS_SO="$p"; break; fi
 done
-[ -n "$OPENBLAS_SO" ] || { echo "error: libopenblas.so.0 not found (install openblas / libopenblas0)" >&2; exit 1; }
+if [ -z "$OPENBLAS_SO" ] && command -v ldconfig >/dev/null 2>&1; then
+  OPENBLAS_SO=$(ldconfig -p 2>/dev/null | awk '/libopenblas\.so\.0 / { print $NF; exit }' || true)
+fi
+[ -n "$OPENBLAS_SO" ] && [ -e "$OPENBLAS_SO" ] || {
+  echo "error: libopenblas.so.0 not found (install openblas / libopenblas0)" >&2
+  exit 1
+}
 ln -sf "$OPENBLAS_SO" "$OUT/libshim/libopenblas.so"
 export LIBRARY_PATH=$OUT/libshim${LIBRARY_PATH:+:$LIBRARY_PATH}
 
 step() { echo; echo "=== $* ($(date +%T))"; }
 
-step "1. engine_gpu: build.sh (pinned bend 240ecef4, patch stack, emit, linuxcuda.py, remap_cc)"
+step "1. engine_gpu: build.sh (pinned bend, patch stack, emit, linuxcuda.py, remap_cc)"
 if [ "${SKIP_GPU:-0}" != 1 ]; then
   LLB_BEND=$SRC LLB_OUT=$OUT/gpu bash "$SRC/build.sh"
+else
+  mkdir -p "$OUT/gpu/obj"
+  for f in sys1dual/dual.c metrics/metrics.c metrics/tokstream.c glue/glue_out.c clef3/head.c clef3/weights.c clef3/spans.c clef3/json.c qwen35_tokenizer.c; do
+    "$CC" -include "$SRC/tools/pkg2/glibc234.h" -D_POSIX_C_SOURCE=200809L -std=c11 -O2 -ffp-contract=off \
+      -Wall -Wextra -Wno-unused-function -I"$SRC/host" -c "$SRC/tools/$f" -o "$OUT/gpu/obj/$(basename "$f" .c).o"
+  done
 fi
 python3 "$SRC/backends/linux/linuxcuda.py" "$OUT/gpu/llb-engine.c" "$OUT/gpu/llb-engine.linux.c"
-(cd "$OUT/gpu" && LLB_CC_EXTRA="$(echo obj/*.o) -lopenblas" bash "$SRC/tools/remap_cc.sh" llb-engine.linux.c engine_gpu)
+(
+  shopt -s nullglob
+  gpu_objs=("$OUT"/gpu/obj/*.o)
+  cd "$OUT/gpu" && LLB_CC_EXTRA="${gpu_objs[*]} -lopenblas" bash "$SRC/tools/remap_cc.sh" llb-engine.linux.c engine_gpu
+)
 
 step "2. engine_cpu (backends/windows/engine_cpu.c, native POSIX)"
 o=$OUT/cpu/obj; mkdir -p "$o"; objs=()
@@ -57,31 +88,45 @@ step "3. gguf2pack + llb-tok (this engine tree: one pack contract)"
 "$CC" -std=c11 -O2 -Wall -D_GNU_SOURCE -o "$OUT/gguf2pack" "$SRC/tools/gguf2pack.c"
 "$CC" -O2 -o "$OUT/llb-tok" "$SRC/tools/llb/llb-tok.c"
 
-step "4. cudavis-cli (VITC_NO_CUBLAS, cudart static; fatbin sm_80..sm_120 + PTX)"
+step "4. cudavis-cli (VITC_NO_CUBLAS, cudart static; Turing sm_75 + Ampere/Ada/Hopper/Blackwell)"
 v=$OUT/vision; mkdir -p "$v"
 CF=(-std=c11 -D_GNU_SOURCE -O3 -ffp-contract=off -I"$SRC/vision" -I"$SRC/host")
 gcc "${CF[@]}" -w -c "$SRC/vision/vpre.c" -o "$v/vpre.o"
 gcc "${CF[@]}" -w -c "$SRC/vision/vmm.c" -o "$v/vmm.o"
 gcc "${CF[@]}" -w -c "$SRC/vision/cudavis_cli.c" -o "$v/cli.o"
-GENC=(-gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86
-      -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_120,code=[sm_120,compute_120])
+GENC=(-gencode arch=compute_75,code=sm_75
+      -gencode arch=compute_80,code=sm_80
+      -gencode arch=compute_86,code=sm_86
+      -gencode arch=compute_89,code=sm_89
+      -gencode arch=compute_90,code=sm_90)
+if nvcc --help 2>/dev/null | grep -q "compute_120"; then
+  GENC+=(-gencode arch=compute_120,code=sm_120)
+fi
 nvcc -O3 -fmad=false "${GENC[@]}" -std=c++17 -DVITC_NO_CUBLAS -Xcompiler -ffp-contract=off -I"$SRC/vision" -I"$SRC/host" \
   -c "$SRC/vision/vitc.cu" -o "$v/vitc.o"
-nvcc "${GENC[@]}" -cudart static "$v/cli.o" "$v/vitc.o" "$v/vpre.o" "$v/vmm.o" -lm -lpthread -o "$v/cudavis-cli"
+nvcc "${GENC[@]}" -cudart static "$v/cli.o" "$v/vitc.o" "$v/vpre.o" "$v/vmm.o" -lm -lpthread -ldl -lrt -o "$v/cudavis-cli"
 
-step "5. llb-serve (bend-app desktop/engine/metal/src/serve.c, POSIX build, + vpre.o from app vision host)"
-s=$OUT/serve; rm -rf "$s"; mkdir -p "$s"; cp -a "$APP/desktop/engine/metal/src/." "$s/src/"
-VH=$s/vision; mkdir -p "$VH"; cp -R "$APP/engine-src/vision/host" "$APP/engine-src/vision/third_party" "$VH/"
-(cd "$VH" && patch -s --fuzz=0 -p1 < "$APP/desktop/engine/metal/patches/vision-mintok.patch")
-"$CC" -D_GNU_SOURCE -std=c11 -O2 -w -I"$VH/host" -I"$VH/third_party" -c "$VH/host/vpre.c" -o "$s/vpre.o"
-"$CC" -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -pthread -I"$VH/host" "$s/src/serve.c" "$s/src/json.c" "$s/src/speak_route.c" \
-  "$s/src/vendor/tools/sys1dual/serve_structured.c" "$s/src/vendor/host/llb_structured.c" "$s/vpre.o" -lm -o "$s/llb-serve"
+step "5. llb-serve (unified cross-platform tools/sys1dual/serve.c from SRC, zero external APP tree needed)"
+s=$OUT/serve; rm -rf "$s"; mkdir -p "$s"
+"$CC" -D_GNU_SOURCE -std=c11 -O2 -ffp-contract=off -w -I"$SRC/vision" -I"$SRC/vision/third_party" \
+  -c "$SRC/vision/vpre.c" -o "$s/vpre.o"
+"$CC" -D_GNU_SOURCE -DLLB_HAS_SPEAK_ROUTE=1 -DLLB_HAS_VPRE=1 -std=c11 -O2 -Wall -Wextra -Wno-unused-parameter -pthread \
+  -I"$SRC/tools/sys1dual" -I"$SRC/tools/clef3" -I"$SRC/host" -I"$SRC/vision" -I"$SRC/backends/metal/server/src" \
+  "$SRC/tools/sys1dual/serve.c" \
+  "$SRC/tools/sys1dual/serve_structured.c" \
+  "$SRC/host/llb_structured.c" \
+  "$SRC/tools/sys1dual/mm.c" \
+  "$SRC/tools/clef3/json.c" \
+  "$SRC/backends/metal/server/src/speak_route.c" \
+  "$s/vpre.o" -lm -ldl -o "$s/llb-serve"
 
-step "5b. eureka-creative-serve (100% native Eureka Creative Studio CUDA + Vulkan C11 engine)"
+step "5b. eureka-creative-serve (native Eureka Creative Studio CUDA + Vulkan C11 engine, scratch OUT)"
 if [ -x "$SRC/creative/build.sh" ]; then
-  OUT="$OUT/creative" bash "$SRC/creative/build.sh"
+  EC_CC=$(command -v gcc 2>/dev/null || echo "$CC")
+  EC_CXX=$(command -v g++ 2>/dev/null || echo "${CXX:-c++}")
+  CC="$EC_CC" CXX="$EC_CXX" OUT="$OUT/creative" bash "$SRC/creative/build.sh" "$OUT/creative"
   if pkg-config --exists vulkan 2>/dev/null || [ -e /usr/include/vulkan/vulkan.h ]; then
-    EC_BACKEND=vulkan OUT="$OUT/creative-vulkan" bash "$SRC/creative/build.sh"
+    CC="$EC_CC" CXX="$EC_CXX" EC_BACKEND=vulkan OUT="$OUT/creative-vulkan" bash "$SRC/creative/build.sh" "$OUT/creative-vulkan"
   fi
 fi
 
@@ -90,17 +135,62 @@ if [ -f "$SRC/backends/vulkan/build.sh" ] && (pkg-config --exists vulkan 2>/dev/
   SRC="$SRC" OUT="$OUT/vulkan" CC="$CC" bash "$SRC/backends/vulkan/build.sh"
 fi
 
-step "6. stage $DEST/{cuda,vulkan,cpu} (SINGLE-ENGINE PURITY: CUDA + Vulkan + CPU across LLM AND Creative!)"
+step "6. stage $DEST/{cuda,vulkan,cpu} (no host-specific *.gpu blobs; portable NVRTC SONAME staging)"
 rm -rf "$DEST"; mkdir -p "$DEST/cuda" "$DEST/cpu"
 cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$DEST/cuda/"
 cp "$OUT/gpu/engine_gpu" "$DEST/cuda/engine_gpu"
 [ -x "$OUT/creative/eureka-creative-serve" ] && install -m 0755 "$OUT/creative/eureka-creative-serve" "$DEST/cuda/eureka-creative-serve"
-# Auto-discover NVRTC sonames for the installed CUDA major version
-NVRTC_MAIN=$(ls "$CUDA"/lib64/libnvrtc.so.[0-9]* 2>/dev/null | grep -E 'libnvrtc\.so\.[0-9]+$' | head -n1 || true)
-NVRTC_BUILTINS=$(ls "$CUDA"/lib64/libnvrtc-builtins.so.[0-9]*.[0-9]* 2>/dev/null | grep -E 'libnvrtc-builtins\.so\.[0-9]+\.[0-9]+$' | head -n1 || true)
-[ -n "$NVRTC_MAIN" ] && [ -n "$NVRTC_BUILTINS" ] || { echo "error: NVRTC libs not found in $CUDA/lib64" >&2; exit 1; }
-cp -L "$NVRTC_MAIN" "$NVRTC_BUILTINS" "$DEST/cuda/"
+
+find_nvrtc_lib() {
+  local pattern="$1"
+  local d f
+  shopt -s nullglob
+  for d in \
+    "$CUDA/lib64" \
+    "$CUDA/targets/${ARCH}-linux/lib" \
+    "$CUDA/targets/x86_64-linux/lib" \
+    "$CUDA/targets/sbsa-linux/lib" \
+    "$CUDA/lib" \
+    "/usr/lib/${ARCH}-linux-gnu" \
+    "/usr/lib/x86_64-linux-gnu" \
+    "/usr/lib/aarch64-linux-gnu" \
+    "/usr/lib64" \
+    "/usr/lib"; do
+    [ -d "$d" ] || continue
+    for f in "$d"/$pattern; do
+      if [ -e "$f" ] && [[ "$f" != *.a ]] && [[ "$f" != *_static* ]]; then
+        printf '%s\n' "$f"
+        shopt -u nullglob
+        return 0
+      fi
+    done
+  done
+  shopt -u nullglob
+  return 1
+}
+
+stage_soname() {
+  local src_lib="$1" dst_dir="$2" soname=""
+  if command -v readelf >/dev/null 2>&1; then
+    soname=$(readelf -d "$src_lib" 2>/dev/null | sed -n 's/.*Library soname: \[\(.*\)\].*/\1/p' | head -n1 || true)
+  fi
+  [ -n "$soname" ] || soname=$(basename "$src_lib")
+  cp -Lf "$src_lib" "$dst_dir/$soname"
+}
+
+NVRTC_MAIN=$(find_nvrtc_lib 'libnvrtc.so.[0-9]*' || find_nvrtc_lib 'libnvrtc.so*' || true)
+NVRTC_BUILTINS=$(find_nvrtc_lib 'libnvrtc-builtins.so.[0-9]*' || find_nvrtc_lib 'libnvrtc-builtins.so*' || true)
+[ -n "$NVRTC_MAIN" ] && [ -n "$NVRTC_BUILTINS" ] || {
+  echo "error: NVRTC shared libraries (libnvrtc.so / libnvrtc-builtins.so) not found under $CUDA or system multiarch lib dirs" >&2
+  exit 1
+}
+stage_soname "$NVRTC_MAIN" "$DEST/cuda"
+stage_soname "$NVRTC_BUILTINS" "$DEST/cuda"
+
 cp "$v/cudavis-cli" "$DEST/cuda/"
+# Never ship build-host-specific *.gpu blobs into read-only /usr/lib/Eureka; linuxcuda.py caches per-GPU cubins in XDG_CACHE_HOME.
+rm -f "$DEST/cuda/"*.gpu
+
 cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$OUT/cpu/engine_cpu" "$DEST/cpu/"
 if [ -x "$OUT/vulkan/engine_vulkan" ]; then
   mkdir -p "$DEST/vulkan"

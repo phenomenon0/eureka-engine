@@ -18,11 +18,16 @@ int vitc_n_tokens(const VitcW *w, int nx, int ny);
 int vitc_proj_dim(const VitcW *w);
 // planar [3][ny][nx] -> embd [n_tokens][proj_dim]. 0 ok. VitOpt.threads ignored; f16act must be 1.
 int vitc_encode(VitcW *w, const float *planar, int nx, int ny, const VitOpt *o, float *embd, char *err);
+// Fast bit-identical RGB path: uploads u8 RGB (12x less PCIe H2D) via pinned host staging + exact 256-entry LUT on GPU.
+int vitc_encode_rgb(VitcW *w, const uint8_t *rgb, const float mean[3], const float std[3], int nx, int ny,
+                    const VitOpt *o, float *embd, char *err);
 // (CHAIN-2-1-3 Stage 2, opt-in) nimg images in one pass; embd[i] gets image i's rows, BYTE-IDENTICAL to vitc_encode of
 // that image alone (the gate). gemm_seg 1: each GEMM per image at the single encode's shape; 2: those same GEMMs on up
 // to 8 side streams (one cuBLAS handle each); 0: one GEMM over all rows (not exact: cuBLAS picks other kernels).
 int vitc_encode_batch(VitcW *w, int nimg, const float *const *planar, const int *nx, const int *ny, int gemm_seg,
                       float *const *embd, char *err);
+int vitc_encode_rgb_batch(VitcW *w, int nimg, const uint8_t *const *rgb, const float mean[3], const float std[3],
+                          const int *nx, const int *ny, int gemm_seg, float *const *embd, char *err);
 double vitc_gpu_ms(const VitcW *w);  // cudaEvent time of the last encode (H2D planar .. D2H embd)
 size_t vitc_weight_bytes(const VitcW *w);
 size_t vitc_act_bytes(const VitcW *w);

@@ -2,8 +2,10 @@
 // (llama-bend-nullseat-gpucache): render (assemble.py), the cls.output readout (kevhead.c) and the answer.
 // Only the request side lives here; the forward is the engine's exact pass with the hidden hook on (one pass per question).
 #pragma once
+#ifndef LLB_KEVHEAD_EMBEDDED
 #include "clef3/json.h"
 #include "qwen35_tokenizer.h"
+#endif
 #include <stddef.h>
 
 // what the GGUF carries: 1 = Kev head (<arch>.decision.type "kev" + cls.output.{weight,bias}), 0 = none.

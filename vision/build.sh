@@ -1,11 +1,25 @@
 #!/usr/bin/env bash
-# build vision/build/cudavis-cli (FUS-A: the 9B tower, D 72): host C -ffp-contract=off, kernels -fmad=false, sm_86.
-# The loader is this tree's own host/llb_gguf.c (mmproj section, V1); vmm.c includes it.
-set -euo pipefail; cd "$(dirname "$0")"; mkdir -p build
-CF="-std=c11 -D_GNU_SOURCE -O3 -ffp-contract=off -Wall -Wno-unused-function -I. -I../host"
-gcc $CF -c vpre.c -o build/vpre.o -w
-gcc $CF -c vmm.c -o build/vmm.o
-gcc $CF -c cudavis_cli.c -o build/cli.o
-nvcc -O3 -fmad=false -arch=sm_86 -std=c++17 -Xcompiler -ffp-contract=off -I. -I../host -c vitc.cu -o build/vitc.o
-nvcc -arch=sm_86 build/cli.o build/vitc.o build/vpre.o build/vmm.o -lcublas -lm -lpthread -o build/cudavis-cli
-ls -la build/cudavis-cli
+# build $OUT/cudavis-cli (FUS-A: 4B + 9B towers, D 64 / 72): host C -ffp-contract=off, kernels -fmad=false.
+# Supports Turing sm_75 + Ampere sm_80/sm_86 + Ada sm_89; scratch-only output dir by default ($OUT).
+set -euo pipefail
+SRC_DIR="$(cd "$(dirname "$0")" && pwd)"
+OUT="${OUT:-/tmp/cudavis-build}"
+mkdir -p "$OUT"
+CF="-std=c11 -D_GNU_SOURCE -O3 -ffp-contract=off -Wall -Wno-unused-function -I$SRC_DIR -I$SRC_DIR/../host"
+GENCODES=(
+  -gencode arch=compute_75,code=sm_75
+  -gencode arch=compute_80,code=sm_80
+  -gencode arch=compute_86,code=sm_86
+  -gencode arch=compute_89,code=sm_89
+)
+gcc $CF -c "$SRC_DIR/vpre.c" -o "$OUT/vpre.o" -w
+gcc $CF -c "$SRC_DIR/vmm.c" -o "$OUT/vmm.o"
+gcc $CF -c "$SRC_DIR/cudavis_cli.c" -o "$OUT/cli.o"
+if [[ "${NO_CUBLAS:-0}" == "1" ]]; then
+  nvcc -O3 -fmad=false "${GENCODES[@]}" -std=c++17 -DVITC_NO_CUBLAS -Xcompiler -ffp-contract=off -I"$SRC_DIR" -I"$SRC_DIR/../host" -c "$SRC_DIR/vitc.cu" -o "$OUT/vitc.o"
+  nvcc "${GENCODES[@]}" -cudart static "$OUT/cli.o" "$OUT/vitc.o" "$OUT/vpre.o" "$OUT/vmm.o" -lm -lpthread -ldl -lrt -o "$OUT/cudavis-cli"
+else
+  nvcc -O3 -fmad=false "${GENCODES[@]}" -std=c++17 -Xcompiler -ffp-contract=off -I"$SRC_DIR" -I"$SRC_DIR/../host" -c "$SRC_DIR/vitc.cu" -o "$OUT/vitc.o"
+  nvcc "${GENCODES[@]}" "$OUT/cli.o" "$OUT/vitc.o" "$OUT/vpre.o" "$OUT/vmm.o" -lcublas -lm -lpthread -o "$OUT/cudavis-cli"
+fi
+ls -la "$OUT/cudavis-cli"
