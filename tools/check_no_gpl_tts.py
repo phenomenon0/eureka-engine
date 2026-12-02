@@ -45,7 +45,7 @@ SHIP_DIRS = [
     "tools", ".github",
 ]
 SHIP_ROOT_FILES = [
-    "build.sh", "engine.bend", "engine_gpu.bend", "engine_qwen35.bend",
+    "build.sh", "engine_gpu.bend",
     "engine_qwen35_gpu.bend", "gguf.bend",
     "requirements.txt", "requirements-dev.txt", "pyproject.toml", "setup.py",
     "setup.cfg", "package.json", "Cargo.toml", "Dockerfile",

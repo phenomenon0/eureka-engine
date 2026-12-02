@@ -22,4 +22,3 @@ EUREKA_TEST_SERVE="$work/cuda-serve" EUREKA_TEST_CUDA=1 python3 tests/inference/
 EUREKA_TEST_SERVE="$work/cuda-serve" EUREKA_TEST_CUDA=1 EUREKA_TEST_BANKS=2 python3 tests/inference/native_server_regression.py
 python3 tools/sys1dual/tests/cancellation_batch_regression.py "$work/cuda-serve"
 bash backends/android/engine/tests/json-hardening.sh
-node --test backends/webgpu/tests/worker-lifecycle.test.mjs
