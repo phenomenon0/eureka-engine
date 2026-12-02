@@ -486,7 +486,7 @@ static void free_zi_block(zi_block_t *b) {
 }
 
 static void free_zi_dit(zi_dit_res_t *d) {
-  if (!d || !d->loaded) return;
+  if (!d) return;
   cudaFree(d->cap_norm_w); cudaFree(d->cap_lin_w); cudaFree(d->cap_lin_b); cudaFree(d->cap_pad_tok);
   cudaFree(d->x_emb_w); cudaFree(d->x_emb_b); cudaFree(d->x_pad_tok);
   cudaFree(d->t_mlp0_w); cudaFree(d->t_mlp0_b); cudaFree(d->t_mlp2_w); cudaFree(d->t_mlp2_b);
@@ -603,6 +603,12 @@ static int ensure_zi_dit_loaded(ec_zimage_t *zi, const ec_lora_spec_t *loras, in
     free_zi_qwen_res(&zi->qwen_res);
     if (zi->dit_arena) { cudaFree(zi->dit_arena); zi->dit_arena = NULL; zi->dit_arena_cap = 0; }
     free_zi_vae_cache(&zi->vae_cache);
+  } else {
+    size_t fb = 0, tb = 0;
+    if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < (8600ULL << 20)) {
+      if (zi->vae_cache.dec_arena) { cudaFree(zi->vae_cache.dec_arena); zi->vae_cache.dec_arena = NULL; zi->vae_cache.dec_arena_cap = 0; }
+      if (cudaMemGetInfo(&fb, &tb) == cudaSuccess && fb < (8600ULL << 20)) free_zi_qwen_res(&zi->qwen_res);
+    }
   }
 
   const ec_safetensors_t *st = &zi->dit_st;
@@ -725,7 +731,7 @@ static int try_load_zi_qwen_res(ec_zimage_t *zi, int want_exact) {
   if (free_b < need_b) return 0;
   const int E = 2560, Hq = 32, Hkv = 8, D = 128, F = 9728;
   uint16_t *stage = NULL;
-  if (cudaMalloc(&stage, (size_t)F * E * 2) != cudaSuccess) return 0;
+  if (cudaMalloc(&stage, (size_t)F * E * 2) != cudaSuccess) { (void)cudaGetLastError(); return 0; }
   cudaStream_t s = zi->stream;
   zi_qwen3_q8_res_t *q = &zi->qwen_res;
   char k[160];
@@ -748,6 +754,7 @@ static int try_load_zi_qwen_res(ec_zimage_t *zi, int want_exact) {
       q->loaded = 1;
       free_zi_qwen_res(q);
       cudaFree(stage);
+      (void)cudaGetLastError();
       return 0;
     }
   }
@@ -1004,7 +1011,7 @@ static int run_zimage_dit(
   need_arena += align256((size_t)L_cap_pad * DIM * 4);     // cap_ref_d
   need_arena += align256((size_t)N_img_pad * DIM * 4);     // x_tok_d
   need_arena += align256((size_t)N_tot * DIM * 4);         // h_cat
-  need_arena += align256((size_t)L_cap * 2560 * 2);        // cap_in_bf
+  need_arena += align256((size_t)L_cap_pad * 2560 * 2);    // cap_in_bf (padded so dit_graph pointers never shift!)
   need_arena += align256((size_t)N_img * 64 * 2);          // x_in_bf
   need_arena += align256((size_t)N_tot * DIM * 2) * 2;     // xn_bf, ao_bf
   need_arena += align256((size_t)N_tot * FFN * 2);         // mlp_bf
@@ -1028,10 +1035,12 @@ static int run_zimage_dit(
     invalidate_zi_graph(zi);
     if (zi->dit_arena) { cudaFree(zi->dit_arena); zi->dit_arena = NULL; zi->dit_arena_cap = 0; }
     if (cudaMalloc(&zi->dit_arena, need_arena) != cudaSuccess) {
+      (void)cudaGetLastError();
       free_zi_qwen_res(&zi->qwen_res);
       if (cudaMalloc(&zi->dit_arena, need_arena) != cudaSuccess) {
+        (void)cudaGetLastError();
         free_zi_vae_cache(&zi->vae_cache);
-        if (cudaMalloc(&zi->dit_arena, need_arena) != cudaSuccess) return -1;
+        if (cudaMalloc(&zi->dit_arena, need_arena) != cudaSuccess) { (void)cudaGetLastError(); return -1; }
       }
     }
     zi->dit_arena_cap = need_arena;
@@ -1049,7 +1058,7 @@ static int run_zimage_dit(
   float    *cap_ref_d = (float *)carve((size_t)L_cap_pad * DIM * 4);
   float    *x_tok_d   = (float *)carve((size_t)N_img_pad * DIM * 4);
   float    *h_cat     = (float *)carve((size_t)N_tot * DIM * 4);
-  uint16_t *cap_in_bf = (uint16_t *)carve((size_t)L_cap * 2560 * 2);
+  uint16_t *cap_in_bf = (uint16_t *)carve((size_t)L_cap_pad * 2560 * 2);
   uint16_t *x_in_bf   = (uint16_t *)carve((size_t)N_img * 64 * 2);
   uint16_t *xn_bf     = (uint16_t *)carve((size_t)N_tot * DIM * 2);
   uint16_t *ao_bf     = (uint16_t *)carve((size_t)N_tot * DIM * 2);
@@ -1641,6 +1650,14 @@ extern "C" int ec_zimage_generate_rgb(
   int steps = (req->steps >= 4 && req->steps <= 20) ? req->steps : 8;
   float shift = (req->shift >= 1.0f && req->shift <= 8.0f) ? req->shift : 0.0f;
   int want_exact = (req->tier == EC_TIER_EXACT || (getenv("EC_EXACT") && atoi(getenv("EC_EXACT")) != 0)) ? 1 : 0;
+
+  // Evict stale DiT/arena BEFORE Stage 1 when switching exact <-> fast tier so Qwen3-4B / DiT never OOMs!
+  if (zi->dit.loaded && zi->dit.exact_mode != want_exact) {
+    invalidate_zi_graph(zi);
+    free_zi_dit(&zi->dit);
+    if (zi->dit_arena) { cudaFree(zi->dit_arena); zi->dit_arena = NULL; zi->dit_arena_cap = 0; }
+  }
+  if (want_exact && zi->qwen_res.loaded) free_zi_qwen_res(&zi->qwen_res);
 
   // Stage 1: Qwen3-4B Text Encode (8-slot LRU + Cowrie + 3.45 GB resident Q8_G64 fast path!)
   if (cb) cb(0, steps + 2, "zimage_qwen3_encode", cb_ctx);
