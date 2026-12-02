@@ -120,20 +120,35 @@ static void gpu_mkdirs(const char* dir) {
 static const char* gpu_user_cache_path(void) {
   static char out[4096];
   char base[3800];
+  int ok = 0;
   const char* explicit_dir = getenv("BEND_GPU_CACHE_DIR");
   if (explicit_dir != NULL && explicit_dir[0] != 0) {
-    if (snprintf(base, sizeof base, "%s", explicit_dir) >= (int)sizeof base) return NULL;
-  } else {
-    const char* xdg = getenv("XDG_CACHE_HOME");
-    if (xdg != NULL && xdg[0] == '/') {
-      if (snprintf(base, sizeof base, "%s/eureka/nvrtc", xdg) >= (int)sizeof base) return NULL;
-    } else {
-      const char* home = getenv("HOME");
-      if (home == NULL || home[0] != '/') return NULL;
-      if (snprintf(base, sizeof base, "%s/.cache/eureka/nvrtc", home) >= (int)sizeof base) return NULL;
+    if (snprintf(base, sizeof base, "%s", explicit_dir) < (int)sizeof base) {
+      gpu_mkdirs(base);
+      if (access(base, W_OK) == 0) ok = 1;
     }
   }
-  gpu_mkdirs(base);
+  if (!ok) {
+    const char* xdg = getenv("XDG_CACHE_HOME");
+    if (xdg != NULL && xdg[0] == '/' && snprintf(base, sizeof base, "%s/eureka/nvrtc", xdg) < (int)sizeof base) {
+      gpu_mkdirs(base);
+      if (access(base, W_OK) == 0) ok = 1;
+    }
+  }
+  if (!ok) {
+    const char* home = getenv("HOME");
+    if (home != NULL && home[0] == '/' && snprintf(base, sizeof base, "%s/.cache/eureka/nvrtc", home) < (int)sizeof base) {
+      gpu_mkdirs(base);
+      if (access(base, W_OK) == 0) ok = 1;
+    }
+  }
+  if (!ok) {
+    if (snprintf(base, sizeof base, "/tmp/eureka-nvrtc-cache") < (int)sizeof base) {
+      gpu_mkdirs(base);
+      if (access(base, W_OK) == 0) ok = 1;
+    }
+  }
+  if (!ok) return NULL;
   int cc[2] = {0, 0};
   cuDeviceGetAttribute(cc, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, gpu_dev);
   cuDeviceGetAttribute(cc + 1, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, gpu_dev);
@@ -184,6 +199,7 @@ lines[i:i] = [
     '#include "llb_inkling.h"',
 ]
 lines.insert(i + 3, '  for (int ik = 1; ik < argc; ik += 1) { if (strcmp(argv[ik], "--inkling") == 0 || strstr(argv[ik], ".strata") != NULL) return llb_inkling_main(argc, argv); }')
+lines.insert(i + 4, '  { int wa = 1; for (int ia = 1; ia < argc; ia += 1) { if (strcmp(argv[ia], "--exact") == 0) { setenv("LLB_EXACT", "1", 1); } else { argv[wa++] = argv[ia]; } } argc = wa; argv[argc] = NULL; }')
 
 open(dst, "w", encoding="utf-8").write("\n".join(lines))
 print(f"linuxcuda: {src} -> {dst} (LLB_GEN_EOG + SIGUSR1 cancel + SYS1 gen_run + XDG NVRTC cache + 64K io_big + native Inkling)")

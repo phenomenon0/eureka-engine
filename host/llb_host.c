@@ -25,6 +25,26 @@ typedef struct {
 // so the legacy kinds 17 / 18 / 22 run the 9B
 static LlbShape llb_sh = { 4096, 12288, 16, 4, 256, 16, 32, 128 };
 
+// Tolerance Doctrine + Verdict Gates v2:
+//   Default = fast tier (FP16 KV + FlashDecoding, fast prefill + SSMQ8, prefix cache, DP4A decode).
+//   LLB_EXACT=1 (--exact) or any dump oracle (LLB_DUMP / LLB_DUMP_HIDDEN / LLB_PF_DUMP) = bit-exact FP32 oracle.
+static int llb_exact_env = -1;
+static int llb_exact_override = -1;
+void llb_set_exact(int exact) {
+  llb_exact_override = exact ? 1 : 0;
+}
+static bool llb_exact_mode(void) {
+  if (llb_exact_override >= 0) return llb_exact_override != 0;
+  if (llb_exact_env < 0) {
+    const char* e = getenv("LLB_EXACT");
+    llb_exact_env = (e != NULL && atoi(e) == 1)
+      || (getenv("LLB_DUMP") != NULL && getenv("LLB_DUMP")[0] != 0)
+      || (getenv("LLB_DUMP_HIDDEN") != NULL && getenv("LLB_DUMP_HIDDEN")[0] != 0)
+      || (getenv("LLB_PF_DUMP") != NULL && getenv("LLB_PF_DUMP")[0] != 0);
+  }
+  return llb_exact_env != 0;
+}
+
 // tools/payload-anyshape.patch: a full-attention layer is one whose table row holds attn_q
 // (Offs word 14), pass_mail's rule, so any full_attention_interval (was (i + 1) % 4 == 0)
 #define llb_full(i) (gpu_mail->pt[(i)][14] != 0)
@@ -569,11 +589,14 @@ static void pass_kv(u32 i, u32 pos, LlbShape sh) {
   pass_kcap[i] = n;
 }
 
+#include "llb_cowrie.h"
+
 static void pass_layer(u32 i, bool full, u32 pos, u32 dT, LlbShape sh) {
   u32 cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd;
   (void)dT;
   pf_dump(i, full, pos, sh);
   pfx_restore(i, full, pos, sh);  // W1-KVPFX
+  cowrie_restore_layer(i, full, pos, sh);  // Cowrie v1.2 persistent StatePage restore
   if (i >= LLB_MAXL) {
     err_fail("warp pass: more layers than LLB_MAXL");
   }
@@ -609,6 +632,7 @@ static void pass_layer(u32 i, bool full, u32 pos, u32 dT, LlbShape sh) {
   pass_pos[i] = pos;
 
   pfx_take(i, full, pos, sh);  // W1-KVPFX
+  cowrie_save_layer(i, full, pos, sh);  // Cowrie v1.2 persistent StatePage save
 }
 
 #include "llb_sampler_impl.h"
@@ -900,17 +924,24 @@ static u64 llb_p2(u64 n) {
   return p;
 }
 
-// the shapes LLB_SPEC / LLB_MTP / LLB_BATCH were gated on (the 9B and 27B: d_model 4096 /
-// 5120, 4 kv heads, GQA 4 or 6, lvh 2 or 3 lkh, full_attention_interval 4, 2^17 score
-// planes): llb_t_attn4's 1024-float kv stride, the spec embed's rows and the bx_* scratch
-// are sized for them
+// Legacy MTP27 shapes (9B / 27B mode-9 + f32 KV + LLB_MTP drafter pack)
 static bool llb_legacy(LlbShape sh, u32 dT, u32 nl) {
   u32 qa = sh.nh * sh.hd, lv = sh.lvh * sh.sd;
   bool ok = (sh.d == 4096 || sh.d == 5120) && sh.f > 8192 && sh.f <= 17408 && sh.hd == 256 && sh.sd == 128
     && (sh.nh == 4 * sh.nkv || sh.nh == 6 * sh.nkv) && sh.nkv == 4 && sh.lkh * sh.sd == 2048
     && (sh.lvh == 2 * sh.lkh || sh.lvh == 3 * sh.lkh) && qa == lv && dT <= 17 && nl <= 64;
   for (u32 i = 0; ok && i < nl; i += 1) {
-    ok = llb_full(i) == ((i + 1) % 4 == 0) && gpu_mail->pt[i][26] == 0;  // a MoE layer (payload-moeany): not these shapes
+    ok = llb_full(i) == ((i + 1) % 4 == 0) && gpu_mail->pt[i][26] == 0;
+  }
+  return ok;
+}
+
+// Universal dense Qwen3.5 shapes (0.8B, 2B, 4B, 9B, 27B, etc.) — spec / batch / CUDA graphs ALL unlocked!
+static bool llb_dense_ready(LlbShape sh, u32 nl) {
+  bool ok = sh.d % 256 == 0 && sh.f % 256 == 0 && sh.hd == 256 && sh.sd == 128
+    && (sh.lvh * sh.sd) % 256 == 0 && (sh.nh * sh.hd) % 256 == 0 && nl <= LLB_MAXL;
+  for (u32 i = 0; ok && i < nl; i += 1) {
+    ok = gpu_mail->pt[i][26] == 0;
   }
   return ok;
 }
@@ -918,6 +949,7 @@ static bool llb_legacy(LlbShape sh, u32 dT, u32 nl) {
 // the first pass: the config words to the device (llb_cfg: eps, rope base, rope dims), the
 // scratch sized from the shape, one stderr line naming both
 static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
+  cowrie_nl = nl;
   u32 cf[4] = { gpu_mail->cfg[0], gpu_mail->cfg[1], gpu_mail->cfg[2], gpu_mail->cfg[3] };
   CUdeviceptr cp;
   size_t cz;
@@ -954,10 +986,11 @@ static void llb_pass_init(LlbShape sh, u32 dT, u32 nl) {
   llb_scratch(&gpu_atts, &hatts, atts_bytes, "gpu_atts");
   union { u32 u; float f; } ep = { cf[0] }, rb = { cf[1] };
   static const char* kv_nm[3] = { "f32", "f16", "q8" };
-  fprintf(stderr, "shape d_model %u d_ff %u heads %u kv %u layers %u lin %u/%u sd %u eps %g rope %g/%u kv_cap %u (dT %u) kv=%s(%zuB) yarn=%.2f(ms=%.4f)%s\n",
+  fprintf(stderr, "shape d_model %u d_ff %u heads %u kv %u layers %u lin %u/%u sd %u eps %g rope %g/%u kv_cap %u (dT %u) kv=%s(%zuB) yarn=%.2f(ms=%.4f) mode=%s%s\n",
     sh.d, sh.f, sh.nh, sh.nkv, nl, sh.lkh, sh.lvh, sh.sd, (double)ep.f, (double)rb.f, cf[2], cf[3], dT,
     kv_nm[llb_kv_type], llb_kv_row_bytes(kv), (double)yfac, (double)ymscale,
-    llb_legacy(sh, dT, nl) ? "" : " [generic shape: spec / batch off]");
+    llb_exact_mode() ? "exact" : "fast",
+    llb_dense_ready(sh, nl) ? "" : " [moe]");
 }
 
 static void pass_fold(WarpOp* o, u64 yp, u32 grid, LlbShape sh, u32 dT, u32 pos, bool dev);
@@ -1037,11 +1070,22 @@ static void llb_pass_run(volatile WarpOp* o, u64 yp, u32 grid) {
   if (pos >= pass_cap) {
     err_fail("warp pass: the position is past the KV capacity (prompt + steps); raise --steps");
   }
-  // LLB_SPEC / LLB_MTP / LLB_BATCH keep the shapes they were gated on (llb_legacy; the 0.8B,
-  // d_model 1024, was refused here before tools/payload-anyshape.patch too)
-  if ((spec_k >= 0 || spec_mtp || llb_bx_max() >= 2) && (!llb_legacy(sh, dT, s + k) || llb_kv_type != 0)) {
-    err_fail("LLB_SPEC / LLB_MTP / LLB_BATCH: gated on the 9B / 27B shapes only (d_model 4096 / 5120, 4 kv heads, "
-      "full_attention_interval 4, context <= 131072, f32 KV); run without them");
+  // Unlock spec & batch across ALL dense Qwen3.5 shapes (0.8B/2B/4B/9B/27B) & all KV types!
+  // Only LLB_MTP drafter packs still require legacy 9B/27B mode-9 shapes + f32 KV.
+  if (spec_mtp && (!llb_legacy(sh, dT, s + k) || llb_kv_type != 0)) {
+    err_fail("LLB_MTP: drafter pack requires 9B / 27B mode-9 shape and f32 KV");
+  }
+  if (llb_bx_max() >= 2 && !llb_dense_ready(sh, s + k)) {
+    err_fail("LLB_BATCH: requires a dense Qwen3.5 shape (non-MoE, widths multiple of 256)");
+  }
+  if (spec_k >= 0 && !spec_mtp && (!llb_legacy(sh, dT, s + k) || llb_kv_type != 0 || llb_q4dp != 127)) {
+    // Route generic shapes / mixed quants / FP16/Q8 KV cleanly to universal LLB_SPEC_AUTO engine!
+    if (sa_shape_ok(sh, s + k, o->bb, o->bg)) {
+      sa_k = spec_k > 6 ? 6 : (spec_k < 1 ? 0 : spec_k);
+      spec_k = -1;
+    } else {
+      err_fail("LLB_SPEC: unsupported model shape or quant format");
+    }
   }
   llb_hidden_init();
   if (llb_hidden_path && !o->w) err_fail("LLB_DUMP_HIDDEN: folded pass required");
@@ -1287,6 +1331,11 @@ static bool gen_ok(volatile WarpOp* o) {
   if (env < 0) {
     const char* e = getenv("LLB_GEN");
     env = e == NULL || atoi(e) != 0;
+  }
+  if (env && spec_k < 0 && !spec_mtp && llb_bx_max() < 2 && !llb_dump
+    && !llb_hidden_path && !llb_img_dump && (!llb_img_req || llb_img_spec[0] == 0) && llb_img_state == 1
+    && o->n == 0) {
+    return true;
   }
   return env && spec_k < 0 && !spec_mtp && llb_bx_max() < 2 && !llb_dump
     && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()
@@ -1548,8 +1597,9 @@ static bool warp_serve(Corpus H) {
   const char* qg   = getenv("LLB_Q4GLUE");
   llb_q4glue = qg != NULL ? (u32)atoi(qg) : 3;
   const char* qd   = getenv("LLB_Q4_DP4A");
-  llb_q4dp = qd == NULL ? 0 : atoi(qd) == 1 ? 3 : atoi(qd) == 2 ? 1 : atoi(qd) == 3 ? 2
-    : atoi(qd) == 4 ? 15 : atoi(qd) == 5 ? 11 : atoi(qd) == 6 ? 7 : atoi(qd) == 7 ? 31 : atoi(qd) == 8 ? 63 : atoi(qd) == 9 ? 127 : atoi(qd) == 10 ? 255 : 0;
+  int qdi = qd == NULL ? (llb_exact_mode() ? 0 : 10) : atoi(qd);
+  llb_q4dp = qdi == 1 ? 3 : qdi == 2 ? 1 : qdi == 3 ? 2
+    : qdi == 4 ? 15 : qdi == 5 ? 11 : qdi == 6 ? 7 : qdi == 7 ? 31 : qdi == 8 ? 63 : qdi == 9 ? 127 : qdi == 10 ? 255 : 0;
   const char* dp = getenv("LLB_DUMP");
   llb_dump = dp != NULL && *dp ? dp : NULL;
   const char* dpp = getenv("LLB_DUMP_POS");

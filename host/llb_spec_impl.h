@@ -562,8 +562,7 @@ static void sa_stats(void) {
   }
 }
 
-static bool sa_can_run(LlbShape sh, u32 nl, u32 bb, u32 bg) {
-  if (sa_max_k() <= 0) return false;
+static bool sa_shape_ok(LlbShape sh, u32 nl, u32 bb, u32 bg) {
   if (sh.d % 256 != 0 || sh.f % 256 != 0 || sh.sd != 128) return false;
   if ((sh.lvh * sh.sd) % 256 != 0 || (sh.nh * sh.hd) % 256 != 0) return false;
   if (bb != LLB_FM_Q4_K && bb != LLB_FM_Q6_K && bb != LLB_FM_Q8_0) return false;
@@ -572,6 +571,10 @@ static bool sa_can_run(LlbShape sh, u32 nl, u32 bb, u32 bg) {
     if (llb_moe(i)) return false;
   }
   return true;
+}
+
+static bool sa_can_run(LlbShape sh, u32 nl, u32 bb, u32 bg) {
+  return sa_max_k() > 0 && sa_shape_ok(sh, nl, bb, bg);
 }
 
 static void sa_init(LlbShape sh, u32 nl) {

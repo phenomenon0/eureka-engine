@@ -26,9 +26,12 @@ static PfxSnap pfx_s[64];
 int llb_pfx_on(void) {
   if (pfx_on < 0) {
     const char* e = getenv("LLB_PREFIX_CACHE");
+    const char* td = getenv("LLB_COWRIE_STATE_DIR");
     const char* c = getenv("LLB_PREFIX_CHUNK");
     const char* s = getenv("LLB_PREFIX_SLOTS");
-    pfx_on = e != NULL && strcmp(e, "1") == 0 && !getenv("LLB_SPEC") && !getenv("LLB_MTP");
+    bool want = e != NULL ? (strcmp(e, "1") == 0) : (!llb_exact_mode() || (td != NULL && td[0] != 0));
+    if (td != NULL && td[0] != 0 && (e == NULL || strcmp(e, "0") != 0)) want = true;
+    pfx_on = want && !getenv("LLB_SPEC") && !getenv("LLB_MTP");
     if (c != NULL && atoi(c) >= 16) {
       pfx_C = (u32)atoi(c);
     }
@@ -36,7 +39,7 @@ int llb_pfx_on(void) {
       pfx_ns = (u32)atoi(s);
     }
     if (pfx_on) {
-      fprintf(stderr, "prefix_cache on chunk %u slots %u\n", pfx_C, pfx_ns);
+      fprintf(stderr, "prefix_cache on chunk %u slots %u%s\n", pfx_C, pfx_ns, (td && td[0]) ? " (cowrie StatePages on)" : "");
     }
   }
   return pfx_on;
@@ -64,6 +67,9 @@ static bool pfx_valid(const PfxSnap* s) {
   }
   return true;
 }
+
+static unsigned cowrie_pfx_try_load(const u32* ids, u32 n);
+static void cowrie_pfx_plan_save(const u32* ids, u32 n, u32 restored_start);
 
 // before the engine runs ids[0, n) from start: returns the start it should use (the cached count)
 unsigned llb_pfx_begin(const int* ids, unsigned n, unsigned start, int reuse) {
@@ -99,6 +105,9 @@ unsigned llb_pfx_begin(const int* ids, unsigned n, unsigned start, int reuse) {
         pfx_arm = (int)j;
       }
     }
+    if (start == 0) {
+      start = cowrie_pfx_try_load(pfx_q, n);
+    }
     pfx_K = start;
   }
   for (u32 j = 0; j < pfx_ns; j += 1) {
@@ -110,6 +119,7 @@ unsigned llb_pfx_begin(const int* ids, unsigned n, unsigned start, int reuse) {
     pfx_ids[t] = (u32)ids[t];
   }
   pfx_n = n;
+  cowrie_pfx_plan_save(pfx_ids, n, start);
   return start;
 }
 

@@ -1307,7 +1307,8 @@ extern "C" __global__ void __launch_bounds__(1024) llb_a4s_wv(
       float vv[8];
 #pragma unroll
       for (u32 u = 0; u < 8; u++) {
-        vv[u] = vc[(u64)(t0 + t + u) * ks + g + j];
+        const u32 slot = t0 + t + u;
+        vv[u] = slot < n ? vc[(u64)slot * ks + g + j] : 0.0f;
       }
 #pragma unroll
       for (u32 u = 0; u < 8; u++) {
@@ -1315,7 +1316,8 @@ extern "C" __global__ void __launch_bounds__(1024) llb_a4s_wv(
       }
     }
     for (; t < C; t++) {
-      attn_push(st, &sp, t, __fmul_rn(vc[(u64)(t0 + t) * ks + g + j], pp[t]));
+      const u32 slot = t0 + t;
+      attn_push(st, &sp, t, __fmul_rn(slot < n ? vc[(u64)slot * ks + g + j] : 0.0f, pp[t]));
     }
     if (NC == 1) {
       att[(u64)(h0 + gi) * 256 + j] = T2 < T ? __fadd_rn(st[0], 0.0f) : st[0];
