@@ -56,22 +56,6 @@ extern "C" int ec_launch_fp8_to_f16(const uint8_t *src_fp8, __half *dst_f16, siz
   return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
-extern "C" int ec_launch_gemm_bf16(
-    const __half *X_f16, const uint16_t *W_bf16, __half *w_stage_f16,
-    const float *bias, float *Y, __half *Y_f16,
-    int M, int N, int K, int epilogue, cudaStream_t stream) {
-  if (ec_launch_bf16_to_f16(W_bf16, w_stage_f16, (size_t)N * K, stream) != 0) return -1;
-  return ec_launch_gemm_f16(X_f16, w_stage_f16, bias, nullptr, Y, Y_f16, M, N, K, epilogue, stream);
-}
-
-extern "C" int ec_launch_gemm_fp8(
-    const __half *X_f16, const uint8_t *W_fp8, float w_scale, __half *w_stage_f16,
-    const float *bias, float *Y, __half *Y_f16,
-    int M, int N, int K, int epilogue, cudaStream_t stream) {
-  if (ec_launch_fp8_to_f16(W_fp8, w_stage_f16, (size_t)N * K, w_scale, stream) != 0) return -1;
-  return ec_launch_gemm_f16(X_f16, w_stage_f16, bias, nullptr, Y, Y_f16, M, N, K, epilogue, stream);
-}
-
 // ===========================================================================
 // 2. Tensor-Core Accelerated Tiled im2col Conv2D (routes through 53.7 TF GEMM!)
 // ===========================================================================
@@ -133,28 +117,7 @@ extern "C" int ec_launch_conv2d_tc(
 }
 
 // ===========================================================================
-// 3. 2x Nearest Spatial Upsample (VAE Decoder)
-// ===========================================================================
-__global__ void k_upsample2x_2d(const float *__restrict__ x, float *__restrict__ y, int C, int H, int W) {
-  const int H2 = H * 2, W2 = W * 2;
-  const long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (idx >= (long)C * H2 * W2) return;
-  const int w = (int)(idx % W2);
-  const long rem = idx / W2;
-  const int h = (int)(rem % H2);
-  const int c = (int)(rem / H2);
-  y[idx] = x[((long)c * H + (h >> 1)) * W + (w >> 1)];
-}
-
-extern "C" int ec_launch_upsample2x_2d(const float *x, float *y, int C, int H, int W, cudaStream_t stream) {
-  const long total = (long)C * (H * 2) * (W * 2);
-  if (total <= 0) return -1;
-  k_upsample2x_2d<<<(int)((total + 255) / 256), 256, 0, stream>>>(x, y, C, H, W);
-  return cudaGetLastError() == cudaSuccess ? 0 : -1;
-}
-
-// ===========================================================================
-// 4. General Cross-Attention (Text->Latent & LTX-2.5 Audio<->Video)
+// 3. General Cross-Attention (Text->Latent & LTX-2.5 Audio<->Video)
 // ===========================================================================
 extern "C" int ec_launch_cross_attn(
     const __half *Q, const __half *K, const __half *V,
@@ -172,49 +135,7 @@ extern "C" int ec_launch_cross_attn(
 }
 
 // ===========================================================================
-// 5. SwiGLU Elementwise Gate (Z-Image S3-DiT, Wan 2.2, ACE-Step 1.5)
-// ===========================================================================
-__global__ void k_swiglu_mul(
-    const float *__restrict__ gate, const float *__restrict__ up,
-    float *__restrict__ out, __half *__restrict__ out_f16, int n) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  const float g = gate[i];
-  const float v = (g / (1.0f + expf(-g))) * up[i];
-  out[i] = v;
-  if (out_f16) out_f16[i] = __float2half_rn(v);
-}
-
-extern "C" int ec_launch_swiglu_mul(
-    const float *gate, const float *up, float *out, __half *out_f16,
-    int n_elems, cudaStream_t stream) {
-  if (n_elems <= 0) return -1;
-  k_swiglu_mul<<<(n_elems + 255) / 256, 256, 0, stream>>>(gate, up, out, out_f16, n_elems);
-  return cudaGetLastError() == cudaSuccess ? 0 : -1;
-}
-
-// ===========================================================================
-// 6. Sinusoidal Timestep Embedding
-// ===========================================================================
-__global__ void k_timestep_embed(float t_val, float *__restrict__ out, int half_d, float log_max_period) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= half_d) return;
-  const float freq = expf(-log_max_period * (float)i / (float)half_d);
-  const float arg = t_val * freq;
-  out[i] = cosf(arg);
-  out[i + half_d] = sinf(arg);
-}
-
-extern "C" int ec_launch_timestep_embed(
-    float t_val, float *out_emb, int dim, float max_period, cudaStream_t stream) {
-  if (dim <= 0 || (dim & 1)) return -1;
-  const int half_d = dim >> 1;
-  k_timestep_embed<<<(half_d + 255) / 256, 256, 0, stream>>>(t_val, out_emb, half_d, logf(max_period));
-  return cudaGetLastError() == cudaSuccess ? 0 : -1;
-}
-
-// ===========================================================================
-// 7. Shifted Rectified-Flow Schedule + 2nd-Order Heun + LTX-2.5 Modality-CFG
+// 4. Shifted Rectified-Flow Schedule
 // ===========================================================================
 extern "C" void ec_rf_shifted_schedule(int n_steps, float shift, float *out_ts) {
   if (n_steps <= 0 || !out_ts) return;
@@ -225,39 +146,4 @@ extern "C" void ec_rf_shifted_schedule(int n_steps, float shift, float *out_ts) 
     }
     out_ts[i] = t;
   }
-}
-
-__global__ void k_flow_heun(
-    const float *__restrict__ x, const float *__restrict__ v1, const float *__restrict__ v2,
-    float *__restrict__ x_next, int n, float dt) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  x_next[i] = x[i] + 0.5f * dt * (v1[i] + v2[i]);
-}
-
-extern "C" int ec_launch_flow_heun(
-    const float *x, const float *v1, const float *v2,
-    float *x_next, int n_elems, float dt, cudaStream_t stream) {
-  if (n_elems <= 0) return -1;
-  k_flow_heun<<<(n_elems + 255) / 256, 256, 0, stream>>>(x, v1, v2, x_next, n_elems, dt);
-  return cudaGetLastError() == cudaSuccess ? 0 : -1;
-}
-
-__global__ void k_modality_cfg(
-    const float *__restrict__ vu, const float *__restrict__ vt, const float *__restrict__ vm,
-    float *__restrict__ vo, int n, float cfg_text, float cfg_modal) {
-  const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  float v = vu[i] + cfg_text * (vt[i] - vu[i]);
-  if (vm) v += cfg_modal * (vm[i] - vt[i]);
-  vo[i] = v;
-}
-
-extern "C" int ec_launch_modality_cfg(
-    const float *v_uncond, const float *v_text, const float *v_modal,
-    float *v_out, int n_elems, float cfg_text, float cfg_modal, cudaStream_t stream) {
-  if (n_elems <= 0) return -1;
-  k_modality_cfg<<<(n_elems + 255) / 256, 256, 0, stream>>>(
-      v_uncond, v_text, v_modal, v_out, n_elems, cfg_text, cfg_modal);
-  return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }

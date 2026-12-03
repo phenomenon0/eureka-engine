@@ -9,6 +9,7 @@
 #      clang -O3 -ffp-contract=off link + Homebrew OpenBLAS. The metallib (.gpu) is made by the first --gpu run.
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd); top=$here/..; root=${ISILDUR_S1D:-$top/S1D}
+ROOT_VISION=$(cd -- "$top/../../../vision" && pwd)
 W=${W:-${ISILDUR_OUT:-$top}/work/mac}  # (ISILDUR) re-rooted to this repo (PHONECAM, KEVPHONE before)
 export HOME=$W/home TMPDIR=$W/tmp CLANG_MODULE_CACHE_PATH=$W/modules BUN_INSTALL_CACHE_DIR=$W/tmp/bun
 mkdir -p "$HOME" "$TMPDIR" "$CLANG_MODULE_CACHE_PATH" "$W/inc"
@@ -76,15 +77,18 @@ done
 VOBJ=()
 if [ -n "${VISION:-}" ]; then
   mkdir -p "$O/obj-vis"; rm -f "$O"/obj-vis/*.o
-  for f in llbv vpre vit vmm; do
+  for f in llbv vit vmm; do
     clang -std=c11 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -O3 -ffp-contract=off -fblocks -w \
-      -I"$top/vision/host" -I"$S/engine/host" -I/opt/homebrew/opt/openblas/include \
+      -I"$top/vision/host" -I"$ROOT_VISION" -I"$S/engine/host" -I/opt/homebrew/opt/openblas/include \
       -c "$top/vision/host/$f.c" -o "$O/obj-vis/$f.o"
     VOBJ+=("obj-vis/$f.o")
   done
+  clang -std=c11 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -O3 -ffp-contract=off -fblocks -w \
+    -I"$ROOT_VISION" -c "$ROOT_VISION/vpre.c" -o "$O/obj-vis/vpre.o"
+  VOBJ+=("obj-vis/vpre.o")
   (cd "$top/vision/host" && xxd -i vitm.metal) > "$O/obj-vis/vitm_msl.h"
   clang -std=c11 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -O3 -ffp-contract=off -fobjc-arc -x objective-c -w \
-    -I"$top/vision/host" -I"$O/obj-vis" -c "$top/vision/host/vitm.m" -o "$O/obj-vis/vitm.o"
+    -I"$top/vision/host" -I"$ROOT_VISION" -I"$O/obj-vis" -c "$top/vision/host/vitm.m" -o "$O/obj-vis/vitm.o"
   VOBJ+=("obj-vis/vitm.o" -framework Metal -framework Foundation)
 fi
 (cd "$O" && clang -DBEND_METAL=1 -x objective-c -fobjc-arc -fmodules -fmodules-cache-path="$CLANG_MODULE_CACHE_PATH" \

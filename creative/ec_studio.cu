@@ -1368,57 +1368,18 @@ extern "C" int ec_studio_gen_3d(
 extern "C" int ec_studio_gen_music_ex(
     ec_studio_t *st, const char *prompt, const char *lyrics, uint32_t seed, int bpm, float duration_sec,
     ec_tier_t tier, int full_model, ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
-  memset(res, 0, sizeof *res);
-  if (!st || !st->initialized) return -1;
-
-  if (full_model && st->acestep && ec_acestep_is_ready(st->acestep)) {
-    uint64_t tag = hash_prompt_seed(prompt, seed);
-    static const char *snames[4] = { "drums", "bass", "harmony", "lead" };
-    snprintf(res->file_main, sizeof res->file_main, "%s/acestep_%u_%04x_master.wav",
-             st->artifact_dir, seed, (unsigned)(tag & 0xFFFFu));
-    const char *spaths[4];
-    for (int i = 0; i < 4; i++) {
-      snprintf(res->stem_files[i], sizeof res->stem_files[i], "%s/acestep_%u_%04x_stem_%s.wav",
-               st->artifact_dir, seed, (unsigned)(tag & 0xFFFFu), snames[i]);
-      spaths[i] = res->stem_files[i];
-    }
-
-    ec_acestep_req_t areq = {};
-    areq.prompt = (prompt && prompt[0]) ? prompt : "warm jazz house groove, electric rhodes piano, crisp percussion, analog bassline";
-    areq.lyrics = (lyrics && lyrics[0]) ? lyrics : "";
-    areq.seed = seed;
-    areq.bpm = (bpm >= 40 && bpm <= 240) ? bpm : 120;
-    areq.duration_sec = (duration_sec >= 4.0f && duration_sec <= 60.0f) ? duration_sec : 10.0f;
-    areq.steps = 8;
-    areq.shift = 3.0f;
-
-    fx_cb_bridge_t bridge = { cb, cb_ctx };
-    ec_acestep_res_t ares = {};
-    pthread_mutex_lock(&st->gpu_mu);
-    studio_evict_other_engines_locked(st, 2);
-    int rc = ec_acestep_generate_wav(st->acestep, &areq, res->file_main, spaths, NULL,
-                                     cb ? fx_progress_bridge : NULL, &bridge, &ares);
-    pthread_mutex_unlock(&st->gpu_mu);
-
-    if (rc == -2) { res->cancelled = 1; return 0; }
-    if (rc == 0 && ares.ok) {
-      snprintf(res->engine_mode, sizeof res->engine_mode, "acestep_1.5_turbo");
-      res->sample_rate = ares.sample_rate;
-      res->frames = ares.num_samples;
-      res->steps_run = ares.steps_run;
-      res->text_enc_ms = ares.text_enc_ms + ares.cond_enc_ms;
-      res->dit_ms = ares.dit_ms;
-      res->vae_ms = ares.vae_ms;
-      res->gpu_ms = ares.total_ms;
-      return 0;
-    }
-    return -1;
-  }
-
-  int rc = ec_studio_gen_music(st, prompt, seed, bpm, duration_sec, tier, cb, cb_ctx, res);
-  snprintf(res->engine_mode, sizeof res->engine_mode, "dit_smoke");
-  res->sample_rate = 44100;
-  return rc;
+  ec_studio_music_v8_t req = {};
+  req.prompt = prompt;
+  req.lyrics = lyrics;
+  req.seed = seed;
+  req.bpm = bpm;
+  req.duration_sec = duration_sec;
+  req.steps = 8;
+  req.shift = 3.0f;
+  req.stem_mode = 4;
+  req.tier = tier;
+  req.full_model = full_model;
+  return ec_studio_gen_music_v8(st, &req, cb, cb_ctx, res);
 }
 
 extern "C" int ec_studio_gen_music(
@@ -1534,88 +1495,18 @@ extern "C" int ec_studio_gen_video_ex(
     ec_studio_t *st, const char *prompt, uint32_t seed, int n_frames, int width, int height,
     int fps, int steps, int with_audio, ec_tier_t tier, int full_model,
     ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
-  memset(res, 0, sizeof *res);
-  if (!st || !st->initialized) return -1;
-
-  if (full_model && st->wan22 && ec_wan22_is_ready(st->wan22)) {
-    int W = (width >= 640) ? ((width + 31) & ~31) : 832;
-    if (W > 1280) W = 1280;
-    int H = (height >= 384) ? ((height + 31) & ~31) : 480;
-    if (H > 768) H = 768;
-    int req_f = (n_frames >= 5) ? n_frames : 17;
-    int F_lat = (req_f - 1) / 4 + 1;
-    if (F_lat < 2) F_lat = 2;
-    if (F_lat > 21) F_lat = 21;
-    int actual_f = 1 + 4 * (F_lat - 1);
-    int afps = (fps >= 8 && fps <= 60) ? fps : 16;
-    int asteps = (steps >= 4 && steps <= 50) ? steps : 20;
-
-    // Optional synced stereo audio track via native ACE-Step 1.5 Turbo FIRST (evicts cleanly before Wan 2.2!)
-    char wav_path[256] = {0};
-    double audio_ms = 0.0;
-    if (with_audio) {
-      if (cb && cb(0, asteps + 4, 0, "acestep_synced_audio", cb_ctx) != 0) {
-        res->cancelled = 1;
-        return 0;
-      }
-      ec_studio_result_t ares = {};
-      float dur = (float)actual_f / (float)afps;
-      if (dur < 4.0f) dur = 4.0f;
-      int use_acestep = (st->acestep && ec_acestep_is_ready(st->acestep)) ? 1 : 0;
-      if (ec_studio_gen_music_ex(st, prompt, "", seed + 17, 116, dur, tier, use_acestep, NULL, NULL, &ares) == 0 && !ares.cancelled) {
-        snprintf(wav_path, sizeof wav_path, "%s", ares.file_main);
-        audio_ms = ares.gpu_ms;
-      }
-    }
-
-    uint64_t tag = hash_prompt_seed(prompt, seed);
-    snprintf(res->file_mp4, sizeof res->file_mp4, "%s/wan22_%u_%04x%s.mp4",
-             st->artifact_dir, seed, (unsigned)(tag & 0xFFFFu), with_audio ? "_av" : "");
-    snprintf(res->file_aux, sizeof res->file_aux, "%s/wan22_%u_%04x_kf0.png",
-             st->artifact_dir, seed, (unsigned)(tag & 0xFFFFu));
-    snprintf(res->file_main, sizeof res->file_main, "%s", res->file_mp4);
-
-    ec_wan22_req_t wreq = {};
-    wreq.prompt = (prompt && prompt[0]) ? prompt : "Aerial drone footage flying slowly along dramatic black volcanic sea cliffs in Iceland at golden sunset, turquoise ocean waves crashing on shore, cinema 35mm";
-    wreq.seed = seed;
-    wreq.width = W;
-    wreq.height = H;
-    wreq.num_frames = actual_f;
-    wreq.fps = afps;
-    wreq.steps = asteps;
-    wreq.cfg_scale = 5.0f;
-    wreq.shift = 5.0f;
-
-    fx_cb_bridge_t bridge = { cb, cb_ctx };
-    ec_wan22_res_t wres = {};
-    pthread_mutex_lock(&st->gpu_mu);
-    studio_evict_other_engines_locked(st, 4);
-    int rc = ec_wan22_generate_mp4(st->wan22, &wreq, res->file_mp4, res->file_aux,
-                                   wav_path[0] ? wav_path : NULL,
-                                   cb ? fx_progress_bridge : NULL, &bridge, &wres);
-    pthread_mutex_unlock(&st->gpu_mu);
-
-    if (rc == -2) { res->cancelled = 1; return 0; }
-    if (rc == 0 && wres.ok) {
-      snprintf(res->engine_mode, sizeof res->engine_mode, "wan2.2_ti2v_5b");
-      snprintf(res->encoder_used, sizeof res->encoder_used, "%s", wres.encoder_used);
-      res->width = wres.width;
-      res->height = wres.height;
-      res->frames = wres.num_frames;
-      res->steps_run = wres.steps_run;
-      res->text_enc_ms = wres.text_enc_ms;
-      res->dit_ms = wres.dit_ms;
-      res->vae_ms = wres.vae_ms;
-      res->gpu_ms = wres.total_ms + audio_ms;
-      res->fps = (double)wres.num_frames / ((wres.total_ms > 1.0 ? wres.total_ms : 1.0) * 1e-3);
-      return 0;
-    }
-    return -1;
-  }
-
-  int rc = ec_studio_gen_video(st, prompt, seed, n_frames, width, height, fps, with_audio, tier, cb, cb_ctx, res);
-  snprintf(res->engine_mode, sizeof res->engine_mode, "dit_smoke");
-  return rc;
+  ec_studio_video_v8_t req = {};
+  req.prompt = prompt;
+  req.seed = seed;
+  req.n_frames = n_frames;
+  req.width = width;
+  req.height = height;
+  req.fps = fps;
+  req.steps = steps;
+  req.with_audio = with_audio;
+  req.tier = tier;
+  req.full_model = full_model;
+  return ec_studio_gen_video_v8(st, &req, cb, cb_ctx, res);
 }
 
 extern "C" int ec_studio_gen_video(

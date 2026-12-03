@@ -664,22 +664,6 @@ int ec_launch_fp8_to_f16(const uint8_t *src_fp8, __half *dst_f16, size_t n, floa
   return 0;
 }
 
-int ec_launch_gemm_bf16(
-    const __half *X_f16, const uint16_t *W_bf16, __half *w_stage_f16,
-    const float *bias, float *Y, __half *Y_f16,
-    int M, int N, int K, int epilogue, cudaStream_t stream) {
-  if (ec_launch_bf16_to_f16(W_bf16, w_stage_f16, (size_t)N * K, stream) != 0) return -1;
-  return ec_launch_gemm_f16(X_f16, w_stage_f16, bias, NULL, Y, Y_f16, M, N, K, epilogue, stream);
-}
-
-int ec_launch_gemm_fp8(
-    const __half *X_f16, const uint8_t *W_fp8, float w_scale, __half *w_stage_f16,
-    const float *bias, float *Y, __half *Y_f16,
-    int M, int N, int K, int epilogue, cudaStream_t stream) {
-  if (ec_launch_fp8_to_f16(W_fp8, w_stage_f16, (size_t)N * K, w_scale, stream) != 0) return -1;
-  return ec_launch_gemm_f16(X_f16, w_stage_f16, bias, NULL, Y, Y_f16, M, N, K, epilogue, stream);
-}
-
 int ec_launch_conv2d_tc(
     const float *x, const __half *w_f16, const float *bias,
     __half *col_f16, float *y_rowmajor_tmp, float *y,
@@ -714,22 +698,6 @@ int ec_launch_conv2d_tc(
   return 0;
 }
 
-int ec_launch_upsample2x_2d(const float *x, float *y, int C, int H, int W, cudaStream_t stream) {
-  int H2 = H * 2, W2 = W * 2;
-  long total = (long)C * H2 * W2;
-  if (total <= 0) return -1;
-  ec_hal_sync_all_for_cpu(stream);
-  EC_PAR_FOR_BEGIN(idx, total)
-    int w = (int)(idx % W2);
-    long rem = idx / W2;
-    int h = (int)(rem % H2);
-    int c = (int)(rem / H2);
-    y[idx] = x[((long)c * H + (h >> 1)) * W + (w >> 1)];
-  EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(y);
-  return 0;
-}
-
 int ec_launch_sage_attn_i8(
     const __half *Q, const __half *K, const __half *V,
     int8_t *q_i8, int8_t *k_i8, float *q_sc, float *k_sc,
@@ -752,36 +720,6 @@ int ec_launch_cross_attn(
   return ec_launch_fa2_f16(Q, K, V, O, O_f16, n_q, n_kv, n_q_pad, n_kv_pad, n_heads, head_dim, scale, 0, stream);
 }
 
-#ifndef EC_BACKEND_VULKAN
-int ec_launch_swiglu_mul(const float *gate, const float *up, float *out, __half *out_f16, int n_elems, cudaStream_t stream) {
-  if (n_elems <= 0) return -1;
-  ec_hal_sync_all_for_cpu(stream);
-  EC_PAR_FOR_BEGIN(i, n_elems)
-    float v = ec_cmn_silu(gate[i]) * up[i];
-    out[i] = v;
-    if (out_f16) out_f16[i] = __float2half_rn(v);
-  EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(out);
-  ec_hal_mark_host_dirty(out_f16);
-  return 0;
-}
-#endif
-
-int ec_launch_timestep_embed(float t_val, float *out_emb, int dim, float max_period, cudaStream_t stream) {
-  if (dim <= 0 || (dim & 1)) return -1;
-  ec_hal_sync_all_for_cpu(stream);
-  const int half_d = dim >> 1;
-  const float lmp = logf(max_period);
-  for (int i = 0; i < half_d; i++) {
-    float freq = expf(-lmp * (float)i / (float)half_d);
-    float arg = t_val * freq;
-    out_emb[i] = cosf(arg);
-    out_emb[i + half_d] = sinf(arg);
-  }
-  ec_hal_mark_host_dirty(out_emb);
-  return 0;
-}
-
 void ec_rf_shifted_schedule(int n_steps, float shift, float *out_ts) {
   if (n_steps <= 0 || !out_ts) return;
   for (int i = 0; i <= n_steps; i++) {
@@ -789,28 +727,6 @@ void ec_rf_shifted_schedule(int n_steps, float shift, float *out_ts) {
     if (shift > 0.0f && shift != 1.0f) t = (shift * t) / (1.0f + (shift - 1.0f) * t);
     out_ts[i] = t;
   }
-}
-
-int ec_launch_flow_heun(const float *x, const float *v1, const float *v2, float *x_next, int n_elems, float dt, cudaStream_t stream) {
-  if (n_elems <= 0) return -1;
-  ec_hal_sync_all_for_cpu(stream);
-  EC_PAR_FOR_BEGIN(i, n_elems) x_next[i] = x[i] + 0.5f * dt * (v1[i] + v2[i]); EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(x_next);
-  return 0;
-}
-
-int ec_launch_modality_cfg(
-    const float *v_uncond, const float *v_text, const float *v_modal,
-    float *v_out, int n_elems, float cfg_text, float cfg_modal, cudaStream_t stream) {
-  if (n_elems <= 0) return -1;
-  ec_hal_sync_all_for_cpu(stream);
-  EC_PAR_FOR_BEGIN(i, n_elems)
-    float v = v_uncond[i] + cfg_text * (v_text[i] - v_uncond[i]);
-    if (v_modal) v += cfg_modal * (v_modal[i] - v_text[i]);
-    v_out[i] = v;
-  EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(v_out);
-  return 0;
 }
 
 // v16 Portable Pure IEEE FP32 SGEMM: Y[M, N] = X[M, K] @ W[N, K]^T + optional bias[N]

@@ -8,6 +8,7 @@
 set -euo pipefail
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 ENG=${ENG:-$here}  # (ISILDUR) this repo: phonecam@53aaa61 is an ancestor commit, its tree is ours
+ROOT_VISION=$(cd -- "$ENG/../../../vision" && pwd)
 # (Eureka import) build outputs go under ISILDUR_OUT (default: this directory, as upstream; set it to a scratch dir);
 # the S1D subset is read from ISILDUR_S1D (default $ENG/S1D)
 OUTR=${ISILDUR_OUT:-$ENG}; S1DT=${ISILDUR_S1D:-$ENG/S1D}/tools
@@ -38,13 +39,13 @@ cp "$G/wrap/llb_engine.h" "$B/cam/include/"
 
 CFLAGS=(-DBEND_METAL=1 -DLLB_VISION=1 -x objective-c -fobjc-arc -fmodules -std=c11 -O3 -ffp-contract=off
   -Wno-unused-function -DLLB_SRC_TAG=\"$TAG\" -I"$G/src" -I"$G/wrap" -I"$ENG/engine" -I"$ENG/head" -I"$S1DT" -I"$here/vision/host"
-  -I"$ENG/vision/host")
+  -I"$ENG/vision/host" -I"$ROOT_VISION")
 HFLAGS=(-O2 -std=c11 -Wall -Wextra -Wno-unused-parameter -ffp-contract=off -fno-fast-math
   -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE)
 HSRC=("$ENG/head/jevsession.c" "$ENG/head/jevhead.c" "$ENG/head/json.c" "$ENG/head/gguf.c"
   "$S1DT/qwen35_tokenizer.c")
 VFLAGS=(-std=c11 -D_POSIX_C_SOURCE=200809L -D_DARWIN_C_SOURCE -O3 -ffp-contract=off -fblocks -w
-  -I"$here/vision/host" -I"$ENG/vision/host" -I"$G/host" -I"$G")
+  -I"$here/vision/host" -I"$ENG/vision/host" -I"$ROOT_VISION" -I"$G/host" -I"$G")
 
 lib() {  # lib <name> <sdk> <target>
   local d=$B/cam-$1; rm -rf "$d"; mkdir -p "$d/obj"
@@ -53,9 +54,8 @@ lib() {  # lib <name> <sdk> <target>
   done
   xcrun -sdk "$2" clang -target "$3" "${CFLAGS[@]}" -c "$G/wrap/llb_engine.m" -o "$d/obj/llb_engine.o"
   xcrun -sdk "$2" clang -target "$3" "${VFLAGS[@]}" -DLLBV_NO_CPU -c "$here/vision/host/llbv.c" -o "$d/obj/llbv.o"
-  for f in vpre vmm; do
-    xcrun -sdk "$2" clang -target "$3" "${VFLAGS[@]}" -c "$ENG/vision/host/$f.c" -o "$d/obj/$f.o"
-  done
+  xcrun -sdk "$2" clang -target "$3" "${VFLAGS[@]}" -c "$ROOT_VISION/vpre.c" -o "$d/obj/vpre.o"
+  xcrun -sdk "$2" clang -target "$3" "${VFLAGS[@]}" -c "$ENG/vision/host/vmm.c" -o "$d/obj/vmm.o"
   xcrun -sdk "$2" clang -target "$3" "${VFLAGS[@]}" -fobjc-arc -x objective-c -c "$ENG/vision/host/vitm.m" -o "$d/obj/vitm.o"
   local dup; dup=$(for o in "$d"/obj/*.o; do nm -g -U "$o" | awk '{print $3}'; done | sort | uniq -d)
   [ -z "$dup" ] || { echo "duplicate symbols ($1): $dup"; exit 4; }

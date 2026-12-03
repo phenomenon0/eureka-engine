@@ -1879,29 +1879,6 @@ int ec_ops_dequant_q8g64_bf16(
   return 0;
 }
 
-int ec_launch_swiglu_mul(const float *gate, const float *up, float *out, __half *out_f16, int n_elems, cudaStream_t stream) {
-  (void)stream;
-  if (n_elems <= 0) return -1;
-  if (ec_hal_init() == 0 && (!out_f16 || ((n_elems & 1) == 0 && (((uintptr_t)out_f16) & 3u) == 0))) {
-    pthread_mutex_lock(&g_vk.mu);
-    ec_vk_params_t p = { .p0 = (uint32_t)n_elems, .p1 = 2u, .p2 = out_f16 ? 1u : 0u };
-    uint32_t threads = out_f16 ? (uint32_t)(n_elems >> 1) : (uint32_t)n_elems;
-    int rc = vk_dispatch_locked(VK_PIPE_ELEMWISE, &p, NULL, 4, NULL, 4, gate, 4, up, 4, out, 4, out_f16, 4,
-                                (threads + 255u) / 256u, 1, 1);
-    pthread_mutex_unlock(&g_vk.mu);
-    if (rc == 0) return 0;
-  }
-  ec_hal_sync_all_for_cpu(stream);
-  EC_PAR_FOR_BEGIN(i, n_elems)
-    float v = ec_cmn_silu(gate[i]) * up[i];
-    out[i] = v;
-    if (out_f16) out_f16[i] = __float2half_rn(v);
-  EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(out);
-  ec_hal_mark_host_dirty(out_f16);
-  return 0;
-}
-
 int ec_launch_flow_cfg_euler(
     const float *x, const float *v_cond, const float *v_uncond,
     float *x_next, int n_elems, float dt, float cfg_scale, cudaStream_t stream) {

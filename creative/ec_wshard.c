@@ -14,6 +14,7 @@
 #include "ec_wshard.h"
 #include "ec_cowrie.h"
 #include "ec_json.h"
+#include "../host/eureka_cowrie.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -241,62 +242,8 @@ const char *ec_wshard_content_type_name(uint16_t ct) {
 }
 
 // ===========================================================================
-// 3. Optional Cowrie v1.3.1 COWR Frame Encoder (reuses loaded libcowrie_core)
+// 3. Optional Cowrie v1.3.1 COWR Frame Encoder (delegates to host/eureka_cowrie.h)
 // ===========================================================================
-typedef struct { uint8_t *data; size_t len; size_t cap; } ws_cw_buf_t;
-typedef void (*ws_cw_free_t)(ws_cw_buf_t);
-typedef int  (*ws_cw_enc_t)(const uint8_t *, size_t, uint8_t, uint8_t, ws_cw_buf_t *);
-typedef int  (*ws_cw_ver_t)(const uint8_t *, size_t, uint8_t *, uint8_t *, uint8_t *);
-
-static struct {
-  int          loaded;
-  ws_cw_free_t buf_free;
-  ws_cw_enc_t  encode_json;
-  ws_cw_ver_t  frame_verify;
-} g_ws_cw;
-static pthread_once_t g_ws_cw_once = PTHREAD_ONCE_INIT;
-
-static void ws_cowrie_probe_once(void) {
-  if (!ec_cowrie_available()) return;
-  char cands[8][512];
-  int nc = 0;
-  const char *env_lib = getenv("COWRIE_LIB");
-  if (env_lib && env_lib[0]) snprintf(cands[nc++], sizeof cands[0], "%s", env_lib);
-#ifdef __APPLE__
-  snprintf(cands[nc++], sizeof cands[0], "@executable_path/libcowrie_core.dylib");
-  snprintf(cands[nc++], sizeof cands[0], "libcowrie_core.dylib");
-#elif defined(_WIN32)
-  snprintf(cands[nc++], sizeof cands[0], "cowrie_core.dll");
-  snprintf(cands[nc++], sizeof cands[0], "libcowrie_core.dll");
-#else
-  char exe[448] = {0};
-  ssize_t rlen = readlink("/proc/self/exe", exe, sizeof exe - 1);
-  if (rlen > 0) {
-    exe[rlen] = '\0';
-    char *sl = strrchr(exe, '/');
-    if (sl) {
-      *sl = '\0';
-      snprintf(cands[nc++], sizeof cands[0], "%s/libcowrie_core.so", exe);
-      snprintf(cands[nc++], sizeof cands[0], "%s/../lib/libcowrie_core.so", exe);
-    }
-  }
-  snprintf(cands[nc++], sizeof cands[0], "libcowrie_core.so");
-  snprintf(cands[nc++], sizeof cands[0], "/usr/local/lib/libcowrie_core.so");
-#endif
-  void *h = NULL;
-  for (int i = 0; i < nc && !h; i++) h = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
-  if (!h) return;
-  g_ws_cw.buf_free     = (ws_cw_free_t)dlsym(h, "cowrie_buf_free");
-  g_ws_cw.encode_json  = (ws_cw_enc_t)dlsym(h, "cowrie_encode_json");
-  g_ws_cw.frame_verify = (ws_cw_ver_t)dlsym(h, "cowrie_frame_verify");
-  if (g_ws_cw.buf_free && g_ws_cw.encode_json && g_ws_cw.frame_verify) {
-    g_ws_cw.loaded = 1;
-  } else {
-    dlclose(h);
-    memset(&g_ws_cw, 0, sizeof g_ws_cw);
-  }
-}
-
 static void ws_bytes_to_hex(const uint8_t *in, size_t n, char *out) {
   static const char H[] = "0123456789abcdef";
   for (size_t i = 0; i < n; i++) {
@@ -1116,7 +1063,6 @@ int ec_wshard_seal_creative_take(
   if (!out_path || !spec || !spec->episode_id || !spec->episode_id[0]) return -1;
   if (out_receipt) memset(out_receipt, 0, sizeof *out_receipt);
   ec_cowrie_init();
-  pthread_once(&g_ws_cw_once, ws_cowrie_probe_once);
 
   ec_wshard_writer_t w;
   ec_wshard_writer_init(&w);
@@ -1211,18 +1157,19 @@ int ec_wshard_seal_creative_take(
 
     if (rc == 0) {
       int encoded_cowr = 0;
-      if (g_ws_cw.loaded) {
-        ws_cw_buf_t frame = {0};
-        if (g_ws_cw.encode_json((const uint8_t *)wb.data, wb.len, eff_auth, EC_COWRIE_EPI_OBSERVED, &frame) == 0 &&
+      const EurekaCowrieApi *cw = ec_cowrie_available() ? eureka_cowrie_get() : NULL;
+      if (cw && cw->encode_json && cw->frame_verify && cw->buf_free) {
+        CowrieBuf frame = {0};
+        if (cw->encode_json((const uint8_t *)wb.data, wb.len, eff_auth, EC_COWRIE_EPI_OBSERVED, &frame) == 0 &&
             frame.data && frame.len > 0u) {
           uint8_t va = 0, ve = 0, cid34[34] = {0};
-          if (g_ws_cw.frame_verify(frame.data, frame.len, &va, &ve, cid34) == 0) {
+          if (cw->frame_verify(frame.data, frame.len, &va, &ve, cid34) == 0) {
             ws_bytes_to_hex(cid34, 34, cowr_cid);
             rc = ec_wshard_writer_add_cowrie(&w, "aux/workflow.cowr", frame.data, frame.len);
             encoded_cowr = 1;
           }
         }
-        if (frame.data) g_ws_cw.buf_free(frame);
+        if (frame.data) cw->buf_free(frame);
       }
       if (!encoded_cowr) {
         ec_cowrie_sha256_hex(wb.data, wb.len, cowr_cid);

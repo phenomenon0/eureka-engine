@@ -15,9 +15,9 @@
 
 #include "ec_cowrie.h"
 #include "ec_json.h"
+#include "../host/eureka_cowrie.h"
 
 #include <dirent.h>
-#include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -28,110 +28,15 @@
 #include <time.h>
 #include <unistd.h>
 
-#ifdef _WIN32
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#endif
-
 // ===========================================================================
-// 1. Exact libcowrie_core v1.3.1 C-ABI Function Pointers (include/cowrie.h)
+// 1. Unified Cowrie v1.3.1 Bridge State (delegates dlopen/dlsym to host/eureka_cowrie.h)
 // ===========================================================================
-typedef struct {
-  uint8_t *data;
-  size_t   len;
-  size_t   cap;
-} cw_buf_t;
-
-typedef struct CowrieStatePageHandle cw_sp_handle_t;
-typedef struct CowrieWalHandle       cw_wal_handle_t;
-
-typedef void           (*fn_buf_free_t)(cw_buf_t);
-typedef const char    *(*fn_err_name_t)(int);
-typedef uint8_t        (*fn_has_shani_t)(void);
-typedef int            (*fn_sha256_hex_t)(const uint8_t *, size_t, char *);
-typedef int            (*fn_model_fp_t)(const char *, char *);
-typedef int            (*fn_encode_json_t)(const uint8_t *, size_t, uint8_t, uint8_t, cw_buf_t *);
-typedef int            (*fn_decode_json_t)(const uint8_t *, size_t, cw_buf_t *);
-typedef int            (*fn_frame_verify_t)(const uint8_t *, size_t, uint8_t *, uint8_t *, uint8_t *);
-typedef int            (*fn_project_lens_t)(const uint8_t *, size_t, uint8_t, size_t, cw_buf_t *);
-typedef int            (*fn_project_r2_compact_t)(const uint8_t *, size_t, cw_buf_t *);
-typedef int            (*fn_alpha_handle_t)(const uint8_t *, char *);
-typedef uint8_t        (*fn_propagate_auth_t)(uint8_t, const uint8_t *, size_t);
-typedef uint8_t        (*fn_is_tainted_t)(uint8_t);
-typedef int            (*fn_sp_save_ext_opts_t)(const char *, const char *, const char *, const char *, uint16_t, uint32_t, uint8_t, uint8_t, const uint8_t *, size_t, uint8_t);
-typedef int            (*fn_sp_save_ext_t)(const char *, const char *, const char *, const char *, uint16_t, uint32_t, uint8_t, uint8_t, const uint8_t *, size_t);
-typedef int            (*fn_sp_open_strict_t)(const char *, const char *, const char *, const char *, int, int, uint8_t, cw_sp_handle_t **);
-typedef int            (*fn_sp_probe_header_t)(const char *, const char *, const char *, const char *, int, int, uint32_t *, uint64_t *);
-typedef const uint8_t *(*fn_sp_data_t)(const cw_sp_handle_t *);
-typedef size_t         (*fn_sp_len_t)(const cw_sp_handle_t *);
-typedef uint32_t       (*fn_sp_ctx_tokens_t)(const cw_sp_handle_t *);
-typedef uint8_t        (*fn_sp_hmac_verified_t)(const cw_sp_handle_t *);
-typedef void           (*fn_sp_close_t)(cw_sp_handle_t *);
-
-typedef int            (*fn_ed25519_pubkey_t)(const uint8_t *, uint8_t *);
-typedef int            (*fn_canonical_args_hash_t)(const uint8_t *, size_t, uint8_t *);
-typedef int            (*fn_session_taint_root_t)(const uint8_t *, size_t, uint8_t *, uint8_t *);
-typedef int            (*fn_cap_v2_sign_t)(const uint8_t *, const uint8_t *, uint8_t, const uint8_t *, size_t, const uint8_t *, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t, uint64_t, const uint8_t *, uint8_t *);
-typedef int            (*fn_cap_v2_verify_t)(const uint8_t *, const uint8_t *, uint8_t, const uint8_t *, size_t, const uint8_t *, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t, uint64_t, const uint8_t *, const uint8_t *, uint64_t, uint64_t);
-typedef int            (*fn_lease_v1_sign_json_t)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, cw_buf_t *);
-typedef int            (*fn_lease_v1_verify_json_t)(const uint8_t *, const uint8_t *, const uint8_t *, size_t, const uint8_t *, size_t, uint64_t);
-typedef int            (*fn_lease_check_path_t)(const uint8_t *, size_t, const uint8_t *, size_t, const uint8_t *, size_t, cw_buf_t *);
-
-typedef int            (*fn_wal_open_t)(const char *, uint8_t, cw_wal_handle_t **);
-typedef int            (*fn_wal_append_frame_t)(cw_wal_handle_t *, const uint8_t *, size_t, uint8_t, uint64_t *, uint8_t *);
-typedef size_t         (*fn_wal_len_t)(const cw_wal_handle_t *);
-typedef size_t         (*fn_wal_live_len_t)(const cw_wal_handle_t *);
-typedef int            (*fn_wal_live_frame_at_t)(const cw_wal_handle_t *, size_t, cw_buf_t *);
-typedef void           (*fn_wal_close_t)(cw_wal_handle_t *);
-
-typedef struct {
-  void                      *dl;
-  int                        loaded;
-  int                        shani;
-  fn_buf_free_t              buf_free;
-  fn_err_name_t              err_name;
-  fn_has_shani_t             has_shani;
-  fn_sha256_hex_t            sha256_hex;
-  fn_model_fp_t              model_fp;
-  fn_encode_json_t           encode_json;
-  fn_decode_json_t           decode_json;
-  fn_frame_verify_t          frame_verify;
-  fn_project_lens_t          project_lens;
-  fn_project_r2_compact_t    project_r2_compact;
-  fn_alpha_handle_t          alpha_handle;
-  fn_propagate_auth_t        propagate_auth;
-  fn_is_tainted_t            is_tainted;
-  fn_sp_save_ext_opts_t      sp_save_ext_opts;
-  fn_sp_save_ext_t           sp_save_ext;
-  fn_sp_open_strict_t        sp_open_strict;
-  fn_sp_probe_header_t       sp_probe_header;
-  fn_sp_data_t               sp_data;
-  fn_sp_len_t                sp_len;
-  fn_sp_ctx_tokens_t         sp_ctx_tokens;
-  fn_sp_hmac_verified_t      sp_hmac_verified;
-  fn_sp_close_t              sp_close;
-  fn_ed25519_pubkey_t        ed25519_pubkey;
-  fn_canonical_args_hash_t   canonical_args_hash;
-  fn_session_taint_root_t    session_taint_root;
-  fn_cap_v2_sign_t           cap_v2_sign;
-  fn_cap_v2_verify_t         cap_v2_verify;
-  fn_lease_v1_sign_json_t    lease_v1_sign_json;
-  fn_lease_v1_verify_json_t  lease_v1_verify_json;
-  fn_lease_check_path_t      lease_check_path;
-  fn_wal_open_t              wal_open;
-  fn_wal_append_frame_t      wal_append_frame;
-  fn_wal_len_t               wal_len;
-  fn_wal_live_len_t          wal_live_len;
-  fn_wal_live_frame_at_t     wal_live_frame_at;
-  fn_wal_close_t             wal_close;
-} cw_api_t;
-
-static const char     *EC_RUNTIME_ID = "eureka-creative";
-static cw_api_t        g_cw;
-static pthread_once_t  g_cw_once = PTHREAD_ONCE_INIT;
-static pthread_mutex_t g_cw_mu   = PTHREAD_MUTEX_INITIALIZER;
+static const char            *EC_RUNTIME_ID = "eureka-creative";
+static const EurekaCowrieApi *g_cw_api      = NULL;
+static int                    g_cw_loaded   = 0;
+static int                    g_cw_shani    = 0;
+static pthread_once_t         g_cw_once     = PTHREAD_ONCE_INIT;
+static pthread_mutex_t        g_cw_mu       = PTHREAD_MUTEX_INITIALIZER;
 
 static _Atomic uint64_t g_sp_saves      = 0;
 static _Atomic uint64_t g_sp_hits       = 0;
@@ -176,7 +81,7 @@ typedef struct {
 static trust_rec_t      g_trust[EC_TRUST_MAX];
 static int              g_trust_next      = 0;
 static int              g_trust_count     = 0;
-static cw_wal_handle_t *g_trust_wal       = NULL;
+static CowrieWalHandle *g_trust_wal       = NULL;
 static char             g_trust_wal_dir[320] = {0};
 
 // Forward declarations for startup WAL replay & key loading
@@ -320,162 +225,52 @@ static void cw_default_cache_dir(char *dst, size_t cap) {
   snprintf(dst, cap, "/tmp/eureka-cowrie-cache");
 }
 
-static void cw_strip_basename(char *path) {
-  char *slash = strrchr(path, '/');
-#ifdef _WIN32
-  char *bs = strrchr(path, '\\');
-  if (bs && (!slash || bs > slash)) slash = bs;
-#endif
-  if (slash) *slash = '\0';
-  else path[0] = '\0';
-}
-
 static void cw_load_once(void) {
-  memset(&g_cw, 0, sizeof g_cw);
+  g_cw_api    = NULL;
+  g_cw_loaded = 0;
+  g_cw_shani  = 0;
   cw_default_cache_dir(g_cache_dir, sizeof g_cache_dir);
 
-  char cands[12][512];
-  int nc = 0;
-
-  // 1. Explicit override via COWRIE_LIB env var (highest priority)
-  const char *env_lib = getenv("COWRIE_LIB");
-  if (env_lib && env_lib[0] && nc < 12) {
-    snprintf(cands[nc++], sizeof cands[0], "%s", env_lib);
-  }
-
-#ifdef __APPLE__
-  snprintf(cands[nc++], sizeof cands[0], "@executable_path/libcowrie_core.dylib");
-  snprintf(cands[nc++], sizeof cands[0], "@executable_path/../lib/libcowrie_core.dylib");
-  snprintf(cands[nc++], sizeof cands[0], "libcowrie_core.dylib");
-  snprintf(cands[nc++], sizeof cands[0], "/usr/local/lib/libcowrie_core.dylib");
-#elif defined(_WIN32)
-  {
-    char mod_dir[448] = {0};
-    DWORD n = GetModuleFileNameA(NULL, mod_dir, (DWORD)(sizeof mod_dir - 1));
-    if (n > 0 && n < sizeof mod_dir) {
-      mod_dir[n] = '\0';
-      cw_strip_basename(mod_dir);
-      if (mod_dir[0] && nc + 2 <= 12) {
-        snprintf(cands[nc++], sizeof cands[0], "%s\\cowrie_core.dll", mod_dir);
-        snprintf(cands[nc++], sizeof cands[0], "%s\\libcowrie_core.dll", mod_dir);
-      }
-    }
-  }
-  if (nc < 12) snprintf(cands[nc++], sizeof cands[0], "cowrie_core.dll");
-  if (nc < 12) snprintf(cands[nc++], sizeof cands[0], "libcowrie_core.dll");
-#else
-  // Linux / POSIX: resolve $ORIGIN via /proc/self/exe and dladdr() — zero hardcoded dev paths!
-  {
-    char exe_dir[448] = {0};
-    ssize_t rlen = readlink("/proc/self/exe", exe_dir, sizeof exe_dir - 1);
-    if (rlen > 0) {
-      exe_dir[rlen] = '\0';
-      cw_strip_basename(exe_dir);
-      if (exe_dir[0] && nc + 2 <= 12) {
-        snprintf(cands[nc++], sizeof cands[0], "%s/libcowrie_core.so", exe_dir);
-        snprintf(cands[nc++], sizeof cands[0], "%s/../lib/libcowrie_core.so", exe_dir);
-      }
-    }
-#ifdef __linux__
-    Dl_info dli;
-    if (dladdr((const void *)cw_load_once, &dli) != 0 && dli.dli_fname && strchr(dli.dli_fname, '/')) {
-      char dl_dir[448];
-      snprintf(dl_dir, sizeof dl_dir, "%s", dli.dli_fname);
-      cw_strip_basename(dl_dir);
-      if (dl_dir[0] && strcmp(dl_dir, exe_dir) != 0 && nc < 12) {
-        snprintf(cands[nc++], sizeof cands[0], "%s/libcowrie_core.so", dl_dir);
-      }
-    }
-#endif
-  }
-  if (nc < 12) snprintf(cands[nc++], sizeof cands[0], "libcowrie_core.so");
-  if (nc < 12) snprintf(cands[nc++], sizeof cands[0], "/usr/local/lib/libcowrie_core.so");
-#endif
-
-  void *h = NULL;
-  for (int i = 0; i < nc && !h; i++) {
-    h = dlopen(cands[i], RTLD_NOW | RTLD_LOCAL);
-  }
-  if (!h) {
+  const EurekaCowrieApi *a = eureka_cowrie_get();
+  if (!a) {
     cw_load_owner_keys_from_env_or_dir_locked();
     return;
   }
 
-  g_cw.dl                  = h;
-  g_cw.buf_free            = (fn_buf_free_t)dlsym(h, "cowrie_buf_free");
-  g_cw.err_name            = (fn_err_name_t)dlsym(h, "cowrie_err_name");
-  g_cw.has_shani           = (fn_has_shani_t)dlsym(h, "cowrie_has_shani");
-  g_cw.sha256_hex          = (fn_sha256_hex_t)dlsym(h, "cowrie_sha256_hex");
-  g_cw.model_fp            = (fn_model_fp_t)dlsym(h, "cowrie_model_fingerprint");
-  g_cw.encode_json         = (fn_encode_json_t)dlsym(h, "cowrie_encode_json");
-  g_cw.decode_json         = (fn_decode_json_t)dlsym(h, "cowrie_decode_to_json");
-  g_cw.frame_verify        = (fn_frame_verify_t)dlsym(h, "cowrie_frame_verify");
-  g_cw.project_lens        = (fn_project_lens_t)dlsym(h, "cowrie_project_lens");
-  g_cw.project_r2_compact  = (fn_project_r2_compact_t)dlsym(h, "cowrie_project_r2_compact");
-  g_cw.alpha_handle        = (fn_alpha_handle_t)dlsym(h, "cowrie_alpha_handle");
-  g_cw.propagate_auth      = (fn_propagate_auth_t)dlsym(h, "cowrie_propagate_authority");
-  g_cw.is_tainted          = (fn_is_tainted_t)dlsym(h, "cowrie_is_tainted");
-  g_cw.sp_save_ext_opts    = (fn_sp_save_ext_opts_t)dlsym(h, "cowrie_statepage_save_ext_opts");
-  g_cw.sp_save_ext         = (fn_sp_save_ext_t)dlsym(h, "cowrie_statepage_save_ext");
-  g_cw.sp_open_strict      = (fn_sp_open_strict_t)dlsym(h, "cowrie_statepage_open_strict");
-  g_cw.sp_probe_header     = (fn_sp_probe_header_t)dlsym(h, "cowrie_statepage_probe_header");
-  g_cw.sp_data             = (fn_sp_data_t)dlsym(h, "cowrie_statepage_data");
-  g_cw.sp_len              = (fn_sp_len_t)dlsym(h, "cowrie_statepage_len");
-  g_cw.sp_ctx_tokens       = (fn_sp_ctx_tokens_t)dlsym(h, "cowrie_statepage_ctx_tokens");
-  g_cw.sp_hmac_verified    = (fn_sp_hmac_verified_t)dlsym(h, "cowrie_statepage_hmac_verified");
-  g_cw.sp_close            = (fn_sp_close_t)dlsym(h, "cowrie_statepage_close");
-  g_cw.ed25519_pubkey      = (fn_ed25519_pubkey_t)dlsym(h, "cowrie_ed25519_pubkey");
-  g_cw.canonical_args_hash = (fn_canonical_args_hash_t)dlsym(h, "cowrie_canonical_args_hash");
-  g_cw.session_taint_root  = (fn_session_taint_root_t)dlsym(h, "cowrie_session_taint_root");
-  g_cw.cap_v2_sign         = (fn_cap_v2_sign_t)dlsym(h, "cowrie_cap_v2_sign");
-  g_cw.cap_v2_verify       = (fn_cap_v2_verify_t)dlsym(h, "cowrie_cap_v2_verify");
-  g_cw.lease_v1_sign_json  = (fn_lease_v1_sign_json_t)dlsym(h, "cowrie_lease_v1_sign_json");
-  g_cw.lease_v1_verify_json= (fn_lease_v1_verify_json_t)dlsym(h, "cowrie_lease_v1_verify_json");
-  g_cw.lease_check_path    = (fn_lease_check_path_t)dlsym(h, "cowrie_lease_check_path");
-  g_cw.wal_open            = (fn_wal_open_t)dlsym(h, "cowrie_wal_open");
-  g_cw.wal_append_frame    = (fn_wal_append_frame_t)dlsym(h, "cowrie_wal_append_frame");
-  g_cw.wal_len             = (fn_wal_len_t)dlsym(h, "cowrie_wal_len");
-  g_cw.wal_live_len        = (fn_wal_live_len_t)dlsym(h, "cowrie_wal_live_len");
-  g_cw.wal_live_frame_at   = (fn_wal_live_frame_at_t)dlsym(h, "cowrie_wal_live_frame_at");
-  g_cw.wal_close           = (fn_wal_close_t)dlsym(h, "cowrie_wal_close");
-
   // Require full Cowrie v1.3.1 Plane A/B/D ABI (+ Plane C strict StatePages on Unix)
-  int core_ok = (g_cw.buf_free && g_cw.sha256_hex && g_cw.encode_json && g_cw.frame_verify &&
-                 g_cw.project_lens && g_cw.project_r2_compact && g_cw.alpha_handle &&
-                 g_cw.propagate_auth && g_cw.is_tainted &&
-                 g_cw.canonical_args_hash && g_cw.cap_v2_verify && g_cw.lease_v1_verify_json);
+  int core_ok = (a->buf_free && a->sha256_hex && a->encode_json && a->frame_verify &&
+                 a->project_lens && a->project_r2_compact && a->alpha_handle &&
+                 a->trust_ready && a->canonical_args_hash);
 #ifndef _WIN32
-  int sp_ok = (g_cw.sp_save_ext_opts && g_cw.sp_open_strict && g_cw.sp_probe_header &&
-               g_cw.sp_data && g_cw.sp_len && g_cw.sp_close);
+  int sp_ok = a->sp_ready;
 #else
   int sp_ok = 1;
 #endif
   if (!core_ok || !sp_ok) {
-    dlclose(h);
-    memset(&g_cw, 0, sizeof g_cw);
     cw_load_owner_keys_from_env_or_dir_locked();
     return;
   }
 
-  g_cw.loaded = 1;
-  g_cw.shani  = g_cw.has_shani ? (int)g_cw.has_shani() : 0;
+  g_cw_api    = a;
+  g_cw_loaded = 1;
+  g_cw_shani  = a->has_shani ? (int)a->has_shani() : 0;
   cw_load_owner_keys_from_env_or_dir_locked();
   cw_wal_ensure_open_locked(0); // Replay existing <cache_dir>/trust.cwwal on startup if present
 }
 
 int ec_cowrie_init(void) {
   pthread_once(&g_cw_once, cw_load_once);
-  return g_cw.loaded ? 0 : -1;
+  return g_cw_loaded ? 0 : -1;
 }
 
 int ec_cowrie_available(void) {
   pthread_once(&g_cw_once, cw_load_once);
-  return g_cw.loaded;
+  return g_cw_loaded;
 }
 
 int ec_cowrie_has_shani(void) {
   pthread_once(&g_cw_once, cw_load_once);
-  return g_cw.loaded ? g_cw.shani : 0;
+  return g_cw_loaded ? g_cw_shani : 0;
 }
 
 // Create private 0700 cache directories (prevents multi-user /tmp StatePage poisoning)
@@ -566,7 +361,7 @@ const char *ec_cowrie_get_cache_dir(void) {
 size_t ec_cowrie_trust_wal_len(void) {
   pthread_once(&g_cw_once, cw_load_once);
   pthread_mutex_lock(&g_cw_mu);
-  size_t n = (g_trust_wal && g_cw.wal_len) ? g_cw.wal_len(g_trust_wal) : 0;
+  size_t n = (g_trust_wal && g_cw_api->wal_len) ? g_cw_api->wal_len(g_trust_wal) : 0;
   pthread_mutex_unlock(&g_cw_mu);
   return n;
 }
@@ -575,15 +370,15 @@ void ec_cowrie_get_stats(ec_cowrie_stats_t *out) {
   if (!out) return;
   memset(out, 0, sizeof *out);
   pthread_once(&g_cw_once, cw_load_once);
-  out->enabled       = g_cw.loaded;
-  out->shani         = g_cw.shani;
+  out->enabled       = g_cw_loaded;
+  out->shani         = g_cw_shani;
   out->sp_saves      = atomic_load(&g_sp_saves);
   out->sp_hits       = atomic_load(&g_sp_hits);
   out->sp_misses     = atomic_load(&g_sp_misses);
   out->sp_mismatches = atomic_load(&g_sp_mismatches);
   pthread_mutex_lock(&g_cw_mu);
   out->trust_entries = g_trust_count;
-  out->wal_entries   = (g_trust_wal && g_cw.wal_len) ? g_cw.wal_len(g_trust_wal) : 0;
+  out->wal_entries   = (g_trust_wal && g_cw_api->wal_len) ? g_cw_api->wal_len(g_trust_wal) : 0;
   snprintf(out->cache_dir, sizeof out->cache_dir, "%s", g_cache_dir);
   pthread_mutex_unlock(&g_cw_mu);
 }
@@ -623,10 +418,10 @@ static void cw_put_le64(uint8_t out[8], uint64_t v) {
 int ec_cowrie_sha256_hex(const void *data, size_t len, char out_hex_65[65]) {
   if (!out_hex_65) return -1;
   pthread_once(&g_cw_once, cw_load_once);
-  if (g_cw.loaded && g_cw.sha256_hex) {
+  if (g_cw_loaded && g_cw_api->sha256_hex) {
     static const uint8_t dummy = 0;
     const uint8_t *ptr = (data && len > 0) ? (const uint8_t *)data : &dummy;
-    if (g_cw.sha256_hex(ptr, len, out_hex_65) == 0) return 0;
+    if (g_cw_api->sha256_hex(ptr, len, out_hex_65) == 0) return 0;
   }
   cw_sha256_fallback_hex(data, len, out_hex_65);
   return 0;
@@ -639,8 +434,8 @@ int ec_cowrie_file_fingerprint(const char *path, char out_hex_65[65]) {
     return ec_cowrie_sha256_hex("empty", 5, out_hex_65);
   }
   pthread_once(&g_cw_once, cw_load_once);
-  if (g_cw.loaded && g_cw.model_fp) {
-    if (g_cw.model_fp(path, out_hex_65) == 0) return 0;
+  if (g_cw_loaded && g_cw_api->model_fingerprint) {
+    if (g_cw_api->model_fingerprint(path, out_hex_65) == 0) return 0;
   }
   // Exact byte-for-byte parity with cowrie-core/src/shard.rs::fingerprint_model_file
   struct stat st;
@@ -742,15 +537,15 @@ int ec_cowrie_sp_save_file(
     uint32_t ctx_tokens, uint8_t kv_quant,
     const void *state_data, size_t state_len) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (!g_cw.loaded || !path || !model_sha_64 || !doc_cid_64 || !state_data || state_len == 0) {
+  if (!g_cw_loaded || !path || !model_sha_64 || !doc_cid_64 || !state_data || state_len == 0) {
     return -1;
   }
   uint8_t durable = cw_sp_durable_flag();
-  int rc = g_cw.sp_save_ext_opts
-      ? g_cw.sp_save_ext_opts(path, model_sha_64, doc_cid_64, EC_RUNTIME_ID, 1,
+  int rc = g_cw_api->sp_save_ext_opts
+      ? g_cw_api->sp_save_ext_opts(path, model_sha_64, doc_cid_64, EC_RUNTIME_ID, 1,
                               ctx_tokens, kv_quant, 0, (const uint8_t *)state_data, state_len, durable)
-      : (g_cw.sp_save_ext
-          ? g_cw.sp_save_ext(path, model_sha_64, doc_cid_64, EC_RUNTIME_ID, 1,
+      : (g_cw_api->sp_save_ext
+          ? g_cw_api->sp_save_ext(path, model_sha_64, doc_cid_64, EC_RUNTIME_ID, 1,
                              ctx_tokens, kv_quant, 0, (const uint8_t *)state_data, state_len)
           : -1);
   if (rc == 0) {
@@ -768,10 +563,10 @@ int ec_cowrie_sp_probe_file(
     uint32_t *out_ctx_tokens,
     uint64_t *out_state_len) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (!g_cw.loaded || !g_cw.sp_probe_header || !path || !expected_model_sha_64 || !expected_doc_cid_64) {
+  if (!g_cw_loaded || !g_cw_api->sp_probe_header || !path || !expected_model_sha_64 || !expected_doc_cid_64) {
     return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
-  int rc = g_cw.sp_probe_header(
+  int rc = g_cw_api->sp_probe_header(
       path, expected_model_sha_64, expected_doc_cid_64, EC_RUNTIME_ID,
       expected_kv_quant, -1, out_ctx_tokens, out_state_len);
   return rc == 0 ? 0 : (rc > 0 ? -rc : -1);
@@ -786,16 +581,16 @@ int ec_cowrie_sp_mmap_open_file(
     ec_cowrie_sp_view_t *out_view) {
   if (out_view) memset(out_view, 0, sizeof *out_view);
   pthread_once(&g_cw_once, cw_load_once);
-  if (!g_cw.loaded || !g_cw.sp_open_strict || !path || !expected_model_sha_64 ||
+  if (!g_cw_loaded || !g_cw_api->sp_open_strict || !path || !expected_model_sha_64 ||
       !expected_doc_cid_64 || !out_view) {
     return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
 
   // O(1) header + HMAC + pin probe via pread before mmap+Merkle payload verification
-  if (g_cw.sp_probe_header) {
+  if (g_cw_api->sp_probe_header) {
     uint32_t ptok = 0;
     uint64_t plen = 0;
-    int prc = g_cw.sp_probe_header(
+    int prc = g_cw_api->sp_probe_header(
         path, expected_model_sha_64, expected_doc_cid_64, EC_RUNTIME_ID,
         expected_kv_quant, -1, &ptok, &plen);
     if (prc != 0) {
@@ -809,8 +604,8 @@ int ec_cowrie_sp_mmap_open_file(
     }
   }
 
-  cw_sp_handle_t *h = NULL;
-  int rc = g_cw.sp_open_strict(
+  CowrieStatePageHandle *h = NULL;
+  int rc = g_cw_api->sp_open_strict(
       path, expected_model_sha_64, expected_doc_cid_64, EC_RUNTIME_ID,
       expected_kv_quant, -1, 1, &h);
   if (rc != 0 || !h) {
@@ -819,10 +614,10 @@ int ec_cowrie_sp_mmap_open_file(
     return rc > 0 ? -rc : -1;
   }
 
-  size_t slen = g_cw.sp_len(h);
-  const uint8_t *sptr = g_cw.sp_data(h);
+  size_t slen = g_cw_api->sp_len(h);
+  const uint8_t *sptr = g_cw_api->sp_data(h);
   if (!sptr || slen == 0 || (expected_len > 0 && slen != expected_len)) {
-    g_cw.sp_close(h);
+    g_cw_api->sp_close(h);
     atomic_fetch_add(&g_sp_misses, 1);
     return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
@@ -830,16 +625,16 @@ int ec_cowrie_sp_mmap_open_file(
   out_view->handle        = h;
   out_view->data          = sptr;
   out_view->len           = slen;
-  out_view->ctx_tokens    = g_cw.sp_ctx_tokens ? g_cw.sp_ctx_tokens(h) : 0u;
-  out_view->hmac_verified = g_cw.sp_hmac_verified ? g_cw.sp_hmac_verified(h) : 0u;
+  out_view->ctx_tokens    = g_cw_api->sp_ctx_tokens ? g_cw_api->sp_ctx_tokens(h) : 0u;
+  out_view->hmac_verified = g_cw_api->sp_hmac_verified ? g_cw_api->sp_hmac_verified(h) : 0u;
   atomic_fetch_add(&g_sp_hits, 1);
   return 0;
 }
 
 void ec_cowrie_sp_mmap_close(ec_cowrie_sp_view_t *view) {
   if (!view) return;
-  if (view->handle && g_cw.loaded && g_cw.sp_close) {
-    g_cw.sp_close((cw_sp_handle_t *)view->handle);
+  if (view->handle && g_cw_loaded && g_cw_api->sp_close) {
+    g_cw_api->sp_close((CowrieStatePageHandle *)view->handle);
   }
   memset(view, 0, sizeof *view);
 }
@@ -953,8 +748,8 @@ int ec_cowrie_sp_purge_prefix(const char *ns_prefix) {
 // ===========================================================================
 uint8_t ec_cowrie_propagate_authority(uint8_t base_auth, const uint8_t *parents, size_t n_parents) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (g_cw.loaded && g_cw.propagate_auth) {
-    return g_cw.propagate_auth(base_auth, parents, n_parents);
+  if (g_cw_loaded && g_cw_api->propagate_authority) {
+    return g_cw_api->propagate_authority(base_auth, parents, n_parents);
   }
   uint8_t eff = base_auth;
   if ((eff & (EC_COWRIE_BIT_TAINTED | EC_COWRIE_AUTH_UNTRUSTED_EXT)) != 0) {
@@ -970,25 +765,25 @@ uint8_t ec_cowrie_propagate_authority(uint8_t base_auth, const uint8_t *parents,
 
 int ec_cowrie_is_tainted(uint8_t authority) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (g_cw.loaded && g_cw.is_tainted) {
-    return (int)g_cw.is_tainted(authority);
+  if (g_cw_loaded && g_cw_api->is_tainted) {
+    return (int)g_cw_api->is_tainted(authority);
   }
   return ((authority & (EC_COWRIE_BIT_TAINTED | EC_COWRIE_AUTH_UNTRUSTED_EXT)) != 0) ? 1 : 0;
 }
 
 int ec_cowrie_ed25519_pubkey(const uint8_t seed_32[32], uint8_t out_pubkey_32[32]) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (!g_cw.loaded || !g_cw.ed25519_pubkey || !seed_32 || !out_pubkey_32) return -EC_COWRIE_ERR_INVALID_CONTRACT;
-  int rc = g_cw.ed25519_pubkey(seed_32, out_pubkey_32);
+  if (!g_cw_loaded || !g_cw_api->ed25519_pubkey || !seed_32 || !out_pubkey_32) return -EC_COWRIE_ERR_INVALID_CONTRACT;
+  int rc = g_cw_api->ed25519_pubkey(seed_32, out_pubkey_32);
   return rc == 0 ? 0 : -rc;
 }
 
 int ec_cowrie_canonical_args_hash(const char *args_json, size_t args_len, uint8_t out_hash_32[32]) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (!g_cw.loaded || !g_cw.canonical_args_hash || !out_hash_32) return -EC_COWRIE_ERR_INVALID_CONTRACT;
+  if (!g_cw_loaded || !g_cw_api->canonical_args_hash || !out_hash_32) return -EC_COWRIE_ERR_INVALID_CONTRACT;
   const char *aj = (args_json && args_json[0]) ? args_json : "{}";
   size_t alen = (args_len > 0) ? args_len : strlen(aj);
-  int rc = g_cw.canonical_args_hash((const uint8_t *)aj, alen, out_hash_32);
+  int rc = g_cw_api->canonical_args_hash((const uint8_t *)aj, alen, out_hash_32);
   return rc == 0 ? 0 : -rc;
 }
 
@@ -996,8 +791,8 @@ int ec_cowrie_session_taint_root(
     const uint8_t *cids_34_flat, size_t cid_count,
     uint8_t out_root_32[32], uint8_t out_root_cid_34[34]) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (!g_cw.loaded || !g_cw.session_taint_root) return -EC_COWRIE_ERR_INVALID_CONTRACT;
-  int rc = g_cw.session_taint_root(cids_34_flat, cid_count, out_root_32, out_root_cid_34);
+  if (!g_cw_loaded || !g_cw_api->session_taint_root) return -EC_COWRIE_ERR_INVALID_CONTRACT;
+  int rc = g_cw_api->session_taint_root(cids_34_flat, cid_count, out_root_32, out_root_cid_34);
   return rc == 0 ? 0 : -rc;
 }
 
@@ -1014,11 +809,11 @@ int ec_cowrie_cap_v2_sign(
     const uint8_t nonce_16[16],
     uint8_t out_sig_64[64]) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (!g_cw.loaded || !g_cw.cap_v2_sign || !seed_32 || !target_cid_34 || !tool || !args_hash_32 ||
+  if (!g_cw_loaded || !g_cw_api->cap_v2_sign || !seed_32 || !target_cid_34 || !tool || !args_hash_32 ||
       !dest || !sess || !nonce_16 || !out_sig_64) {
     return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
-  int rc = g_cw.cap_v2_sign(
+  int rc = g_cw_api->cap_v2_sign(
       seed_32, target_cid_34, action_code,
       (const uint8_t *)tool, strlen(tool),
       args_hash_32,
@@ -1034,19 +829,19 @@ int ec_cowrie_lease_v1_sign_json(
     const char *spec_json, size_t spec_len,
     char *out_json, size_t out_cap) {
   pthread_once(&g_cw_once, cw_load_once);
-  if (!g_cw.loaded || !g_cw.lease_v1_sign_json || !seed_32 || !spec_json || !out_json || out_cap < 16) {
+  if (!g_cw_loaded || !g_cw_api->lease_v1_sign_json || !seed_32 || !spec_json || !out_json || out_cap < 16) {
     return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
   size_t slen = spec_len > 0 ? spec_len : strlen(spec_json);
-  cw_buf_t ob = {0};
-  int rc = g_cw.lease_v1_sign_json(seed_32, high_risk_seed_32_or_null, (const uint8_t *)spec_json, slen, &ob);
+  CowrieBuf ob = {0};
+  int rc = g_cw_api->lease_v1_sign_json(seed_32, high_risk_seed_32_or_null, (const uint8_t *)spec_json, slen, &ob);
   if (rc != 0 || !ob.data || ob.len + 1 > out_cap) {
-    if (ob.data) g_cw.buf_free(ob);
+    if (ob.data) g_cw_api->buf_free(ob);
     return rc > 0 ? -rc : -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
   memcpy(out_json, ob.data, ob.len);
   out_json[ob.len] = '\0';
-  g_cw.buf_free(ob);
+  g_cw_api->buf_free(ob);
   return 0;
 }
 
@@ -1129,31 +924,31 @@ static void trust_upsert_locked(const ec_cowrie_trust_meta_t *meta_in, const cha
 
 // Replay all live frames from <cache_dir>/trust.cwwal into g_trust[] (preserves taint across restarts!)
 static void cw_wal_replay_locked(void) {
-  if (!g_cw.loaded || !g_trust_wal || !g_cw.wal_live_len || !g_cw.wal_live_frame_at) return;
-  size_t nlive = g_cw.wal_live_len(g_trust_wal);
+  if (!g_cw_loaded || !g_trust_wal || !g_cw_api->wal_live_len || !g_cw_api->wal_live_frame_at) return;
+  size_t nlive = g_cw_api->wal_live_len(g_trust_wal);
   for (size_t i = 0; i < nlive; i++) {
-    cw_buf_t fb = {0};
-    if (g_cw.wal_live_frame_at(g_trust_wal, i, &fb) != 0 || !fb.data || fb.len == 0) {
-      if (fb.data) g_cw.buf_free(fb);
+    CowrieBuf fb = {0};
+    if (g_cw_api->wal_live_frame_at(g_trust_wal, i, &fb) != 0 || !fb.data || fb.len == 0) {
+      if (fb.data) g_cw_api->buf_free(fb);
       continue;
     }
     uint8_t v_auth = 0, v_epi = 0, frame_cid34[34] = {0};
-    if (g_cw.frame_verify(fb.data, fb.len, &v_auth, &v_epi, frame_cid34) == 0) {
+    if (g_cw_api->frame_verify(fb.data, fb.len, &v_auth, &v_epi, frame_cid34) == 0) {
       ec_cowrie_trust_meta_t m;
       memset(&m, 0, sizeof m);
       m.ok        = 1;
       m.authority = v_auth;
       m.epistemic = v_epi;
-      m.tainted   = g_cw.is_tainted ? (int)g_cw.is_tainted(v_auth)
+      m.tainted   = g_cw_api->is_tainted ? (int)g_cw_api->is_tainted(v_auth)
                                     : (((v_auth & (EC_COWRIE_BIT_TAINTED | EC_COWRIE_AUTH_UNTRUSTED_EXT)) != 0) ? 1 : 0);
 
       char src[64] = "wal_replay";
       char lbl[96] = "restored";
       int decoded_envelope = 0;
 
-      if (g_cw.decode_json) {
-        cw_buf_t jb = {0};
-        if (g_cw.decode_json(fb.data, fb.len, &jb) == 0 && jb.data && jb.len > 0) {
+      if (g_cw_api->decode_to_json) {
+        CowrieBuf jb = {0};
+        if (g_cw_api->decode_to_json(fb.data, fb.len, &jb) == 0 && jb.data && jb.len > 0) {
           char *jstr = (char *)malloc(jb.len + 1);
           if (jstr) {
             memcpy(jstr, jb.data, jb.len);
@@ -1163,7 +958,7 @@ static void cw_wal_replay_locked(void) {
             uint8_t env_cid34[34];
             if (cw_hex_to_bytes(env_cid, env_cid34, 34)) {
               snprintf(m.cid_hex, sizeof m.cid_hex, "%s", env_cid);
-              if (g_cw.alpha_handle(env_cid34, m.handle) != 0) {
+              if (g_cw_api->alpha_handle(env_cid34, m.handle) != 0) {
                 snprintf(m.handle, sizeof m.handle, "@%.10s", m.cid_hex);
               }
               ec_json_get_str(jstr, "source", src, sizeof src, "wal_replay");
@@ -1177,33 +972,33 @@ static void cw_wal_replay_locked(void) {
             free(jstr);
           }
         }
-        if (jb.data) g_cw.buf_free(jb);
+        if (jb.data) g_cw_api->buf_free(jb);
       }
 
       if (!decoded_envelope) {
         // Fallback: direct non-envelope COWR frame persisted in WAL
         cw_bytes_to_hex(frame_cid34, 34, m.cid_hex);
-        if (g_cw.alpha_handle(frame_cid34, m.handle) != 0) {
+        if (g_cw_api->alpha_handle(frame_cid34, m.handle) != 0) {
           snprintf(m.handle, sizeof m.handle, "@%.10s", m.cid_hex);
         }
         m.raw_bytes  = fb.len;
         m.cowr_bytes = fb.len;
-        cw_buf_t b0 = {0};
-        if (g_cw.project_lens(fb.data, fb.len, 0, 0, &b0) == 0 && b0.data && b0.len > 0) {
+        CowrieBuf b0 = {0};
+        if (g_cw_api->project_lens(fb.data, fb.len, 0, 0, &b0) == 0 && b0.data && b0.len > 0) {
           size_t cp = b0.len < sizeof(m.r0) - 1 ? b0.len : sizeof(m.r0) - 1;
           memcpy(m.r0, b0.data, cp);
           m.r0[cp] = '\0';
         }
-        if (b0.data) g_cw.buf_free(b0);
+        if (b0.data) g_cw_api->buf_free(b0);
       }
       trust_upsert_locked(&m, src, lbl);
     }
-    g_cw.buf_free(fb);
+    g_cw_api->buf_free(fb);
   }
 }
 
 static void cw_wal_ensure_open_locked(int create_if_missing) {
-  if (!g_cw.loaded || !g_cw.wal_open || !g_cache_dir[0]) return;
+  if (!g_cw_loaded || !g_cw_api->wal_open || !g_cache_dir[0]) return;
   if (g_trust_wal && strcmp(g_trust_wal_dir, g_cache_dir) == 0) return;
 
   char wpath[400];
@@ -1215,13 +1010,13 @@ static void cw_wal_ensure_open_locked(int create_if_missing) {
     cw_mkdir_p(g_cache_dir);
   }
 
-  if (g_trust_wal && g_cw.wal_close) {
-    g_cw.wal_close(g_trust_wal);
+  if (g_trust_wal && g_cw_api->wal_close) {
+    g_cw_api->wal_close(g_trust_wal);
     g_trust_wal = NULL;
     g_trust_wal_dir[0] = '\0';
   }
-  cw_wal_handle_t *wh = NULL;
-  if (g_cw.wal_open(wpath, 1, &wh) == 0 && wh) {
+  CowrieWalHandle *wh = NULL;
+  if (g_cw_api->wal_open(wpath, 1, &wh) == 0 && wh) {
     g_trust_wal = wh;
     snprintf(g_trust_wal_dir, sizeof g_trust_wal_dir, "%s", g_cache_dir);
     cw_wal_replay_locked();
@@ -1230,7 +1025,7 @@ static void cw_wal_ensure_open_locked(int create_if_missing) {
 
 static void cw_wal_persist_record_locked(
     const ec_cowrie_trust_meta_t *meta, const char *source, const char *label) {
-  if (!g_cw.loaded || !g_cw.wal_open || !g_cw.wal_append_frame || !meta || !meta->cid_hex[0]) return;
+  if (!g_cw_loaded || !g_cw_api->wal_open || !g_cw_api->wal_append_frame || !meta || !meta->cid_hex[0]) return;
   cw_wal_ensure_open_locked(1);
   if (!g_trust_wal) return;
 
@@ -1247,14 +1042,14 @@ static void cw_wal_persist_record_locked(
       meta->cid_hex, e_src, e_lbl, meta->raw_bytes, meta->cowr_bytes, e_r0, e_r1);
   if (n <= 0 || (size_t)n >= sizeof env_json) return;
 
-  cw_buf_t frame = {0};
-  if (g_cw.encode_json((const uint8_t *)env_json, (size_t)n, meta->authority, meta->epistemic, &frame) == 0 &&
+  CowrieBuf frame = {0};
+  if (g_cw_api->encode_json((const uint8_t *)env_json, (size_t)n, meta->authority, meta->epistemic, &frame) == 0 &&
       frame.data && frame.len > 0) {
     uint64_t seq = 0;
     uint8_t out_cid[34];
-    g_cw.wal_append_frame(g_trust_wal, frame.data, frame.len, 1u, &seq, out_cid);
+    g_cw_api->wal_append_frame(g_trust_wal, frame.data, frame.len, 1u, &seq, out_cid);
   }
-  if (frame.data) g_cw.buf_free(frame);
+  if (frame.data) g_cw_api->buf_free(frame);
 }
 
 int ec_cowrie_canonical_json_cid(
@@ -1265,19 +1060,19 @@ int ec_cowrie_canonical_json_cid(
   if (out_cowr_len) *out_cowr_len = 0;
   if (!ec_cowrie_available()) return -1;
 
-  cw_buf_t frame = {0};
-  int rc = g_cw.encode_json((const uint8_t *)json, json_len, authority, EC_COWRIE_EPI_OBSERVED, &frame);
+  CowrieBuf frame = {0};
+  int rc = g_cw_api->encode_json((const uint8_t *)json, json_len, authority, EC_COWRIE_EPI_OBSERVED, &frame);
   if (rc != 0 || !frame.data || frame.len == 0) {
-    if (frame.data) g_cw.buf_free(frame);
+    if (frame.data) g_cw_api->buf_free(frame);
     return rc > 0 ? -rc : -1;
   }
   uint8_t v_auth = 0, v_epi = 0, cid34[34] = {0};
-  int vrc = g_cw.frame_verify(frame.data, frame.len, &v_auth, &v_epi, cid34);
+  int vrc = g_cw_api->frame_verify(frame.data, frame.len, &v_auth, &v_epi, cid34);
   if (vrc == 0) {
     cw_bytes_to_hex(cid34, 34, out_cid_hex);
     if (out_cowr_len) *out_cowr_len = frame.len;
   }
-  g_cw.buf_free(frame);
+  g_cw_api->buf_free(frame);
   return vrc == 0 ? 0 : -vrc;
 }
 
@@ -1323,12 +1118,12 @@ int ec_cowrie_trust_register_json(
   meta.tainted   = tainted;
   meta.raw_bytes = json_len;
 
-  if (g_cw.loaded) {
-    cw_buf_t frame = {0};
-    int rc = g_cw.encode_json((const uint8_t *)json, json_len, eff_auth, EC_COWRIE_EPI_OBSERVED, &frame);
+  if (g_cw_loaded) {
+    CowrieBuf frame = {0};
+    int rc = g_cw_api->encode_json((const uint8_t *)json, json_len, eff_auth, EC_COWRIE_EPI_OBSERVED, &frame);
     if (rc == 0 && frame.data && frame.len > 0) {
       uint8_t v_auth = 0, v_epi = 0, cid34[34] = {0};
-      if (g_cw.frame_verify(frame.data, frame.len, &v_auth, &v_epi, cid34) == 0) {
+      if (g_cw_api->frame_verify(frame.data, frame.len, &v_auth, &v_epi, cid34) == 0) {
         meta.ok         = 1;
         meta.authority  = v_auth;
         meta.epistemic  = v_epi;
@@ -1336,27 +1131,27 @@ int ec_cowrie_trust_register_json(
         meta.cowr_bytes = frame.len;
         cw_bytes_to_hex(cid34, 34, meta.cid_hex);
 
-        if (g_cw.alpha_handle(cid34, meta.handle) != 0) {
+        if (g_cw_api->alpha_handle(cid34, meta.handle) != 0) {
           snprintf(meta.handle, sizeof meta.handle, "@%.10s", meta.cid_hex);
         }
 
-        cw_buf_t b0 = {0}, b1 = {0};
-        if (g_cw.project_lens(frame.data, frame.len, EC_COWRIE_LENS_R0, 0, &b0) == 0 && b0.data && b0.len > 0) {
+        CowrieBuf b0 = {0}, b1 = {0};
+        if (g_cw_api->project_lens(frame.data, frame.len, EC_COWRIE_LENS_R0, 0, &b0) == 0 && b0.data && b0.len > 0) {
           size_t cp = b0.len < sizeof(meta.r0) - 1 ? b0.len : sizeof(meta.r0) - 1;
           memcpy(meta.r0, b0.data, cp);
           meta.r0[cp] = '\0';
         }
-        if (b0.data) g_cw.buf_free(b0);
+        if (b0.data) g_cw_api->buf_free(b0);
 
-        if (g_cw.project_lens(frame.data, frame.len, EC_COWRIE_LENS_R1, 0, &b1) == 0 && b1.data && b1.len > 0) {
+        if (g_cw_api->project_lens(frame.data, frame.len, EC_COWRIE_LENS_R1, 0, &b1) == 0 && b1.data && b1.len > 0) {
           size_t cp = b1.len < sizeof(meta.r1) - 1 ? b1.len : sizeof(meta.r1) - 1;
           memcpy(meta.r1, b1.data, cp);
           meta.r1[cp] = '\0';
         }
-        if (b1.data) g_cw.buf_free(b1);
+        if (b1.data) g_cw_api->buf_free(b1);
       }
     }
-    if (frame.data) g_cw.buf_free(frame);
+    if (frame.data) g_cw_api->buf_free(frame);
   }
 
   if (!meta.ok) {
@@ -1378,7 +1173,7 @@ int ec_cowrie_trust_register_json(
     meta.authority = cur->authority;
     meta.tainted   = cur->tainted;
   }
-  if (g_cw.loaded && strlen(meta.cid_hex) == 68) {
+  if (g_cw_loaded && strlen(meta.cid_hex) == 68) {
     cw_wal_persist_record_locked(&meta, source, label);
   }
   pthread_mutex_unlock(&g_cw_mu);
@@ -1451,7 +1246,7 @@ static int cw_verify_cap_v2_auth(
     const uint8_t session_root_cid_34[34],
     uint64_t now_secs,
     char *err_detail, size_t err_cap) {
-  if (!g_cw.loaded || !g_cw.cap_v2_verify || !g_cw.canonical_args_hash) {
+  if (!g_cw_loaded || !g_cw_api->cap_v2_verify || !g_cw_api->canonical_args_hash) {
     snprintf(err_detail, err_cap, "cowrie_v131_unavailable");
     return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
@@ -1539,7 +1334,7 @@ static int cw_verify_cap_v2_auth(
 
   const char *aj = (auth->args_json && auth->args_json[0]) ? auth->args_json : "{}";
   size_t alen = auth->args_json_len > 0 ? auth->args_json_len : strlen(aj);
-  int ah_rc = g_cw.canonical_args_hash((const uint8_t *)aj, alen, args_hash);
+  int ah_rc = g_cw_api->canonical_args_hash((const uint8_t *)aj, alen, args_hash);
   if (ah_rc != 0) {
     snprintf(err_detail, err_cap, "cap_v2_invalid_args_json");
     return -ah_rc;
@@ -1553,7 +1348,7 @@ static int cw_verify_cap_v2_auth(
     return -EC_COWRIE_ERR_AUTH_MAC_MISMATCH;
   }
 
-  int vrc = g_cw.cap_v2_verify(
+  int vrc = g_cw_api->cap_v2_verify(
       owner_pk, target_cid, (uint8_t)act_code,
       (const uint8_t *)use_tool, strlen(use_tool),
       args_hash,
@@ -1561,7 +1356,7 @@ static int cw_verify_cap_v2_auth(
       (const uint8_t *)exp_sess, strlen(exp_sess),
       issued_at, expiry, nonce, sig, now_secs, 300ULL);
   if (vrc != 0) {
-    const char *ename = g_cw.err_name ? g_cw.err_name(vrc) : "ERR_AUTH_MAC_MISMATCH";
+    const char *ename = g_cw_api->err_name ? g_cw_api->err_name(vrc) : "ERR_AUTH_MAC_MISMATCH";
     snprintf(err_detail, err_cap, "cap_v2_verify_%s", ename);
     return -vrc;
   }
@@ -1584,7 +1379,7 @@ static int cw_verify_lease_v1_auth(
     int tainted,
     uint64_t now_secs,
     char *err_detail, size_t err_cap) {
-  if (!g_cw.loaded || !g_cw.lease_v1_verify_json) {
+  if (!g_cw_loaded || !g_cw_api->lease_v1_verify_json) {
     snprintf(err_detail, err_cap, "cowrie_v131_unavailable");
     return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
@@ -1612,14 +1407,14 @@ static int cw_verify_lease_v1_auth(
   lbuf[llen] = '\0';
 
   const char *subj = (auth->session_id && auth->session_id[0]) ? auth->session_id : "eureka-creative-session";
-  int vrc = g_cw.lease_v1_verify_json(
+  int vrc = g_cw_api->lease_v1_verify_json(
       owner_pk, has_hr ? hr_pk : NULL,
       (const uint8_t *)lbuf, llen,
       (const uint8_t *)subj, strlen(subj),
       now_secs);
   if (vrc != 0) {
     free(lbuf);
-    const char *ename = g_cw.err_name ? g_cw.err_name(vrc) : "ERR_AUTH_MAC_MISMATCH";
+    const char *ename = g_cw_api->err_name ? g_cw_api->err_name(vrc) : "ERR_AUTH_MAC_MISMATCH";
     snprintf(err_detail, err_cap, "lease_v1_verify_%s", ename);
     return -vrc;
   }
@@ -1654,7 +1449,7 @@ static int cw_verify_lease_v1_auth(
   }
 
   // Optional workspace path confinement via cowrie_lease_check_path when args contain "path"
-  if (g_cw.lease_check_path && auth->args_json && auth->args_json[0]) {
+  if (g_cw_api->lease_check_path && auth->args_json && auth->args_json[0]) {
     size_t alen = auth->args_json_len > 0 ? auth->args_json_len : strlen(auth->args_json);
     char *abuf = (char *)malloc(alen + 1);
     if (abuf) {
@@ -1669,8 +1464,8 @@ static int cw_verify_lease_v1_auth(
         const char *dg_s = NULL;
         size_t dg_len = 0;
         ec_json_get_raw_val(lbuf, "denied_path_globs", &dg_s, &dg_len);
-        cw_buf_t cp_out = {0};
-        int cprc = g_cw.lease_check_path(
+        CowrieBuf cp_out = {0};
+        int cprc = g_cw_api->lease_check_path(
             (const uint8_t *)ws_root, strlen(ws_root),
             (const uint8_t *)raw_path, strlen(raw_path),
             (const uint8_t *)dg_s, dg_len,
@@ -1685,7 +1480,7 @@ static int cw_verify_lease_v1_auth(
             free(pstr);
           }
         }
-        if (cp_out.data) g_cw.buf_free(cp_out);
+        if (cp_out.data) g_cw_api->buf_free(cp_out);
         if (!path_ok) {
           free(lbuf);
           snprintf(err_detail, err_cap, "lease_v1_path_confined");
@@ -1788,8 +1583,8 @@ int ec_cowrie_trust_gate_json(
     if (unknown_args == 0 && auth && n_tainted_cids > 0 && tainted_cids) {
       uint64_t now_secs = (uint64_t)time(NULL);
       uint8_t sess_root_32[32] = {0}, sess_root_cid_34[34] = {0};
-      if (g_cw.loaded && g_cw.session_taint_root) {
-        g_cw.session_taint_root(tainted_cids, n_tainted_cids, sess_root_32, sess_root_cid_34);
+      if (g_cw_loaded && g_cw_api->session_taint_root) {
+        g_cw_api->session_taint_root(tainted_cids, n_tainted_cids, sess_root_32, sess_root_cid_34);
       }
       if (auth->cap_v2_json && auth->cap_v2_json[0]) {
         if (cw_verify_cap_v2_auth(auth, act_code, tainted_cids, n_tainted_cids,
@@ -1836,12 +1631,12 @@ int ec_cowrie_trust_gate_json(
 int ec_cowrie_trust_triage_json(char *out_json, size_t out_cap) {
   if (!out_json || out_cap < 64) return -1;
   pthread_once(&g_cw_once, cw_load_once);
-  int avail = g_cw.loaded;
-  int shani = avail ? g_cw.shani : 0;
+  int avail = g_cw_loaded;
+  int shani = avail ? g_cw_shani : 0;
 
   pthread_mutex_lock(&g_cw_mu);
   cw_wal_ensure_open_locked(0);
-  size_t wal_cnt = (g_trust_wal && g_cw.wal_len) ? g_cw.wal_len(g_trust_wal) : 0;
+  size_t wal_cnt = (g_trust_wal && g_cw_api->wal_len) ? g_cw_api->wal_len(g_trust_wal) : 0;
   int pos = snprintf(out_json, out_cap,
       "{\"ok\":true,\"cowrie_enabled\":%s,\"cowrie_shani\":%s,\"wal_entries\":%zu,\"count\":%d,\"entries\":[",
       avail ? "true" : "false",
@@ -1889,23 +1684,23 @@ int ec_cowrie_lens_response_json(
   size_t lens_len  = raw_len;
   char *lens_esc   = NULL;
 
-  if (g_cw.loaded) {
-    cw_buf_t frame = {0};
-    int rc = g_cw.encode_json((const uint8_t *)raw_json, raw_len, authority, EC_COWRIE_EPI_OBSERVED, &frame);
+  if (g_cw_loaded) {
+    CowrieBuf frame = {0};
+    int rc = g_cw_api->encode_json((const uint8_t *)raw_json, raw_len, authority, EC_COWRIE_EPI_OBSERVED, &frame);
     if (rc == 0 && frame.data && frame.len > 0) {
       cowr_len = frame.len;
       uint8_t va = 0, ve = 0, cid34[34] = {0};
-      if (g_cw.frame_verify(frame.data, frame.len, &va, &ve, cid34) == 0) {
+      if (g_cw_api->frame_verify(frame.data, frame.len, &va, &ve, cid34) == 0) {
         cw_bytes_to_hex(cid34, 34, cid_hex);
-        if (g_cw.alpha_handle(cid34, handle) != 0) {
+        if (g_cw_api->alpha_handle(cid34, handle) != 0) {
           snprintf(handle, sizeof handle, "@%.10s", cid_hex);
         }
       }
 
-      cw_buf_t lb = {0};
-      int lrc = (tier == EC_COWRIE_LENS_R2_COMPACT && g_cw.project_r2_compact)
-          ? g_cw.project_r2_compact(frame.data, frame.len, &lb)
-          : g_cw.project_lens(frame.data, frame.len,
+      CowrieBuf lb = {0};
+      int lrc = (tier == EC_COWRIE_LENS_R2_COMPACT && g_cw_api->project_r2_compact)
+          ? g_cw_api->project_r2_compact(frame.data, frame.len, &lb)
+          : g_cw_api->project_lens(frame.data, frame.len,
                               (uint8_t)(tier == EC_COWRIE_LENS_R2_COMPACT ? EC_COWRIE_LENS_R2 : tier),
                               0, &lb);
       if (lrc == 0 && lb.data) {
@@ -1921,9 +1716,9 @@ int ec_cowrie_lens_response_json(
         }
         free(lstr);
       }
-      if (lb.data) g_cw.buf_free(lb);
+      if (lb.data) g_cw_api->buf_free(lb);
     }
-    if (frame.data) g_cw.buf_free(frame);
+    if (frame.data) g_cw_api->buf_free(frame);
   }
 
   if (!lens_esc) {
@@ -1948,8 +1743,8 @@ int ec_cowrie_lens_response_json(
       "\"raw_bytes\":%zu,\"cowr_bytes\":%zu,\"lens_bytes\":%zu,"
       "\"reduction_pct\":%.1f,\"lens\":\"%s\"}",
       target, tier_name,
-      g_cw.loaded ? "true" : "false",
-      (g_cw.loaded && g_cw.shani) ? "true" : "false",
+      g_cw_loaded ? "true" : "false",
+      (g_cw_loaded && g_cw_shani) ? "true" : "false",
       cid_hex, handle, raw_len, cowr_len, lens_len, red_pct, lens_esc);
   free(lens_esc);
   return n;

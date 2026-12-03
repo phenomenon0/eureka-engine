@@ -7,12 +7,10 @@ instant SIGUSR1 mid-generation cancel:
      and pads the run's remaining lines with it so short replies do not keep the GPU busy for remaining max_tokens.
   2. SIGUSR1 mid-generation cancel: llb-serve sends SIGUSR1 when a client disconnects or hits Stop; gen_run ends at its
      next step (~15-25 ms) instead of killing and reloading the whole model. Armed with SA_RESTART so stdio never sees EINTR.
-  3. gen_ok under SYS1: dual.c's parse() calls llb_vis_request(NULL, 0) for every request, leaving llb_img_req set with
-     an empty spec; allow gen_run when llb_img_spec[0] == 0 so served text chat takes the CUDA-graphed decode run.
-  4. Writable XDG NVRTC kernel cache: gpu_load checks $BEND_GPU_CACHE_DIR -> $XDG_CACHE_HOME/eureka/nvrtc ->
+  3. Writable XDG NVRTC kernel cache: gpu_load checks $BEND_GPU_CACHE_DIR -> $XDG_CACHE_HOME/eureka/nvrtc ->
      $HOME/.cache/eureka/nvrtc (keyed by gpu_hash + sm_XY) first, falls back to bundled <exe>.gpu for instant startup
      on matching GPUs, and writes newly compiled cubins to the writable user cache (never failing on read-only /usr/...).
-  5. Copy-engine weight puts from 64 KiB up (wincuda.ps1 edit 7): avoids page-by-page CPU faults into managed memory.
+  4. Copy-engine weight puts from 64 KiB up (wincuda.ps1 edit 7): avoids page-by-page CPU faults into managed memory.
 Each anchor must occur exactly once, or this script fails and writes nothing.
 """
 import sys
@@ -95,15 +93,7 @@ lines[i + 1:i + 1] = """    if (gen_eog(id) || gen_cancel()) {  // LINUX-CUDA-V2
       return;
     }""".split("\n")
 
-# 3: gen_ok under SYS1 (including post-prefill vision decode once all <|image_pad|> rows are spliced and llb_mr is on device)
-legacy_gen_ok = "    && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()"
-if legacy_gen_ok in lines:
-    i = one(legacy_gen_ok, "gen_ok")
-    lines[i] = ("    && !llb_hidden_path && !llb_img_dump"
-                " && (llb_img_state == 1 || (llb_img_state == 2 && llb_img_cur + 1 >= llb_img_k && llb_img_seen == llb_img_n))"
-                " /* LINUX-PARITY: linuxcuda.py (wincuda.ps1 edit 3 + prefix-cache + vision post-prefill gen_run) */")
-
-# 4: Writable XDG NVRTC kernel cache (reads user cache -> bundled <exe>.gpu -> compiles once to writable user cache)
+# 3: Writable XDG NVRTC kernel cache (reads user cache -> bundled <exe>.gpu -> compiles once to writable user cache)
 i = one("  cuDeviceTotalMem(&span, gpu_dev);", "gpu_span body")
 # Find end of gpu_span right after this line
 assert lines[i + 1].strip() == "return span;" and lines[i + 2].strip() == "}", "unexpected gpu_span layout"

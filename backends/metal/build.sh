@@ -65,9 +65,11 @@ done
 [ "$n" = 36 ] || die "fork point $FORK is entry $n of build_gpu.sh, expected 36"
 patch --batch --silent --fuzz=0 -d "$LLB_OUT/cc" -p1 < "$here/cc/metal-cc.patch" || die "metal-cc.patch"
 
-for x in engine_qwen35_gpu.bend engine_gpu.bend gguf.bend kernels host; do
+for x in engine_qwen35_gpu.bend engine_gpu.bend gguf.bend kernels; do
   cp -r "$LLB_ROOT/$x" "$LLB_OUT/tree/"; done
-mkdir -p "$LLB_OUT/tree/tools/sys1dual"; cp "$LLB_ROOT"/tools/sys1dual/sys1.{bend,c,js} "$LLB_OUT/tree/tools/sys1dual/"
+mkdir -p "$LLB_OUT/tree/host" "$LLB_OUT/tree/tools/sys1dual"
+cp "$LLB_ROOT/host/llb_gguf.js" "$LLB_OUT/tree/host/"
+cp "$LLB_ROOT"/tools/sys1dual/sys1.{bend,c,js} "$LLB_OUT/tree/tools/sys1dual/"
 # the engine patch is a diff against 543caec4 (the G7 base); files the CUDA line has moved since are pinned in base/
 (cd "$here/base" && find . -type f ! -name SHA256SUMS -exec cp {} "$LLB_OUT/tree/{}" \;)
 patch --batch --silent --fuzz=0 -E -d "$LLB_OUT/tree" -p1 < "$here/engine/metal-engine.patch" || die "metal-engine.patch"

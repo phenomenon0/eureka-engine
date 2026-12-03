@@ -23,6 +23,11 @@
 #include <unistd.h>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
+#elif defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
 #endif
 
 #ifdef __cplusplus
@@ -147,6 +152,17 @@ typedef struct {
       const uint8_t* state_data,
       size_t         state_len,
       uint8_t        durable);
+  int (*sp_save_ext)(
+      const char*    path_cstr,
+      const char*    model_sha_cstr,
+      const char*    doc_cid_cstr,
+      const char*    runtime_id_cstr,
+      uint16_t       layout_ver,
+      uint32_t       ctx_tokens,
+      uint8_t        kv_quant,
+      uint8_t        ssm_dtype,
+      const uint8_t* state_data,
+      size_t         state_len);
   int (*sp_open_strict)(
       const char*             path_cstr,
       const char*             expected_model_sha_cstr,
@@ -180,8 +196,24 @@ typedef struct {
   /* Plane D: Causal taint, Ed25519 Capability V2 & Autonomy Leases V1 */
   uint8_t (*propagate_authority)(uint8_t base_auth, const uint8_t* parent_auths, size_t num_parents);
   uint8_t (*is_tainted)(uint8_t authority);
+  int (*ed25519_pubkey)(const uint8_t* seed_32, uint8_t* out_pubkey_32);
   int (*canonical_args_hash)(const uint8_t* args_json_utf8, size_t args_json_len, uint8_t* out_hash_32);
   int (*session_taint_root)(const uint8_t* cids_34_flat, size_t cid_count, uint8_t* out_root_32, uint8_t* out_root_cid_34);
+  int (*cap_v2_sign)(
+      const uint8_t* seed_32,
+      const uint8_t* target_cid_34,
+      uint8_t        action_code,
+      const uint8_t* tool_utf8,
+      size_t         tool_len,
+      const uint8_t* args_hash_32,
+      const uint8_t* dest_utf8,
+      size_t         dest_len,
+      const uint8_t* sess_utf8,
+      size_t         sess_len,
+      uint64_t       issued_at_unix_secs,
+      uint64_t       expiry_unix_secs,
+      const uint8_t* nonce_16,
+      uint8_t*       out_sig_64);
   int (*cap_v2_verify)(
       const uint8_t* pubkey_32,
       const uint8_t* target_cid_34,
@@ -199,6 +231,12 @@ typedef struct {
       const uint8_t* sig_64,
       uint64_t       now_unix_secs,
       uint64_t       max_ttl_secs);
+  int (*lease_v1_sign_json)(
+      const uint8_t* seed_32,
+      const uint8_t* high_risk_seed_32_or_null,
+      const uint8_t* spec_json_utf8,
+      size_t         spec_json_len,
+      CowrieBuf*     out_buf);
   int (*lease_v1_verify_json)(
       const uint8_t* lease_pubkey_32,
       const uint8_t* high_risk_pubkey_32_or_null,
@@ -255,6 +293,18 @@ static int eureka_cowrie_exe_dir(char* out_dir, size_t cap) {
       return 0;
     }
   }
+#elif defined(_WIN32)
+  DWORD n = GetModuleFileNameA(NULL, out_dir, (DWORD)(cap - 1));
+  if (n > 0 && (size_t)n < cap) {
+    out_dir[n] = 0;
+    char* sl = strrchr(out_dir, '/');
+    char* bs = strrchr(out_dir, '\\');
+    if (bs && (!sl || bs > sl)) sl = bs;
+    if (sl) {
+      *sl = 0;
+      return 0;
+    }
+  }
 #endif
   out_dir[0] = 0;
   return -1;
@@ -270,31 +320,64 @@ static const EurekaCowrieApi* eureka_cowrie_get(void) {
   }
 
   char origin_cand[1024] = {0};
+  char origin_cand2[1024] = {0};
+  char dl_cand[1024] = {0};
   char exe_dir[896] = {0};
   const char* env_lib = getenv("COWRIE_LIB");
-  const char* cands[5] = { NULL, NULL, NULL, NULL, NULL };
+  const char* cands[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
   int nc = 0;
 
   if (env_lib && env_lib[0]) {
     cands[nc++] = env_lib;
   }
 #if defined(_WIN32)
-  /* Win32 LoadLibraryA searches the executable directory ($ORIGIN) first. */
+  if (eureka_cowrie_exe_dir(exe_dir, sizeof exe_dir) == 0 && exe_dir[0]) {
+    snprintf(origin_cand, sizeof origin_cand, "%s\\cowrie_core.dll", exe_dir);
+    snprintf(origin_cand2, sizeof origin_cand2, "%s\\libcowrie_core.dll", exe_dir);
+    cands[nc++] = origin_cand;
+    cands[nc++] = origin_cand2;
+  }
   cands[nc++] = "cowrie_core.dll";
   cands[nc++] = "libcowrie_core.dll";
 #elif defined(__APPLE__)
   if (eureka_cowrie_exe_dir(exe_dir, sizeof exe_dir) == 0 && exe_dir[0]) {
     snprintf(origin_cand, sizeof origin_cand, "%s/libcowrie_core.dylib", exe_dir);
+    snprintf(origin_cand2, sizeof origin_cand2, "%s/../lib/libcowrie_core.dylib", exe_dir);
     cands[nc++] = origin_cand;
+    cands[nc++] = origin_cand2;
   }
   cands[nc++] = "@executable_path/libcowrie_core.dylib";
+  cands[nc++] = "@executable_path/../lib/libcowrie_core.dylib";
   cands[nc++] = "libcowrie_core.dylib";
+  cands[nc++] = "/usr/local/lib/libcowrie_core.dylib";
 #else
   if (eureka_cowrie_exe_dir(exe_dir, sizeof exe_dir) == 0 && exe_dir[0]) {
     snprintf(origin_cand, sizeof origin_cand, "%s/libcowrie_core.so", exe_dir);
+    snprintf(origin_cand2, sizeof origin_cand2, "%s/../lib/libcowrie_core.so", exe_dir);
     cands[nc++] = origin_cand;
+    cands[nc++] = origin_cand2;
   }
+#if defined(__linux__) && defined(_GNU_SOURCE)
+  {
+    Dl_info dli;
+    if (dladdr((const void*)eureka_cowrie_get, &dli) != 0 && dli.dli_fname && strchr(dli.dli_fname, '/')) {
+      char dldir[896];
+      snprintf(dldir, sizeof dldir, "%s", dli.dli_fname);
+      char* sl = strrchr(dldir, '/');
+      if (sl) {
+        *sl = 0;
+        if (dldir[0] && strcmp(dldir, exe_dir) != 0) {
+          snprintf(dl_cand, sizeof dl_cand, "%s/libcowrie_core.so", dldir);
+          cands[nc++] = dl_cand;
+        }
+      }
+    }
+  }
+#else
+  (void)dl_cand;
+#endif
   cands[nc++] = "libcowrie_core.so";
+  cands[nc++] = "/usr/local/lib/libcowrie_core.so";
 #endif
 
   void* dl = NULL;
@@ -344,6 +427,8 @@ static const EurekaCowrieApi* eureka_cowrie_get(void) {
   /* Plane C: v1.3.1 strict StatePages */
   EUREKA_CW_SYM(sp_save_ext_opts, "cowrie_statepage_save_ext_opts",
       int (*)(const char*, const char*, const char*, const char*, uint16_t, uint32_t, uint8_t, uint8_t, const uint8_t*, size_t, uint8_t));
+  EUREKA_CW_SYM(sp_save_ext, "cowrie_statepage_save_ext",
+      int (*)(const char*, const char*, const char*, const char*, uint16_t, uint32_t, uint8_t, uint8_t, const uint8_t*, size_t));
   EUREKA_CW_SYM(sp_open_strict, "cowrie_statepage_open_strict",
       int (*)(const char*, const char*, const char*, const char*, int, int, uint8_t, CowrieStatePageHandle**));
   EUREKA_CW_SYM(sp_probe_header, "cowrie_statepage_probe_header",
@@ -363,10 +448,15 @@ static const EurekaCowrieApi* eureka_cowrie_get(void) {
   /* Plane D: Trust, Capability V2, Autonomy Leases V1 */
   EUREKA_CW_SYM(propagate_authority, "cowrie_propagate_authority", uint8_t (*)(uint8_t, const uint8_t*, size_t));
   EUREKA_CW_SYM(is_tainted,          "cowrie_is_tainted",          uint8_t (*)(uint8_t));
+  EUREKA_CW_SYM(ed25519_pubkey,      "cowrie_ed25519_pubkey",      int (*)(const uint8_t*, uint8_t*));
   EUREKA_CW_SYM(canonical_args_hash, "cowrie_canonical_args_hash", int (*)(const uint8_t*, size_t, uint8_t*));
   EUREKA_CW_SYM(session_taint_root,  "cowrie_session_taint_root",  int (*)(const uint8_t*, size_t, uint8_t*, uint8_t*));
+  EUREKA_CW_SYM(cap_v2_sign, "cowrie_cap_v2_sign",
+      int (*)(const uint8_t*, const uint8_t*, uint8_t, const uint8_t*, size_t, const uint8_t*, const uint8_t*, size_t, const uint8_t*, size_t, uint64_t, uint64_t, const uint8_t*, uint8_t*));
   EUREKA_CW_SYM(cap_v2_verify, "cowrie_cap_v2_verify",
       int (*)(const uint8_t*, const uint8_t*, uint8_t, const uint8_t*, size_t, const uint8_t*, const uint8_t*, size_t, const uint8_t*, size_t, uint64_t, uint64_t, const uint8_t*, const uint8_t*, uint64_t, uint64_t));
+  EUREKA_CW_SYM(lease_v1_sign_json, "cowrie_lease_v1_sign_json",
+      int (*)(const uint8_t*, const uint8_t*, const uint8_t*, size_t, CowrieBuf*));
   EUREKA_CW_SYM(lease_v1_verify_json, "cowrie_lease_v1_verify_json",
       int (*)(const uint8_t*, const uint8_t*, const uint8_t*, size_t, const uint8_t*, size_t, uint64_t));
   EUREKA_CW_SYM(lease_check_path, "cowrie_lease_check_path",

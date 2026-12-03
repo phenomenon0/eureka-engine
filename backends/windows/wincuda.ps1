@@ -20,7 +20,7 @@
 #    stock run. Safe because llb-serve sends sessionless requests: each starts at position 0, so the uncomputed
 #    padding positions are never read.
 #
-# 3. (below, before the write) the decode run under SYS1.
+# 3. (note: gen_ok() in host/llb_host.c already handles SYS1 + vision post-prefill + prefix-cache directly)
 #
 # Each edit's anchor must occur exactly once, or this script fails and writes nothing.
 param(
@@ -112,17 +112,6 @@ $pad = @(
   '    }'
 )
 $lines.InsertRange($i + 1, [string[]]$pad)
-
-# 3. the decode run under SYS1. dual.c's parse() calls llb_vis_request(NULL, 0) for every request ("no image"), which
-#    leaves llb_img_req true with an empty spec, and gen_ok() refused any llb_img_req: served text chat never took the
-#    decode run (one host bang a token: 0.8B ~60 tok/s served vs ~126 tok/s for the 4B on the CLI). A request with no
-#    image is llb_img_req with an empty llb_img_spec; llb_img_state == 1 (no rows) is still required, so an image
-#    request (state 2) keeps one step a bang.
-$legacyGenOk = '    && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()'
-if ($lines -contains $legacyGenOk) {
-  $i = Find-One $legacyGenOk 'gen_ok'
-  $lines[$i] = '    && !llb_hidden_path && !llb_img_dump && (llb_img_state == 1 || (llb_img_state == 2 && llb_img_cur + 1 >= llb_img_k && llb_img_seen == llb_img_n)) && !llb_pfx_on() /* XPLAT-WIN: wincuda.ps1 (vision post-prefill parity) */'
-}
 
 # 4. the corpus. Measured (RTX 3090, driver 610.88, Windows 11): a process that ends without cuMemFree on its
 #    cuMemAllocManaged block (a plain return, _exit, abort, or a kill) leaves the block's size charged to the system
