@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ec_json.h"
 #include "ec_studio.h"
+#include "ec_wshard.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -66,32 +67,154 @@ static void send_json(int fd, int code, const char *body) {
   send_all(fd, body, blen);
 }
 
-static void send_file(int fd, const char *path) {
+static int find_header_ci(const char *raw_req, size_t hdr_len, const char *name, char *out, size_t cap) {
+  if (!raw_req || !name || !out || cap == 0) return 0;
+  out[0] = '\0';
+  size_t nlen = strlen(name);
+  const char *p = raw_req;
+  const char *end = raw_req + hdr_len;
+  while (p < end) {
+    const char *eol = strstr(p, "\r\n");
+    if (!eol || eol > end) eol = end;
+    if ((size_t)(eol - p) > nlen && !strncasecmp(p, name, nlen) && p[nlen] == ':') {
+      const char *v = p + nlen + 1;
+      while (v < eol && (*v == ' ' || *v == '\t')) v++;
+      size_t vlen = (size_t)(eol - v);
+      if (vlen >= cap) vlen = cap - 1;
+      memcpy(out, v, vlen);
+      out[vlen] = '\0';
+      return 1;
+    }
+    if (eol >= end) break;
+    p = eol + 2;
+  }
+  return 0;
+}
+
+static int sanitize_artifact_name(const char *in, char *out, size_t cap) {
+  if (!in || !out || cap < 2) return -1;
+  if (!strncmp(in, "/artifacts/", 11)) in += 11;
+  if (!in[0] || strstr(in, "..") || strchr(in, '/') || strchr(in, '\\') || strchr(in, '"')) return -1;
+  size_t n = strlen(in);
+  if (n >= cap) return -1;
+  for (size_t i = 0; i < n; i++) {
+    if ((unsigned char)in[i] < 0x20u) return -1;
+  }
+  memcpy(out, in, n + 1);
+  return 0;
+}
+
+static void send_file(int fd, const char *path, const char *raw_req, size_t hdr_len, int head_only) {
+  struct stat st;
+  if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+    send_json(fd, 404, "{\"error\":\"artifact not found\"}");
+    return;
+  }
+  int64_t sz = (int64_t)st.st_size;
+  if (sz <= 0 || sz > (1024LL << 20)) {
+    send_json(fd, 404, "{\"error\":\"bad artifact size\"}");
+    return;
+  }
   FILE *f = fopen(path, "rb");
   if (!f) { send_json(fd, 404, "{\"error\":\"artifact not found\"}"); return; }
-  fseek(f, 0, SEEK_END);
-  long sz = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  if (sz <= 0 || sz > (128L << 20)) { fclose(f); send_json(fd, 404, "{\"error\":\"bad artifact size\"}"); return; }
 
   const char *mime = "application/octet-stream";
-  if (strstr(path, ".png"))      mime = "image/png";
+  if (strstr(path, ".wshard"))      mime = "application/vnd.wshard";
+  else if (strstr(path, ".wpack"))  mime = "application/vnd.wpack";
+  else if (strstr(path, ".png"))    mime = "image/png";
   else if (strstr(path, ".jpg") || strstr(path, ".jpeg")) mime = "image/jpeg";
-  else if (strstr(path, ".webp")) mime = "image/webp";
-  else if (strstr(path, ".glb")) mime = "model/gltf-binary";
-  else if (strstr(path, ".wav")) mime = "audio/wav";
-  else if (strstr(path, ".mp3")) mime = "audio/mpeg";
-  else if (strstr(path, ".mp4")) mime = "video/mp4";
+  else if (strstr(path, ".webp"))   mime = "image/webp";
+  else if (strstr(path, ".glb"))    mime = "model/gltf-binary";
+  else if (strstr(path, ".wav"))    mime = "audio/wav";
+  else if (strstr(path, ".mp3"))    mime = "audio/mpeg";
+  else if (strstr(path, ".mp4"))    mime = "video/mp4";
 
-  char hdr[512];
-  int hn = snprintf(hdr, sizeof hdr,
-      "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nAccess-Control-Allow-Origin: *\r\n"
-      "Cache-Control: no-store, max-age=0\r\n"
-      "Content-Length: %ld\r\nConnection: close\r\n\r\n", mime, sz);
+  char range_val[128] = {0};
+  int has_range = find_header_ci(raw_req, hdr_len, "Range", range_val, sizeof range_val);
+  int64_t start = 0, end = sz - 1;
+  int partial = 0;
+
+  if (has_range && !strncasecmp(range_val, "bytes=", 6)) {
+    const char *spec = range_val + 6;
+    const char *dash = strchr(spec, '-');
+    int bad_range = (!dash || strchr(spec, ',') != NULL);
+    if (!bad_range) {
+      if (dash == spec) {
+        // Suffix byte range: bytes=-N
+        char *ep = NULL;
+        long long suf = strtoll(dash + 1, &ep, 10);
+        if (ep == dash + 1 || suf <= 0) bad_range = 1;
+        else { start = (suf >= sz) ? 0 : (sz - suf); end = sz - 1; }
+      } else {
+        char *ep1 = NULL;
+        long long s = strtoll(spec, &ep1, 10);
+        if (ep1 != dash || s < 0) bad_range = 1;
+        else {
+          start = s;
+          if (dash[1] == '\0') {
+            end = sz - 1;
+          } else {
+            char *ep2 = NULL;
+            long long e = strtoll(dash + 1, &ep2, 10);
+            if (ep2 == dash + 1 || e < 0) bad_range = 1;
+            else end = (e >= sz) ? (sz - 1) : e;
+          }
+        }
+      }
+    }
+    if (bad_range || start >= sz || start > end) {
+      fclose(f);
+      char hdr[384];
+      int hn = snprintf(hdr, sizeof hdr,
+          "HTTP/1.1 416 Range Not Satisfiable\r\n"
+          "Accept-Ranges: bytes\r\n"
+          "Content-Range: bytes */%lld\r\n"
+          "Access-Control-Allow-Origin: *\r\n"
+          "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+          "Content-Length: 0\r\nConnection: close\r\n\r\n", (long long)sz);
+      send_all(fd, hdr, (size_t)hn);
+      return;
+    }
+    partial = 1;
+  }
+
+  int64_t send_len = end - start + 1;
+  char hdr[640];
+  int hn = 0;
+  if (partial) {
+    hn = snprintf(hdr, sizeof hdr,
+        "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\n"
+        "Accept-Ranges: bytes\r\n"
+        "Content-Range: bytes %lld-%lld/%lld\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+        "Cache-Control: no-store, max-age=0\r\n"
+        "Content-Length: %lld\r\nConnection: close\r\n\r\n",
+        mime, (long long)start, (long long)end, (long long)sz, (long long)send_len);
+  } else {
+    hn = snprintf(hdr, sizeof hdr,
+        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
+        "Accept-Ranges: bytes\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+        "Cache-Control: no-store, max-age=0\r\n"
+        "Content-Length: %lld\r\nConnection: close\r\n\r\n",
+        mime, (long long)send_len);
+  }
   send_all(fd, hdr, (size_t)hn);
-  uint8_t buf[16384];
-  size_t n;
-  while ((n = fread(buf, 1, sizeof buf, f)) > 0) send_all(fd, buf, n);
+
+  if (!head_only) {
+    if (start > 0 && fseeko(f, (off_t)start, SEEK_SET) != 0) { fclose(f); return; }
+    uint8_t buf[16384];
+    int64_t rem = send_len;
+    while (rem > 0) {
+      size_t want = (rem < (int64_t)sizeof buf) ? (size_t)rem : sizeof buf;
+      size_t n = fread(buf, 1, want, f);
+      if (n == 0) break;
+      send_all(fd, buf, n);
+      rem -= (int64_t)n;
+    }
+  }
   fclose(f);
 }
 
@@ -622,8 +745,10 @@ static void *client_thread(void *arg) {
   if (!strcmp(method, "OPTIONS")) {
     const char *opt =
         "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key\r\nConnection: close\r\n\r\n";
+        "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"
+        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Range\r\n"
+        "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+        "Connection: close\r\n\r\n";
     send_all(cfd, opt, strlen(opt));
     free(req); close(cfd); return NULL;
   }
@@ -652,7 +777,7 @@ static void *client_thread(void *arg) {
         "\"vram_pool_used_mb\":%.2f,\"vram_pool_budget_mb\":%.2f,"
         "\"models_discovered\":%d,\"storage_roots\":%d,\"loras_discovered\":%d,"
         "\"checkpoints_discovered\":%d,\"recipes_count\":%d,"
-        "\"modalities\":[\"z_image_turbo_6b\",\"flux2_photoreal\",\"flux2_base_4b\",\"flux2_img2img\",\"flux2_inpaint_outpaint\",\"flux2_tile_upscale_2x\",\"acestep_1.5_xl_4b\",\"acestep_1.5_sft\",\"acestep_1.5_music\",\"acestep_8stem_repaint_extend\",\"studio_master_lufs\",\"trellis2_3d\",\"trellis2_512_ovoxel_pbr\",\"trellis2_color0_pbr\",\"trellis2_photo_multiview\",\"idol_3dgs_1m\",\"ltx2.3_22b_joint_av\",\"wan2.2_video\",\"wan2.2_hero_i2v\",\"wan2.2_i2v_flf2v\",\"qlora_nf4_fp8_dora_loha_lokr\",\"lora_delta_hotswap_8ms\",\"vae_arena_slab\",\"vram_lease_broker\",\"image\",\"3d_glb_splat\",\"music_stems\",\"video_nvenc_mp4\",\"video_av_ltx\",\"realtime_video_shm\",\"comfyui_dag\",\"comfyui_import\",\"lora_stack\",\"network_storage\",\"prompt_recipes\",\"async_jobs_sse\",\"cowrie_v2_shani\",\"cowrie_statepages\",\"cowrie_trust_membrane\",\"cowrie_lenses\"]}",
+        "\"modalities\":[\"z_image_turbo_6b\",\"flux2_photoreal\",\"flux2_base_4b\",\"flux2_img2img\",\"flux2_inpaint_outpaint\",\"flux2_tile_upscale_2x\",\"acestep_1.5_xl_4b\",\"acestep_1.5_sft\",\"acestep_1.5_music\",\"acestep_8stem_repaint_extend\",\"studio_master_lufs\",\"trellis2_3d\",\"trellis2_512_ovoxel_pbr\",\"trellis2_color0_pbr\",\"trellis2_photo_multiview\",\"idol_3dgs_1m\",\"ltx2.3_22b_joint_av\",\"wan2.2_video\",\"wan2.2_hero_i2v\",\"wan2.2_i2v_flf2v\",\"qlora_nf4_fp8_dora_loha_lokr\",\"lora_delta_hotswap_8ms\",\"vae_arena_slab\",\"vram_lease_broker\",\"image\",\"3d_glb_splat\",\"music_stems\",\"video_nvenc_mp4\",\"video_av_ltx\",\"realtime_video_shm\",\"comfyui_dag\",\"comfyui_import\",\"lora_stack\",\"network_storage\",\"prompt_recipes\",\"async_jobs_sse\",\"cowrie_v2_shani\",\"cowrie_statepages\",\"cowrie_trust_membrane\",\"cowrie_lenses\",\"wshard_v030_cartridge\"]}",
         info.backend[0] ? info.backend : "cuda",
         g_api_key[0] ? "true" : "false",
         info.photoreal_ready ? "true" : "false",
@@ -681,14 +806,239 @@ static void *client_thread(void *arg) {
         "{\"ok\":%s,\"unloaded_ms\":%.2f,\"vram_free_mb\":%.1f,\"vram_total_mb\":%.1f,\"engines_resident_mask\":0}",
         rc == 0 ? "true" : "false", unload_ms, free_mb, info.vram_total_gb * 1024.0);
     send_json(cfd, rc == 0 ? 200 : 500, resp);
-  } else if (!strcmp(method, "GET") && !strncmp(path, "/artifacts/", 11)) {
+  } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strncmp(path, "/artifacts/", 11)) {
     const char *fname = path + 11;
     if (!fname[0] || strstr(fname, "..") || strchr(fname, '/') || strchr(fname, '\\')) {
       send_json(cfd, 400, "{\"error\":\"invalid artifact filename\"}");
     } else {
       char fpath[512];
       snprintf(fpath, sizeof fpath, "%s/%s", info.artifact_dir, fname);
-      send_file(cfd, fpath);
+      send_file(cfd, fpath, req, hdr_end ? hdr_end : got, !strcmp(method, "HEAD"));
+    }
+  } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/creative/cartridge/seal")) {
+    static _Atomic uint32_t g_take_seq = 0;
+    char raw_art[256] = {0}, art_name[256] = {0}, mod[32] = {0}, ep_id[128] = {0};
+    char out_name_raw[256] = {0}, out_name[256] = {0}, prompt[1024] = {0};
+    char parent_id[80] = {0}, parent_cart_raw[256] = {0}, parent_ep[128] = {0}, ov_kind[64] = {0};
+    json_get_str(body, "artifact", raw_art, sizeof raw_art, "");
+    if (!raw_art[0]) json_get_str(body, "artifact_url", raw_art, sizeof raw_art, "");
+    if (!raw_art[0]) json_get_str(body, "source_artifact", raw_art, sizeof raw_art, "");
+    json_get_str(body, "modality", mod, sizeof mod, "");
+    json_get_str(body, "episode_id", ep_id, sizeof ep_id, "");
+    json_get_str(body, "output_name", out_name_raw, sizeof out_name_raw, "");
+    json_get_str(body, "prompt", prompt, sizeof prompt, "");
+    json_get_str(body, "parent_identity", parent_id, sizeof parent_id, "");
+    json_get_str(body, "parent_cartridge", parent_cart_raw, sizeof parent_cart_raw, "");
+    json_get_str(body, "parent_episode_id", parent_ep, sizeof parent_ep, "");
+    json_get_str(body, "overlay_kind", ov_kind, sizeof ov_kind, "creative_retake");
+
+    if (!ep_id[0]) {
+      uint32_t seq = atomic_fetch_add(&g_take_seq, 1u) + 1u;
+      snprintf(ep_id, sizeof ep_id, "take-%llu-%u", (unsigned long long)time(NULL), seq);
+    }
+    if (!out_name_raw[0]) {
+      snprintf(out_name_raw, sizeof out_name_raw, "%s.wshard", ep_id);
+    }
+    if (sanitize_artifact_name(out_name_raw, out_name, sizeof out_name) != 0) {
+      send_json(cfd, 400, "{\"ok\":false,\"error\":\"invalid output_name\"}");
+    } else {
+      if (!strstr(out_name, ".wshard") && strlen(out_name) + 8 < sizeof out_name) {
+        strcat(out_name, ".wshard");
+      }
+      int bad_in = 0;
+      uint8_t *media_buf = NULL;
+      size_t   media_len = 0;
+      if (raw_art[0]) {
+        if (sanitize_artifact_name(raw_art, art_name, sizeof art_name) != 0) {
+          bad_in = 1;
+          send_json(cfd, 400, "{\"ok\":false,\"error\":\"invalid artifact filename\"}");
+        } else {
+          char apath[512];
+          snprintf(apath, sizeof apath, "%s/%s", info.artifact_dir, art_name);
+          struct stat ast;
+          if (stat(apath, &ast) != 0 || !S_ISREG(ast.st_mode) || ast.st_size < 0 || ast.st_size > (256LL << 20)) {
+            bad_in = 1;
+            send_json(cfd, 404, "{\"ok\":false,\"error\":\"source artifact not found\"}");
+          } else {
+            FILE *af = fopen(apath, "rb");
+            media_len = (size_t)ast.st_size;
+            media_buf = af ? (uint8_t *)malloc(media_len > 0 ? media_len : 1) : NULL;
+            if (!af || !media_buf || (media_len > 0 && fread(media_buf, 1, media_len, af) != media_len)) {
+              if (af) fclose(af);
+              free(media_buf); media_buf = NULL;
+              bad_in = 1;
+              send_json(cfd, 500, "{\"ok\":false,\"error\":\"failed to read source artifact\"}");
+            } else {
+              fclose(af);
+              if (!mod[0]) {
+                if (strstr(art_name, ".mp4") || strstr(art_name, ".h264")) snprintf(mod, sizeof mod, "video");
+                else if (strstr(art_name, ".wav") || strstr(art_name, ".mp3")) snprintf(mod, sizeof mod, "audio");
+                else if (strstr(art_name, ".glb") || strstr(art_name, ".ply")) snprintf(mod, sizeof mod, "3d");
+                else snprintf(mod, sizeof mod, "image");
+              }
+            }
+          }
+        }
+      }
+      if (!bad_in && !parent_id[0] && parent_cart_raw[0]) {
+        char pc_name[256] = {0}, pc_path[512] = {0};
+        if (sanitize_artifact_name(parent_cart_raw, pc_name, sizeof pc_name) != 0) {
+          bad_in = 1;
+          send_json(cfd, 400, "{\"ok\":false,\"error\":\"invalid parent_cartridge\"}");
+        } else {
+          snprintf(pc_path, sizeof pc_path, "%s/%s", info.artifact_dir, pc_name);
+          ec_wshard_reader_t pr;
+          if (ec_wshard_reader_open_file(&pr, pc_path) != 0 ||
+              ec_wshard_reader_verify_identity(&pr, NULL, parent_id) != 0) {
+            ec_wshard_reader_close(&pr);
+            bad_in = 1;
+            send_json(cfd, 400, "{\"ok\":false,\"error\":\"parent_cartridge failed verification\"}");
+          } else {
+            ec_wshard_reader_close(&pr);
+          }
+        }
+      }
+      if (!bad_in) {
+        const char *wf_s = NULL;
+        size_t wf_len = 0;
+        char *wf_copy = NULL;
+        if (ec_json_get_raw_val(body, "workflow", &wf_s, &wf_len) == 0 && wf_s && wf_len > 0 && wf_s[0] == '{') {
+          wf_copy = (char *)malloc(wf_len + 1);
+          if (wf_copy) { memcpy(wf_copy, wf_s, wf_len); wf_copy[wf_len] = '\0'; }
+        }
+        ec_wshard_take_spec_t spec;
+        memset(&spec, 0, sizeof spec);
+        spec.episode_id        = ep_id;
+        spec.modality          = mod[0] ? mod : "image";
+        spec.media_data        = media_buf;
+        spec.media_len         = media_len;
+        spec.prompt            = prompt;
+        spec.seed              = (uint32_t)json_get_num(body, "seed", 42);
+        spec.workflow_json     = wf_copy;
+        spec.authority         = (uint8_t)json_get_num(body, "authority", (double)EC_COWRIE_AUTH_MODEL_SYNTH);
+        spec.parent_identity   = parent_id[0] ? parent_id : NULL;
+        spec.parent_episode_id = parent_ep[0] ? parent_ep : "parent";
+        spec.overlay_kind      = ov_kind;
+        spec.width             = (int)json_get_num(body, "width", 0);
+        spec.height            = (int)json_get_num(body, "height", 0);
+        spec.fps               = (int)json_get_num(body, "fps", 0);
+        spec.gop_size          = (int)json_get_num(body, "gop_size", 0);
+
+        char out_path[512];
+        snprintf(out_path, sizeof out_path, "%s/%s", info.artifact_dir, out_name);
+        ec_wshard_take_receipt_t rcpt;
+        if (ec_wshard_seal_creative_take(out_path, &spec, &rcpt) == 0) {
+          snprintf(resp, RESP_CAP,
+              "{\"ok\":true,\"path\":\"/artifacts/%s\",\"filename\":\"%s\","
+              "\"episode_identity\":\"%s\",\"doc_cid\":\"%s\",\"cowrie_cid\":\"%s\","
+              "\"bytes\":%llu,\"block_count\":%u,\"parent_identity\":\"%s\","
+              "\"is_overlay\":%s,\"wvid_frames\":%u,\"wvid_keyframes\":%u,"
+              "\"authority\":%u,\"tainted\":%s}",
+              out_name, out_name,
+              rcpt.episode_identity, rcpt.episode_identity, rcpt.cowrie_cid,
+              (unsigned long long)rcpt.total_bytes, rcpt.block_count, rcpt.parent_identity,
+              rcpt.is_overlay ? "true" : "false", rcpt.wvid_frames, rcpt.wvid_keyframes,
+              (unsigned)rcpt.authority, rcpt.tainted ? "true" : "false");
+          send_json(cfd, 200, resp);
+        } else {
+          send_json(cfd, 400, "{\"ok\":false,\"error\":\"cartridge seal failed\"}");
+        }
+        free(wf_copy);
+      }
+      free(media_buf);
+    }
+  } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/creative/cartridge/inspect")) {
+    char raw_p[256] = {0}, cname[256] = {0}, exp_id[80] = {0};
+    char raw_base[256] = {0}, bname[256] = {0};
+    json_get_str(body, "path", raw_p, sizeof raw_p, "");
+    if (!raw_p[0]) json_get_str(body, "cartridge", raw_p, sizeof raw_p, "");
+    if (!raw_p[0]) json_get_str(body, "filename", raw_p, sizeof raw_p, "");
+    json_get_str(body, "expected_identity", exp_id, sizeof exp_id, "");
+    json_get_str(body, "base_path", raw_base, sizeof raw_base, "");
+    if (!raw_base[0]) json_get_str(body, "base_cartridge", raw_base, sizeof raw_base, "");
+
+    if (sanitize_artifact_name(raw_p, cname, sizeof cname) != 0) {
+      send_json(cfd, 400, "{\"ok\":false,\"verified\":false,\"error\":\"invalid cartridge path\"}");
+    } else {
+      char cpath[512];
+      snprintf(cpath, sizeof cpath, "%s/%s", info.artifact_dir, cname);
+      ec_wshard_reader_t r;
+      if (ec_wshard_reader_open_file(&r, cpath) != 0) {
+        send_json(cfd, 404, "{\"ok\":false,\"verified\":false,\"error\":\"cartridge unreadable or invalid\"}");
+      } else {
+        char got_id[65] = {0};
+        int vrc = ec_wshard_reader_verify_identity(&r, exp_id[0] ? exp_id : NULL, got_id);
+        ec_wshard_overlay_t ov;
+        memset(&ov, 0, sizeof ov);
+        int ov_rc = (vrc == 0) ? ec_wshard_reader_parse_overlay(&r, &ov) : -1;
+        int link_verified = 0;
+        if (vrc == 0 && ov_rc == 0 && raw_base[0]) {
+          if (sanitize_artifact_name(raw_base, bname, sizeof bname) != 0) {
+            vrc = -30;
+          } else {
+            char bpath[512];
+            snprintf(bpath, sizeof bpath, "%s/%s", info.artifact_dir, bname);
+            ec_wshard_reader_t br;
+            if (ec_wshard_reader_open_file(&br, bpath) == 0 &&
+                ec_wshard_reader_verify_overlay_link(&r, &br, NULL, NULL) == 0) {
+              link_verified = 1;
+            } else {
+              vrc = -31;
+            }
+            ec_wshard_reader_close(&br);
+          }
+        }
+        if (vrc != 0 || ov_rc != 0) {
+          ec_wshard_reader_close(&r);
+          snprintf(resp, 512,
+              "{\"ok\":false,\"verified\":false,\"error\":\"integrity_or_overlay_verification_failed\",\"code\":%d}",
+              vrc != 0 ? vrc : ov_rc);
+          send_json(cfd, 400, resp);
+        } else {
+          int wvid_present = 0;
+          uint32_t wvid_frames = 0, wvid_kfs = 0;
+          uint8_t *wb = NULL; size_t wl = 0;
+          if (ec_wshard_reader_read_block(&r, "index/video", &wb, &wl) == 0) {
+            ec_wvid_index_t wi;
+            if (ec_wvid_decode(wb, wl, 0, &wi) == 0) {
+              wvid_present = 1;
+              wvid_frames = wi.frame_count;
+              wvid_kfs = wi.keyframe_count;
+              ec_wvid_free(&wi);
+            }
+            free(wb);
+          }
+          char e_ov_ep[192], e_ov_kind[96];
+          ec_json_esc(ov.parent_episode_id, e_ov_ep, sizeof e_ov_ep);
+          ec_json_esc(ov.overlay_kind, e_ov_kind, sizeof e_ov_kind);
+          int pos = snprintf(resp, RESP_CAP,
+              "{\"ok\":true,\"verified\":true,\"path\":\"/artifacts/%s\","
+              "\"episode_identity\":\"%s\",\"doc_cid\":\"%s\","
+              "\"bytes\":%llu,\"block_count\":%u,"
+              "\"wvid\":{\"present\":%s,\"frames\":%u,\"keyframes\":%u},"
+              "\"overlay\":{\"present\":%s,\"parent_identity\":\"%s\","
+              "\"parent_episode_id\":\"%s\",\"overlay_kind\":\"%s\",\"link_verified\":%s},"
+              "\"blocks\":[",
+              cname, got_id, got_id,
+              (unsigned long long)r.total_file_size, r.entry_count,
+              wvid_present ? "true" : "false", wvid_frames, wvid_kfs,
+              ov.present ? "true" : "false", ov.parent_identity,
+              e_ov_ep, e_ov_kind, link_verified ? "true" : "false");
+          uint32_t bc = ec_wshard_reader_block_count(&r);
+          for (uint32_t i = 0; i < bc && (size_t)pos + 256 < RESP_CAP; i++) {
+            const ec_wshard_entry_t *e = ec_wshard_reader_entry(&r, i);
+            char ename[256];
+            ec_json_esc(e->name, ename, sizeof ename);
+            pos += snprintf(resp + pos, RESP_CAP - (size_t)pos,
+                "%s{\"name\":\"%s\",\"content_type\":\"%s\",\"bytes\":%llu,\"offset\":%llu,\"crc32c\":\"0x%08x\"}",
+                i ? "," : "", ename, ec_wshard_content_type_name(e->content_type),
+                (unsigned long long)e->orig_size, (unsigned long long)e->data_offset, e->checksum);
+          }
+          snprintf(resp + pos, RESP_CAP - (size_t)pos, "]}");
+          ec_wshard_reader_close(&r);
+          send_json(cfd, 200, resp);
+        }
+      }
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/jobs")) {
     pthread_mutex_lock(&g_jobs_mu);

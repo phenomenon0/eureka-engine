@@ -6,6 +6,7 @@
 
 #include "ec_acestep.h"
 #include "ec_cowrie.h"
+#include "ec_wshard.h"
 #include "ec_dit.h"
 #include "ec_flow.h"
 #include "ec_flux2.h"
@@ -1713,6 +1714,192 @@ static void test_v2_kernels_and_models(const char *art_dir) {
       snprintf(buf, sizeof buf, "optional libcowrie_core not installed; C11 trust_gate(403/200/ov403)=%d", trust_ok);
       check_gate("G-C6 Cowrie v1.3.1 SHA-NI StatePage + COWR + CAP_V2 Trust", trust_ok, buf);
     }
+  }
+
+  // 7. G-C9: W-SHARD v0.3.0 Creative Take Cartridge + WVID v1 GOP Index + meta/overlay + Cowrie v1.3.1 Twin
+  {
+    // 7a. Exact xxHash64 & CRC32C golden vectors
+    uint64_t xxh_obs = ec_wshard_xxhash64("signal/obs", 10);
+    uint64_t xxh_man = ec_wshard_xxhash64("meta/manifest", 13);
+    uint32_t crc_129 = ec_wshard_crc32c("123456789", 9);
+    uint32_t crc_hel = ec_wshard_crc32c("hello", 5);
+    int hash_ok = (xxh_obs == 0x86f8c8413116a0aeULL && xxh_man == 0x9a191dcd325813d3ULL &&
+                   crc_129 == 0xe3069283u && crc_hel == 0x9a71bb4cu);
+
+    // 7b. Seal multi-asset Creative Take (120-frame short-GOP video + WVID v1 + aux/workflow.cowr)
+    const uint32_t NF = 120u, GOP = 30u;
+    ec_wvid_frame_t frames[120];
+    size_t vbytes_len = 0;
+    for (uint32_t i = 0; i < NF; i++) {
+      uint32_t plen = (i % GOP == 0u) ? 4096u : 1536u;
+      frames[i].frame_idx   = i;
+      frames[i].flags       = (i % GOP == 0u) ? EC_WVID_FLAG_KEYFRAME : 0u;
+      frames[i].pts_ns      = (int64_t)i * 41666667LL;
+      frames[i].byte_offset = (uint64_t)vbytes_len;
+      frames[i].byte_len    = plen;
+      frames[i].reserved    = 0u;
+      vbytes_len += (size_t)plen;
+    }
+    uint8_t *vbytes = (uint8_t *)malloc(vbytes_len);
+    for (size_t i = 0; i < vbytes_len; i++) vbytes[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+
+    char base_path[384], ov_path[384], tamp_path[384];
+    snprintf(base_path, sizeof base_path, "%s/bench_gc9_base.wshard", art_dir);
+    snprintf(ov_path,   sizeof ov_path,   "%s/bench_gc9_overlay.wshard", art_dir);
+    snprintf(tamp_path, sizeof tamp_path, "%s/bench_gc9_tampered.wshard", art_dir);
+
+    ec_wshard_take_spec_t bspec = {};
+    bspec.episode_id       = "bench_gc9_take_001";
+    bspec.modality         = "video";
+    bspec.media_data       = vbytes;
+    bspec.media_len        = vbytes_len;
+    bspec.wvid_frames      = frames;
+    bspec.wvid_frame_count = NF;
+    bspec.prompt           = "cinematic neon rain street, 35mm anamorphic";
+    bspec.seed             = 9001u;
+    bspec.workflow_json    = "{\"1\":{\"class_type\":\"EurekaVideoGen\",\"inputs\":{\"steps\":20,\"gop\":30}}}";
+    bspec.authority        = EC_COWRIE_AUTH_MODEL_SYNTH;
+    bspec.width = 832; bspec.height = 480; bspec.fps = 24; bspec.gop_size = 30; bspec.codec = "h264";
+
+    ec_wshard_take_receipt_t brcpt = {};
+    double t_seal0 = now_ms();
+    int seal_rc = ec_wshard_seal_creative_take(base_path, &bspec, &brcpt);
+    double seal_ms = now_ms() - t_seal0;
+
+    ec_wshard_reader_t br = {};
+    char verified_id[65] = {0};
+    int open_ok = (seal_rc == 0 && ec_wshard_reader_open_file(&br, base_path) == 0);
+    int cowr_blk_ok = 0;
+    if (open_ok) {
+      int cidx = ec_wshard_reader_find_block(&br, "aux/workflow.cowr");
+      const ec_wshard_entry_t *ce = (cidx >= 0) ? ec_wshard_reader_entry(&br, (uint32_t)cidx) : NULL;
+      cowr_blk_ok = (ce && ce->content_type == EC_WSHARD_CT_COWRIE && ce->orig_size > 0u);
+    }
+    int verify_ok = (open_ok && ec_wshard_reader_verify_identity(&br, brcpt.episode_identity, verified_id) == 0 &&
+                     strcmp(verified_id, brcpt.episode_identity) == 0);
+
+    // 1-byte tamper copy -> verify_identity MUST fail closed!
+    int tamper_blocked = 0;
+    if (open_ok) {
+      FILE *fi = fopen(base_path, "rb");
+      if (fi) {
+        fseek(fi, 0, SEEK_END);
+        long fsz = ftell(fi);
+        fseek(fi, 0, SEEK_SET);
+        if (fsz > 512) {
+          uint8_t *raw = (uint8_t *)malloc((size_t)fsz);
+          if (raw && fread(raw, 1, (size_t)fsz, fi) == (size_t)fsz) {
+            raw[fsz - 256] ^= 0x01u;
+            FILE *fo = fopen(tamp_path, "wb");
+            if (fo) {
+              fwrite(raw, 1, (size_t)fsz, fo);
+              fclose(fo);
+            }
+          }
+          free(raw);
+        }
+        fclose(fi);
+      }
+      ec_wshard_reader_t tr = {};
+      if (ec_wshard_reader_open_file(&tr, tamp_path) == 0) {
+        tamper_blocked = (ec_wshard_reader_verify_identity(&tr, NULL, NULL) != 0);
+        ec_wshard_reader_close(&tr);
+      } else {
+        tamper_blocked = 1;
+      }
+    }
+
+    // 7c. WVID v1 decode + enclosing_gop exact lookup across keyframes & delta frames + O(1) range read
+    int gop_ok = 0;
+    if (open_ok) {
+      uint8_t *wbuf = NULL; size_t wlen = 0;
+      if (ec_wshard_reader_read_block(&br, "index/video", &wbuf, &wlen) == 0) {
+        ec_wvid_index_t widx = {};
+        if (ec_wvid_decode(wbuf, wlen, (uint64_t)vbytes_len, &widx) == 0 &&
+            widx.frame_count == NF && widx.keyframe_count == 4u) {
+          ec_wvid_gop_t g0 = {}, g1 = {}, g29 = {}, g30 = {}, g45 = {}, g119 = {};
+          int ok_g = (ec_wvid_enclosing_gop(&widx, 0u,   &g0)   == 0 && g0.keyframe_idx   == 0u  && g0.packet_count   == 1u  && g0.byte_len == 4096u) &&
+                     (ec_wvid_enclosing_gop(&widx, 1u,   &g1)   == 0 && g1.keyframe_idx   == 0u  && g1.packet_count   == 2u  && g1.byte_len == 4096u + 1536u) &&
+                     (ec_wvid_enclosing_gop(&widx, 29u,  &g29)  == 0 && g29.keyframe_idx  == 0u  && g29.packet_count  == 30u) &&
+                     (ec_wvid_enclosing_gop(&widx, 30u,  &g30)  == 0 && g30.keyframe_idx  == 30u && g30.packet_count  == 1u  && g30.byte_offset == frames[30].byte_offset) &&
+                     (ec_wvid_enclosing_gop(&widx, 45u,  &g45)  == 0 && g45.keyframe_idx  == 30u && g45.packet_count  == 16u && g45.byte_offset == frames[30].byte_offset) &&
+                     (ec_wvid_enclosing_gop(&widx, 119u, &g119) == 0 && g119.keyframe_idx == 90u && g119.packet_count == 30u && g119.byte_offset == frames[90].byte_offset);
+          if (ok_g) {
+            uint8_t *slice = (uint8_t *)malloc((size_t)g45.byte_len);
+            if (slice && ec_wshard_reader_read_range(&br, "signal/video", g45.byte_offset, (size_t)g45.byte_len, slice) == 0 &&
+                memcmp(slice, vbytes + g45.byte_offset, (size_t)g45.byte_len) == 0) {
+              gop_ok = 1;
+            }
+            free(slice);
+          }
+          ec_wvid_free(&widx);
+        }
+        free(wbuf);
+      }
+    }
+
+    // 7d. meta/overlay retake storage dedup (>=10x smaller) + verify_overlay_link PASS & tampered-base FAIL-CLOSED
+    ec_wshard_take_spec_t ovspec = {};
+    ovspec.episode_id        = "bench_gc9_retake_002";
+    ovspec.modality          = "video";
+    ovspec.prompt            = "cinematic neon rain street, warm kodak grade retake";
+    ovspec.seed              = 9002u;
+    ovspec.workflow_json     = "{\"retake\":\"color_grade\",\"lut\":\"kodak_2383\"}";
+    ovspec.authority         = EC_COWRIE_AUTH_MODEL_SYNTH;
+    ovspec.parent_identity   = brcpt.episode_identity;
+    ovspec.parent_episode_id = "bench_gc9_take_001";
+    ovspec.overlay_kind      = "creative_retake";
+    ec_wshard_take_receipt_t ovrcpt = {};
+    int ov_seal_rc = ec_wshard_seal_creative_take(ov_path, &ovspec, &ovrcpt);
+    double dedup_x = (ov_seal_rc == 0 && ovrcpt.total_bytes > 0u)
+                     ? ((double)brcpt.total_bytes / (double)ovrcpt.total_bytes) : 0.0;
+    int ov_link_ok = 0, ov_tamper_blocked = 0;
+    if (ov_seal_rc == 0 && open_ok) {
+      ec_wshard_reader_t ovr = {};
+      if (ec_wshard_reader_open_file(&ovr, ov_path) == 0) {
+        ov_link_ok = (ec_wshard_reader_verify_overlay_link(&ovr, &br, NULL, NULL) == 0);
+        ec_wshard_reader_t tr = {};
+        if (ec_wshard_reader_open_file(&tr, tamp_path) == 0) {
+          ov_tamper_blocked = (ec_wshard_reader_verify_overlay_link(&ovr, &tr, NULL, NULL) != 0);
+          ec_wshard_reader_close(&tr);
+        } else {
+          ov_tamper_blocked = 1;
+        }
+        ec_wshard_reader_close(&ovr);
+      }
+    }
+    int overlay_ok = (ov_seal_rc == 0 && dedup_x >= 10.0 && ov_link_ok && ov_tamper_blocked);
+
+    // 7e. Cowrie v1.3.1 CWSP Twin: episode_identity verbatim as CWSP doc_cid!
+    int twin_ok = 1;
+    if (ec_cowrie_available()) {
+      const size_t TWIN_BYTES = 65536u;
+      uint8_t *tsrc = (uint8_t *)malloc(TWIN_BYTES);
+      uint8_t *tdst = (uint8_t *)calloc(1, TWIN_BYTES);
+      for (size_t i = 0; i < TWIN_BYTES; i++) tsrc[i] = (uint8_t)((i * 29u + 7u) & 0xFFu);
+      char msha[65] = {0}, wrong_cid[65] = {0};
+      ec_cowrie_sha256_hex("gc9_twin_model_v1", 17, msha);
+      ec_cowrie_sha256_hex("gc9_wrong_episode", 17, wrong_cid);
+      char twin_sp[384];
+      snprintf(twin_sp, sizeof twin_sp, "%s/bench_gc9_twin.state.cowrie", art_dir);
+      int tsv = ec_cowrie_sp_save_file(twin_sp, msha, brcpt.episode_identity, 120u, EC_COWRIE_KV_BF16, tsrc, TWIN_BYTES);
+      size_t tgot = 0, tbad = 0;
+      int tld = ec_cowrie_sp_load_file(twin_sp, msha, brcpt.episode_identity, EC_COWRIE_KV_BF16, tdst, TWIN_BYTES, &tgot);
+      int trej = ec_cowrie_sp_load_file(twin_sp, msha, wrong_cid, EC_COWRIE_KV_BF16, tdst, TWIN_BYTES, &tbad);
+      twin_ok = (tsv == 0 && tld == 0 && tgot == TWIN_BYTES && memcmp(tsrc, tdst, TWIN_BYTES) == 0 && trej != 0);
+      free(tsrc);
+      free(tdst);
+    }
+
+    ec_wshard_reader_close(&br);
+    free(vbytes);
+
+    int gc9_pass = (hash_ok && cowr_blk_ok && verify_ok && tamper_blocked && gop_ok && overlay_ok && twin_ok);
+    snprintf(buf, sizeof buf,
+             "hash=%d seal=%.2fms(%lluB) verify=%d tamper_blk=%d wvid_gop=%d ov_dedup=%.1fx(link=%d,blk=%d) cwsp_twin=%d",
+             hash_ok, seal_ms, (unsigned long long)brcpt.total_bytes,
+             verify_ok, tamper_blocked, gop_ok, dedup_x, ov_link_ok, ov_tamper_blocked, twin_ok);
+    check_gate("G-C9 W-SHARD v0.3.0 + WVID + Overlay + Cowrie Twin", gc9_pass, buf);
   }
 }
 

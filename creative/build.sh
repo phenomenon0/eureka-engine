@@ -50,13 +50,14 @@ echo "=== Building Eureka Creative Engine v18 [EC_BACKEND=$EC_BACKEND, jobs=$EC_
 
 # 1. Shared Pure C11 Runtime, Server, ComfyUI Graph, Tokenizers, Safetensors & Media
 C_FLAGS=(-std=c11 -O3 -Wall -Wextra -Wno-unused-parameter -I"$SRC")
-for cf in ec_safetensors ec_cowrie ec_flow ec_media ec_nvenc ec_storage ec_bpe ec_unigram ec_recipes ec_serve; do
+for cf in ec_safetensors ec_cowrie ec_wshard ec_flow ec_media ec_nvenc ec_storage ec_bpe ec_unigram ec_recipes ec_serve; do
   run_job "$CC" "${C_FLAGS[@]}" -c "$SRC/${cf}.c" -o "$OUT/obj/${cf}.o"
 done
 
 C_OBJS=(
   "$OUT/obj/ec_safetensors.o"
   "$OUT/obj/ec_cowrie.o"
+  "$OUT/obj/ec_wshard.o"
   "$OUT/obj/ec_flow.o"
   "$OUT/obj/ec_media.o"
   "$OUT/obj/ec_nvenc.o"

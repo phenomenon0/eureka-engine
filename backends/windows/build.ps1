@@ -586,7 +586,7 @@ if ($NoVulkan) {
       $crCObjs = @()
       $crCFlags = @('-std=c11', '-O3', '-DEC_BACKEND_VULKAN=1', '-D_POSIX_C_SOURCE=200809L',
                     '-D_CRT_SECURE_NO_WARNINGS', $nonstd, '-I', $Compat, '-I', $CrSrc, '-I', $vkInc)
-      $crCFiles = @('ec_safetensors.c', 'ec_cowrie.c', 'ec_flow.c', 'ec_media.c', 'ec_nvenc.c',
+      $crCFiles = @('ec_safetensors.c', 'ec_cowrie.c', 'ec_wshard.c', 'ec_flow.c', 'ec_media.c', 'ec_nvenc.c',
                     'ec_storage.c', 'ec_bpe.c', 'ec_unigram.c', 'ec_recipes.c', 'ec_serve.c',
                     'backends\ec_backend_vulkan.c', 'backends\ec_frontier_stubs.c')
       $rcCr = 0
