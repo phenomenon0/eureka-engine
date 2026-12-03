@@ -14,14 +14,18 @@
 // at --pos K. Stale guard: every snapshot past the request's start is dropped there (its ids
 // may change from that position on), and a hit also compares the ids themselves.
 // LLB_PREFIX_CHUNK (C, default 128), LLB_PREFIX_SLOTS (default 8, <= 64; the lowest boundary is
-// evicted first). Off under LLB_SPEC / LLB_MTP (they keep their own copies of the state).
+// evicted first). Compatible with LLB_SPEC / LLB_MTP (restore runs strictly before drafting begins).
 typedef struct { u32 pos; u64 h; bool done[LLB_MAXL]; u32 r[LLB_MAXL]; llb_dptr b[LLB_MAXL], S[LLB_MAXL]; } PfxSnap;
 static int pfx_on = -1;  // -1 unread, 0 off, 1 on
-static u32 pfx_C = 128, pfx_ns = 8, pfx_n, pfx_cap, pfx_K;
+static u32 pfx_C = 128, pfx_ns = 8, pfx_n, pfx_cap, pfx_K, pfx_boundary;
 static int pfx_arm = -1;
 static u32* pfx_ids;
 static unsigned char pfx_kind[LLB_MAXL];  // 1 GDN, 2 full (as pass_layer last saw layer i)
 static PfxSnap pfx_s[64];
+
+void llb_pfx_set_boundary(unsigned boundary) {
+  pfx_boundary = (u32)boundary;
+}
 
 int llb_pfx_on(void) {
   if (pfx_on < 0) {
@@ -31,7 +35,7 @@ int llb_pfx_on(void) {
     const char* s = getenv("LLB_PREFIX_SLOTS");
     bool want = e != NULL ? (strcmp(e, "1") == 0) : (!llb_exact_mode() || (td != NULL && td[0] != 0));
     if (td != NULL && td[0] != 0 && (e == NULL || strcmp(e, "0") != 0)) want = true;
-    pfx_on = want && !getenv("LLB_SPEC") && !getenv("LLB_MTP");
+    pfx_on = want ? 1 : 0;
     if (c != NULL && atoi(c) >= 16) {
       pfx_C = (u32)atoi(c);
     }
@@ -68,7 +72,7 @@ static bool pfx_valid(const PfxSnap* s) {
   return true;
 }
 
-static unsigned cowrie_pfx_try_load(const u32* ids, u32 n);
+static unsigned cowrie_pfx_try_load_longer(const u32* ids, u32 n, u32 min_start);
 static void cowrie_pfx_plan_save(const u32* ids, u32 n, u32 restored_start);
 
 // before the engine runs ids[0, n) from start: returns the start it should use (the cached count)
@@ -84,6 +88,7 @@ unsigned llb_pfx_begin(const int* ids, unsigned n, unsigned start, int reuse) {
     }
   }
   pfx_arm = -1;
+  u32 ram_start = start;
   if (reuse && start == 0) {
     static u32* pfx_q;
     static u32 pfx_qcap;
@@ -105,13 +110,17 @@ unsigned llb_pfx_begin(const int* ids, unsigned n, unsigned start, int reuse) {
         pfx_arm = (int)j;
       }
     }
-    if (start == 0) {
-      start = cowrie_pfx_try_load(pfx_q, n);
+    ram_start = start;
+    // Probe disk StatePages whenever disk can strictly beat the RAM match (fixes shallow-RAM-hit bug)
+    u32 disk_k = cowrie_pfx_try_load_longer(pfx_q, n, start);
+    if (disk_k > start) {
+      start = disk_k;
+      pfx_arm = -1;
     }
     pfx_K = start;
   }
   for (u32 j = 0; j < pfx_ns; j += 1) {
-    if (pfx_s[j].pos > start || !pfx_valid(&pfx_s[j])) {
+    if (pfx_s[j].pos > ram_start || !pfx_valid(&pfx_s[j])) {
       pfx_s[j].pos = 0;
     }
   }
@@ -146,7 +155,8 @@ static void pfx_restore(u32 i, bool full, u32 pos, LlbShape sh) {
 // pass_layer, after the guard: layer i's state over ids[0, pos) at a boundary inside the known ids
 static void pfx_take(u32 i, bool full, u32 pos, LlbShape sh) {
   pfx_kind[i] = full ? 2 : 1;
-  if (pfx_on != 1 || full || pos == 0 || pos % pfx_C != 0 || pos > pfx_n) {
+  bool at_boundary = (pos % pfx_C == 0) || (pfx_boundary >= 16 && pos == pfx_boundary);
+  if (pfx_on != 1 || full || pos == 0 || !at_boundary || pos > pfx_n) {
     return;
   }
   PfxSnap* s = NULL;

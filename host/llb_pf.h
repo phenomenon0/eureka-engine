@@ -534,8 +534,10 @@ static void pf_timed(u32 T, u32 k, u32 dT, LlbShape sh) {
 static void pf_push(u64 er, u32 fm, u32 pos, u32 tok, u32 k, u32 dT, LlbShape sh) {
   smp_note(pos, tok);
   sa_hist_note(pos, tok);
-  if (pfx_on == 1 && pf_n != 0 && pos % pfx_C == 0 && pos <= pfx_n) {
-    pf_chunk(pf_n, k, dT, sh);  // W1-KVPFX: a chunk starts at each boundary (its snapshot)
+  if (pfx_on == 1 && pf_n != 0 && ((pos % pfx_C == 0 && pos <= pfx_n)
+      || (cowrie_save_K > 0 && pos == cowrie_save_K)
+      || (pfx_boundary >= 16 && pos == pfx_boundary && pos <= pfx_n))) {
+    pf_chunk(pf_n, k, dT, sh);  // W1-KVPFX / Cowrie v1.3.1: chunk starts at chunk & prefix boundaries
     pf_n = 0;
   }
   if (pf_n != 0 && llb_img_is_start(tok)) {

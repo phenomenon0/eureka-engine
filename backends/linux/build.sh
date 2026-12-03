@@ -118,7 +118,7 @@ s=$OUT/serve; rm -rf "$s"; mkdir -p "$s"
   "$SRC/tools/sys1dual/mm.c" \
   "$SRC/tools/clef3/json.c" \
   "$SRC/backends/metal/server/src/speak_route.c" \
-  "$s/vpre.o" -lm -ldl -o "$s/llb-serve"
+  "$s/vpre.o" -lm -ldl -Wl,--disable-new-dtags,-rpath,'$ORIGIN' -o "$s/llb-serve"
 
 step "5b. eureka-creative-serve (native Eureka Creative Studio CUDA + Vulkan C11 engine, scratch OUT)"
 if [ -x "$SRC/creative/build.sh" ]; then
@@ -196,5 +196,31 @@ if [ -x "$OUT/vulkan/engine_vulkan" ]; then
   mkdir -p "$DEST/vulkan"
   cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$OUT/vulkan/engine_vulkan" "$DEST/vulkan/"
   [ -x "$OUT/creative-vulkan/eureka-creative-serve" ] && install -m 0755 "$OUT/creative-vulkan/eureka-creative-serve" "$DEST/vulkan/eureka-creative-serve"
+fi
+
+# Stage stripped Cowrie v1.3.1 native library beside every Linux provider ($ORIGIN/libcowrie_core.so)
+COWRIE_SO=""
+if [ -n "${COWRIE_LIB:-}" ] && [ -f "$COWRIE_LIB" ]; then
+  COWRIE_SO="$COWRIE_LIB"
+elif [ -f "/tmp/eureka-v2/builds/cowrie-v131/libcowrie_core.so" ]; then
+  COWRIE_SO="/tmp/eureka-v2/builds/cowrie-v131/libcowrie_core.so"
+elif [ -n "${COWRIE_DIR:-}" ] && [ -f "$COWRIE_DIR/crates/cowrie-core/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+  step "6b. build stripped libcowrie_core.so v1.3.1 (--no-default-features) from COWRIE_DIR=$COWRIE_DIR"
+  CARGO_TARGET_DIR="$OUT/cowrie-target" cargo build --release --no-default-features \
+    --manifest-path "$COWRIE_DIR/crates/cowrie-core/Cargo.toml"
+  COWRIE_BUILT="$OUT/cowrie-target/release/libcowrie_core.so"
+  if [ -f "$COWRIE_BUILT" ]; then
+    cp -f "$COWRIE_BUILT" "$OUT/libcowrie_core.so"
+    command -v strip >/dev/null 2>&1 && strip --strip-unneeded "$OUT/libcowrie_core.so" || true
+    COWRIE_SO="$OUT/libcowrie_core.so"
+  fi
+fi
+if [ -n "$COWRIE_SO" ] && [ -f "$COWRIE_SO" ]; then
+  for d in "$DEST/cuda" "$DEST/vulkan" "$DEST/cpu"; do
+    [ -d "$d" ] && install -m 0755 "$COWRIE_SO" "$d/libcowrie_core.so"
+  done
+  echo "staged libcowrie_core.so from $COWRIE_SO"
+else
+  echo "warning: libcowrie_core.so not found (set COWRIE_LIB or COWRIE_DIR); StatePages will be disabled in bundle" >&2
 fi
 ls -la "$DEST"/*

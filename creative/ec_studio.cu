@@ -2966,9 +2966,9 @@ extern "C" int ec_studio_cowrie_lens_json(
 
 extern "C" int ec_studio_cowrie_trust_gate_json(
     ec_studio_t *st, const char *action, const char *const *arg_ids, int n_args,
-    int owner_override, char *out_json, size_t out_cap) {
+    const ec_cowrie_gate_auth_t *auth, char *out_json, size_t out_cap) {
   (void)st;
-  return ec_cowrie_trust_gate_json(action, arg_ids, n_args, owner_override, out_json, out_cap);
+  return ec_cowrie_trust_gate_json(action, arg_ids, n_args, auth, out_json, out_cap);
 }
 
 extern "C" int ec_studio_cowrie_trust_triage_json(ec_studio_t *st, char *out_json, size_t out_cap) {

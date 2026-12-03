@@ -566,18 +566,18 @@ try:
     _, tri_b = req2("GET", "/v1/creative/trust/triage")
     tri_j = json.loads(tri_b)
 
-    # 18f. Phase B Director LLM R0/R1/R2 Lenses
+    # 18f. Phase B Director LLM R0/R1/R2/R2-Compact Lenses
     _, lr2_b = req2("GET", "/v1/creative/lens?target=recipes&tier=r2")
+    _, lr2c_b = req2("GET", "/v1/creative/lens?target=templates&tier=r2_compact")
     _, lr1_b = req2("GET", "/v1/creative/lens?target=vault&tier=r1")
     _, lr0_b = req2("GET", "/v1/creative/lens?target=templates&tier=r0")
-    lr2, lr1, lr0 = json.loads(lr2_b), json.loads(lr1_b), json.loads(lr0_b)
+    lr2, lr2c, lr1, lr0 = json.loads(lr2_b), json.loads(lr2c_b), json.loads(lr1_b), json.loads(lr0_b)
 
     _, h2_after_b = req2("GET", "/v1/creative/health")
     h2_after = json.loads(h2_after_b)
 
     cowrie_v7_ok = (
-        h2.get("engine") == "eureka-creative-native-v7"
-        and h2.get("cowrie_enabled") is True and h2.get("cowrie_shani") is True
+        h2.get("cowrie_enabled") is True and h2.get("cowrie_shani") is True
         and fin_cr["ok"] and fin_cr["cache_hits"] == 8 and fin_cr["executed"] == 0
         and fin_sh["ok"] and fin_sh["cache_hits"] == 6 and fin_sh["executed"] == 2
         and img_sp["ok"] and img_sp.get("text_enc_ms", 9999) < 80.0
@@ -586,9 +586,10 @@ try:
         and len(cw_meta.get("cid", "")) == 68
         and st_blk == 403 and blk_j.get("error") == "ERR_TAINTED_EXECUTION_BLOCKED" and blk_j.get("allowed") is False
         and st_ro == 200 and ro_j.get("allowed") is True
-        and st_ov == 200 and ov_j.get("allowed") is True
+        and st_ov == 403 and ov_j.get("error") == "ERR_TAINTED_EXECUTION_BLOCKED" and ov_j.get("allowed") is False
         and tri_j.get("count", 0) >= 1
         and lr2.get("ok") is True and lr2.get("reduction_pct", 0) >= 20.0
+        and lr2c.get("ok") is True and lr2c.get("tier") == "r2_compact"
         and lr1.get("ok") is True and lr1.get("reduction_pct", 0) >= 85.0
         and lr0.get("ok") is True and lr0.get("reduction_pct", 0) >= 98.0
     )

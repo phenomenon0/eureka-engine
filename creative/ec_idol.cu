@@ -3,6 +3,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "ec_idol.h"
+#include "ec_cowrie.h"
 #include "ec_media.h"
 #include "ec_ops.h"
 #include "ec_safetensors.h"
@@ -437,6 +438,7 @@ struct ec_idol {
   id_denoiser_t    den;
   id_oct_dec_t     oct;
   id_gs_dec_t      gs;
+  char             dino_sha[65]; // Cowrie v1.3.1 fingerprint for DINOv3-ViT-H+/16 encoder
 };
 
 static void free_repo(id_repo_t *r) {
@@ -863,6 +865,26 @@ static int run_dinov3_vith16plus(
   cudaStream_t s = id->stream;
   const ec_safetensors_t *st = &id->dino_st;
   const int N = 4101, N_pad = 4160, C = 1280, H = 20, I = 5120;
+  const size_t feat_bytes = (size_t)N * C * sizeof(float);
+
+  // Persistent Cowrie v1.3.1 StatePage zero-copy mmap lookup for DINOv3-ViT-H+/16 (20MB -> <2ms!)
+  char vit_key[96] = {0};
+  if (id->dino_sha[0] && ec_cowrie_available() && img1024) {
+    char img_sha[65];
+    ec_cowrie_sha256_hex(img1024, (size_t)1024 * 1024 * 3u, img_sha);
+    snprintf(vit_key, sizeof vit_key, "1024x1024:%s", img_sha);
+    ec_cowrie_sp_view_t view = {};
+    if (ec_cowrie_sp_mmap_open("idol_vit_v1", id->dino_sha, vit_key, strlen(vit_key),
+                               EC_COWRIE_KV_F32, feat_bytes, &view) == 0) {
+      cudaMemcpyAsync(out_feat1_d, view.data, feat_bytes, cudaMemcpyHostToDevice, s);
+      cudaStreamSynchronize(s);
+      ec_cowrie_sp_mmap_close(&view);
+      double ms = id_now_ms() - t0;
+      if (out_ms) *out_ms = ms;
+      fprintf(stderr, "[idol] Cowrie StatePage HIT (idol_vit_v1, 20MB mmap->GPU in %.2fms)\n", ms);
+      return 0;
+    }
+  }
 
   // Pack 4096 patches of 16x16x3 ImageNet-normalized [C, ky, kx] in BF16 on host
   static const float MEAN[3] = { 0.485f, 0.456f, 0.406f };
@@ -987,6 +1009,19 @@ static int run_dinov3_vith16plus(
   cudaFree(stg); cudaFree(x_d); cudaFree(q_d); cudaFree(k_d); cudaFree(v_d);
   cudaFree(gate_d); cudaFree(up_d); cudaFree(tmp_d); cudaFree(patches_d);
   cudaFree(h_bf); cudaFree(Q_d); cudaFree(K_d); cudaFree(V_d); cudaFree(ao_bf); cudaFree(mlp_bf);
+
+  // Persist DINOv3-ViT-H+ conditioning into Cowrie v1.3.1 StatePage for instant seed/steps retakes
+  if (vit_key[0] && id->dino_sha[0] && ec_cowrie_available()) {
+    float *feat_h = (float *)malloc(feat_bytes);
+    if (feat_h) {
+      if (cudaMemcpyAsync(feat_h, out_feat1_d, feat_bytes, cudaMemcpyDeviceToHost, s) == cudaSuccess &&
+          cudaStreamSynchronize(s) == cudaSuccess) {
+        ec_cowrie_sp_save("idol_vit_v1", id->dino_sha, vit_key, strlen(vit_key),
+                          (uint32_t)N, EC_COWRIE_KV_F32, feat_h, feat_bytes);
+      }
+      free(feat_h);
+    }
+  }
   if (out_ms) *out_ms = id_now_ms() - t0;
   return 0;
 fail:
@@ -1669,6 +1704,7 @@ extern "C" ec_idol_t *ec_idol_create(const ec_idol_paths_t *paths) {
   if (cudaStreamCreate(&id->stream) != cudaSuccess) { free(id); return NULL; }
   char err[128] = {0};
   if (ec_st_open(&id->dino_st, paths->dinov3_path,     err, sizeof err) != 0) { ec_idol_destroy(id); return NULL; } id->dino_open = 1;
+  ec_cowrie_file_fingerprint(paths->dinov3_path, id->dino_sha);
   if (ec_st_open(&id->den_st,  paths->denoiser_path,   err, sizeof err) != 0) { ec_idol_destroy(id); return NULL; } id->den_open = 1;
   if (ec_st_open(&id->oct_st,  paths->decoder_path,    err, sizeof err) != 0) { ec_idol_destroy(id); return NULL; } id->oct_open = 1;
   if (ec_st_open(&id->gs_st,   paths->decoder_gs_path, err, sizeof err) != 0) { ec_idol_destroy(id); return NULL; } id->gs_open = 1;

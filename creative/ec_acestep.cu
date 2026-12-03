@@ -11,6 +11,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ec_acestep.h"
 #include "ec_bpe.h"
+#include "ec_cowrie.h"
 #include "ec_lora.h"
 #include "ec_media.h"
 #include "ec_ops.h"
@@ -592,6 +593,7 @@ struct ec_acestep {
   int                te_cache_next;
   uint16_t          *sil_timbre0_bf16_d; // [2048] BF16 cached per loaded_dit_path
   char               sil_timbre_dit_path[512];
+  char               te_sha[65];         // Cowrie v1.3.1 fingerprint for Qwen3-0.6B encoder
 };
 
 // ===========================================================================
@@ -849,7 +851,7 @@ static int load_snake(const ec_safetensors_t *st, const char *pfx, int C, as_sna
 
 // Weight-norm fold Conv1d(Cout, Cin, K) -> upload FP32 transposed to [Cout, K * Cin] (exact 48 kHz waveform precision!)
 // GPU-folded on CUDA (<0.5 ms vs ~350 ms single-threaded CPU!), portable host fallback elsewhere.
-static float *load_wn_conv1d_f32(const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K) {
+static float *load_wn_conv1d_f32(const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K, cudaStream_t stream) {
   char kg[192], kv[192];
   snprintf(kg, sizeof kg, "%s.weight_g", pfx);
   snprintf(kv, sizeof kv, "%s.weight_v", pfx);
@@ -862,16 +864,16 @@ static float *load_wn_conv1d_f32(const ec_safetensors_t *st, const char *pfx, in
   if (tv->dtype == EC_DTYPE_BF16) {
     uint16_t *v_d = NULL;
     cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpy(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice);
-    k_as_wn_conv1d_fold<<<Cout, 256>>>(g_d, NULL, v_d, d, NULL, Cout, Cin, K);
-    cudaDeviceSynchronize();
+    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
+    k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(g_d, NULL, v_d, d, NULL, Cout, Cin, K);
+    cudaStreamSynchronize(stream);
     cudaFree(v_d);
   } else {
     float *v_d = NULL;
     cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpy(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice);
-    k_as_wn_conv1d_fold<<<Cout, 256>>>(g_d, v_d, NULL, d, NULL, Cout, Cin, K);
-    cudaDeviceSynchronize();
+    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
+    k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(g_d, v_d, NULL, d, NULL, Cout, Cin, K);
+    cudaStreamSynchronize(stream);
     cudaFree(v_d);
   }
   cudaFree(g_d);
@@ -893,14 +895,15 @@ static float *load_wn_conv1d_f32(const ec_safetensors_t *st, const char *pfx, in
   free(g); free(v);
   float *d = NULL;
   cudaMalloc(&d, (size_t)Cout * K * Cin * 4);
-  cudaMemcpy(d, w_t, (size_t)Cout * K * Cin * 4, cudaMemcpyHostToDevice);
+  cudaMemcpyAsync(d, w_t, (size_t)Cout * K * Cin * 4, cudaMemcpyHostToDevice, stream);
+  cudaStreamSynchronize(stream);
   free(w_t);
   return d;
 #endif
 }
 
 // Weight-norm fold ConvTranspose1d(Cin, Cout, K=2*s) -> upload FP32 [s * Cout, 2 * Cin]
-static float *load_wn_convt1d_f32(const ec_safetensors_t *st, const char *pfx, int Cin, int Cout, int s) {
+static float *load_wn_convt1d_f32(const ec_safetensors_t *st, const char *pfx, int Cin, int Cout, int s, cudaStream_t stream) {
   char kg[192], kv[192];
   snprintf(kg, sizeof kg, "%s.weight_g", pfx);
   snprintf(kv, sizeof kv, "%s.weight_v", pfx);
@@ -913,16 +916,16 @@ static float *load_wn_convt1d_f32(const ec_safetensors_t *st, const char *pfx, i
   if (tv->dtype == EC_DTYPE_BF16) {
     uint16_t *v_d = NULL;
     cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpy(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice);
-    k_as_wn_convt1d_fold<<<Cin, 256>>>(g_d, NULL, v_d, d, Cin, Cout, s);
-    cudaDeviceSynchronize();
+    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
+    k_as_wn_convt1d_fold<<<Cin, 256, 0, stream>>>(g_d, NULL, v_d, d, Cin, Cout, s);
+    cudaStreamSynchronize(stream);
     cudaFree(v_d);
   } else {
     float *v_d = NULL;
     cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpy(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice);
-    k_as_wn_convt1d_fold<<<Cin, 256>>>(g_d, v_d, NULL, d, Cin, Cout, s);
-    cudaDeviceSynchronize();
+    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
+    k_as_wn_convt1d_fold<<<Cin, 256, 0, stream>>>(g_d, v_d, NULL, d, Cin, Cout, s);
+    cudaStreamSynchronize(stream);
     cudaFree(v_d);
   }
   cudaFree(g_d);
@@ -953,14 +956,15 @@ static float *load_wn_convt1d_f32(const ec_safetensors_t *st, const char *pfx, i
   free(scale_ic); free(g); free(v);
   float *d = NULL;
   cudaMalloc(&d, (size_t)(s * Cout) * (2 * Cin) * 4);
-  cudaMemcpy(d, w_t, (size_t)(s * Cout) * (2 * Cin) * 4, cudaMemcpyHostToDevice);
+  cudaMemcpyAsync(d, w_t, (size_t)(s * Cout) * (2 * Cin) * 4, cudaMemcpyHostToDevice, stream);
+  cudaStreamSynchronize(stream);
   free(w_t);
   return d;
 #endif
 }
 
 // BF16 weight-norm helper for Oobleck Encoder (GPU-folded on CUDA!)
-static uint16_t *load_wn_conv1d_bf16(const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K) {
+static uint16_t *load_wn_conv1d_bf16(const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K, cudaStream_t stream) {
   char kg[192], kv[192];
   snprintf(kg, sizeof kg, "%s.weight_g", pfx);
   snprintf(kv, sizeof kv, "%s.weight_v", pfx);
@@ -973,16 +977,16 @@ static uint16_t *load_wn_conv1d_bf16(const ec_safetensors_t *st, const char *pfx
   if (tv->dtype == EC_DTYPE_BF16) {
     uint16_t *v_d = NULL;
     cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpy(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice);
-    k_as_wn_conv1d_fold<<<Cout, 256>>>(g_d, NULL, v_d, NULL, d, Cout, Cin, K);
-    cudaDeviceSynchronize();
+    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
+    k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(g_d, NULL, v_d, NULL, d, Cout, Cin, K);
+    cudaStreamSynchronize(stream);
     cudaFree(v_d);
   } else {
     float *v_d = NULL;
     cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpy(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice);
-    k_as_wn_conv1d_fold<<<Cout, 256>>>(g_d, v_d, NULL, NULL, d, Cout, Cin, K);
-    cudaDeviceSynchronize();
+    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
+    k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(g_d, v_d, NULL, NULL, d, Cout, Cin, K);
+    cudaStreamSynchronize(stream);
     cudaFree(v_d);
   }
   cudaFree(g_d);
@@ -1004,7 +1008,8 @@ static uint16_t *load_wn_conv1d_bf16(const ec_safetensors_t *st, const char *pfx
   free(g); free(v);
   uint16_t *d = NULL;
   cudaMalloc(&d, (size_t)Cout * K * Cin * 2);
-  cudaMemcpy(d, w_t, (size_t)Cout * K * Cin * 2, cudaMemcpyHostToDevice);
+  cudaMemcpyAsync(d, w_t, (size_t)Cout * K * Cin * 2, cudaMemcpyHostToDevice, stream);
+  cudaStreamSynchronize(stream);
   free(w_t);
   return d;
 #endif
@@ -1014,7 +1019,7 @@ static int ensure_vae_enc_loaded(ec_acestep_t *as) {
   if (as->vae_enc.loaded) return 0;
   const ec_safetensors_t *st = &as->vae_st;
   as_vae_enc_res_t *e = &as->vae_enc;
-  e->conv1_w = load_wn_conv1d_bf16(st, "encoder.conv1", 128, 2, 7);
+  e->conv1_w = load_wn_conv1d_bf16(st, "encoder.conv1", 128, 2, 7, as->stream);
   e->conv1_b = st_upload_f32(st, "encoder.conv1.bias");
   if (!e->conv1_w || !e->conv1_b) { free_vae_enc_resident(e); return -1; }
   const int in_cs[5]  = { 128, 128, 256,  512, 1024 };
@@ -1028,24 +1033,24 @@ static int ensure_vae_enc_loaded(ec_acestep_t *as) {
       snprintf(pfx, sizeof pfx, "encoder.block.%d.res_unit%d.snake1", b, u + 1);
       if (load_snake(st, pfx, Cin, &R->s1) != 0) { free_vae_enc_resident(e); return -1; }
       snprintf(pfx, sizeof pfx, "encoder.block.%d.res_unit%d.conv1", b, u + 1);
-      R->c1_w = load_wn_conv1d_f32(st, pfx, Cin, Cin, 7);
+      R->c1_w = load_wn_conv1d_f32(st, pfx, Cin, Cin, 7, as->stream);
       snprintf(kb, sizeof kb, "%s.bias", pfx); R->c1_b = st_upload_f32(st, kb);
       snprintf(pfx, sizeof pfx, "encoder.block.%d.res_unit%d.snake2", b, u + 1);
       if (load_snake(st, pfx, Cin, &R->s2) != 0) { free_vae_enc_resident(e); return -1; }
       snprintf(pfx, sizeof pfx, "encoder.block.%d.res_unit%d.conv2", b, u + 1);
-      R->c2_w = load_wn_conv1d_f32(st, pfx, Cin, Cin, 1);
+      R->c2_w = load_wn_conv1d_f32(st, pfx, Cin, Cin, 1, as->stream);
       snprintf(kb, sizeof kb, "%s.bias", pfx); R->c2_b = st_upload_f32(st, kb);
       if (!R->c1_w || !R->c1_b || !R->c2_w || !R->c2_b) { free_vae_enc_resident(e); return -1; }
     }
     snprintf(pfx, sizeof pfx, "encoder.block.%d.snake1", b);
     if (load_snake(st, pfx, Cin, &e->blocks[b].snake1) != 0) { free_vae_enc_resident(e); return -1; }
     snprintf(pfx, sizeof pfx, "encoder.block.%d.conv1", b);
-    e->blocks[b].dn_w = load_wn_conv1d_bf16(st, pfx, Cout, Cin, 2 * s);
+    e->blocks[b].dn_w = load_wn_conv1d_bf16(st, pfx, Cout, Cin, 2 * s, as->stream);
     snprintf(kb, sizeof kb, "%s.bias", pfx); e->blocks[b].dn_b = st_upload_f32(st, kb);
     if (!e->blocks[b].dn_w || !e->blocks[b].dn_b) { free_vae_enc_resident(e); return -1; }
   }
   if (load_snake(st, "encoder.snake1", 2048, &e->final_snake) != 0) { free_vae_enc_resident(e); return -1; }
-  e->conv2_w = load_wn_conv1d_bf16(st, "encoder.conv2", 128, 2048, 3);
+  e->conv2_w = load_wn_conv1d_bf16(st, "encoder.conv2", 128, 2048, 3, as->stream);
   e->conv2_b = st_upload_f32(st, "encoder.conv2.bias");
   if (!e->conv2_w || !e->conv2_b) { free_vae_enc_resident(e); return -1; }
   e->loaded = 1;
@@ -1057,7 +1062,7 @@ static int ensure_vae_loaded(ec_acestep_t *as) {
   const ec_safetensors_t *st = &as->vae_st;
   as_vae_resident_t *v = &as->vae;
 
-  v->conv1_w = load_wn_conv1d_f32(st, "decoder.conv1", 2048, 64, 7);
+  v->conv1_w = load_wn_conv1d_f32(st, "decoder.conv1", 2048, 64, 7, as->stream);
   v->conv1_b = st_upload_f32(st, "decoder.conv1.bias");
   if (!v->conv1_w || !v->conv1_b) return -1;
 
@@ -1074,7 +1079,7 @@ static int ensure_vae_loaded(ec_acestep_t *as) {
     if (load_snake(st, pfx, B->in_c, &B->snake1) != 0) { free_vae_resident(v); return -1; }
 
     snprintf(pfx, sizeof pfx, "decoder.block.%d.conv_t1", b);
-    B->conv_t_w = load_wn_convt1d_f32(st, pfx, B->in_c, B->out_c, B->stride);
+    B->conv_t_w = load_wn_convt1d_f32(st, pfx, B->in_c, B->out_c, B->stride, as->stream);
     snprintf(kb, sizeof kb, "%s.bias", pfx);
     float *bh = NULL;
     if (!B->conv_t_w || st_read_host_f32(st, kb, &bh, NULL) != 0) { free_vae_resident(v); return -1; }
@@ -1082,7 +1087,8 @@ static int ensure_vae_loaded(ec_acestep_t *as) {
     for (int r = 0; r < B->stride; r++) memcpy(bt + (long)r * B->out_c, bh, (size_t)B->out_c * 4);
     free(bh);
     cudaMalloc(&B->conv_t_b, (size_t)B->stride * B->out_c * 4);
-    cudaMemcpy(B->conv_t_b, bt, (size_t)B->stride * B->out_c * 4, cudaMemcpyHostToDevice);
+    cudaMemcpyAsync(B->conv_t_b, bt, (size_t)B->stride * B->out_c * 4, cudaMemcpyHostToDevice, as->stream);
+    cudaStreamSynchronize(as->stream);
     free(bt);
 
     for (int u = 0; u < 3; u++) {
@@ -1091,13 +1097,13 @@ static int ensure_vae_loaded(ec_acestep_t *as) {
       snprintf(pfx, sizeof pfx, "decoder.block.%d.res_unit%d.snake1", b, u + 1);
       if (load_snake(st, pfx, C, &R->s1) != 0) { free_vae_resident(v); return -1; }
       snprintf(pfx, sizeof pfx, "decoder.block.%d.res_unit%d.conv1", b, u + 1);
-      R->c1_w = load_wn_conv1d_f32(st, pfx, C, C, 7);
+      R->c1_w = load_wn_conv1d_f32(st, pfx, C, C, 7, as->stream);
       snprintf(kb, sizeof kb, "%s.bias", pfx);
       R->c1_b = st_upload_f32(st, kb);
       snprintf(pfx, sizeof pfx, "decoder.block.%d.res_unit%d.snake2", b, u + 1);
       if (load_snake(st, pfx, C, &R->s2) != 0) { free_vae_resident(v); return -1; }
       snprintf(pfx, sizeof pfx, "decoder.block.%d.res_unit%d.conv2", b, u + 1);
-      R->c2_w = load_wn_conv1d_f32(st, pfx, C, C, 1);
+      R->c2_w = load_wn_conv1d_f32(st, pfx, C, C, 1, as->stream);
       snprintf(kb, sizeof kb, "%s.bias", pfx);
       R->c2_b = st_upload_f32(st, kb);
       if (!R->c1_w || !R->c1_b || !R->c2_w || !R->c2_b) { free_vae_resident(v); return -1; }
@@ -1105,7 +1111,7 @@ static int ensure_vae_loaded(ec_acestep_t *as) {
   }
 
   if (load_snake(st, "decoder.snake1", 128, &v->final_snake) != 0) { free_vae_resident(v); return -1; }
-  v->conv2_w = load_wn_conv1d_f32(st, "decoder.conv2", 2, 128, 7);
+  v->conv2_w = load_wn_conv1d_f32(st, "decoder.conv2", 2, 128, 7, as->stream);
   if (!v->conv2_w) { free_vae_resident(v); return -1; }
 
   v->loaded = 1;
@@ -1165,29 +1171,83 @@ static int run_qwen3_06b(
   const uint16_t *emb_ptr = (const uint16_t *)ec_st_ptr(st, emb_t);
   const int vocab = (int)emb_t->shape[0];
   const int DIM = 1024, HQ = 16, HKV = 8, D = 128, FFN = 3072;
+  const size_t txt_bytes = (size_t)L_txt * DIM * 2;
+  const size_t lyr_bytes = (size_t)L_lyr * DIM * 2;
+  const size_t tot_bytes = txt_bytes + lyr_bytes;
 
-  // Gather lyric embeddings directly from embed_tokens.weight
-  uint16_t *lyr_h = (uint16_t *)malloc((size_t)L_lyr * DIM * 2);
-  for (int i = 0; i < L_lyr; i++) {
-    int id = lyric_ids[i];
-    if (id < 0 || id >= vocab) id = 0;
-    memcpy(lyr_h + (long)i * DIM, emb_ptr + (long)id * DIM, DIM * 2);
-  }
-  cudaMemcpyAsync(out_lyric_bf16_d, lyr_h, (size_t)L_lyr * DIM * 2, cudaMemcpyHostToDevice, as->stream);
-  free(lyr_h);
-
-  // Fast 8-slot Host RAM prompt embedding cache check (<0.3 ms warm hit!)
+  // 1. Fast 8-slot Host RAM prompt embedding cache check (<0.3 ms warm hit!)
   uint64_t thash = as_hash_ids(text_ids, L_txt);
   for (int i = 0; i < AS_TE_CACHE_SLOTS; i++) {
     as_te_cache_slot_t *sl = &as->te_cache[i];
     if (sl->valid && sl->hash == thash && sl->L == L_txt &&
         memcmp(sl->ids, text_ids, (size_t)L_txt * sizeof(int32_t)) == 0) {
-      cudaMemcpyAsync(out_text_bf16_d, sl->emb_bf16_h, (size_t)L_txt * DIM * 2, cudaMemcpyHostToDevice, as->stream);
+      uint16_t *lyr_h = (uint16_t *)malloc(lyr_bytes);
+      if (!lyr_h) return -1;
+      for (int j = 0; j < L_lyr; j++) {
+        int id = lyric_ids[j];
+        if (id < 0 || id >= vocab) id = 0;
+        memcpy(lyr_h + (long)j * DIM, emb_ptr + (long)id * DIM, DIM * 2);
+      }
+      cudaMemcpyAsync(out_lyric_bf16_d, lyr_h,          lyr_bytes, cudaMemcpyHostToDevice, as->stream);
+      cudaMemcpyAsync(out_text_bf16_d,  sl->emb_bf16_h, txt_bytes, cudaMemcpyHostToDevice, as->stream);
       cudaStreamSynchronize(as->stream);
+      free(lyr_h);
       if (out_ms) *out_ms = as_now_ms() - t0;
       return 0;
     }
   }
+
+  // 2. Persistent Cowrie v1.3.1 StatePage zero-copy mmap lookup (prompt+lyrics conditioning across restarts!)
+  size_t sp_key_elems = (size_t)2 + (size_t)L_txt + (size_t)L_lyr;
+  size_t sp_key_bytes = sp_key_elems * sizeof(int32_t);
+  int32_t sp_key_stack[2 + 2048];
+  int32_t *sp_key = (sp_key_elems <= 2 + 2048) ? sp_key_stack : (int32_t *)malloc(sp_key_bytes);
+  if (sp_key) {
+    sp_key[0] = (int32_t)L_txt;
+    sp_key[1] = (int32_t)L_lyr;
+    memcpy(sp_key + 2,         text_ids,  (size_t)L_txt * sizeof(int32_t));
+    memcpy(sp_key + 2 + L_txt, lyric_ids, (size_t)L_lyr * sizeof(int32_t));
+  }
+  if (sp_key && as->te_sha[0] && ec_cowrie_available()) {
+    ec_cowrie_sp_view_t view = {};
+    if (ec_cowrie_sp_mmap_open("acestep_qwen3_v1", as->te_sha, sp_key, sp_key_bytes,
+                               EC_COWRIE_KV_BF16, tot_bytes, &view) == 0) {
+      cudaMemcpyAsync(out_text_bf16_d,  view.data,             txt_bytes, cudaMemcpyHostToDevice, as->stream);
+      cudaMemcpyAsync(out_lyric_bf16_d, view.data + txt_bytes, lyr_bytes, cudaMemcpyHostToDevice, as->stream);
+      int idx = as->te_cache_next % AS_TE_CACHE_SLOTS;
+      as_te_cache_slot_t *sl = &as->te_cache[idx];
+      free(sl->ids); free(sl->emb_bf16_h);
+      sl->ids = (int32_t *)malloc((size_t)L_txt * sizeof(int32_t));
+      sl->emb_bf16_h = (uint16_t *)malloc(txt_bytes);
+      if (sl->ids && sl->emb_bf16_h) {
+        memcpy(sl->ids, text_ids, (size_t)L_txt * sizeof(int32_t));
+        memcpy(sl->emb_bf16_h, view.data, txt_bytes);
+        sl->hash = thash; sl->L = L_txt; sl->valid = 1;
+        as->te_cache_next = (idx + 1) % AS_TE_CACHE_SLOTS;
+      } else {
+        free(sl->ids); free(sl->emb_bf16_h);
+        memset(sl, 0, sizeof *sl);
+      }
+      cudaStreamSynchronize(as->stream);
+      ec_cowrie_sp_mmap_close(&view);
+      if (sp_key != sp_key_stack) free(sp_key);
+      if (out_ms) *out_ms = as_now_ms() - t0;
+      return 0;
+    }
+  }
+
+  // Gather lyric embeddings directly from embed_tokens.weight (kept on host until StatePage save)
+  uint16_t *lyr_h = (uint16_t *)malloc(lyr_bytes);
+  if (!lyr_h) {
+    if (sp_key && sp_key != sp_key_stack) free(sp_key);
+    return -1;
+  }
+  for (int i = 0; i < L_lyr; i++) {
+    int id = lyric_ids[i];
+    if (id < 0 || id >= vocab) id = 0;
+    memcpy(lyr_h + (long)i * DIM, emb_ptr + (long)id * DIM, DIM * 2);
+  }
+  cudaMemcpyAsync(out_lyric_bf16_d, lyr_h, lyr_bytes, cudaMemcpyHostToDevice, as->stream);
 
   // Gather text embeddings -> F32 on GPU
   float *txt_h = (float *)malloc((size_t)L_txt * DIM * 4);
@@ -1268,24 +1328,37 @@ static int run_qwen3_06b(
   EC_DISPATCH_PORT(k_as_rmsnorm_adaln, L_txt, 256, 0, as->stream, x_d, ln1, NULL, NULL, NULL, out_text_bf16_d, L_txt, DIM, 1e-6f);
   cudaStreamSynchronize(as->stream);
 
-  // Store into 8-slot prompt embedding cache
+  // Store into 8-slot prompt embedding cache + persistent Cowrie v1.3.1 StatePage (acestep_qwen3_v1)
   {
     int idx = as->te_cache_next % AS_TE_CACHE_SLOTS;
     as_te_cache_slot_t *sl = &as->te_cache[idx];
     free(sl->ids); free(sl->emb_bf16_h);
     sl->ids = (int32_t *)malloc((size_t)L_txt * sizeof(int32_t));
-    sl->emb_bf16_h = (uint16_t *)malloc((size_t)L_txt * DIM * 2);
+    sl->emb_bf16_h = (uint16_t *)malloc(txt_bytes);
     if (sl->ids && sl->emb_bf16_h &&
-        cudaMemcpy(sl->emb_bf16_h, out_text_bf16_d, (size_t)L_txt * DIM * 2, cudaMemcpyDeviceToHost) == cudaSuccess &&
+        cudaMemcpyAsync(sl->emb_bf16_h, out_text_bf16_d, txt_bytes, cudaMemcpyDeviceToHost, as->stream) == cudaSuccess &&
+        cudaStreamSynchronize(as->stream) == cudaSuccess &&
         cudaGetLastError() == cudaSuccess) {
       memcpy(sl->ids, text_ids, (size_t)L_txt * sizeof(int32_t));
       sl->hash = thash; sl->L = L_txt; sl->valid = 1;
       as->te_cache_next = (idx + 1) % AS_TE_CACHE_SLOTS;
+      if (sp_key && as->te_sha[0] && ec_cowrie_available()) {
+        uint8_t *pack_h = (uint8_t *)malloc(tot_bytes);
+        if (pack_h) {
+          memcpy(pack_h,             sl->emb_bf16_h, txt_bytes);
+          memcpy(pack_h + txt_bytes, lyr_h,          lyr_bytes);
+          ec_cowrie_sp_save("acestep_qwen3_v1", as->te_sha, sp_key, sp_key_bytes,
+                            (uint32_t)(L_txt + L_lyr), EC_COWRIE_KV_BF16, pack_h, tot_bytes);
+          free(pack_h);
+        }
+      }
     } else {
       free(sl->ids); free(sl->emb_bf16_h);
       memset(sl, 0, sizeof *sl);
     }
   }
+  free(lyr_h);
+  if (sp_key && sp_key != sp_key_stack) free(sp_key);
 
   cudaFree(ln1); cudaFree(ln2); cudaFree(qn); cudaFree(kn);
   cudaFree(wq); cudaFree(wk); cudaFree(wv); cudaFree(wo);
@@ -2126,6 +2199,7 @@ extern "C" ec_acestep_t *ec_acestep_create(const ec_acestep_paths_t *paths) {
   as->vae_open = 1;
   if (ec_st_open(&as->te_st, paths->text_encoder_path, err, sizeof err) != 0) { ec_acestep_destroy(as); return NULL; }
   as->te_open = 1;
+  ec_cowrie_file_fingerprint(paths->text_encoder_path, as->te_sha);
   if (ec_st_open(&as->sil_st, paths->silence_latent_path, err, sizeof err) != 0) { ec_acestep_destroy(as); return NULL; }
   as->sil_open = 1;
 

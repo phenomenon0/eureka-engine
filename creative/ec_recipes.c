@@ -1,24 +1,14 @@
 // ec_recipes.c — Photoreal Prompt Libraries, Recipes & Universal ComfyUI Importer
 #define _POSIX_C_SOURCE 200809L
 #include "ec_recipes.h"
+#include "ec_json.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 
-static void json_esc(const char *src, char *dst, size_t cap) {
-  size_t j = 0;
-  for (size_t i = 0; src && src[i] && j + 2 < cap; i++) {
-    unsigned char c = (unsigned char)src[i];
-    if (c == '"' || c == '\\') { dst[j++] = '\\'; dst[j++] = (char)c; }
-    else if (c == '\n') { dst[j++] = '\\'; dst[j++] = 'n'; }
-    else if (c == '\r') { dst[j++] = '\\'; dst[j++] = 'r'; }
-    else if (c == '\t') { dst[j++] = '\\'; dst[j++] = 't'; }
-    else if (c >= 0x20) dst[j++] = (char)c;
-  }
-  dst[j] = '\0';
-}
+#define json_esc(src, dst, cap) ec_json_esc((src), (dst), (cap))
 
 static const ec_recipe_t BUILTIN_RECIPES[] = {
   // --- Flagship Z-Image-Turbo 6.15B + Museum LoRAs & FLUX.2-klein Base/Distilled (12) ---
@@ -181,50 +171,40 @@ static void load_user_recipes(ec_recipe_lib_t *lib) {
   fclose(fp);
 
   const char *p = buf;
-  while ((p = strchr(p, '{')) != NULL && lib->count < EC_MAX_RECIPES) {
-    const char *end = strchr(p, '}');
-    if (!end) break;
+  const char *buf_end = buf + sz;
+  ec_json_skip_ws(&p, buf_end);
+  if (p < buf_end && *p == '[') p++;
+  while (p < buf_end && *p != ']' && lib->count < EC_MAX_RECIPES) {
+    ec_json_skip_ws(&p, buf_end);
+    if (p >= buf_end || *p == ']') break;
+    if (*p == ',') { p++; continue; }
+    const char *os = p;
+    if (ec_json_skip_val(&p, buf_end, 0) != 0) break;
+    if (*os != '{') continue;
+    size_t olen = (size_t)(p - os);
+    char *obj = (char *)malloc(olen + 1);
+    if (!obj) break;
+    memcpy(obj, os, olen);
+    obj[olen] = '\0';
+
     ec_recipe_t r;
     memset(&r, 0, sizeof r);
-    r.width = 512; r.height = 512; r.steps = 4; r.lora_strength = 0.8f; r.builtin = 0;
-
-    #define GRAB_S(key, dst) do { \
-      const char *k = strstr(p, "\"" key "\""); \
-      if (k && k < end) { \
-        k = strchr(k, ':'); if (k && k < end) { \
-          while (k < end && *k != '"') k++; \
-          if (k < end && *k == '"') { \
-            k++; size_t j = 0; \
-            while (k < end && *k != '"' && j + 1 < sizeof(dst)) { \
-              if (*k == '\\' && k + 1 < end) k++; \
-              (dst)[j++] = *k++; \
-            } \
-            (dst)[j] = '\0'; \
-          } \
-        } \
-      } \
-    } while (0)
-    #define GRAB_I(key, dst) do { \
-      const char *k = strstr(p, "\"" key "\""); \
-      if (k && k < end) { k = strchr(k, ':'); if (k && k < end) (dst) = (int)strtol(k + 1, NULL, 10); } \
-    } while (0)
-
-    GRAB_S("id", r.id);
-    GRAB_S("name", r.name);
-    GRAB_S("category", r.category);
-    GRAB_S("modality", r.modality);
-    GRAB_S("prompt", r.prompt);
-    GRAB_S("camera", r.camera);
-    GRAB_S("checkpoint", r.checkpoint);
-    GRAB_S("lora", r.lora);
-    GRAB_I("width", r.width);
-    GRAB_I("height", r.height);
-    GRAB_I("steps", r.steps);
-    int sd = 42; GRAB_I("seed", sd); r.seed = (uint32_t)sd;
-    #undef GRAB_S
-    #undef GRAB_I
+    r.builtin = 0;
+    ec_json_get_str(obj, "id",         r.id,         sizeof r.id,         "");
+    ec_json_get_str(obj, "name",       r.name,       sizeof r.name,       "");
+    ec_json_get_str(obj, "category",   r.category,   sizeof r.category,   "Custom");
+    ec_json_get_str(obj, "modality",   r.modality,   sizeof r.modality,   "image");
+    ec_json_get_str(obj, "prompt",     r.prompt,     sizeof r.prompt,     "");
+    ec_json_get_str(obj, "camera",     r.camera,     sizeof r.camera,     "");
+    ec_json_get_str(obj, "checkpoint", r.checkpoint, sizeof r.checkpoint, "");
+    ec_json_get_str(obj, "lora",       r.lora,       sizeof r.lora,       "");
+    r.lora_strength = (float)ec_json_get_num(obj, "lora_strength", 0.8);
+    r.width         = (int)ec_json_get_num(obj, "width", 512);
+    r.height        = (int)ec_json_get_num(obj, "height", 512);
+    r.steps         = (int)ec_json_get_num(obj, "steps", 4);
+    r.seed          = (uint32_t)ec_json_get_num(obj, "seed", 42);
+    free(obj);
     if (r.id[0] && r.name[0]) lib->items[lib->count++] = r;
-    p = end + 1;
   }
   free(buf);
 }
@@ -498,60 +478,11 @@ int ec_png_extract_comfy_json(const uint8_t *png, size_t len, char *out_json, si
 
 // ===========================================================================
 // Universal ComfyUI JSON Normalizer (API format OR LiteGraph UI format!)
+// Powered by shared creative/ec_json.h RFC-8259 cursor helpers.
 // ===========================================================================
-static void skip_json_ws(const char **pp) {
-  while (**pp && (**pp == ' ' || **pp == '\n' || **pp == '\r' || **pp == '\t')) (*pp)++;
-}
-
-static int grab_json_string(const char **pp, char *dst, size_t cap) {
-  skip_json_ws(pp);
-  if (**pp != '"') return -1;
-  (*pp)++;
-  size_t j = 0;
-  while (**pp && **pp != '"') {
-    if (**pp == '\\' && (*pp)[1]) {
-      (*pp)++;
-      char c = **pp;
-      if (c == 'n') c = '\n';
-      else if (c == 't') c = '\t';
-      if (j + 1 < cap) dst[j++] = c;
-      (*pp)++;
-    } else {
-      if (j + 1 < cap) dst[j++] = **pp;
-      (*pp)++;
-    }
-  }
-  if (**pp != '"') return -1;
-  (*pp)++;
-  dst[j] = '\0';
-  return 0;
-}
-
-static void skip_json_val(const char **pp) {
-  skip_json_ws(pp);
-  char c = **pp;
-  if (c == '"') {
-    char tmp[8];
-    grab_json_string(pp, tmp, sizeof tmp);
-  } else if (c == '{' || c == '[') {
-    char open = c, close = (c == '{') ? '}' : ']';
-    int depth = 1;
-    (*pp)++;
-    while (**pp && depth > 0) {
-      if (**pp == '"') {
-        (*pp)++;
-        while (**pp && **pp != '"') { if (**pp == '\\' && (*pp)[1]) (*pp)++; (*pp)++; }
-        if (**pp == '"') (*pp)++;
-      } else {
-        if (**pp == open) depth++;
-        else if (**pp == close) depth--;
-        (*pp)++;
-      }
-    }
-  } else {
-    while (**pp && **pp != ',' && **pp != '}' && **pp != ']' && !isspace((unsigned char)**pp)) (*pp)++;
-  }
-}
+static inline void skip_json_ws(const char **pp) { ec_json_skip_ws(pp, NULL); }
+static inline int  grab_json_string(const char **pp, char *dst, size_t cap) { return ec_json_read_str(pp, NULL, dst, cap); }
+static inline void skip_json_val(const char **pp) { (void)ec_json_skip_val(pp, NULL, 0); }
 
 static int ci_has(const char *h, const char *n) {
   if (!h || !n) return 0;
@@ -560,23 +491,8 @@ static int ci_has(const char *h, const char *n) {
   return 0;
 }
 
-// Find a direct child key of a JSON object `{ ... }` (immune to nested objects/arrays!)
-static const char *find_obj_key(const char *obj_s, const char *obj_e, const char *target_key) {
-  if (!obj_s || !obj_e || *obj_s != '{') return NULL;
-  const char *p = obj_s + 1;
-  while (p < obj_e) {
-    skip_json_ws(&p);
-    if (p >= obj_e || *p == '}') break;
-    if (*p == ',') { p++; continue; }
-    char k[96] = {0};
-    if (grab_json_string(&p, k, sizeof k) != 0) break;
-    skip_json_ws(&p);
-    if (p < obj_e && *p == ':') p++;
-    skip_json_ws(&p);
-    if (strcmp(k, target_key) == 0) return p;
-    skip_json_val(&p);
-  }
-  return NULL;
+static inline const char *find_obj_key(const char *obj_s, const char *obj_e, const char *target_key) {
+  return ec_json_find_key(obj_s, obj_e, target_key, NULL);
 }
 
 typedef struct {

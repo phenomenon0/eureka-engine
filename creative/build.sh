@@ -90,10 +90,11 @@ if [ "$EC_BACKEND" = "cuda" ]; then
     "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_idol.o" "$OUT/obj/ec_wan22.o" "$OUT/obj/ec_ltx2.o"
   )
 
+  CUDA_RPATH=(-Xlinker --disable-new-dtags -Xlinker -rpath -Xlinker '$ORIGIN')
   run_job "$NVCC" -O3 "${GENC[@]}" -cudart static "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
-    -lm -lrt -lpthread -ldl -o "$OUT/ec-bench"
+    "${CUDA_RPATH[@]}" -lm -lrt -lpthread -ldl -o "$OUT/ec-bench"
   run_job "$NVCC" -O3 "${GENC[@]}" -cudart static "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
-    -lm -lrt -lpthread -ldl -o "$OUT/eureka-creative-serve"
+    "${CUDA_RPATH[@]}" -lm -lrt -lpthread -ldl -o "$OUT/eureka-creative-serve"
   wait_jobs
 
 elif [ "$EC_BACKEND" = "vulkan" ]; then
@@ -115,10 +116,15 @@ elif [ "$EC_BACKEND" = "vulkan" ]; then
     "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
   )
 
+  if [ "$(uname -s)" = "Darwin" ]; then
+    VULKAN_RPATH=(-Wl,-rpath,@executable_path)
+  else
+    VULKAN_RPATH=(-Wl,--disable-new-dtags,-rpath,'$ORIGIN')
+  fi
   run_job "$CXX" -O3 -fopenmp "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
-    -lvulkan -lm -lpthread -ldl -o "$OUT/ec-bench"
+    "${VULKAN_RPATH[@]}" -lvulkan -lm -lpthread -ldl -o "$OUT/ec-bench"
   run_job "$CXX" -O3 -fopenmp "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
-    -lvulkan -lm -lpthread -ldl -o "$OUT/eureka-creative-serve"
+    "${VULKAN_RPATH[@]}" -lvulkan -lm -lpthread -ldl -o "$OUT/eureka-creative-serve"
   wait_jobs
 
 elif [ "$EC_BACKEND" = "metal" ]; then
@@ -168,9 +174,9 @@ elif [ "$EC_BACKEND" = "metal" ]; then
   )
 
   run_job "$CLANGXX" -O3 "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
-    -framework Metal -framework Foundation -lm -lpthread -ldl -o "$OUT/ec-bench"
+    -Wl,-rpath,@executable_path -framework Metal -framework Foundation -lm -lpthread -ldl -o "$OUT/ec-bench"
   run_job "$CLANGXX" -O3 "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
-    -framework Metal -framework Foundation -lm -lpthread -ldl -o "$OUT/eureka-creative-serve"
+    -Wl,-rpath,@executable_path -framework Metal -framework Foundation -lm -lpthread -ldl -o "$OUT/eureka-creative-serve"
   wait_jobs
 else
   echo "Unknown EC_BACKEND=$EC_BACKEND (expected cuda, vulkan, or metal)" >&2

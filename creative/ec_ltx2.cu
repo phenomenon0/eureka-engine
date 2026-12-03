@@ -12,6 +12,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ec_ltx2.h"
 #include "ec_bpe.h"
+#include "ec_cowrie.h"
 #include "ec_media.h"
 #include "ec_nvenc.h"
 #include "ec_ops.h"
@@ -442,6 +443,7 @@ struct ec_ltx2 {
   // 48-layer DiT hybrid cache (blocks 0..cache_limit-1 resident in VRAM when active)
   ltx_dit_block_t blocks[48];
   int             dit_cached;
+  char            te_sha[65]; // Cowrie v1.3.1 composite fingerprint (Gemma-3 12B + LTX-2.3 connectors)
 };
 
 static int ltx_find_lin(const ec_safetensors_t *st, const char *prefix, ltx_lin_t *out) {
@@ -754,8 +756,29 @@ static int run_gemma3_and_connectors(
     ec_ltx2_t *eng, const char *prompt,
     float *video_ctx_d, float *audio_ctx_d, double *out_ms) {
   double t0 = ltx_now_ms();
+  const size_t v_bytes   = (size_t)1024 * 4096 * sizeof(float);
+  const size_t a_bytes   = (size_t)1024 * 2048 * sizeof(float);
+  const size_t tot_bytes = v_bytes + a_bytes;
+  const char *pstr = prompt ? prompt : "";
+
+  // Persistent Cowrie v1.3.1 StatePage zero-copy mmap lookup (eliminates 3-8s 48L Gemma-3 encode on retakes!)
+  if (eng->te_sha[0] && ec_cowrie_available()) {
+    ec_cowrie_sp_view_t view = {};
+    if (ec_cowrie_sp_mmap_open("ltx2_gemma3_v1", eng->te_sha, pstr, strlen(pstr),
+                               EC_COWRIE_KV_F32, tot_bytes, &view) == 0) {
+      cudaMemcpyAsync(video_ctx_d, view.data,           v_bytes, cudaMemcpyHostToDevice, eng->stream);
+      cudaMemcpyAsync(audio_ctx_d, view.data + v_bytes, a_bytes, cudaMemcpyHostToDevice, eng->stream);
+      cudaStreamSynchronize(eng->stream);
+      ec_cowrie_sp_mmap_close(&view);
+      double ms = ltx_now_ms() - t0;
+      if (out_ms) *out_ms = ms;
+      fprintf(stderr, "[ltx2] Cowrie StatePage HIT (ltx2_gemma3_v1, 24MB mmap->GPU in %.2fms)\n", ms);
+      return 0;
+    }
+  }
+
   int32_t ids[1024];
-  int K = ec_bpe_encode_gemma3(eng->tok, prompt ? prompt : "", ids, 1024);
+  int K = ec_bpe_encode_gemma3(eng->tok, pstr, ids, 1024);
   if (K <= 0) return -1;
   if (K > 1024) K = 1024;
   fprintf(stderr, "[ltx2] Gemma-3 tokenized prompt -> %d tokens (bos=%d)\n", K, ids[0]);
@@ -912,6 +935,20 @@ static int run_gemma3_and_connectors(
   int rc_v = run_ltx_connector_8l(eng, "model.diffusion_model.video_embeddings_connector", v_feats_d, K, 4096, 32, video_ctx_d);
   int rc_a = run_ltx_connector_8l(eng, "model.diffusion_model.audio_embeddings_connector", a_feats_d, K, 2048, 32, audio_ctx_d);
   cudaFree(v_feats_d); cudaFree(a_feats_d);
+
+  // Persist (video_ctx_d, audio_ctx_d) into Cowrie v1.3.1 StatePage for instant cross-retake/restart hits
+  if (rc_v == 0 && rc_a == 0 && eng->te_sha[0] && ec_cowrie_available()) {
+    uint8_t *pack_h = (uint8_t *)malloc(tot_bytes);
+    if (pack_h) {
+      if (cudaMemcpyAsync(pack_h,           video_ctx_d, v_bytes, cudaMemcpyDeviceToHost, eng->stream) == cudaSuccess &&
+          cudaMemcpyAsync(pack_h + v_bytes, audio_ctx_d, a_bytes, cudaMemcpyDeviceToHost, eng->stream) == cudaSuccess &&
+          cudaStreamSynchronize(eng->stream) == cudaSuccess) {
+        ec_cowrie_sp_save("ltx2_gemma3_v1", eng->te_sha, pstr, strlen(pstr),
+                          (uint32_t)K, EC_COWRIE_KV_F32, pack_h, tot_bytes);
+      }
+      free(pack_h);
+    }
+  }
   fprintf(stderr, "[ltx2] Text + 8L Connectors complete in %.1fs\n", (ltx_now_ms() - t0) / 1000.0);
 
   if (out_ms) *out_ms = ltx_now_ms() - t0;
@@ -2400,6 +2437,13 @@ extern "C" ec_ltx2_t *ec_ltx2_create(const ec_ltx2_paths_t *paths) {
   }
   if (cudaStreamCreate(&eng->stream) != cudaSuccess) {
     ec_ltx2_destroy(eng); return NULL;
+  }
+  {
+    char gemma_fp[65] = {0}, main_fp[65] = {0};
+    ec_cowrie_file_fingerprint(paths->text_encoder_path, gemma_fp);
+    ec_cowrie_file_fingerprint(paths->checkpoint_path, main_fp);
+    const char *fp_parts[2] = { gemma_fp, main_fp };
+    ec_cowrie_composite_sha(fp_parts, 2, eng->te_sha);
   }
   eng->ready = 1;
   fprintf(stderr, "[ltx2] v17.3 Lightricks LTX-2.3 (22B Distilled FP8 Joint A/V + Gemma-3-12B-IT + 48kHz BigVGAN-BWE) READY!\n");

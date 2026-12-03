@@ -1605,7 +1605,7 @@ static void test_v2_kernels_and_models(const char *art_dir) {
     }
   }
 
-  // 6. G-C6: Tessera / Cowrie v2 SHA-NI StatePage + Canonical COWR + Trust Membrane
+  // 6. G-C6: Cowrie v1.3.1 SHA-NI Strict StatePage + Zero-Copy mmap + Canonical COWR + CAP_V2 Trust Gate
   {
     ec_cowrie_init();
     int avail = ec_cowrie_available();
@@ -1620,7 +1620,7 @@ static void test_v2_kernels_and_models(const char *art_dir) {
     int c2_rc = ec_cowrie_canonical_json_cid(j2, strlen(j2), EC_COWRIE_AUTH_VERIFIED_TOOL, cid2, &clen2);
     int canon_ok = (c1_rc == 0 && c2_rc == 0 && strcmp(cid1, cid2) == 0 && clen1 == clen2 && clen1 > 0);
 
-    // 6b. 16 KB-aligned StatePage roundtrip + ERR_MODEL_MISMATCH (-23) contract enforcement
+    // 6b. 16 KB-aligned StatePage roundtrip via open_strict + probe_header + zero-copy mmap + ERR_MODEL_MISMATCH (-23)
     const size_t SP_BYTES = 1024 * 1024; // 1 MiB BF16 state tensor
     uint8_t *src_buf = (uint8_t *)malloc(SP_BYTES);
     uint8_t *dst_buf = (uint8_t *)malloc(SP_BYTES);
@@ -1634,36 +1634,84 @@ static void test_v2_kernels_and_models(const char *art_dir) {
     double t_sv0 = now_ms();
     int sv_rc = ec_cowrie_sp_save_file(sp_path, msha_a, dcid, 512u, EC_COWRIE_KV_BF16, src_buf, SP_BYTES);
     double sv_ms = now_ms() - t_sv0;
+    uint32_t probe_tok = 0;
+    uint64_t probe_len = 0;
+    int pr_rc = ec_cowrie_sp_probe_file(sp_path, msha_a, dcid, EC_COWRIE_KV_BF16, &probe_tok, &probe_len);
     size_t got_len = 0;
     double t_ld0 = now_ms();
-    int ld_rc = ec_cowrie_sp_load_file(sp_path, msha_a, EC_COWRIE_KV_BF16, dst_buf, SP_BYTES, &got_len);
+    int ld_rc = ec_cowrie_sp_load_file(sp_path, msha_a, dcid, EC_COWRIE_KV_BF16, dst_buf, SP_BYTES, &got_len);
     double ld_ms = now_ms() - t_ld0;
-    int bad_rc = ec_cowrie_sp_load_file(sp_path, msha_b, EC_COWRIE_KV_BF16, dst_buf, SP_BYTES, &got_len);
-    int sp_ok = (sv_rc == 0 && ld_rc == 0 && got_len == SP_BYTES && memcmp(src_buf, dst_buf, SP_BYTES) == 0 &&
-                 bad_rc == -EC_COWRIE_ERR_MODEL_MISMATCH);
+    size_t bad_len = 0;
+    int bad_rc = ec_cowrie_sp_load_file(sp_path, msha_b, dcid, EC_COWRIE_KV_BF16, dst_buf, SP_BYTES, &bad_len);
+    ec_cowrie_sp_view_t zview = {};
+    int mm_rc = ec_cowrie_sp_mmap_open_file(sp_path, msha_a, dcid, EC_COWRIE_KV_BF16, SP_BYTES, &zview);
+    int mm_ok = (mm_rc == 0 && zview.data != NULL && zview.len == SP_BYTES && memcmp(src_buf, zview.data, SP_BYTES) == 0);
+    ec_cowrie_sp_mmap_close(&zview);
+    int sp_ok = (sv_rc == 0 && pr_rc == 0 && probe_tok == 512u && probe_len == SP_BYTES &&
+                 ld_rc == 0 && got_len == SP_BYTES && memcmp(src_buf, dst_buf, SP_BYTES) == 0 &&
+                 bad_rc == -EC_COWRIE_ERR_MODEL_MISMATCH && mm_ok);
     free(src_buf);
     free(dst_buf);
 
-    // 6c. Sticky BIT_TAINTED = 0x80 causal propagation + Trust Gate 403 fail-closed
+    // 6c. Sticky BIT_TAINTED = 0x80 + Trust Gate 403 fail-closed + legacy override rejected + signed CAP_V2 verified & replay-blocked
     uint8_t parents[2] = { EC_COWRIE_AUTH_VERIFIED_TOOL, EC_COWRIE_AUTH_UNTRUSTED_EXT };
     uint8_t derived = ec_cowrie_propagate_authority(EC_COWRIE_AUTH_MODEL_SYNTH, parents, 2);
     ec_cowrie_trust_meta_t tmeta = {};
     ec_cowrie_trust_register_json(j1, strlen(j1), EC_COWRIE_AUTH_UNTRUSTED_EXT, "external_url", "bench_wf", NULL, 0, &tmeta);
     const char *gate_args[1] = { tmeta.handle };
     char gate_out[512];
-    int g_block = ec_cowrie_trust_gate_json("shell_exec", gate_args, 1, 0, gate_out, sizeof gate_out);
-    int g_ro    = ec_cowrie_trust_gate_json("read_only",  gate_args, 1, 0, gate_out, sizeof gate_out);
-    int g_ov    = ec_cowrie_trust_gate_json("shell_exec", gate_args, 1, 1, gate_out, sizeof gate_out);
+    int g_block = ec_cowrie_trust_gate_json("shell_exec", gate_args, 1, NULL, gate_out, sizeof gate_out);
+    int g_ro    = ec_cowrie_trust_gate_json("read_only",  gate_args, 1, NULL, gate_out, sizeof gate_out);
+    ec_cowrie_gate_auth_t legacy_ov = {};
+    legacy_ov.legacy_unsigned_override_attempted = 1;
+    int g_legacy_403 = ec_cowrie_trust_gate_json("shell_exec", gate_args, 1, &legacy_ov, gate_out, sizeof gate_out);
+
+    int g_cap_ok = 1;
+    if (avail && strlen(tmeta.cid_hex) == 68) {
+      uint8_t seed[32], pk[32], target_cid[34], ahash[32], nonce[16], sig[64];
+      for (int i = 0; i < 32; i++) seed[i] = (uint8_t)(0xA5u ^ (uint8_t)i);
+      for (int i = 0; i < 16; i++) nonce[i] = (uint8_t)(0x3Cu + (uint8_t)i);
+      for (int i = 0; i < 34; i++) {
+        unsigned int bv = 0;
+        sscanf(tmeta.cid_hex + 2 * i, "%02x", &bv);
+        target_cid[i] = (uint8_t)bv;
+      }
+      uint64_t now_s = (uint64_t)time(NULL);
+      int ok_pk = (ec_cowrie_ed25519_pubkey(seed, pk) == 0 && ec_cowrie_set_owner_pubkey(pk, NULL) == 0);
+      int ok_ah = (ec_cowrie_canonical_args_hash("{}", 2, ahash) == 0);
+      int ok_sg = (ec_cowrie_cap_v2_sign(seed, target_cid, EC_COWRIE_ACT_SHELL_EXEC,
+                                         "shell_exec", ahash, "eureka-creative", "bench-sess",
+                                         now_s, now_s + 60ULL, nonce, sig) == 0);
+      char nonce_hex[33] = {0}, sig_hex[129] = {0}, cap_json[640] = {0};
+      for (int i = 0; i < 16; i++) snprintf(nonce_hex + 2 * i, 3, "%02x", nonce[i]);
+      for (int i = 0; i < 64; i++) snprintf(sig_hex + 2 * i, 3, "%02x", sig[i]);
+      snprintf(cap_json, sizeof cap_json,
+               "{\"target_cid\":\"%s\",\"tool\":\"shell_exec\",\"dest\":\"eureka-creative\","
+               "\"sess\":\"bench-sess\",\"issued_at\":%llu,\"expiry\":%llu,"
+               "\"nonce\":\"%s\",\"signature\":\"%s\"}",
+               tmeta.cid_hex, (unsigned long long)now_s, (unsigned long long)(now_s + 60ULL),
+               nonce_hex, sig_hex);
+      ec_cowrie_gate_auth_t cap_auth = {};
+      cap_auth.tool        = "shell_exec";
+      cap_auth.args_json   = "{}";
+      cap_auth.destination = "eureka-creative";
+      cap_auth.session_id  = "bench-sess";
+      cap_auth.cap_v2_json = cap_json;
+      int g_cap_200    = ec_cowrie_trust_gate_json("shell_exec", gate_args, 1, &cap_auth, gate_out, sizeof gate_out);
+      int g_replay_403 = ec_cowrie_trust_gate_json("shell_exec", gate_args, 1, &cap_auth, gate_out, sizeof gate_out);
+      g_cap_ok = (ok_pk && ok_ah && ok_sg && g_cap_200 == 200 && g_replay_403 == 403);
+    }
+
     int trust_ok = (ec_cowrie_is_tainted(derived) == 1 && tmeta.tainted == 1 &&
-                    g_block == 403 && g_ro == 200 && g_ov == 200);
+                    g_block == 403 && g_ro == 200 && g_legacy_403 == 403 && g_cap_ok);
 
     if (avail) {
-      snprintf(buf, sizeof buf, "shani=%d canon=%d sp_1MB(sv=%.2fms ld=%.2fms err23=%d) trust(403/200/200)=%d",
+      snprintf(buf, sizeof buf, "shani=%d canon=%d sp_1MB(sv=%.2fms ld=%.2fms err23=%d) trust(403/200/ov403/cap200)=%d",
                shani, canon_ok, sv_ms, ld_ms, bad_rc, trust_ok);
-      check_gate("G-C6 Cowrie v2 SHA-NI StatePage + COWR + Trust", canon_ok && sp_ok && trust_ok, buf);
+      check_gate("G-C6 Cowrie v1.3.1 SHA-NI StatePage + COWR + CAP_V2 Trust", canon_ok && sp_ok && trust_ok, buf);
     } else {
-      snprintf(buf, sizeof buf, "optional libcowrie_core not installed; C11 trust_gate(403/200/200)=%d", trust_ok);
-      check_gate("G-C6 Cowrie v2 SHA-NI StatePage + COWR + Trust", trust_ok, buf);
+      snprintf(buf, sizeof buf, "optional libcowrie_core not installed; C11 trust_gate(403/200/ov403)=%d", trust_ok);
+      check_gate("G-C6 Cowrie v1.3.1 SHA-NI StatePage + COWR + CAP_V2 Trust", trust_ok, buf);
     }
   }
 }

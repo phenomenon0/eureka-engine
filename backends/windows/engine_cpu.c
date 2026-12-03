@@ -750,6 +750,8 @@ int llb_grammar_configure(const char *kind, const char *text, unsigned at) {
 }
 int llb_pfx_on(void) { return 0; }
 unsigned llb_pfx_begin(const int *ids, unsigned n, unsigned start, int reuse) { (void)ids, (void)n, (void)reuse; return start; }
+void llb_pfx_set_boundary(unsigned boundary) { (void)boundary; }
+void cowrie_pfx_flush_async(void) {}
 int llb_banks(void) { return 1; }
 int llb_bank_select(int j) { return j == 0 ? 0 : -1; }
 int llb_bx_max(void) { return 1; }

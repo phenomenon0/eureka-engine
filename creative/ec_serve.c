@@ -9,6 +9,7 @@
 //   - Eureka Security Parity: --api-key / EC_API_KEY auth, 127.0.0.1 loopback, --parent-fd lifecycle exit.
 
 #define _POSIX_C_SOURCE 200809L
+#include "ec_json.h"
 #include "ec_studio.h"
 
 #include <arpa/inet.h>
@@ -94,51 +95,10 @@ static void send_file(int fd, const char *path) {
   fclose(f);
 }
 
-// Lightweight JSON extractors
-static void json_get_str(const char *j, const char *key, char *out, size_t cap, const char *def) {
-  snprintf(out, cap, "%s", def);
-  char pat[64];
-  snprintf(pat, sizeof pat, "\"%s\"", key);
-  const char *p = strstr(j, pat);
-  if (!p) return;
-  p = strchr(p + strlen(pat), ':');
-  if (!p) return;
-  p++;
-  while (*p == ' ' || *p == '\t') p++;
-  if (*p != '"') return;
-  p++;
-  size_t n = 0;
-  while (*p && *p != '"' && n + 1 < cap) out[n++] = *p++;
-  out[n] = '\0';
-}
-
-static double json_get_num(const char *j, const char *key, double def) {
-  char pat[64];
-  snprintf(pat, sizeof pat, "\"%s\"", key);
-  const char *p = strstr(j, pat);
-  if (!p) return def;
-  p = strchr(p + strlen(pat), ':');
-  if (!p) return def;
-  p++;
-  while (*p == ' ' || *p == '\t') p++;
-  char *ep = NULL;
-  double v = strtod(p, &ep);
-  return (ep != p) ? v : def;
-}
-
-static int json_get_bool(const char *j, const char *key, int def) {
-  char pat[64];
-  snprintf(pat, sizeof pat, "\"%s\"", key);
-  const char *p = strstr(j, pat);
-  if (!p) return def;
-  p = strchr(p + strlen(pat), ':');
-  if (!p) return def;
-  p++;
-  while (*p == ' ' || *p == '\t') p++;
-  if (!strncmp(p, "true", 4)) return 1;
-  if (!strncmp(p, "false", 5)) return 0;
-  return def;
-}
+// Shared RFC-8259 JSON extractors (unified via ec_json.h)
+#define json_get_str(j, k, o, c, d) ec_json_get_str((j), (k), (o), (c), (d))
+#define json_get_num(j, k, d)       ec_json_get_num((j), (k), (d))
+#define json_get_bool(j, k, d)      ec_json_get_bool((j), (k), (d))
 
 static void query_get_param(const char *q, const char *key, char *out, size_t cap, const char *def) {
   snprintf(out, cap, "%s", def ? def : "");
@@ -160,25 +120,7 @@ static void query_get_param(const char *q, const char *key, char *out, size_t ca
 }
 
 static int json_get_str_array(const char *j, const char *key, char vals[][96], int max_n) {
-  char pat[64];
-  snprintf(pat, sizeof pat, "\"%s\"", key);
-  const char *p = strstr(j, pat);
-  if (!p) return 0;
-  p = strchr(p + strlen(pat), '[');
-  if (!p) return 0;
-  p++;
-  int cnt = 0;
-  while (*p && *p != ']' && cnt < max_n) {
-    while (*p && *p != '"' && *p != ']') p++;
-    if (*p != '"') break;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"' && n + 1 < 96) vals[cnt][n++] = *p++;
-    vals[cnt][n] = '\0';
-    if (*p == '"') p++;
-    if (n > 0) cnt++;
-  }
-  return cnt;
+  return ec_json_get_str_array(j, key, &vals[0][0], 96, max_n);
 }
 
 // Auth check matching supervisor.mjs (X-Api-Key or Authorization: Bearer <key>)
@@ -296,25 +238,7 @@ static void format_stems_json(const ec_studio_result_t *r, char *out, size_t cap
 }
 
 static int json_get_path_array(const char *j, const char *key, char vals[][256], int max_n) {
-  char pat[64];
-  snprintf(pat, sizeof pat, "\"%s\"", key);
-  const char *p = strstr(j, pat);
-  if (!p) return 0;
-  p = strchr(p + strlen(pat), '[');
-  if (!p) return 0;
-  p++;
-  int cnt = 0;
-  while (*p && *p != ']' && cnt < max_n) {
-    while (*p && *p != '"' && *p != ']') p++;
-    if (*p != '"') break;
-    p++;
-    size_t n = 0;
-    while (*p && *p != '"' && n + 1 < 256) vals[cnt][n++] = *p++;
-    vals[cnt][n] = '\0';
-    if (*p == '"') p++;
-    if (n > 0) cnt++;
-  }
-  return cnt;
+  return ec_json_get_str_array(j, key, &vals[0][0], 256, max_n);
 }
 
 static int parse_stem_mode(const char *j, int def) {
@@ -344,22 +268,22 @@ static float parse_diversity(const char *j) {
 
 // Parse JSON array "loras": [ { "path": "...", "strength": 0.8 }, ... ]
 static int json_get_loras(const char *j, ec_studio_lora_t *out, int max_n) {
-  const char *p = strstr(j, "\"loras\"");
-  if (!p) return 0;
-  p = strchr(p, '[');
-  if (!p) return 0;
-  p++;
+  const char *ae = NULL;
+  const char *as = ec_json_find_key(j, NULL, "loras", &ae);
+  if (!as || *as != '[' || !ae) return 0;
+  const char *p = as + 1;
   int cnt = 0;
-  while (*p && *p != ']' && cnt < max_n) {
-    const char *obj = strchr(p, '{');
-    const char *arr_end = strchr(p, ']');
-    if (!obj || (arr_end && obj > arr_end)) break;
-    const char *end = strchr(obj, '}');
-    if (!end) break;
+  while (p < ae && *p != ']' && cnt < max_n) {
+    ec_json_skip_ws(&p, ae);
+    if (p >= ae || *p == ']') break;
+    if (*p == ',') { p++; continue; }
+    const char *os = p;
+    if (ec_json_skip_val(&p, ae, 0) != 0) break;
+    if (*os != '{') continue;
     char tmp[640];
-    size_t len = (size_t)(end - obj + 1);
+    size_t len = (size_t)(p - os);
     if (len >= sizeof tmp) len = sizeof tmp - 1;
-    memcpy(tmp, obj, len);
+    memcpy(tmp, os, len);
     tmp[len] = '\0';
     memset(&out[cnt], 0, sizeof out[cnt]);
     json_get_str(tmp, "path", out[cnt].path, sizeof out[cnt].path, "");
@@ -367,7 +291,6 @@ static int json_get_loras(const char *j, ec_studio_lora_t *out, int max_n) {
     if (!out[cnt].path[0]) json_get_str(tmp, "name", out[cnt].path, sizeof out[cnt].path, "");
     out[cnt].strength = (float)json_get_num(tmp, "strength", 0.85);
     if (out[cnt].path[0]) cnt++;
-    p = end + 1;
   }
   return cnt;
 }
@@ -1035,25 +958,44 @@ static void *client_thread(void *arg) {
     ec_studio_prompts_json(resp, RESP_CAP);
     send_json(cfd, 200, resp);
   } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/creative/lens")) {
-    char target[32], tier_s[16];
+    char target[32], tier_s[24];
     query_get_param(query, "target", target, sizeof target, "vault");
     query_get_param(query, "tier",   tier_s, sizeof tier_s, "r2");
-    int tier = (!strcmp(tier_s, "r0") || !strcmp(tier_s, "0")) ? 0 :
-               (!strcmp(tier_s, "r1") || !strcmp(tier_s, "1")) ? 1 : 2;
+    int tier = (!strcmp(tier_s, "r0") || !strcmp(tier_s, "0")) ? EC_COWRIE_LENS_R0 :
+               (!strcmp(tier_s, "r1") || !strcmp(tier_s, "1")) ? EC_COWRIE_LENS_R1 :
+               (!strcmp(tier_s, "r3") || !strcmp(tier_s, "3")) ? EC_COWRIE_LENS_R3 :
+               (!strcmp(tier_s, "r2_compact") || !strcmp(tier_s, "r2c") || !strcmp(tier_s, "compact")) ? EC_COWRIE_LENS_R2_COMPACT :
+               EC_COWRIE_LENS_R2;
     if (ec_studio_cowrie_lens_json(st, target, tier, resp, RESP_CAP) == 0) {
       send_json(cfd, 200, resp);
     } else {
       send_json(cfd, 400, resp);
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/creative/trust/gate")) {
-    char action[96];
+    char action[96], tool[128], dest[128], sess[128];
     char arg_vals[32][96];
     const char *arg_ptrs[32];
     json_get_str(body, "action", action, sizeof action, "unknown");
+    json_get_str(body, "tool", tool, sizeof tool, action);
+    json_get_str(body, "dest", dest, sizeof dest, "");
+    if (!dest[0]) json_get_str(body, "destination", dest, sizeof dest, "eureka-creative");
+    json_get_str(body, "sess", sess, sizeof sess, "");
+    if (!sess[0]) json_get_str(body, "session_id", sess, sizeof sess, "eureka-creative-session");
     int n_args = json_get_str_array(body, "arg_ids", arg_vals, 32);
     for (int i = 0; i < n_args; i++) arg_ptrs[i] = arg_vals[i];
-    int ov = json_get_bool(body, "owner_override", 0);
-    int http_code = ec_studio_cowrie_trust_gate_json(st, action, arg_ptrs, n_args, ov, resp, RESP_CAP);
+
+    ec_cowrie_gate_auth_t auth;
+    memset(&auth, 0, sizeof auth);
+    auth.tool        = tool;
+    auth.destination = dest;
+    auth.session_id  = sess;
+    ec_json_get_raw_val(body, "args",     &auth.args_json,     &auth.args_json_len);
+    ec_json_get_raw_val(body, "cap_v2",   &auth.cap_v2_json,   &auth.cap_v2_len);
+    ec_json_get_raw_val(body, "lease_v1", &auth.lease_v1_json, &auth.lease_v1_len);
+    // ASTRA P0: Fail closed (403) if any caller attempts legacy unsigned owner_override: true!
+    auth.legacy_unsigned_override_attempted = json_get_bool(body, "owner_override", 0);
+
+    int http_code = ec_studio_cowrie_trust_gate_json(st, action, arg_ptrs, n_args, &auth, resp, RESP_CAP);
     send_json(cfd, http_code, resp);
   } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/creative/trust/triage")) {
     ec_studio_cowrie_trust_triage_json(st, resp, RESP_CAP);

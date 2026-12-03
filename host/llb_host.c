@@ -1354,13 +1354,10 @@ static bool gen_ok(volatile WarpOp* o) {
     const char* e = getenv("LLB_GEN");
     env = e == NULL || atoi(e) != 0;
   }
-  if (env && spec_k < 0 && !spec_mtp && llb_bx_max() < 2 && !llb_dump
-    && !llb_hidden_path && !llb_img_dump && (!llb_img_req || llb_img_spec[0] == 0) && llb_img_state == 1
-    && o->n == 0) {
-    return true;
-  }
   return env && spec_k < 0 && !spec_mtp && llb_bx_max() < 2 && !llb_dump
-    && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()
+    && !llb_hidden_path && !llb_img_dump
+    && (((!llb_img_req || llb_img_spec[0] == 0) && llb_img_state == 1)
+        || (llb_img_state == 2 && llb_img_cur + 1 >= llb_img_k && llb_img_seen == llb_img_n))
     && o->n == 0;
 }
 

@@ -43,7 +43,7 @@ echo "  output: $OUT"
 
 if [ "$SKIP_BUILD" = "0" ]; then
   if [ "$OS" = "linux" ]; then
-    OUT="$BUNDLE" bash "$ROOT/backends/linux/build.sh"
+    OUT="$OUT/linux-work" DEST="$BUNDLE" bash "$ROOT/backends/linux/build.sh"
   elif [ "$OS" = "darwin" ]; then
     METAL_OUT="$BUNDLE/metal"
     mkdir -p "$METAL_OUT"
@@ -58,10 +58,23 @@ if [ "$SKIP_BUILD" = "0" ]; then
       "$ROOT/backends/metal/server/src/speak_route.c" \
       "$ROOT/tools/sys1dual/serve_structured.c" \
       "$ROOT/host/llb_structured.c" \
-      "$ROOT/vision/vpre.c" -lm -o "$METAL_OUT/llb-serve"
+      "$ROOT/vision/vpre.c" -lm -Wl,-rpath,@executable_path -o "$METAL_OUT/llb-serve"
     EC_BACKEND=metal bash "$ROOT/creative/build.sh" "$OUT/creative-metal"
     cp "$OUT/creative-metal/eureka-creative-serve" "$METAL_OUT/eureka-creative-serve"
     [ -f "$OUT/creative-metal/ec_creative.metallib" ] && cp "$OUT/creative-metal/ec_creative.metallib" "$METAL_OUT/"
+    COWRIE_DYLIB=""
+    if [ -n "${COWRIE_LIB:-}" ] && [ -f "$COWRIE_LIB" ]; then
+      COWRIE_DYLIB="$COWRIE_LIB"
+    elif [ -n "${COWRIE_DIR:-}" ] && [ -f "$COWRIE_DIR/crates/cowrie-core/Cargo.toml" ] && command -v cargo >/dev/null 2>&1; then
+      CARGO_TARGET_DIR="$OUT/cowrie-target" cargo build --release --no-default-features \
+        --manifest-path "$COWRIE_DIR/crates/cowrie-core/Cargo.toml"
+      [ -f "$OUT/cowrie-target/release/libcowrie_core.dylib" ] && COWRIE_DYLIB="$OUT/cowrie-target/release/libcowrie_core.dylib"
+    fi
+    if [ -n "$COWRIE_DYLIB" ] && [ -f "$COWRIE_DYLIB" ]; then
+      install -m 0755 "$COWRIE_DYLIB" "$METAL_OUT/libcowrie_core.dylib"
+      command -v strip >/dev/null 2>&1 && strip -x "$METAL_OUT/libcowrie_core.dylib" || true
+      echo "staged libcowrie_core.dylib into $METAL_OUT"
+    fi
   else
     echo "package.sh: use backends/windows/build.ps1 + build-vision.ps1 on Windows" >&2
     exit 1

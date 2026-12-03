@@ -143,6 +143,8 @@ static int cont_pos;
  * request's ids the engine did not run (a continuation's K or a prefix hit's K). */
 int llb_pfx_on(void);
 unsigned llb_pfx_begin(const int *ids,unsigned n,unsigned start,int reuse);
+void llb_pfx_set_boundary(unsigned boundary);
+void cowrie_pfx_flush_async(void);
 static int cached_n;
 /* G20: S1 banks (host llb_bank_*, env LLB_BANKS=B). "bank":j on a request runs it on the
  * engine's sequence state j (KV + GDN state + prefix cache); absent = bank 0. */
@@ -698,6 +700,7 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
     req=json_parse(text,&err);
     cont_pos=0;
     llb_grammar_configure(NULL,NULL,0);   /* G1: off unless this generate request sets it */
+    llb_pfx_set_boundary(0);              /* Cowrie v1.3.1: clear per-request prefix boundary */
     ro_n=0;
     llb_vis_request(NULL,0);
     if (!req || req->type!=J_OBJ) return refuse(err?err:"request must be a JSON object"),0;
@@ -740,6 +743,9 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
             *n=(unsigned)c;
             *hidden=NULL;
             cached_n=0;
+            jv *pbt=json_get(req,"prefix_boundary_tokens");
+            if (pbt && pbt->type==J_NUM && pbt->num>0 && pbt->num<=1048576 && pbt->num==floor(pbt->num))
+                llb_pfx_set_boundary((unsigned)pbt->num);
             if (llb_pfx_on()) cached_n=(int)llb_pfx_begin(ids,(unsigned)c,0,1);
             *cmd=command(ids+cached_n,c-cached_n,steps,cached_n);
             jv *smp=json_get(req,"sampling");
@@ -877,6 +883,9 @@ static int parse(char *line,unsigned ctx,char **cmd,const char **hidden,unsigned
          * W1-KVPFX: else a fresh request sharing a chunk-aligned prefix with the
          * resident ids runs only its suffix at --pos K (host restores the state). */
         cached_n=cont_pos;
+        jv *pbt=json_get(req,"prefix_boundary_tokens");
+        if (pbt && pbt->type==J_NUM && pbt->num>0 && pbt->num<=1048576 && pbt->num==floor(pbt->num))
+            llb_pfx_set_boundary((unsigned)pbt->num);
         if (llb_pfx_on()) {
             cached_n=(int)llb_pfx_begin(ids,(unsigned)c,(unsigned)cont_pos,cont_pos==0 && !img && !ims && !ro); /* merge-train S9: no reuse for G4 image/readout requests (rows at placeholder ids; readout reads the last prompt row) */
             if (!cont_pos && cached_n) fprintf(stderr,"sys1: prefix hit pos %d tokens %d\n",cached_n,c-cached_n);
@@ -1087,6 +1096,7 @@ int dual_next(const char *dir,unsigned ctx,char **cmd,const char **hidden,unsign
         } else if (bxq_h<bxq_n) line=bxq[bxq_h++]; /* BATCH-NATIVE: a queued decide_batch item */
         else if (getline(&line,&len,stdin)<0) {
             free(line);
+            cowrie_pfx_flush_async();
             unlink(hidden_path);
             return 0;
         } else if (bx_split(line,ctx)) {

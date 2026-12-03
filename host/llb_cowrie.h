@@ -1,39 +1,28 @@
-// llb_cowrie.h — Native Cowrie v1.2 16 KB-aligned SHA-NI / ARMv8 SHA2 Merkle StatePage
+// host/llb_cowrie.h — Native Cowrie v1.3.1 16 KB-aligned SHA-NI / ARMv8 SHA2 Merkle StatePage
 // persistence & zero-copy mmap restore for Eureka Engine (hybrid GDN SSM + KV).
-// Parity with vLLM CowrieKVConnectorV1 & llama.cpp LlamaPrefixStateCache:
-//   - Private 0700 state directory + O_EXCL 0600 atomic StatePages
-//   - Unified 64-stride cowrie_model_fingerprint (<2 ms across multi-GB GGUF)
-//   - runtime_id = "eureka-llm", ssm_dtype = 2 (exact F32 GDN SSM), optional HMAC-SHA256
-//   - Longest-prefix chunk scan (max_k -> pfx_C) across cold process restarts
+//
+// v1.3.1 Upgrades over v1.2:
+//   - Layered cleanly on shared host/eureka_cowrie.h (zero duplicate dlopen, $ORIGIN-first)
+//   - Strict fail-closed C-ABI pins: cowrie_statepage_probe_header (O(1) Page 0 + 94B footer)
+//     followed by cowrie_statepage_open_strict (model_sha + doc_cid + runtime_id + kv_quant + ssm_dtype)
+//   - Async non-blocking writer thread calling cowrie_statepage_save_ext_opts(..., durable=0 default,
+//     LLB_COWRIE_DURABLE=1 opt-in for Profile E fsync), bounded <=1 scratch buffer freed immediately
+//     after write completion, and explicit cowrie_pfx_flush_async() before shutdown
+//   - Explicit prefix_boundary_tokens / LLB_PREFIX_BOUNDARY support + O(1) directory-indexed lookup
 #ifndef LLB_COWRIE_H
 #define LLB_COWRIE_H
 
-#include <dlfcn.h>
+#include "eureka_cowrie.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <time.h>
 
-typedef struct CowrieStatePageHandle CowrieStatePageHandle;
-
-typedef struct {
-  int            loaded;
-  void*          dl;
-  const char*   (*err_name)(int);
-  int           (*sha256_hex)(const uint8_t*, size_t, char*);
-  int           (*model_fp)(const char*, char*);
-  uint8_t       (*has_shani)(void);
-  int           (*sp_save)(const char*, const char*, const char*, uint32_t, uint8_t, uint8_t, const uint8_t*, size_t);
-  int           (*sp_save_ext)(const char*, const char*, const char*, const char*, uint16_t, uint32_t, uint8_t, uint8_t, const uint8_t*, size_t);
-  int           (*sp_open_checked)(const char*, const char*, int, uint8_t, CowrieStatePageHandle**);
-  int           (*sp_open_full)(const char*, const char*, const char*, int, int, uint8_t, CowrieStatePageHandle**);
-  const uint8_t* (*sp_data)(const CowrieStatePageHandle*);
-  size_t        (*sp_len)(const CowrieStatePageHandle*);
-  void          (*sp_close)(CowrieStatePageHandle*);
-} CowrieApi;
-
 static const char* LLB_COWRIE_RUNTIME_ID = "eureka-llm";
-static CowrieApi cowrie_api;
+static const EurekaCowrieApi* cowrie_api;
+static int cowrie_api_checked;
 static const char* cowrie_dir_cached;
 static int cowrie_dir_checked;
 static char cowrie_model_sha[65];
@@ -48,14 +37,52 @@ static double cowrie_arm_t0;
 static char cowrie_arm_path[1024];
 
 // Active save accumulator across layers 0..cowrie_nl-1 at pos == cowrie_save_K
+// Ownership transfers to async writer job once all layers are copied; never retained permanently.
 static u32 cowrie_save_K;
 static uint8_t* cowrie_save_buf;
-static size_t cowrie_save_cap;
 static size_t cowrie_save_len;
 static size_t cowrie_save_meta_off;
 static u32 cowrie_save_layers_done;
 static char cowrie_save_prefix_sha[65];
 static double cowrie_save_t0;
+
+// Bounded single-slot async writer state (at most 1 scratch buffer in flight -> bounded host RSS)
+typedef struct {
+  char     path[1024];
+  char     model_sha[65];
+  char     doc_cid[65];
+  u32      K;
+  uint8_t  kv_quant;
+  uint8_t  durable;
+  uint8_t* buf;
+  size_t   len;
+  double   t0_ms;
+} CowrieSaveJob;
+
+static pthread_mutex_t cowrie_wr_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t cowrie_wr_tid;
+static int cowrie_wr_active;
+static int cowrie_wr_joinable;
+static u32 cowrie_wr_K;
+static char cowrie_wr_sha[65];
+static int cowrie_atexit_armed;
+
+// In-memory O(1) StatePage directory index (refreshed lazily when dir mtime changes)
+#define COWRIE_IDX_MAX_FILES 512
+#define COWRIE_IDX_MAX_KS    256
+#define COWRIE_MAX_PROBES    16
+typedef struct {
+  u32  K;
+  char pfx16[17];
+} CowrieIdxEntry;
+
+static pthread_mutex_t cowrie_idx_mu = PTHREAD_MUTEX_INITIALIZER;
+static CowrieIdxEntry cowrie_idx_entries[COWRIE_IDX_MAX_FILES];
+static u32 cowrie_idx_n;
+static u32 cowrie_idx_ks[COWRIE_IDX_MAX_KS]; // sorted descending
+static u32 cowrie_idx_nk;
+static time_t cowrie_idx_mtime;
+static int cowrie_idx_loaded;
 
 typedef struct {
   char magic[4];      // "EUSP"
@@ -73,74 +100,33 @@ static double cowrie_now_ms(void) {
   return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
 }
 
+void cowrie_pfx_flush_async(void);
+
 static bool cowrie_init_api(void) {
-  if (cowrie_api.loaded != 0) {
-    return cowrie_api.loaded > 0;
+  if (cowrie_api_checked) {
+    return cowrie_api != NULL;
   }
-  char user_cand[1024] = {0};
-#if defined(_WIN32)
-  const char* la = getenv("LOCALAPPDATA");
-  if (la && la[0]) snprintf(user_cand, sizeof user_cand, "%s\\Eureka\\cowrie_core.dll", la);
-  const char* cands[6] = {
-    getenv("COWRIE_LIB"),
-    user_cand[0] ? user_cand : NULL,
-    "cowrie_core.dll",
-    "libcowrie_core.dll",
-    NULL, NULL
-  };
-#elif defined(__APPLE__)
-  const char* home = getenv("HOME");
-  if (home && home[0]) snprintf(user_cand, sizeof user_cand, "%s/.local/lib/libcowrie_core.dylib", home);
-  const char* cands[6] = {
-    getenv("COWRIE_LIB"),
-    user_cand[0] ? user_cand : NULL,
-    "libcowrie_core.dylib",
-    "/usr/local/lib/libcowrie_core.dylib",
-    NULL, NULL
-  };
-#else
-  const char* home = getenv("HOME");
-  if (home && home[0]) snprintf(user_cand, sizeof user_cand, "%s/.local/lib/libcowrie_core.so", home);
-  const char* cands[6] = {
-    getenv("COWRIE_LIB"),
-    user_cand[0] ? user_cand : NULL,
-    "libcowrie_core.so",
-    "/usr/local/lib/libcowrie_core.so",
-    NULL, NULL
-  };
-#endif
-  void* dl = NULL;
-  for (int i = 0; i < 6; i += 1) {
-    if (!cands[i] || cands[i][0] == 0) continue;
-    dl = dlopen(cands[i], RTLD_LAZY | RTLD_LOCAL);
-    if (dl != NULL) break;
-  }
-  if (!dl) {
-    fprintf(stderr, "cowrie: cowrie_core library not found (set COWRIE_LIB); StatePage persistence off\n");
-    cowrie_api.loaded = -1;
+  cowrie_api_checked = 1;
+  const EurekaCowrieApi* a = eureka_cowrie_get();
+  if (!a) {
+    fprintf(stderr, "cowrie: libcowrie_core not found (set COWRIE_LIB or bundle beside engine); StatePages off\n");
     return false;
   }
-  cowrie_api.dl              = dl;
-  cowrie_api.err_name        = (const char* (*)(int))dlsym(dl, "cowrie_err_name");
-  cowrie_api.sha256_hex      = (int (*)(const uint8_t*, size_t, char*))dlsym(dl, "cowrie_sha256_hex");
-  cowrie_api.model_fp        = (int (*)(const char*, char*))dlsym(dl, "cowrie_model_fingerprint");
-  cowrie_api.has_shani       = (uint8_t (*)(void))dlsym(dl, "cowrie_has_shani");
-  cowrie_api.sp_save         = (int (*)(const char*, const char*, const char*, uint32_t, uint8_t, uint8_t, const uint8_t*, size_t))dlsym(dl, "cowrie_statepage_save");
-  cowrie_api.sp_save_ext     = (int (*)(const char*, const char*, const char*, const char*, uint16_t, uint32_t, uint8_t, uint8_t, const uint8_t*, size_t))dlsym(dl, "cowrie_statepage_save_ext");
-  cowrie_api.sp_open_checked = (int (*)(const char*, const char*, int, uint8_t, CowrieStatePageHandle**))dlsym(dl, "cowrie_statepage_open_checked");
-  cowrie_api.sp_open_full    = (int (*)(const char*, const char*, const char*, int, int, uint8_t, CowrieStatePageHandle**))dlsym(dl, "cowrie_statepage_open_full");
-  cowrie_api.sp_data         = (const uint8_t* (*)(const CowrieStatePageHandle*))dlsym(dl, "cowrie_statepage_data");
-  cowrie_api.sp_len          = (size_t (*)(const CowrieStatePageHandle*))dlsym(dl, "cowrie_statepage_len");
-  cowrie_api.sp_close        = (void (*)(CowrieStatePageHandle*))dlsym(dl, "cowrie_statepage_close");
-  if (!cowrie_api.err_name || !cowrie_api.sha256_hex || !cowrie_api.sp_save
-      || !cowrie_api.sp_open_checked || !cowrie_api.sp_data || !cowrie_api.sp_len || !cowrie_api.sp_close) {
-    fprintf(stderr, "cowrie: incomplete libcowrie_core.so ABI\n");
-    cowrie_api.loaded = -1;
+  if (!a->sp_ready) {
+    fprintf(stderr, "cowrie: %s lacks v1.3.1 strict StatePage ABI (open_strict/probe_header/save_ext_opts); StatePages off\n",
+      a->loaded_path[0] ? a->loaded_path : "libcowrie_core");
     return false;
   }
-  cowrie_api.loaded = 1;
-  fprintf(stderr, "cowrie: loaded libcowrie_core.so v1.2 (HW-SHA256=%u)\n",
-    cowrie_api.has_shani ? (unsigned)cowrie_api.has_shani() : 0u);
+  cowrie_api = a;
+  if (!cowrie_atexit_armed) {
+    cowrie_atexit_armed = 1;
+    atexit(cowrie_pfx_flush_async);
+  }
+  const char* sd = getenv("LLB_COWRIE_STATE_DIR");
+  fprintf(stderr, "cowrie: loaded v1.3.1 (%s, HW-SHA256=%u, state_dir=%s)\n",
+    a->loaded_path[0] ? a->loaded_path : "libcowrie_core",
+    a->has_shani ? (unsigned)a->has_shani() : 0u,
+    (sd && sd[0]) ? sd : "");
   return true;
 }
 
@@ -155,6 +141,11 @@ static const char* cowrie_state_dir(void) {
         chmod(d, 0700);
 #endif
         cowrie_dir_cached = d;
+      } else {
+        const char* req = getenv("COWRIE_REQUIRE");
+        if (req && strcmp(req, "1") == 0) {
+          err_fail("cowrie: COWRIE_REQUIRE=1 but Cowrie v1.3.1 StatePage library could not be loaded");
+        }
       }
     }
   }
@@ -163,15 +154,15 @@ static const char* cowrie_state_dir(void) {
 
 static uint8_t cowrie_env_kv_quant(void) {
   const char* kve = getenv("LLB_KV_TYPE");
-  if (!kve || !kve[0]) return llb_exact_mode() ? 3 : 0;
-  if (strcmp(kve, "f32") == 0) return 3;
-  if (strcmp(kve, "f16") == 0 || strcmp(kve, "auto") == 0) return 0;
-  if (strcmp(kve, "q8") == 0 || strcmp(kve, "q8_0") == 0) return 2;
-  return 3;
+  if (!kve || !kve[0]) return llb_exact_mode() ? COWRIE_KV_F32 : COWRIE_KV_FP16;
+  if (strcmp(kve, "f32") == 0) return COWRIE_KV_F32;
+  if (strcmp(kve, "f16") == 0 || strcmp(kve, "auto") == 0) return COWRIE_KV_FP16;
+  if (strcmp(kve, "q8") == 0 || strcmp(kve, "q8_0") == 0) return COWRIE_KV_Q8_0;
+  return COWRIE_KV_F32;
 }
 
 static uint8_t cowrie_live_kv_quant(void) {
-  return llb_kv_type == 1 ? 0 : llb_kv_type == 2 ? 2 : 3;
+  return llb_kv_type == 1 ? COWRIE_KV_FP16 : llb_kv_type == 2 ? COWRIE_KV_Q8_0 : COWRIE_KV_F32;
 }
 
 static const char* cowrie_get_model_sha(void) {
@@ -183,95 +174,370 @@ static const char* cowrie_get_model_sha(void) {
     cowrie_model_sha_ok = 1;
     return cowrie_model_sha;
   }
-  if (cowrie_api.model_fp && cowrie_api.model_fp(gp, cowrie_model_sha) == 0) {
+  if (cowrie_api->model_fingerprint && cowrie_api->model_fingerprint(gp, cowrie_model_sha) == 0) {
     cowrie_model_sha_ok = 1;
     return cowrie_model_sha;
   }
-  cowrie_api.sha256_hex((const uint8_t*)gp, strlen(gp), cowrie_model_sha);
+  cowrie_api->sha256_hex((const uint8_t*)gp, strlen(gp), cowrie_model_sha);
   cowrie_model_sha_ok = 1;
   return cowrie_model_sha;
 }
 
-static unsigned cowrie_pfx_try_load(const u32* ids, u32 n) {
+static u32 cowrie_effective_boundary(u32 n) {
+  u32 b = pfx_boundary;
+  if (b == 0) {
+    const char* eb = getenv("LLB_PREFIX_BOUNDARY");
+    if (eb && eb[0]) {
+      long v = strtol(eb, NULL, 10);
+      if (v > 0 && v < 1048576L) b = (u32)v;
+    }
+  }
+  return (b >= 16 && b < n) ? b : 0;
+}
+
+// ---- O(1) StatePage Directory Index ----------------------------------------
+
+static void cowrie_idx_insert_locked(u32 K, const char* pfx16) {
+  if (K == 0 || !pfx16) return;
+  for (u32 i = 0; i < cowrie_idx_n; i += 1) {
+    if (cowrie_idx_entries[i].K == K && memcmp(cowrie_idx_entries[i].pfx16, pfx16, 16) == 0) {
+      return;
+    }
+  }
+  if (cowrie_idx_n < COWRIE_IDX_MAX_FILES) {
+    cowrie_idx_entries[cowrie_idx_n].K = K;
+    memcpy(cowrie_idx_entries[cowrie_idx_n].pfx16, pfx16, 16);
+    cowrie_idx_entries[cowrie_idx_n].pfx16[16] = 0;
+    cowrie_idx_n += 1;
+  }
+  // Keep distinct K values sorted descending
+  for (u32 i = 0; i < cowrie_idx_nk; i += 1) {
+    if (cowrie_idx_ks[i] == K) return;
+  }
+  if (cowrie_idx_nk < COWRIE_IDX_MAX_KS) {
+    u32 pos = cowrie_idx_nk;
+    while (pos > 0 && cowrie_idx_ks[pos - 1] < K) {
+      cowrie_idx_ks[pos] = cowrie_idx_ks[pos - 1];
+      pos -= 1;
+    }
+    cowrie_idx_ks[pos] = K;
+    cowrie_idx_nk += 1;
+  }
+}
+
+static bool cowrie_parse_sp_filename(const char* name, char out_pfx16[17], u32* out_K) {
+  // Format: <16-lower-hex>_k<digits>.state.cowrie
+  size_t len = strlen(name);
+  static const char suf[] = ".state.cowrie";
+  size_t suflen = sizeof(suf) - 1;
+  if (len <= 18 + suflen) return false;
+  if (memcmp(name + len - suflen, suf, suflen) != 0) return false;
+  if (name[16] != '_' || name[17] != 'k') return false;
+  for (int i = 0; i < 16; i += 1) {
+    char c = name[i];
+    bool hx = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    if (!hx) return false;
+  }
+  char* end = NULL;
+  unsigned long kv = strtoul(name + 18, &end, 10);
+  if (end != name + len - suflen || kv == 0 || kv > 0x7fffffffUL) return false;
+  memcpy(out_pfx16, name, 16);
+  out_pfx16[16] = 0;
+  *out_K = (u32)kv;
+  return true;
+}
+
+static void cowrie_idx_refresh(const char* dir) {
+  struct stat dst;
+  if (stat(dir, &dst) != 0) return;
+  pthread_mutex_lock(&cowrie_idx_mu);
+  if (cowrie_idx_loaded && dst.st_mtime == cowrie_idx_mtime) {
+    pthread_mutex_unlock(&cowrie_idx_mu);
+    return;
+  }
+  cowrie_idx_n = 0;
+  cowrie_idx_nk = 0;
+  DIR* dp = opendir(dir);
+  if (dp) {
+    struct dirent* de;
+    while ((de = readdir(dp)) != NULL) {
+      char p16[17];
+      u32 K = 0;
+      if (cowrie_parse_sp_filename(de->d_name, p16, &K)) {
+        cowrie_idx_insert_locked(K, p16);
+      }
+    }
+    closedir(dp);
+  }
+  cowrie_idx_mtime = dst.st_mtime;
+  cowrie_idx_loaded = 1;
+  pthread_mutex_unlock(&cowrie_idx_mu);
+}
+
+static void cowrie_idx_record(const char* dir, u32 K, const char* doc_cid) {
+  struct stat dst;
+  int have_st = (stat(dir, &dst) == 0);
+  pthread_mutex_lock(&cowrie_idx_mu);
+  cowrie_idx_insert_locked(K, doc_cid);
+  if (have_st) cowrie_idx_mtime = dst.st_mtime;
+  cowrie_idx_loaded = 1;
+  pthread_mutex_unlock(&cowrie_idx_mu);
+}
+
+static bool cowrie_idx_has_entry(u32 K, const char* doc_cid) {
+  bool hit = false;
+  pthread_mutex_lock(&cowrie_idx_mu);
+  for (u32 i = 0; i < cowrie_idx_n; i += 1) {
+    if (cowrie_idx_entries[i].K == K && memcmp(cowrie_idx_entries[i].pfx16, doc_cid, 16) == 0) {
+      hit = true;
+      break;
+    }
+  }
+  pthread_mutex_unlock(&cowrie_idx_mu);
+  return hit;
+}
+
+// ---- Strict v1.3.1 StatePage Probe + Open ----------------------------------
+
+static bool cowrie_try_arm_candidate(
+    const char* dir,
+    const char* msha,
+    int kvq,
+    const u32* ids,
+    u32 K,
+    const char psha[65]) {
+  char path[1024];
+  snprintf(path, sizeof path, "%s/%.16s_k%u.state.cowrie", dir, psha, K);
+  double t0 = cowrie_now_ms();
+
+  // O(1) header + HMAC + strict pin probe BEFORE mmapping payload bytes
+  uint32_t probe_ctx = 0;
+  uint64_t probe_len = 0;
+  int prc = cowrie_api->sp_probe_header(
+      path, msha, psha, LLB_COWRIE_RUNTIME_ID, kvq, (int)COWRIE_SSM_FP32, &probe_ctx, &probe_len);
+  if (prc != 0) {
+    if (prc != EUREKA_COWRIE_ERR_IO) {
+      fprintf(stderr, "cowrie: probe rejected %s: %s (rc=%d)\n", path, eureka_cowrie_err_str(cowrie_api, prc), prc);
+    }
+    return false;
+  }
+  if (probe_ctx != K || probe_len < sizeof(EurekaStateHdr) + (size_t)K * sizeof(u32)) {
+    return false;
+  }
+
+  // Full strict open: verifies model_sha, doc_cid, runtime_id, kv_quant, ssm_dtype, ownership, HMAC & SHA-NI Merkle
+  CowrieStatePageHandle* h = NULL;
+  int rc = cowrie_api->sp_open_strict(
+      path, msha, psha, LLB_COWRIE_RUNTIME_ID, kvq, (int)COWRIE_SSM_FP32, 1, &h);
+  if (rc != 0 || !h) {
+    fprintf(stderr, "cowrie: rejected %s: %s (rc=%d)\n", path, eureka_cowrie_err_str(cowrie_api, rc), rc);
+    return false;
+  }
+  const uint8_t* data = cowrie_api->sp_data(h);
+  size_t dlen = cowrie_api->sp_len(h);
+  if (!data || dlen < sizeof(EurekaStateHdr) + (size_t)K * sizeof(u32)) {
+    cowrie_api->sp_close(h);
+    return false;
+  }
+  EurekaStateHdr hdr;
+  memcpy(&hdr, data, sizeof hdr);
+  if (memcmp(hdr.magic, "EUSP", 4) != 0 || hdr.version != 1 || hdr.pos != K) {
+    cowrie_api->sp_close(h);
+    return false;
+  }
+  const uint8_t* stored_ids = data + sizeof(EurekaStateHdr);
+  if (memcmp(stored_ids, ids, (size_t)K * sizeof(u32)) != 0) {
+    cowrie_api->sp_close(h);
+    return false;
+  }
+
+  cowrie_arm_h = h;
+  cowrie_arm_K = K;
+  cowrie_arm_t0 = t0;
+  cowrie_arm_layer_off = sizeof(EurekaStateHdr) + (size_t)K * sizeof(u32) + hdr.nl + (size_t)hdr.nl * sizeof(u32);
+  snprintf(cowrie_arm_path, sizeof cowrie_arm_path, "%s", path);
+  return true;
+}
+
+// Probe disk StatePages that strictly beat min_start (e.g. shallow RAM hit on shared system prompt).
+static unsigned cowrie_pfx_try_load_longer(const u32* ids, u32 n, u32 min_start) {
   const char* dir = cowrie_state_dir();
-  if (!dir || n <= pfx_C) return 0;
   if (cowrie_arm_h != NULL) {
-    cowrie_api.sp_close(cowrie_arm_h);
+    cowrie_api->sp_close(cowrie_arm_h);
     cowrie_arm_h = NULL;
     cowrie_arm_K = 0;
   }
+  if (!dir || n <= 16) return min_start;
+
+  cowrie_idx_refresh(dir);
+
+  // Snapshot distinct known K values > min_start and < n (already sorted descending)
+  u32 cand_ks[COWRIE_IDX_MAX_KS];
+  u32 n_cand = 0;
+  pthread_mutex_lock(&cowrie_idx_mu);
+  for (u32 i = 0; i < cowrie_idx_nk; i += 1) {
+    u32 k = cowrie_idx_ks[i];
+    if (k < n && k > min_start) {
+      cand_ks[n_cand++] = k;
+    }
+  }
+  pthread_mutex_unlock(&cowrie_idx_mu);
+
+  if (n_cand == 0) {
+    return min_start;
+  }
+
   const char* msha = cowrie_get_model_sha();
   int kvq = (int)cowrie_env_kv_quant();
-  u32 max_k = ((n - 1) / pfx_C) * pfx_C;
-  for (u32 K = max_k; K >= pfx_C; K = (K > pfx_C ? K - pfx_C : 0)) {
-    char psha[65];
-    cowrie_api.sha256_hex((const uint8_t*)ids, (size_t)K * sizeof(u32), psha);
-    char path[1024];
-    snprintf(path, sizeof path, "%s/%.16s_k%u.state.cowrie", dir, psha, K);
-    struct stat st;
-    if (stat(path, &st) != 0) {
-      if (K == pfx_C) break;
-      continue;
+  u32 explicit_b = cowrie_effective_boundary(n);
+
+  // Priority 1: Direct O(1) lookup at explicit A2-Split prefix boundary if present on disk
+  if (explicit_b > min_start && explicit_b < n) {
+    bool b_present = false;
+    for (u32 i = 0; i < n_cand; i += 1) {
+      if (cand_ks[i] == explicit_b) { b_present = true; break; }
     }
-    double t0 = cowrie_now_ms();
-    CowrieStatePageHandle* h = NULL;
-    int rc = cowrie_api.sp_open_full
-        ? cowrie_api.sp_open_full(path, msha, LLB_COWRIE_RUNTIME_ID, kvq, 2 /* F32 SSM */, 1, &h)
-        : cowrie_api.sp_open_checked(path, msha, kvq, 1, &h);
-    if (rc != 0) {
-      fprintf(stderr, "cowrie: rejected %s: %s (rc=%d)\n", path, cowrie_api.err_name(rc), rc);
-      if (K == pfx_C) break;
-      continue;
+    if (b_present) {
+      char psha[65];
+      if (cowrie_api->sha256_hex((const uint8_t*)ids, (size_t)explicit_b * sizeof(u32), psha) == 0
+          && cowrie_idx_has_entry(explicit_b, psha)
+          && cowrie_try_arm_candidate(dir, msha, kvq, ids, explicit_b, psha)) {
+        return explicit_b;
+      }
     }
-    const uint8_t* data = cowrie_api.sp_data(h);
-    size_t dlen = cowrie_api.sp_len(h);
-    if (dlen < sizeof(EurekaStateHdr) + (size_t)K * sizeof(u32)) {
-      cowrie_api.sp_close(h);
-      if (K == pfx_C) break;
-      continue;
-    }
-    EurekaStateHdr hdr;
-    memcpy(&hdr, data, sizeof hdr);
-    if (memcmp(hdr.magic, "EUSP", 4) != 0 || hdr.version != 1 || hdr.pos != K) {
-      cowrie_api.sp_close(h);
-      if (K == pfx_C) break;
-      continue;
-    }
-    const uint8_t* stored_ids = data + sizeof(EurekaStateHdr);
-    if (memcmp(stored_ids, ids, (size_t)K * sizeof(u32)) != 0) {
-      cowrie_api.sp_close(h);
-      if (K == pfx_C) break;
-      continue;
-    }
-    cowrie_arm_h = h;
-    cowrie_arm_K = K;
-    cowrie_arm_t0 = t0;
-    cowrie_arm_layer_off = sizeof(EurekaStateHdr) + (size_t)K * sizeof(u32) + hdr.nl + (size_t)hdr.nl * sizeof(u32);
-    snprintf(cowrie_arm_path, sizeof cowrie_arm_path, "%s", path);
-    return K;
   }
-  return 0;
+
+  // Priority 2: Bounded descending scan over distinct K lengths actually present on disk
+  u32 probes = 0;
+  for (u32 i = 0; i < n_cand && probes < COWRIE_MAX_PROBES; i += 1) {
+    u32 K = cand_ks[i];
+    if (K == explicit_b) continue;
+    probes += 1;
+    char psha[65];
+    if (cowrie_api->sha256_hex((const uint8_t*)ids, (size_t)K * sizeof(u32), psha) != 0) continue;
+    if (!cowrie_idx_has_entry(K, psha)) continue;
+    if (cowrie_try_arm_candidate(dir, msha, kvq, ids, K, psha)) {
+      return K;
+    }
+  }
+  return min_start;
+}
+
+static unsigned cowrie_pfx_try_load(const u32* ids, u32 n) {
+  return cowrie_pfx_try_load_longer(ids, n, 0);
+}
+
+// ---- Async Non-Blocking Save Worker + Bounded Host Scratch RAM -------------
+
+static void* cowrie_save_worker(void* arg) {
+  CowrieSaveJob* job = (CowrieSaveJob*)arg;
+  int rc = cowrie_api->sp_save_ext_opts(
+      job->path, job->model_sha, job->doc_cid,
+      LLB_COWRIE_RUNTIME_ID, 1,
+      job->K, job->kv_quant, COWRIE_SSM_FP32,
+      job->buf, job->len, job->durable);
+  size_t saved_len = job->len;
+  // Release host scratch buffer immediately once written (zero permanent RSS retention)
+  free(job->buf);
+  job->buf = NULL;
+  double ms = cowrie_now_ms() - job->t0_ms;
+  if (rc != 0) {
+    fprintf(stderr, "cowrie: save failed for %s: %s (rc=%d)\n",
+      job->path, eureka_cowrie_err_str(cowrie_api, rc), rc);
+  } else {
+    const char* dir = cowrie_dir_cached;
+    if (dir) cowrie_idx_record(dir, job->K, job->doc_cid);
+    fprintf(stderr, "cowrie: saved K=%u (%.2f MB, kv=%u, durable=%u, async) in %.2f ms -> %s (16KB SHA-NI + HMAC)\n",
+      job->K, (double)saved_len / 1e6, (unsigned)job->kv_quant, (unsigned)job->durable, ms, job->path);
+  }
+  free(job);
+  pthread_mutex_lock(&cowrie_wr_mu);
+  cowrie_wr_active = 0;
+  cowrie_wr_K = 0;
+  cowrie_wr_sha[0] = 0;
+  pthread_mutex_unlock(&cowrie_wr_mu);
+  return NULL;
+}
+
+void cowrie_pfx_flush_async(void) {
+  pthread_t tid;
+  int need_join = 0;
+  pthread_mutex_lock(&cowrie_wr_mu);
+  if (cowrie_wr_joinable) {
+    tid = cowrie_wr_tid;
+    cowrie_wr_joinable = 0;
+    need_join = 1;
+  }
+  pthread_mutex_unlock(&cowrie_wr_mu);
+  if (need_join) {
+    pthread_join(tid, NULL);
+  }
+  if (cowrie_save_buf) {
+    free(cowrie_save_buf);
+    cowrie_save_buf = NULL;
+    cowrie_save_len = 0;
+    cowrie_save_K = 0;
+  }
+  if (cowrie_arm_h && cowrie_api) {
+    cowrie_api->sp_close(cowrie_arm_h);
+    cowrie_arm_h = NULL;
+    cowrie_arm_K = 0;
+  }
+}
+
+static bool cowrie_wr_is_inflight(u32 K, const char psha[65]) {
+  bool same = false;
+  pthread_mutex_lock(&cowrie_wr_mu);
+  if (cowrie_wr_active && cowrie_wr_K == K && memcmp(cowrie_wr_sha, psha, 64) == 0) {
+    same = true;
+  }
+  pthread_mutex_unlock(&cowrie_wr_mu);
+  return same;
 }
 
 static void cowrie_pfx_plan_save(const u32* ids, u32 n, u32 restored_start) {
-  const char* dir = cowrie_state_dir();
+  // Release any partial scratch buffer left over from an aborted earlier prefill
+  if (cowrie_save_buf) {
+    free(cowrie_save_buf);
+    cowrie_save_buf = NULL;
+    cowrie_save_len = 0;
+  }
   cowrie_save_K = 0;
   cowrie_save_layers_done = 0;
-  if (!dir || n <= pfx_C) return;
-  u32 K = ((n - 1) / pfx_C) * pfx_C;
-  if (K < pfx_C || K <= restored_start) return;
-  cowrie_api.sha256_hex((const uint8_t*)ids, (size_t)K * sizeof(u32), cowrie_save_prefix_sha);
+
+  const char* dir = cowrie_state_dir();
+  if (!dir || n <= 16) return;
+
+  u32 K = 0;
+  u32 explicit_b = cowrie_effective_boundary(n);
+  if (explicit_b >= 16 && explicit_b < n && explicit_b > restored_start) {
+    K = explicit_b;
+  } else if (n > pfx_C) {
+    u32 kc = ((n - 1) / pfx_C) * pfx_C;
+    if (kc >= pfx_C && kc > restored_start) K = kc;
+  }
+  if (K == 0) return;
+
+  if (cowrie_api->sha256_hex((const uint8_t*)ids, (size_t)K * sizeof(u32), cowrie_save_prefix_sha) != 0) {
+    return;
+  }
+  if (cowrie_wr_is_inflight(K, cowrie_save_prefix_sha)) return;
+  if (cowrie_idx_has_entry(K, cowrie_save_prefix_sha)) return;
+
   char path[1024];
   snprintf(path, sizeof path, "%s/%.16s_k%u.state.cowrie", dir, cowrie_save_prefix_sha, K);
   struct stat st;
-  if (stat(path, &st) == 0) return;
+  if (stat(path, &st) == 0) {
+    cowrie_idx_record(dir, K, cowrie_save_prefix_sha);
+    return;
+  }
   cowrie_save_K = K;
 }
 
 static void cowrie_restore_layer(u32 i, bool full, u32 pos, LlbShape sh) {
   if (!cowrie_arm_h || pos != cowrie_arm_K) return;
-  const uint8_t* data = cowrie_api.sp_data(cowrie_arm_h);
-  size_t dlen = cowrie_api.sp_len(cowrie_arm_h);
+  const uint8_t* data = cowrie_api->sp_data(cowrie_arm_h);
+  size_t dlen = cowrie_api->sp_len(cowrie_arm_h);
   EurekaStateHdr hdr;
   memcpy(&hdr, data, sizeof hdr);
   if (hdr.nl != cowrie_nl || hdr.kv_type != llb_kv_type
@@ -319,7 +585,7 @@ static void cowrie_restore_layer(u32 i, bool full, u32 pos, LlbShape sh) {
     double ms = cowrie_now_ms() - cowrie_arm_t0;
     fprintf(stderr, "cowrie: restored K=%u (%.2f MB, kv=%u) in %.2f ms from %s (SHA-NI + HMAC verified)\n",
       cowrie_arm_K, (double)dlen / 1e6, (unsigned)cowrie_live_kv_quant(), ms, cowrie_arm_path);
-    cowrie_api.sp_close(cowrie_arm_h);
+    cowrie_api->sp_close(cowrie_arm_h);
     cowrie_arm_h = NULL;
     cowrie_arm_K = 0;
   }
@@ -328,8 +594,27 @@ static void cowrie_restore_layer(u32 i, bool full, u32 pos, LlbShape sh) {
 static void cowrie_save_layer(u32 i, bool full, u32 pos, LlbShape sh) {
   if (cowrie_save_K == 0 || pos != cowrie_save_K || !pass_on[i]) return;
   if (i == 0) {
+    // Non-blocking bounded-RAM check: if a prior async write is still in flight, skip this save
+    // so host scratch memory stays strictly <= 1 buffer and prefill/decode never blocks on NVMe.
+    pthread_t reap_tid;
+    int need_reap = 0;
+    pthread_mutex_lock(&cowrie_wr_mu);
+    if (cowrie_wr_active) {
+      pthread_mutex_unlock(&cowrie_wr_mu);
+      cowrie_save_K = 0;
+      return;
+    }
+    if (cowrie_wr_joinable) {
+      reap_tid = cowrie_wr_tid;
+      cowrie_wr_joinable = 0;
+      need_reap = 1;
+    }
+    pthread_mutex_unlock(&cowrie_wr_mu);
+    if (need_reap) {
+      pthread_join(reap_tid, NULL);
+    }
+
     cowrie_save_t0 = cowrie_now_ms();
-    llb_sync();
     u32 cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd;
     size_t nb = 4 * (size_t)cv * 4;
     size_t ns = (size_t)sh.lvh * sh.sd * sh.sd * 4;
@@ -339,12 +624,31 @@ static void cowrie_save_layer(u32 i, bool full, u32 pos, LlbShape sh) {
     for (u32 l = 0; l < cowrie_nl; l += 1) {
       total += llb_full(l) ? (2 * kv_bytes) : (nb + ns);
     }
-    if (total > cowrie_save_cap) {
-      uint8_t* p = realloc(cowrie_save_buf, total);
-      if (!p) err_fail("cowrie: OOM allocating StatePage save buffer");
-      cowrie_save_buf = p;
-      cowrie_save_cap = total;
+
+    size_t max_save_mb = 2048;
+    const char* max_env = getenv("LLB_COWRIE_MAX_SAVE_MB");
+    if (max_env && max_env[0]) {
+      long mv = strtol(max_env, NULL, 10);
+      if (mv >= 32 && mv <= 32768) max_save_mb = (size_t)mv;
     }
+    if (total > max_save_mb * 1024ull * 1024ull) {
+      fprintf(stderr, "cowrie: skipping save K=%u (%.1f MiB > cap %zu MiB)\n",
+        pos, (double)total / 1048576.0, max_save_mb);
+      cowrie_save_K = 0;
+      return;
+    }
+
+    if (cowrie_save_buf) {
+      free(cowrie_save_buf);
+      cowrie_save_buf = NULL;
+    }
+    cowrie_save_buf = (uint8_t*)malloc(total);
+    if (!cowrie_save_buf) {
+      fprintf(stderr, "cowrie: OOM allocating %.1f MiB StatePage save buffer; skipping save\n", (double)total / 1048576.0);
+      cowrie_save_K = 0;
+      return;
+    }
+
     EurekaStateHdr hdr;
     memcpy(hdr.magic, "EUSP", 4);
     hdr.version = 1;
@@ -361,6 +665,8 @@ static void cowrie_save_layer(u32 i, bool full, u32 pos, LlbShape sh) {
     cowrie_save_layers_done = 0;
   }
 
+  if (!cowrie_save_buf) return;
+
   uint8_t* is_full_arr = cowrie_save_buf + cowrie_save_meta_off;
   u32* r_arr = (u32*)(is_full_arr + cowrie_nl);
   is_full_arr[i] = full ? 1 : 0;
@@ -370,6 +676,9 @@ static void cowrie_save_layer(u32 i, bool full, u32 pos, LlbShape sh) {
     size_t kv_bytes = (size_t)pos * llb_kv_row_bytes((size_t)sh.nkv * sh.hd);
     if (!llb_read(cowrie_save_buf + cowrie_save_len, pass_kc[i], kv_bytes)
         || !llb_read(cowrie_save_buf + cowrie_save_len + kv_bytes, pass_vc[i], kv_bytes)) {
+      free(cowrie_save_buf);
+      cowrie_save_buf = NULL;
+      cowrie_save_K = 0;
       err_fail("cowrie: StatePage VRAM read failed (KV)");
     }
     cowrie_save_len += 2 * kv_bytes;
@@ -379,6 +688,9 @@ static void cowrie_save_layer(u32 i, bool full, u32 pos, LlbShape sh) {
     size_t ns = (size_t)sh.lvh * sh.sd * sh.sd * 4;
     if (!llb_read(cowrie_save_buf + cowrie_save_len, pass_b[i], nb)
         || !llb_read(cowrie_save_buf + cowrie_save_len + nb, pass_S[i], ns)) {
+      free(cowrie_save_buf);
+      cowrie_save_buf = NULL;
+      cowrie_save_K = 0;
       err_fail("cowrie: StatePage VRAM read failed (GDN)");
     }
     cowrie_save_len += nb + ns;
@@ -387,26 +699,45 @@ static void cowrie_save_layer(u32 i, bool full, u32 pos, LlbShape sh) {
 
   if (i + 1 == cowrie_nl && cowrie_save_layers_done == cowrie_nl) {
     const char* dir = cowrie_state_dir();
-    char path[1024];
-    snprintf(path, sizeof path, "%s/%.16s_k%u.state.cowrie", dir, cowrie_save_prefix_sha, cowrie_save_K);
-    int rc = cowrie_api.sp_save_ext
-        ? cowrie_api.sp_save_ext(
-            path, cowrie_get_model_sha(), cowrie_save_prefix_sha,
-            LLB_COWRIE_RUNTIME_ID, 1,
-            cowrie_save_K, cowrie_live_kv_quant(), 2 /* exact F32 GDN SSM */,
-            cowrie_save_buf, cowrie_save_len)
-        : cowrie_api.sp_save(
-            path, cowrie_get_model_sha(), cowrie_save_prefix_sha,
-            cowrie_save_K, cowrie_live_kv_quant(), 2,
-            cowrie_save_buf, cowrie_save_len);
-    double ms = cowrie_now_ms() - cowrie_save_t0;
-    if (rc != 0) {
-      fprintf(stderr, "cowrie: save failed for %s: %s (rc=%d)\n", path, cowrie_api.err_name(rc), rc);
-    } else {
-      fprintf(stderr, "cowrie: saved K=%u (%.2f MB, kv=%u) in %.2f ms -> %s (16KB SHA-NI + HMAC)\n",
-        cowrie_save_K, (double)cowrie_save_len / 1e6, (unsigned)cowrie_live_kv_quant(), ms, path);
+    CowrieSaveJob* job = dir ? (CowrieSaveJob*)calloc(1, sizeof *job) : NULL;
+    if (!job) {
+      free(cowrie_save_buf);
+      cowrie_save_buf = NULL;
+      cowrie_save_len = 0;
+      cowrie_save_K = 0;
+      return;
     }
+    snprintf(job->path, sizeof job->path, "%s/%.16s_k%u.state.cowrie", dir, cowrie_save_prefix_sha, cowrie_save_K);
+    memcpy(job->model_sha, cowrie_get_model_sha(), 65);
+    memcpy(job->doc_cid, cowrie_save_prefix_sha, 65);
+    job->K = cowrie_save_K;
+    job->kv_quant = cowrie_live_kv_quant();
+    const char* dur_env = getenv("LLB_COWRIE_DURABLE");
+    job->durable = (dur_env && strcmp(dur_env, "1") == 0) ? 1 : 0;
+    // Exclusive ownership handoff to async writer thread (zero aliasing / zero UAF)
+    job->buf = cowrie_save_buf;
+    job->len = cowrie_save_len;
+    job->t0_ms = cowrie_save_t0;
+    cowrie_save_buf = NULL;
+    cowrie_save_len = 0;
     cowrie_save_K = 0;
+
+    pthread_mutex_lock(&cowrie_wr_mu);
+    cowrie_wr_active = 1;
+    cowrie_wr_K = job->K;
+    memcpy(cowrie_wr_sha, job->doc_cid, 65);
+    if (pthread_create(&cowrie_wr_tid, NULL, cowrie_save_worker, job) == 0) {
+      cowrie_wr_joinable = 1;
+      pthread_mutex_unlock(&cowrie_wr_mu);
+    } else {
+      cowrie_wr_active = 0;
+      cowrie_wr_K = 0;
+      cowrie_wr_sha[0] = 0;
+      pthread_mutex_unlock(&cowrie_wr_mu);
+      fprintf(stderr, "cowrie: failed to spawn async save thread; dropping save K=%u\n", job->K);
+      free(job->buf);
+      free(job);
+    }
   }
 }
 

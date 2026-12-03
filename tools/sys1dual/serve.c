@@ -105,6 +105,7 @@ static inline int mm_render_content(const jv *c, int msg, int is_sys, const mm_c
 #include <dlfcn.h>
 #include <sys/eventfd.h>
 #endif
+#include "eureka_cowrie.h"
 
 #ifndef MSG_NOSIGNAL
 #define MSG_NOSIGNAL 0
@@ -182,6 +183,9 @@ static struct {
     char kv_dtype[24];
     long pfx_hits, pfx_misses;
     double vram_mb, vram_t;
+    int cowrie_enabled, cowrie_shani;
+    long cowrie_sp_hits, cowrie_sp_saves;
+    char cowrie_state_dir[512];
 } tel = {.kv_cap = 4096, .kv_dtype = "f16"};
 
 static double now(void) {
@@ -350,6 +354,28 @@ static void *engine_err(void *p) {
                 tel.spec_accept_rate = d > 0 ? (double)acc / (double)d : 0.0;
                 pthread_mutex_unlock(&tel_lock);
             }
+        } else if (strstr(line, "cowrie: loaded ")) {
+            const char *sh = strstr(line, "HW-SHA256=");
+            const char *sd = strstr(line, "state_dir=");
+            pthread_mutex_lock(&tel_lock);
+            tel.cowrie_enabled = 1;
+            if (sh) tel.cowrie_shani = atoi(sh + 10) != 0;
+            if (sd) {
+                sd += 10;
+                size_t k = 0;
+                while (sd[k] && sd[k] != ')' && sd[k] != '\n' && sd[k] != '\r' && k + 1 < sizeof tel.cowrie_state_dir)
+                    tel.cowrie_state_dir[k] = sd[k], k++;
+                tel.cowrie_state_dir[k] = 0;
+            }
+            pthread_mutex_unlock(&tel_lock);
+        } else if (strstr(line, "cowrie: restored K=")) {
+            pthread_mutex_lock(&tel_lock);
+            tel.cowrie_sp_hits++;
+            pthread_mutex_unlock(&tel_lock);
+        } else if (strstr(line, "cowrie: saved K=")) {
+            pthread_mutex_lock(&tel_lock);
+            tel.cowrie_sp_saves++;
+            pthread_mutex_unlock(&tel_lock);
         }
         if (strstr(line, "sys1: NOHEAD")) {
             pthread_mutex_lock(&tel_lock);
@@ -460,7 +486,9 @@ static void engine_start(Slot *s, char **argv) {
         } else {
             if (prefill_fast) setenv("LLB_PREFILL", "fast", 1);
             else unsetenv("LLB_PREFILL");
-            if (prefix_cache) setenv("LLB_PREFIX_CACHE", "1", 1);
+            const char *csd = getenv("LLB_COWRIE_STATE_DIR");
+            if (prefix_cache || (csd && *csd && (!getenv("LLB_PREFIX_CACHE") || strcmp(getenv("LLB_PREFIX_CACHE"), "0") != 0)))
+                setenv("LLB_PREFIX_CACHE", "1", 1);
             else unsetenv("LLB_PREFIX_CACHE");
         }
         if (metrics_base) {
@@ -1029,7 +1057,7 @@ static const char *sampling_keys[] = {
     "repeat_penalty", "repetition_penalty", "logit_bias", "logprobs", "top_logprobs", "n_probs", "typical_p", NULL};
 
 typedef struct {
-    int chat, stream, n, usage_chunk, ret_tokens, special, exact_req, n_stops;
+    int chat, stream, n, usage_chunk, ret_tokens, special, exact_req, n_stops, prefix_boundary_tokens;
     char *prompt, *ids, *stops[16];
     StReq st;
     int status;
@@ -1173,6 +1201,11 @@ static const char *parse_req(const jv *body, int chat, Req *r) {
     if ((x = json_get(body, "stream_options")) && (x = json_get(x, "include_usage")) && x->type == J_BOOL)
         r->usage_chunk = x->b;
     if ((x = json_get(body, "return_tokens")) && x->type == J_BOOL) r->ret_tokens = x->b;
+    if ((x = json_get(body, "prefix_boundary_tokens")) && x->type != J_NULL) {
+        if (x->type != J_NUM || !isfinite(x->num) || x->num < 0 || x->num > 1048576 || x->num != (double)(long)x->num)
+            return "prefix_boundary_tokens must be a non-negative integer";
+        r->prefix_boundary_tokens = (int)x->num;
+    }
     if ((x = json_get(body, "mode")) && x->type != J_NULL) {
         if (x->type != J_STR || (strcmp(x->str, "fast") && strcmp(x->str, "exact")))
             return "mode must be \"fast\" or \"exact\"";
@@ -1233,6 +1266,7 @@ static char *engine_line(const jv *body, const Req *r, int bank) {
     if (n_banks > 1) sb_fmt(&o, ",\"bank\":%d", bank);
     if (r->special) sb_add(&o, ",\"special\":true");
     if (r->exact_req) sb_add(&o, ",\"tier\":\"exact\"");
+    if (r->prefix_boundary_tokens > 0) sb_fmt(&o, ",\"prefix_boundary_tokens\":%d", r->prefix_boundary_tokens);
     if (r->st.gbnf) sb_add(&o, ",\"grammar\":"), json_quote(&o, r->st.gbnf);
     if (r->media.n) {
         sb_add(&o, ",\"media\":[");
@@ -2373,9 +2407,14 @@ static void build_telemetry_json(sb *o, const char *status_str) {
            m, tel.tok_per_sec, tel.ttft_ms, tel.prompt_tok_per_sec, tel.kv_used, tel.kv_cap);
     json_quote(o, tel.kv_dtype);
     sb_fmt(o, ",\"prefix_cache_hits\":%ld,\"prefix_cache_misses\":%ld,\"spec_accept_rate\":%.4f,"
-              "\"decide\":%s,\"vision_resident\":%s,\"vision_last_ms\":%.2f,\"vram_used_mb\":%.1f}",
+              "\"decide\":%s,\"vision_resident\":%s,\"vision_last_ms\":%.2f,\"vram_used_mb\":%.1f,"
+              "\"cowrie_enabled\":%s,\"cowrie_shani\":%s,\"cowrie_state_dir\":",
            tel.pfx_hits, tel.pfx_misses, tel.spec_accept_rate, tel.decide_ok ? "true" : "false",
-           vres ? "true" : "false", tel.vision_last_ms, vram);
+           vres ? "true" : "false", tel.vision_last_ms, vram,
+           tel.cowrie_enabled ? "true" : "false", tel.cowrie_shani ? "true" : "false");
+    json_quote(o, tel.cowrie_state_dir);
+    sb_fmt(o, ",\"cowrie_sp_hits\":%ld,\"cowrie_sp_saves\":%ld}",
+           tel.cowrie_sp_hits, tel.cowrie_sp_saves);
     pthread_mutex_unlock(&tel_lock);
 }
 
@@ -2400,7 +2439,7 @@ static void route(Conn *c, const char *body) {
         return;
     }
     int is_health = !strcmp(p, "/health") || !strcmp(p, "/v1/health");
-    int is_telem = !strcmp(p, "/v1/telemetry") || !strcmp(p, "/telemetry");
+    int is_telem = !strcmp(p, "/v1/telemetry") || !strcmp(p, "/telemetry") || !strcmp(p, "/v1/status") || !strcmp(p, "/status");
     if (api_key && !is_health && !c->authed)
         return err_reply(c, 401, "authentication_error", "Invalid API Key");
     if (is_health) {
@@ -2852,6 +2891,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--whisper-model")) whisper_model = argv[++i];
         else if (!strcmp(a, "--whisper-port")) whisper_port = atoi(argv[++i]);
         else if (!strcmp(a, "--hear-model")) hear_model_override = argv[++i];
+        else if (!strcmp(a, "--cowrie-state-dir")) setenv("LLB_COWRIE_STATE_DIR", argv[++i], 1);
+        else if (!strcmp(a, "--cowrie-lib")) setenv("COWRIE_LIB", argv[++i], 1);
 #ifdef LLB_HAS_SPEAK_ROUTE
         else if (!strcmp(a, "--speak-cmd")) speak_cmd = argv[++i];
         else if (!strcmp(a, "--speak-timeout")) speak_timeout_ms = atoi(argv[++i]);
@@ -2935,6 +2976,19 @@ int main(int argc, char **argv) {
     if (kvt && *kvt) snprintf(tel.kv_dtype, sizeof tel.kv_dtype, "%s", kvt);
     else if (getenv("LLB_KV_Q8") && atoi(getenv("LLB_KV_Q8")) == 1) snprintf(tel.kv_dtype, sizeof tel.kv_dtype, "q8_0");
     else if (getenv("LLB_KV_F16") && atoi(getenv("LLB_KV_F16")) == 1) snprintf(tel.kv_dtype, sizeof tel.kv_dtype, "f16");
+
+    const char *pc_env = getenv("LLB_PREFIX_CACHE");
+    if (pc_env && !strcmp(pc_env, "1")) prefix_cache = 1;
+    const char *csd_env = getenv("LLB_COWRIE_STATE_DIR");
+    if (csd_env && *csd_env) {
+        snprintf(tel.cowrie_state_dir, sizeof tel.cowrie_state_dir, "%s", csd_env);
+        if (!pc_env || strcmp(pc_env, "0") != 0) prefix_cache = 1;
+    }
+    const EurekaCowrieApi *cw = eureka_cowrie_get();
+    if (cw && cw->sp_ready) {
+        tel.cowrie_shani = cw->has_shani ? (cw->has_shani() != 0) : 0;
+        if (tel.cowrie_state_dir[0]) tel.cowrie_enabled = 1;
+    }
 
     char **ev = calloc((size_t)ean + 2, sizeof *ev);
     ev[0] = (char *)engine;

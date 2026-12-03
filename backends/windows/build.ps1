@@ -57,6 +57,18 @@ function Record([string] $name, [int] $rc, [string] $what) {
   else { [void]$results.Add(@{ name = $name; ok = $false; text = "${label}: exit $rc" }) }
 }
 
+function Find-CowrieDll {
+  $cands = @()
+  if ($env:COWRIE_LIB) { $cands += $env:COWRIE_LIB }
+  if ($env:COWRIE_DIR) { $cands += (Join-Path $env:COWRIE_DIR 'target\release\cowrie_core.dll') }
+  $cands += (Join-Path $Build 'win\cowrie_core.dll')
+  $cands += (Join-Path $Root '..\cowrie\target\release\cowrie_core.dll')
+  foreach ($c in $cands) { if ($c -and (Test-Path $c)) { return (Resolve-Path $c).Path } }
+  return ''
+}
+$CowrieDll = Find-CowrieDll
+if ($CowrieDll -ne '') { Write-Host "Cowrie v1.3.1 DLL: $CowrieDll" }
+
 # ---- CPU: clang (LLVM for Windows) preferred, else MSVC cl ----------------
 # Everything CPU goes to build\win\cpu (XPLAT-WIN: one output dir per lane, so the CUDA and
 # llb-serve builds never overwrite these). Numerical contract: no FMA contraction, no
@@ -201,6 +213,7 @@ if ($Cc -ne 'clang') {
     if (Test-Path $LlbServe) { Copy-Item $LlbServe (Join-Path $stage 'llb-serve.exe') -Force }
     else { Write-Host "-LlbServe ${LlbServe}: no such file" }
   }
+  if ($CowrieDll -ne '') { Copy-Item $CowrieDll (Join-Path $stage 'cowrie_core.dll') -Force }
   $have = @(Get-ChildItem $stage -Filter '*.exe' | ForEach-Object { $_.Name })
   $lack = @(@('llb-serve.exe', 'engine_cpu.exe', 'gguf2pack.exe', 'llb-tok.exe') | Where-Object { $have -notcontains $_ })
   if ($lack.Count -gt 0) { Write-Host ("contract dir ${stage}: missing " + ($lack -join ', ')) }
@@ -491,6 +504,7 @@ if ($NoCuda) {
       if (Test-Path $p) { Copy-Item $p (Join-Path $CudaOut $n) -Force; Copy-Item $p (Join-Path $stage $n) -Force }
     }
     if ($LlbServe -ne '' -and (Test-Path $LlbServe)) { Copy-Item $LlbServe (Join-Path $stage 'llb-serve.exe') -Force }
+    if ($CowrieDll -ne '') { Copy-Item $CowrieDll (Join-Path $stage 'cowrie_core.dll') -Force }
     $have = @(Get-ChildItem $stage -Filter '*.exe' | ForEach-Object { $_.Name })
     $lack = @(@('llb-serve.exe', 'engine_gpu.exe', 'gguf2pack.exe', 'llb-tok.exe') | Where-Object { $have -notcontains $_ })
     if ($lack.Count -gt 0) { Write-Host ("contract dir ${stage}: missing " + ($lack -join ', ')) }
@@ -613,6 +627,7 @@ if ($NoVulkan) {
       if (Test-Path $p) { Copy-Item $p (Join-Path $vkStage $n) -Force }
     }
     if ($LlbServe -ne '' -and (Test-Path $LlbServe)) { Copy-Item $LlbServe (Join-Path $vkStage 'llb-serve.exe') -Force }
+    if ($CowrieDll -ne '') { Copy-Item $CowrieDll (Join-Path $vkStage 'cowrie_core.dll') -Force }
   }
 }
 

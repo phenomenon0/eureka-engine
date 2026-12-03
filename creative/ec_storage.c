@@ -1,6 +1,7 @@
 // ec_storage.c — Multi-Drive & Network-Drive Creative Model Vault Manager
 #define _POSIX_C_SOURCE 200809L
 #include "ec_storage.h"
+#include "ec_json.h"
 #include <ctype.h>
 #include <dirent.h>
 #include <stdio.h>
@@ -92,8 +93,11 @@ static void save_roots(const ec_storage_vault_t *v) {
   if (!fp) return;
   fprintf(fp, "[\n");
   for (int i = 0; i < v->n_roots; i++) {
+    char ep[1024], el[128];
+    ec_json_esc(v->roots[i].path, ep, sizeof ep);
+    ec_json_esc(v->roots[i].label, el, sizeof el);
     fprintf(fp, "  {\"path\":\"%s\",\"label\":\"%s\"}%s\n",
-            v->roots[i].path, v->roots[i].label, (i + 1 < v->n_roots) ? "," : "");
+            ep, el, (i + 1 < v->n_roots) ? "," : "");
   }
   fprintf(fp, "]\n");
   fclose(fp);
@@ -108,27 +112,25 @@ static void load_saved_roots(ec_storage_vault_t *v) {
   fclose(fp);
   buf[nr] = '\0';
   const char *p = buf;
-  while ((p = strstr(p, "\"path\"")) != NULL) {
-    p = strchr(p, ':'); if (!p) break;
-    while (*p && *p != '"') p++;
-    if (!*p) break;
-    p++;
-    char path[512] = {0}, label[64] = "Custom Drive";
-    size_t i = 0;
-    while (*p && *p != '"' && i + 1 < sizeof path) path[i++] = *p++;
-    const char *lp = strstr(p, "\"label\"");
-    if (lp && lp < p + 128) {
-      lp = strchr(lp, ':');
-      if (lp) {
-        while (*lp && *lp != '"') lp++;
-        if (*lp == '"') {
-          lp++;
-          size_t j = 0;
-          while (*lp && *lp != '"' && j + 1 < sizeof label) label[j++] = *lp++;
-          label[j] = '\0';
-        }
-      }
-    }
+  const char *end = buf + nr;
+  ec_json_skip_ws(&p, end);
+  if (p >= end || *p != '[') return;
+  p++;
+  while (p < end && *p != ']') {
+    ec_json_skip_ws(&p, end);
+    if (p >= end || *p == ']') break;
+    if (*p == ',') { p++; continue; }
+    const char *os = p;
+    if (ec_json_skip_val(&p, end, 0) != 0) break;
+    if (*os != '{') continue;
+    char obj[1024];
+    size_t olen = (size_t)(p - os);
+    if (olen >= sizeof obj) olen = sizeof obj - 1;
+    memcpy(obj, os, olen);
+    obj[olen] = '\0';
+    char path[512] = {0}, label[64] = {0};
+    ec_json_get_str(obj, "path", path, sizeof path, "");
+    ec_json_get_str(obj, "label", label, sizeof label, "Custom Drive");
     if (path[0]) ec_storage_add_root(v, path, label, 0);
   }
 }
@@ -228,37 +230,53 @@ static void scan_dir_rec(ec_storage_vault_t *v, const ec_storage_root_t *root, c
   closedir(d);
 }
 
+static void try_add_dir_root(ec_storage_vault_t *v, const char *path, const char *label) {
+  if (!path || !path[0]) return;
+  struct stat st;
+  if (stat(path, &st) == 0 && S_ISDIR(st.st_mode)) {
+    ec_storage_add_root(v, path, label, 0);
+  }
+}
+
 void ec_storage_init(ec_storage_vault_t *v, const char *primary_models_dir, const char *config_path) {
   memset(v, 0, sizeof *v);
   if (config_path && config_path[0]) snprintf(v->config_path, sizeof v->config_path, "%s", config_path);
   if (primary_models_dir && primary_models_dir[0]) {
     ec_storage_add_root(v, primary_models_dir, "Primary Local Vault", 0);
   }
-  // Always auto-discover Eureka's default user creative models directory (~/.local/share/models/creative)
-  const char *home = getenv("HOME");
+  const char *env_models = getenv("EUREKA_CREATIVE_MODELS");
+  if (env_models && env_models[0]) {
+    try_add_dir_root(v, env_models, "Eureka Models (Env)");
+  }
+  // Standard XDG data/cache & user home creative model vaults (zero developer-specific paths!)
+  const char *xdg_data  = getenv("XDG_DATA_HOME");
+  const char *xdg_cache = getenv("XDG_CACHE_HOME");
+  const char *home      = getenv("HOME");
+  char cand[512];
+  if (xdg_data && xdg_data[0]) {
+    snprintf(cand, sizeof cand, "%s/eureka/models/creative", xdg_data);
+    try_add_dir_root(v, cand, "Eureka Creative Vault (XDG Data)");
+    snprintf(cand, sizeof cand, "%s/models/creative", xdg_data);
+    try_add_dir_root(v, cand, "Creative Models (XDG Data)");
+  }
   if (home && home[0]) {
-    char def_vault[512];
-    snprintf(def_vault, sizeof def_vault, "%s/.local/share/models/creative", home);
-    struct stat st_h;
-    if (stat(def_vault, &st_h) == 0 && S_ISDIR(st_h.st_mode)) {
-      ec_storage_add_root(v, def_vault, "Eureka Creative Vault (NVMe)", 0);
-    }
+    snprintf(cand, sizeof cand, "%s/.local/share/models/creative", home);
+    try_add_dir_root(v, cand, "Eureka Creative Vault");
+    snprintf(cand, sizeof cand, "%s/.local/share/eureka/models/creative", home);
+    try_add_dir_root(v, cand, "Eureka Creative Vault");
+#ifdef __APPLE__
+    snprintf(cand, sizeof cand, "%s/Library/Application Support/Eureka/models/creative", home);
+    try_add_dir_root(v, cand, "Eureka Creative Vault (macOS)");
+#endif
   }
-  // Auto-discover existing secondary / ComfyUI / external storage vaults if present
-  const char *auto_roots[][2] = {
-    { "/mnt/storage/creative-models", "Storage HDD (Frontier Models)" },
-    { "/mnt/storage/ai-models/comfyui/models", "Storage HDD (ComfyUI)" },
-    { "/mnt/storage/pc-archive/comfyui-models", "Storage HDD (Archive)" },
-    { "/mnt/storage/maestro-ckpts", "Storage HDD (Maestro)" },
-    { "/mnt/external", "External / Network Mount" },
-  };
-  for (size_t i = 0; i < sizeof auto_roots / sizeof auto_roots[0]; i++) {
-    struct stat st;
-    if (stat(auto_roots[i][0], &st) == 0 && S_ISDIR(st.st_mode)) {
-      ec_storage_add_root(v, auto_roots[i][0], auto_roots[i][1], 0);
-    }
+  if (xdg_cache && xdg_cache[0]) {
+    snprintf(cand, sizeof cand, "%s/eureka/models", xdg_cache);
+    try_add_dir_root(v, cand, "Eureka Models Cache (XDG)");
+  } else if (home && home[0]) {
+    snprintf(cand, sizeof cand, "%s/.cache/eureka/models", home);
+    try_add_dir_root(v, cand, "Eureka Models Cache");
   }
-  // Also allow EC_STORAGE_ROOTS env var (colon-separated paths, e.g. NFS/SMB mounts)
+  // Optional user-configured secondary / network drives via EC_STORAGE_ROOTS (colon-separated)
   const char *env_roots = getenv("EC_STORAGE_ROOTS");
   if (env_roots && env_roots[0]) {
     char tmp[1024];

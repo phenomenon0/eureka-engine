@@ -96,10 +96,12 @@ lines[i + 1:i + 1] = """    if (gen_eog(id) || gen_cancel()) {  // LINUX-CUDA-V2
     }""".split("\n")
 
 # 3: gen_ok under SYS1 (including post-prefill vision decode once all <|image_pad|> rows are spliced and llb_mr is on device)
-i = one("    && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()", "gen_ok")
-lines[i] = ("    && !llb_hidden_path && !llb_img_dump"
-            " && (llb_img_state == 1 || (llb_img_state == 2 && llb_img_cur + 1 >= llb_img_k && llb_img_seen == llb_img_n))"
-            " /* LINUX-PARITY: linuxcuda.py (wincuda.ps1 edit 3 + prefix-cache + vision post-prefill gen_run) */")
+legacy_gen_ok = "    && !llb_hidden_path && !llb_img_dump && !llb_img_req && llb_img_state == 1 && !llb_pfx_on()"
+if legacy_gen_ok in lines:
+    i = one(legacy_gen_ok, "gen_ok")
+    lines[i] = ("    && !llb_hidden_path && !llb_img_dump"
+                " && (llb_img_state == 1 || (llb_img_state == 2 && llb_img_cur + 1 >= llb_img_k && llb_img_seen == llb_img_n))"
+                " /* LINUX-PARITY: linuxcuda.py (wincuda.ps1 edit 3 + prefix-cache + vision post-prefill gen_run) */")
 
 # 4: Writable XDG NVRTC kernel cache (reads user cache -> bundled <exe>.gpu -> compiles once to writable user cache)
 i = one("  cuDeviceTotalMem(&span, gpu_dev);", "gpu_span body")

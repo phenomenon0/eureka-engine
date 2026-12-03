@@ -4,6 +4,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ec_flow.h"
 #include "ec_cowrie.h"
+#include "ec_json.h"
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -20,20 +21,6 @@ static void flow_err(char *err, size_t cap, const char *msg) {
   if (err && cap > 0) snprintf(err, cap, "%s", msg);
 }
 
-// 64-bit FNV-1a content-addressing hash
-static uint64_t fnv1a_init(void) { return 14695981039346656037ULL; }
-static uint64_t fnv1a_mix(uint64_t h, const void *data, size_t len) {
-  const uint8_t *p = (const uint8_t *)data;
-  for (size_t i = 0; i < len; i++) {
-    h ^= (uint64_t)p[i];
-    h *= 1099511628211ULL;
-  }
-  return h;
-}
-static uint64_t fnv1a_str(uint64_t h, const char *s) {
-  return fnv1a_mix(h, s, strlen(s) + 1);
-}
-
 void ec_flow_init(ec_flow_graph_t *g) {
   memset(g, 0, sizeof *g);
 }
@@ -47,183 +34,104 @@ void ec_flow_free(ec_flow_graph_t *g) {
   memset(g, 0, sizeof *g);
 }
 
-// Minimal hardened JSON cursor for ComfyUI prompt format
-typedef struct {
-  const char *p;
-  const char *end;
-} fj_t;
-
-static void fj_ws(fj_t *c) {
-  while (c->p < c->end && (*c->p == ' ' || *c->p == '\t' || *c->p == '\n' || *c->p == '\r')) c->p++;
-}
-
-static int fj_str(fj_t *c, char *out, size_t cap) {
-  fj_ws(c);
-  if (c->p >= c->end || *c->p != '"') return -1;
-  c->p++;
-  size_t n = 0;
-  while (c->p < c->end && *c->p != '"') {
-    char ch = *c->p++;
-    if (ch == '\\') {
-      if (c->p >= c->end) return -1;
-      ch = *c->p++;
-    }
-    if (out && n + 1 < cap) out[n++] = ch;
-  }
-  if (c->p >= c->end || *c->p != '"') return -1;
-  c->p++;
-  if (out && cap > 0) out[n] = '\0';
-  return 0;
-}
-
-static int fj_num(fj_t *c, double *out) {
-  fj_ws(c);
-  if (c->p >= c->end) return -1;
-  char *ep = NULL;
-  double v = strtod(c->p, &ep);
-  if (ep == c->p || ep > c->end) return -1;
-  c->p = ep;
-  *out = v;
-  return 0;
-}
-
-static int fj_skip(fj_t *c, int depth) {
-  if (depth > 16) return -1;
-  fj_ws(c);
-  if (c->p >= c->end) return -1;
-  if (*c->p == '"') return fj_str(c, NULL, 0);
-  if (*c->p == '{') {
-    c->p++;
-    fj_ws(c);
-    if (c->p < c->end && *c->p == '}') { c->p++; return 0; }
-    while (c->p < c->end) {
-      if (fj_str(c, NULL, 0)) return -1;
-      fj_ws(c);
-      if (c->p >= c->end || *c->p != ':') return -1;
-      c->p++;
-      if (fj_skip(c, depth + 1)) return -1;
-      fj_ws(c);
-      if (c->p < c->end && *c->p == ',') { c->p++; continue; }
-      if (c->p < c->end && *c->p == '}') { c->p++; return 0; }
-      return -1;
-    }
-    return -1;
-  }
-  if (*c->p == '[') {
-    c->p++;
-    fj_ws(c);
-    if (c->p < c->end && *c->p == ']') { c->p++; return 0; }
-    while (c->p < c->end) {
-      if (fj_skip(c, depth + 1)) return -1;
-      fj_ws(c);
-      if (c->p < c->end && *c->p == ',') { c->p++; continue; }
-      if (c->p < c->end && *c->p == ']') { c->p++; return 0; }
-      return -1;
-    }
-    return -1;
-  }
-  while (c->p < c->end && *c->p != ',' && *c->p != '}' && *c->p != ']' && *c->p != ' ' && *c->p != '\n' && *c->p != '\r' && *c->p != '\t')
-    c->p++;
-  return 0;
-}
-
 int ec_flow_parse_comfy_json(ec_flow_graph_t *g, const char *json, char *err, size_t err_cap) {
   // Preserve existing cache across graph reloads so edits hit cache cleanly!
   g->n_nodes = 0;
   g->compiled = 0;
-  fj_t c = { json, json + strlen(json) };
-  fj_ws(&c);
-  if (c.p >= c.end || *c.p != '{') { flow_err(err, err_cap, "flow: root must be JSON object"); return -1; }
-  c.p++;
-  fj_ws(&c);
-  if (c.p < c.end && *c.p == '}') return 0;
+  const char *p = json;
+  const char *end = json + strlen(json);
+  ec_json_skip_ws(&p, end);
+  if (p >= end || *p != '{') { flow_err(err, err_cap, "flow: root must be JSON object"); return -1; }
+  p++;
+  ec_json_skip_ws(&p, end);
+  if (p < end && *p == '}') return 0;
 
-  while (c.p < c.end) {
+  while (p < end) {
     if (g->n_nodes >= EC_FLOW_MAX_NODES) { flow_err(err, err_cap, "flow: max nodes exceeded"); return -1; }
     ec_flow_node_t *nd = &g->nodes[g->n_nodes];
     memset(nd, 0, sizeof *nd);
-    if (fj_str(&c, nd->id, sizeof nd->id)) { flow_err(err, err_cap, "flow: bad node id"); return -1; }
-    fj_ws(&c);
-    if (c.p >= c.end || *c.p != ':') { flow_err(err, err_cap, "flow: expected :"); return -1; }
-    c.p++;
-    fj_ws(&c);
-    if (c.p >= c.end || *c.p != '{') { flow_err(err, err_cap, "flow: expected node obj"); return -1; }
-    c.p++;
-    fj_ws(&c);
-    while (c.p < c.end && *c.p != '}') {
+    if (ec_json_read_str(&p, end, nd->id, sizeof nd->id)) { flow_err(err, err_cap, "flow: bad node id"); return -1; }
+    ec_json_skip_ws(&p, end);
+    if (p >= end || *p != ':') { flow_err(err, err_cap, "flow: expected :"); return -1; }
+    p++;
+    ec_json_skip_ws(&p, end);
+    if (p >= end || *p != '{') { flow_err(err, err_cap, "flow: expected node obj"); return -1; }
+    p++;
+    ec_json_skip_ws(&p, end);
+    while (p < end && *p != '}') {
       char fk[48];
-      if (fj_str(&c, fk, sizeof fk)) { flow_err(err, err_cap, "flow: bad node field"); return -1; }
-      fj_ws(&c);
-      if (c.p >= c.end || *c.p != ':') { flow_err(err, err_cap, "flow: field :"); return -1; }
-      c.p++;
+      if (ec_json_read_str(&p, end, fk, sizeof fk)) { flow_err(err, err_cap, "flow: bad node field"); return -1; }
+      ec_json_skip_ws(&p, end);
+      if (p >= end || *p != ':') { flow_err(err, err_cap, "flow: field :"); return -1; }
+      p++;
       if (!strcmp(fk, "class_type")) {
-        if (fj_str(&c, nd->class_type, sizeof nd->class_type)) { flow_err(err, err_cap, "flow: bad class_type"); return -1; }
+        if (ec_json_read_str(&p, end, nd->class_type, sizeof nd->class_type)) { flow_err(err, err_cap, "flow: bad class_type"); return -1; }
       } else if (!strcmp(fk, "inputs")) {
-        fj_ws(&c);
-        if (c.p >= c.end || *c.p != '{') { flow_err(err, err_cap, "flow: inputs must be obj"); return -1; }
-        c.p++;
-        fj_ws(&c);
-        while (c.p < c.end && *c.p != '}') {
+        ec_json_skip_ws(&p, end);
+        if (p >= end || *p != '{') { flow_err(err, err_cap, "flow: inputs must be obj"); return -1; }
+        p++;
+        ec_json_skip_ws(&p, end);
+        while (p < end && *p != '}') {
           if (nd->n_inputs >= EC_FLOW_MAX_INPUTS) { flow_err(err, err_cap, "flow: max inputs"); return -1; }
           ec_flow_input_t *in = &nd->inputs[nd->n_inputs];
           memset(in, 0, sizeof *in);
           in->link_node_idx = -1;
-          if (fj_str(&c, in->key, sizeof in->key)) { flow_err(err, err_cap, "flow: bad input key"); return -1; }
-          fj_ws(&c);
-          if (c.p >= c.end || *c.p != ':') { flow_err(err, err_cap, "flow: input :"); return -1; }
-          c.p++;
-          fj_ws(&c);
-          if (c.p >= c.end) { flow_err(err, err_cap, "flow: EOF in input"); return -1; }
-          if (*c.p == '[') {
+          if (ec_json_read_str(&p, end, in->key, sizeof in->key)) { flow_err(err, err_cap, "flow: bad input key"); return -1; }
+          ec_json_skip_ws(&p, end);
+          if (p >= end || *p != ':') { flow_err(err, err_cap, "flow: input :"); return -1; }
+          p++;
+          ec_json_skip_ws(&p, end);
+          if (p >= end) { flow_err(err, err_cap, "flow: EOF in input"); return -1; }
+          if (*p == '[') {
             // ComfyUI link format: ["src_node_id", output_slot_int]
-            c.p++;
-            if (fj_str(&c, in->str_val, sizeof in->str_val)) { flow_err(err, err_cap, "flow: link target id"); return -1; }
-            fj_ws(&c);
-            if (c.p >= c.end || *c.p != ',') { flow_err(err, err_cap, "flow: link comma"); return -1; }
-            c.p++;
+            p++;
+            if (ec_json_read_str(&p, end, in->str_val, sizeof in->str_val)) { flow_err(err, err_cap, "flow: link target id"); return -1; }
+            ec_json_skip_ws(&p, end);
+            if (p >= end || *p != ',') { flow_err(err, err_cap, "flow: link comma"); return -1; }
+            p++;
             double slot = 0;
-            if (fj_num(&c, &slot)) { flow_err(err, err_cap, "flow: link slot"); return -1; }
-            fj_ws(&c);
-            if (c.p >= c.end || *c.p != ']') { flow_err(err, err_cap, "flow: link ]"); return -1; }
-            c.p++;
+            if (ec_json_read_num(&p, end, &slot)) { flow_err(err, err_cap, "flow: link slot"); return -1; }
+            ec_json_skip_ws(&p, end);
+            if (p >= end || *p != ']') { flow_err(err, err_cap, "flow: link ]"); return -1; }
+            p++;
             in->kind = EC_VAL_LINK;
             in->link_slot = (int32_t)slot;
-          } else if (*c.p == '"') {
-            if (fj_str(&c, in->str_val, sizeof in->str_val)) { flow_err(err, err_cap, "flow: input str"); return -1; }
+          } else if (*p == '"') {
+            if (ec_json_read_str(&p, end, in->str_val, sizeof in->str_val)) { flow_err(err, err_cap, "flow: input str"); return -1; }
             in->kind = EC_VAL_STRING;
-          } else if (*c.p == 't' || *c.p == 'f') {
-            int bv = (*c.p == 't') ? 1 : 0;
-            if (fj_skip(&c, 0)) return -1;
+          } else if (*p == 't' || *p == 'f') {
+            int bv = (*p == 't') ? 1 : 0;
+            if (ec_json_skip_val(&p, end, 0)) return -1;
             in->kind = EC_VAL_NUMBER;
             in->num_val = (double)bv;
-          } else if (*c.p == 'n') {
-            if (fj_skip(&c, 0)) return -1;
+          } else if (*p == 'n') {
+            if (ec_json_skip_val(&p, end, 0)) return -1;
             in->kind = EC_VAL_NONE;
           } else {
-            if (fj_num(&c, &in->num_val)) { flow_err(err, err_cap, "flow: input num"); return -1; }
+            if (ec_json_read_num(&p, end, &in->num_val)) { flow_err(err, err_cap, "flow: input num"); return -1; }
             in->kind = EC_VAL_NUMBER;
           }
           nd->n_inputs++;
-          fj_ws(&c);
-          if (c.p < c.end && *c.p == ',') { c.p++; fj_ws(&c); continue; }
+          ec_json_skip_ws(&p, end);
+          if (p < end && *p == ',') { p++; ec_json_skip_ws(&p, end); continue; }
           break;
         }
-        if (c.p >= c.end || *c.p != '}') { flow_err(err, err_cap, "flow: inputs }"); return -1; }
-        c.p++;
+        if (p >= end || *p != '}') { flow_err(err, err_cap, "flow: inputs }"); return -1; }
+        p++;
       } else {
-        if (fj_skip(&c, 0)) { flow_err(err, err_cap, "flow: skip unknown field"); return -1; }
+        if (ec_json_skip_val(&p, end, 0)) { flow_err(err, err_cap, "flow: skip unknown field"); return -1; }
       }
-      fj_ws(&c);
-      if (c.p < c.end && *c.p == ',') { c.p++; fj_ws(&c); continue; }
+      ec_json_skip_ws(&p, end);
+      if (p < end && *p == ',') { p++; ec_json_skip_ws(&p, end); continue; }
       break;
     }
-    if (c.p >= c.end || *c.p != '}') { flow_err(err, err_cap, "flow: node }"); return -1; }
-    c.p++;
+    if (p >= end || *p != '}') { flow_err(err, err_cap, "flow: node }"); return -1; }
+    p++;
     if (nd->class_type[0] == '\0') { flow_err(err, err_cap, "flow: missing class_type"); return -1; }
     g->n_nodes++;
-    fj_ws(&c);
-    if (c.p < c.end && *c.p == ',') { c.p++; fj_ws(&c); continue; }
-    if (c.p < c.end && *c.p == '}') { c.p++; break; }
+    ec_json_skip_ws(&p, end);
+    if (p < end && *p == ',') { p++; ec_json_skip_ws(&p, end); continue; }
+    if (p < end && *p == '}') { p++; break; }
     flow_err(err, err_cap, "flow: root syntax");
     return -1;
   }
@@ -328,18 +236,10 @@ int ec_flow_compile(ec_flow_graph_t *g, char *err, size_t err_cap) {
 
     char canon[8192];
     size_t cpos = (size_t)snprintf(canon, sizeof canon, "v7|%s|", nd->class_type);
-    uint64_t h = fnv1a_init();
-    h = fnv1a_str(h, nd->class_type);
     for (int32_t oi = 0; oi < nd->n_inputs; oi++) {
       const ec_flow_input_t *in = &nd->inputs[ord[oi]];
-      h = fnv1a_str(h, in->key);
-      uint8_t kbyte = (uint8_t)in->kind;
-      h = fnv1a_mix(h, &kbyte, 1);
       if (in->kind == EC_VAL_LINK) {
         const ec_flow_node_t *up = &g->nodes[in->link_node_idx];
-        uint64_t up_h = up->merkle_hash;
-        h = fnv1a_mix(h, &up_h, sizeof up_h);
-        h = fnv1a_mix(h, &in->link_slot, sizeof in->link_slot);
         if (cpos + 160 < sizeof canon) {
           cpos += (size_t)snprintf(canon + cpos, sizeof canon - cpos, "%s=L:%s:%d;",
                                    in->key, up->merkle_cid, in->link_slot);
@@ -349,7 +249,6 @@ int ec_flow_compile(ec_flow_graph_t *g, char *err, size_t err_cap) {
           g->nodes[in->link_node_idx].last_consumer = step;
         }
       } else if (in->kind == EC_VAL_STRING) {
-        h = fnv1a_str(h, in->str_val);
         if (cpos + 128 < sizeof canon) {
           cpos += (size_t)snprintf(canon + cpos, sizeof canon - cpos, "%s=S:%.*s;",
                                    in->key, (int)(sizeof canon - cpos - 96), in->str_val);
@@ -357,23 +256,17 @@ int ec_flow_compile(ec_flow_graph_t *g, char *err, size_t err_cap) {
       } else if (in->kind == EC_VAL_NUMBER) {
         // Canonicalize -0.0 -> +0.0 per Cowrie float rules
         double v = (in->num_val == 0.0) ? 0.0 : in->num_val;
-        h = fnv1a_mix(h, &v, sizeof v);
         if (cpos + 96 < sizeof canon) {
           cpos += (size_t)snprintf(canon + cpos, sizeof canon - cpos, "%s=N:%.12g;", in->key, v);
         }
       }
     }
     ec_cowrie_sha256_hex(canon, cpos, nd->merkle_cid);
-    if (ec_cowrie_available()) {
-      // Mix high + low 64 bits of SHA-256 for 64-bit fast slot lookup
-      char hi16[17];
-      memcpy(hi16, nd->merkle_cid, 16); hi16[16] = '\0';
-      char lo16[17];
-      memcpy(lo16, nd->merkle_cid + 16, 16); lo16[16] = '\0';
-      nd->merkle_hash = (uint64_t)strtoull(hi16, NULL, 16) ^ ((uint64_t)strtoull(lo16, NULL, 16) * 0x9E3779B97F4A7C15ULL);
-    } else {
-      nd->merkle_hash = h;
-    }
+    // Mix high + low 64 bits of real SHA-256 (always FIPS 180-4!) for 64-bit fast slot lookup
+    char hi16[17], lo16[17];
+    memcpy(hi16, nd->merkle_cid, 16); hi16[16] = '\0';
+    memcpy(lo16, nd->merkle_cid + 16, 16); lo16[16] = '\0';
+    nd->merkle_hash = (uint64_t)strtoull(hi16, NULL, 16) ^ ((uint64_t)strtoull(lo16, NULL, 16) * 0x9E3779B97F4A7C15ULL);
   }
 
   g->compiled = 1;

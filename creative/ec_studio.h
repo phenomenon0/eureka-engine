@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include "ec_cowrie.h"
 #include "ec_types.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -260,12 +261,12 @@ int ec_studio_import_comfy_ex(
     ec_studio_t *st, const uint8_t *payload, size_t payload_len, int is_png, int execute_now,
     const char *source_tag, char *out_json, size_t out_cap);
 
-// 10. Tessera / Cowrie v2 Director LLM Lenses (R0/R1/R2) & Trust Membrane Gate
+// 10. Cowrie v1.3.1 Director LLM Lenses (R0/R1/R2/R3/R2-Compact) & Fail-Closed Trust Gate
 int ec_studio_cowrie_lens_json(
     ec_studio_t *st, const char *target, int tier, char *out_json, size_t out_cap);
 int ec_studio_cowrie_trust_gate_json(
     ec_studio_t *st, const char *action, const char *const *arg_ids, int n_args,
-    int owner_override, char *out_json, size_t out_cap);
+    const ec_cowrie_gate_auth_t *auth, char *out_json, size_t out_cap);
 int ec_studio_cowrie_trust_triage_json(ec_studio_t *st, char *out_json, size_t out_cap);
 
 #ifdef __cplusplus
