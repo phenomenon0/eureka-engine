@@ -1,0 +1,164 @@
+{
+  "schema_version": "1.0",
+  "system": {
+    "hostname": "HUD910586",
+    "platform": "macOS-26.7.3-arm64-arm-64bit",
+    "machine": "arm64",
+    "timestamp_utc": "2026-12-04T03:53:34.425792+00:00",
+    "ProductName": "macOS",
+    "ProductVersion": "26.7.3",
+    "BuildVersion": "25G342",
+    "cpu_brand": "Apple M5 Pro",
+    "cpu_cores": 18,
+    "memory_bytes": 51539607552,
+    "memory_gib": 48.0
+  },
+  "llama_cpp": {
+    "bin_dir": "/Users/omen/tools/llama.cpp-upstream/build/bin",
+    "binaries": {
+      "llama-cli": true,
+      "llama-bench": true,
+      "llama-server": true,
+      "llama-speculative": true
+    },
+    "version": "version: 1.1.0-dev (build 500, commit 59b7165)\nbuilt with AppleClang 21.0.0.21000401 for Darwin arm64",
+    "metal_device_init": [
+      "MTL0: Apple M5 Pro (38338 MiB, 38337 MiB free)",
+      "ggml_metal_device_init: testing tensor API for f16 support",
+      "ggml_metal_device_init: testing tensor API for bfloat support",
+      "ggml_metal_device_init: GPU name:   MTL0 (Apple M5 Pro)",
+      "ggml_metal_device_init: GPU family: MTLGPUFamilyApple10  (1010)",
+      "ggml_metal_device_init: GPU family: MTLGPUFamilyMetal4  (5002)",
+      "ggml_metal_device_init: simdgroup reduction   = true",
+      "ggml_metal_device_init: simdgroup matrix mul. = true",
+      "ggml_metal_device_init: has unified memory    = true",
+      "ggml_metal_device_init: has bfloat            = true",
+      "ggml_metal_device_init: has tensor            = true",
+      "ggml_metal_device_init: use residency sets    = true",
+      "ggml_metal_device_init: use shared buffers    = true",
+      "ggml_metal_device_init: recommendedMaxWorkingSetSize  = 40200.90 MB"
+    ],
+    "metal4_detected": true,
+    "has_tensor_api": true,
+    "gpu_name": "MTL0 (Apple M5 Pro)"
+  },
+  "mlx": {
+    "python": "/Users/omen/tools/mlx-bench-venv/bin/python",
+    "available": true,
+    "mlx_version": "0.32.5",
+    "mlx_lm_version": "0.32.3.dev26+g3c5fda5c2",
+    "mlx_vlm_version": "0.8.2",
+    "device_info": {
+      "device_name": "Apple M5 Pro",
+      "max_recommended_working_set_size": 40200896512,
+      "memory_size": 51539607552,
+      "architecture": "applegpu_g17s",
+      "max_buffer_length": 30150672384,
+      "resource_limit": 499000
+    },
+    "metal_is_available": true,
+    "nax_available": true,
+    "mlx_lm_qwen_models": [
+      "prism_hadamard_qwen35",
+      "qwen",
+      "qwen2",
+      "qwen2_moe",
+      "qwen2_vl",
+      "qwen3",
+      "qwen3_5",
+      "qwen3_moe",
+      "qwen3_next",
+      "qwen3_vl",
+      "qwen4_exp"
+    ],
+    "mlx_vlm_qwen_models": [
+      "colqwen2_5",
+      "prism_hadamard_qwen35",
+      "qwen",
+      "qwen2",
+      "qwen2_5_vl",
+      "qwen2_moe",
+      "qwen2_vl",
+      "qwen3",
+      "qwen3_5",
+      "qwen3_5_moe",
+      "qwen3_5_moe_text",
+      "qwen3_5_text",
+      "qwen3_embedding",
+      "qwen3_moe",
+      "qwen3_next",
+      "qwen3_omni_moe",
+      "qwen3_vl",
+      "qwen3_vl_embedding",
+      "qwen3_vl_moe",
+      "qwen4",
+      "qwen4_exp",
+      "qwen4_moe",
+      "qwen4_moe_text",
+      "qwen4_text",
+      "qwen_audio_jev",
+      "qwen_image"
+    ]
+  },
+  "weights": {
+    "gguf": {
+      "path": "/Users/omen/models/qwen4-35b-a3b/gguf/Qwen4-35B-A3B-Q4_K_M.gguf",
+      "exists": true,
+      "size_gib": 33.535
+    },
+    "mtp_gguf": {
+      "path": "/Users/omen/models/qwen4-35b-a3b/gguf/mtp-Qwen4-35B-A3B-Q4_K_M.gguf",
+      "exists": true,
+      "size_gib": 1.2
+    },
+    "mlx_4bit": {
+      "path": "/Users/omen/models/qwen4-35b-a3b/mlx-4bit",
+      "exists": true,
+      "config_exists": true,
+      "model_type": "qwen4_moe",
+      "safetensors_count": 7,
+      "total_size_gib": 29.115
+    }
+  },
+  "protocol": {
+    "pp_lengths": [
+      512,
+      2048
+    ],
+    "tg_lengths": [
+      128,
+      256
+    ],
+    "runs": 3,
+    "warmup": 1,
+    "seed": 42,
+    "temp": 0.0,
+    "ctx_size": 4096,
+    "mtp_draft_max": 3,
+    "parity_tokens": 128,
+    "top_k_logits": 5,
+    "parity_prompts": [
+      {
+        "id": "factual",
+        "category": "factual",
+        "prompt": "Explain the architectural difference between Apple Silicon unified memory and discrete GPU VRAM in three concise numbered points.\n\n1."
+      },
+      {
+        "id": "code",
+        "category": "code",
+        "prompt": "Write a Python function `def merge_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:` that merges all overlapping half-open intervals [start, end) and returns them sorted by start.\n\n```python\n"
+      },
+      {
+        "id": "math",
+        "category": "math",
+        "prompt": "Solve step by step: A train leaves Station A at 08:00 traveling east at 90 km/h. A second train leaves Station B, 450 km east of Station A, at 09:00 traveling west at 110 km/h. At what exact time and distance from Station A do the two trains meet?\n\nSolution:\n"
+      }
+    ]
+  },
+  "engines": {
+    "mlx": {
+      "error": "MLX worker failed with exit code 1"
+    }
+  },
+  "parity_comparison": {}
+}

@@ -421,10 +421,17 @@ static int gg_skip_val(FILE *f, uint32_t t) {
 }
 static int gg_is_qwen4exp(const char *path) {
     FILE *f = path ? fopen(path, "rb") : NULL;
+    if (!f) return 0;
+    char hdr8[8] = {0};
+    if (fread(hdr8, 1, 8, f) == 8 && memcmp(hdr8, "EM4C", 4) == 0) {
+        fclose(f);
+        return 1; // Eureka Metal 4 native .em4c cartridge (qwen4exp)
+    }
+    fseek(f, 0, SEEK_SET);
     uint32_t magic = 0, ver;
     uint64_t nt, nkv, n;
-    if (!f || gg_rd(f, &magic, 4) || magic != 0x46554747u || gg_rd(f, &ver, 4) || gg_rd(f, &nt, 8) || gg_rd(f, &nkv, 8)) {
-        if (f) fclose(f);
+    if (gg_rd(f, &magic, 4) || magic != 0x46554747u || gg_rd(f, &ver, 4) || gg_rd(f, &nt, 8) || gg_rd(f, &nkv, 8)) {
+        fclose(f);
         return 0;
     }
     int hit = 0;
@@ -3023,7 +3030,22 @@ int main(int argc, char **argv) {
         alias = s ? s + 1 : g;
     }
     char *defargs[] = {"--threads", "16", "--", getenv("SYS1_SIDECAR"), "0", "--steps", "4096"};
+#ifdef __APPLE__
+    char *q4args[]  = {"--serve", "--ctx", "8192"};
+    char q4_metal_path[512];
+    if (qwen4_mode && !strstr(engine, "eureka-qwen4-metal")) {
+        // Auto-resolve native Metal 4 Qwen4 engine beside llb-serve or in build_metal/
+        const char *sl = strrchr(engine, '/');
+        if (sl && (size_t)(sl - engine) + 32 < sizeof q4_metal_path) {
+            snprintf(q4_metal_path, sizeof q4_metal_path, "%.*s/eureka-qwen4-metal", (int)(sl - engine), engine);
+            if (access(q4_metal_path, X_OK) == 0) engine = q4_metal_path;
+        }
+        if (engine != q4_metal_path && access("build_metal/eureka-qwen4-metal", X_OK) == 0)
+            engine = "build_metal/eureka-qwen4-metal";
+    }
+#else
     char *q4args[]  = {"--qwen4", "--ctx", "8192"};
+#endif
     if (!eargs) {
         if (qwen4_mode) { eargs = q4args; ean = 3; }
         else {

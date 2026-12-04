@@ -3,6 +3,11 @@ __pycache__/
 *.pyc
 data/
 build/
+build_metal/
+*.air
+*.metallib
+*.em4c
+bench_metal/m5_probe/probe_m5
 release/llb-*
 release/.publish-*
 .DS_Store

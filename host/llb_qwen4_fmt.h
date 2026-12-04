@@ -983,10 +983,14 @@ static inline int q4_ple_gather_batch(Q4PleTable* ple, const Q4HParams* hp,
           const Q4PleSlot* set = &ple->slots[hs * 4];
           for (int w = 0; w < 4; w++) if (set[w].row_id == rid) { hit = 1; break; }
         }
+#ifdef POSIX_FADV_WILLNEED
         if (!hit) {
           posix_fadvise(ple->fd, (off_t)(ple->base_off + (uint64_t)rid * ple->row_bytes),
                         (off_t)ple->row_bytes, POSIX_FADV_WILLNEED);
         }
+#else
+        (void)hit;
+#endif
       }
       for (int s = n_prev - 1; s > 0; s--) tmp_hist[s] = tmp_hist[s - 1];
       if (n_prev > 0) tmp_hist[0] = tok;
