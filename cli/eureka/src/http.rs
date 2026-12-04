@@ -117,8 +117,9 @@ pub fn write_response(
          Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Access-Control-Allow-Origin: *\r\n\
-         Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n\
+         Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Requested-With\r\n\
          Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n\
+         Access-Control-Allow-Private-Network: true\r\n\
          X-Powered-By: Eureka-Engine\r\n\
          Connection: close\r\n\r\n",
         body.len()
@@ -163,7 +164,8 @@ pub fn write_sse_headers(stream: &mut TcpStream) -> Result<(), String> {
         Content-Type: text/event-stream; charset=utf-8\r\n\
         Cache-Control: no-cache\r\n\
         Access-Control-Allow-Origin: *\r\n\
-        Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version\r\n\
+        Access-Control-Allow-Headers: Content-Type, Authorization, x-api-key, anthropic-version, X-Requested-With\r\n\
+        Access-Control-Allow-Private-Network: true\r\n\
         X-Powered-By: Eureka-Engine\r\n\
         Connection: close\r\n\r\n";
     stream.write_all(header.as_bytes()).map_err(|e| e.to_string())?;

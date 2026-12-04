@@ -7,7 +7,15 @@ const ASR = "onnx-community/whisper-base.en", TTS = "onnx-community/Kokoro-82M-v
 const base = new URL("../", import.meta.url).href;
 // PHONON-WEB: `?tts=phonon` (or localStorage bend.tts="phonon"; `?tts=kokoro` wins over the stored choice) swaps the VOICE only, to
 // Gradium Phonon (phonon-core.js, vendored). Off by default: with no flag every line below behaves exactly as before.
-const PHONON = (() => { try { return (new URLSearchParams(location.search).get("tts") ?? localStorage.getItem("bend.tts")) === "phonon"; } catch { return false; } })();
+let usePhonon = (() => { try { return (new URLSearchParams(location.search).get("tts") ?? localStorage.getItem("bend.tts")) === "phonon"; } catch { return false; } })();
+export const getEngine = () => (usePhonon ? "phonon" : "kokoro");
+export const setEngine = (name) => {
+  usePhonon = name === "phonon";
+  try { localStorage.setItem("bend.tts", usePhonon ? "phonon" : "kokoro"); } catch {}
+  label.voice = usePhonon ? "Phonon 31m-en, in this tab" : "Kokoro af_bella, in this tab";
+  if (globalThis.__bendVoiceCore) globalThis.__bendVoiceCore.engine = getEngine();
+  return getEngine();
+};
 // BOOKS-VOICES: Books casts both engines side by side. A voice id "phonon:<Name>" always goes to Phonon (phonon-core.js,
 // loaded on its first use, whatever `?tts` says); `opts.engine: "kokoro"` (or any other id without the flag) goes to Kokoro.
 // Both can be loaded at once: `kokoro` and `phonon` are separate engines; `tts` stays the chat voice the flag picks.
@@ -25,11 +33,11 @@ async function openEars() {
   const p = await T.pipeline("automatic-speech-recognition", ASR, { device: d, progress_callback: progress.ears, dtype: d === "webgpu" ? { encoder_model: "fp32", decoder_model_merged: "q4" } : { encoder_model: "q8", decoder_model_merged: "q8" } });
   timings.ears_load_ms = Math.round(performance.now() - t0); return p;
 }
-async function openPhonon() { const t0 = performance.now(), P = await import("./phonon-core.js"); await P.open(); timings.phonon_load_ms = Math.round(performance.now() - t0); return P; }
+async function openPhonon() { const t0 = performance.now(), P = await import("./phonon-core.js"); await P.open(progress.phonon ?? progress.voice); timings.phonon_load_ms = Math.round(performance.now() - t0); return P; }
 const getPhonon = () => (phonon ??= openPhonon().catch((e) => { phonon = null; throw e; }));
 const getKokoro = () => (kokoro ??= openKokoro().catch((e) => { kokoro = null; throw e; }));
 async function openVoice() {
-  if (PHONON) { const t0 = performance.now(), P = await getPhonon(); timings.voice_load_ms = Math.round(performance.now() - t0); return P; }
+  if (usePhonon) { const t0 = performance.now(), P = await getPhonon(); timings.voice_load_ms = Math.round(performance.now() - t0); return P; }
   const t0 = performance.now(), t = await getKokoro(); timings.voice_load_ms = Math.round(performance.now() - t0); return t;
 }
 async function openKokoro() {
@@ -45,11 +53,14 @@ async function openKokoro() {
   const t = await K.KokoroTTS.from_pretrained(TTS, { dtype, device: lite ? "wasm" : d, progress_callback: progress.voice });
   timings.kokoro_load_ms = Math.round(performance.now() - t0); return t;
 }
-/** Pays both cold loads (the first hold pays them otherwise). */
-export async function prepare({ ears = true, voice = true } = {}) {
-  if (ears) asr ??= openEars().catch((e) => { asr = null; throw e; });
-  if (voice) tts ??= openVoice().catch((e) => { tts = null; throw e; });
-  await Promise.all([ears && asr, voice && tts]);
+/** Pays cold loads (ears, default voice, or explicit kokoro / phonon engines independently). */
+export async function prepare({ ears = true, voice = true, kokoro: wantKokoro = false, phonon: wantPhonon = false } = {}) {
+  const jobs = [];
+  if (ears) { asr ??= openEars().catch((e) => { asr = null; throw e; }); jobs.push(asr); }
+  if (wantKokoro) jobs.push(getKokoro());
+  if (wantPhonon) jobs.push(getPhonon());
+  if (voice && !wantKokoro && !wantPhonon) { tts ??= openVoice().catch((e) => { tts = null; throw e; }); jobs.push(tts); }
+  await Promise.all(jobs);
   return { device: await pick(), ...timings };
 }
 /** Free an engine's sessions (GPU buffers + wasm heap); the next use opens it again from the browser's cache. */
@@ -84,16 +95,16 @@ export async function transcribe(pcm) {
  */
 export async function synth(text, voice = "af_bella", onChunk, opts) {
   const named = typeof voice === "string" && voice.startsWith("phonon:");
-  const engine = named ? "phonon" : opts?.engine === "kokoro" || opts?.engine === "phonon" ? opts.engine : PHONON ? "phonon" : "kokoro";
+  const engine = named ? "phonon" : opts?.engine === "kokoro" || opts?.engine === "phonon" ? opts.engine : usePhonon ? "phonon" : "kokoro";
   if (engine === "phonon") {
-    const P = await getPhonon(), name = named ? voice.slice(7) : PHONON && !opts?.engine ? voice : undefined;   // streaming: onChunk(Float32Array @24 kHz) per chunk, optional
+    const P = await getPhonon(), name = named ? voice.slice(7) : usePhonon && !opts?.engine ? voice : undefined;   // streaming: onChunk(Float32Array @24 kHz) per chunk, optional
     return { ...(await P.synth(text, name, onChunk, { temperature: opts?.temperature, seed: opts?.seed })), speed: 1, speedApplied: 1, engine };
   }
   const speed = Number.isFinite(opts?.speed) && opts.speed > 0 ? opts.speed : 1;
   const t = await getKokoro(), t0 = performance.now(), out = await t.generate(text, speed === 1 ? { voice } : { voice, speed });
   return { audio: out.audio, rate: out.sampling_rate, ms: Math.round(performance.now() - t0), device: await pick(), speed, engine };
 }
-export const label = { ears: "whisper-base.en, in this tab", voice: PHONON ? "Phonon 31m-en, in this tab" : "Kokoro af_bella, in this tab" };
+export const label = { ears: "whisper-base.en, in this tab", voice: usePhonon ? "Phonon 31m-en, in this tab" : "Kokoro af_bella, in this tab" };
 /** The Phonon voices this core can speak by name (phonon-core.js's table), loading nothing. */
 export const phononVoices = async () => (await import("./phonon-core.js")).VOICE_FILES;
-globalThis.__bendVoiceCore = { onProgress, configure, release, prepare, transcribe, synth, decodeTo, timings, label, phononVoices, engine: PHONON ? "phonon" : "kokoro" };
+globalThis.__bendVoiceCore = { onProgress, configure, release, prepare, transcribe, synth, decodeTo, timings, label, phononVoices, getEngine, setEngine, engine: getEngine() };

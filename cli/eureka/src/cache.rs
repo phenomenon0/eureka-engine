@@ -157,9 +157,9 @@ pub fn find_mmproj_near(model_path: &Path, cfg: &EurekaConfig) -> Option<PathBuf
     None
 }
 
-/// Downloads a Hugging Face GGUF file directly into the shared HF Hub cache layout
+/// Downloads a Hugging Face file directly into the shared HF Hub cache layout
 /// (`~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/main/<filename>`),
-/// resuming partial transfers via `curl -C -`.
+/// resuming partial transfers via `curl -C -`. Supports nested paths (e.g. `UD-IQ4_XS/...`, `onnx/...`).
 pub fn pull_hf_file(
     cfg: &EurekaConfig,
     hf_repo: &str,
@@ -169,12 +169,14 @@ pub fn pull_hf_file(
         .join(format!("models--{}", hf_repo.replace('/', "--")))
         .join("snapshots")
         .join("main");
-    fs::create_dir_all(&repo_dir).map_err(|e| format!("mkdir {}: {e}", repo_dir.display()))?;
     let dest = repo_dir.join(filename);
-    if dest.exists() && fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) > 1024 * 1024 {
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    if dest.exists() && fs::metadata(&dest).map(|m| m.len()).unwrap_or(0) > 1024 {
         return Ok(dest);
     }
-    let part = repo_dir.join(format!("{filename}.part"));
+    let part = PathBuf::from(format!("{}.part", dest.display()));
     let url = format!("https://huggingface.co/{hf_repo}/resolve/main/{filename}");
 
     let mut cmd = Command::new("curl");
@@ -194,6 +196,102 @@ pub fn pull_hf_file(
     }
     fs::rename(&part, &dest).map_err(|e| format!("finalize {}: {e}", dest.display()))?;
     Ok(dest)
+}
+
+/// Downloads a multi-file Hugging Face repository snapshot (Video, 3D, Music, Image, or Voice packs)
+/// into the shared Hugging Face cache using `hf` / `huggingface-cli` if available, or pure `curl`
+/// against the public Hugging Face tree API (zero Python required).
+pub fn pull_hf_repo_snapshot(cfg: &EurekaConfig, hf_repo: &str) -> Result<PathBuf, String> {
+    let snap_dir = PathBuf::from(&cfg.hf_cache_dir)
+        .join(format!("models--{}", hf_repo.replace('/', "--")))
+        .join("snapshots")
+        .join("main");
+    fs::create_dir_all(&snap_dir).map_err(|e| format!("mkdir {}: {e}", snap_dir.display()))?;
+
+    // Fast path: use `hf download` or `huggingface-cli download` if present on PATH
+    for cli in ["hf", "huggingface-cli"] {
+        if Command::new(cli).arg("--help").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok() {
+            let mut cmd = Command::new(cli);
+            cmd.args(["download", hf_repo, "--local-dir"])
+                .arg(&snap_dir)
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit());
+            if let Ok(status) = cmd.status() {
+                if status.success() {
+                    return Ok(snap_dir);
+                }
+            }
+        }
+    }
+
+    // Zero-Python fallback: list repo files via Hugging Face public tree API and pull via resumable curl
+    let tree_url = format!("https://huggingface.co/api/models/{hf_repo}/tree/main?recursive=true");
+    let mut list_cmd = Command::new("curl");
+    list_cmd.args(["-fsSL", &tree_url]);
+    if let Ok(token) = std::env::var("HF_TOKEN") {
+        if !token.is_empty() {
+            list_cmd.arg("-H").arg(format!("Authorization: Bearer {token}"));
+        }
+    }
+    let out = list_cmd.output().map_err(|e| format!("curl tree API failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("could not list Hugging Face repo {hf_repo} (HTTP error)"));
+    }
+    let parsed = crate::json::parse(&String::from_utf8_lossy(&out.stdout))
+        .map_err(|e| format!("parse HF tree JSON for {hf_repo}: {e}"))?;
+    let Some(items) = parsed.as_array() else {
+        return Err(format!("unexpected HF tree payload for {hf_repo}"));
+    };
+
+    let mut count = 0usize;
+    for entry in items {
+        if entry.get_str("type") != Some("file") {
+            continue;
+        }
+        let Some(rel) = entry.get_str("path") else { continue };
+        let lower = rel.to_ascii_lowercase();
+        if lower.starts_with('.') || lower.ends_with(".md") || lower.ends_with(".png") || lower.ends_with(".jpg") || lower.ends_with(".mp4") {
+            continue;
+        }
+        pull_hf_file(cfg, hf_repo, rel)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(format!("no downloadable model files found in {hf_repo}"));
+    }
+    Ok(snap_dir)
+}
+
+/// Pulls any catalog entry cleanly: single-file GGUFs (including 2-shard Qwen 4), Voice/Speech bundles,
+/// and multi-file Creative Studio repos (Video, 3D, Music, Image).
+pub fn pull_catalog_model(cfg: &EurekaConfig, m: &CatalogModel) -> Result<PathBuf, String> {
+    let lower = m.filename.to_ascii_lowercase();
+    let is_single_file = lower.ends_with(".gguf")
+        || lower.ends_with(".onnx")
+        || lower.ends_with(".bin")
+        || lower.ends_with(".safetensors")
+        || lower.ends_with(".strata");
+    if is_single_file {
+        let dest = pull_hf_file(cfg, m.hf_repo, m.filename)?;
+        // Auto-pull shard 2 for split GGUF models (e.g. Qwen 4 35B-A3B Zero-VRAM PLE shard)
+        if m.filename.ends_with("-00001-of-00002.gguf") {
+            let shard2 = m.filename.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf");
+            let _ = pull_hf_file(cfg, m.hf_repo, &shard2)?;
+        }
+        // Companion config/tokenizer/voice files for Kokoro & Phonon
+        if m.alias == "phonon" {
+            for extra in ["config.json", "tokenizer.json", "default-voice.safetensors"] {
+                let _ = pull_hf_file(cfg, m.hf_repo, extra);
+            }
+        } else if m.alias == "kokoro" {
+            for extra in ["config.json", "tokenizer.json", "voices/af_bella.bin", "voices/af_heart.bin"] {
+                let _ = pull_hf_file(cfg, m.hf_repo, extra);
+            }
+        }
+        Ok(dest)
+    } else {
+        pull_hf_repo_snapshot(cfg, m.hf_repo)
+    }
 }
 
 pub fn parse_hf_spec(spec: &str) -> (String, Option<String>) {

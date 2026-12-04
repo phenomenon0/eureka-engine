@@ -347,17 +347,24 @@ fn cmd_models(args: &[String]) -> Result<(), String> {
 fn cmd_pull(args: &[String]) -> Result<(), String> {
     let target = args
         .first()
-        .ok_or("usage: eureka pull <alias|id|org/repo:filename.gguf>")?;
+        .ok_or("usage: eureka pull <alias|id|org/repo[:filename]>")?;
     let cfg = EurekaConfig::load();
-    let (repo, filename) = if let Some(cat) = catalog::find_by_query(target) {
-        (cat.hf_repo.to_string(), cat.filename.to_string())
+    let dest = if let Some(cat) = catalog::find_by_query(target) {
+        println!(
+            "Pulling {} ({}) from {} into shared Hugging Face cache ({})...",
+            cat.name, cat.alias, cat.hf_repo, cfg.hf_cache_dir
+        );
+        cache::pull_catalog_model(&cfg, &cat)?
     } else {
-        let (r, f) = cache::parse_hf_spec(target);
-        let fname = f.ok_or("specify filename as org/repo:filename.gguf or use a catalog alias (e.g. qwen4, 9b, 4b, kev)")?;
-        (r, fname)
+        let (repo, file) = cache::parse_hf_spec(target);
+        if let Some(fname) = file {
+            println!("Pulling {repo}/{fname} into shared Hugging Face cache ({})...", cfg.hf_cache_dir);
+            cache::pull_hf_file(&cfg, &repo, &fname)?
+        } else {
+            println!("Pulling {repo} snapshot into shared Hugging Face cache ({})...", cfg.hf_cache_dir);
+            cache::pull_hf_repo_snapshot(&cfg, &repo)?
+        }
     };
-    println!("Pulling {repo}/{filename} into shared Hugging Face cache ({})...", cfg.hf_cache_dir);
-    let dest = cache::pull_hf_file(&cfg, &repo, &filename)?;
     println!("Saved: {}", dest.display());
     Ok(())
 }

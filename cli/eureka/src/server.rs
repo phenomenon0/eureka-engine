@@ -156,11 +156,29 @@ fn handle_connection(
 
         // ── Health & Daemon Control (Tray / Menu Bar / Web UI) ───────────────
         ("GET", "/health") | ("GET", "/v1/health") => {
-            let body = JsonValue::from_pairs([
+            let (backend, gpu, active_model) = match state.lock() {
+                Ok(st) => (
+                    st.hw.backend.clone(),
+                    st.hw.gpu_name.clone(),
+                    st.llm.as_ref().map(|l| l.model_id.clone()),
+                ),
+                Err(_) => (String::new(), String::new(), None),
+            };
+            let mut pairs = vec![
                 ("status", JsonValue::from("ok")),
                 ("engine", JsonValue::from("eureka")),
                 ("version", JsonValue::from(env!("CARGO_PKG_VERSION"))),
-            ]);
+            ];
+            if !backend.is_empty() {
+                pairs.push(("backend", JsonValue::from(backend)));
+            }
+            if !gpu.is_empty() {
+                pairs.push(("gpu", JsonValue::from(gpu)));
+            }
+            if let Some(m) = active_model {
+                pairs.push(("model", JsonValue::from(m)));
+            }
+            let body = JsonValue::from_pairs(pairs);
             http::write_json(&mut stream, 200, &body);
         }
         ("GET", "/v1/eureka/status") | ("GET", "/v1/telemetry") | ("GET", "/status") => {
@@ -277,10 +295,10 @@ fn handle_connection(
         | ("POST", "/v1/creative/unload") => {
             handle_creative(&mut stream, &req, &state);
         }
-        ("GET", p) if p.starts_with("/v1/jobs/") || p.starts_with("/artifacts/") => {
+        ("GET", p) if p.starts_with("/v1/jobs/") || p.starts_with("/artifacts/") || p.starts_with("/v1/flows/") => {
             handle_creative(&mut stream, &req, &state);
         }
-        ("POST", p) if p.starts_with("/v1/jobs/") || p.starts_with("/v1/creative/") => {
+        ("POST", p) if p.starts_with("/v1/jobs/") || p.starts_with("/v1/creative/") || p.starts_with("/v1/flows/") => {
             handle_creative(&mut stream, &req, &state);
         }
 
@@ -908,11 +926,12 @@ fn handle_model_pull(
         let st = state.lock().unwrap();
         (st.cfg.clone(), st.mock_mode)
     };
-    let (repo, filename) = if let Some(cat) = catalog::find_by_query(query) {
-        (cat.hf_repo.to_string(), cat.filename.to_string())
+    let cat_match = catalog::find_by_query(query);
+    let (repo, filename, label) = if let Some(ref cat) = cat_match {
+        (cat.hf_repo.to_string(), cat.filename.to_string(), format!("{} ({})", cat.name, cat.alias))
     } else {
         let (r, f) = cache::parse_hf_spec(query);
-        (r, f.unwrap_or_else(|| "model.gguf".into()))
+        (r.clone(), f.unwrap_or_default(), r)
     };
 
     if is_mock {
@@ -921,27 +940,41 @@ fn handle_model_pull(
             200,
             &JsonValue::from_pairs([
                 ("ok", JsonValue::from(true)),
+                ("status", JsonValue::from("mock_queued")),
                 ("hf_repo", JsonValue::from(repo)),
                 ("filename", JsonValue::from(filename)),
                 ("cached_in", JsonValue::from(cfg.hf_cache_dir)),
+                ("message", JsonValue::from(format!("Queued {label} download (mock mode)"))),
                 ("mock", JsonValue::from(true)),
             ]),
         );
         return;
     }
 
-    match cache::pull_hf_file(&cfg, &repo, &filename) {
-        Ok(dest) => http::write_json(
-            stream,
-            200,
-            &JsonValue::from_pairs([
-                ("ok", JsonValue::from(true)),
-                ("hf_repo", JsonValue::from(repo)),
-                ("path", JsonValue::from(dest.to_string_lossy().into_owned())),
-            ]),
-        ),
-        Err(e) => http::write_error(stream, 500, &e),
-    }
+    let cfg_bg = cfg.clone();
+    let repo_bg = repo.clone();
+    let file_bg = filename.clone();
+    std::thread::spawn(move || {
+        if let Some(cat) = cat_match {
+            let _ = cache::pull_catalog_model(&cfg_bg, &cat);
+        } else if !file_bg.is_empty() {
+            let _ = cache::pull_hf_file(&cfg_bg, &repo_bg, &file_bg);
+        } else {
+            let _ = cache::pull_hf_repo_snapshot(&cfg_bg, &repo_bg);
+        }
+    });
+    http::write_json(
+        stream,
+        200,
+        &JsonValue::from_pairs([
+            ("ok", JsonValue::from(true)),
+            ("status", JsonValue::from("downloading")),
+            ("hf_repo", JsonValue::from(repo.clone())),
+            ("filename", JsonValue::from(filename)),
+            ("cached_in", JsonValue::from(cfg.hf_cache_dir)),
+            ("message", JsonValue::from(format!("Downloading {label} from {repo} into shared HF cache…"))),
+        ]),
+    );
 }
 
 fn build_mock_chat_response(req: &JsonValue, model: &str) -> JsonValue {

@@ -1,1 +1,0 @@
-import{sr as e}from"./index-wc1eEU7K.js";function t(){return e()!==`one`}function n(){return t()?`this computer`:`this phone`}export{n as t};

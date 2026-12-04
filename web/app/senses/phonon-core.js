@@ -4,7 +4,12 @@
 // Everything is vendored: code + weights + voices come from ./vendor/phonon/ (no CDN at runtime; scripts/senses/vendor.sh
 // fetches them, pinned + sha256-checked). Same contract as voice-core's synth(): { audio: Float32Array, rate, ms, device }
 // plus { firstAudioMs, frames } and an optional per-chunk callback (streaming).
-const root = new URL("./vendor/phonon/", import.meta.url).href, m = root + "model/";
+import { HF } from "./hosts.js";
+const root = new URL("./vendor/phonon/", import.meta.url).href;
+const HF_MODEL = "https://huggingface.co/gradium/phonon-31m-en/resolve/8c64b55ec301728e2d1695bfea87a08a267d0c2d/";
+const HF_VOICES = "https://huggingface.co/gradium/phonon-voices/resolve/0ee17205f254b5abc43b266c8a0f215565c352f7/voices/";
+const m = HF ? HF_MODEL : root + "model/";
+const vBase = HF ? HF_VOICES : root + "voices/";
 const opt = new URLSearchParams(globalThis.location?.search ?? "");
 let tts = null;
 export const timings = {};
@@ -57,7 +62,7 @@ const added = new Map();
 /** Registers a catalogue voice with the runtime once (addVoice is queued with the generations); false for an unknown name. */
 async function ensureVoice(t, name) {
   if (!name || !VOICE_FILES[name]) return false;
-  if (!added.has(name)) added.set(name, t.addVoice(name, `${root}voices/${VOICE_FILES[name]}.safetensors`).catch((e) => { added.delete(name); throw e; }));
+  if (!added.has(name)) added.set(name, t.addVoice(name, `${vBase}${VOICE_FILES[name]}.safetensors`).catch((e) => { added.delete(name); throw e; }));
   await added.get(name); return true;
 }
 

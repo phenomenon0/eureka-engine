@@ -1,7 +1,9 @@
 # Eureka Engine one-line installer for Windows 11 (PowerShell).
 #   irm https://omenworks.dev/eureka-engine/install.ps1 | iex
+#   & ([scriptblock]::Create((irm https://omenworks.dev/eureka-engine/install.ps1))) -CliOnly
 param(
   [switch]$DryRun,
+  [switch]$CliOnly,
   [string]$ManifestUrl = "https://github.com/phenomenon0/eureka-engine/releases/latest/download/manifest.json",
   [string]$InstallDir = "$env:LOCALAPPDATA\Eureka"
 )
@@ -26,12 +28,15 @@ $TempDir = Join-Path ([IO.Path]::GetTempPath()) ("eureka-install-" + [Guid]::New
 New-Item -ItemType Directory -Force -Path $TempDir | Out-Null
 try {
   $Manifest = Invoke-RestMethod -Uri $ManifestUrl
-  $Entry = $Manifest.$Platform
+  $PlatTable = if ($Manifest.platforms) { $Manifest.platforms } else { $Manifest }
+  $Entry = $PlatTable.$Platform
   if (-not $Entry -or -not $Entry.url) {
-    throw "No prebuilt bundle for $Platform in manifest. Build from source with apps\windows\scripts\build-windows.ps1."
+    $Hint = if ($Entry -and $Entry.missing) { " ($($Entry.missing))" } else { "" }
+    throw "No prebuilt bundle for $Platform in manifest$Hint. Build from source with apps\windows\scripts\build-windows.ps1."
   }
+  $ArchiveUrl = if ($Entry.url -match "^https?://") { $Entry.url } else { ($ManifestUrl -replace "/[^/]+$", "") + "/" + $Entry.url }
   $Archive = Join-Path $TempDir "eureka.zip"
-  Invoke-WebRequest -Uri $Entry.url -OutFile $Archive
+  Invoke-WebRequest -Uri $ArchiveUrl -OutFile $Archive
   if ($Entry.sha256) {
     $Got = (Get-FileHash -Path $Archive -Algorithm SHA256).Hash.ToLowerInvariant()
     if ($Got -ne $Entry.sha256.ToLowerInvariant()) {
@@ -43,6 +48,10 @@ try {
   New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
   Expand-Archive -Path $Archive -DestinationPath $InstallDir -Force
 
+  if ($CliOnly -and (Test-Path (Join-Path $InstallDir "Eureka.exe"))) {
+    Remove-Item -Force (Join-Path $InstallDir "Eureka.exe") -ErrorAction SilentlyContinue
+  }
+
   $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
   if ($UserPath -notlike "*$InstallDir*") {
     [Environment]::SetEnvironmentVariable("Path", "$UserPath;$InstallDir", "User")
@@ -52,8 +61,12 @@ try {
   Write-Host ""
   Write-Host "Installed Eureka Engine to $InstallDir"
   Write-Host "  eureka doctor   # inspect GPU & recommended models"
-  Write-Host "  eureka serve    # start unified server on http://localhost:9932"
-  Write-Host "  Eureka.exe      # launch native Windows system tray"
+  if ($CliOnly) {
+    Write-Host "  eureka serve --no-webui  # start headless API on http://localhost:9932"
+  } else {
+    Write-Host "  eureka serve    # start unified server on http://localhost:9932"
+    Write-Host "  Eureka.exe      # launch native Windows system tray"
+  }
 } finally {
   Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue
 }

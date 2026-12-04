@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Models — Eureka Engine</title>
   <meta name="description" content="Curated open models certified for Eureka Engine across LLMs, Vision, Decision Models, and Creative Studio." />
-  <meta name="theme-color" content="#060709" />
   <link rel="canonical" href="https://omenworks.dev/eureka-engine/models.html" />
   <link rel="alternate" hreflang="x-default" href="https://omenworks.dev/eureka-engine/models.html" />
   <link rel="alternate" hreflang="en" href="https://omenworks.dev/eureka-engine/models.html" />
@@ -27,7 +26,7 @@
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600&display=swap" />
   <script>
     (function () {
       var ua = navigator.userAgent;
@@ -44,8 +43,8 @@
       <div class="nav-left">
         <a class="omen-crumb" href="https://omenworks.dev/">← OmenWorks</a>
         <a class="brand-link" href="./index.html">
-          <svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><rect width="64" height="64" rx="10" fill="#131821" stroke="rgba(245,158,11,0.45)" stroke-width="2"/><path d="M18 19H46V25H25V29.5H42V35.5H25V40H46V46H18V19Z" fill="#F5F7FA"/><rect x="40" y="29" width="7" height="7" fill="#F59E0B"/></svg>
-          Eureka Engine
+          <svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><rect width="64" height="64" rx="14" fill="currentColor"/><path d="M19 19H45V25H26V29.5H41V35.5H26V40H45V46H19V19Z" fill="var(--bg)"/><circle cx="43" cy="32.5" r="3.4" fill="#10B981"/></svg>
+          Eureka
         </a>
         <nav class="nav-links" aria-label="Primary">
           <a href="./models.html" class="active" data-i18n="nav.models">Models</a>
@@ -56,34 +55,35 @@
       </div>
       <div class="nav-right">
         <div data-lang-slot></div>
-        <a class="nav-pill" id="local-daemon-pill" href="./studio.html#bridge"><span class="dot"></span><span data-i18n="nav.connect">Connect Eureka</span></a>
-        <a class="nav-btn" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener" data-i18n="nav.github">GitHub</a>
-        <button class="nav-btn" data-theme-toggle type="button" aria-label="Toggle theme">Dark</button>
+        <a class="pill mono" id="local-daemon-pill" href="./app/"><span class="dot"></span><span data-i18n="nav.connect">Connect Eureka</span></a>
+        <a class="btn btn-sm btn-ghost" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener" data-i18n="nav.github">GitHub</a>
+        <button class="btn btn-sm" data-theme-toggle type="button">Dark</button>
       </div>
     </div>
+    <nav class="mobile-subnav" aria-label="Mobile navigation">
+      <a href="./index.html" data-i18n="footer.home">Home</a>
+      <a href="./models.html" class="active" data-i18n="nav.models">Models</a>
+      <a href="./docs.html" data-i18n="nav.docs">Docs</a>
+      <a href="./app/" class="mnav-cta" data-i18n="nav.webgpu">WebGPU App</a>
+      <a href="./studio.html#inspector" data-i18n="nav.inspector">GGUF Inspector</a>
+      <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener" data-i18n="nav.github">GitHub</a>
+      <a href="https://omenworks.dev/">← OmenWorks</a>
+    </nav>
   </header>
 
-  <section class="sub-hero">
-    <div class="container">
+  <main class="container" style="padding-top:52px;padding-bottom:84px;">
+    <div class="section-head" style="max-width:740px;">
       <div class="section-eyebrow" data-i18n="models.eyebrow">CURATED CATALOG · UPDATED DEC 2026</div>
-      <h1 data-i18n="models.h1">A great model for every computer.</h1>
+      <h1 style="margin:0;font-size:clamp(32px,4.2vw,46px);font-weight:600;letter-spacing:-0.035em;line-height:1.08;" data-i18n="models.h1">A great model for every computer.</h1>
       <p data-i18n="models.sub">Every model runs natively in Eureka Engine — zero Python, zero cuBLAS, zero ggml. Stored once in your shared Hugging Face cache and auto-configured for your memory.</p>
-      <div class="sub-hero-pills">
-        <span><b>15</b> Certified Models</span>
-        <span><b>4</b> Native Backends · CUDA · Metal · Vulkan · WebGPU</span>
-        <span><b>1</b> Shared HF Cache</span>
-        <span><b>0 GB</b> Idle VRAM</span>
-      </div>
     </div>
-  </section>
-
-  <main class="container" style="padding-top:34px;padding-bottom:84px;">
 
     <div class="filter-bar">
-      <input class="search-input" id="model-search" type="search" data-i18n-placeholder="models.search_ph" placeholder="Search Qwen 4, FLUX.2, Kev, 3D…" />
-      <button class="filter-btn active" data-cat="all" data-i18n="models.all">All (15)</button>
+      <input class="search-input" id="model-search" type="search" data-i18n-placeholder="models.search_ph" placeholder="Search Qwen 4, Kokoro, Wan 2.2, TRELLIS.2, ACE-Step…" />
+      <button class="filter-btn active" data-cat="all" data-i18n="models.all">All (20)</button>
       <button class="filter-btn" data-cat="llm" data-i18n="models.llm">LLMs &amp; Coding</button>
       <button class="filter-btn" data-cat="decision" data-i18n="models.decision">Decision Models</button>
+      <button class="filter-btn" data-cat="voice" data-i18n="models.voice">Voice &amp; Speech</button>
       <button class="filter-btn" data-cat="creative-image" data-i18n="models.image">Image</button>
       <button class="filter-btn" data-cat="creative-video" data-i18n="models.video">Video</button>
       <button class="filter-btn" data-cat="creative-3d" data-i18n="models.m3d">3D</button>
@@ -121,21 +121,26 @@
   <script src="./site.js"></script>
   <script>
     const MODELS = [
-      { id:"qwen4-35b-a3b", alias:"qwen4", name:"Qwen 4", params:"35B-A3B", quant:"UD-IQ4_XS", cat:"llm", mem:24, size:"18.5 GB GPU", speed:"189.9 tok/s B=1 · 391.6–414.1 tok/s MTP · 4,513 pp2048 CUDA · 37.9 tok/s Vulkan (RTX 3090)", caps:["Vision","Tools","Thinking","MTP","Vulkan","WebGPU"], desc:"Flagship sparse MoE coding & reasoning model with HC-4, Zero-VRAM Layer-1 PLE, CUDA Graphs + IMMA prefill, Metal 4, cross-vendor Vulkan 1.3 (NVIDIA + AMD RADV), and browser WebGPU WGSL.", cmd:"eureka pull qwen4 && eureka serve -m qwen4", webgpu:true },
-      { id:"qwen3.5-9b", alias:"9b", name:"Qwen 3.5", params:"9B", quant:"Q4_K_M", cat:"llm", mem:12, size:"5.5 GB", speed:"120–285 tok/s · 1.10 s vision E2E (RTX 3090)", caps:["Vision","Tools","WebGPU"], desc:"Balanced daily driver for coding, writing, and resident CUDA vision with hybrid Gated DeltaNet attention.", cmd:"eureka pull 9b && eureka cli -m 9b", webgpu:true },
-      { id:"qwen3.5-4b", alias:"4b", name:"Qwen 3.5", params:"4B", quant:"Q4_K_M", cat:"llm", mem:8, size:"2.6 GB", speed:"195–530 tok/s · 692 ms vision E2E (RTX 3090)", caps:["Vision","Tools","WebGPU"], desc:"Ultra-fast local assistant & vision companion that runs comfortably on 8 GB GPUs and thin laptops.", cmd:"eureka pull 4b && eureka cli -m 4b", webgpu:true },
-      { id:"qwen3.5-0.8b", alias:"08b", name:"Qwen 3.5", params:"0.8B", quant:"Q4_K_M", cat:"llm", mem:4, size:"0.5 GB", speed:"483 tok/s CUDA · 169 tok/s WebGPU (M3 Ultra)", caps:["Draft","WebGPU"], desc:"Instant-start micro model and speculative draft engine — also runs zero-install directly in your browser.", cmd:"eureka pull 08b && eureka cli -m 08b", webgpu:true },
-      { id:"inkling-2-mini", alias:"inkling", name:"Inkling 2 Mini", params:"26B-A3B", quant:"Q4_K_M", cat:"llm", mem:24, size:"15.8 GB", speed:"Native Eureka CUDA & CPU kernels", caps:["Vision","Tools","Thinking"], desc:"Thinking Machines Lab's multimodal sparse model for local coding agents with adjustable reasoning.", cmd:"eureka pull inkling && eureka serve -m inkling" },
-      { id:"qwen3.8-27b", alias:"27b", name:"Qwen 3.8", params:"27B", quant:"Q4_K_M", cat:"llm", mem:24, size:"17.7 GB", speed:"38.8 tok/s · 65.4 tok/s spec k=2 (RTX 3090)", caps:["Vision","Tools","Thinking"], desc:"Dense 27B coding and long-document synthesis with DP4A=9 + FP16/Q8_0 KV compression.", cmd:"eureka pull 27b && eureka serve -m 27b" },
-      { id:"kev-4b-decision", alias:"kev", name:"Kev 4B Decision", params:"4B", quant:"Q4_K_M", cat:"decision", mem:8, size:"2.7 GB", speed:"Single forward pass · /v1/systemone & /v1/decide", caps:["noul","score","choice"], desc:"Calibrated yes/no, ordinal score, and multi-choice classifier in one forward pass — 10× faster than JSON prompting.", cmd:"eureka pull kev && eureka serve -m kev" },
-      { id:"clef-flash-9b", alias:"clef", name:"CLEF Flash 9B", params:"9B", quant:"Q4_K_M", cat:"decision", mem:12, size:"5.3 GB", speed:"Dual-mode chat + schema-conditioned routing", caps:["noul","score","choice","Chat"], desc:"Dual-mode decision & generation trunk for ticket triage, guardrails, and calibrated local workflows.", cmd:"eureka pull clef && eureka serve -m clef" },
-      { id:"flux2-klein-4b", alias:"flux2", name:"FLUX.2 Klein", params:"4B DiT", quant:"Q8_G64", cat:"creative-image", mem:12, size:"4.8 GB", speed:"1.63 s @ 1024² (4 steps) · PSNR 33.5 dB", caps:["CUDA","Metal","Vulkan"], desc:"Sub-2-second photorealistic 1024×1024 image generation with SageAttn-I8 and NHWC Implicit-GEMM VAE.", cmd:'eureka creative image "ceramic cup on limestone" --model flux2' },
-      { id:"zimage-turbo-6b", alias:"zimage", name:"Z-Image-Turbo", params:"6.15B DiT", quant:"Q8_G64", cat:"creative-image", mem:16, size:"6.8 GB", speed:"4.27 s @ 1024² · 240 ms NHWC VAE (RTX 3090)", caps:["CUDA","LoRA"], desc:"High-craft editorial image synthesis with native PTX TensorCore GEMMs and LoRA hot-swapping.", cmd:'eureka creative image "editorial portrait, 50mm" --model zimage' },
-      { id:"wan22-video", alias:"wan22", name:"Wan 2.2 Video", params:"5B / 14B", quant:"Q8_G64", cat:"creative-video", mem:16, size:"9.2 GB", speed:"NVENC H.264/HEVC/AV1 MP4 · Hero-I2V", caps:["CUDA","Metal","Vulkan"], desc:"Native text-to-video and image-to-video generation with BT.709 color accuracy and RES multistep.", cmd:'eureka creative video "ocean waves at dusk" --model wan22' },
-      { id:"ltx23-av-22b", alias:"ltx23", name:"LTX-2.3 Joint A/V", params:"22B", quant:"Q8_G64", cat:"creative-video", mem:24, size:"18.5 GB", speed:"Synchronized video + stereo audio · Cowrie v2", caps:["CUDA","Audio+Video"], desc:"Frontier 22B joint audio-video pipeline with Cowrie prompt caching and W-SHARD take cartridges.", cmd:'eureka creative video "rain hitting cafe window" --model ltx23' },
-      { id:"trellis2-3d-4b", alias:"trellis2", name:"TRELLIS.2 3D PBR", params:"4B O-Voxel", quant:"FP16/Q8", cat:"creative-3d", mem:16, size:"8.4 GB", speed:"3-stage 512³ O-Voxel PBR GLB export", caps:["CUDA","Metal","Vulkan"], desc:"Image-to-3D textured PBR mesh generation with BFS matte extraction and clean GLB output.", cmd:'eureka creative 3d "vintage brass microscope" --model trellis2' },
-      { id:"idol-3dgs", alias:"idol", name:"IDOL 1M 3DGS", params:"1M Splats", quant:"FP16", cat:"creative-3d", mem:16, size:"3.2 GB", speed:"Native CUDA 1M 3D Gaussian Splatting", caps:["CUDA","Apache-2.0"], desc:"Single-image 1M 3D Gaussian Splatting reconstruction and orbit turntable rendering.", cmd:'eureka creative 3d "marble bust" --model idol' },
-      { id:"acestep-15-xl", alias:"acestep", name:"ACE-Step 1.5 XL", params:"4B SFT", quant:"FP16/Q8", cat:"creative-music", mem:12, size:"5.4 GB", speed:"493–635 ms for 10 s 48 kHz (~20× RT)", caps:["CUDA","Metal","Vulkan","8-Stem"], desc:"Full-band 48 kHz stereo music & 8-stem synthesis with lyrics, vocal control, and FP32 mastering.", cmd:'eureka creative music "warm analog lo-fi jazz" --model acestep' },
+      { id:"qwen4-35b-a3b", alias:"qwen4", name:"Qwen 4", params:"35B-A3B", quant:"UD-IQ4_XS / UD-IQ2_M", cat:"llm", mem:24, size:"18.5 GB GPU", speed:"189.9 B=1 · 391.6–414.1 MTP · 4,513 pp2048 CUDA · 3,667 pp2048 Metal 4 M5 Pro · 37.9 Vulkan", caps:["Vision","Tools","Thinking","MTP","Metal 4","Vulkan","WebGPU"], desc:"Latest Wave-6/7C/8 flagship sparse MoE with HC-4, Zero-VRAM Layer-1 PLE, 109 zero-spill CUDA kernels, Apple M5 Pro QuaRot4 .em4c, cross-vendor Vulkan 1.3 (NVIDIA + AMD RADV), and multi-shard browser WebGPU WGSL.", cmd:"eureka pull qwen4 && eureka serve -m qwen4", hf:"https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF", webgpu:true },
+      { id:"qwen3.6-35b-a3b", alias:"qwen36", name:"Qwen 3.6", params:"35B-A3B", quant:"Q4_K_S", cat:"llm", mem:24, size:"19.9 GB", speed:"~140 tok/s CUDA & Metal · Sparse MoE", caps:["Vision","Tools","MoE","WebGPU"], desc:"35B total / 3B active sparse MoE delivering 4B-class decode latency with 35B knowledge on 24 GB GPUs and 32 GB+ Macs.", cmd:"eureka pull qwen36 && eureka serve -m qwen36", hf:"https://huggingface.co/mradermacher/Qwen3.6-35B-A3B-GGUF", webgpu:true },
+      { id:"qwen3.8-27b", alias:"27b", name:"Qwen 3.8", params:"27B", quant:"Q4_K_M", cat:"llm", mem:24, size:"16.8 GB", speed:"38.8 tok/s · 65.4 tok/s spec k=2 (RTX 3090)", caps:["Vision","Tools","Thinking"], desc:"Latest 27B dense flagship (plain Q4_K_M, zero IQ tensors) with DP4A + FP16/Q8_0 KV compression.", cmd:"eureka pull 27b && eureka serve -m 27b", hf:"https://huggingface.co/lmstudio-community/Qwen3.8-27B-GGUF" },
+      { id:"inkling-2-mini", alias:"inkling", name:"Inkling 2 Mini", params:"30B-A3.8B", quant:".strata SQ-10/15/20", cat:"llm", mem:16, size:"10.5–19.3 GB", speed:"Native Eureka CUDA & Metal DSpark + Hybrid offload", caps:["Vision","Tools","Thinking","256K"], desc:"Looped MoE multimodal model (.strata v1.1 packs SQ-10/15/20) with hybrid GPU/RAM offload down to 4 GB VRAM.", cmd:"eureka pull inkling && eureka serve -m inkling", hf:"https://huggingface.co/strata-engine/Inkling-2-Mini-Strata" },
+      { id:"qwen3.5-9b", alias:"9b", name:"Qwen 3.5", params:"9B", quant:"Q4_K_M", cat:"llm", mem:12, size:"5.5 GB", speed:"120–285 tok/s · 1.10 s vision E2E (RTX 3090)", caps:["Vision","Tools","WebGPU"], desc:"Balanced daily driver for coding, writing, and resident CUDA vision with hybrid Gated DeltaNet attention.", cmd:"eureka pull 9b && eureka cli -m 9b", hf:"https://huggingface.co/unsloth/Qwen3.5-9B-GGUF", webgpu:true },
+      { id:"omenworks-qwen3.5-4b", alias:"4b-q8", name:"OmenWorks Qwen 3.5", params:"4B", quant:"Q8_0", cat:"llm", mem:8, size:"4.5 GB", speed:"Near-FP16 fidelity · CUDA, Metal & WebGPU", caps:["Official Q8_0","Vision","Tools","WebGPU"], desc:"OmenWorks official Q8_0 release of Qwen 3.5 4B — near-FP16 precision, ready to load straight in the WebGPU Bend App.", cmd:"eureka pull 4b-q8 && eureka cli -m 4b-q8", hf:"https://huggingface.co/OmenWorks/Qwen3.5-4B-GGUF", webgpu:true },
+      { id:"qwen3.5-4b", alias:"4b", name:"Qwen 3.5", params:"4B", quant:"Q4_K_M", cat:"llm", mem:8, size:"2.7 GB", speed:"195–530 tok/s · 692 ms vision E2E (RTX 3090)", caps:["Vision","Tools","WebGPU"], desc:"Default instant chat & vision model in the Bend App — runs comfortably on 8 GB GPUs and thin laptops.", cmd:"eureka pull 4b && eureka cli -m 4b", hf:"https://huggingface.co/unsloth/Qwen3.5-4B-GGUF", webgpu:true },
+      { id:"qwen3.5-0.8b", alias:"08b", name:"Qwen 3.5", params:"0.8B", quant:"Q4_K_M", cat:"llm", mem:4, size:"0.5 GB", speed:"483 tok/s CUDA · 170 tok/s WebGPU (M3 Ultra)", caps:["Draft","WebGPU"], desc:"Instant-start pocket model and speculative draft engine — runs zero-install on any WebGPU phone or laptop.", cmd:"eureka pull 08b && eureka cli -m 08b", hf:"https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF", webgpu:true },
+      { id:"kev-4b-decision", alias:"kev", name:"Kev 4B Decision", params:"4B", quant:"Q4_K_M", cat:"decision", mem:8, size:"3.0 GB", speed:"18 ms single forward pass · /v1/systemone & /v1/decide", caps:["noul","score","choice","WebGPU"], desc:"Calibrated yes/no, ordinal score, and multi-choice classifier in one forward pass — 10× faster than JSON prompting.", cmd:"eureka pull kev && eureka serve -m kev", hf:"https://huggingface.co/OmenWorks/bend-4b", webgpu:true },
+      { id:"clef-flash-9b", alias:"clef", name:"CLEF Flash 9B", params:"9B", quant:"Q4_K_S", cat:"decision", mem:12, size:"5.7 GB", speed:"Dual-mode chat + schema-conditioned routing · ~36 tok/s WebGPU", caps:["noul","score","choice","Chat","WebGPU"], desc:"Dual-mode decision & generation trunk for ticket triage, guardrails, and calibrated local workflows.", cmd:"eureka pull clef && eureka serve -m clef", hf:"https://huggingface.co/bartowski/Cloudflare_clef-flash-GGUF", webgpu:true },
+      { id:"kokoro-82m", alias:"kokoro", name:"Kokoro 82M TTS", params:"82M ONNX", quant:"Q8 / FP32", cat:"voice", mem:2, size:"92–326 MB", speed:"14 American & British voices · WebGPU/WASM + native · Apache-2.0", caps:["TTS","14 Voices","Apache-2.0","WebGPU"], desc:"Fast, natural local text-to-speech with 14 voices — 1-click download right inside the WebGPU Bend App or via CLI.", cmd:"eureka pull kokoro", hf:"https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX", webgpu:true },
+      { id:"phonon-31m-en", alias:"phonon", name:"Phonon 31m-en TTS", params:"31M GGUF", quant:"Q8_0", cat:"voice", mem:2, size:"64.5 MB", speed:"37 expressive & character voices · 24 kHz streaming · Apache-2.0", caps:["TTS","37 Voices","Apache-2.0","WebGPU"], desc:"Gradium Phonon 31m-en expressive voice engine (25 narrators + 12 character voices) — 1-click browser & CLI download.", cmd:"eureka pull phonon", hf:"https://huggingface.co/gradium/phonon-31m-en", webgpu:true },
+      { id:"whisper-base-en", alias:"whisper", name:"Whisper base.en STT", params:"74M STT", quant:"Q5_1 / ONNX", cat:"voice", mem:2, size:"60–206 MB", speed:"Real-time private microphone transcription · WebGPU/WASM + native", caps:["STT","Voice Chat","MIT","WebGPU"], desc:"Private on-device speech recognition for hands-free voice chat and local audio notes — 1-click browser & CLI download.", cmd:"eureka pull whisper", hf:"https://huggingface.co/onnx-community/whisper-base.en", webgpu:true },
+      { id:"flux2-klein-4b", alias:"flux2", name:"FLUX.2 Klein", params:"4B DiT", quant:"Q8_G64", cat:"creative-image", mem:12, size:"4.8 GB", speed:"1.63 s @ 1024² (4 steps) · PSNR 33.5 dB", caps:["CUDA","Metal","Vulkan","Apache-2.0"], desc:"Sub-2-second photorealistic 1024×1024 image generation with SageAttn-I8 and NHWC Implicit-GEMM VAE.", cmd:"eureka pull flux2", hf:"https://huggingface.co/black-forest-labs/FLUX.2-klein-4B", webgpu:true },
+      { id:"zimage-turbo-6b", alias:"zimage", name:"Z-Image-Turbo", params:"6.15B DiT", quant:"Q8_G64", cat:"creative-image", mem:16, size:"6.8 GB", speed:"4.27 s @ 1024² · 240 ms NHWC VAE (RTX 3090)", caps:["CUDA","LoRA","Apache-2.0"], desc:"High-craft editorial image synthesis with native PTX TensorCore GEMMs and LoRA hot-swapping.", cmd:"eureka pull zimage", hf:"https://huggingface.co/Tongyi-MAI/Z-Image-Turbo", webgpu:true },
+      { id:"wan22-video", alias:"wan22", name:"Wan 2.2 Video", params:"5B / 14B", quant:"Q8_G64", cat:"creative-video", mem:16, size:"9.2 GB", speed:"NVENC H.264/HEVC/AV1 MP4 · Hero-I2V", caps:["CUDA","Metal","Vulkan","Apache-2.0"], desc:"Native text-to-video and image-to-video generation with BT.709 color accuracy and RES multistep.", cmd:"eureka pull wan22", hf:"https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B", webgpu:true },
+      { id:"ltx23-av-22b", alias:"ltx23", name:"LTX-2.3 Joint A/V", params:"22B", quant:"Q8_G64", cat:"creative-video", mem:24, size:"18.5 GB", speed:"Synchronized video + stereo audio · Cowrie v1.3.1 + W-SHARD", caps:["CUDA","Audio+Video"], desc:"Frontier 22B joint audio-video pipeline with Cowrie prompt caching and W-SHARD take cartridges.", cmd:"eureka pull ltx23", hf:"https://huggingface.co/Lightricks/LTX-2.3", webgpu:true },
+      { id:"trellis2-3d-4b", alias:"trellis2", name:"TRELLIS.2 3D PBR", params:"4B O-Voxel", quant:"FP16/Q8", cat:"creative-3d", mem:16, size:"8.4 GB", speed:"3-stage 512³ O-Voxel PBR GLB export", caps:["CUDA","Metal","Vulkan","MIT"], desc:"Image-to-3D textured PBR mesh generation with BFS matte extraction and clean GLB output.", cmd:"eureka pull trellis2", hf:"https://huggingface.co/microsoft/TRELLIS.2-4B", webgpu:true },
+      { id:"idol-3dgs", alias:"idol", name:"IDOL 1M 3DGS", params:"1M Splats", quant:"FP16", cat:"creative-3d", mem:16, size:"3.2 GB", speed:"Native CUDA 1M 3D Gaussian Splatting", caps:["CUDA","Apache-2.0"], desc:"Single-image 1M 3D Gaussian Splatting reconstruction and orbit turntable rendering.", cmd:"eureka pull idol", hf:"https://huggingface.co/speridlabs/idol", webgpu:true },
+      { id:"acestep-15-xl", alias:"acestep", name:"ACE-Step 1.5 XL", params:"4B SFT", quant:"FP16/Q8", cat:"creative-music", mem:12, size:"5.4 GB", speed:"493–635 ms for 10 s 48 kHz (~20× RT)", caps:["CUDA","Metal","Vulkan","8-Stem","MIT"], desc:"Full-band 48 kHz stereo music & 8-stem synthesis with lyrics, vocal control, and FP32 mastering.", cmd:"eureka pull acestep", hf:"https://huggingface.co/ACE-Music/acestep-v15-xl-sft", webgpu:true },
     ];
 
     function tr(k, fb) { return (window.EurekaI18n && window.EurekaI18n.t(k)) || fb; }
@@ -182,9 +187,10 @@
             ${m.caps.map((c) => `<span class="model-chip">${c}</span>`).join("")}
           </div>
           <div class="mono" style="font-size:11.5px;color:var(--green);margin-top:auto;">${m.speed}</div>
-          <div style="display:flex;gap:6px;align-items:center;padding-top:8px;border-top:1px solid var(--border);">
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--border);">
             <button class="btn btn-sm btn-primary" data-copy-cmd="${m.cmd.replace(/"/g, "&quot;")}">${copyLbl}</button>
             ${m.webgpu ? `<a class="btn btn-sm" href="./app/">${webgpuLbl}</a>` : `<a class="btn btn-sm" href="${guideHref}">${guideLbl}</a>`}
+            ${m.hf ? `<a class="btn btn-sm btn-ghost" href="${m.hf}" target="_blank" rel="noopener">HF ↗</a>` : ""}
           </div>
         </article>
       `).join("") || `<div class="card" style="grid-column:1/-1;text-align:center;color:var(--muted);">${tr("models.empty", "No models match that filter.")}</div>`;

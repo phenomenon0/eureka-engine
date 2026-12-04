@@ -1,21 +1,24 @@
 #!/bin/sh
 # Eureka Engine one-line installer (Linux & macOS).
 #   curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh
-#   sh install.sh [--variant auto|cuda|vulkan|cpu] [--dry-run]
+#   curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --cli-only
+#   sh install.sh [--variant auto|cuda|vulkan|cpu] [--cli-only] [--dry-run]
 #
 # Detects OS/arch/GPU, fetches manifest.json, verifies SHA-256 BEFORE unpacking,
-# installs under ~/.local/share/eureka and links ~/.local/bin/eureka (+ eureka-tray).
+# installs under ~/.local/share/eureka and links ~/.local/bin/eureka (+ eureka-tray unless --cli-only).
 set -eu
 
 dry=0
+cli_only=0
 variant="${EUREKA_VARIANT:-auto}"
 usage() {
-  echo "usage: sh install.sh [--variant auto|cuda|vulkan|cpu] [--dry-run]"
+  echo "usage: sh install.sh [--variant auto|cuda|vulkan|cpu] [--cli-only|--headless] [--dry-run]"
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
+    --cli-only|--headless) cli_only=1; shift ;;
     --variant) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; variant="$2"; shift 2 ;;
     --variant=*) variant="${1#--variant=}"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -65,6 +68,7 @@ bin="${EUREKA_BIN:-$HOME/.local/bin}"
 
 say "Eureka Engine Installer"
 say "  platform : $plat ($os/$arch)"
+say "  mode     : $([ "$cli_only" = "1" ] && echo "engine + CLI only (headless)" || echo "engine + CLI + tray")"
 say "  manifest : $manifest"
 say "  prefix   : $dest"
 say "  bin      : $bin/eureka"
@@ -99,7 +103,8 @@ field() {
 url=$(field url)
 sum=$(field sha256)
 ver=$(field version)
-[ -n "$url" ] || die "no prebuilt bundle listed for $plat in manifest (build from source with: make build-platform)"
+missing=$(field missing)
+[ -n "$url" ] || die "no prebuilt bundle listed for $plat in manifest${missing:+ ($missing)} — build from source: https://github.com/phenomenon0/eureka-engine"
 case "$url" in http://*|https://*) ;; *) url="${manifest%/*}/$url" ;; esac
 
 say "  version  : ${ver:-latest}"
@@ -118,7 +123,7 @@ tar -xzf "$work/eureka.tar.gz" -C "$dest"
 if [ -x "$dest/eureka" ]; then
   ln -sf "$dest/eureka" "$bin/eureka"
 fi
-if [ -x "$dest/eureka-tray" ]; then
+if [ "$cli_only" = "0" ] && [ -x "$dest/eureka-tray" ]; then
   ln -sf "$dest/eureka-tray" "$bin/eureka-tray"
 fi
 
@@ -131,5 +136,9 @@ say ""
 say "Installed Eureka Engine!"
 say "Next steps:"
 say "  eureka doctor          # inspect GPU/VRAM & recommended models"
-say "  eureka serve           # start unified API + Web UI on http://localhost:9932"
-say "  eureka tray            # launch native system tray"
+if [ "$cli_only" = "1" ]; then
+  say "  eureka serve --no-webui  # start headless OpenAI/Anthropic/Creative API on :9932"
+else
+  say "  eureka serve           # start unified API + Web UI on http://localhost:9932"
+  say "  eureka tray            # launch native system tray"
+fi

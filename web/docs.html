@@ -5,7 +5,6 @@
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Docs — Eureka Engine</title>
   <meta name="description" content="Complete guide to installing, running, and building on Eureka Engine — CLI, local server, OpenAI &amp; Anthropic APIs, Decision Models, Creative Studio, and Coding Agents." />
-  <meta name="theme-color" content="#060709" />
   <link rel="canonical" href="https://omenworks.dev/eureka-engine/docs.html" />
   <link rel="alternate" hreflang="x-default" href="https://omenworks.dev/eureka-engine/docs.html" />
   <link rel="alternate" hreflang="en" href="https://omenworks.dev/eureka-engine/docs.html" />
@@ -27,7 +26,7 @@
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500;600&family=Instrument+Sans:wght@400;500;600&display=swap" />
   <script>
     (function () {
       var ua = navigator.userAgent;
@@ -44,8 +43,8 @@
       <div class="nav-left">
         <a class="omen-crumb" href="https://omenworks.dev/">← OmenWorks</a>
         <a class="brand-link" href="./index.html">
-          <svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><rect width="64" height="64" rx="10" fill="#131821" stroke="rgba(245,158,11,0.45)" stroke-width="2"/><path d="M18 19H46V25H25V29.5H42V35.5H25V40H46V46H18V19Z" fill="#F5F7FA"/><rect x="40" y="29" width="7" height="7" fill="#F59E0B"/></svg>
-          Eureka Engine
+          <svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><rect width="64" height="64" rx="14" fill="currentColor"/><path d="M19 19H45V25H26V29.5H41V35.5H26V40H45V46H19V19Z" fill="var(--bg)"/><circle cx="43" cy="32.5" r="3.4" fill="#10B981"/></svg>
+          Eureka
         </a>
         <nav class="nav-links" aria-label="Primary">
           <a href="./models.html" data-i18n="nav.models">Models</a>
@@ -56,28 +55,21 @@
       </div>
       <div class="nav-right">
         <div data-lang-slot></div>
-        <a class="nav-pill" id="local-daemon-pill" href="./studio.html#bridge"><span class="dot"></span><span data-i18n="nav.connect">Connect Eureka</span></a>
-        <a class="nav-btn" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener" data-i18n="nav.github">GitHub</a>
-        <button class="nav-btn" data-theme-toggle type="button" aria-label="Toggle theme">Dark</button>
+        <a class="pill mono" id="local-daemon-pill" href="./app/"><span class="dot"></span><span data-i18n="nav.connect">Connect Eureka</span></a>
+        <a class="btn btn-sm btn-ghost" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener" data-i18n="nav.github">GitHub</a>
+        <button class="btn btn-sm" data-theme-toggle type="button">Dark</button>
       </div>
     </div>
+    <nav class="mobile-subnav" aria-label="Mobile navigation">
+      <a href="./index.html" data-i18n="footer.home">Home</a>
+      <a href="./models.html" data-i18n="nav.models">Models</a>
+      <a href="./docs.html" class="active" data-i18n="nav.docs">Docs</a>
+      <a href="./app/" class="mnav-cta" data-i18n="nav.webgpu">WebGPU App</a>
+      <a href="./studio.html#inspector" data-i18n="nav.inspector">GGUF Inspector</a>
+      <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener" data-i18n="nav.github">GitHub</a>
+      <a href="https://omenworks.dev/">← OmenWorks</a>
+    </nav>
   </header>
-
-  <section class="sub-hero">
-    <div class="container">
-      <div class="section-eyebrow" data-i18n="docs.eyebrow">DOCUMENTATION</div>
-      <h1 data-i18n="docs.intro_t">Introduction</h1>
-      <p>Complete reference for installing, configuring, and integrating Eureka Engine across macOS, Linux, Windows, and WebGPU.</p>
-      <div class="sub-hero-pills">
-        <a href="#installation"><b>01</b> Install</a>
-        <a href="#quickstart"><b>02</b> Quickstart</a>
-        <a href="#api"><b>03</b> OpenAI · Anthropic · SystemOne</a>
-        <a href="#agents"><b>04</b> Coding Agents</a>
-        <a href="#creative-studio"><b>05</b> Creative Studio</a>
-        <a href="#backends"><b>06</b> Backends</a>
-      </div>
-    </div>
-  </section>
 
   <div class="docs-shell">
     <aside class="docs-nav">
@@ -111,7 +103,8 @@
 
     <article class="docs-article">
       <section id="introduction">
-        <h2 style="margin-top:0;border-top:0;padding-top:0;" data-i18n="docs.intro_t">Introduction</h2>
+        <div class="section-eyebrow" data-i18n="docs.eyebrow">DOCUMENTATION</div>
+        <h1 data-i18n="docs.intro_t">Introduction</h1>
         <p data-i18n-html="docs.intro_p1"><strong>Eureka Engine</strong> is a unified, zero-Python native AI runtime and menu bar / system tray app for macOS, Linux, and Windows. It runs open LLMs, resident vision encoders, single-pass decision models, and native Creative Studio pipelines (Image, Video, 3D, and Music) directly on your own hardware.</p>
         <p data-i18n-html="docs.intro_p2">One tiny binary (<code>eureka</code>, ~700 KB) manages hardware auto-fit, shared Hugging Face cache discovery, 5-minute idle auto-unload, and exposes a single local server on <code>http://localhost:9932</code> with a built-in browser interface.</p>
       </section>
@@ -120,10 +113,14 @@
         <h2 data-i18n="docs.install_t">Installation</h2>
         <h3>Linux &amp; macOS</h3>
         <pre class="code-block">curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh</pre>
+        <h3>Engine &amp; CLI Only (Headless / Servers / Docker — no desktop tray)</h3>
+        <pre class="code-block">curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --cli-only
+eureka serve --no-webui</pre>
         <h3>Windows (PowerShell)</h3>
         <pre class="code-block">irm https://omenworks.dev/eureka-engine/install.ps1 | iex</pre>
         <h3>Homebrew &amp; Winget</h3>
-        <pre class="code-block">brew install --cask phenomenon0/tap/eureka-app
+        <pre class="code-block">brew install phenomenon0/tap/eureka              # Engine + CLI only
+brew install --cask phenomenon0/tap/eureka-app   # macOS menu bar app + CLI
 winget install Phenomenon0.Eureka</pre>
         <pre class="code-block">eureka doctor</pre>
       </section>
@@ -231,7 +228,7 @@ eureka creative music "warm analog lo-fi jazz with upright bass" --model acestep
           <thead><tr><th>Backend</th><th>Platforms</th><th>Capabilities</th></tr></thead>
           <tbody>
             <tr><td><strong>CUDA</strong></td><td>Linux &amp; Windows (<code>sm_75</code>–<code>sm_120</code>)</td><td>Qwen4 35B-A3B (189.9 B=1 · 414.1 MTP · 4,513 pp2048), Zero-update CUDA Graphs, IMMA MoE, Resident Vision, all 7 Creative engines</td></tr>
-            <tr><td><strong>Metal</strong></td><td>macOS Apple Silicon &amp; iOS</td><td>Unified memory Metal 4 + simdgroup MMA Qwen4/Qwen3.5, native menu bar app, portable Creative HAL</td></tr>
+            <tr><td><strong>Metal</strong></td><td>macOS Apple Silicon &amp; iOS</td><td>Metal 4 + Wave-7C/8 QuaRot Full-K Hadamard W4A8/W8A8 NAX (<code>3,565–3,667</code> pp2048, <code>17.93 GiB</code> <code>.em4c</code> on M5 Pro), native menu bar app, portable Creative HAL</td></tr>
             <tr><td><strong>Vulkan</strong></td><td>Linux &amp; Windows (AMD / Intel / NVIDIA)</td><td>Vulkan 1.3 BDA + DP4A Qwen4 35B-A3B (37.9 tok/s 3090, live AMD RADV hybrid) + SPIR-V T1–T5 &amp; Vulkan Creative HAL</td></tr>
             <tr><td><strong>WebGPU</strong></td><td>Zero-install browser (<a href="./app/" style="text-decoration:underline;">Eureka App</a>)</td><td>Full WGSL Qwen3.5 + Qwen4 (HC-4 + Zero-VRAM PLE + split GGUF), Cowrie WASM, Whisper/Kokoro/SmolVLM senses, OPFS cache</td></tr>
           </tbody>

@@ -1,0 +1,1 @@
+import{_r as e}from"./index-9OSGZN4e.js";function t(){return e()!==`one`}function n(){return t()?`this computer`:`this phone`}export{n as t};

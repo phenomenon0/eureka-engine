@@ -39,14 +39,20 @@ impl EngineBinaries {
             }
         }
         if let Ok(exe) = std::env::current_exe() {
-            if let Some(dir) = exe.parent() {
+            let real_exe = fs::canonicalize(&exe).unwrap_or(exe);
+            if let Some(dir) = real_exe.parent() {
                 search_dirs.push(dir.to_path_buf());
                 search_dirs.push(dir.join("cuda"));
                 search_dirs.push(dir.join("metal"));
                 search_dirs.push(dir.join("vulkan"));
+                search_dirs.push(dir.join("cpu"));
             }
         }
         let home = home_dir();
+        search_dirs.push(home.join(".local/share/eureka/cuda"));
+        search_dirs.push(home.join(".local/share/eureka/metal"));
+        search_dirs.push(home.join(".local/share/eureka/vulkan"));
+        search_dirs.push(home.join(".local/share/eureka/cpu"));
         search_dirs.push(home.join(".local/share/eureka/engine/cuda"));
         search_dirs.push(home.join(".local/share/eureka/engine/metal"));
         search_dirs.push(home.join(".local/share/eureka/engine/vulkan"));

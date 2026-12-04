@@ -2,7 +2,7 @@
 // hosts manifest; do not edit by hand, test/services-hosts.test.ts fails when this file is stale). Where the in-tab senses'
 // weights come from. "local": ../models/ next to this page (the Mac's static host). "hf": Hugging Face resolve URLs (CORS *,
 // Range 206), so a host serves code only, never model bytes. The box bundle ships "hf" (tools/make-bundle.sh rewrites the next line).
-export const MODELS = "local";
+export const MODELS = "hf";
 export const HF = MODELS === "hf";
 const site = new URL("../", import.meta.url);
 /** The one manifest (src/services/hosts/manifest.ts), verbatim: the app's .gguf files and the senses' weights. */

@@ -91,14 +91,18 @@
   }
 
   let daemonConnected = false;
+  let daemonBackend = "";
   function renderDaemonPill() {
     const badge = document.getElementById("local-daemon-pill");
     if (!badge) return;
     if (daemonConnected) {
-      badge.innerHTML = `<span class="dot online"></span>${tr("nav.connected", "Connected · :9932")}`;
-      badge.href = "http://127.0.0.1:9932/";
+      const label = tr("nav.connected", "Connected · :9932");
+      badge.innerHTML = `<span class="dot online"></span>${daemonBackend ? `${label} (${daemonBackend})` : label}`;
+      badge.href = "./app/?endpoint=" + encodeURIComponent("http://127.0.0.1:9932");
+      badge.title = "Open Eureka App paired to your local eureka serve (:9932) daemon";
     } else {
       badge.innerHTML = `<span class="dot"></span>${tr("nav.connect", "Connect Eureka")}`;
+      badge.href = "./app/";
     }
   }
 
@@ -111,7 +115,9 @@
       const res = await fetch("http://127.0.0.1:9932/health", { signal: ctrl.signal });
       clearTimeout(timer);
       if (res.ok) {
+        const j = await res.json().catch(() => null);
         daemonConnected = true;
+        daemonBackend = j && j.backend ? String(j.backend).toUpperCase() : "";
         renderDaemonPill();
       }
     } catch (_) {}
