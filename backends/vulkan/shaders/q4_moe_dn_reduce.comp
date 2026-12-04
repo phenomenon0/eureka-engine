@@ -1,0 +1,77 @@
+// backends/vulkan/shaders/q4_moe_dn_reduce.comp — Fused Routed MoE Down + Weighted Top-K Reduction
+// Grid: (D, M, 1), Local: (64, 1, 1)
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+  uint64_t exp_tab_ptr; // Q4ExpPtr { u64 gate, u64 up, u64 down } (24 bytes each)
+  uint64_t top_ids_ptr; // i32[M * k_used]
+  uint64_t top_w_ptr;   // f32[M * k_used]
+  uint64_t act_ptr;     // FP32 [M * k_used, n_ff_exp]
+  uint64_t act_q8_ptr;  // Q8_1 [M * k_used, n_ff_exp/32] (0 if FP32 --exact mode)
+  uint64_t out_ptr;     // FP32 [M, D]
+  uint64_t lut_ptr;
+  uint direct_active;
+  uint down_ty;
+  uint M;
+  uint D;
+  uint n_ff_exp;
+  uint k_used;
+} pc;
+
+shared float s_sub[8];
+
+float reduce64_t0(float v) {
+  v = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return v;
+  if (subgroupElect()) s_sub[gl_SubgroupID] = v;
+  barrier();
+  float sum = 0.0;
+  if (gl_LocalInvocationID.x == 0u) {
+    for (uint i = 0u; i < gl_NumSubgroups; i++) sum += s_sub[i];
+  }
+  return sum;
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint m = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  if (r >= pc.D || m >= pc.M) return;
+
+  uint64_t rb = q4_row_bytes(pc.down_ty, pc.n_ff_exp);
+  bool use_q8 = (pc.act_q8_ptr != 0ul && pc.down_ty != Q4_TY_F32 && pc.down_ty != Q4_TY_F16 && pc.down_ty != Q4_TY_BF16);
+  uint64_t aq_stride = uint64_t(pc.n_ff_exp >> 5u) * 40ul;
+
+  float total = 0.0;
+  for (uint k = 0u; k < pc.k_used; k++) {
+    uint slot = m * pc.k_used + k;
+    uint eidx = (pc.direct_active != 0u) ? slot : uint(I32Buf(pc.top_ids_ptr).d[slot]);
+    uint64_t down_base = U64Buf(pc.exp_tab_ptr + uint64_t(eidx) * 24ul).d[2];
+    uint64_t row = down_base + uint64_t(r) * rb;
+    float w = F32Buf(pc.top_w_ptr).d[slot];
+    float part = 0.0;
+#if FMT == 23
+    part = q4_dp4a_iq4_xs(row, pc.act_q8_ptr + uint64_t(slot) * aq_stride, pc.n_ff_exp, tid);
+#elif FMT == 12
+    part = q4_dp4a_q4_k(row, pc.act_q8_ptr + uint64_t(slot) * aq_stride, pc.n_ff_exp, tid);
+#elif FMT == 13
+    part = q4_dp4a_q5_k(row, pc.act_q8_ptr + uint64_t(slot) * aq_stride, pc.n_ff_exp, tid);
+#elif FMT == 14
+    part = q4_dp4a_q6_k(row, pc.act_q8_ptr + uint64_t(slot) * aq_stride, pc.n_ff_exp, tid);
+#elif FMT == 22
+    part = q4_dp4a_iq2_s(row, pc.act_q8_ptr + uint64_t(slot) * aq_stride, pc.n_ff_exp, tid, pc.lut_ptr);
+#else
+    if (use_q8) {
+      part = q4_dp4a_generic(row, pc.down_ty, pc.act_q8_ptr + uint64_t(slot) * aq_stride, pc.n_ff_exp, tid, pc.lut_ptr);
+    } else {
+      uint64_t a = pc.act_ptr + uint64_t(slot) * uint64_t(pc.n_ff_exp) * 4ul;
+      for (uint j = tid; j < pc.n_ff_exp; j += 64u) {
+        part = fma(q4_dequant_elem(row, pc.down_ty, j, pc.lut_ptr), F32Buf(a).d[j], part);
+      }
+    }
+#endif
+    total = fma(w, part, total);
+  }
+  float out_v = reduce64_t0(total);
+  if (tid == 0u) st_f32_64(pc.out_ptr, uint64_t(m) * uint64_t(pc.D) + uint64_t(r), out_v);
+}

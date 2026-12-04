@@ -77,7 +77,11 @@ static void ink_mkdirs(const char* dir) {
   if (n == 0 || n >= sizeof tmp) return;
   memcpy(tmp, dir, n + 1);
   for (size_t k = 1; k < n; k++) {
-    if (tmp[k] == '/') { tmp[k] = 0; mkdir(tmp, 0755); tmp[k] = '/'; }
+    if (tmp[k] == '/' || tmp[k] == '\\') {
+      if (k == 2 && tmp[1] == ':') continue;
+      char sep = tmp[k];
+      tmp[k] = 0; mkdir(tmp, 0755); tmp[k] = sep;
+    }
   }
   mkdir(tmp, 0700);
 }
@@ -110,9 +114,14 @@ static int ink_cuda_init(InkCuda* ic, char* err, size_t err_cap) {
   const char* ex = getenv("BEND_GPU_CACHE_DIR");
   const char* xdg = getenv("XDG_CACHE_HOME");
   const char* home = getenv("HOME");
+  const char* la = getenv("LOCALAPPDATA");
+  const char* td = getenv("TEMP");
+  if (!td || !*td) td = getenv("TMP");
   if (ex && *ex) snprintf(cache_dir, sizeof cache_dir, "%s", ex);
   else if (xdg && xdg[0] == '/') snprintf(cache_dir, sizeof cache_dir, "%s/eureka/nvrtc", xdg);
   else if (home && home[0] == '/') snprintf(cache_dir, sizeof cache_dir, "%s/.cache/eureka/nvrtc", home);
+  else if (la && *la) snprintf(cache_dir, sizeof cache_dir, "%s/Eureka/nvrtc", la);
+  else if (td && *td) snprintf(cache_dir, sizeof cache_dir, "%s/eureka-nvrtc-cache", td);
   if (cache_dir[0]) {
     ink_mkdirs(cache_dir);
     snprintf(cache_path, sizeof cache_path, "%s/inkling-%016llx-sm%d%d.gpu",

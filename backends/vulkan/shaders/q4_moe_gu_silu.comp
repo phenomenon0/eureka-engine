@@ -1,0 +1,109 @@
+// backends/vulkan/shaders/q4_moe_gu_silu.comp — Fused Routed MoE Gate + Up + SiLU
+// Grid: (n_ff_exp, M * k_used, 1), Local: (64, 1, 1)
+// Supports both resident exp_tab[256] and hybrid GPU LRU active_exp[M*k_used] (`direct_active != 0`)
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+  uint64_t exp_tab_ptr; // Q4ExpPtr { u64 gate, u64 up, u64 down } (24 bytes each)
+  uint64_t top_ids_ptr; // i32[M * k_used]
+  uint64_t x_ptr;       // FP32 [M, D]
+  uint64_t xq_ptr;      // Q8_1 [M, D/32] (0 if FP32 --exact mode)
+  uint64_t out_ptr;     // FP32 [M * k_used, n_ff_exp]
+  uint64_t lut_ptr;
+  uint direct_active;
+  uint gate_ty;
+  uint up_ty;
+  uint M;
+  uint D;
+  uint n_ff_exp;
+  uint k_used;
+} pc;
+
+shared float s_sub[8];
+
+float reduce64_t0(float v) {
+  v = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return v;
+  if (subgroupElect()) s_sub[gl_SubgroupID] = v;
+  barrier();
+  float sum = 0.0;
+  if (gl_LocalInvocationID.x == 0u) {
+    for (uint i = 0u; i < gl_NumSubgroups; i++) sum += s_sub[i];
+  }
+  return sum;
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint slot = gl_WorkGroupID.y;
+  uint tid = gl_LocalInvocationID.x;
+  uint m = slot / pc.k_used;
+  if (r >= pc.n_ff_exp || m >= pc.M) return;
+
+  uint eidx = (pc.direct_active != 0u) ? slot : uint(I32Buf(pc.top_ids_ptr).d[slot]);
+  uint64_t ep = pc.exp_tab_ptr + uint64_t(eidx) * 24ul;
+  uint64_t gate_base = U64Buf(ep).d[0];
+  uint64_t up_base   = U64Buf(ep).d[1];
+
+  uint64_t wg = gate_base + uint64_t(r) * q4_row_bytes(pc.gate_ty, pc.D);
+  uint64_t wu = up_base   + uint64_t(r) * q4_row_bytes(pc.up_ty, pc.D);
+
+  float ag = 0.0, au = 0.0;
+#if FMT == 23
+  // Specialized zero-spill fused IQ4_XS gate+up loop (~11 KB SPIR-V!)
+  uint64_t xqm = pc.xq_ptr + uint64_t(m) * uint64_t(pc.D >> 5u) * 40ul;
+  uint nsb = pc.D >> 8u, sb0 = tid >> 5u, l32 = tid & 31u, ib = l32 >> 2u, k4 = l32 & 3u;
+  for (uint sb = sb0; sb < nsb; sb += 2u) {
+    Q8_1Buf xb = Q8_1Buf(xqm + uint64_t(8u * sb + ib) * 40ul);
+    int x0 = int(xb.qs[k4]), x1 = int(xb.qs[k4 + 4u]);
+    float xd = xb.d;
+    {
+      uint64_t B = wg + uint64_t(sb) * 136ul;
+      uint h0 = ld_u32_al4(B), h1 = ld_u32_al4(B + 4ul);
+      float sc = q4_f16(h0 & 0xffffu) * float(int(((h1 >> (4u * ib)) & 15u) | (((h0 >> (16u + 2u * ib)) & 3u) << 4u)) - 32);
+      uint qv = ld_u32_al4(B + uint64_t(8u + 16u * ib + 4u * k4));
+      int wl = int(pack_i8x4(kIQ4NL[qv & 15u], kIQ4NL[(qv >> 8u) & 15u], kIQ4NL[(qv >> 16u) & 15u], kIQ4NL[(qv >> 24u) & 15u]));
+      int wh = int(pack_i8x4(kIQ4NL[(qv >> 4u) & 15u], kIQ4NL[(qv >> 12u) & 15u], kIQ4NL[(qv >> 20u) & 15u], kIQ4NL[(qv >> 28u) & 15u]));
+      ag = fma(sc * xd, float(dotPacked4x8EXT(wl, x0) + dotPacked4x8EXT(wh, x1)), ag);
+    }
+    {
+      uint64_t B = wu + uint64_t(sb) * 136ul;
+      uint h0 = ld_u32_al4(B), h1 = ld_u32_al4(B + 4ul);
+      float sc = q4_f16(h0 & 0xffffu) * float(int(((h1 >> (4u * ib)) & 15u) | (((h0 >> (16u + 2u * ib)) & 3u) << 4u)) - 32);
+      uint qv = ld_u32_al4(B + uint64_t(8u + 16u * ib + 4u * k4));
+      int wl = int(pack_i8x4(kIQ4NL[qv & 15u], kIQ4NL[(qv >> 8u) & 15u], kIQ4NL[(qv >> 16u) & 15u], kIQ4NL[(qv >> 24u) & 15u]));
+      int wh = int(pack_i8x4(kIQ4NL[(qv >> 4u) & 15u], kIQ4NL[(qv >> 12u) & 15u], kIQ4NL[(qv >> 20u) & 15u], kIQ4NL[(qv >> 28u) & 15u]));
+      au = fma(sc * xd, float(dotPacked4x8EXT(wl, x0) + dotPacked4x8EXT(wh, x1)), au);
+    }
+  }
+#elif FMT == 12
+  uint64_t xqm = pc.xq_ptr + uint64_t(m) * uint64_t(pc.D >> 5u) * 40ul;
+  ag = q4_dp4a_q4_k(wg, xqm, pc.D, tid);
+  au = q4_dp4a_q4_k(wu, xqm, pc.D, tid);
+#elif FMT == 22
+  uint64_t xqm = pc.xq_ptr + uint64_t(m) * uint64_t(pc.D >> 5u) * 40ul;
+  ag = q4_dp4a_iq2_s(wg, xqm, pc.D, tid, pc.lut_ptr);
+  au = q4_dp4a_iq2_s(wu, xqm, pc.D, tid, pc.lut_ptr);
+#else
+  bool use_q8 = (pc.xq_ptr != 0ul && pc.gate_ty != Q4_TY_F32 && pc.gate_ty != Q4_TY_F16 && pc.gate_ty != Q4_TY_BF16);
+  if (use_q8) {
+    uint64_t xqm = pc.xq_ptr + uint64_t(m) * uint64_t(pc.D >> 5u) * 40ul;
+    ag = q4_dp4a_generic(wg, pc.gate_ty, xqm, pc.D, tid, pc.lut_ptr);
+    au = q4_dp4a_generic(wu, pc.up_ty,   xqm, pc.D, tid, pc.lut_ptr);
+  } else {
+    uint64_t xm = pc.x_ptr + uint64_t(m) * uint64_t(pc.D) * 4ul;
+    for (uint k = tid; k < pc.D; k += 64u) {
+      float xv = F32Buf(xm).d[k];
+      ag = fma(q4_dequant_elem(wg, pc.gate_ty, k, pc.lut_ptr), xv, ag);
+      au = fma(q4_dequant_elem(wu, pc.up_ty,   k, pc.lut_ptr), xv, au);
+    }
+  }
+#endif
+
+  float gv = reduce64_t0(ag);
+  if (gl_NumSubgroups > 1u) barrier();
+  float uv = reduce64_t0(au);
+  if (tid == 0u) {
+    st_f32_64(pc.out_ptr, uint64_t(slot) * uint64_t(pc.n_ff_exp) + uint64_t(r), q4_silu(gv) * uv);
+  }
+}

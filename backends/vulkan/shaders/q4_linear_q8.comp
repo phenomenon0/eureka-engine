@@ -1,0 +1,235 @@
+// backends/vulkan/shaders/q4_linear_q8.comp — Fast DP4A Quantized Linear (M=1 decode & BM=4 prefill!)
+// Compiled with -DFMT=0(GENERIC), 8(Q8_0), 12(Q4_K), 13(Q5_K), 14(Q6_K), 20(IQ4_NL), 22(IQ2_S), 23(IQ4_XS)
+// Grid: (N, (M + bm - 1) / bm, 1), Local: (64, 1, 1) — 100% active lanes on wave32 & wave64!
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+  uint64_t w_ptr;
+  uint64_t xq_ptr;
+  uint64_t y_ptr;
+  uint64_t lut_ptr;
+  uint ty;
+  uint M;
+  uint N;
+  uint K;
+  uint bm; // 1 for decode, 4 for prefill weight-broadcast
+} pc;
+
+shared float s_sub[8];
+
+float reduce64_t0(float v) {
+  v = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return v;
+  if (subgroupElect()) s_sub[gl_SubgroupID] = v;
+  barrier();
+  float sum = 0.0;
+  if (gl_LocalInvocationID.x == 0u) {
+    for (uint i = 0u; i < gl_NumSubgroups; i++) sum += s_sub[i];
+  }
+  return sum;
+}
+
+float eval_dot(uint64_t row, uint64_t xq, uint tid) {
+#if FMT == 8
+  return q4_dp4a_q8_0(row, xq, pc.K, tid);
+#elif FMT == 12
+  return q4_dp4a_q4_k(row, xq, pc.K, tid);
+#elif FMT == 13
+  return q4_dp4a_q5_k(row, xq, pc.K, tid);
+#elif FMT == 14
+  return q4_dp4a_q6_k(row, xq, pc.K, tid);
+#elif FMT == 20
+  return q4_dp4a_iq4_nl(row, xq, pc.K, tid);
+#elif FMT == 22
+  return q4_dp4a_iq2_s(row, xq, pc.K, tid, pc.lut_ptr);
+#elif FMT == 23
+  return q4_dp4a_iq4_xs(row, xq, pc.K, tid);
+#else
+  return q4_dp4a_generic(row, pc.ty, xq, pc.K, tid, pc.lut_ptr);
+#endif
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint m0 = gl_WorkGroupID.y * pc.bm;
+  uint tid = gl_LocalInvocationID.x;
+  if (r >= pc.N || m0 >= pc.M) return;
+
+  uint64_t rb = q4_row_bytes(pc.ty, pc.K);
+  uint64_t row = pc.w_ptr + uint64_t(r) * rb;
+  uint64_t x_stride = uint64_t(pc.K >> 5u) * 40ul;
+
+  uint mt = min(pc.bm, pc.M - m0);
+  if (mt == 1u) {
+    float v = reduce64_t0(eval_dot(row, pc.xq_ptr + uint64_t(m0) * x_stride, tid));
+    if (tid == 0u) st_f32_64(pc.y_ptr, uint64_t(m0) * uint64_t(pc.N) + uint64_t(r), v);
+    return;
+  }
+
+  // Weight-broadcast BM=4 prefill for hot formats (reads W ONCE per 4 prompt tokens!)
+#if FMT == 23
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  uint nsb = pc.K >> 8u, sb0 = tid >> 5u, l32 = tid & 31u, ib = l32 >> 2u, k4 = l32 & 3u;
+  for (uint sb = sb0; sb < nsb; sb += 2u) {
+    uint64_t B = row + uint64_t(sb) * 136ul;
+    uint hdr0 = ld_u32_al4(B), hdr1 = ld_u32_al4(B + 4ul);
+    float sc = q4_f16(hdr0 & 0xffffu) * float(int(((hdr1 >> (4u * ib)) & 15u) | (((hdr0 >> (16u + 2u * ib)) & 3u) << 4u)) - 32);
+    uint qv = ld_u32_al4(B + uint64_t(8u + 16u * ib + 4u * k4));
+    int wl = int(pack_i8x4(kIQ4NL[qv & 15u], kIQ4NL[(qv >> 8u) & 15u], kIQ4NL[(qv >> 16u) & 15u], kIQ4NL[(qv >> 24u) & 15u]));
+    int wh = int(pack_i8x4(kIQ4NL[(qv >> 4u) & 15u], kIQ4NL[(qv >> 12u) & 15u], kIQ4NL[(qv >> 20u) & 15u], kIQ4NL[(qv >> 28u) & 15u]));
+    uint64_t boff = uint64_t(8u * sb + ib) * 40ul;
+    for (uint t = 0u; t < mt; t++) {
+      Q8_1Buf xb = Q8_1Buf(pc.xq_ptr + uint64_t(m0 + t) * x_stride + boff);
+      float s = float(dotPacked4x8EXT(wl, int(xb.qs[k4])) + dotPacked4x8EXT(wh, int(xb.qs[k4 + 4u]))) * sc * xb.d;
+      if (t == 0u) a0 += s; else if (t == 1u) a1 += s; else if (t == 2u) a2 += s; else a3 += s;
+    }
+  }
+  float r0 = reduce64_t0(a0); if (gl_NumSubgroups > 1u) barrier();
+  float r1 = (mt > 1u) ? reduce64_t0(a1) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r2 = (mt > 2u) ? reduce64_t0(a2) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r3 = (mt > 3u) ? reduce64_t0(a3) : 0.0;
+  if (tid == 0u) {
+    st_f32_64(pc.y_ptr, uint64_t(m0) * uint64_t(pc.N) + uint64_t(r), r0);
+    if (mt > 1u) st_f32_64(pc.y_ptr, uint64_t(m0 + 1u) * uint64_t(pc.N) + uint64_t(r), r1);
+    if (mt > 2u) st_f32_64(pc.y_ptr, uint64_t(m0 + 2u) * uint64_t(pc.N) + uint64_t(r), r2);
+    if (mt > 3u) st_f32_64(pc.y_ptr, uint64_t(m0 + 3u) * uint64_t(pc.N) + uint64_t(r), r3);
+  }
+#elif FMT == 12
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  uint nsb = pc.K >> 8u, sb0 = tid >> 5u, l32 = tid & 31u, g = l32 >> 3u, k8 = l32 & 7u;
+  for (uint sb = sb0; sb < nsb; sb += 2u) {
+    uint64_t B = row + uint64_t(sb) * 144ul;
+    uint dm = ld_u32_al4(B);
+    float d = q4_f16(dm & 0xffffu), dmin = q4_f16(dm >> 16u);
+    uint s0 = ld_u32_al4(B + 4ul), s1 = ld_u32_al4(B + 8ul), s2 = ld_u32_al4(B + 12ul);
+    uint sc0, m0s, sc1, m1s;
+    if (g == 0u)      { sc0 = s0 & 63u;         m0s = s1 & 63u;         sc1 = (s0 >> 8u) & 63u;  m1s = (s1 >> 8u) & 63u; }
+    else if (g == 1u) { sc0 = (s0 >> 16u) & 63u; m0s = (s1 >> 16u) & 63u; sc1 = (s0 >> 24u) & 63u; m1s = (s1 >> 24u) & 63u; }
+    else if (g == 2u) { sc0 = (s2 & 15u)|((s0>>2u)&0x30u); m0s = ((s2>>4u)&15u)|((s1>>2u)&0x30u); sc1 = ((s2>>8u)&15u)|((s0>>10u)&0x30u); m1s = ((s2>>12u)&15u)|((s1>>10u)&0x30u); }
+    else              { sc0 = ((s2>>16u)&15u)|((s0>>18u)&0x30u); m0s = ((s2>>20u)&15u)|((s1>>18u)&0x30u); sc1 = ((s2>>24u)&15u)|((s0>>26u)&0x30u); m1s = ((s2>>28u)&15u)|((s1>>26u)&0x30u); }
+    uint qv = ld_u32_al4(B + uint64_t(16u + 32u * g + 4u * k8));
+    int ql = int(qv & 0x0f0f0f0fu), qh = int((qv >> 4u) & 0x0f0f0f0fu);
+    uint64_t bo0 = uint64_t(8u * sb + 2u * g) * 40ul;
+    for (uint t = 0u; t < mt; t++) {
+      uint64_t xp = pc.xq_ptr + uint64_t(m0 + t) * x_stride + bo0;
+      Q8_1Buf b0 = Q8_1Buf(xp), b1 = Q8_1Buf(xp + 40ul);
+      float res = d * (float(sc0) * b0.d * float(dotPacked4x8EXT(ql, int(b0.qs[k8])))
+                     + float(sc1) * b1.d * float(dotPacked4x8EXT(qh, int(b1.qs[k8]))));
+      if (k8 == 0u) res = fma(-dmin, float(m0s) * b0.s + float(m1s) * b1.s, res);
+      if (t == 0u) a0 += res; else if (t == 1u) a1 += res; else if (t == 2u) a2 += res; else a3 += res;
+    }
+  }
+  float r0 = reduce64_t0(a0); if (gl_NumSubgroups > 1u) barrier();
+  float r1 = (mt > 1u) ? reduce64_t0(a1) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r2 = (mt > 2u) ? reduce64_t0(a2) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r3 = (mt > 3u) ? reduce64_t0(a3) : 0.0;
+  if (tid == 0u) {
+    st_f32_64(pc.y_ptr, uint64_t(m0) * uint64_t(pc.N) + uint64_t(r), r0);
+    if (mt > 1u) st_f32_64(pc.y_ptr, uint64_t(m0 + 1u) * uint64_t(pc.N) + uint64_t(r), r1);
+    if (mt > 2u) st_f32_64(pc.y_ptr, uint64_t(m0 + 2u) * uint64_t(pc.N) + uint64_t(r), r2);
+    if (mt > 3u) st_f32_64(pc.y_ptr, uint64_t(m0 + 3u) * uint64_t(pc.N) + uint64_t(r), r3);
+  }
+#elif FMT == 13
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  uint nsb = pc.K >> 8u, sb0 = tid >> 5u, l32 = tid & 31u, g = l32 >> 3u, k8 = l32 & 7u;
+  for (uint sb = sb0; sb < nsb; sb += 2u) {
+    uint64_t B = row + uint64_t(sb) * 176ul;
+    uint dm = ld_u32_al4(B);
+    float d = q4_f16(dm & 0xffffu), dmin = q4_f16(dm >> 16u);
+    uint s0 = ld_u32_al4(B + 4ul), s1 = ld_u32_al4(B + 8ul), s2 = ld_u32_al4(B + 12ul);
+    uint sc0, m0s, sc1, m1s;
+    if (g == 0u)      { sc0 = s0 & 63u;         m0s = s1 & 63u;         sc1 = (s0 >> 8u) & 63u;  m1s = (s1 >> 8u) & 63u; }
+    else if (g == 1u) { sc0 = (s0 >> 16u) & 63u; m0s = (s1 >> 16u) & 63u; sc1 = (s0 >> 24u) & 63u; m1s = (s1 >> 24u) & 63u; }
+    else if (g == 2u) { sc0 = (s2 & 15u)|((s0>>2u)&0x30u); m0s = ((s2>>4u)&15u)|((s1>>2u)&0x30u); sc1 = ((s2>>8u)&15u)|((s0>>10u)&0x30u); m1s = ((s2>>12u)&15u)|((s1>>10u)&0x30u); }
+    else              { sc0 = ((s2>>16u)&15u)|((s0>>18u)&0x30u); m0s = ((s2>>20u)&15u)|((s1>>18u)&0x30u); sc1 = ((s2>>24u)&15u)|((s0>>26u)&0x30u); m1s = ((s2>>28u)&15u)|((s1>>26u)&0x30u); }
+    uint qh = ld_u32_al4(B + uint64_t(16u + 4u * k8));
+    uint qv = ld_u32_al4(B + uint64_t(48u + 32u * g + 4u * k8));
+    int w0 = int((qv & 0x0f0f0f0fu) | (((qh >> (2u * g)) & 0x01010101u) << 4u));
+    int w1 = int(((qv >> 4u) & 0x0f0f0f0fu) | (((qh >> (2u * g + 1u)) & 0x01010101u) << 4u));
+    uint64_t bo0 = uint64_t(8u * sb + 2u * g) * 40ul;
+    for (uint t = 0u; t < mt; t++) {
+      uint64_t xp = pc.xq_ptr + uint64_t(m0 + t) * x_stride + bo0;
+      Q8_1Buf b0 = Q8_1Buf(xp), b1 = Q8_1Buf(xp + 40ul);
+      float res = d * (float(sc0) * b0.d * float(dotPacked4x8EXT(w0, int(b0.qs[k8])))
+                     + float(sc1) * b1.d * float(dotPacked4x8EXT(w1, int(b1.qs[k8]))));
+      if (k8 == 0u) res = fma(-dmin, float(m0s) * b0.s + float(m1s) * b1.s, res);
+      if (t == 0u) a0 += res; else if (t == 1u) a1 += res; else if (t == 2u) a2 += res; else a3 += res;
+    }
+  }
+  float r0 = reduce64_t0(a0); if (gl_NumSubgroups > 1u) barrier();
+  float r1 = (mt > 1u) ? reduce64_t0(a1) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r2 = (mt > 2u) ? reduce64_t0(a2) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r3 = (mt > 3u) ? reduce64_t0(a3) : 0.0;
+  if (tid == 0u) {
+    st_f32_64(pc.y_ptr, uint64_t(m0) * uint64_t(pc.N) + uint64_t(r), r0);
+    if (mt > 1u) st_f32_64(pc.y_ptr, uint64_t(m0 + 1u) * uint64_t(pc.N) + uint64_t(r), r1);
+    if (mt > 2u) st_f32_64(pc.y_ptr, uint64_t(m0 + 2u) * uint64_t(pc.N) + uint64_t(r), r2);
+    if (mt > 3u) st_f32_64(pc.y_ptr, uint64_t(m0 + 3u) * uint64_t(pc.N) + uint64_t(r), r3);
+  }
+#elif FMT == 8
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  uint nb = pc.K >> 5u, b0 = tid >> 2u, k4 = tid & 3u;
+  for (uint b = b0; b < nb; b += 16u) {
+    uint64_t B = row + uint64_t(b) * 34ul;
+    float wd = q4_f16(ld_u16_al2(B));
+    int w0 = int(ld_u32_al2(B + uint64_t(2u + 8u * k4)));
+    int w1 = int(ld_u32_al2(B + uint64_t(6u + 8u * k4)));
+    uint64_t bo = uint64_t(b) * 40ul;
+    for (uint t = 0u; t < mt; t++) {
+      Q8_1Buf xb = Q8_1Buf(pc.xq_ptr + uint64_t(m0 + t) * x_stride + bo);
+      float s = wd * xb.d * float(dotPacked4x8EXT(w0, int(xb.qs[2u * k4])) + dotPacked4x8EXT(w1, int(xb.qs[2u * k4 + 1u])));
+      if (t == 0u) a0 += s; else if (t == 1u) a1 += s; else if (t == 2u) a2 += s; else a3 += s;
+    }
+  }
+  float r0 = reduce64_t0(a0); if (gl_NumSubgroups > 1u) barrier();
+  float r1 = (mt > 1u) ? reduce64_t0(a1) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r2 = (mt > 2u) ? reduce64_t0(a2) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r3 = (mt > 3u) ? reduce64_t0(a3) : 0.0;
+  if (tid == 0u) {
+    st_f32_64(pc.y_ptr, uint64_t(m0) * uint64_t(pc.N) + uint64_t(r), r0);
+    if (mt > 1u) st_f32_64(pc.y_ptr, uint64_t(m0 + 1u) * uint64_t(pc.N) + uint64_t(r), r1);
+    if (mt > 2u) st_f32_64(pc.y_ptr, uint64_t(m0 + 2u) * uint64_t(pc.N) + uint64_t(r), r2);
+    if (mt > 3u) st_f32_64(pc.y_ptr, uint64_t(m0 + 3u) * uint64_t(pc.N) + uint64_t(r), r3);
+  }
+#elif FMT == 14
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+  uint nsb = pc.K >> 8u, sb0 = tid >> 5u, l32 = tid & 31u, n = l32 >> 4u, qlo = (l32 >> 3u) & 1u, k8 = l32 & 7u;
+  for (uint sb = sb0; sb < nsb; sb += 2u) {
+    uint64_t B = row + uint64_t(sb) * 210ul;
+    float d = q4_f16(ld_u16_al2(B + 208ul));
+    uint ql = ld_u32_al2(B + uint64_t(64u * n + 32u * qlo + 4u * k8));
+    uint qh = ld_u32_al2(B + uint64_t(128u + 32u * n + 4u * k8));
+    int qa = int((ql & 0x0f0f0f0fu) | (((qh >> (2u * qlo)) & 0x03030303u) << 4u));
+    int qb = int(((ql >> 4u) & 0x0f0f0f0fu) | (((qh >> (2u * (qlo + 2u))) & 0x03030303u) << 4u));
+    float dsa = d * float(ld_i8(B + uint64_t(192u + 8u * n + 2u * qlo + (k8 >> 2u))));
+    float dsb = d * float(ld_i8(B + uint64_t(192u + 8u * n + 2u * (qlo + 2u) + (k8 >> 2u))));
+    uint64_t boa = uint64_t(8u * sb + 4u * n + qlo) * 40ul;
+    uint64_t bob = uint64_t(8u * sb + 4u * n + qlo + 2u) * 40ul;
+    for (uint t = 0u; t < mt; t++) {
+      uint64_t xp = pc.xq_ptr + uint64_t(m0 + t) * x_stride;
+      Q8_1Buf ba = Q8_1Buf(xp + boa), bb = Q8_1Buf(xp + bob);
+      int xa = int(ba.qs[k8]), xb = int(bb.qs[k8]);
+      int da = dotPacked4x8EXT(qa, xa) - 32 * dotPacked4x8EXT(0x01010101, xa);
+      int db = dotPacked4x8EXT(qb, xb) - 32 * dotPacked4x8EXT(0x01010101, xb);
+      float res = dsa * ba.d * float(da) + dsb * bb.d * float(db);
+      if (t == 0u) a0 += res; else if (t == 1u) a1 += res; else if (t == 2u) a2 += res; else a3 += res;
+    }
+  }
+  float r0 = reduce64_t0(a0); if (gl_NumSubgroups > 1u) barrier();
+  float r1 = (mt > 1u) ? reduce64_t0(a1) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r2 = (mt > 2u) ? reduce64_t0(a2) : 0.0; if (gl_NumSubgroups > 1u) barrier();
+  float r3 = (mt > 3u) ? reduce64_t0(a3) : 0.0;
+  if (tid == 0u) {
+    st_f32_64(pc.y_ptr, uint64_t(m0) * uint64_t(pc.N) + uint64_t(r), r0);
+    if (mt > 1u) st_f32_64(pc.y_ptr, uint64_t(m0 + 1u) * uint64_t(pc.N) + uint64_t(r), r1);
+    if (mt > 2u) st_f32_64(pc.y_ptr, uint64_t(m0 + 2u) * uint64_t(pc.N) + uint64_t(r), r2);
+    if (mt > 3u) st_f32_64(pc.y_ptr, uint64_t(m0 + 3u) * uint64_t(pc.N) + uint64_t(r), r3);
+  }
+#else
+  for (uint t = 0u; t < mt; t++) {
+    float v = reduce64_t0(eval_dot(row, pc.xq_ptr + uint64_t(m0 + t) * x_stride, tid));
+    if (gl_NumSubgroups > 1u) barrier();
+    if (tid == 0u) st_f32_64(pc.y_ptr, uint64_t(m0 + t) * uint64_t(pc.N) + uint64_t(r), v);
+  }
+#endif
+}

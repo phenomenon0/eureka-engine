@@ -1,0 +1,153 @@
+// backends/vulkan/shaders/q4_router_argmax.comp — MoE Router TopK8 + 2-Stage Parallel Argmax
+// Local: (256, 1, 1), subgroup-size-agnostic!
+//   op=0: moe_router_topk8 (grid: (M, 1, 1))
+//   op=1: argmax_part      (grid: (64, M, 1))
+//   op=2: argmax_merge     (grid: (M, 1, 1))
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+  uint64_t p0;
+  uint64_t p1;
+  uint64_t p2;
+  uint64_t p3;
+  uint op;
+  uint a0;
+  uint a1;
+  uint a2;
+  uint a3;
+  float f0;
+} pc;
+
+shared float sh_v[256];
+shared int   sh_i[256];
+shared float s_logits[512];
+shared float s_top_sum;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+
+  if (pc.op == 0u) {
+    // moe_router_topk8: p0=x, p1=router_w (F32 [n_expert, D]), p2=top_ids, p3=top_w
+    //                   a0=M, a1=D, a2=n_expert (<=512), a3=k_used, f0=w_scale
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.a0) return;
+    uint64_t xm = pc.p0 + uint64_t(m) * uint64_t(pc.a1) * 4ul;
+
+    // Each thread computes 1 (or 2 if n_expert > 256) full expert dot products — zero sync overhead!
+    for (uint e = tid; e < pc.a2; e += 256u) {
+      uint64_t we = pc.p1 + uint64_t(e) * uint64_t(pc.a1) * 4ul;
+      float acc = 0.0;
+      for (uint d = 0u; d < pc.a1; d++) acc = fma(F32Buf(we).d[d], F32Buf(xm).d[d], acc);
+      s_logits[e] = acc;
+    }
+    barrier();
+
+    // Softmax max
+    float mx = -3.4e38;
+    for (uint e = tid; e < pc.a2; e += 256u) mx = max(mx, s_logits[e]);
+    sh_v[tid] = mx;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+      if (tid < off) sh_v[tid] = max(sh_v[tid], sh_v[tid + off]);
+      barrier();
+    }
+    mx = sh_v[0];
+
+    float sm = 0.0;
+    for (uint e = tid; e < pc.a2; e += 256u) { float p = exp(s_logits[e] - mx); s_logits[e] = p; sm += p; }
+    sh_v[tid] = sm;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+      if (tid < off) sh_v[tid] += sh_v[tid + off];
+      barrier();
+    }
+    float inv_sm = 1.0 / sh_v[0];
+    for (uint e = tid; e < pc.a2; e += 256u) s_logits[e] *= inv_sm;
+    barrier();
+
+    if (tid == 0u) s_top_sum = 0.0;
+    barrier();
+    uint64_t oid = pc.p2 + uint64_t(m) * uint64_t(pc.a3) * 4ul;
+    uint64_t ow  = pc.p3 + uint64_t(m) * uint64_t(pc.a3) * 4ul;
+
+    for (uint k = 0u; k < pc.a3; k++) {
+      float bv = -1.0; int bi = int(pc.a2);
+      for (uint e = tid; e < pc.a2; e += 256u) {
+        float v = s_logits[e];
+        if (v > bv || (v == bv && int(e) < bi)) { bv = v; bi = int(e); }
+      }
+      sh_v[tid] = bv; sh_i[tid] = bi;
+      barrier();
+      for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (tid < off) {
+          float ov = sh_v[tid + off]; int oi = sh_i[tid + off];
+          if (ov > sh_v[tid] || (ov == sh_v[tid] && oi < sh_i[tid])) { sh_v[tid] = ov; sh_i[tid] = oi; }
+        }
+        barrier();
+      }
+      if (tid == 0u) {
+        int best_i = sh_i[0]; float best_v = sh_v[0];
+        I32WBuf(oid).d[k] = best_i;
+        F32WBuf(ow).d[k]  = best_v;
+        s_top_sum += best_v;
+        s_logits[best_i] = -2.0;
+      }
+      barrier();
+    }
+    if (tid < pc.a3) {
+      float scale = (pc.f0 > 0.0) ? pc.f0 : 1.0;
+      F32WBuf(ow).d[tid] = F32WBuf(ow).d[tid] * (scale / max(s_top_sum, 6.103515625e-5));
+    }
+    return;
+  }
+
+  if (pc.op == 1u) {
+    // argmax_part: p0=logits[M, V], p1=part_val[M, 64], p2=part_idx[M, 64], a0=M, a1=V
+    uint blk = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+    if (m >= pc.a0 || blk >= 64u) return;
+    uint64_t row = pc.p0 + uint64_t(m) * uint64_t(pc.a1) * 4ul;
+    uint chunk = (pc.a1 + 63u) / 64u;
+    uint s0 = blk * chunk, s1 = min(pc.a1, s0 + chunk);
+    float bv = -3.4e38; int bi = 0;
+    for (uint i = s0 + tid; i < s1; i += 256u) {
+      float v = F32Buf(row).d[i];
+      if (v > bv || (v == bv && int(i) < bi)) { bv = v; bi = int(i); }
+    }
+    sh_v[tid] = bv; sh_i[tid] = bi;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+      if (tid < off) {
+        float ov = sh_v[tid + off]; int oi = sh_i[tid + off];
+        if (ov > sh_v[tid] || (ov == sh_v[tid] && oi < sh_i[tid])) { sh_v[tid] = ov; sh_i[tid] = oi; }
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      F32WBuf(pc.p1).d[m * 64u + blk] = sh_v[0];
+      I32WBuf(pc.p2).d[m * 64u + blk] = sh_i[0];
+    }
+    return;
+  }
+
+  if (pc.op == 2u) {
+    // argmax_merge: p0=part_val[M, 64], p1=part_idx[M, 64], p2=out_id[M], p3=out_val[M](optional), a0=M
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.a0) return;
+    float bv = (tid < 64u) ? F32Buf(pc.p0).d[m * 64u + tid] : -3.4e38;
+    int   bi = (tid < 64u) ? I32Buf(pc.p1).d[m * 64u + tid] : 2147483647;
+    sh_v[tid] = bv; sh_i[tid] = bi;
+    barrier();
+    for (uint off = 32u; off > 0u; off >>= 1u) {
+      if (tid < off) {
+        float ov = sh_v[tid + off]; int oi = sh_i[tid + off];
+        if (ov > sh_v[tid] || (ov == sh_v[tid] && oi < sh_i[tid])) { sh_v[tid] = ov; sh_i[tid] = oi; }
+      }
+      barrier();
+    }
+    if (tid == 0u) {
+      I32WBuf(pc.p2).d[m] = sh_i[0];
+      if (pc.p3 != 0ul) F32WBuf(pc.p3).d[m] = sh_v[0];
+    }
+    return;
+  }
+}

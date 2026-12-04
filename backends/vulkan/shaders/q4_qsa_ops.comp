@@ -1,0 +1,347 @@
+// backends/vulkan/shaders/q4_qsa_ops.comp — Sparse Query-Selective Attention (QSA) + Indexer + FlashAttention
+// Local: (256, 1, 1), subgroup-size-agnostic! Push constants = 120 bytes (<= 128B Vulkan spec guaranteed).
+//   op=0: qsa_qkg_norm_rope_kv (grid: (n_head + n_kv, M, 1))
+//   op=1: idx_store_raw        (grid: (M, 1, 1))
+//   op=2: idx_pool_blocks      (grid: (n_blocks, 1, 1))
+//   op=3: idx_q_norm_rope      (grid: (n_idx_heads, M, 1))
+//   op=4: idx_score_topk       (grid: (M, 1, 1))
+//   op=5: qsa_flash_attn       (grid: (n_head, M, 1))
+layout(local_size_x = 256) in;
+
+layout(push_constant) uniform PC {
+  uint64_t p0;
+  uint64_t p1;
+  uint64_t p2;
+  uint64_t p3;
+  uint64_t p4;
+  uint64_t p5;
+  uint64_t p6;
+  uint64_t p7;
+  uint64_t p8;
+  uint op;
+  uint a0;
+  uint a1;
+  uint a2;
+  uint a3;
+  uint a4;
+  uint a5;
+  uint a6;
+  uint a7;
+  float f0;
+  float f1;
+} pc;
+
+const float kQ4RopeInvFreq64[32] = float[32](
+  1.000000000e+00, 6.042963862e-01, 3.651741147e-01, 2.206734121e-01,
+  1.333521456e-01, 8.058422059e-02, 4.869675264e-02, 2.942727134e-02,
+  1.778279431e-02, 1.074607857e-02, 6.493816152e-03, 3.924189601e-03,
+  2.371373819e-03, 1.433012541e-03, 8.659643354e-04, 5.232990952e-04,
+  3.162277571e-04, 1.910952997e-04, 1.154782003e-04, 6.978306192e-05,
+  4.216964953e-05, 2.548296834e-05, 1.539926598e-05, 9.305720596e-06,
+  5.623413472e-06, 3.398208264e-06, 2.053525122e-06, 1.240937763e-06,
+  7.498941841e-07, 4.531583500e-07, 2.738419767e-07, 1.654817083e-07
+);
+
+const float kQ4RopeInvFreq64Lo[32] = float[32](
+  0.000000000e+00, 3.996220022e-09, 1.255070564e-08, -5.176120477e-09,
+  -2.336302790e-09, -1.812059058e-09, -1.210384293e-10, 4.257757549e-10,
+  -2.112534175e-10, -2.825035691e-10, 1.635471090e-10, 1.573910056e-10,
+  -1.135256281e-10, 2.885345782e-11, -1.202936990e-11, 1.946063091e-11,
+  8.877706513e-12, -2.172497371e-12, -1.845155010e-12, -3.431418940e-12,
+  8.105605962e-13, -8.601358930e-13, -7.155621209e-13, -1.865787645e-13,
+  -2.198634892e-13, 6.482659427e-14, -9.593472884e-14, -2.462158971e-15,
+  2.525023321e-14, 1.380445270e-14, -1.322371040e-14, 1.658016755e-15
+);
+
+shared float sh[32];
+shared float sbuf[256];
+shared float sq_idx[1024];
+shared uint  s_hist[256];
+shared uint  s_prefix;
+shared uint  s_rem;
+shared uint  s_gt_cnt;
+
+float bsum256(float v) {
+  v = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return v;
+  if (subgroupElect()) sh[gl_SubgroupID] = v;
+  barrier();
+  float sum = 0.0;
+  if (gl_LocalInvocationID.x == 0u) {
+    for (uint i = 0u; i < gl_NumSubgroups; i++) sum += sh[i];
+    sh[0] = sum;
+  }
+  barrier();
+  float r = sh[0];
+  barrier();
+  return r;
+}
+
+void q4_rope_neox_pair(float x0, float x1, uint p, uint rope_dim, uint pos, float rope_theta, out float o0, out float o1) {
+  float inv_hi, inv_lo;
+  if (rope_dim == 64u && rope_theta == 10000000.0) {
+    inv_hi = kQ4RopeInvFreq64[p];
+    inv_lo = kQ4RopeInvFreq64Lo[p];
+  } else {
+    inv_hi = exp2(-2.0 * float(p) / float(rope_dim) * log2(rope_theta));
+    inv_lo = 0.0;
+  }
+  float fpos = float(pos);
+  float p_hi = fpos * inv_hi;
+  float p_lo = fma(fpos, inv_hi, -p_hi) + fpos * inv_lo;
+  float kt = roundEven(p_hi * 0.15915494309189533577);
+  float th_red = fma(kt, -6.283185482025146484375, p_hi) + p_lo;
+  th_red = fma(kt, 1.7484555314695172e-7, th_red);
+  float si = sin(th_red), co = cos(th_red);
+  o0 = fma(x0, co, -x1 * si);
+  o1 = fma(x0, si,  x1 * co);
+}
+
+uint posf_key(float v) { return (v <= 0.0) ? 0u : floatBitsToUint(v); }
+
+float kv_load1(uint64_t base, uint kv_ty, uint64_t slot_head, uint head_dim, uint d) {
+  uint64_t idx = slot_head * uint64_t(head_dim) + uint64_t(d);
+  if (kv_ty == Q4_TY_F16) return q4_f16(ld_u16_64(base, idx));
+  return ld_f32_64(base, idx);
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+
+  if (pc.op == 0u) {
+    // qsa_qkg_norm_rope_kv:
+    //   p0=q_full, p1=k_raw, p2=v_raw, p3=q_norm_w, p4=k_norm_w, p5=q_out, p6=gate_out, p7=kv_k, p8=kv_v
+    //   a0=kv_ty, a1=pos0, a2=M, a3=n_head, a4=n_kv, a5=head_dim, a6=rope_dim, f0=rope_theta, f1=eps
+    uint blk = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+    if (m >= pc.a2) return;
+    uint pos = pc.a1 + m, rh = pc.a6 >> 1u;
+
+    if (blk < pc.a3) {
+      uint h = blk;
+      uint64_t qf = pc.p0 + (uint64_t(m) * uint64_t(pc.a3 * 2u * pc.a5) + uint64_t(h) * uint64_t(2u * pc.a5)) * 4ul;
+      uint64_t qo = pc.p5 + (uint64_t(m) * uint64_t(pc.a3) + uint64_t(h)) * uint64_t(pc.a5) * 4ul;
+      uint64_t go = pc.p6 + (uint64_t(m) * uint64_t(pc.a3) + uint64_t(h)) * uint64_t(pc.a5) * 4ul;
+      float ss = 0.0;
+      if (tid < pc.a5) {
+        float v = F32Buf(qf).d[tid];
+        sbuf[tid] = v; ss = v * v;
+        F32WBuf(go).d[tid] = F32Buf(qf).d[pc.a5 + tid];
+      }
+      float inv = inversesqrt(bsum256(ss) / float(pc.a5) + pc.f1);
+      if (tid < pc.a5) sbuf[tid] = sbuf[tid] * inv * F32Buf(pc.p3).d[tid];
+      barrier();
+      if (tid < rh) {
+        float o0, o1;
+        q4_rope_neox_pair(sbuf[tid], sbuf[tid + rh], tid, pc.a6, pos, pc.f0, o0, o1);
+        F32WBuf(qo).d[tid] = o0; F32WBuf(qo).d[tid + rh] = o1;
+      } else if (tid >= pc.a6 && tid < pc.a5) {
+        F32WBuf(qo).d[tid] = sbuf[tid];
+      }
+    } else {
+      uint kh = blk - pc.a3;
+      if (kh >= pc.a4) return;
+      uint64_t kr = pc.p1 + (uint64_t(m) * uint64_t(pc.a4) + uint64_t(kh)) * uint64_t(pc.a5) * 4ul;
+      uint64_t vr = pc.p2 + (uint64_t(m) * uint64_t(pc.a4) + uint64_t(kh)) * uint64_t(pc.a5) * 4ul;
+      float ss = 0.0;
+      if (tid < pc.a5) { float v = F32Buf(kr).d[tid]; sbuf[tid] = v; ss = v * v; }
+      float inv = inversesqrt(bsum256(ss) / float(pc.a5) + pc.f1);
+      if (tid < pc.a5) sbuf[tid] = sbuf[tid] * inv * F32Buf(pc.p4).d[tid];
+      barrier();
+      if (tid < rh) {
+        float o0, o1;
+        q4_rope_neox_pair(sbuf[tid], sbuf[tid + rh], tid, pc.a6, pos, pc.f0, o0, o1);
+        sbuf[tid] = o0; sbuf[tid + rh] = o1;
+      }
+      barrier();
+      if (tid < pc.a5) {
+        float kval = sbuf[tid], vval = F32Buf(vr).d[tid];
+        uint64_t slot_head = uint64_t(pos) * uint64_t(pc.a4) + uint64_t(kh);
+        uint64_t dst = slot_head * uint64_t(pc.a5) + uint64_t(tid);
+        if (pc.a0 == Q4_TY_F16) {
+          st_u16_64(pc.p7, dst, q4_f2h(kval));
+          st_u16_64(pc.p8, dst, q4_f2h(vval));
+        } else {
+          st_f32_64(pc.p7, dst, kval);
+          st_f32_64(pc.p8, dst, vval);
+        }
+      }
+    }
+    return;
+  }
+
+  if (pc.op == 1u) {
+    // idx_store_raw: p0=k_raw, p1=idx_raw_cache, a0=pos0, a1=M, a2=idx_dim
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.a1) return;
+    for (uint d = tid; d < pc.a2; d += 256u) {
+      st_f32_64(pc.p1, uint64_t(pc.a0 + m) * uint64_t(pc.a2) + uint64_t(d),
+        ld_f32_64(pc.p0, uint64_t(m) * uint64_t(pc.a2) + uint64_t(d)));
+    }
+    return;
+  }
+
+  if (pc.op == 2u) {
+    // idx_pool_blocks: p0=idx_raw_cache, p1=idx_pool_cache, p2=k_norm_w
+    //                  a0=b_start, a1=n_blocks, a2=idx_dim, a3=rope_dim, a4=kpool, f0=rope_theta, f1=eps
+    uint bi = gl_WorkGroupID.x;
+    if (bi >= pc.a1) return;
+    uint b = pc.a0 + bi, p0_pos = b * pc.a4, rh = pc.a3 >> 1u;
+    float inv_kp = 1.0 / float(pc.a4), ss = 0.0;
+    if (tid < pc.a2) {
+      float acc = 0.0;
+      for (uint j = 0u; j < pc.a4; j++) acc += ld_f32_64(pc.p0, uint64_t(p0_pos + j) * uint64_t(pc.a2) + uint64_t(tid));
+      float v = acc * inv_kp; sbuf[tid] = v; ss = v * v;
+    }
+    float inv = inversesqrt(bsum256(ss) / float(pc.a2) + pc.f1);
+    if (tid < pc.a2) sbuf[tid] = sbuf[tid] * inv * F32Buf(pc.p2).d[tid];
+    barrier();
+    uint64_t dst = pc.p1 + uint64_t(b) * uint64_t(pc.a2) * 4ul;
+    if (tid < rh) {
+      float o0, o1;
+      q4_rope_neox_pair(sbuf[tid], sbuf[tid + rh], tid, pc.a3, p0_pos, pc.f0, o0, o1);
+      F32WBuf(dst).d[tid] = o0; F32WBuf(dst).d[tid + rh] = o1;
+    } else if (tid >= pc.a3 && tid < pc.a2) {
+      F32WBuf(dst).d[tid] = sbuf[tid];
+    }
+    return;
+  }
+
+  if (pc.op == 3u) {
+    // idx_q_norm_rope: p0=idx_q, p1=q_norm_w, a0=pos0, a1=M, a2=n_idx_heads, a3=idx_dim, a4=rope_dim, f0=rope_theta, f1=eps
+    uint h = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+    if (h >= pc.a2 || m >= pc.a1) return;
+    uint pos = pc.a0 + m, rh = pc.a4 >> 1u;
+    uint64_t row = pc.p0 + (uint64_t(m) * uint64_t(pc.a2) + uint64_t(h)) * uint64_t(pc.a3) * 4ul;
+    float ss = 0.0;
+    if (tid < pc.a3) { float v = F32WBuf(row).d[tid]; sbuf[tid] = v; ss = v * v; }
+    float inv = inversesqrt(bsum256(ss) / float(pc.a3) + pc.f1);
+    if (tid < pc.a3) sbuf[tid] = sbuf[tid] * inv * F32Buf(pc.p1).d[tid];
+    barrier();
+    if (tid < rh) {
+      float o0, o1;
+      q4_rope_neox_pair(sbuf[tid], sbuf[tid + rh], tid, pc.a4, pos, pc.f0, o0, o1);
+      F32WBuf(row).d[tid] = o0; F32WBuf(row).d[tid + rh] = o1;
+    } else if (tid >= pc.a4 && tid < pc.a3) {
+      F32WBuf(row).d[tid] = sbuf[tid];
+    }
+    return;
+  }
+
+  if (pc.op == 4u) {
+    // idx_score_topk: p0=idx_q, p1=idx_pool_cache, p2=scores_scratch, p3=top_blocks
+    //                 a0=pos0, a1=M, a2=n_idx_heads, a3=idx_dim, a4=kpool, a5=top_k_blocks, a6=max_blocks_stride
+    uint m = gl_WorkGroupID.x;
+    if (m >= pc.a1) return;
+    uint pos = pc.a0 + m;
+    uint n_blocks = (pos + 1u) / pc.a4;
+    uint64_t out_tb = pc.p3 + uint64_t(m) * uint64_t(pc.a5) * 4ul;
+    if (n_blocks <= pc.a5) {
+      for (uint b = tid; b < pc.a5; b += 256u) I32WBuf(out_tb).d[b] = (b < n_blocks) ? int(b) : -1;
+      return;
+    }
+    uint q_tot = pc.a2 * pc.a3;
+    uint64_t qm = pc.p0 + uint64_t(m) * uint64_t(q_tot) * 4ul;
+    for (uint i = tid; i < q_tot; i += 256u) sq_idx[i] = F32Buf(qm).d[i];
+    barrier();
+
+    uint64_t sc_row = pc.p2 + uint64_t(m) * uint64_t(pc.a6) * 4ul;
+    float inv_sd = inversesqrt(float(pc.a3));
+    for (uint b = tid; b < n_blocks; b += 256u) {
+      uint64_t kb = pc.p1 + uint64_t(b) * uint64_t(pc.a3) * 4ul;
+      float s = 0.0;
+      for (uint h = 0u; h < pc.a2; h++) {
+        float dp = 0.0;
+        for (uint i = 0u; i < pc.a3; i++) dp = fma(sq_idx[h * pc.a3 + i], F32Buf(kb).d[i], dp);
+        s += max(0.0, dp);
+      }
+      F32WBuf(sc_row).d[b] = s * inv_sd;
+    }
+    barrier();
+
+    if (tid == 0u) { s_prefix = 0u; s_rem = pc.a5; }
+    barrier();
+    for (uint pass = 0u; pass < 4u; pass++) {
+      uint shift = 24u - 8u * pass;
+      uint pmask = (pass == 0u) ? 0u : (0xffffffffu << (shift + 8u));
+      uint pref = s_prefix;
+      s_hist[tid] = 0u;
+      barrier();
+      for (uint b = tid; b < n_blocks; b += 256u) {
+        uint u = posf_key(F32WBuf(sc_row).d[b]);
+        if ((u & pmask) == pref) atomicAdd(s_hist[(u >> shift) & 0xffu], 1u);
+      }
+      barrier();
+      if (tid == 0u) {
+        uint rem = s_rem;
+        for (int bin = 255; bin >= 0; bin--) {
+          uint c = s_hist[bin];
+          if (rem <= c) { s_prefix = pref | (uint(bin) << shift); s_rem = rem; break; }
+          rem -= c;
+        }
+      }
+      barrier();
+    }
+    uint thresh = s_prefix;
+    if (tid == 0u) s_gt_cnt = 0u;
+    barrier();
+    for (uint b = tid; b < n_blocks; b += 256u) {
+      if (posf_key(F32WBuf(sc_row).d[b]) > thresh) {
+        uint po = atomicAdd(s_gt_cnt, 1u);
+        if (po < pc.a5) I32WBuf(out_tb).d[po] = int(b);
+      }
+    }
+    barrier();
+    for (uint b = tid; b < n_blocks; b += 256u) {
+      if (posf_key(F32WBuf(sc_row).d[b]) == thresh) {
+        uint po = atomicAdd(s_gt_cnt, 1u);
+        if (po < pc.a5) I32WBuf(out_tb).d[po] = int(b);
+      }
+    }
+    return;
+  }
+
+  if (pc.op == 5u) {
+    // qsa_flash_attn: p0=q, p1=gate, p2=kv_k, p3=kv_v, p4=top_blocks(0=dense), p5=out
+    //                 a0=kv_ty, a1=top_k_blocks, a2=kpool, a3=pos0, a4=M, a5=n_head, a6=n_kv, a7=head_dim, f0=kq_scale
+    uint h = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
+    if (h >= pc.a5 || m >= pc.a4) return;
+    uint kh = h / (pc.a5 / pc.a6);
+    uint pos = pc.a3 + m;
+    uint n_blocks = (pc.a2 > 0u) ? ((pos + 1u) / pc.a2) : 0u;
+    bool dense = (pc.p4 == 0ul || pc.a2 == 0u || n_blocks <= pc.a1);
+    uint tail_start = n_blocks * pc.a2;
+    uint n_tail = pos + 1u - tail_start;
+    uint n_steps = dense ? (pos + 1u) : (pc.a1 * pc.a2 + n_tail);
+    uint64_t q_base = (uint64_t(m) * uint64_t(pc.a5) + uint64_t(h)) * uint64_t(pc.a7);
+    uint64_t tb = dense ? 0ul : (pc.p4 + uint64_t(m) * uint64_t(pc.a1) * 4ul);
+
+    float qv = (tid < pc.a7) ? (ld_f32_64(pc.p0, q_base + uint64_t(tid)) * pc.f0) : 0.0;
+    float mx = -3.4e38, lsum = 0.0, acc = 0.0;
+    for (uint step = 0u; step < n_steps; step++) {
+      uint kpos;
+      if (dense) {
+        kpos = step;
+      } else if (step < pc.a1 * pc.a2) {
+        int b = I32Buf(tb).d[step / pc.a2];
+        if (b < 0) continue;
+        kpos = uint(b) * pc.a2 + (step % pc.a2);
+      } else {
+        kpos = tail_start + (step - pc.a1 * pc.a2);
+      }
+      uint64_t slot_head = uint64_t(kpos) * uint64_t(pc.a6) + uint64_t(kh);
+      float kv = (tid < pc.a7) ? kv_load1(pc.p2, pc.a0, slot_head, pc.a7, tid) : 0.0;
+      float vv = (tid < pc.a7) ? kv_load1(pc.p3, pc.a0, slot_head, pc.a7, tid) : 0.0;
+      float dp = bsum256(qv * kv);
+      float nm = max(mx, dp);
+      float al = exp(mx - nm), pv = exp(dp - nm);
+      acc = fma(acc, al, pv * vv);
+      lsum = fma(lsum, al, pv);
+      mx = nm;
+    }
+    if (tid < pc.a7) {
+      float inv_l = (lsum > 0.0) ? (1.0 / lsum) : 0.0;
+      st_f32_64(pc.p5, q_base + uint64_t(tid), (acc * inv_l) * q4_sigmoid(ld_f32_64(pc.p1, q_base + uint64_t(tid))));
+    }
+    return;
+  }
+}

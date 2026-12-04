@@ -38,6 +38,7 @@
 
 #ifdef LLB_VULKAN
 #include "../vulkan/llb_vulkan_gemv.h"
+#include "../vulkan/llb_qwen4_vulkan.h"
 #endif
 
 /* the twin's GEMV row loop, split over this file's workers (tools/qwen35_engine.c LLB_GEMV_ROWS) */
@@ -521,6 +522,19 @@ static void run_request(char *cmd, const char *hidden, unsigned n) {
 /* ---------------------------------------------------------------- main */
 
 int main(int argc, char **argv) {
+#ifdef LLB_VULKAN
+  {
+    int is_q4 = 0;
+    for (int i = 1; i < argc; i++) {
+      if (!strcmp(argv[i], "--qwen4")) { is_q4 = 1; break; }
+    }
+    if (!is_q4) {
+      const char *g4 = getenv("LLB_GGUF");
+      if (g4 && llb_qwen4_vk_is_qwen4exp(g4)) is_q4 = 1;
+    }
+    if (is_q4) return llb_qwen4_vulkan_main(argc, argv);
+  }
+#endif
 #ifndef _WIN32
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--inkling") || strstr(argv[i], ".strata") != NULL) {

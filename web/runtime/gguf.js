@@ -26,27 +26,39 @@ export async function gguf_read(read, { first = 1 << 23 } = {}) {
   const u32 = async () => { const v = (await need(4)).getUint32(0, true); at += 4; return v; };
   const u64 = async () => { const v = (await need(8)).getBigUint64(0, true); at += 8; if (v > BigInt(Number.MAX_SAFE_INTEGER)) throw new Error("GGUF value too large"); return Number(v); };
   const str = async () => { const n = await u64(); await need(n); const s = td.decode(buf.subarray(at, at + n)); at += n; return s; };
-  const scalar = async (t) => {
+  const scalar = async (t, keepBig = false) => {
     const size = { 0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8 }[t];
     if (t === 8) return str();
     if (!size) throw new Error("GGUF unknown value type " + t);
     const v = await need(size); at += size;
     switch (t) { case 0: return v.getUint8(0); case 1: return v.getInt8(0); case 2: return v.getUint16(0, true); case 3: return v.getInt16(0, true);
       case 4: return v.getUint32(0, true); case 5: return v.getInt32(0, true); case 6: return v.getFloat32(0, true); case 7: return v.getUint8(0) !== 0;
-      case 10: return Number(v.getBigUint64(0, true)); case 11: return Number(v.getBigInt64(0, true)); case 12: return v.getFloat64(0, true); }
+      case 10: { const b = v.getBigUint64(0, true); return keepBig ? b : Number(b); }
+      case 11: { const b = v.getBigInt64(0, true); return keepBig ? b : Number(b); }
+      case 12: return v.getFloat64(0, true); }
   };
-  const value = async (t) => {
-    if (t !== 9) return scalar(t);
+  const value = async (t, keepBig = false) => {
+    if (t !== 9) return scalar(t, keepBig);
     const et = await u32(), n = await u64(), out = new Array(n);
-    for (let i = 0; i < n; i++) out[i] = await value(et);
+    for (let i = 0; i < n; i++) out[i] = await value(et, keepBig);
     return out;
   };
   const magic = td.decode((await need(4), buf.subarray(0, 4))); at = 4;
   if (magic !== "GGUF") throw new Error("not a GGUF file (magic " + JSON.stringify(magic) + ")");
   const version = await u32();
   if (version < 2 || version > 3) throw new Error("unsupported GGUF version " + version);
-  const nt = await u64(), nk = await u64(), kv = {};
-  for (let i = 0; i < nk; i++) { const k = await str(); kv[k] = await value(await u32()); }
+  const nt = await u64(), nk = await u64(), kv = {}, kv_big = {};
+  for (let i = 0; i < nk; i++) {
+    const k = await str(), vt = await u32();
+    const isBig = vt === 10 || vt === 11 || (vt === 9 && (k.includes("multipliers") || k.includes("hash")));
+    if (isBig) {
+      const bv = await value(vt, true);
+      kv_big[k] = bv;
+      kv[k] = Array.isArray(bv) ? bv.map(Number) : Number(bv);
+    } else {
+      kv[k] = await value(vt, false);
+    }
+  }
   const tensors = [];
   for (let i = 0; i < nt; i++) {
     const name = await str(), nd = await u32(), dims = [];
@@ -61,6 +73,33 @@ export async function gguf_read(read, { first = 1 << 23 } = {}) {
     const n = t.dims.reduce((a, b) => a * b, 1);
     t.bytes = per ? n / per * bytes : null;
     t.abs = data + t.offset;
+    t.reader = read;
+    t.shard = 0;
   }
-  return { version, kv, tensors, data };
+  return { version, kv, kv_big, tensors, data };
+}
+
+/** Read and merge a single or multi-shard GGUF (e.g. -00001-of-00002.gguf + optional external PLE GGUF). */
+export async function gguf_read_multi(readers, opts = {}) {
+  const list = Array.isArray(readers) ? readers : [readers];
+  if (!list.length) throw new Error("gguf_read_multi requires at least one reader");
+  const base = await gguf_read(list[0], opts);
+  const seen = new Set(base.tensors.map(t => t.name));
+  for (let si = 1; si < list.length; si++) {
+    const g = await gguf_read(list[si], opts);
+    for (const [k, v] of Object.entries(g.kv)) {
+      if (!(k in base.kv)) base.kv[k] = v;
+    }
+    for (const [k, v] of Object.entries(g.kv_big || {})) {
+      if (!(k in base.kv_big)) base.kv_big[k] = v;
+    }
+    for (const t of g.tensors) {
+      if (seen.has(t.name)) continue;
+      seen.add(t.name);
+      t.reader = list[si];
+      t.shard = si;
+      base.tensors.push(t);
+    }
+  }
+  return base;
 }

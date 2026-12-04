@@ -52,8 +52,8 @@
             <div class="model-list" id="curated-model-list"></div>
 
             <label class="dropzone" id="gguf-dropzone" for="gguf-file-input">
-              <strong>Drop local .gguf</strong> or click to browse (100% offline, 0 B download)
-              <input id="gguf-file-input" type="file" accept=".gguf" hidden>
+              <strong>Drop local .gguf (or split shards)</strong> or click to browse (100% offline, 0 B download)
+              <input id="gguf-file-input" type="file" accept=".gguf" multiple hidden>
             </label>
 
             <div class="url-row">
@@ -261,7 +261,7 @@
         <button class="btn-primary" id="inspector-run-btn" type="button">Inspect URL</button>
         <label class="btn-secondary" for="inspector-file-input" style="cursor: pointer;">
           Inspect Local .gguf
-          <input id="inspector-file-input" type="file" accept=".gguf" hidden>
+          <input id="inspector-file-input" type="file" accept=".gguf" multiple hidden>
         </label>
       </div>
 
@@ -427,24 +427,24 @@ make -C creative EC_BACKEND=cuda
 
       <div class="proof-hero-grid">
         <div class="kpi-plate fiducials">
-          <div class="kpi-label">RTX 3090 · 35B-A3B MoE</div>
-          <div class="kpi-value">144 tok/s</div>
-          <div class="kpi-note">Q4_K_S · ~60 ms TTFT · 94 tok/s 9B · 38.8 tok/s 27B (1.011× llama.cpp)</div>
+          <div class="kpi-label">RTX 3090 · Qwen4 35B-A3B CUDA</div>
+          <div class="kpi-value">189.9 tok/s</div>
+          <div class="kpi-note">UD-IQ4_XS B=1 · 391.6–414.1 tok/s MTP · 4,513 tok/s pp2048 · 0-VRAM PLE</div>
         </div>
         <div class="kpi-plate fiducials">
-          <div class="kpi-label">Apple Silicon · Metal</div>
-          <div class="kpi-value">70.2 tok/s</div>
-          <div class="kpi-note">M3 Ultra 9B · 20.6 tok/s on iPhone 4B · 30/30 cross-backend decide parity</div>
+          <div class="kpi-label">Cross-Vendor · Vulkan 1.3 SPIR-V</div>
+          <div class="kpi-value">37.9 tok/s</div>
+          <div class="kpi-note">Qwen4 35B-A3B BDA+DP4A (RTX 3090, 165 pp128) · Live hybrid on AMD RDNA2 RADV</div>
         </div>
         <div class="kpi-plate fiducials">
           <div class="kpi-label">Browser · WebGPU WGSL</div>
           <div class="kpi-value">169 tok/s</div>
-          <div class="kpi-note">0.8B M3 Ultra · 35.8 tok/s 9B · 30/30 kernel dequant check across 21 formats</div>
+          <div class="kpi-note">0.8B M3 Ultra · 35.8 tok/s 9B · Full Qwen3.5 + Qwen4 (HC-4 + 0-VRAM PLE) WGSL</div>
         </div>
         <div class="kpi-plate fiducials">
           <div class="kpi-label">Creative · 7 GPU Engines</div>
-          <div class="kpi-value">1.99 s</div>
-          <div class="kpi-note">1024² Q8_G64 DiT + SageAttn-I8 · Z-Image, FLUX.2, Wan 2.2, LTX-2.3, TRELLIS.2, ACE-Step, 3DGS</div>
+          <div class="kpi-value">1.63 s</div>
+          <div class="kpi-note">1024² Q8_G64 DiT + SageAttn-I8 · FLUX.2, Z-Image, Wan 2.2, LTX-2.3, TRELLIS.2, ACE-Step, 3DGS</div>
         </div>
       </div>
 
@@ -473,7 +473,7 @@ make -C creative EC_BACKEND=cuda
           <!-- Column 2: Modular Host & Engines -->
           <rect x="309" y="18" width="440" height="84" rx="4" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
           <text x="325" y="42" fill="var(--accent)" font-family="JetBrains Mono, monospace" font-size="11" letter-spacing="0.08em">02A · MODULAR LLM RUNTIME (BEND + C11)</text>
-          <text x="325" y="65" fill="currentColor" font-family="Instrument Sans, sans-serif" font-size="13">Qwen3.5 Dense (0.8B–27B) · MoE (35B-A3B–397B) · 256K–1M KV</text>
+          <text x="325" y="65" fill="currentColor" font-family="Instrument Sans, sans-serif" font-size="13">Qwen4 35B-A3B (HC-4/PLE/QSA) · Qwen3.5 (0.8B–397B) · 1M KV</text>
           <text x="325" y="86" fill="currentColor" fill-opacity="0.62" font-family="JetBrains Mono, monospace" font-size="11">llb_gguf · llb_sampler · llb_grammar · llb_tools · llb_cowrie</text>
 
           <rect x="309" y="118" width="440" height="84" rx="4" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
@@ -508,14 +508,13 @@ make -C creative EC_BACKEND=cuda
               <tr><th>Backend</th><th>Hardware</th><th class="num">Measured Speed</th></tr>
             </thead>
             <tbody>
-              <tr><td><strong>CUDA (MoE)</strong></td><td>RTX 3090 · 35B-A3B Q4_K_S</td><td class="num">144 tok/s (~60 ms TTFT)</td></tr>
+              <tr><td><strong>CUDA (Qwen4 Wave-6)</strong></td><td>RTX 3090 · 35B-A3B UD-IQ4_XS (Linux &amp; Win)</td><td class="num">189.9 B=1 · 414.1 MTP · 4,513 pp2048</td></tr>
+              <tr><td><strong>Vulkan 1.3 (Qwen4)</strong></td><td>RTX 3090 / AMD RDNA2 RADV (Linux &amp; Win)</td><td class="num">37.9 B=1 · 165 pp128 / 1.18 RADV hybrid</td></tr>
               <tr><td><strong>CUDA (Dense)</strong></td><td>RTX 3090 · 9B / 27B Q4_K_M</td><td class="num">94 / 38.8 tok/s (1.011×)</td></tr>
-              <tr><td><strong>CUDA (Speculative)</strong></td><td>RTX 3090 · Exact greedy parity</td><td class="num">65.4 tok/s</td></tr>
-              <tr><td><strong>Apple Metal</strong></td><td>M3 Ultra · 9B Q4_K_S</td><td class="num">70.2 tok/s</td></tr>
-              <tr><td><strong>WebGPU (Browser)</strong></td><td>M3 Ultra · 0.8B / 9B Q4_K_S</td><td class="num">169 / 35.8 tok/s</td></tr>
+              <tr><td><strong>Apple Metal 4</strong></td><td>M3 Ultra · Qwen4 / 9B Q4_K_S</td><td class="num">Metal 4 MMA / 70.2 tok/s 9B</td></tr>
+              <tr><td><strong>WebGPU (Browser)</strong></td><td>M3 Ultra · 0.8B / 9B + Qwen4 WGSL</td><td class="num">169 / 35.8 tok/s · 0-VRAM PLE</td></tr>
               <tr><td><strong>WebGPU (Browser)</strong></td><td>RTX 3090 · 9B / 153K needle</td><td class="num">16.4 tok/s / 49 tok/s (0.8B)</td></tr>
               <tr><td><strong>iOS / Android</strong></td><td>iPhone / Android · 4B</td><td class="num">20.6 tok/s / 3.2 s reply</td></tr>
-              <tr><td><strong>Vulkan T1–T5</strong></td><td>Cross-vendor SPIR-V</td><td class="num">LLM + Creative HAL</td></tr>
             </tbody>
           </table>
         </div>

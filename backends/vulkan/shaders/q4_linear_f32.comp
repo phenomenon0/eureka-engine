@@ -1,0 +1,132 @@
+// backends/vulkan/shaders/q4_linear_f32.comp — Exact FP32-Activation Linear (BF16/F32/F16/Q8_0/All-19-Quant)
+// Grid: (N, (M + bm - 1) / bm, 1), Local: (64, 1, 1) — handles HC BF16, Router F32, Indexer, and --exact mode!
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+  uint64_t w_ptr;
+  uint64_t x_ptr;
+  uint64_t y_ptr;
+  uint64_t lut_ptr;
+  uint ty;
+  uint M;
+  uint N;
+  uint K;
+  uint bm; // 1..4
+} pc;
+
+shared float s_sub[8];
+
+float reduce64_t0(float v) {
+  v = subgroupAdd(v);
+  if (gl_NumSubgroups == 1u) return v;
+  if (subgroupElect()) s_sub[gl_SubgroupID] = v;
+  barrier();
+  float sum = 0.0;
+  if (gl_LocalInvocationID.x == 0u) {
+    for (uint i = 0u; i < gl_NumSubgroups; i++) sum += s_sub[i];
+  }
+  return sum;
+}
+
+void main() {
+  uint r = gl_WorkGroupID.x;
+  uint m0 = gl_WorkGroupID.y * pc.bm;
+  uint tid = gl_LocalInvocationID.x;
+  if (r >= pc.N || m0 >= pc.M) return;
+
+  uint64_t rb = q4_row_bytes(pc.ty, pc.K);
+  uint64_t row = pc.w_ptr + uint64_t(r) * rb;
+  uint mt = min(pc.bm, pc.M - m0);
+  float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+
+  if (pc.ty == Q4_TY_BF16 && (pc.K & 3u) == 0u) {
+    uint n4 = pc.K >> 2u;
+    for (uint i = tid; i < n4; i += 64u) {
+      uint w01 = U32Buf(row).d[2u * i];
+      uint w23 = U32Buf(row).d[2u * i + 1u];
+      float f0 = uintBitsToFloat(w01 << 16u), f1 = uintBitsToFloat(w01 & 0xffff0000u);
+      float f2 = uintBitsToFloat(w23 << 16u), f3 = uintBitsToFloat(w23 & 0xffff0000u);
+      uint k = i << 2u;
+      for (uint t = 0u; t < mt; t++) {
+        uint64_t xp = pc.x_ptr + (uint64_t(m0 + t) * uint64_t(pc.K) + uint64_t(k)) * 4ul;
+        F32Buf xb = F32Buf(xp);
+        float s = fma(f0, xb.d[0], fma(f1, xb.d[1], fma(f2, xb.d[2], f3 * xb.d[3])));
+        if (t == 0u) a0 += s; else if (t == 1u) a1 += s; else if (t == 2u) a2 += s; else a3 += s;
+      }
+    }
+  } else if (pc.ty == Q4_TY_F32 && (pc.K & 3u) == 0u) {
+    uint n4 = pc.K >> 2u;
+    for (uint i = tid; i < n4; i += 64u) {
+      uint k = i << 2u;
+      F32Buf wb = F32Buf(row + uint64_t(k) * 4ul);
+      float f0 = wb.d[0], f1 = wb.d[1], f2 = wb.d[2], f3 = wb.d[3];
+      for (uint t = 0u; t < mt; t++) {
+        F32Buf xb = F32Buf(pc.x_ptr + (uint64_t(m0 + t) * uint64_t(pc.K) + uint64_t(k)) * 4ul);
+        float s = fma(f0, xb.d[0], fma(f1, xb.d[1], fma(f2, xb.d[2], f3 * xb.d[3])));
+        if (t == 0u) a0 += s; else if (t == 1u) a1 += s; else if (t == 2u) a2 += s; else a3 += s;
+      }
+    }
+  } else if (pc.ty == Q4_TY_BF16 && (pc.K & 1u) == 0u) {
+    uint n2 = pc.K >> 1u;
+    for (uint i = tid; i < n2; i += 64u) {
+      uint w = U32Buf(row).d[i];
+      float w0 = uintBitsToFloat(w << 16u);
+      float w1 = uintBitsToFloat(w & 0xffff0000u);
+      uint k = i << 1u;
+      for (uint t = 0u; t < mt; t++) {
+        uint64_t xp = pc.x_ptr + (uint64_t(m0 + t) * uint64_t(pc.K) + uint64_t(k)) * 4ul;
+        float s = fma(w0, F32Buf(xp).d[0], w1 * F32Buf(xp).d[1]);
+        if (t == 0u) a0 += s; else if (t == 1u) a1 += s; else if (t == 2u) a2 += s; else a3 += s;
+      }
+    }
+  } else if (pc.ty == Q4_TY_F32) {
+    for (uint k = tid; k < pc.K; k += 64u) {
+      float wv = F32Buf(row).d[k];
+      for (uint t = 0u; t < mt; t++) {
+        float s = wv * ld_f32_64(pc.x_ptr, uint64_t(m0 + t) * uint64_t(pc.K) + uint64_t(k));
+        if (t == 0u) a0 += s; else if (t == 1u) a1 += s; else if (t == 2u) a2 += s; else a3 += s;
+      }
+    }
+  } else if (pc.ty == Q4_TY_Q8_0) {
+    uint nb = pc.K >> 5u, b0 = tid >> 2u, k4 = tid & 3u;
+    for (uint b = b0; b < nb; b += 16u) {
+      uint64_t B = row + uint64_t(b) * 34ul;
+      float d = q4_f16(ld_u16_al2(B));
+      uint w0 = ld_u32_al2(B + uint64_t(2u + 8u * k4));
+      uint w1 = ld_u32_al2(B + uint64_t(6u + 8u * k4));
+      float q0 = float(int(w0 << 24u) >> 24), q1 = float(int(w0 << 16u) >> 24);
+      float q2 = float(int(w0 << 8u)  >> 24), q3 = float(int(w0) >> 24);
+      float q4 = float(int(w1 << 24u) >> 24), q5 = float(int(w1 << 16u) >> 24);
+      float q6 = float(int(w1 << 8u)  >> 24), q7 = float(int(w1) >> 24);
+      uint k = b * 32u + 8u * k4;
+      for (uint t = 0u; t < mt; t++) {
+        uint64_t xp = pc.x_ptr + (uint64_t(m0 + t) * uint64_t(pc.K) + uint64_t(k)) * 4ul;
+        float s = q0 * F32Buf(xp).d[0] + q1 * F32Buf(xp).d[1]
+                + q2 * F32Buf(xp).d[2] + q3 * F32Buf(xp).d[3]
+                + q4 * F32Buf(xp).d[4] + q5 * F32Buf(xp).d[5]
+                + q6 * F32Buf(xp).d[6] + q7 * F32Buf(xp).d[7];
+        s *= d;
+        if (t == 0u) a0 += s; else if (t == 1u) a1 += s; else if (t == 2u) a2 += s; else a3 += s;
+      }
+    }
+  } else {
+    for (uint k = tid; k < pc.K; k += 64u) {
+      float wv = q4_dequant_elem(row, pc.ty, k, pc.lut_ptr);
+      for (uint t = 0u; t < mt; t++) {
+        float s = wv * ld_f32_64(pc.x_ptr, uint64_t(m0 + t) * uint64_t(pc.K) + uint64_t(k));
+        if (t == 0u) a0 += s; else if (t == 1u) a1 += s; else if (t == 2u) a2 += s; else a3 += s;
+      }
+    }
+  }
+
+  float r0 = reduce64_t0(a0); if (gl_NumSubgroups > 1u && mt > 1u) barrier();
+  float r1 = (mt > 1u) ? reduce64_t0(a1) : 0.0; if (gl_NumSubgroups > 1u && mt > 2u) barrier();
+  float r2 = (mt > 2u) ? reduce64_t0(a2) : 0.0; if (gl_NumSubgroups > 1u && mt > 3u) barrier();
+  float r3 = (mt > 3u) ? reduce64_t0(a3) : 0.0;
+  if (tid == 0u) {
+    st_f32_64(pc.y_ptr, uint64_t(m0) * uint64_t(pc.N) + uint64_t(r), r0);
+    if (mt > 1u) st_f32_64(pc.y_ptr, uint64_t(m0 + 1u) * uint64_t(pc.N) + uint64_t(r), r1);
+    if (mt > 2u) st_f32_64(pc.y_ptr, uint64_t(m0 + 2u) * uint64_t(pc.N) + uint64_t(r), r2);
+    if (mt > 3u) st_f32_64(pc.y_ptr, uint64_t(m0 + 3u) * uint64_t(pc.N) + uint64_t(r), r3);
+  }
+}

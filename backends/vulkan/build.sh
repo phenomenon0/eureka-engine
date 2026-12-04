@@ -16,11 +16,11 @@ done
 ln -sf "$OPENBLAS_SO" "$OUT/libshim/libopenblas.so"
 export LIBRARY_PATH=$OUT/libshim${LIBRARY_PATH:+:$LIBRARY_PATH}
 
-req=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -Wall -Wextra -Wno-unused-function -Wno-unused-parameter)
+req=(-std=c11 -O2 -ffp-contract=off -fno-fast-math -D_POSIX_C_SOURCE=200809L -D_GNU_SOURCE -Wall -Wextra -Wno-unused-function -Wno-unused-parameter -Wno-missing-field-initializers)
 objs=()
 for u in tools/sys1dual/dual.c tools/metrics/metrics.c tools/metrics/tokstream.c tools/glue/glue_out.c tools/clef3/head.c \
          tools/clef3/weights.c tools/clef3/spans.c tools/clef3/json.c host/llb_sampler.c \
-         backends/windows/engine_cpu_gguf.c backends/vulkan/llb_vulkan_gemv.c; do
+         backends/windows/engine_cpu_gguf.c backends/vulkan/llb_vulkan_gemv.c backends/vulkan/llb_qwen4_vulkan.c; do
   "$CC" "${req[@]}" -c "$SRC/$u" -o "$OUT/obj/$(basename "$u" .c).o"
   objs+=("$OUT/obj/$(basename "$u" .c).o")
 done

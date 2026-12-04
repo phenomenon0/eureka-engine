@@ -198,7 +198,11 @@ static inline void q4_mkdirs(const char* dir) {
   if (n == 0 || n >= sizeof tmp) return;
   memcpy(tmp, dir, n + 1);
   for (size_t k = 1; k < n; k++) {
-    if (tmp[k] == '/') { tmp[k] = 0; mkdir(tmp, 0755); tmp[k] = '/'; }
+    if (tmp[k] == '/' || tmp[k] == '\\') {
+      if (k == 2 && tmp[1] == ':') continue;
+      char sep = tmp[k];
+      tmp[k] = 0; mkdir(tmp, 0755); tmp[k] = sep;
+    }
   }
   mkdir(tmp, 0700);
 }
@@ -263,9 +267,14 @@ static inline int q4_cuda_init(Q4Cuda* qc, int fast_math, char* err, size_t err_
   const char* ex = getenv("BEND_GPU_CACHE_DIR");
   const char* xdg = getenv("XDG_CACHE_HOME");
   const char* home = getenv("HOME");
+  const char* la = getenv("LOCALAPPDATA");
+  const char* td = getenv("TEMP");
+  if (!td || !*td) td = getenv("TMP");
   if (ex && *ex) snprintf(cache_dir, sizeof cache_dir, "%s", ex);
   else if (xdg && xdg[0] == '/') snprintf(cache_dir, sizeof cache_dir, "%s/eureka/nvrtc", xdg);
   else if (home && home[0] == '/') snprintf(cache_dir, sizeof cache_dir, "%s/.cache/eureka/nvrtc", home);
+  else if (la && *la) snprintf(cache_dir, sizeof cache_dir, "%s/Eureka/nvrtc", la);
+  else if (td && *td) snprintf(cache_dir, sizeof cache_dir, "%s/eureka-nvrtc-cache", td);
   if (cache_dir[0]) {
     q4_mkdirs(cache_dir);
     snprintf(cache_path, sizeof cache_path, "%s/qwen4-%016llx-sm%d%d%s.gpu",
@@ -326,7 +335,12 @@ static inline int q4_cuda_init(Q4Cuda* qc, int fast_math, char* err, size_t err_
         ssize_t w1 = write(fd, &h, 8);
         ssize_t w2 = write(fd, bin, bin_sz);
         close(fd);
-        if (w1 == 8 && w2 == (ssize_t)bin_sz) rename(tmp_p, cache_path);
+        if (w1 == 8 && w2 == (ssize_t)bin_sz) {
+#ifdef _WIN32
+          unlink(cache_path);
+#endif
+          rename(tmp_p, cache_path);
+        }
         else unlink(tmp_p);
       }
     }
@@ -2203,6 +2217,7 @@ static void* q4_pread_pool_thread(void* arg) {
 static inline void q4_pread_pool_run(Q4Runtime* rt, const Q4LayerDev* L, const int32_t* eids, uint8_t** dsts, int n_miss) {
   if (n_miss <= 0) return;
   // Submit parallel kernel readahead for all 3*n_miss slices upfront (#47)!
+#ifdef POSIX_FADV_WILLNEED
   if (!L->gate_mm) {
     size_t gb = (size_t)L->exp_gate_bytes, ub = (size_t)L->exp_up_bytes, db = (size_t)L->exp_down_bytes;
     for (int u = 0; u < n_miss; u++) {
@@ -2212,6 +2227,7 @@ static inline void q4_pread_pool_run(Q4Runtime* rt, const Q4LayerDev* L, const i
       posix_fadvise(L->down_fd, (off_t)(L->down_off + (uint64_t)eid * db), (off_t)db, POSIX_FADV_WILLNEED);
     }
   }
+#endif
   Q4PreadPool* p = &rt->pread_pool;
   if (!p->started) {
     pthread_mutex_init(&p->mu, NULL);
@@ -2284,10 +2300,12 @@ static inline int q4_ple_gather_batch_par(Q4Runtime* rt, const int32_t* tokens, 
   if (n_miss > 0) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+#ifdef POSIX_FADV_WILLNEED
     for (int i = 0; i < n_miss; i++) {
       posix_fadvise(ple->fd, (off_t)(ple->base_off + (uint64_t)miss_rids[i] * ple->row_bytes),
                     (off_t)ple->row_bytes, POSIX_FADV_WILLNEED);
     }
+#endif
     Q4PreadPool* p = &rt->pread_pool;
     if (!p->started) {
       pthread_mutex_init(&p->mu, NULL);
@@ -4009,10 +4027,14 @@ static inline int q4_prefill_ids(Q4Runtime* rt, const int32_t* ids, int n_ids, i
         const Q4PleSlot* set = &ple->slots[hs * 4];
         int hit = 0;
         for (int w = 0; w < 4; w++) if (set[w].row_id == rid) { hit = 1; break; }
+#ifdef POSIX_FADV_WILLNEED
         if (!hit) {
           posix_fadvise(ple->fd, (off_t)(ple->base_off + (uint64_t)rid * ple->row_bytes),
                         (off_t)ple->row_bytes, POSIX_FADV_WILLNEED);
         }
+#else
+        (void)hit;
+#endif
       }
       for (int s = n_prev - 1; s > 0; s--) tmp_hist[s] = tmp_hist[s - 1];
       if (n_prev > 0) tmp_hist[0] = tok;

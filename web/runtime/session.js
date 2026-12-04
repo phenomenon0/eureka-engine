@@ -2,7 +2,7 @@
 // Zero-server GGUF inference over HTTP Range (with 16 MiB coalescing + OPFS cache) or local File.slice.
 // Synthesizes Q35TOK01 tokenizer.bin directly in memory from GGUF KV metadata (SHA-256 identical to llb-tok).
 
-import { gguf_read } from "./gguf.js";
+import { gguf_read, gguf_read_multi } from "./gguf.js";
 import {
   TRUNK_CAPACITIES,
   trunk_check,
@@ -59,6 +59,22 @@ export const CURATED_MODELS = [
     repo: "OmenWorks/Qwen3.5-4B-GGUF",
     url: "https://huggingface.co/OmenWorks/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q8_0.gguf",
     defaultCtx: 4096,
+  },
+  {
+    id: "qwen4-35b-a3b-iq2m",
+    name: "Qwen4 35B-A3B",
+    quant: "UD-IQ2_M",
+    sizeLabel: "13.7 GiB GPU (+10.7 GiB 0-VRAM PLE)",
+    sizeBytes: 14710000000,
+    tier: "Flagship MoE · 16 GB+ Unified / 24 GB VRAM",
+    measured: "40 layers · HC-4 · 256 experts (top-8) · Zero-VRAM PLE",
+    repo: "unsloth/Qwen4-35B-A3B-GGUF",
+    url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
+    urls: [
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
+      "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf",
+    ],
+    defaultCtx: 2048,
   },
 ];
 
@@ -349,20 +365,51 @@ export function makeReader(source, { useCache = true, onNet = null, signal = nul
   };
 }
 
-/** Fast header-only GGUF inspection (works in any browser, even without WebGPU). */
+/** Expand a split GGUF URL (`...-00001-of-0000N.gguf`) into all shard URLs automatically. */
+export function expandShardUrls(url) {
+  if (!url) return [];
+  const m = /^(.*)-00001-of-(\d{5})\.gguf(\?.*)?$/i.exec(url);
+  if (!m) return [url];
+  const n = parseInt(m[2], 10);
+  if (!(n > 1 && n <= 32)) return [url];
+  const out = [];
+  for (let i = 1; i <= n; i++) {
+    out.push(`${m[1]}-${String(i).padStart(5, "0")}-of-${m[2]}.gguf${m[3] || ""}`);
+  }
+  return out;
+}
+
+/** Build one or more byte-range readers from {file, files, url, urls}. */
+export function makeReaders(source, opts = {}) {
+  if (Array.isArray(source.files) && source.files.length > 0) {
+    const sorted = [...source.files].sort((a, b) => a.name.localeCompare(b.name));
+    return sorted.map((file) => makeReader({ ...source, file }, opts));
+  }
+  if (source.file) return [makeReader(source, opts)];
+  const urls = Array.isArray(source.urls) && source.urls.length > 0
+    ? source.urls
+    : expandShardUrls(source.url);
+  return urls.map((url) => makeReader({ ...source, url, sizeBytes: urls.length > 1 ? null : source.sizeBytes }, opts));
+}
+
+/** Fast header-only GGUF inspection (works in any browser, even without WebGPU; supports split shards). */
 export async function inspectGguf(source, { signal = null } = {}) {
   const t0 = performance.now();
-  // Header inspection uses a direct uncached range read so inspecting doesn't fill OPFS
-  const read = source.file
-    ? async (o, n) => new Uint8Array(await source.file.slice(o, Math.min(source.file.size, o + n)).arrayBuffer())
+  const makeUncached = (src) => src.file
+    ? async (o, n) => new Uint8Array(await src.file.slice(o, Math.min(src.file.size, o + n)).arrayBuffer())
     : async (o, n) => {
-        const r = await fetch(source.url, { headers: { Range: `bytes=${o}-${o + n - 1}` }, signal });
+        const r = await fetch(src.url, { headers: { Range: `bytes=${o}-${o + n - 1}` }, signal });
         if (r.status !== 206 && r.status !== 200) throw new Error(`HTTP ${r.status} reading GGUF header`);
         const b = new Uint8Array(await r.arrayBuffer());
         return r.status === 200 ? b.subarray(o, o + n) : b;
       };
+  const readers = Array.isArray(source.files) && source.files.length > 0
+    ? [...source.files].sort((a, b) => a.name.localeCompare(b.name)).map((file) => makeUncached({ file }))
+    : source.file
+      ? [makeUncached({ file: source.file })]
+      : (Array.isArray(source.urls) && source.urls.length > 0 ? source.urls : expandShardUrls(source.url)).map((url) => makeUncached({ url }));
 
-  const g = await gguf_read(read);
+  const g = readers.length > 1 ? await gguf_read_multi(readers) : await gguf_read(readers[0]);
   const check = trunk_check(g);
   const kv = g.kv;
   const arch = kv["general.architecture"] || "unknown";
@@ -406,6 +453,9 @@ export async function inspectGguf(source, { signal = null } = {}) {
     merges: kv["tokenizer.ggml.merges"]?.length ?? null,
     tensors: g.tensors.length,
     totalWeightBytes,
+    pleBytes: check.ple_bytes || 0,
+    pleStreamed: Boolean(check.ple_streamed),
+    hcCount: check.shape.hc || 1,
     quantHistogram,
     kvPerToken,
     residentByCtx,
@@ -585,19 +635,26 @@ function sampleLogits(logits, { temperature = 0.7, topP = 0.9, topK = 64, repeat
   return topIdx[order[0]];
 }
 
-function renderQwen35Prompt(messages, { systemPrompt = "", enableThinking = false } = {}) {
+function renderQwen35Prompt(messages, { systemPrompt = "", enableThinking = false, arch = "qwen35" } = {}) {
+  const isQ4 = arch === "qwen4exp";
   let out = "";
   if (systemPrompt && systemPrompt.trim()) {
     out += `<|im_start|>system\n${systemPrompt.trim()}<|im_end|>\n`;
   }
   for (const m of messages) {
     if (m.role === "assistant") {
-      out += `<|im_start|>assistant\n<think>\n\n</think>\n\n${m.content}<|im_end|>\n`;
+      out += isQ4
+        ? `<|im_start|>assistant\n<think></think>${m.content}<|im_end|>\n`
+        : `<|im_start|>assistant\n<think>\n\n</think>\n\n${m.content}<|im_end|>\n`;
     } else if (m.role === "user") {
       out += `<|im_start|>user\n${m.content}<|im_end|>\n`;
     }
   }
-  out += enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  if (isQ4) {
+    out += enableThinking ? "<|im_start|>assistant\n<think>" : "<|im_start|>assistant\n<think></think>";
+  } else {
+    out += enableThinking ? "<|im_start|>assistant\n<think>\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n";
+  }
   return out;
 }
 
@@ -646,8 +703,8 @@ export class EurekaWebSession {
     const t0 = performance.now();
     let netStats = { fetchedBytes: 0, cachedBytes: 0, elapsedMs: 0, source: source.file ? "file" : "network" };
 
-    onProgress({ phase: "header", message: "Reading GGUF header via HTTP Range…", ratio: 0.04, netStats });
-    const read = makeReader(source, {
+    onProgress({ phase: "header", message: "Reading GGUF header(s) via HTTP Range…", ratio: 0.04, netStats });
+    const readers = makeReaders(source, {
       useCache,
       signal,
       onNet: (ns) => {
@@ -655,7 +712,7 @@ export class EurekaWebSession {
       },
     });
 
-    const g = await gguf_read(read);
+    const g = readers.length > 1 ? await gguf_read_multi(readers) : await gguf_read(readers[0]);
     const check = trunk_check(g);
     if (!check.ok) {
       throw new Error(check.problems.join(" "));
@@ -666,7 +723,7 @@ export class EurekaWebSession {
     await ensureTokenizer(tokBin);
 
     onProgress({ phase: "weights", message: "Compiling WGSL shaders & uploading weights to WebGPU…", ratio: 0.12, netStats });
-    this.e = await trunk_open(read, {
+    this.e = await trunk_open(readers, {
       ctx,
       gguf: g,
       onProgress: ({ done, total }) => {
@@ -726,7 +783,7 @@ export class EurekaWebSession {
       const wantSample = temperature > 0.001;
       const rand = splitMix32(seed || ((crypto.getRandomValues(new Uint32Array(1))[0]) >>> 0));
 
-      const promptText = renderQwen35Prompt(messages, { systemPrompt, enableThinking });
+      const promptText = renderQwen35Prompt(messages, { systemPrompt, enableThinking, arch: e.shape.arch });
       const ids = encodeText(promptText);
 
       let reuse = 0;

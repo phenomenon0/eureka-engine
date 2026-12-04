@@ -560,7 +560,8 @@ if ($NoVulkan) {
       (Join-Path $Tools 'clef3\head.c'), (Join-Path $Tools 'clef3\weights.c'),
       (Join-Path $Tools 'clef3\spans.c'), (Join-Path $Tools 'clef3\json.c'),
       (Join-Path $Root 'host\llb_sampler.c'), (Join-Path $WinSrc 'cblas_sgemm.c'),
-      (Join-Path $WinSrc 'engine_cpu_gguf.c'), (Join-Path $Root 'backends\vulkan\llb_vulkan_gemv.c')
+      (Join-Path $WinSrc 'engine_cpu_gguf.c'), (Join-Path $Root 'backends\vulkan\llb_vulkan_gemv.c'),
+      (Join-Path $Root 'backends\vulkan\llb_qwen4_vulkan.c')
     )
     foreach ($u in $vkUnits) {
       if ($rc -ne 0) { break }

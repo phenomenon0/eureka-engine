@@ -158,6 +158,7 @@ function renderModelCards() {
         label: `${m.name} ${m.quant}`,
         quant: m.quant,
         url: m.url,
+        urls: m.urls || null,
         sizeBytes: m.sizeBytes,
       };
       $("selected-quant-tag").textContent = m.quant;
@@ -167,17 +168,22 @@ function renderModelCards() {
   }
 }
 
-function selectLocalFile(file) {
-  if (!file) return;
+function selectLocalFile(fileOrFiles) {
+  const list = Array.isArray(fileOrFiles) ? fileOrFiles : (fileOrFiles ? [fileOrFiles] : []);
+  if (!list.length) return;
+  const sorted = [...list].sort((a, b) => a.name.localeCompare(b.name));
+  const totalBytes = sorted.reduce((a, f) => a + f.size, 0);
+  const label = sorted.length > 1 ? `${sorted[0].name} (+${sorted.length - 1} shard${sorted.length > 2 ? "s" : ""})` : sorted[0].name;
   selectedSource = {
     kind: "file",
-    label: file.name,
-    quant: "LOCAL",
-    file,
-    sizeBytes: file.size,
+    label,
+    quant: sorted.length > 1 ? `${sorted.length} SHARDS` : "LOCAL",
+    file: sorted.length === 1 ? sorted[0] : null,
+    files: sorted.length > 1 ? sorted : null,
+    sizeBytes: totalBytes,
   };
-  $("selected-quant-tag").textContent = formatBytes(file.size);
-  $("gguf-dropzone").innerHTML = `<strong>${escHtml(file.name)}</strong> (${formatBytes(file.size)}) · ready to load`;
+  $("selected-quant-tag").textContent = formatBytes(totalBytes);
+  $("gguf-dropzone").innerHTML = `<strong>${escHtml(label)}</strong> (${formatBytes(totalBytes)}) · ready to load`;
   renderModelCards();
 }
 
@@ -453,8 +459,9 @@ function initInspector() {
   });
 
   $("inspector-file-input").addEventListener("change", (ev) => {
-    const f = ev.target.files?.[0];
-    if (f) runInspector({ kind: "file", file: f, label: f.name });
+    const fl = Array.from(ev.target.files || []);
+    if (fl.length === 1) runInspector({ kind: "file", file: fl[0], label: fl[0].name });
+    else if (fl.length > 1) runInspector({ kind: "file", files: fl, label: `${fl[0].name} (${fl.length} shards)` });
   });
 
   $("inspect-selected-btn").addEventListener("click", () => {
@@ -465,12 +472,14 @@ function initInspector() {
 
   $("inspector-load-chat-btn").addEventListener("click", () => {
     if (!lastInspectedSource) return;
-    if (lastInspectedSource.file) {
+    if (lastInspectedSource.files) {
+      selectLocalFile(lastInspectedSource.files);
+    } else if (lastInspectedSource.file) {
       selectLocalFile(lastInspectedSource.file);
     } else if (lastInspectedSource.url) {
       const preset = CURATED_MODELS.find((m) => m.url === lastInspectedSource.url);
       if (preset) {
-        selectedSource = { kind: "preset", id: preset.id, label: `${preset.name} ${preset.quant}`, quant: preset.quant, url: preset.url, sizeBytes: preset.sizeBytes };
+        selectedSource = { kind: "preset", id: preset.id, label: `${preset.name} ${preset.quant}`, quant: preset.quant, url: preset.url, urls: preset.urls || null, sizeBytes: preset.sizeBytes };
         $("selected-quant-tag").textContent = preset.quant;
         renderModelCards();
       } else {
@@ -510,6 +519,7 @@ async function runInspector(source) {
       ["MoE Routing", info.experts ? `${info.experts} experts (top-${info.expertsUsed ?? "?"})` : "Dense"],
       ["BPE Tokenizer", `${(info.vocab ?? 0).toLocaleString()} tokens · ${(info.merges ?? 0).toLocaleString()} merges`],
       ["Total Weights", formatBytes(info.totalWeightBytes)],
+      ...(info.pleStreamed ? [["Layer-1 PLE / Engram", `${formatBytes(info.pleBytes)} (0 B GPU VRAM · streamed)`]] : []),
     ];
     $("insp-meta-table").innerHTML = rows
       .map(([k, v]) => `<tr><th>${escHtml(k)}</th><td class="num">${escHtml(v)}</td></tr>`)
@@ -702,7 +712,7 @@ async function boot() {
   $("chat-notice-close").addEventListener("click", hideNotice);
 
   $("use-custom-url-btn").addEventListener("click", () => selectCustomUrl($("custom-url-input").value));
-  $("gguf-file-input").addEventListener("change", (ev) => selectLocalFile(ev.target.files?.[0]));
+  $("gguf-file-input").addEventListener("change", (ev) => selectLocalFile(Array.from(ev.target.files || [])));
 
   const dz = $("gguf-dropzone");
   dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
@@ -710,8 +720,8 @@ async function boot() {
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
     dz.classList.remove("dragover");
-    const f = e.dataTransfer?.files?.[0];
-    if (f) selectLocalFile(f);
+    const fl = Array.from(e.dataTransfer?.files || []);
+    if (fl.length) selectLocalFile(fl);
   });
 
   $("ctx-select").addEventListener("change", (e) => {
