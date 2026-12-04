@@ -3276,16 +3276,17 @@ static int llb_qwen4_main(int argc, char** argv) {
 
       if (rt->mtp_ready && rt->opts.mtp_k > 0 && !df) {
         int32_t out_t[Q4_MTP_MAX_K + 1];
-        int k_use = rt->opts.mtp_k;
+        int k_use = rt->opts.mtp_k, hit_eos = 0;
         if (gn + k_use + 1 > max_gen) k_use = max_gen - gn - 1;
         int got = q4_mtp_spec_step(rt, tok, k_use, out_t);
         for (int j = 0; j < got - 1 && gn < max_gen; j++) {
           gids[gn++] = out_t[j];
           q4_tok_piece(&rt->meta.tok, out_t[j], piece, sizeof piece);
           fputs(piece, stdout);
-          if (out_t[j] == rt->meta.hp.eos_token_id || out_t[j] == rt->meta.hp.pad_token_id) { gn = max_gen; break; }
+          if (out_t[j] == rt->meta.hp.eos_token_id || out_t[j] == rt->meta.hp.pad_token_id) { hit_eos = 1; break; }
         }
         fflush(stdout);
+        if (hit_eos) break;
         tok = out_t[got - 1];
       } else {
         int32_t nxt = 0;
