@@ -124,6 +124,7 @@ static int max_conns = 256, send_timeout_s = 30, engine_timeout_s = 180;
 static const char *host = "127.0.0.1", *alias, *api_key, *cors = NULL;
 static int port = 8080, chat_default_n = 256, drain_s = 120, keepalive_s = 30, keepalive_max = 1000;
 static int structured_on, engine_grammar_req, think_default = 1, metrics_base, parent_fd = -1;
+static int qwen4_mode; // auto-detected from GGUF general.architecture == "qwen4exp" or --qwen4
 static int decide_path = -1, prefill_fast, prefix_cache, exact_forced; // decide_path -1 = auto-fast when GGUF supports it
 static int n_slots = 1, n_banks = 1, native_batch, native_cont;
 static long affinity_min = 256;
@@ -418,7 +419,43 @@ static int gg_skip_val(FILE *f, uint32_t t) {
     }
     return t > 12 ? -1 : gg_skip(f, sz[t]);
 }
+static int gg_is_qwen4exp(const char *path) {
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    uint32_t magic = 0, ver;
+    uint64_t nt, nkv, n;
+    if (!f || gg_rd(f, &magic, 4) || magic != 0x46554747u || gg_rd(f, &ver, 4) || gg_rd(f, &nt, 8) || gg_rd(f, &nkv, 8)) {
+        if (f) fclose(f);
+        return 0;
+    }
+    int hit = 0;
+    for (uint64_t i = 0; i < nkv && i < 128; i++) {
+        char k[64];
+        uint32_t t;
+        if (gg_rd(f, &n, 8)) break;
+        if (n < sizeof k) {
+            if (gg_rd(f, k, n)) break;
+            k[n] = 0;
+        } else {
+            if (gg_skip(f, n)) break;
+            k[0] = 0;
+        }
+        if (gg_rd(f, &t, 4)) break;
+        if (!strcmp(k, "general.architecture") && t == 8) {
+            char v[32];
+            uint64_t vn = 0;
+            if (!gg_rd(f, &vn, 8) && vn < sizeof v && !gg_rd(f, v, vn)) {
+                v[vn] = 0;
+                hit = !strcmp(v, "qwen4exp");
+            }
+            break;
+        }
+        if (gg_skip_val(f, t)) break;
+    }
+    fclose(f);
+    return hit;
+}
 static int fast_unsupported(const char *path, char *why, size_t wn) {
+    if (gg_is_qwen4exp(path)) return 0; // native Eureka qwen4exp CUDA runtime handles fast & exact natively
     static const char *gemm[] = {"ffn_gate", "ffn_up", "ffn_down", "attn_qkv", "attn_gate", "ssm_alpha",
                                  "ssm_beta", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output"};
     FILE *f = path ? fopen(path, "rb") : NULL;
@@ -1082,8 +1119,12 @@ static const char *render_chat(const jv *body, sb *o, Req *rq) {
     int thinking = think_default;
     const jv *kw = json_get(body, "chat_template_kwargs"), *et = kw ? json_get(kw, "enable_thinking") : NULL;
     const jv *re = json_get(body, "reasoning_effort");
+    const char *q4_effort = NULL;
     if (et && et->type == J_BOOL) thinking = et->b;
-    else if (re && re->type == J_STR && !strcmp(re->str, "none")) thinking = 0;
+    else if (re && re->type == J_STR && (!strcmp(re->str, "none") || !strcmp(re->str, "off"))) thinking = 0;
+    if (re && re->type == J_STR && (!strcmp(re->str, "xhigh") || !strcmp(re->str, "high") || !strcmp(re->str, "low") || !strcmp(re->str, "off")))
+        q4_effort = re->str;
+    if (!q4_effort) q4_effort = thinking ? "high" : "off";
     long last_user = -1;
     for (size_t i = 0; i < ms->n; i++) {
         const jv *r = json_get(ms->items[i], "role");
@@ -1094,6 +1135,10 @@ static const char *render_chat(const jv *body, sb *o, Req *rq) {
         if (!strcmp(r->str, "system") && i) return "System message must be at the beginning.";
     }
     if (last_user < 0) return "No user query found in messages.";
+    if (qwen4_mode) {
+        // Official Qwen4 encoding_qwen4.py protocol: reasoning effort system turn + tight <think>...</think>
+        sb_fmt(o, "<|im_start|>system\nReasoning effort is set to %s.<|im_end|>\n", q4_effort);
+    }
     for (size_t i = 0; i < ms->n; i++) {
         const char *role = json_get(ms->items[i], "role")->str;
         sb tmp = {0};
@@ -1121,7 +1166,9 @@ static const char *render_chat(const jv *body, sb *o, Req *rq) {
             }
             char *r2 = trim(reasoning);
             free(reasoning);
-            if ((long)i > last_user)
+            if (qwen4_mode)
+                sb_add(o, "<|im_start|>assistant\n<think>"), sb_add(o, r2), sb_add(o, "</think>"), sb_add(o, content);
+            else if ((long)i > last_user)
                 sb_add(o, "<|im_start|>assistant\n<think>\n"), sb_add(o, r2), sb_add(o, "\n</think>\n\n"), sb_add(o, content);
             else
                 sb_add(o, "<|im_start|>assistant\n"), sb_add(o, content);
@@ -1132,8 +1179,12 @@ static const char *render_chat(const jv *body, sb *o, Req *rq) {
         free(content), free(tmp.p);
     }
     const jv *agp = json_get(body, "add_generation_prompt");
-    if (!agp || agp->type != J_BOOL || agp->b)
-        sb_add(o, "<|im_start|>assistant\n"), sb_add(o, thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
+    if (!agp || agp->type != J_BOOL || agp->b) {
+        if (qwen4_mode)
+            sb_add(o, "<|im_start|>assistant\n"), sb_add(o, thinking ? "<think>" : "<think></think>");
+        else
+            sb_add(o, "<|im_start|>assistant\n"), sb_add(o, thinking ? "<think>\n" : "<think>\n\n</think>\n\n");
+    }
     return NULL;
 }
 
@@ -2833,6 +2884,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--native-cont")) { native_cont = 1; continue; }
         if (!strcmp(a, "--ear-llm-cpu")) { ear_llm_cpu = 1; continue; }
         if (!strcmp(a, "--vis-preload")) { vis_preload = 1; continue; }
+        if (!strcmp(a, "--qwen4")) { qwen4_mode = 1; continue; }
 #ifdef LLB_HAS_SPEAK_ROUTE
         if (!strcmp(a, "--speak-gpu")) { speak_cpu = 0; continue; }
 #endif
@@ -2893,6 +2945,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--hear-model")) hear_model_override = argv[++i];
         else if (!strcmp(a, "--cowrie-state-dir")) setenv("LLB_COWRIE_STATE_DIR", argv[++i], 1);
         else if (!strcmp(a, "--cowrie-lib")) setenv("COWRIE_LIB", argv[++i], 1);
+        else if (!strcmp(a, "--mtp")) setenv("LLB_Q4_MTP", argv[++i], 1);
+        else if (!strcmp(a, "--mtp-k")) setenv("LLB_Q4_MTP_K", argv[++i], 1);
+        else if (!strcmp(a, "--ple")) setenv("LLB_Q4_PLE", argv[++i], 1);
 #ifdef LLB_HAS_SPEAK_ROUTE
         else if (!strcmp(a, "--speak-cmd")) speak_cmd = argv[++i];
         else if (!strcmp(a, "--speak-timeout")) speak_timeout_ms = atoi(argv[++i]);
@@ -2942,6 +2997,8 @@ int main(int argc, char **argv) {
     if (native_batch > 1) { char nb[16]; snprintf(nb, sizeof nb, "%d", native_batch); setenv("LLB_BATCH", nb, 1); }
     else unsetenv("LLB_BATCH");
     if (!getenv("LLB_GGUF")) fprintf(stderr, "serve: LLB_GGUF is unset (the engine will refuse)\n"), exit(2);
+    if (!qwen4_mode && gg_is_qwen4exp(getenv("LLB_GGUF"))) qwen4_mode = 1;
+    if (qwen4_mode && exact_forced) setenv("LLB_EXACT", "1", 1);
 
     const char *mpe = getenv("LLB_METRICS_PORT");
     if (mpe && *mpe && n_slots > 1) {
@@ -2966,9 +3023,13 @@ int main(int argc, char **argv) {
         alias = s ? s + 1 : g;
     }
     char *defargs[] = {"--threads", "16", "--", getenv("SYS1_SIDECAR"), "0", "--steps", "4096"};
+    char *q4args[]  = {"--qwen4", "--ctx", "8192"};
     if (!eargs) {
-        if (!defargs[3]) fprintf(stderr, "serve: no engine args and SYS1_SIDECAR unset\n"), exit(2);
-        eargs = defargs, ean = 7;
+        if (qwen4_mode) { eargs = q4args; ean = 3; }
+        else {
+            if (!defargs[3]) fprintf(stderr, "serve: no engine args and SYS1_SIDECAR unset\n"), exit(2);
+            eargs = defargs, ean = 7;
+        }
     }
     for (int i = 0; i + 1 < ean; i++)
         if (!strcmp(eargs[i], "--steps") && atoi(eargs[i + 1]) > 0) tel.kv_cap = atoi(eargs[i + 1]);

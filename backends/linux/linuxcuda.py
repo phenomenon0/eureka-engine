@@ -188,14 +188,16 @@ lines[i_path:i_make + 2] = """  const char* cache = gpu_user_cache_path();
 i = one("#define io_big(n) (io_gpu && (n) >= 1ull << 24)", "io_put's threshold")
 lines[i] = "#define io_big(n) (io_gpu && (n) >= 1ull << 16)  /* LINUX-CUDA-V2 (wincuda.ps1 edit 7): copy engine from 64 KiB */"
 
-# 6: Native Single-Engine Purity — Inkling 2 Mini (`inkling2_loop`) built right into `engine_gpu`
+# 6: Native Single-Engine Purity — Inkling 2 Mini (`inkling2_loop`) + Qwen4-35B-A3B (`qwen4exp`) built right into `engine_gpu`
 i = one("int main(int argc, char** argv) {", "main() entry")
 lines[i:i] = [
-    "// SINGLE-ENGINE PURITY: native Inkling 2 Mini (`inkling2_loop`) CUDA runtime (lazy NVRTC, zero cost for Qwen)",
+    "// SINGLE-ENGINE PURITY: native Inkling 2 Mini (`inkling2_loop`) & Qwen4-35B-A3B (`qwen4exp`) CUDA runtimes (lazy NVRTC, zero cost for Qwen3.5)",
     '#include "llb_inkling.h"',
+    '#include "llb_qwen4.h"',
 ]
-lines.insert(i + 3, '  for (int ik = 1; ik < argc; ik += 1) { if (strcmp(argv[ik], "--inkling") == 0 || strstr(argv[ik], ".strata") != NULL) return llb_inkling_main(argc, argv); }')
-lines.insert(i + 4, '  { int wa = 1; for (int ia = 1; ia < argc; ia += 1) { if (strcmp(argv[ia], "--exact") == 0) { setenv("LLB_EXACT", "1", 1); } else { argv[wa++] = argv[ia]; } } argc = wa; argv[argc] = NULL; }')
+lines.insert(i + 4, '  for (int ik = 1; ik < argc; ik += 1) { if (strcmp(argv[ik], "--inkling") == 0 || strstr(argv[ik], ".strata") != NULL) return llb_inkling_main(argc, argv); }')
+lines.insert(i + 5, '  { int is_q4 = 0; for (int iq = 1; iq < argc; iq += 1) { if (strcmp(argv[iq], "--qwen4") == 0) { is_q4 = 1; break; } } if (!is_q4) { const char* g4 = getenv("LLB_GGUF"); if (g4 && q4_gguf_is_qwen4exp(g4)) is_q4 = 1; } if (is_q4) return llb_qwen4_main(argc, argv); }')
+lines.insert(i + 6, '  { int wa = 1; for (int ia = 1; ia < argc; ia += 1) { if (strcmp(argv[ia], "--exact") == 0) { setenv("LLB_EXACT", "1", 1); } else { argv[wa++] = argv[ia]; } } argc = wa; argv[argc] = NULL; }')
 
 open(dst, "w", encoding="utf-8").write("\n".join(lines))
 print(f"linuxcuda: {src} -> {dst} (LLB_GEN_EOG + SIGUSR1 cancel + SYS1 gen_run + XDG NVRTC cache + 64K io_big + native Inkling)")

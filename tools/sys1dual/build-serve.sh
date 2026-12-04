@@ -16,8 +16,8 @@ o=$OUT/obj
 mkdir -p "$o"
 f=(-D_POSIX_C_SOURCE=200809L -std=c11 -O2 -ffp-contract=off -Wall -Wextra -Wno-unused-function)
 git=$(git -C "$root" rev-parse --short=8 HEAD 2>/dev/null || echo unknown) # /version + --version
-"$CC" -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -pthread -DLLB_GIT="\"$git\"" "$root/tools/sys1dual/serve.c" \
-  "$root/tools/sys1dual/serve_structured.c" "$root/host/llb_structured.c" "$root/tools/sys1dual/mm.c" "$root/tools/clef3/json.c" -lm -o "$OUT/llb-serve"
+"$CC" -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -pthread -I"$root/host" -DLLB_GIT="\"$git\"" "$root/tools/sys1dual/serve.c" \
+  "$root/tools/sys1dual/serve_structured.c" "$root/host/llb_structured.c" "$root/tools/sys1dual/mm.c" "$root/tools/clef3/json.c" -lm -ldl -o "$OUT/llb-serve"
 # G41: llb-serve --tts runs the Kokoro worker that sits beside it (tools/tts/README.md)
 cp "$root/tools/tts/kokoro_tts.py" "$root/tools/tts/pins.json" "$OUT/"
 # POST /v1/see: the detector child (LLB_SEE_SCRIPT=$OUT/see_worker.py; tools/see/README.md)
