@@ -67,6 +67,25 @@ Lossless exact defaults (`--moe-k 8`, `--mtp-margin 1.0`, `--moe-top-p 1.0`) rem
   - `2,831`-token Sparse QSA NIAH (`--moe-k 6 --mtp 3 --mtp-margin 0.30`): **`FALCON-7749-OMEGA` verbatim @ `68.6 tok/s` (`PASS`)**.
   - *(Note: `--moe-k 5` pushed `pp2048 = 2,475.9` / `tg128 = 91.3` but drifted on `factual` — keep `--moe-k 6` or `--moe-top-p 0.85` as the no-break floor.)*
 
+### Wave 7C — QuaRot Full-K Hadamard `W4A8` + `W8A8` Native Metal 4 NAX (`EM4C_PROF_QUAROT4 = 6`, `qwen4-quarot4.em4c`, `17.93 GiB`)
+Unlocks Apple M5 Pro's 2× integer Neural Accelerator pipelines (`int8 × int8 → int32` @ `55–57.5 TOPS` on all dense trunk + Hyper-Connections, `int8 × int4b_format [-8..7]` MSE-optimal @ `29–51.5 TOPS` on all 256-expert MoE weights, plus Full-K Kronecker lane-shuffle RHT @ `248–262 GB/s` and 16-byte `uint4` coalesced MoE scatter):
+- **Prefill (Exact Top-8 `qwen4-quarot4.em4c`, `17.93 GiB` / `19.29 GiB` GPU):**
+  - **`pp512`:** **`3,056.0 tok/s`** (`167.5 ms`) — **1.93× Apple MLX (`1,581.9`), 2.32× `llama.cpp` (`1,315.4`), +60.6% vs Wave 6C!**
+  - **`pp2048`:** **`3,564.8 tok/s`** (`574.5 ms`) — **1.73× Apple MLX (`2,058.9`), 2.79× `llama.cpp` (`1,278.5`), +60.4% vs Wave 6C!**
+- **Prefill Stacked (`qwen4-quarot4.em4c` + `--moe-k 6`):**
+  - **`pp512`:** **`3,231.2 tok/s`** (`158.5 ms`) — **2.04× Apple MLX, 2.46× `llama.cpp`!**
+  - **`pp2048`:** **`3,666.7 tok/s`** (`558.5 ms`) — **1.78× Apple MLX, 2.87× `llama.cpp`!**
+- **Decode & MTP (`qwen4-quarot4.em4c`):**
+  - `tg128 B=1 = 58.2 tok/s` (`60.1` w/ `--moe-k 6`), `tg128 MTP K=2 = 100.2 tok/s` (`70.5%` acc), `tg256 MTP K=2 = 112.0 tok/s` (`90.6%` acc — **+81% vs MLX, +93% vs llama**).
+  - *(Note: `B=1` decode is currently DRAM+launch-limited by `Q8_HROW` dense trunk `+888 MB/tok` and unfused decode RHT dispatches; `qwen4-alpha4.em4c` remains fastest for pure decode at `85.6` `B=1` / `172.6` MTP until decode RHT fusions + `Q4_HROW` dense profile land.)*
+- **Live Quality Proofs (`qwen4-quarot4.em4c`, Exact Top-8):**
+  - Executed Python `quicksort` (`94.0 tok/s`, `79.5%` MTP acc): `exec()` + `assert` **`PASS -> [-2, 0, 1, 3, 5, 5, 9, 12]`**.
+  - Executed Python `fibonacci` (`86.7 tok/s`, `74.0%` MTP acc): `exec()` + `assert` **`PASS -> [0, 1, 1, 2, 3, 5, 8, 13, 21, 34]`**.
+  - Algebra (`3x + 7 = 22` → `3x = 15` → `x = 5`, `90.0 tok/s`, `72.7%` acc): **`PASS`**.
+  - Multi-step word math (`15 - 6 + 12 = 21`, `77.3 tok/s`, `66.7%` acc): **`PASS`**.
+  - Factual QA (`The capital of France is Paris.`): **`PASS`**.
+  - `2,568`-token Sparse QSA Needle-in-a-Haystack: **`FALCON-7749-OMEGA.` verbatim (`PASS`)**.
+
 ---
 
 ## 4. Architecture, Wave 6 Silicon Discoveries & Key Optimizations

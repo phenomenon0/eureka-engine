@@ -48,6 +48,8 @@ struct IndexedParams     { int ty; int M; int N_full; int N_sub; int K; };
 struct CastGsumParams    { int M; int K; int G; };
 struct MppParams         { int M; int N; int K; int G; };
 struct MppAnyParams      { int ty; int M; int N; int K; };
+struct RhtParams         { int M; int K; };
+struct MppHrowParams     { int M; int N; int K; };
 struct NormParams        { int M; int hc; int D; float eps; };
 struct HcDownParams      { int ty; int M; int K; int r; int hc; int has_inj; };
 struct HcUpParams        { int ty; int M; int D; int hc; int r; };
@@ -217,6 +219,30 @@ struct Q4MetalRuntime {
   id<MTLComputePipelineState> p_argmax;
   id<MTLComputePipelineState> p_copy_f32;
   id<MTLComputePipelineState> p_remap_draft_id;
+  // QuaRot Full-K RHT + Direct Zero-Staging W4A8/W8A8 NAX PSOs
+  id<MTLComputePipelineState> p_rht256_f16_i8;
+  id<MTLComputePipelineState> p_rht512_f16_i8;
+  id<MTLComputePipelineState> p_rht2048_f16_i8;
+  id<MTLComputePipelineState> p_rht4096_f16_i8;
+  id<MTLComputePipelineState> p_rht8192_f16_i8;
+  id<MTLComputePipelineState> p_rht256_f32_i8;
+  id<MTLComputePipelineState> p_rht512_f32_i8;
+  id<MTLComputePipelineState> p_rht2048_f32_i8;
+  id<MTLComputePipelineState> p_rht4096_f32_i8;
+  id<MTLComputePipelineState> p_rht8192_f32_i8;
+  id<MTLComputePipelineState> p_rht_f32_f32;
+  id<MTLComputePipelineState> p_mpp_q4hrow_bn64;
+  id<MTLComputePipelineState> p_mpp_q4hrow_bn128;
+  id<MTLComputePipelineState> p_mpp_q8hrow_bn64;
+  id<MTLComputePipelineState> p_mpp_q8hrow_bn128;
+  id<MTLComputePipelineState> p_mpp_q8hrow_out_f16;
+  id<MTLComputePipelineState> p_moe_pack_x_from_i8;
+  id<MTLComputePipelineState> p_moe_mpp_gu_q4hrow_16;
+  id<MTLComputePipelineState> p_moe_mpp_gu_q4hrow_32;
+  id<MTLComputePipelineState> p_moe_mpp_gu_q4hrow_64;
+  id<MTLComputePipelineState> p_moe_mpp_dn_q4hrow_16;
+  id<MTLComputePipelineState> p_moe_mpp_dn_q4hrow_32;
+  id<MTLComputePipelineState> p_moe_mpp_dn_q4hrow_64;
 
   // Global weights
   Q4MMat tok_embd, output_w, out_hc_norm, out_hc_down, out_hc_up;
@@ -280,6 +306,10 @@ struct Q4MetalRuntime {
   uint64_t off_argmax_val;
   uint64_t off_xh;          // half[Q4M_M_MAX, 8192] for MPP matmul2d
   uint64_t off_xgsum;       // float[Q4M_M_MAX, 256] for MPP Q4_M5 affine bias term
+  uint64_t off_xi8;         // int8_t[Q4M_M_MAX, 8192] rotated+quantized input for W4A8/W8A8 NAX
+  uint64_t off_xsc;         // float[Q4M_M_MAX] per-row int8 scale for dense W4A8/W8A8 NAX
+  uint64_t off_moe_x_sc;    // float[Q4M_M_MAX * 8] per-slot int8 scale for MoE W4A8 NAX
+  uint64_t off_xrot;        // float[16, 8192] rotated FP32 input for M <= 15 decode / MTP verify
   uint64_t off_draft_ids;   // int[45056] GPU-resident Top-32K/41K + prompt IDs
   uint64_t off_draft_batch; // int[Q4M_MTP_MAX_K + 2] GPU-resident drafted batch IDs
 
@@ -294,11 +324,18 @@ struct Q4MetalRuntime {
   int mtp_pending_kv_n;
   int mtp_pending_kv_pos0;
   int32_t mtp_pending_kv_ids[Q4M_MTP_MAX_K + 2];
-  // Last cached Xh/Xgsum inside current encoder to skip redundant F32->F16 casts
+  // Last cached Xh/Xgsum/Xi8/Xrot inside current encoder to skip redundant casts & RHTs
   uint64_t mpp_cached_x_off;
   int      mpp_cached_M;
   int      mpp_cached_K;
   int      mpp_cached_G;
+  uint64_t rht_i8_cached_x_off;
+  int      rht_i8_cached_M;
+  int      rht_i8_cached_K;
+  int      rht_i8_cached_f16;
+  uint64_t rht_f32_cached_x_off;
+  int      rht_f32_cached_M;
+  int      rht_f32_cached_K;
 };
 
 static id<MTLComputePipelineState> q4m_make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* name, char* err, size_t err_cap) {
@@ -413,6 +450,29 @@ static int q4m_init_metal(Q4MetalRuntime* rt, char* err, size_t err_cap) {
   LOAD_PSO(p_argmax,              "q4m_argmax");
   LOAD_PSO(p_copy_f32,            "q4m_copy_f32");
   LOAD_PSO(p_remap_draft_id,      "q4m_remap_draft_id");
+  LOAD_PSO(p_rht256_f16_i8,       "q4m_rht256_f16_i8");
+  LOAD_PSO(p_rht512_f16_i8,       "q4m_rht512_f16_i8");
+  LOAD_PSO(p_rht2048_f16_i8,      "q4m_rht2048_f16_i8");
+  LOAD_PSO(p_rht4096_f16_i8,      "q4m_rht4096_f16_i8");
+  LOAD_PSO(p_rht8192_f16_i8,      "q4m_rht8192_f16_i8");
+  LOAD_PSO(p_rht256_f32_i8,       "q4m_rht256_f32_i8");
+  LOAD_PSO(p_rht512_f32_i8,       "q4m_rht512_f32_i8");
+  LOAD_PSO(p_rht2048_f32_i8,      "q4m_rht2048_f32_i8");
+  LOAD_PSO(p_rht4096_f32_i8,      "q4m_rht4096_f32_i8");
+  LOAD_PSO(p_rht8192_f32_i8,      "q4m_rht8192_f32_i8");
+  LOAD_PSO(p_rht_f32_f32,         "q4m_rht_f32_f32");
+  LOAD_PSO(p_mpp_q4hrow_bn64,     "q4m_mpp_gemm_q4hrow_bn64");
+  LOAD_PSO(p_mpp_q4hrow_bn128,    "q4m_mpp_gemm_q4hrow_bn128");
+  LOAD_PSO(p_mpp_q8hrow_bn64,     "q4m_mpp_gemm_q8hrow_bn64");
+  LOAD_PSO(p_mpp_q8hrow_bn128,    "q4m_mpp_gemm_q8hrow_bn128");
+  LOAD_PSO(p_mpp_q8hrow_out_f16,  "q4m_mpp_gemm_q8hrow_out_f16");
+  LOAD_PSO(p_moe_pack_x_from_i8,  "q4m_moe_pack_x_from_i8");
+  LOAD_PSO(p_moe_mpp_gu_q4hrow_16,"q4m_moe_mpp_gu_silu_q4hrow_16");
+  LOAD_PSO(p_moe_mpp_gu_q4hrow_32,"q4m_moe_mpp_gu_silu_q4hrow_32");
+  LOAD_PSO(p_moe_mpp_gu_q4hrow_64,"q4m_moe_mpp_gu_silu_q4hrow_64");
+  LOAD_PSO(p_moe_mpp_dn_q4hrow_16,"q4m_moe_mpp_dn_q4hrow_16");
+  LOAD_PSO(p_moe_mpp_dn_q4hrow_32,"q4m_moe_mpp_dn_q4hrow_32");
+  LOAD_PSO(p_moe_mpp_dn_q4hrow_64,"q4m_moe_mpp_dn_q4hrow_64");
   #undef LOAD_PSO
   return 0;
 }
@@ -825,6 +885,10 @@ static int q4m_alloc_state_and_scratch(Q4MetalRuntime* rt, char* err, size_t err
   rt->off_argmax_val     = xalloc((uint64_t)Q4M_LOGITS_MAX * 4ull);
   rt->off_xh             = xalloc((uint64_t)Q4M_M_MAX * 8192ull * 2ull); // 32 MiB: covers M=2048 x K=8192!
   rt->off_xgsum          = xalloc(64ull * 256ull * 4ull);
+  rt->off_xi8            = xalloc((uint64_t)Q4M_M_MAX * 8192ull);        // 16 MiB: rotated int8_t[M, K]
+  rt->off_xsc            = xalloc((uint64_t)Q4M_M_MAX * 4ull);           // 8 KiB: dense per-row scale
+  rt->off_moe_x_sc       = xalloc((uint64_t)Q4M_M_MAX * 8ull * 4ull);    // 64 KiB: MoE per-slot scale
+  rt->off_xrot           = xalloc(16ull * 8192ull * 4ull);               // 512 KiB: decode M<=15 rotated f32
   rt->mtp_draft_cap      = (rt->opts.mtp_draft_vocab > 0 ? rt->opts.mtp_draft_vocab : 32768) + 2048;
   rt->off_draft_ids      = xalloc((uint64_t)rt->mtp_draft_cap * 4ull);
   rt->off_draft_batch    = xalloc((uint64_t)(Q4M_MTP_MAX_K + 2) * 4ull);
@@ -877,9 +941,89 @@ static inline void q4m_enc_copy_f32(Q4MetalRuntime* rt, id<MTLComputeCommandEnco
 }
 
 // ---- Kernel Encoding Helpers (All inside ONE MTLComputeCommandEncoder!) -----
+static inline void q4m_clear_x_caches(Q4MetalRuntime* rt) {
+  rt->mpp_cached_x_off     = ~0ull;
+  rt->rht_i8_cached_x_off  = ~0ull;
+  rt->rht_f32_cached_x_off = ~0ull;
+}
+
+static inline void q4m_enc_rht_quant_i8(Q4MetalRuntime* rt, id<MTLComputeCommandEncoder> enc,
+                                        uint64_t src_off, uint64_t dst_i8_off, uint64_t dst_sc_off,
+                                        int M, int K, int src_is_f16) {
+  id<MTLComputePipelineState> p = nil;
+  if (src_is_f16) {
+    if (K == 256)       p = rt->p_rht256_f16_i8;
+    else if (K == 512)  p = rt->p_rht512_f16_i8;
+    else if (K == 2048) p = rt->p_rht2048_f16_i8;
+    else if (K == 4096) p = rt->p_rht4096_f16_i8;
+    else                p = rt->p_rht8192_f16_i8;
+  } else {
+    if (K == 256)       p = rt->p_rht256_f32_i8;
+    else if (K == 512)  p = rt->p_rht512_f32_i8;
+    else if (K == 2048) p = rt->p_rht2048_f32_i8;
+    else if (K == 4096) p = rt->p_rht4096_f32_i8;
+    else                p = rt->p_rht8192_f32_i8;
+  }
+  RhtParams rp = { M, K };
+  int n_tg = (K <= 512) ? ((M + 7) / 8) : M;
+  [enc setComputePipelineState:p];
+  [enc setBuffer:rt->scratch_buf offset:src_off atIndex:0];
+  [enc setBuffer:rt->scratch_buf offset:dst_i8_off atIndex:1];
+  [enc setBuffer:rt->scratch_buf offset:dst_sc_off atIndex:2];
+  [enc setBytes:&rp length:sizeof rp atIndex:3];
+  [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
+static inline void q4m_enc_rht_f32(Q4MetalRuntime* rt, id<MTLComputeCommandEncoder> enc,
+                                   uint64_t src_off, uint64_t dst_off, int M, int K) {
+  RhtParams rp = { M, K };
+  int n_tg = (K <= 512) ? ((M + 7) / 8) : M;
+  [enc setComputePipelineState:rt->p_rht_f32_f32];
+  [enc setBuffer:rt->scratch_buf offset:src_off atIndex:0];
+  [enc setBuffer:rt->scratch_buf offset:dst_off atIndex:1];
+  [enc setBytes:&rp length:sizeof rp atIndex:2];
+  [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)n_tg, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+}
+
 static inline void q4m_enc_linear(Q4MetalRuntime* rt, id<MTLComputeCommandEncoder> enc,
                                   const Q4MMat* W, uint64_t x_off, uint64_t y_off, int M) {
   int N = W->N, K = W->K, ty = (int)W->ty;
+
+  // QuaRot Full-K Hadamard W4A8/W8A8 Direct Zero-Staging NAX (M >= 9) or FP32 RHT Decode (M <= 8)
+  if (ty == EM4C_Q4_HROW || ty == EM4C_Q8_HROW) {
+    if (M >= 9 && rt->opts.use_mpp) {
+      if (rt->rht_i8_cached_x_off != x_off || rt->rht_i8_cached_M != M || rt->rht_i8_cached_K != K || rt->rht_i8_cached_f16 != 0) {
+        if (rt->mpp_cached_x_off == x_off && rt->mpp_cached_M == M && rt->mpp_cached_K == K) {
+          q4m_enc_rht_quant_i8(rt, enc, rt->off_xh, rt->off_xi8, rt->off_xsc, M, K, 1);
+        } else {
+          q4m_enc_rht_quant_i8(rt, enc, x_off, rt->off_xi8, rt->off_xsc, M, K, 0);
+        }
+        Q4M_BARRIER(enc);
+        rt->rht_i8_cached_x_off = x_off; rt->rht_i8_cached_M = M; rt->rht_i8_cached_K = K; rt->rht_i8_cached_f16 = 0;
+      }
+      int use_bn64 = (N <= 512 || (M <= 512 && N <= 2048));
+      id<MTLComputePipelineState> pso = (ty == EM4C_Q4_HROW)
+          ? (use_bn64 ? rt->p_mpp_q4hrow_bn64 : rt->p_mpp_q4hrow_bn128)
+          : (use_bn64 ? rt->p_mpp_q8hrow_bn64 : rt->p_mpp_q8hrow_bn128);
+      int bn = use_bn64 ? 64 : 128;
+      MppHrowParams mp = { M, N, K };
+      [enc setComputePipelineState:pso];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_xi8 atIndex:0];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_xsc atIndex:1];
+      [enc setBuffer:rt->w_buf offset:W->off atIndex:2];
+      [enc setBuffer:rt->scratch_buf offset:y_off atIndex:3];
+      [enc setBytes:&mp length:sizeof mp atIndex:4];
+      [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((N + bn - 1) / bn), (NSUInteger)((M + 63) / 64), 1)
+          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      return;
+    }
+    if (rt->rht_f32_cached_x_off != x_off || rt->rht_f32_cached_M != M || rt->rht_f32_cached_K != K) {
+      q4m_enc_rht_f32(rt, enc, x_off, rt->off_xrot, M, K);
+      Q4M_BARRIER(enc);
+      rt->rht_f32_cached_x_off = x_off; rt->rht_f32_cached_M = M; rt->rht_f32_cached_K = K;
+    }
+    x_off = rt->off_xrot;
+  }
 
   // M >= 9: Apple M5 Pro Neural Accelerators via Metal 4 mpp::tensor_ops::matmul2d! (M<=8 uses smallm, avoids M=8 MPP cliff!)
   if (M >= 9 && rt->opts.use_mpp && (K % 64) == 0 && (N % 4) == 0) {
@@ -964,7 +1108,7 @@ static inline void q4m_enc_linear(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
   }
 
   // M == 1 (or fallback): Tall-K (skinny N) vs NSG=8 GEMV
-  if (M == 1 && N <= 512 && K >= 1024 && (ty == EM4C_Q8_0_M5 || ty == Q4_TY_BF16 || ty == EM4C_Q4_M5_G64 || ty == EM4C_Q4_M5_G128)) {
+  if (M == 1 && N <= 512 && K >= 1024 && (ty == EM4C_Q8_0_M5 || ty == Q4_TY_BF16 || ty == EM4C_Q4_M5_G64 || ty == EM4C_Q4_M5_G128 || ty == EM4C_Q4_HROW || ty == EM4C_Q8_HROW)) {
     [enc setComputePipelineState:rt->p_gemv_tallk];
     [enc setBuffer:rt->w_buf offset:W->off atIndex:0];
     [enc setBuffer:rt->scratch_buf offset:x_off atIndex:1];
@@ -987,6 +1131,28 @@ static inline void q4m_enc_linear(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
 static inline void q4m_enc_linear_f16(Q4MetalRuntime* rt, id<MTLComputeCommandEncoder> enc,
                                       const Q4MMat* W, uint64_t x_f16_off, uint64_t y_off, int M) {
   int N = W->N, K = W->K, ty = (int)W->ty;
+  if (ty == EM4C_Q4_HROW || ty == EM4C_Q8_HROW) {
+    if (rt->rht_i8_cached_x_off != x_f16_off || rt->rht_i8_cached_M != M || rt->rht_i8_cached_K != K || rt->rht_i8_cached_f16 != 1) {
+      q4m_enc_rht_quant_i8(rt, enc, x_f16_off, rt->off_xi8, rt->off_xsc, M, K, 1);
+      Q4M_BARRIER(enc);
+      rt->rht_i8_cached_x_off = x_f16_off; rt->rht_i8_cached_M = M; rt->rht_i8_cached_K = K; rt->rht_i8_cached_f16 = 1;
+    }
+    int use_bn64 = (N <= 512 || (M <= 512 && N <= 2048));
+    id<MTLComputePipelineState> pso = (ty == EM4C_Q4_HROW)
+        ? (use_bn64 ? rt->p_mpp_q4hrow_bn64 : rt->p_mpp_q4hrow_bn128)
+        : (use_bn64 ? rt->p_mpp_q8hrow_bn64 : rt->p_mpp_q8hrow_bn128);
+    int bn = use_bn64 ? 64 : 128;
+    MppHrowParams mp = { M, N, K };
+    [enc setComputePipelineState:pso];
+    [enc setBuffer:rt->scratch_buf offset:rt->off_xi8 atIndex:0];
+    [enc setBuffer:rt->scratch_buf offset:rt->off_xsc atIndex:1];
+    [enc setBuffer:rt->w_buf offset:W->off atIndex:2];
+    [enc setBuffer:rt->scratch_buf offset:y_off atIndex:3];
+    [enc setBytes:&mp length:sizeof mp atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((N + bn - 1) / bn), (NSUInteger)((M + 63) / 64), 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    return;
+  }
   if (ty == EM4C_Q4_M5_G64) {
     if (N <= 512) {
       MTLSize grid = MTLSizeMake((NSUInteger)((N + 63) / 64), (NSUInteger)((M + 63) / 64), 1);
@@ -1036,7 +1202,7 @@ static inline void q4m_enc_hc_mix(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
                                   int M, int skip_norm = 0) {
   const Q4HParams* hp = &rt->hp;
   int D = hp->n_embd, hc = hp->hc_count, hc_dim = hc * D, r = hp->hc_low_rank;
-  rt->mpp_cached_x_off = ~0ull;
+  q4m_clear_x_caches(rt);
   int has_inj = (out_inj_off != ~0ull);
 
   // Fast F16 Prefill HC Path (M >= 9 && use_mpp): eliminates 160 cast kernels + 20+ GB DRAM at M=2048!
@@ -1087,7 +1253,33 @@ static inline void q4m_enc_hc_mix(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
       Q4M_BARRIER(enc);
     }
 
-    if (w_up->ty == EM4C_Q4_M5_G64) {
+    q4m_clear_x_caches(rt);
+    if (w_up->ty == EM4C_Q8_HROW) {
+      q4m_enc_rht_quant_i8(rt, enc, rt->off_hc_lo, rt->off_xi8, rt->off_xsc, M, w_up->K, 1);
+      Q4M_BARRIER(enc);
+      MTLSize grid = MTLSizeMake((NSUInteger)((w_up->N + 127) / 128), (NSUInteger)((M + 63) / 64), 1);
+      MppHrowParams mp = { M, w_up->N, w_up->K };
+      [enc setComputePipelineState:rt->p_mpp_q8hrow_out_f16];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_xi8 atIndex:0];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_xsc atIndex:1];
+      [enc setBuffer:rt->w_buf offset:w_up->off atIndex:2];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_hc_gate atIndex:3];
+      [enc setBytes:&mp length:sizeof mp atIndex:4];
+      [enc dispatchThreadgroups:grid threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+      Q4M_BARRIER(enc);
+      HcPreMixParams pm = { M, hc, D };
+      [enc setComputePipelineState:rt->p_hc_pre_mix_f16_dual];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_xn atIndex:0];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_hc_gate atIndex:1];
+      [enc setBuffer:rt->scratch_buf offset:out_cur_off atIndex:2];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_xh atIndex:3];
+      [enc setBytes:&pm length:sizeof pm atIndex:4];
+      int tot4 = M * (D >> 2);
+      [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((tot4 + 255) / 256), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+      Q4M_BARRIER(enc);
+      q4m_clear_x_caches(rt);
+      rt->mpp_cached_x_off = out_cur_off; rt->mpp_cached_M = M; rt->mpp_cached_K = D; rt->mpp_cached_G = 64;
+    } else if (w_up->ty == EM4C_Q4_M5_G64) {
       // Write half hc_gate directly (2x less DRAM!) + dual-output cur(f32) & xh(f16) (eliminates 80 casts!)
       MTLSize grid = MTLSizeMake((NSUInteger)((w_up->N + 127) / 128), (NSUInteger)((M + 63) / 64), 1);
       MppParams mp = { M, w_up->N, w_up->K, 64 };
@@ -1108,6 +1300,7 @@ static inline void q4m_enc_hc_mix(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
       int tot4 = M * (D >> 2);
       [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((tot4 + 255) / 256), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       Q4M_BARRIER(enc);
+      q4m_clear_x_caches(rt);
       rt->mpp_cached_x_off = out_cur_off; rt->mpp_cached_M = M; rt->mpp_cached_K = D; rt->mpp_cached_G = 64;
     } else {
       q4m_enc_linear_f16(rt, enc, w_up, rt->off_hc_lo, rt->off_hc_gate, M);
@@ -1121,7 +1314,7 @@ static inline void q4m_enc_hc_mix(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
       int tot4 = M * (D >> 2);
       [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((tot4 + 255) / 256), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
       Q4M_BARRIER(enc);
-      rt->mpp_cached_x_off = ~0ull;
+      q4m_clear_x_caches(rt);
     }
     return;
   }
@@ -1139,10 +1332,16 @@ static inline void q4m_enc_hc_mix(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
   // 2. HC Down (+ Inject) -> off_hc_lo (+ out_inj_off)
   if (w_di && w_di->valid) {
     if (M <= 4) {
+      uint64_t xn_in = rt->off_xn;
+      if (w_di->ty == EM4C_Q8_HROW || w_di->ty == EM4C_Q4_HROW) {
+        q4m_enc_rht_f32(rt, enc, rt->off_xn, rt->off_xrot, M, hc_dim);
+        Q4M_BARRIER(enc);
+        xn_in = rt->off_xrot;
+      }
       HcDownParams dp = { (int)w_di->ty, M, hc_dim, r, hc, has_inj };
       [enc setComputePipelineState:rt->p_hc_down_fused];
       [enc setBuffer:rt->w_buf offset:w_di->off atIndex:0];
-      [enc setBuffer:rt->scratch_buf offset:rt->off_xn atIndex:1];
+      [enc setBuffer:rt->scratch_buf offset:xn_in atIndex:1];
       [enc setBuffer:rt->scratch_buf offset:rt->off_hc_lo atIndex:2];
       [enc setBuffer:rt->scratch_buf offset:(has_inj ? out_inj_off : rt->off_hc_inj) atIndex:3];
       [enc setBytes:&dp length:sizeof dp atIndex:4];
@@ -1164,10 +1363,16 @@ static inline void q4m_enc_hc_mix(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
     }
   } else {
     if (M <= 4 && !has_inj) {
+      uint64_t xn_in = rt->off_xn;
+      if (w_down->ty == EM4C_Q8_HROW || w_down->ty == EM4C_Q4_HROW) {
+        q4m_enc_rht_f32(rt, enc, rt->off_xn, rt->off_xrot, M, hc_dim);
+        Q4M_BARRIER(enc);
+        xn_in = rt->off_xrot;
+      }
       HcDownParams dp = { (int)w_down->ty, M, hc_dim, r, hc, 0 };
       [enc setComputePipelineState:rt->p_hc_down_fused];
       [enc setBuffer:rt->w_buf offset:w_down->off atIndex:0];
-      [enc setBuffer:rt->scratch_buf offset:rt->off_xn atIndex:1];
+      [enc setBuffer:rt->scratch_buf offset:xn_in atIndex:1];
       [enc setBuffer:rt->scratch_buf offset:rt->off_hc_lo atIndex:2];
       [enc setBuffer:rt->scratch_buf offset:rt->off_hc_inj atIndex:3];
       [enc setBytes:&dp length:sizeof dp atIndex:4];
@@ -1199,12 +1404,18 @@ static inline void q4m_enc_hc_mix(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
   }
 
   // 3. HC Up + Pre-Mix -> out_cur_off
-  rt->mpp_cached_x_off = ~0ull;
+  q4m_clear_x_caches(rt);
   if (M <= 4) {
+    uint64_t lo_in = rt->off_hc_lo;
+    if (w_up->ty == EM4C_Q8_HROW || w_up->ty == EM4C_Q4_HROW) {
+      q4m_enc_rht_f32(rt, enc, rt->off_hc_lo, rt->off_xrot, M, r);
+      Q4M_BARRIER(enc);
+      lo_in = rt->off_xrot;
+    }
     HcUpParams up = { (int)w_up->ty, M, D, hc, r };
     [enc setComputePipelineState:rt->p_hc_up_pre_mix];
     [enc setBuffer:rt->w_buf offset:w_up->off atIndex:0];
-    [enc setBuffer:rt->scratch_buf offset:rt->off_hc_lo atIndex:1];
+    [enc setBuffer:rt->scratch_buf offset:lo_in atIndex:1];
     [enc setBuffer:rt->scratch_buf offset:rt->off_xn atIndex:2];
     [enc setBuffer:rt->scratch_buf offset:out_cur_off atIndex:3];
     [enc setBytes:&up length:sizeof up atIndex:4];
@@ -1223,7 +1434,7 @@ static inline void q4m_enc_hc_mix(Q4MetalRuntime* rt, id<MTLComputeCommandEncode
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((tot4 + 255) / 256), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
   }
   Q4M_BARRIER(enc);
-  rt->mpp_cached_x_off = ~0ull;
+  q4m_clear_x_caches(rt);
 }
 
 static inline void q4m_enc_hc_combine(Q4MetalRuntime* rt, id<MTLComputeCommandEncoder> enc, int M) {
@@ -1407,7 +1618,7 @@ static inline void q4m_enc_qsa_layer(Q4MetalRuntime* rt, id<MTLComputeCommandEnc
   Q4M_BARRIER(enc);
 
   // 5. Output projection [4096 -> 2048]
-  rt->mpp_cached_x_off = ~0ull;
+  q4m_clear_x_caches(rt);
   q4m_enc_linear(rt, enc, &L->wo, rt->off_gdn_out, rt->off_block_out, M);
   Q4M_BARRIER(enc);
 }
@@ -1446,23 +1657,44 @@ static inline void q4m_enc_moe_layer(Q4MetalRuntime* rt, id<MTLComputeCommandEnc
   Q4M_BARRIER(enc);
 
   // 3. CONCURRENT: Shared expert down + Routed MoE Stage 1!
+  int moe_gu_hrow = (L->moe_gate.ty == EM4C_Q4_HROW && L->moe_up.ty == EM4C_Q4_HROW);
+  int moe_dn_hrow = (L->moe_down.ty == EM4C_Q4_HROW);
   if (M == 1) {
-    rt->mpp_cached_x_off = ~0ull;
-    q4m_enc_linear(rt, enc, &L->shexp_down, rt->off_sh_act, rt->off_sh_out, M);
-    // B=1 fast path: shexp_down overlaps CONCURRENTLY with 8-expert Gate+Up+SiLU!
+    uint64_t moe_x_in = rt->off_cur;
+    if (moe_gu_hrow) {
+      if (rt->rht_f32_cached_x_off != rt->off_cur || rt->rht_f32_cached_M != M || rt->rht_f32_cached_K != D) {
+        q4m_enc_rht_f32(rt, enc, rt->off_cur, rt->off_xrot, M, D);
+        Q4M_BARRIER(enc);
+        rt->rht_f32_cached_x_off = rt->off_cur; rt->rht_f32_cached_M = M; rt->rht_f32_cached_K = D;
+      }
+      moe_x_in = rt->off_xrot;
+    } else {
+      q4m_clear_x_caches(rt);
+      q4m_enc_linear(rt, enc, &L->shexp_down, rt->off_sh_act, rt->off_sh_out, M);
+    }
+    // B=1 fast path: 8-expert Gate+Up+SiLU!
     {
       MoeGuParams gp = { (int)L->moe_gate.ty, (int)L->moe_up.ty, M, D, ff, ku, L->moe_gate.exp_stride, L->moe_up.exp_stride };
       [enc setComputePipelineState:rt->p_moe_gu_silu];
       [enc setBuffer:rt->w_buf offset:L->moe_gate.off atIndex:0];
       [enc setBuffer:rt->w_buf offset:L->moe_up.off atIndex:1];
       [enc setBuffer:rt->scratch_buf offset:rt->off_top_ids atIndex:2];
-      [enc setBuffer:rt->scratch_buf offset:rt->off_cur atIndex:3];
+      [enc setBuffer:rt->scratch_buf offset:moe_x_in atIndex:3];
       [enc setBuffer:rt->scratch_buf offset:rt->off_moe_act atIndex:4];
       [enc setBytes:&gp length:sizeof gp atIndex:5];
       [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((ff + 7) / 8), (NSUInteger)(M * ku), 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     Q4M_BARRIER(enc);
+    if (moe_dn_hrow) {
+      q4m_enc_rht_f32(rt, enc, rt->off_moe_act, rt->off_moe_act, M * ku, ff);
+      Q4M_BARRIER(enc);
+    }
+    if (moe_gu_hrow) {
+      // Overlap shexp_down CONCURRENTLY with moe_dn_reduce (off_xrot is now completely free!)
+      q4m_clear_x_caches(rt);
+      q4m_enc_linear(rt, enc, &L->shexp_down, rt->off_sh_act, rt->off_sh_out, M);
+    }
     {
       MoeDnParams dp = { (int)L->moe_down.ty, M, D, ff, ku, L->moe_down.exp_stride };
       [enc setComputePipelineState:rt->p_moe_dn_reduce];
@@ -1474,6 +1706,99 @@ static inline void q4m_enc_moe_layer(Q4MetalRuntime* rt, id<MTLComputeCommandEnc
       [enc setBytes:&dp length:sizeof dp atIndex:5];
       [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((D + 7) / 8), (NSUInteger)M, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    Q4M_BARRIER(enc);
+  } else if (M >= 16 && rt->opts.use_mpp && moe_gu_hrow && moe_dn_hrow) {
+    // M >= 16 QuaRot Direct Zero-Staging W4A8 NAX Grouped MoE (2.52x gu_64x64 + 1.79x dn_uint4!)
+    int bm = (M >= 1024) ? 64 : ((M >= 256) ? 32 : 16);
+    id<MTLComputePipelineState> p_gu = (bm == 64) ? rt->p_moe_mpp_gu_q4hrow_64 : ((bm == 32) ? rt->p_moe_mpp_gu_q4hrow_32 : rt->p_moe_mpp_gu_q4hrow_16);
+    id<MTLComputePipelineState> p_dn = (bm == 64) ? rt->p_moe_mpp_dn_q4hrow_64 : ((bm == 32) ? rt->p_moe_mpp_dn_q4hrow_32 : rt->p_moe_mpp_dn_q4hrow_16);
+    if (rt->rht_i8_cached_x_off != rt->off_cur || rt->rht_i8_cached_M != M || rt->rht_i8_cached_K != D || rt->rht_i8_cached_f16 != 0) {
+      q4m_enc_rht_quant_i8(rt, enc, rt->off_cur, rt->off_xi8, rt->off_xsc, M, D, 0);
+    }
+    {
+      MoeGrpParams mgp = { M, ne, ku, ff, D, bm };
+      [enc setComputePipelineState:rt->p_moe_build_groups_mpp];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_top_ids atIndex:0];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_eid atIndex:1];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_cnt atIndex:2];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_off atIndex:3];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_slots atIndex:4];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_tile_grp atIndex:5];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_tile_m0 atIndex:6];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_ind_gu atIndex:7];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_ind_dn atIndex:8];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_ind_pk atIndex:9];
+      [enc setBytes:&mgp length:sizeof mgp atIndex:10];
+      [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    Q4M_BARRIER(enc);
+    {
+      MoeGrpParams mgp = { M, ne, ku, ff, D, bm };
+      [enc setComputePipelineState:rt->p_moe_pack_x_from_i8];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_xi8 atIndex:0];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_xsc atIndex:1];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_slots atIndex:2];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_x_pack atIndex:3];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_x_sc atIndex:4];
+      [enc setBytes:&mgp length:sizeof mgp atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)(M * ku), 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    }
+    Q4M_BARRIER(enc);
+    // off_xi8/off_xsc now free -> overlap shexp_down CONCURRENTLY with MoE W4A8 gu_silu!
+    q4m_clear_x_caches(rt);
+    q4m_enc_linear(rt, enc, &L->shexp_down, rt->off_sh_act, rt->off_sh_out, M);
+    {
+      MoeGuParams gp = { (int)L->moe_gate.ty, (int)L->moe_up.ty, M, D, ff, ku, L->moe_gate.exp_stride, L->moe_up.exp_stride };
+      [enc setComputePipelineState:p_gu];
+      [enc setBuffer:rt->w_buf offset:L->moe_gate.off atIndex:0];
+      [enc setBuffer:rt->w_buf offset:L->moe_up.off atIndex:1];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_eid atIndex:2];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_cnt atIndex:3];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_off atIndex:4];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_tile_grp atIndex:5];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_tile_m0 atIndex:6];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_x_pack atIndex:7];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_x_sc atIndex:8];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_act_h atIndex:9];
+      [enc setBytes:&gp length:sizeof gp atIndex:10];
+      [enc dispatchThreadgroupsWithIndirectBuffer:rt->scratch_buf
+                             indirectBufferOffset:(NSUInteger)rt->off_ind_gu
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    Q4M_BARRIER(enc);
+    // Rotate+quantize Act_pack half[M*ku, 512] -> int8 in off_moe_x_pack + float scale in off_moe_x_sc!
+    q4m_enc_rht_quant_i8(rt, enc, rt->off_moe_act_h, rt->off_moe_x_pack, rt->off_moe_x_sc, M * ku, ff, 1);
+    Q4M_BARRIER(enc);
+    {
+      MoeDnParams dp = { (int)L->moe_down.ty, M, D, ff, ku, L->moe_down.exp_stride };
+      [enc setComputePipelineState:p_dn];
+      [enc setBuffer:rt->w_buf offset:L->moe_down.off atIndex:0];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_eid atIndex:1];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_cnt atIndex:2];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_off atIndex:3];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_grp_slots atIndex:4];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_tile_grp atIndex:5];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_tile_m0 atIndex:6];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_x_pack atIndex:7];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_x_sc atIndex:8];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_dn_tmp atIndex:9];
+      [enc setBytes:&dp length:sizeof dp atIndex:10];
+      [enc dispatchThreadgroupsWithIndirectBuffer:rt->scratch_buf
+                             indirectBufferOffset:(NSUInteger)rt->off_ind_dn
+                            threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    }
+    Q4M_BARRIER(enc);
+    {
+      MoeRedParams mrp = { M, D, ku };
+      int tot4 = M * (D >> 2);
+      [enc setComputePipelineState:rt->p_moe_reduce_slots_f16];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_moe_dn_tmp atIndex:0];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_top_w atIndex:1];
+      [enc setBuffer:rt->scratch_buf offset:rt->off_block_out atIndex:2];
+      [enc setBytes:&mrp length:sizeof mrp atIndex:3];
+      [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((tot4 + 255) / 256), 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     Q4M_BARRIER(enc);
   } else if (M >= 16 && rt->opts.use_mpp) {
@@ -1523,7 +1848,7 @@ static inline void q4m_enc_moe_layer(Q4MetalRuntime* rt, id<MTLComputeCommandEnc
     }
     Q4M_BARRIER(enc);
     // Launch shexp_down now (casts off_sh_act -> off_xh, barrier, then runs CONCURRENTLY with MoE MPP gu_silu!)
-    rt->mpp_cached_x_off = ~0ull;
+    q4m_clear_x_caches(rt);
     q4m_enc_linear(rt, enc, &L->shexp_down, rt->off_sh_act, rt->off_sh_out, M);
     {
       MoeGuParams gp = { (int)L->moe_gate.ty, (int)L->moe_up.ty, M, D, ff, ku, L->moe_gate.exp_stride, L->moe_up.exp_stride };
@@ -1573,9 +1898,17 @@ static inline void q4m_enc_moe_layer(Q4MetalRuntime* rt, id<MTLComputeCommandEnc
     }
     Q4M_BARRIER(enc);
   } else {
-    // M in [2..15] (MTP B=4..6 verify!): GPU Union-Expert Grouping + Register-Only Indirect Dispatch!
-    rt->mpp_cached_x_off = ~0ull;
-    q4m_enc_linear(rt, enc, &L->shexp_down, rt->off_sh_act, rt->off_sh_out, M);
+    // M in [2..15] (MTP B=2..6 verify!): GPU Union-Expert Grouping + Register-Only Indirect Dispatch!
+    uint64_t moe_x_in = rt->off_cur;
+    if (moe_gu_hrow) {
+      if (rt->rht_f32_cached_x_off != rt->off_cur || rt->rht_f32_cached_M != M || rt->rht_f32_cached_K != D) {
+        q4m_enc_rht_f32(rt, enc, rt->off_cur, rt->off_xrot, M, D);
+      }
+      moe_x_in = rt->off_xrot;
+    } else {
+      q4m_clear_x_caches(rt);
+      q4m_enc_linear(rt, enc, &L->shexp_down, rt->off_sh_act, rt->off_sh_out, M);
+    }
     {
       MoeGrpParams mgp = { M, ne, ku, ff, D, 16 };
       [enc setComputePipelineState:rt->p_moe_build_groups];
@@ -1597,7 +1930,7 @@ static inline void q4m_enc_moe_layer(Q4MetalRuntime* rt, id<MTLComputeCommandEnc
       [enc setBuffer:rt->scratch_buf offset:rt->off_grp_eid atIndex:2];
       [enc setBuffer:rt->scratch_buf offset:rt->off_grp_cnt atIndex:3];
       [enc setBuffer:rt->scratch_buf offset:rt->off_grp_slots atIndex:4];
-      [enc setBuffer:rt->scratch_buf offset:rt->off_cur atIndex:5];
+      [enc setBuffer:rt->scratch_buf offset:moe_x_in atIndex:5];
       [enc setBuffer:rt->scratch_buf offset:rt->off_moe_act atIndex:6];
       [enc setBytes:&gp length:sizeof gp atIndex:7];
       [enc dispatchThreadgroupsWithIndirectBuffer:rt->scratch_buf
@@ -1605,6 +1938,14 @@ static inline void q4m_enc_moe_layer(Q4MetalRuntime* rt, id<MTLComputeCommandEnc
                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     }
     Q4M_BARRIER(enc);
+    if (moe_dn_hrow) {
+      q4m_enc_rht_f32(rt, enc, rt->off_moe_act, rt->off_moe_act, M * ku, ff);
+      Q4M_BARRIER(enc);
+    }
+    if (moe_gu_hrow) {
+      q4m_clear_x_caches(rt);
+      q4m_enc_linear(rt, enc, &L->shexp_down, rt->off_sh_act, rt->off_sh_out, M);
+    }
     {
       MoeDnParams dp = { (int)L->moe_down.ty, M, D, ff, ku, L->moe_down.exp_stride };
       [enc setComputePipelineState:rt->p_moe_dn_grouped];
@@ -1766,7 +2107,7 @@ static int q4m_forward_chunk(Q4MetalRuntime* rt, const int32_t* ids, int M, int 
   @autoreleasepool {
     id<MTLCommandBuffer> cb = [rt->queue commandBuffer];
     id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-    rt->mpp_cached_x_off = ~0ull;
+    q4m_clear_x_caches(rt);
 
     // 1. Embed + HC init
     {
@@ -1800,7 +2141,7 @@ static int q4m_forward_chunk(Q4MetalRuntime* rt, const int32_t* ids, int M, int 
 
       if (L->is_ple && has_ple) {
         xn_ready = 0;
-        rt->mpp_cached_x_off = ~0ull;
+        q4m_clear_x_caches(rt);
         q4m_enc_linear(rt, enc, &L->ple_key,   rt->off_ple_emb, rt->off_ple_key, M);
         q4m_enc_linear(rt, enc, &L->ple_value, rt->off_ple_emb, rt->off_ple_val, M);
         Q4M_BARRIER(enc);
@@ -2007,7 +2348,7 @@ static int q4m_forward_chunk(Q4MetalRuntime* rt, const int32_t* ids, int M, int 
         }
         Q4M_BARRIER(enc);
 
-        rt->mpp_cached_x_off = ~0ull;
+        q4m_clear_x_caches(rt);
         q4m_enc_linear(rt, enc, &L->ssm_out, rt->off_gdn_normed, rt->off_block_out, M);
         Q4M_BARRIER(enc);
       } else {
@@ -2110,7 +2451,7 @@ static inline void q4m_enc_mtp_prefill_kv(Q4MetalRuntime* rt, id<MTLComputeComma
   int il = hp->n_layer;
   Q4MLayer* L = &rt->layers[il];
   int D = hp->n_embd, hc = hp->hc_count, V = hp->n_vocab;
-  rt->mpp_cached_x_off = ~0ull;
+  q4m_clear_x_caches(rt);
   {
     EmbedParams ep = { (int)rt->tok_embd.ty, M, D, 1, V };
     [enc setComputePipelineState:rt->p_embed_hc_init];
@@ -2181,7 +2522,7 @@ static int q4m_mtp_draft_k(Q4MetalRuntime* rt, int32_t cur_tok, int pos0, int K,
     }
 
     for (int k = 0; k < K; k++) {
-      rt->mpp_cached_x_off = ~0ull;
+      q4m_clear_x_caches(rt);
       uint64_t tok_off = rt->off_draft_batch + (uint64_t)k * 4ull;
       uint64_t h_in    = (k == 0) ? rt->off_mtp_h_cur : rt->off_res_hc;
 

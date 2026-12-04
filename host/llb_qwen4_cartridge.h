@@ -49,7 +49,11 @@ enum Em4cDtype {
   EM4C_Q4_M5_G128 = 113,
   EM4C_Q3_M5_G64  = 114,
   EM4C_Q6_M5_G64  = 116,
+  EM4C_Q4_HROW    = 118, // QuaRot Full-K Hadamard + Rademacher signed int4b_format [-8..7] + float sw[N] (4.01-4.06 bpw, 51 TOPS NAX!)
+  EM4C_Q8_HROW    = 119, // QuaRot Full-K Hadamard + Rademacher int8_t [-127..127] + float sw[N] (8.01 bpw, 57.5 TOPS NAX!)
 };
+
+#define EM4C_RHT_SEED 0x51A7F00Du
 
 enum Em4cProfile {
   EM4C_PROF_GGUF_PASSTHRU = 0,
@@ -58,6 +62,7 @@ enum Em4cProfile {
   EM4C_PROF_Q34_SENS      = 3, // Q3_M5_G64 MoE g/u, 32L Q4_M5_G64 + 8L Q6_M5_G64 MoE dn, Q8_0_M5 HC, F16 router, Q6_M5 LM
   EM4C_PROF_Q34_TURBO     = 4, // Same as Q34_SENS + Q4_M5_G64 LM head + Q4_M5_G64 HC (Class-3 max speed)
   EM4C_PROF_ALPHA_4BIT    = 5, // Apples-to-apples MLX-4bit bitrate: Q4_M5_G64 everywhere + F16 router + BF16 output_hc
+  EM4C_PROF_QUAROT4       = 6, // QuaRot Hybrid NAX: Q8_HROW dense trunk+HC (57 TOPS, 10x lower MSE) + Q4_HROW MoE (W4A8 NAX) + Q6_M5 LM
 };
 
 enum Em4cHeaderFlags {
@@ -216,6 +221,18 @@ static inline Em4cMatLayout em4c_mat_layout(uint32_t dtype, uint64_t N, uint64_t
       L.plane2_off   = em4c_align_up(L.plane1_off + L.plane1_bytes, EM4C_TENSOR_ALIGN);
       L.plane2_bytes = N * (K / 64ull) * 4ull;  // half2(scale, bias)
       L.total_bytes  = em4c_align_up(L.plane2_off + L.plane2_bytes, EM4C_TENSOR_ALIGN);
+      break;
+    case EM4C_Q4_HROW:
+      L.plane0_bytes = N * (K / 2ull);          // signed int4b_format [-8..7], lo nibble = even k
+      L.plane1_off   = em4c_align_up(L.plane0_bytes, EM4C_TENSOR_ALIGN);
+      L.plane1_bytes = N * 4ull;                // float sw[N] per-row scale
+      L.total_bytes  = em4c_align_up(L.plane1_off + L.plane1_bytes, EM4C_TENSOR_ALIGN);
+      break;
+    case EM4C_Q8_HROW:
+      L.plane0_bytes = N * K;                   // int8_t [-127..127]
+      L.plane1_off   = em4c_align_up(L.plane0_bytes, EM4C_TENSOR_ALIGN);
+      L.plane1_bytes = N * 4ull;                // float sw[N] per-row scale
+      L.total_bytes  = em4c_align_up(L.plane1_off + L.plane1_bytes, EM4C_TENSOR_ALIGN);
       break;
     default: {
       uint64_t rb = q4_row_bytes(dtype, K);
@@ -419,6 +436,88 @@ static inline void em4c_quant_row_q6_m5(const float* src, int K, uint8_t* dst_ql
   }
 }
 
+// ---- QuaRot Full-K Walsh-Hadamard + Rademacher Sign Transform (BIT-EXACT w/ Metal GPU!) ---
+static inline float em4c_rht_sgn(uint32_t k, uint32_t seed) {
+  uint32_t h = (k ^ seed) * 0x9E3779B1u;
+  h ^= h >> 15; h *= 0x85EBCA77u; h ^= h >> 13;
+  return (h & 1u) ? 1.0f : -1.0f;
+}
+
+static inline void em4c_rht_forward(float* v, int K) {
+  for (int k = 0; k < K; k++) v[k] *= em4c_rht_sgn((uint32_t)k, EM4C_RHT_SEED);
+  for (int len = 1; len < K; len <<= 1) {
+    int step = len << 1;
+    for (int i = 0; i < K; i += step) {
+      for (int j = 0; j < len; j++) {
+        float a = v[i + j], b = v[i + j + len];
+        v[i + j]       = a + b;
+        v[i + j + len] = a - b;
+      }
+    }
+  }
+  float inv = 1.0f / sqrtf((float)K);
+  for (int k = 0; k < K; k++) v[k] *= inv;
+}
+
+static inline void em4c_quant_row_q4_hrow(float* row_io, int K, uint8_t* dst_q, float* dst_sw) {
+  em4c_rht_forward(row_io, K);
+  double ss = 0.0;
+  float amax = 0.0f;
+  for (int k = 0; k < K; k++) {
+    float v = row_io[k];
+    ss += (double)v * (double)v;
+    float a = fabsf(v);
+    if (a > amax) amax = a;
+  }
+  if (amax <= 1e-12f) {
+    *dst_sw = 0.0f;
+    memset(dst_q, 0, (size_t)(K >> 1));
+    return;
+  }
+  float rms = sqrtf((float)(ss / (double)K));
+  static const float kMult[8] = { 0.275f, 0.300f, 0.320f, 0.335f, 0.352f, 0.375f, 0.410f, 0.460f };
+  float best_s = amax / 7.5f;
+  double best_err = 1e30;
+  for (int ci = 0; ci < 9; ci++) {
+    float s = (ci < 8) ? (rms * kMult[ci]) : (amax / 7.5f);
+    if (s <= 1e-12f) continue;
+    float inv = 1.0f / s;
+    double err = 0.0;
+    for (int k = 0; k < K; k++) {
+      float vf = row_io[k];
+      float qf = nearbyintf(vf * inv);
+      if (qf < -8.0f) qf = -8.0f;
+      else if (qf > 7.0f) qf = 7.0f;
+      float d = vf - qf * s;
+      err += (double)d * (double)d;
+    }
+    if (err < best_err) { best_err = err; best_s = s; }
+  }
+  *dst_sw = best_s;
+  float inv = 1.0f / best_s;
+  for (int k = 0; k < K; k += 2) {
+    int q0 = (int)lrintf(row_io[k]     * inv);
+    int q1 = (int)lrintf(row_io[k + 1] * inv);
+    if (q0 < -8) q0 = -8; else if (q0 > 7) q0 = 7;
+    if (q1 < -8) q1 = -8; else if (q1 > 7) q1 = 7;
+    dst_q[k >> 1] = (uint8_t)((q0 & 0xF) | ((q1 & 0xF) << 4));
+  }
+}
+
+static inline void em4c_quant_row_q8_hrow(float* row_io, int K, int8_t* dst_q, float* dst_sw) {
+  em4c_rht_forward(row_io, K);
+  float amax = 0.0f;
+  for (int k = 0; k < K; k++) { float a = fabsf(row_io[k]); if (a > amax) amax = a; }
+  float sw = amax / 127.0f;
+  float inv = (sw > 1e-12f) ? (1.0f / sw) : 0.0f;
+  *dst_sw = sw;
+  for (int k = 0; k < K; k++) {
+    int q = (int)lrintf(row_io[k] * inv);
+    if (q < -127) q = -127; else if (q > 127) q = 127;
+    dst_q[k] = (int8_t)q;
+  }
+}
+
 // Convert one 2D matrix [N, K] from GGML src into M5-native split-plane dst
 static inline void em4c_convert_mat2d(const uint8_t* src, uint32_t src_ty,
                                       uint8_t* dst, uint32_t dst_ty,
@@ -471,6 +570,16 @@ static inline void em4c_convert_mat2d(const uint8_t* src, uint32_t src_ty,
           dst + L.plane1_off + (size_t)n * (size_t)(K / 4),
           (uint16_t*)(dst + L.plane2_off + (size_t)n * (size_t)(K / 64) * 4));
         break;
+      case EM4C_Q4_HROW:
+        em4c_quant_row_q4_hrow(tmp_row, K,
+          dst + (size_t)n * (size_t)(K / 2),
+          (float*)(dst + L.plane1_off) + n);
+        break;
+      case EM4C_Q8_HROW:
+        em4c_quant_row_q8_hrow(tmp_row, K,
+          (int8_t*)(dst + (size_t)n * (size_t)K),
+          (float*)(dst + L.plane1_off) + n);
+        break;
     }
   }
 }
@@ -496,6 +605,7 @@ static inline uint32_t em4c_pick_dtype(const char* name, uint32_t src_ty, int n_
   if (strstr(name, "hc_attn_down") || strstr(name, "hc_attn_up") ||
       strstr(name, "hc_ffn_down")  || strstr(name, "hc_ffn_up")  ||
       strstr(name, "nextn.hc_head_down") || strstr(name, "nextn.hc_head_up")) {
+    if (profile == EM4C_PROF_QUAROT4 && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q8_HROW;
     return (profile >= EM4C_PROF_Q34_TURBO) ? EM4C_Q4_M5_G64 : EM4C_Q8_0_M5;
   }
   if (strstr(name, "ple_key") || strstr(name, "ple_value") ||
@@ -506,15 +616,18 @@ static inline uint32_t em4c_pick_dtype(const char* name, uint32_t src_ty, int n_
     return (profile >= EM4C_PROF_COMPACT) ? EM4C_F16 : EM4C_F32;
   }
   if (!strcmp(name, "output.weight")) {
+    if (profile == EM4C_PROF_QUAROT4) return EM4C_Q6_M5_G64;
     return (profile >= EM4C_PROF_Q34_TURBO) ? EM4C_Q4_M5_G64 : EM4C_Q6_M5_G64;
   }
   if (!strcmp(name, "token_embd.weight")) return EM4C_Q4_M5_G64;
   if (strstr(name, "ffn_gate_exps") || strstr(name, "ffn_up_exps")) {
+    if (profile == EM4C_PROF_QUAROT4 && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q4_HROW;
     if (profile == EM4C_PROF_COMPACT) return EM4C_Q4_M5_G128;
     if (profile == EM4C_PROF_Q34_SENS || profile == EM4C_PROF_Q34_TURBO) return EM4C_Q3_M5_G64;
     return EM4C_Q4_M5_G64;
   }
   if (strstr(name, "ffn_down_exps")) {
+    if (profile == EM4C_PROF_QUAROT4 && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q4_HROW;
     if (profile == EM4C_PROF_COMPACT) return EM4C_Q4_M5_G128;
     if (profile == EM4C_PROF_Q34_SENS || profile == EM4C_PROF_Q34_TURBO) {
       int il = -1;
@@ -524,6 +637,7 @@ static inline uint32_t em4c_pick_dtype(const char* name, uint32_t src_ty, int n_
     return EM4C_Q4_M5_G64;
   }
   // All remaining 2D linear projections (gdn_qkv_gate, ssm_out, attn_q/k/v/o, shexp_*, nextn.eh_proj)
+  if (profile == EM4C_PROF_QUAROT4 && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q8_HROW;
   if (K >= 256) return EM4C_Q4_M5_G64;
   return src_ty;
 }
