@@ -1,0 +1,1 @@
+import{t as e}from"./registry-Zi6dQKqQ.js";var t=`bend.books.voice`,n=()=>{try{return globalThis.localStorage}catch{return}};function r(r=n()){try{let n=r?.getItem(t)??null;return n&&e.some(e=>e.id===n)?n:null}catch{return null}}function i(e,r=n()){try{e?r?.setItem(t,e):r?.removeItem(t)}catch{}}export{i as n,r as t};

@@ -1,0 +1,1 @@
+var e=()=>!!globalThis.__TAURI_INTERNALS__?.invoke;async function t(e,t={}){let n=globalThis.__TAURI_INTERNALS__;if(!n?.invoke)throw Error(`Google accounts require the Eureka desktop app.`);try{return await n.invoke(e,t)}catch(e){throw Error(e instanceof Error?e.message:String(e))}}export{t as n,e as t};

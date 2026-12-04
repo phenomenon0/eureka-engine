@@ -1,0 +1,1 @@
+import{d as e}from"./signals--LoHRYLG.js";function t(){return e()?.demo===!1}function n(){return globalThis.__BEND_SHELL__}function r(){return globalThis.__BEND_NATIVE__}function i(e){return e.replace(/\.gguf$/i,``).replace(/-(Q\d\w*|IQ\d\w*|F16|BF16)$/i,``)}export{i,n,t as r,r as t};

@@ -1,0 +1,17 @@
+[package]
+name = "eureka"
+version = "0.5.0"
+edition = "2021"
+description = "Unified local AI CLI, auto-fit daemon, and OpenAI/Anthropic/Decision/Creative router for Eureka Engine"
+license = "Apache-2.0"
+
+[[bin]]
+name = "eureka"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

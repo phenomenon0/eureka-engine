@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en" dir="ltr" data-os="other">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Docs — Eureka Engine</title>
+  <meta name="description" content="Complete guide to installing, running, and building on Eureka Engine — CLI, local server, OpenAI &amp; Anthropic APIs, Decision Models, Creative Studio, and Coding Agents." />
+  <meta name="theme-color" content="#060709" />
+  <link rel="canonical" href="https://omenworks.dev/eureka-engine/docs.html" />
+  <link rel="alternate" hreflang="x-default" href="https://omenworks.dev/eureka-engine/docs.html" />
+  <link rel="alternate" hreflang="en" href="https://omenworks.dev/eureka-engine/docs.html" />
+  <link rel="alternate" hreflang="ja" href="https://omenworks.dev/eureka-engine/docs.html?lang=ja" />
+  <link rel="alternate" hreflang="ru" href="https://omenworks.dev/eureka-engine/docs.html?lang=ru" />
+  <link rel="alternate" hreflang="zh-CN" href="https://omenworks.dev/eureka-engine/docs.html?lang=zh-CN" />
+  <link rel="alternate" hreflang="zh-TW" href="https://omenworks.dev/eureka-engine/docs.html?lang=zh-TW" />
+  <link rel="alternate" hreflang="ko" href="https://omenworks.dev/eureka-engine/docs.html?lang=ko" />
+  <link rel="alternate" hreflang="de" href="https://omenworks.dev/eureka-engine/docs.html?lang=de" />
+  <link rel="alternate" hreflang="fr" href="https://omenworks.dev/eureka-engine/docs.html?lang=fr" />
+  <link rel="alternate" hreflang="es" href="https://omenworks.dev/eureka-engine/docs.html?lang=es" />
+  <link rel="alternate" hreflang="pt-BR" href="https://omenworks.dev/eureka-engine/docs.html?lang=pt-BR" />
+  <link rel="alternate" hreflang="it" href="https://omenworks.dev/eureka-engine/docs.html?lang=it" />
+  <link rel="alternate" hreflang="pl" href="https://omenworks.dev/eureka-engine/docs.html?lang=pl" />
+  <link rel="alternate" hreflang="tr" href="https://omenworks.dev/eureka-engine/docs.html?lang=tr" />
+  <link rel="alternate" hreflang="ar" href="https://omenworks.dev/eureka-engine/docs.html?lang=ar" />
+  <link rel="alternate" hreflang="sw" href="https://omenworks.dev/eureka-engine/docs.html?lang=sw" />
+  <link rel="alternate" hreflang="zu" href="https://omenworks.dev/eureka-engine/docs.html?lang=zu" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600&family=Space+Grotesk:wght@400;500;600&display=swap" />
+  <script>
+    (function () {
+      var ua = navigator.userAgent;
+      var p = new URLSearchParams(location.search).get("os");
+      document.documentElement.dataset.os = ["mac","windows","linux","other"].includes(p)
+        ? p : /Windows/.test(ua) ? "windows" : (/Macintosh/.test(ua) && navigator.maxTouchPoints < 2) ? "mac" : (/Linux/.test(ua) && !/Android/.test(ua)) ? "linux" : "other";
+    })();
+  </script>
+  <link rel="stylesheet" href="./site.css" />
+</head>
+<body data-page="docs">
+  <header class="site-nav">
+    <div class="nav-inner">
+      <div class="nav-left">
+        <a class="omen-crumb" href="https://omenworks.dev/">← OmenWorks</a>
+        <a class="brand-link" href="./index.html">
+          <svg viewBox="0 0 64 64" fill="none" aria-hidden="true"><rect width="64" height="64" rx="10" fill="#131821" stroke="rgba(245,158,11,0.45)" stroke-width="2"/><path d="M18 19H46V25H25V29.5H42V35.5H25V40H46V46H18V19Z" fill="#F5F7FA"/><rect x="40" y="29" width="7" height="7" fill="#F59E0B"/></svg>
+          Eureka Engine
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="./models.html" data-i18n="nav.models">Models</a>
+          <a href="./docs.html" class="active" data-i18n="nav.docs">Docs</a>
+          <a href="./app/" data-i18n="nav.webgpu">WebGPU App</a>
+          <a href="./studio.html#inspector" data-i18n="nav.inspector">GGUF Inspector</a>
+        </nav>
+      </div>
+      <div class="nav-right">
+        <div data-lang-slot></div>
+        <a class="nav-pill" id="local-daemon-pill" href="./studio.html#bridge"><span class="dot"></span><span data-i18n="nav.connect">Connect Eureka</span></a>
+        <a class="nav-btn" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener" data-i18n="nav.github">GitHub</a>
+        <button class="nav-btn" data-theme-toggle type="button" aria-label="Toggle theme">Dark</button>
+      </div>
+    </div>
+  </header>
+
+  <section class="sub-hero">
+    <div class="container">
+      <div class="section-eyebrow" data-i18n="docs.eyebrow">DOCUMENTATION</div>
+      <h1 data-i18n="docs.intro_t">Introduction</h1>
+      <p>Complete reference for installing, configuring, and integrating Eureka Engine across macOS, Linux, Windows, and WebGPU.</p>
+      <div class="sub-hero-pills">
+        <a href="#installation"><b>01</b> Install</a>
+        <a href="#quickstart"><b>02</b> Quickstart</a>
+        <a href="#api"><b>03</b> OpenAI · Anthropic · SystemOne</a>
+        <a href="#agents"><b>04</b> Coding Agents</a>
+        <a href="#creative-studio"><b>05</b> Creative Studio</a>
+        <a href="#backends"><b>06</b> Backends</a>
+      </div>
+    </div>
+  </section>
+
+  <div class="docs-shell">
+    <aside class="docs-nav">
+      <input class="search-input" id="docs-filter" type="search" data-i18n-placeholder="docs.filter_ph" placeholder="Filter sections… (/)" style="width:100%;margin-bottom:16px;" />
+      <div class="docs-group">
+        <div class="docs-group-title" data-i18n="docs.g_start">Getting Started</div>
+        <a href="#introduction" class="active" data-i18n="docs.intro_t">Introduction</a>
+        <a href="#installation" data-i18n="docs.install_t">Installation</a>
+        <a href="#quickstart" data-i18n="docs.quick_t">Quickstart</a>
+      </div>
+      <div class="docs-group">
+        <div class="docs-group-title" data-i18n="docs.g_usage">Usage</div>
+        <a href="#cli" data-i18n="docs.cli_t">Using the CLI</a>
+        <a href="#serve" data-i18n="docs.serve_t">Running a Server</a>
+        <a href="#webui" data-i18n="docs.webui_t">Built-in Web UI &amp; Creative Studio</a>
+        <a href="#api" data-i18n="docs.api_t">API Reference</a>
+        <a href="#agents" data-i18n="docs.agents_t">Using Eureka with Coding Agents</a>
+      </div>
+      <div class="docs-group">
+        <div class="docs-group-title" data-i18n="docs.g_cook">Cookbook</div>
+        <a href="#decision-models" data-i18n="docs.dec_t">Decision Models</a>
+        <a href="#creative-studio" data-i18n="docs.cre_t">Creative Studio Pipelines</a>
+      </div>
+      <div class="docs-group">
+        <div class="docs-group-title" data-i18n="docs.g_arch">Architecture</div>
+        <a href="#autofit" data-i18n="docs.auto_t">Auto-Fit, Shared Cache &amp; Idle Unload</a>
+        <a href="#tolerance" data-i18n="docs.tol_t">Fast vs Exact Oracle (Tolerance Doctrine)</a>
+        <a href="#backends" data-i18n="docs.back_t">Native Backends</a>
+      </div>
+    </aside>
+
+    <article class="docs-article">
+      <section id="introduction">
+        <h2 style="margin-top:0;border-top:0;padding-top:0;" data-i18n="docs.intro_t">Introduction</h2>
+        <p data-i18n-html="docs.intro_p1"><strong>Eureka Engine</strong> is a unified, zero-Python native AI runtime and menu bar / system tray app for macOS, Linux, and Windows. It runs open LLMs, resident vision encoders, single-pass decision models, and native Creative Studio pipelines (Image, Video, 3D, and Music) directly on your own hardware.</p>
+        <p data-i18n-html="docs.intro_p2">One tiny binary (<code>eureka</code>, ~700 KB) manages hardware auto-fit, shared Hugging Face cache discovery, 5-minute idle auto-unload, and exposes a single local server on <code>http://localhost:9932</code> with a built-in browser interface.</p>
+      </section>
+
+      <section id="installation">
+        <h2 data-i18n="docs.install_t">Installation</h2>
+        <h3>Linux &amp; macOS</h3>
+        <pre class="code-block">curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh</pre>
+        <h3>Windows (PowerShell)</h3>
+        <pre class="code-block">irm https://omenworks.dev/eureka-engine/install.ps1 | iex</pre>
+        <h3>Homebrew &amp; Winget</h3>
+        <pre class="code-block">brew install --cask phenomenon0/tap/eureka-app
+winget install Phenomenon0.Eureka</pre>
+        <pre class="code-block">eureka doctor</pre>
+      </section>
+
+      <section id="quickstart">
+        <h2 data-i18n="docs.quick_t">Quickstart</h2>
+        <p data-i18n-html="docs.quick_p">Pull a model once into your shared Hugging Face cache (shared with <code>llama.cpp</code> and other tools — zero duplication) and start the local server:</p>
+        <pre class="code-block">eureka pull 4b          # 2.6 GB · 8 GB+ GPUs (195–530 tok/s)
+eureka pull qwen4       # 18.5 GB GPU · 24 GB+ GPUs (189.9 / 414.1 tok/s MTP CUDA · 37.9 tok/s Vulkan)
+eureka serve
+eureka cli -m 4b -p "Explain Gated DeltaNet in two sentences."</pre>
+      </section>
+
+      <section id="cli">
+        <h2 data-i18n="docs.cli_t">Using the CLI</h2>
+        <p data-i18n-html="docs.cli_p"><code>eureka cli</code> gives you an interactive terminal chat and single-shot scriptable prompt runner backed by your local Eureka daemon.</p>
+        <table>
+          <thead><tr><th>Command</th><th>Description</th></tr></thead>
+          <tbody>
+            <tr><td><code>eureka cli -m qwen4</code></td><td>Interactive streaming chat (<code>/model</code>, <code>/clear</code>, <code>/status</code>, <code>/unload</code>)</td></tr>
+            <tr><td><code>eureka cli -p "..."</code></td><td>Single-shot prompt; prints streamed answer and exits</td></tr>
+            <tr><td><code>eureka models list</code></td><td>List all 15 certified models (LLM, Decision, Creative) with hardware fit verdicts</td></tr>
+            <tr><td><code>eureka models recommend</code></td><td>Show the exact best models recommended for your GPU/RAM</td></tr>
+            <tr><td><code>eureka models inspect model.gguf</code></td><td>Inspect GGUF v2/v3 architecture, quant histogram, and 8K/32K VRAM residency</td></tr>
+            <tr><td><code>eureka config show</code></td><td>View plain-text <code>~/.config/eureka/config.toml</code> overrides</td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="serve">
+        <h2 data-i18n="docs.serve_t">Running a Server</h2>
+        <p data-i18n-html="docs.serve_p"><code>eureka serve</code> binds to <code>127.0.0.1:9932</code> by default. Nothing stays loaded in GPU memory when idle: models load on first request and automatically unload after 5 minutes (<code>--idle-timeout 300</code>).</p>
+        <pre class="code-block">eureka serve --host 127.0.0.1 --port 9932 --idle-timeout 300 --ctx-size 0</pre>
+      </section>
+
+      <section id="webui">
+        <h2 data-i18n="docs.webui_t">Built-in Web UI &amp; Creative Studio</h2>
+        <p data-i18n-html="docs.webui_p">Every <code>eureka serve</code> binary embeds a zero-CDN, offline browser app at <code>http://localhost:9932/</code> with four workspaces.</p>
+      </section>
+
+      <section id="api">
+        <h2 data-i18n="docs.api_t">API Reference</h2>
+        <p data-i18n="docs.api_p">One local endpoint speaks four protocols natively:</p>
+        <table>
+          <thead><tr><th>Protocol</th><th>Endpoints</th></tr></thead>
+          <tbody>
+            <tr><td><strong>OpenAI</strong></td><td><code>POST /v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/responses</code>, <code>GET /v1/models</code></td></tr>
+            <tr><td><strong>Anthropic</strong></td><td><code>POST /v1/messages</code> (JSON + SSE)</td></tr>
+            <tr><td><strong>Decision</strong></td><td><code>POST /v1/systemone</code>, <code>POST /v1/decide</code></td></tr>
+            <tr><td><strong>Creative</strong></td><td><code>POST /v1/images/generations</code>, <code>/v1/videos/generations</code>, <code>/v1/3d/generations</code>, <code>/v1/audio/music</code></td></tr>
+            <tr><td><strong>Daemon</strong></td><td><code>GET /v1/eureka/status</code>, <code>/v1/eureka/catalog</code>, <code>POST /v1/eureka/models/{load,unload,pull}</code></td></tr>
+          </tbody>
+        </table>
+      </section>
+
+      <section id="agents">
+        <h2 data-i18n="docs.agents_t">Using Eureka with Coding Agents</h2>
+        <h3>Claude Code (Anthropic Messages API)</h3>
+        <pre class="code-block">ANTHROPIC_BASE_URL=http://127.0.0.1:9932 ANTHROPIC_API_KEY=local claude --model qwen4-35b-a3b</pre>
+        <h3>OpenAI Codex CLI &amp; ChatGPT Desktop</h3>
+        <pre class="code-block">[model_providers.eureka]
+name = "Eureka Engine"
+base_url = "http://127.0.0.1:9932/v1"
+wire_api = "responses"
+requires_openai_auth = false</pre>
+      </section>
+
+      <section id="decision-models">
+        <h2 data-i18n="docs.dec_t">Decision Models</h2>
+        <p data-i18n-html="docs.dec_p">Decision models answer multiple yes/no (<code>noul</code>), ordinal scale (<code>score</code>), and multi-choice (<code>choice</code>) questions in a <strong>single forward pass</strong> — returning calibrated probabilities without autoregressive JSON decoding overhead.</p>
+        <pre class="code-block">curl http://localhost:9932/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "state": "The export button fails with error 503. Report due in 1 hour. Please call me.",
+    "questions": {
+      "team": {"type": "choice", "criteria": {"accounts": "Billing", "technical": "Software errors"}},
+      "priority": {"type": "score", "criteria": ["No deadline", "Within a week", "Within a day", "Within an hour"]},
+      "contact": {"type": "noul", "instructions": "Does the user ask for contact?"}
+    }
+  }'</pre>
+      </section>
+
+      <section id="creative-studio">
+        <h2 data-i18n="docs.cre_t">Creative Studio Pipelines</h2>
+        <p data-i18n="docs.cre_p">Generate local images, video, 3D PBR meshes/splats, and 48 kHz music with zero Python runtime:</p>
+        <pre class="code-block">eureka creative image "ceramic espresso cup on warm limestone, 50mm" --model flux2
+eureka creative video "slow camera orbit around a lighthouse at twilight" --model wan22
+eureka creative 3d "antique brass compass" --model trellis2
+eureka creative music "warm analog lo-fi jazz with upright bass" --model acestep</pre>
+      </section>
+
+      <section id="autofit">
+        <h2 data-i18n="docs.auto_t">Auto-Fit, Shared Cache &amp; Idle Unload</h2>
+        <p>Hardware Auto-Fit probes discrete VRAM (CUDA/Vulkan) or Apple unified memory, selects FP16/Q8 KV cache, context size, speculative MTP, and vision hooks, shares <code>~/.cache/huggingface/hub</code> with <code>llama.cpp</code>, and auto-unloads idle models after 300 s.</p>
+      </section>
+
+      <section id="tolerance">
+        <h2 data-i18n="docs.tol_t">Fast vs Exact Oracle (Tolerance Doctrine)</h2>
+        <p data-i18n-html="docs.tol_p">Eureka ships its tolerance-gated <strong>Fast</strong> tier by default (FP16/Q8 KV, IMMA prefill, SageAttn-I8, MTP speculative decoding) while preserving a bit-exact regression oracle via <code>--exact</code>.</p>
+      </section>
+
+      <section id="backends">
+        <h2 data-i18n="docs.back_t">Native Backends</h2>
+        <table>
+          <thead><tr><th>Backend</th><th>Platforms</th><th>Capabilities</th></tr></thead>
+          <tbody>
+            <tr><td><strong>CUDA</strong></td><td>Linux &amp; Windows (<code>sm_75</code>–<code>sm_120</code>)</td><td>Qwen4 35B-A3B (189.9 B=1 · 414.1 MTP · 4,513 pp2048), Zero-update CUDA Graphs, IMMA MoE, Resident Vision, all 7 Creative engines</td></tr>
+            <tr><td><strong>Metal</strong></td><td>macOS Apple Silicon &amp; iOS</td><td>Unified memory Metal 4 + simdgroup MMA Qwen4/Qwen3.5, native menu bar app, portable Creative HAL</td></tr>
+            <tr><td><strong>Vulkan</strong></td><td>Linux &amp; Windows (AMD / Intel / NVIDIA)</td><td>Vulkan 1.3 BDA + DP4A Qwen4 35B-A3B (37.9 tok/s 3090, live AMD RADV hybrid) + SPIR-V T1–T5 &amp; Vulkan Creative HAL</td></tr>
+            <tr><td><strong>WebGPU</strong></td><td>Zero-install browser (<a href="./app/" style="text-decoration:underline;">Eureka App</a>)</td><td>Full WGSL Qwen3.5 + Qwen4 (HC-4 + Zero-VRAM PLE + split GGUF), Cowrie WASM, Whisper/Kokoro/SmolVLM senses, OPFS cache</td></tr>
+          </tbody>
+        </table>
+      </section>
+    </article>
+  </div>
+
+  <footer>
+    <div class="container footer-inner">
+      <div data-i18n="footer.tag">Eureka Engine · Apache-2.0 · Zero Python · Zero cuBLAS · Zero ggml</div>
+      <div class="footer-links">
+        <a href="https://omenworks.dev/">OmenWorks</a>
+        <a href="./index.html" data-i18n="footer.home">Home</a>
+        <a href="./models.html" data-i18n="nav.models">Models</a>
+        <a href="./app/" data-i18n="nav.webgpu">WebGPU App</a>
+        <a href="./studio.html#inspector" data-i18n="nav.inspector">GGUF Inspector</a>
+        <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener" data-i18n="nav.github">GitHub</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="./i18n/locales-part1.js"></script>
+  <script src="./i18n/locales-part2.js"></script>
+  <script src="./i18n/locales-part3.js"></script>
+  <script src="./i18n/core.js"></script>
+  <script src="./site.js"></script>
+  <script>
+    const filter = document.getElementById("docs-filter");
+    document.addEventListener("keydown", (e) => {
+      if ((e.key === "/" || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k")) && document.activeElement !== filter) {
+        e.preventDefault();
+        filter.focus();
+      }
+    });
+    filter.addEventListener("input", () => {
+      const q = filter.value.trim().toLowerCase();
+      document.querySelectorAll(".docs-nav a").forEach((a) => {
+        a.style.display = !q || a.textContent.toLowerCase().includes(q) ? "block" : "none";
+      });
+    });
+  </script>
+</body>
+</html>

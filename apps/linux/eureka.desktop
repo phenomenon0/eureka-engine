@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Eureka Engine
+Comment=Your AI, on your computer — LLMs, Vision, Decision Models, and Creative Studio
+Exec=eureka-tray
+Icon=applications-science
+Terminal=false
+Categories=Development;Utility;ArtificialIntelligence;
+MimeType=x-scheme-handler/eureka;
+StartupNotify=false

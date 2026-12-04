@@ -1,0 +1,667 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Eureka · Local Chat, Decision &amp; Creative Studio</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <style>
+    :root {
+      --bg: #FAF9F6;
+      --surface: #FFFFFF;
+      --surface-2: #F3F2EE;
+      --fg: #141413;
+      --muted: #676660;
+      --border: rgba(20, 20, 19, 0.10);
+      --border-strong: rgba(20, 20, 19, 0.18);
+      --accent: #141413;
+      --accent-fg: #FAF9F6;
+      --amber: #D97706;
+      --green: #15803D;
+      --red: #B91C1C;
+      --mono: ui-monospace, "Geist Mono", "JetBrains Mono", SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+      --r: 10px;
+    }
+    [data-theme="dark"] {
+      --bg: #111110;
+      --surface: #181816;
+      --surface-2: #21211E;
+      --fg: #F4F3EE;
+      --muted: #9D9B93;
+      --border: rgba(244, 243, 238, 0.10);
+      --border-strong: rgba(244, 243, 238, 0.20);
+      --accent: #F4F3EE;
+      --accent-fg: #111110;
+      --amber: #F59E0B;
+      --green: #4ADE80;
+      --red: #F87171;
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 14px; line-height: 1.5; -webkit-font-smoothing: antialiased; }
+    .app { display: flex; flex-direction: column; height: 100vh; }
+    header {
+      display: flex; align-items: center; justify-content: space-between; gap: 12px;
+      padding: 10px 18px; border-bottom: 1px solid var(--border); background: var(--surface);
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 600; letter-spacing: -0.02em; }
+    .brand img { width: 22px; height: 22px; border-radius: 5px; }
+    .mono { font-family: var(--mono); }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
+      border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2);
+      font-size: 12px; color: var(--muted);
+    }
+    .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--green); display: inline-block; }
+    .dot.idle { background: var(--muted); }
+    nav.tabs { display: flex; gap: 4px; background: var(--surface-2); padding: 3px; border-radius: 9px; border: 1px solid var(--border); }
+    nav.tabs button {
+      border: 0; background: transparent; color: var(--muted); padding: 5px 12px;
+      border-radius: 6px; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+    }
+    nav.tabs button.active { background: var(--surface); color: var(--fg); box-shadow: 0 1px 2px rgba(0,0,0,.06); }
+    .hdr-right { display: flex; align-items: center; gap: 8px; }
+    button.btn {
+      border: 1px solid var(--border-strong); background: var(--surface); color: var(--fg);
+      padding: 6px 12px; border-radius: 8px; font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
+    }
+    button.btn:hover { background: var(--surface-2); }
+    button.btn.primary { background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+    button.btn.primary:hover { opacity: 0.9; }
+    button.btn.sm { padding: 4px 9px; font-size: 12px; }
+    main { flex: 1; overflow: hidden; display: flex; }
+    section.pane { display: none; flex: 1; overflow: hidden; }
+    section.pane.active { display: flex; }
+
+    /* Chat pane */
+    .chat-layout { display: grid; grid-template-columns: 280px 1fr; width: 100%; height: 100%; }
+    .sidebar { border-right: 1px solid var(--border); background: var(--surface); padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px; }
+    .field label { display: flex; justify-content: space-between; font-size: 12px; color: var(--muted); margin-bottom: 4px; font-weight: 500; }
+    input, select, textarea {
+      width: 100%; border: 1px solid var(--border-strong); background: var(--bg); color: var(--fg);
+      border-radius: 8px; padding: 7px 10px; font: inherit; font-size: 13px;
+    }
+    textarea { resize: vertical; }
+    .chat-main { display: flex; flex-direction: column; height: 100%; overflow: hidden; }
+    .messages { flex: 1; overflow-y: auto; padding: 24px max(24px, calc(50% - 360px)); display: flex; flex-direction: column; gap: 14px; }
+    .empty { margin: auto; text-align: center; max-width: 520px; }
+    .empty h1 { font-size: 26px; letter-spacing: -0.03em; margin: 0 0 8px; }
+    .empty p { color: var(--muted); margin: 0 0 20px; }
+    .starters { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; text-align: left; }
+    .starter { border: 1px solid var(--border); background: var(--surface); padding: 10px 12px; border-radius: var(--r); cursor: pointer; font-size: 12.5px; color: var(--fg); }
+    .starter:hover { border-color: var(--border-strong); background: var(--surface-2); }
+    .msg { max-width: 100%; padding: 12px 15px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); white-space: pre-wrap; word-break: break-word; }
+    .msg.user { background: var(--surface-2); align-self: flex-end; max-width: 82%; }
+    .msg .role { font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); margin-bottom: 4px; font-family: var(--mono); }
+    .msg details.think { margin-bottom: 8px; border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; background: var(--bg); font-size: 12.5px; color: var(--muted); }
+    .msg pre { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 10px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; }
+    .composer { border-top: 1px solid var(--border); background: var(--surface); padding: 14px max(24px, calc(50% - 360px)); }
+    .composer-box { display: flex; gap: 8px; align-items: flex-end; }
+    .composer-meta { display: flex; justify-content: space-between; align-items: center; margin-top: 8px; font-size: 12px; color: var(--muted); }
+
+    /* Creative / Decision / Models scrollable pages */
+    .page-scroll { flex: 1; overflow-y: auto; padding: 28px max(24px, calc(50% - 500px)); }
+    .page-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
+    .page-head h2 { margin: 0; font-size: 22px; letter-spacing: -0.025em; }
+    .page-head p { margin: 4px 0 0; color: var(--muted); }
+    .grid-2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 14px; }
+    .grid-3 { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 12px; }
+    .card { border: 1px solid var(--border); background: var(--surface); border-radius: var(--r); padding: 16px; }
+    .card h3 { margin: 0 0 6px; font-size: 15px; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+    .tag { display: inline-block; padding: 2px 7px; border-radius: 5px; font-size: 11px; font-family: var(--mono); background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); }
+    .tag.ok { color: var(--green); border-color: rgba(21,128,61,0.3); }
+    .tag.amber { color: var(--amber); border-color: rgba(217,119,6,0.3); }
+    .prob-bar { height: 7px; background: var(--surface-2); border-radius: 99px; overflow: hidden; margin-top: 4px; }
+    .prob-bar > div { height: 100%; background: var(--accent); border-radius: 99px; }
+    pre.code { background: var(--surface-2); border: 1px solid var(--border); border-radius: 8px; padding: 12px; overflow-x: auto; font-family: var(--mono); font-size: 12px; margin: 8px 0 0; }
+    @media (max-width: 820px) {
+      .chat-layout { grid-template-columns: 1fr; }
+      .sidebar { display: none; }
+    }
+  </style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <img src="/favicon.svg" alt="Eureka" />
+      <span>Eureka</span>
+      <span class="pill mono" id="api-badge"><span class="dot" id="status-dot"></span>localhost</span>
+      <span class="pill" id="hw-badge">Detecting hardware…</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="active" data-pane="chat">Chat &amp; Vision</button>
+      <button data-pane="creative">Creative Studio</button>
+      <button data-pane="decision">Decision Models</button>
+      <button data-pane="models">Models &amp; Config</button>
+    </nav>
+    <div class="hdr-right">
+      <span class="pill mono" id="resident-badge">Idle · 0 GB VRAM</span>
+      <button class="btn sm" id="unload-btn" title="Unload resident models to reclaim VRAM">Unload</button>
+      <button class="btn sm" id="theme-btn">Dark</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- 1. CHAT & VISION -->
+    <section class="pane active" id="pane-chat">
+      <div class="chat-layout">
+        <aside class="sidebar">
+          <div class="field">
+            <label><span>Model</span><span class="mono" id="model-fit-tag">AUTO</span></label>
+            <select id="chat-model"></select>
+          </div>
+          <div class="field">
+            <label><span>Temperature</span><span class="mono" id="temp-val">0.6</span></label>
+            <input type="range" id="chat-temp" min="0" max="1.4" step="0.05" value="0.6" />
+          </div>
+          <div class="field">
+            <label><span>Max Tokens</span><span class="mono" id="max-val">1024</span></label>
+            <input type="number" id="chat-max" value="1024" min="32" max="32768" />
+          </div>
+          <div class="field">
+            <label><span>System Prompt</span></label>
+            <textarea id="chat-sys" rows="3" placeholder="Optional system instruction…">You are Eureka, a private local AI running directly on the user's hardware.</textarea>
+          </div>
+          <div class="field">
+            <label><span>Image Attachment (Vision)</span></label>
+            <input type="file" id="chat-img" accept="image/*" />
+            <div id="img-preview-note" style="font-size:11.5px;color:var(--muted);margin-top:4px;"></div>
+          </div>
+          <div class="field">
+            <label><span>Structured JSON Schema (Optional)</span></label>
+            <textarea id="chat-schema" rows="3" class="mono" placeholder='{"type":"object","properties":{"summary":{"type":"string"}}}'></textarea>
+          </div>
+          <div style="margin-top:auto;display:flex;gap:6px;">
+            <button class="btn sm" id="reset-chat" style="flex:1;">New Chat</button>
+            <button class="btn sm" id="export-chat">Export</button>
+          </div>
+        </aside>
+
+        <div class="chat-main">
+          <div class="messages" id="chat-messages">
+            <div class="empty" id="chat-empty">
+              <h1>Your AI. On your computer.</h1>
+              <p>Everything stays local. Models load on demand and auto-unload after 5 minutes idle.</p>
+              <div class="starters">
+                <button class="starter" data-q="Write a zero-allocation C11 ring buffer and explain its memory ordering.">Systems C11 ring buffer with memory ordering</button>
+                <button class="starter" data-q="Compare Qwen4 sparse MoE MTP decoding against dense 27B decoding on 24 GB VRAM.">Compare Qwen4 35B-A3B vs dense 27B</button>
+                <button class="starter" data-q="Draft a crisp launch checklist for shipping a local-first developer tool.">Local-first launch checklist</button>
+                <button class="starter" data-q="Explain how single-pass decision models differ from generative JSON prompting.">How decision models work</button>
+              </div>
+            </div>
+          </div>
+          <div class="composer">
+            <div class="composer-box">
+              <textarea id="chat-input" rows="2" placeholder="Ask anything locally… (Enter to send, Shift+Enter for newline)"></textarea>
+              <button class="btn primary" id="send-btn">Send</button>
+            </div>
+            <div class="composer-meta">
+              <span id="chat-telemetry" class="mono">Ready · OpenAI + Anthropic compatible</span>
+              <span class="mono">Zero telemetry · Offline</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. CREATIVE STUDIO -->
+    <section class="pane" id="pane-creative">
+      <div class="page-scroll">
+        <div class="page-head">
+          <div>
+            <h2>Eureka Creative Studio</h2>
+            <p>Native CUDA · Metal · Vulkan generation for Image, Video, 3D PBR / 3DGS, and 48 kHz Music — zero Python.</p>
+          </div>
+          <span class="pill mono" id="creative-status">On-demand VRAM broker ready</span>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3><span>Generator</span><span class="tag">CUDA · Metal · Vulkan</span></h3>
+            <div class="field" style="margin-top:10px;">
+              <label><span>Pipeline</span></label>
+              <select id="cre-kind">
+                <option value="image">Image — FLUX.2 Klein 4B (1.63 s) / Z-Image-Turbo 6.15B</option>
+                <option value="video">Video — Wan 2.2 / LTX-2.3 22B Joint A/V</option>
+                <option value="3d">3D — TRELLIS.2 4B PBR GLB / IDOL 1M 3DGS</option>
+                <option value="music">Music — ACE-Step 1.5-XL 48 kHz 8-stem (~20× RT)</option>
+              </select>
+            </div>
+            <div class="field" style="margin-top:10px;">
+              <label><span>Model</span></label>
+              <select id="cre-model">
+                <option value="flux2">flux2 (FLUX.2 Klein 4B)</option>
+                <option value="zimage">zimage (Z-Image-Turbo 6.15B)</option>
+                <option value="wan22">wan22 (Wan 2.2 Video)</option>
+                <option value="ltx23">ltx23 (LTX-2.3 22B Joint A/V)</option>
+                <option value="trellis2">trellis2 (TRELLIS.2 4B O-Voxel PBR)</option>
+                <option value="idol">idol (IDOL 1M 3D Gaussian Splatting)</option>
+                <option value="acestep">acestep (ACE-Step 1.5-XL Music)</option>
+              </select>
+            </div>
+            <div class="field" style="margin-top:10px;">
+              <label><span>Prompt</span></label>
+              <textarea id="cre-prompt" rows="4">A handmade ceramic espresso cup on warm limestone beside morning window shadows, editorial 50mm lens, natural light</textarea>
+            </div>
+            <div style="margin-top:12px;display:flex;gap:8px;align-items:center;">
+              <button class="btn primary" id="cre-run">Generate Locally</button>
+              <span class="mono" style="font-size:12px;color:var(--muted);" id="cre-timing">Idle</span>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3><span>Output &amp; Receipt</span><span class="tag ok" id="cre-badge">Ready</span></h3>
+            <div id="cre-preview" style="margin-top:10px;min-height:180px;display:flex;align-items:center;justify-content:center;background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:12px;color:var(--muted);text-align:center;">
+              Artifacts render here directly from your local GPU.
+            </div>
+            <pre class="code" id="cre-json">// JSON receipt will appear here</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. DECISION MODELS -->
+    <section class="pane" id="pane-decision">
+      <div class="page-scroll">
+        <div class="page-head">
+          <div>
+            <h2>Decision Models <span class="mono" style="font-size:14px;color:var(--muted);">POST /v1/systemone</span></h2>
+            <p>Answer multiple yes/no (<code>noul</code>), ordinal (<code>score</code>), and multi-class (<code>choice</code>) questions in a single forward pass.</p>
+          </div>
+          <button class="btn primary" id="dec-run">Evaluate Single Pass</button>
+        </div>
+
+        <div class="grid-2">
+          <div class="card">
+            <h3><span>Input State &amp; Schema</span><span class="tag">Kev-4B · CLEF-9B</span></h3>
+            <div class="field" style="margin-top:10px;">
+              <label><span>State Text</span></label>
+              <textarea id="dec-state" rows="4">The export button fails with error 503. Our quarterly report is due in one hour. Please contact me as soon as possible.</textarea>
+            </div>
+            <div class="field" style="margin-top:10px;">
+              <label><span>Questions JSON</span></label>
+              <textarea id="dec-questions" rows="12" class="mono">{
+  "team": {
+    "type": "choice",
+    "instructions": "Which team should handle this ticket?",
+    "criteria": {
+      "accounts": "Account details and billing changes",
+      "technical": "Software errors and failed operations",
+      "other": "Requests outside these categories"
+    }
+  },
+  "priority": {
+    "type": "score",
+    "instructions": "How soon does the customer need help?",
+    "criteria": ["No deadline", "Within a week", "Within a day", "Within an hour"]
+  },
+  "contact": {
+    "type": "noul",
+    "instructions": "Does the customer explicitly ask for contact?"
+  }
+}</textarea>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3><span>Calibrated Probabilities</span><span class="tag ok" id="dec-mode">single-pass</span></h3>
+            <div id="dec-visual" style="margin-top:12px;display:flex;flex-direction:column;gap:12px;">
+              <div style="color:var(--muted);">Click “Evaluate Single Pass” to inspect typed probabilities.</div>
+            </div>
+            <pre class="code" id="dec-raw">{}</pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4. MODELS & CONFIG -->
+    <section class="pane" id="pane-models">
+      <div class="page-scroll">
+        <div class="page-head">
+          <div>
+            <h2>Models, Auto-Fit &amp; Plain-Text Config</h2>
+            <p>Each model is stored once in your shared Hugging Face cache and auto-configured for this computer.</p>
+          </div>
+          <button class="btn sm" id="refresh-catalog">Refresh</button>
+        </div>
+
+        <div class="grid-3" id="catalog-grid"></div>
+
+        <div class="grid-2" style="margin-top:20px;">
+          <div class="card">
+            <h3><span>Plain-Text Settings (config.toml)</span><button class="btn sm primary" id="save-config">Save</button></h3>
+            <textarea id="config-toml" rows="16" class="mono" style="margin-top:8px;"></textarea>
+            <div id="config-msg" style="font-size:12px;color:var(--muted);margin-top:6px;"></div>
+          </div>
+          <div class="card">
+            <h3><span>Connect Coding Agents &amp; Apps</span><span class="tag">OpenAI + Anthropic</span></h3>
+            <p style="font-size:12.5px;color:var(--muted);margin:4px 0 8px;">Point Claude Code, Codex CLI, Pi, or any OpenAI/Anthropic SDK at this local address — no API keys, no usage bills.</p>
+            <pre class="code" id="agent-snippets"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const base = location.origin;
+let historyMsgs = [];
+let attachedImageDataUrl = null;
+
+// Theme
+function applyTheme(t) {
+  document.documentElement.setAttribute("data-theme", t);
+  localStorage.setItem("eureka-webui-theme", t);
+  $("theme-btn").textContent = t === "dark" ? "Light" : "Dark";
+}
+applyTheme(localStorage.getItem("eureka-webui-theme") || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light"));
+$("theme-btn").onclick = () => applyTheme(document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark");
+
+// Tabs
+document.querySelectorAll("nav.tabs button").forEach((btn) => {
+  btn.onclick = () => {
+    document.querySelectorAll("nav.tabs button").forEach((b) => b.classList.toggle("active", b === btn));
+    document.querySelectorAll("section.pane").forEach((p) => p.classList.toggle("active", p.id === "pane-" + btn.dataset.pane));
+  };
+});
+
+// Status & Catalog
+async function refreshStatus() {
+  try {
+    const r = await fetch("/v1/eureka/status");
+    const st = await r.json();
+    $("api-badge").innerHTML = `<span class="dot"></span>${st.host}:${st.port}`;
+    $("hw-badge").textContent = `${st.hardware.gpu_name} · ${st.hardware.effective_memory_gb} GB · ${st.hardware.backend.toUpperCase()}`;
+    if (st.llm && st.llm.loaded) {
+      const m = Math.floor((st.llm.unload_in_seconds || 0) / 60);
+      const s = (st.llm.unload_in_seconds || 0) % 60;
+      $("resident-badge").textContent = `${st.llm.model_id} · unload in ${m}m ${s}s`;
+    } else if (st.creative && st.creative.loaded) {
+      $("resident-badge").textContent = `Creative resident · unload in ${st.creative.unload_in_seconds}s`;
+    } else {
+      $("resident-badge").textContent = "Idle · 0 GB VRAM";
+    }
+    $("agent-snippets").textContent =
+`# Claude Code (Anthropic Messages API)
+ANTHROPIC_BASE_URL=${base} ANTHROPIC_API_KEY=local claude
+
+# Codex CLI (~/.codex/config.toml)
+[model_providers.eureka]
+name = "Eureka Engine"
+base_url = "${base}/v1"
+wire_api = "responses"
+requires_openai_auth = false
+
+# OpenAI Python SDK
+client = openai.OpenAI(base_url="${base}/v1", api_key="local")`;
+  } catch (e) {
+    $("status-dot").classList.add("idle");
+  }
+}
+
+async function refreshCatalog() {
+  try {
+    const [catRes, cfgRes] = await Promise.all([fetch("/v1/eureka/catalog"), fetch("/v1/eureka/config")]);
+    const cat = await catRes.json();
+    const cfg = await cfgRes.json();
+    $("config-toml").value = cfg.toml || "";
+
+    const sel = $("chat-model");
+    const prev = sel.value;
+    sel.innerHTML = "";
+    const grid = $("catalog-grid");
+    grid.innerHTML = "";
+
+    (cat.models || []).forEach((m) => {
+      if (m.category === "llm" || m.category === "decision") {
+        const opt = document.createElement("option");
+        opt.value = m.id;
+        opt.textContent = `${m.name} ${m.params} (${m.quant})${m.installed ? " · installed" : ""}`;
+        sel.appendChild(opt);
+      }
+      const fits = m.auto_settings && m.auto_settings.fits;
+      const card = document.createElement("div");
+      card.className = "card";
+      card.innerHTML = `
+        <h3>
+          <span>${m.name} <span class="tag">${m.params}</span></span>
+          <span class="tag ${m.installed ? "ok" : (fits ? "amber" : "")}">${m.installed ? "installed" : (m.recommended ? "recommended" : (fits ? "fits" : m.min_memory_gb + " GB+"))}</span>
+        </h3>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:8px;">${m.tagline}</div>
+        <div style="display:flex;flex-wrap:wrap;gap:5px;margin-bottom:10px;">
+          <span class="tag">${m.category}</span>
+          <span class="tag">${m.quant} · ${m.size_gb} GB</span>
+          ${m.auto_settings.context_size ? `<span class="tag">ctx ${(m.auto_settings.context_size/1024)|0}K</span>` : ""}
+        </div>
+        <div style="font-size:11.5px;color:var(--muted);margin-bottom:10px;" class="mono">${m.certified_speed}</div>
+        <div style="display:flex;gap:6px;">
+          ${m.category === "llm" || m.category === "decision" ? `<button class="btn sm primary" data-load="${m.id}">Load</button>` : ""}
+          <button class="btn sm" data-pull="${m.id}">Pull to HF Cache</button>
+        </div>`;
+      grid.appendChild(card);
+    });
+    if (prev) sel.value = prev;
+
+    grid.querySelectorAll("[data-load]").forEach((b) => {
+      b.onclick = async () => {
+        b.textContent = "Loading…";
+        await fetch("/v1/eureka/models/load", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: b.dataset.load }) });
+        b.textContent = "Loaded";
+        refreshStatus();
+      };
+    });
+    grid.querySelectorAll("[data-pull]").forEach((b) => {
+      b.onclick = async () => {
+        b.textContent = "Pulling…";
+        const r = await fetch("/v1/eureka/models/pull", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ model: b.dataset.pull }) });
+        b.textContent = r.ok ? "Cached" : "Error";
+        refreshCatalog();
+      };
+    });
+  } catch (_) {}
+}
+
+$("unload-btn").onclick = async () => {
+  await fetch("/v1/eureka/models/unload", { method: "POST", body: "{}" });
+  refreshStatus();
+};
+$("refresh-catalog").onclick = refreshCatalog;
+$("save-config").onclick = async () => {
+  const r = await fetch("/v1/eureka/config", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ toml: $("config-toml").value }) });
+  $("config-msg").textContent = r.ok ? "Saved to plain-text config.toml" : "Save failed";
+};
+
+// Chat & Vision
+$("chat-temp").oninput = () => $("temp-val").textContent = Number($("chat-temp").value).toFixed(2);
+$("chat-max").oninput = () => $("max-val").textContent = $("chat-max").value;
+$("chat-img").onchange = (e) => {
+  const f = e.target.files[0];
+  if (!f) { attachedImageDataUrl = null; $("img-preview-note").textContent = ""; return; }
+  const reader = new FileReader();
+  reader.onload = () => { attachedImageDataUrl = reader.result; $("img-preview-note").textContent = `Attached: ${f.name} (${Math.round(f.size/1024)} KB)`; };
+  reader.readAsDataURL(f);
+};
+
+function appendMsg(role, text) {
+  const empty = $("chat-empty");
+  if (empty) empty.remove();
+  const el = document.createElement("div");
+  el.className = "msg " + role;
+  el.innerHTML = `<div class="role">${role}</div><div class="body"></div>`;
+  el.querySelector(".body").textContent = text;
+  $("chat-messages").appendChild(el);
+  $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
+  return el.querySelector(".body");
+}
+
+function renderAssistant(bodyEl, raw) {
+  const m = /^<think>([\s\S]*?)(?:<\/think>([\s\S]*))?$/.exec(raw);
+  if (m) {
+    bodyEl.innerHTML = "";
+    const det = document.createElement("details");
+    det.className = "think";
+    det.innerHTML = `<summary>Reasoning</summary><div></div>`;
+    det.querySelector("div").textContent = m[1].trim();
+    const ans = document.createElement("div");
+    ans.textContent = (m[2] || "").trimStart();
+    bodyEl.appendChild(det);
+    bodyEl.appendChild(ans);
+  } else {
+    bodyEl.textContent = raw;
+  }
+}
+
+async function sendChat(overridePrompt) {
+  const txt = (overridePrompt !== undefined ? overridePrompt : $("chat-input").value).trim();
+  if (!txt) return;
+  $("chat-input").value = "";
+  const userContent = attachedImageDataUrl
+    ? [{ type: "text", text: txt }, { type: "image_url", image_url: { url: attachedImageDataUrl } }]
+    : txt;
+  attachedImageDataUrl = null;
+  $("chat-img").value = "";
+  $("img-preview-note").textContent = "";
+
+  appendMsg("user", txt);
+  const sys = $("chat-sys").value.trim();
+  const msgs = [];
+  if (sys) msgs.push({ role: "system", content: sys });
+  msgs.push(...historyMsgs, { role: "user", content: userContent });
+
+  const bodyEl = appendMsg("assistant", "…");
+  const t0 = performance.now();
+  let acc = "";
+  let chunks = 0;
+
+  try {
+    const payload = {
+      model: $("chat-model").value || "default",
+      messages: msgs,
+      stream: true,
+      temperature: Number($("chat-temp").value),
+      max_tokens: Number($("chat-max").value) || 1024,
+    };
+    const schemaTxt = $("chat-schema").value.trim();
+    if (schemaTxt) {
+      payload.response_format = { type: "json_schema", json_schema: { name: "output", schema: JSON.parse(schemaTxt) } };
+    }
+    const res = await fetch("/v1/chat/completions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      bodyEl.textContent = `Error ${res.status}: ${await res.text()}`;
+      return;
+    }
+    const reader = res.body.getReader();
+    const dec = new TextDecoder();
+    let buf = "";
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      const lines = buf.split("\n");
+      buf = lines.pop();
+      for (const ln of lines) {
+        if (!ln.startsWith("data: ")) continue;
+        const d = ln.slice(6).trim();
+        if (d === "[DONE]") break;
+        try {
+          const j = JSON.parse(d);
+          const tok = j.choices?.[0]?.delta?.content || "";
+          if (tok) { acc += tok; chunks++; renderAssistant(bodyEl, acc); }
+        } catch (_) {}
+      }
+      $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
+    }
+    const dt = (performance.now() - t0) / 1000;
+    $("chat-telemetry").textContent = `${chunks} chunks in ${dt.toFixed(2)}s (${(chunks / Math.max(dt, 0.01)).toFixed(1)} chunks/s)`;
+    historyMsgs.push({ role: "user", content: userContent }, { role: "assistant", content: acc });
+    refreshStatus();
+  } catch (err) {
+    bodyEl.textContent = "Request failed: " + err.message;
+  }
+}
+
+$("send-btn").onclick = () => sendChat();
+$("chat-input").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChat(); }
+});
+document.querySelectorAll(".starter").forEach((b) => b.onclick = () => sendChat(b.dataset.q));
+$("reset-chat").onclick = () => { historyMsgs = []; $("chat-messages").innerHTML = ""; };
+$("export-chat").onclick = () => {
+  const blob = new Blob([JSON.stringify(historyMsgs, null, 2)], { type: "application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "eureka-chat.json"; a.click();
+};
+
+// Creative Studio
+const kindRoutes = { image: "/v1/images/generations", video: "/v1/videos/generations", "3d": "/v1/3d/generations", music: "/v1/audio/music" };
+const kindDefaultModel = { image: "flux2", video: "wan22", "3d": "trellis2", music: "acestep" };
+$("cre-kind").onchange = () => { $("cre-model").value = kindDefaultModel[$("cre-kind").value] || "flux2"; };
+$("cre-run").onclick = async () => {
+  const kind = $("cre-kind").value;
+  const route = kindRoutes[kind];
+  $("cre-badge").textContent = "Running…";
+  const t0 = performance.now();
+  try {
+    const r = await fetch(route, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: $("cre-model").value, prompt: $("cre-prompt").value }),
+    });
+    const data = await r.json();
+    const ms = Math.round(performance.now() - t0);
+    $("cre-timing").textContent = `${ms} ms`;
+    $("cre-badge").textContent = r.ok ? "Complete" : "Error";
+    $("cre-json").textContent = JSON.stringify(data, null, 2);
+    const url = data.url || data.data?.[0]?.url || "";
+    $("cre-preview").innerHTML = url
+      ? `<div><div class="mono" style="margin-bottom:6px;">Artifact ready: <strong>${url}</strong></div><div style="font-size:12px;color:var(--muted);">Pipeline: ${data.pipeline || kind} · Model: ${data.model || $("cre-model").value}</div></div>`
+      : `<div class="mono">Completed (${ms} ms)</div>`;
+    refreshStatus();
+  } catch (e) {
+    $("cre-badge").textContent = "Failed";
+    $("cre-json").textContent = e.message;
+  }
+};
+
+// Decision Models
+$("dec-run").onclick = async () => {
+  try {
+    const payload = { state: $("dec-state").value, questions: JSON.parse($("dec-questions").value) };
+    const r = await fetch("/v1/systemone", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+    const data = await r.json();
+    $("dec-raw").textContent = JSON.stringify(data, null, 2);
+    const box = $("dec-visual");
+    box.innerHTML = "";
+    Object.entries(data.answers || {}).forEach(([k, v]) => {
+      const div = document.createElement("div");
+      if (v.type === "noul") {
+        const pct = Math.round((v.probability || 0) * 100);
+        div.innerHTML = `<div style="display:flex;justify-content:space-between;"><strong>${k}</strong><span class="mono">${v.answer ? "YES" : "NO"} (${pct}%)</span></div><div class="prob-bar"><div style="width:${pct}%"></div></div>`;
+      } else if (v.type === "score") {
+        div.innerHTML = `<div style="display:flex;justify-content:space-between;"><strong>${k}</strong><span class="mono">score = ${v.score}</span></div>`;
+      } else if (v.type === "choice") {
+        const rows = Object.entries(v.probabilities || {}).map(([ck, pv]) =>
+          `<div style="margin-top:4px;"><div style="display:flex;justify-content:space-between;font-size:12px;"><span>${ck}</span><span class="mono">${Math.round(pv*100)}%</span></div><div class="prob-bar"><div style="width:${Math.round(pv*100)}%"></div></div></div>`
+        ).join("");
+        div.innerHTML = `<div style="display:flex;justify-content:space-between;"><strong>${k}</strong><span class="tag ok">${v.choice}</span></div>${rows}`;
+      }
+      box.appendChild(div);
+    });
+  } catch (e) {
+    $("dec-raw").textContent = "Error: " + e.message;
+  }
+};
+
+refreshStatus();
+refreshCatalog();
+setInterval(refreshStatus, 5000);
+</script>
+</body>
+</html>

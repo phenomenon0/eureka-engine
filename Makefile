@@ -4,7 +4,7 @@ PYTHON ?= python3
 OUT ?= /tmp/eureka-engine-build
 EC_JOBS ?= $(shell nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
 
-.PHONY: gpl-tts-check check-hygiene test-host build-vulkan build-creative-cuda build-creative-vulkan build-gpu build-linux-bundle package-linux package-macos verify
+.PHONY: gpl-tts-check check-hygiene test-host build-vulkan build-creative-cuda build-creative-vulkan build-gpu build-linux-bundle package-linux package-macos build-eureka-cli test-eureka-cli build-tray build-platform sync-webgpu-app test-platform verify
 
 gpl-tts-check:
 	$(PYTHON) tools/check_no_gpl_tts.py
@@ -42,5 +42,24 @@ package-linux:
 
 package-macos:
 	OUT="$(OUT)/dist-macos" bash release/package.sh
+
+build-eureka-cli:
+	CARGO_TARGET_DIR="$(OUT)/cargo-target" cargo build --release --manifest-path cli/eureka/Cargo.toml
+
+test-eureka-cli:
+	CARGO_TARGET_DIR="$(OUT)/cargo-target" cargo test --manifest-path cli/eureka/Cargo.toml
+
+build-tray:
+	OUT="$(OUT)/linux-tray" bash apps/linux/build.sh
+
+build-platform: build-eureka-cli build-tray
+
+BEND_APP_DIR ?= /home/omen/worktrees/eureka-app-v2
+sync-webgpu-app:
+	cd "$(BEND_APP_DIR)" && node scripts/build-webgpu.mjs --hf --out "$(OUT)/bend-app-webgpu"
+	rm -rf "$(CURDIR)/web/app" && cp -a "$(OUT)/bend-app-webgpu" "$(CURDIR)/web/app"
+
+test-platform: test-eureka-cli build-platform
+	$(PYTHON) tests/platform/test_eureka_platform.py --eureka "$(OUT)/cargo-target/release/eureka" --tray "$(OUT)/linux-tray/eureka-tray" --web "$(CURDIR)/web"
 
 verify: check-hygiene test-host

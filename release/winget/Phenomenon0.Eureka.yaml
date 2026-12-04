@@ -1,0 +1,21 @@
+PackageIdentifier: Phenomenon0.Eureka
+PackageVersion: 0.5.0
+PackageLocale: en-US
+Publisher: Phenomenon0
+PackageName: Eureka Engine
+License: Apache-2.0
+ShortDescription: Local AI system tray app & native runtime for LLMs, Vision, Decision Models, and Creative Studio.
+Homepage: https://phenomenon0.github.io/eureka-engine/
+Installers:
+  - Architecture: x64
+    InstallerType: zip
+    NestedInstallerType: portable
+    NestedInstallerFiles:
+      - RelativeFilePath: eureka.exe
+        PortableCommandAlias: eureka
+      - RelativeFilePath: Eureka.exe
+        PortableCommandAlias: eureka-tray
+    InstallerUrl: https://github.com/phenomenon0/eureka-engine/releases/download/v0.5.0/Eureka-Windows-x64.zip
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: singleton
+ManifestVersion: 1.6.0

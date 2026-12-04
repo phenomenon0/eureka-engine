@@ -1,0 +1,561 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Eureka Engine Web — Local WebGPU GGUF Runtime &amp; Native Bridge</title>
+  <meta name="description" content="Run Qwen3.5 GGUF models directly in your browser on WebGPU with zero inference server, inspect GGUF headers and VRAM fit, or bridge to local CUDA, Metal, and Vulkan Eureka Engine + Creative Studio.">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <a href="./index.html" style="display:inline-flex;align-items:center;gap:8px;text-decoration:none;color:inherit;">
+        <img class="brand-mark" src="./favicon.svg" alt="Eureka Engine mark">
+        <span class="brand-title">Eureka Engine</span>
+      </a>
+      <span class="brand-tag">WEB · WGSL</span>
+      <a class="icon-btn" href="./index.html">Home</a>
+      <a class="icon-btn" href="./models.html">Models</a>
+      <a class="icon-btn" href="./docs.html">Docs</a>
+    </div>
+
+    <nav class="nav-tabs" aria-label="Workspace modes">
+      <button class="nav-tab active" data-view="chat"><span class="idx">01</span> WebGPU Chat</button>
+      <button class="nav-tab" data-view="inspector"><span class="idx">02</span> GGUF Inspector</button>
+      <button class="nav-tab" data-view="bridge"><span class="idx">03</span> Local Bridge</button>
+      <button class="nav-tab" data-view="proofs"><span class="idx">04</span> Proofs &amp; Spec</button>
+    </nav>
+
+    <div class="topbar-right">
+      <div class="hw-pill" id="gpu-pill" title="Browser WebGPU adapter probe">
+        <span class="dot" id="gpu-dot"></span>
+        <span id="gpu-pill-text">Probing WebGPU…</span>
+      </div>
+      <a class="icon-btn" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+      <button class="icon-btn" id="theme-toggle" type="button" aria-label="Toggle color theme">Dark</button>
+    </div>
+  </header>
+
+  <main class="shell">
+    <!-- ═══════════════════════════════════════════════════════════════════════
+         01 · WEBGPU CHAT
+         ═══════════════════════════════════════════════════════════════════════ -->
+    <section class="view active" id="view-chat">
+      <div class="studio-grid">
+        <!-- Left Runtime Rail -->
+        <aside class="rail">
+          <div class="rail-section">
+            <h2 class="section-kicker">
+              <span>01 · Select GGUF Model</span>
+              <span id="selected-quant-tag">Q4_K_M</span>
+            </h2>
+            <div class="model-list" id="curated-model-list"></div>
+
+            <label class="dropzone" id="gguf-dropzone" for="gguf-file-input">
+              <strong>Drop local .gguf (or split shards)</strong> or click to browse (100% offline, 0 B download)
+              <input id="gguf-file-input" type="file" accept=".gguf" multiple hidden>
+            </label>
+
+            <div class="url-row">
+              <input class="input mono-input" id="custom-url-input" type="url" placeholder="https://huggingface.co/.../model.gguf">
+              <button class="btn-secondary btn-sm" id="use-custom-url-btn" type="button">Use</button>
+            </div>
+
+            <div class="load-actions">
+              <button class="btn-primary" id="load-model-btn" type="button">Load in WebGPU</button>
+              <button class="btn-secondary" id="unload-model-btn" type="button" disabled>Unload</button>
+            </div>
+
+            <div class="progress-box" id="load-progress-box">
+              <div class="progress-text" id="load-progress-text">Idle</div>
+              <div class="progress-track"><div class="progress-fill" id="load-progress-fill"></div></div>
+            </div>
+          </div>
+
+          <div class="rail-section">
+            <h2 class="section-kicker">
+              <span>02 · Runtime &amp; Sampling</span>
+              <span id="mode-indicator">GREEDY</span>
+            </h2>
+
+            <div class="param-grid">
+              <div>
+                <div class="field-label"><span>Context</span><span id="ctx-readout">4096</span></div>
+                <select class="select mono-input" id="ctx-select">
+                  <option value="2048">2,048 tok</option>
+                  <option value="4096" selected>4,096 tok</option>
+                  <option value="8192">8,192 tok</option>
+                  <option value="32768">32,768 tok</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-label"><span>Max Tokens</span><span id="max-tok-readout">512</span></div>
+                <select class="select mono-input" id="max-tok-select">
+                  <option value="128">128</option>
+                  <option value="256">256</option>
+                  <option value="512" selected>512</option>
+                  <option value="1024">1024</option>
+                  <option value="2048">2048</option>
+                </select>
+              </div>
+            </div>
+
+            <div style="margin-top: 10px;">
+              <div class="field-label">
+                <span>Temperature (0 = GPU argmax)</span>
+                <span id="temp-val">0.00</span>
+              </div>
+              <input id="temp-slider" type="range" min="0" max="1.2" step="0.05" value="0">
+            </div>
+
+            <div style="margin-top: 6px;">
+              <div class="field-label">
+                <span>Top-P Nucleus</span>
+                <span id="topp-val">0.90</span>
+              </div>
+              <input id="topp-slider" type="range" min="0.1" max="1.0" step="0.05" value="0.9">
+            </div>
+
+            <div style="margin-top: 8px;">
+              <div class="field-label"><span>System Prompt</span></div>
+              <textarea class="textarea" id="system-prompt" rows="2" placeholder="Optional system instruction…">You are running locally inside Eureka Engine on WebGPU. Be direct, accurate, and concise.</textarea>
+            </div>
+
+            <div style="margin-top: 10px;">
+              <label class="toggle-row">
+                <span>Show &lt;think&gt; reasoning</span>
+                <input id="thinking-toggle" type="checkbox">
+              </label>
+              <label class="toggle-row">
+                <span>Cache weights in OPFS</span>
+                <input id="opfs-toggle" type="checkbox" checked>
+              </label>
+            </div>
+          </div>
+
+          <div class="rail-section panel-recess">
+            <h2 class="section-kicker">
+              <span>03 · Browser Weight Cache</span>
+              <span id="cache-size-label">0 B</span>
+            </h2>
+            <div style="font-size: 12px; color: var(--ink-muted); margin-bottom: 10px;">
+              Aligned 16 MiB range blocks stored locally in Origin Private File System for instant reload.
+            </div>
+            <div style="display: flex; gap: 6px;">
+              <button class="btn-secondary btn-sm" id="inspect-selected-btn" type="button" style="flex: 1;">Inspect GGUF</button>
+              <button class="btn-secondary btn-sm btn-danger" id="clear-cache-btn" type="button">Clear Cache</button>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Right Conversation Stage -->
+        <section class="chat-stage fiducials">
+          <div class="telemetry-strip">
+            <div class="tele-cell">
+              <div class="tele-label">Engine</div>
+              <div class="tele-val" id="tele-status">Idle</div>
+            </div>
+            <div class="tele-cell">
+              <div class="tele-label">Model</div>
+              <div class="tele-val" id="tele-model">Not loaded</div>
+            </div>
+            <div class="tele-cell">
+              <div class="tele-label">VRAM Resident</div>
+              <div class="tele-val" id="tele-vram">—</div>
+            </div>
+            <div class="tele-cell">
+              <div class="tele-label">KV Position</div>
+              <div class="tele-val" id="tele-kv">0 / 4096</div>
+            </div>
+            <div class="tele-cell">
+              <div class="tele-label">TTFT</div>
+              <div class="tele-val" id="tele-ttft">—</div>
+            </div>
+            <div class="tele-cell">
+              <div class="tele-label">Decode Speed</div>
+              <div class="tele-val accent" id="tele-tps">—</div>
+            </div>
+          </div>
+
+          <div class="notice-bar" id="chat-notice">
+            <span id="chat-notice-text"></span>
+            <button class="btn-secondary btn-sm" id="chat-notice-close" type="button">Dismiss</button>
+          </div>
+
+          <div class="messages" id="chat-messages">
+            <div class="empty-stage" id="chat-empty">
+              <div class="empty-eyebrow">EUREKA ENGINE · ZERO-SERVER WEBGPU RUNTIME</div>
+              <h1 class="empty-title">Run GGUF models in your browser GPU. <span>No cloud, no install, no inference server.</span></h1>
+              <p class="empty-sub">
+                Eureka reads standard GGUF weights over HTTP byte-ranges or local file slices, synthesizes the C/WASM BPE tokenizer directly from the file header, compiles WGSL kernels for 21 quantization formats, and executes inference on your local GPU.
+              </p>
+
+              <div class="proof-strip">
+                <div class="proof-cell">
+                  <div class="proof-num">169 tok/s</div>
+                  <div class="proof-desc">Qwen3.5-0.8B WebGPU (M3 Ultra) · 35.8 tok/s 9B</div>
+                </div>
+                <div class="proof-cell">
+                  <div class="proof-num">21 quants</div>
+                  <div class="proof-desc">F32/F16/BF16, Q2_K–Q8_0, IQ1_S–IQ4_XS verified</div>
+                </div>
+                <div class="proof-cell">
+                  <div class="proof-num">0 B server</div>
+                  <div class="proof-desc">100% client-side WGSL + WASM · Apache-2.0</div>
+                </div>
+              </div>
+
+              <div class="starter-grid" id="starter-grid">
+                <button class="starter-btn" type="button" data-prompt="Explain how Q4_K_M quantization packs super-blocks and why memory bandwidth dominates LLM decode speed.">
+                  <div class="starter-kicker">01 · Quantization</div>
+                  <div class="starter-text">Explain Q4_K_M super-blocks and why decode is bandwidth-bound.</div>
+                </button>
+                <button class="starter-btn" type="button" data-prompt="Write a minimal zero-allocation C11 function that computes FNV-1a 64-bit hash over a byte slice.">
+                  <div class="starter-kicker">02 · Systems C11</div>
+                  <div class="starter-text">Write a zero-allocation C11 FNV-1a 64-bit hash function.</div>
+                </button>
+                <button class="starter-btn" type="button" data-prompt="Compare hybrid Gated DeltaNet + periodic full-attention layers against pure softmax attention at 128K context.">
+                  <div class="starter-kicker">03 · Architecture</div>
+                  <div class="starter-text">Compare hybrid DeltaNet + full attention vs pure softmax at 128K.</div>
+                </button>
+                <button class="starter-btn" type="button" data-prompt="Return a strict JSON object with keys architecture, quants_supported, and local_privacy summarizing on-device WebGPU inference.">
+                  <div class="starter-kicker">04 · Structured Output</div>
+                  <div class="starter-text">Return a strict JSON summary of on-device WebGPU inference.</div>
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div class="composer">
+            <div class="composer-row">
+              <textarea class="textarea composer-input" id="chat-input" rows="1" placeholder="Select a model on the left and press Load in WebGPU, or type a prompt to auto-load…"></textarea>
+              <button class="btn-secondary" id="stop-gen-btn" type="button" style="display: none;">Stop</button>
+              <button class="btn-primary" id="send-btn" type="button">Send</button>
+            </div>
+            <div class="composer-foot">
+              <span>Enter to send · Shift+Enter newline · Prompts never leave your device</span>
+              <div style="display: flex; gap: 8px;">
+                <button class="btn-secondary btn-sm" id="reset-chat-btn" type="button">Reset Chat</button>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════════
+         02 · GGUF INSPECTOR & FIT ESTIMATOR
+         ═══════════════════════════════════════════════════════════════════════ -->
+    <section class="view" id="view-inspector">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">GGUF Header Inspector &amp; VRAM Fit Estimator</h1>
+          <p class="page-sub">Parses GGUF v2/v3 metadata via a single HTTP Range request or local file slice. Runs in every browser — no WebGPU required.</p>
+        </div>
+        <button class="btn-primary" id="inspector-load-chat-btn" type="button" disabled>Open in WebGPU Chat →</button>
+      </div>
+
+      <div class="inspector-bar">
+        <select class="select mono-input" id="inspector-preset" style="max-width: 260px;"></select>
+        <input class="input mono-input" id="inspector-url" type="url" placeholder="Paste any CORS-enabled GGUF URL…">
+        <button class="btn-primary" id="inspector-run-btn" type="button">Inspect URL</button>
+        <label class="btn-secondary" for="inspector-file-input" style="cursor: pointer;">
+          Inspect Local .gguf
+          <input id="inspector-file-input" type="file" accept=".gguf" multiple hidden>
+        </label>
+      </div>
+
+      <div class="notice-bar" id="inspector-notice">
+        <span id="inspector-notice-text"></span>
+      </div>
+
+      <div id="inspector-empty" class="panel panel-recess" style="padding: 28px; text-align: center; color: var(--ink-muted);">
+        Pick one of the curated Qwen3.5 Hugging Face GGUFs above, paste any GGUF URL, or choose a local <code>.gguf</code> file to inspect its architecture, quantization histogram, WebGPU <code>trunk_check()</code> verdict, and exact VRAM footprint.
+      </div>
+
+      <div id="inspector-results" style="display: none;">
+        <div class="inspector-grid">
+          <div class="panel" style="padding: 16px;">
+            <div class="section-kicker">
+              <span>Model Metadata &amp; Shape</span>
+              <span id="insp-verdict-badge" class="badge">—</span>
+            </div>
+            <table class="kv-table" id="insp-meta-table"></table>
+            <div id="insp-problems" style="margin-top: 12px; font-size: 12.5px; color: var(--err);"></div>
+          </div>
+
+          <div style="display: flex; flex-direction: column; gap: 16px;">
+            <div class="panel" style="padding: 16px;">
+              <div class="section-kicker">
+                <span>Quantization Tensor Distribution</span>
+                <span id="insp-tensor-total">0 tensors</span>
+              </div>
+              <div id="insp-quant-bars"></div>
+            </div>
+
+            <div class="panel" style="padding: 16px;">
+              <div class="section-kicker">
+                <span>WebGPU VRAM Residency by Context</span>
+                <span id="insp-kv-rate">—</span>
+              </div>
+              <table class="kv-table" id="insp-vram-table"></table>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════════
+         03 · LOCAL NATIVE BRIDGE (CUDA · METAL · VULKAN + CREATIVE STUDIO)
+         ═══════════════════════════════════════════════════════════════════════ -->
+    <section class="view" id="view-bridge">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Local Native Engine Bridge</h1>
+          <p class="page-sub">Connect this web console to your local Eureka Engine daemon (CUDA, Metal, or Vulkan) for full-speed native LLM chat and Creative Studio generation.</p>
+        </div>
+        <span class="badge" id="bridge-status-badge">Disconnected</span>
+      </div>
+
+      <div class="bridge-grid">
+        <aside class="rail">
+          <div class="rail-section">
+            <h2 class="section-kicker"><span>01 · Endpoint</span><span>OpenAI + Creative</span></h2>
+            <div class="field-label"><span>Engine Base URL</span></div>
+            <input class="input mono-input" id="bridge-url" type="url" value="http://127.0.0.1:9932">
+            <div class="field-label" style="margin-top: 10px;"><span>Bearer Key (Optional)</span></div>
+            <input class="input mono-input" id="bridge-key" type="password" placeholder="Leave blank if unauthenticated">
+
+            <div style="display: flex; gap: 6px; margin-top: 10px;">
+              <button class="btn-primary" id="bridge-connect-btn" type="button" style="flex: 1;">Probe &amp; Connect</button>
+              <button class="btn-secondary btn-sm" id="bridge-port-34279" type="button">:34279</button>
+            </div>
+
+            <div id="bridge-info" style="margin-top: 10px; font-family: var(--font-mono); font-size: 11.5px; color: var(--ink-muted);">
+              Not connected. Start local <code>llb serve</code> or <code>eureka-creative-serve</code>.
+            </div>
+          </div>
+
+          <div class="rail-section panel-recess">
+            <h2 class="section-kicker"><span>02 · Native Quickstart</span><span>Apache-2.0</span></h2>
+            <div style="font-size: 12px; color: var(--ink-muted);">Linux (x86-64 NVIDIA CUDA) one-line install:</div>
+            <pre class="code-block">curl -fsSL https://github.com/phenomenon0/eureka-engine/releases/latest/download/install.sh | sh</pre>
+            <div style="font-size: 12px; color: var(--ink-muted); margin-top: 10px;">Build CUDA or Vulkan Creative + LLM from source:</div>
+            <pre class="code-block">git clone https://github.com/phenomenon0/eureka-engine
+cd eureka-engine
+make -C creative EC_BACKEND=cuda
+./creative/eureka-creative-serve --port 8080</pre>
+          </div>
+        </aside>
+
+        <section class="panel" style="padding: 16px;">
+          <div class="section-kicker">
+            <span>Native Bridge Workspace</span>
+            <div style="display: flex; gap: 6px;">
+              <button class="btn-secondary btn-sm btn-active" id="bridge-mode-chat" type="button">Chat (/v1/chat/completions)</button>
+              <button class="btn-secondary btn-sm" id="bridge-mode-image" type="button">Creative (/v1/images/generations)</button>
+            </div>
+          </div>
+
+          <!-- Native Chat Subpanel -->
+          <div id="bridge-chat-panel">
+            <div class="param-grid" style="margin-bottom: 10px;">
+              <div>
+                <div class="field-label"><span>Model ID</span></div>
+                <input class="input mono-input" id="bridge-model" value="default">
+              </div>
+              <div>
+                <div class="field-label"><span>Max Tokens</span></div>
+                <input class="input mono-input" id="bridge-max-tokens" type="number" value="512" min="16" max="8192">
+              </div>
+            </div>
+            <div id="bridge-chat-log" style="min-height: 240px; max-height: 440px; overflow-y: auto; border: 1px solid var(--line-soft); border-radius: var(--r-inner); background: var(--bg); padding: 12px; margin-bottom: 10px; font-size: 13.5px; white-space: pre-wrap;">Connect to a local Eureka Engine server to run native CUDA/Metal/Vulkan chat here.</div>
+            <div class="composer-row">
+              <textarea class="textarea composer-input" id="bridge-chat-input" rows="2" placeholder="Prompt your local native Eureka Engine…"></textarea>
+              <button class="btn-primary" id="bridge-send-chat" type="button">Run Chat</button>
+            </div>
+          </div>
+
+          <!-- Native Creative Studio Subpanel -->
+          <div id="bridge-image-panel" style="display: none;">
+            <div class="field-label"><span>Subject-First Prompt</span><span id="bridge-img-status">Idle</span></div>
+            <textarea class="textarea" id="bridge-img-prompt" rows="2" placeholder="e.g. a ceramic espresso cup on warm limestone beside morning window shadows, editorial 50mm lens"></textarea>
+            <div class="param-grid" style="margin-top: 10px; grid-template-columns: repeat(4, minmax(0, 1fr));">
+              <div>
+                <div class="field-label"><span>Engine</span></div>
+                <select class="select mono-input" id="bridge-img-model">
+                  <option value="zimage">Z-Image-Turbo 6.15B</option>
+                  <option value="flux2">FLUX.2 Dev</option>
+                </select>
+              </div>
+              <div>
+                <div class="field-label"><span>Diversity (0–1)</span></div>
+                <input class="input mono-input" id="bridge-img-div" type="number" min="0" max="1" step="0.05" value="0.35">
+              </div>
+              <div>
+                <div class="field-label"><span>Seed (0=random)</span></div>
+                <input class="input mono-input" id="bridge-img-seed" type="number" min="0" value="0">
+              </div>
+              <div>
+                <div class="field-label"><span>Batch</span></div>
+                <select class="select mono-input" id="bridge-img-batch">
+                  <option value="1">1 image</option>
+                  <option value="2" selected>2 images</option>
+                </select>
+              </div>
+            </div>
+            <div style="margin-top: 10px; display: flex; justify-content: flex-end;">
+              <button class="btn-primary" id="bridge-gen-img" type="button">Generate on Local GPU</button>
+            </div>
+            <div class="creative-grid" id="bridge-img-grid"></div>
+          </div>
+        </section>
+      </div>
+    </section>
+
+    <!-- ═══════════════════════════════════════════════════════════════════════
+         04 · HARDWARE PROOFS & ARCHITECTURE
+         ═══════════════════════════════════════════════════════════════════════ -->
+    <section class="view" id="view-proofs">
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">Hardware Proofs &amp; Unified Architecture</h1>
+          <p class="page-sub">Measured local hardware receipts across CUDA, Metal, Vulkan, iOS, Android, and WebGPU. Zero cloud dependencies.</p>
+        </div>
+        <a class="btn-secondary" href="https://github.com/phenomenon0/eureka-engine/blob/main/docs/ARCHITECTURE.md" target="_blank" rel="noopener">Read ARCHITECTURE.md →</a>
+      </div>
+
+      <div class="proof-hero-grid">
+        <div class="kpi-plate fiducials">
+          <div class="kpi-label">RTX 3090 · Qwen4 35B-A3B CUDA</div>
+          <div class="kpi-value">189.9 tok/s</div>
+          <div class="kpi-note">UD-IQ4_XS B=1 · 391.6–414.1 tok/s MTP · 4,513 tok/s pp2048 · 0-VRAM PLE</div>
+        </div>
+        <div class="kpi-plate fiducials">
+          <div class="kpi-label">Cross-Vendor · Vulkan 1.3 SPIR-V</div>
+          <div class="kpi-value">37.9 tok/s</div>
+          <div class="kpi-note">Qwen4 35B-A3B BDA+DP4A (RTX 3090, 165 pp128) · Live hybrid on AMD RDNA2 RADV</div>
+        </div>
+        <div class="kpi-plate fiducials">
+          <div class="kpi-label">Browser · WebGPU WGSL</div>
+          <div class="kpi-value">169 tok/s</div>
+          <div class="kpi-note">0.8B M3 Ultra · 35.8 tok/s 9B · Full Qwen3.5 + Qwen4 (HC-4 + 0-VRAM PLE) WGSL</div>
+        </div>
+        <div class="kpi-plate fiducials">
+          <div class="kpi-label">Creative · 7 GPU Engines</div>
+          <div class="kpi-value">1.63 s</div>
+          <div class="kpi-note">1024² Q8_G64 DiT + SageAttn-I8 · FLUX.2, Z-Image, Wan 2.2, LTX-2.3, TRELLIS.2, ACE-Step, 3DGS</div>
+        </div>
+      </div>
+
+      <!-- Inline 1px Swiss Architecture Schematic -->
+      <div class="panel schematic-box fiducials">
+        <div class="section-kicker">
+          <span>Unified 3-Backend Compute &amp; Creative Architecture</span>
+          <span>Bend + C11 HAL · Apache-2.0</span>
+        </div>
+        <svg viewBox="0 0 1160 220" style="width:100%;height:auto;display:block;" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Eureka Engine unified architecture schematic">
+          <!-- Column 1: Surface APIs -->
+          <rect x="8" y="18" width="248" height="184" rx="4" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
+          <rect x="8" y="18" width="5" height="5" fill="var(--accent)"/>
+          <text x="24" y="42" fill="var(--accent)" font-family="JetBrains Mono, monospace" font-size="11" letter-spacing="0.08em">01 · ONE LOCAL API</text>
+          <text x="24" y="70" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">/v1/chat/completions</text>
+          <text x="24" y="92" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">/v1/decide (prob head)</text>
+          <text x="24" y="114" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">/v1/audio/{speech,stt}</text>
+          <text x="24" y="136" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">/v1/images/generations</text>
+          <text x="24" y="158" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">/v1/jobs (Video/3D/Music)</text>
+          <text x="24" y="186" fill="currentColor" fill-opacity="0.6" font-family="Instrument Sans, sans-serif" font-size="11.5">Browser WebGPU + Native HTTP</text>
+
+          <!-- Connector 1 -> 2 -->
+          <line x1="256" y1="110" x2="306" y2="110" stroke="currentColor" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3 3"/>
+          <rect x="303" y="107" width="6" height="6" fill="var(--accent)"/>
+
+          <!-- Column 2: Modular Host & Engines -->
+          <rect x="309" y="18" width="440" height="84" rx="4" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
+          <text x="325" y="42" fill="var(--accent)" font-family="JetBrains Mono, monospace" font-size="11" letter-spacing="0.08em">02A · MODULAR LLM RUNTIME (BEND + C11)</text>
+          <text x="325" y="65" fill="currentColor" font-family="Instrument Sans, sans-serif" font-size="13">Qwen4 35B-A3B (HC-4/PLE/QSA) · Qwen3.5 (0.8B–397B) · 1M KV</text>
+          <text x="325" y="86" fill="currentColor" fill-opacity="0.62" font-family="JetBrains Mono, monospace" font-size="11">llb_gguf · llb_sampler · llb_grammar · llb_tools · llb_cowrie</text>
+
+          <rect x="309" y="118" width="440" height="84" rx="4" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
+          <text x="325" y="142" fill="var(--accent)" font-family="JetBrains Mono, monospace" font-size="11" letter-spacing="0.08em">02B · UNIFIED CREATIVE STACK (7 NATIVE ENGINES)</text>
+          <text x="325" y="165" fill="currentColor" font-family="Instrument Sans, sans-serif" font-size="13">Z-Image-Turbo 6.15B · FLUX.2 · Wan 2.2 · LTX-2.3 22B A/V</text>
+          <text x="325" y="186" fill="currentColor" fill-opacity="0.62" font-family="JetBrains Mono, monospace" font-size="11">TRELLIS.2 4B PBR · ACE-Step 1.5-XL · IDOL 1M 3DGS · RF-SDE</text>
+
+          <!-- Connector 2 -> 3 -->
+          <line x1="749" y1="60" x2="806" y2="60" stroke="currentColor" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3 3"/>
+          <line x1="749" y1="160" x2="806" y2="160" stroke="currentColor" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3 3"/>
+          <rect x="803" y="57" width="6" height="6" fill="var(--accent)"/>
+          <rect x="803" y="157" width="6" height="6" fill="var(--accent)"/>
+
+          <!-- Column 3: 6 Backends -->
+          <rect x="809" y="18" width="343" height="184" rx="4" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
+          <rect x="1147" y="197" width="5" height="5" fill="var(--accent)"/>
+          <text x="825" y="42" fill="var(--accent)" font-family="JetBrains Mono, monospace" font-size="11" letter-spacing="0.08em">03 · HARDWARE HAL (ZERO CLOUD)</text>
+          <text x="825" y="68" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">CUDA PTX     · Linux &amp; Windows NVIDIA</text>
+          <text x="825" y="92" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">Apple Metal  · macOS &amp; iOS Silicon</text>
+          <text x="825" y="116" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">Vulkan SPIRV · AMD / Intel / Cross-GPU</text>
+          <text x="825" y="140" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">WebGPU WGSL  · Browser (Running Here)</text>
+          <text x="825" y="164" fill="currentColor" font-family="JetBrains Mono, monospace" font-size="12">Android/CPU  · Mobile &amp; Fallback</text>
+          <text x="825" y="188" fill="currentColor" fill-opacity="0.6" font-family="Instrument Sans, sans-serif" font-size="11.5">Shared Cowrie CWSP StatePage &amp; GGUF format</text>
+        </svg>
+      </div>
+
+      <div class="two-col">
+        <div class="panel" style="padding: 16px;">
+          <div class="section-kicker"><span>LLM &amp; Multimodal Backend Receipts</span><span>Measured Hardware</span></div>
+          <table class="kv-table">
+            <thead>
+              <tr><th>Backend</th><th>Hardware</th><th class="num">Measured Speed</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>CUDA (Qwen4 Wave-6)</strong></td><td>RTX 3090 · 35B-A3B UD-IQ4_XS (Linux &amp; Win)</td><td class="num">189.9 B=1 · 414.1 MTP · 4,513 pp2048</td></tr>
+              <tr><td><strong>Vulkan 1.3 (Qwen4)</strong></td><td>RTX 3090 / AMD RDNA2 RADV (Linux &amp; Win)</td><td class="num">37.9 B=1 · 165 pp128 / 1.18 RADV hybrid</td></tr>
+              <tr><td><strong>CUDA (Dense)</strong></td><td>RTX 3090 · 9B / 27B Q4_K_M</td><td class="num">94 / 38.8 tok/s (1.011×)</td></tr>
+              <tr><td><strong>Apple Metal 4</strong></td><td>M3 Ultra · Qwen4 / 9B Q4_K_S</td><td class="num">Metal 4 MMA / 70.2 tok/s 9B</td></tr>
+              <tr><td><strong>WebGPU (Browser)</strong></td><td>M3 Ultra · 0.8B / 9B + Qwen4 WGSL</td><td class="num">169 / 35.8 tok/s · 0-VRAM PLE</td></tr>
+              <tr><td><strong>WebGPU (Browser)</strong></td><td>RTX 3090 · 9B / 153K needle</td><td class="num">16.4 tok/s / 49 tok/s (0.8B)</td></tr>
+              <tr><td><strong>iOS / Android</strong></td><td>iPhone / Android · 4B</td><td class="num">20.6 tok/s / 3.2 s reply</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="panel" style="padding: 16px;">
+          <div class="section-kicker"><span>Unified Creative Studio Engine Stack</span><span>7 Native GPU Engines</span></div>
+          <table class="kv-table">
+            <thead>
+              <tr><th>Engine</th><th>Modality</th><th class="num">Key Capability</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><strong>Z-Image-Turbo 6.15B</strong></td><td>Photoreal / Paint</td><td class="num">8-step · RF-SDE Diversity</td></tr>
+              <tr><td><strong>FLUX.2 Dev / HiRes</strong></td><td>Diffusion Image</td><td class="num">1.99 s 1024² Q8_G64 DiT</td></tr>
+              <tr><td><strong>Wan 2.2</strong></td><td>Video / Hero-I2V</td><td class="num">BT.709 · RES · Lightning</td></tr>
+              <tr><td><strong>LTX-2.3 22B</strong></td><td>Joint Audio+Video</td><td class="num">Native synchronized A/V</td></tr>
+              <tr><td><strong>TRELLIS.2 4B</strong></td><td>3D Mesh &amp; PBR</td><td class="num">512³ O-Voxel PBR</td></tr>
+              <tr><td><strong>ACE-Step 1.5-XL 4B</strong></td><td>Music &amp; 8-Stem</td><td class="num">SFT / FP32 Mastering</td></tr>
+              <tr><td><strong>IDOL 1M 3DGS</strong></td><td>3D Gaussian Splat</td><td class="num">Binary .ply viewport</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <div>Eureka Engine · Co-Flagship of OmenWorks alongside Cowrie · Apache-2.0</div>
+      <div class="footer-links">
+        <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">eureka-engine</a>
+        <a href="https://github.com/OmenWorks/cowrie" target="_blank" rel="noopener">cowrie</a>
+        <a href="https://omenworks.dev/" target="_blank" rel="noopener">omenworks.dev</a>
+        <a href="https://femiadeniran.com/" target="_blank" rel="noopener">femiadeniran.com</a>
+        <a href="https://huggingface.co/OmenWorks" target="_blank" rel="noopener">Hugging Face</a>
+      </div>
+    </footer>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

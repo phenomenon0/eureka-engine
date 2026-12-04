@@ -1,0 +1,39 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bend · fold emulator</title>
+<!-- FOLDBUILD-MOTION: the fold's two displays on any browser. The app runs in an iframe whose size is the display's size
+     (the OS hands the app a new width; the app does the rest), so the unfold/fold is exactly what a device would play.
+     closed = the outer display (390 × 760), open = the inner canvas (1000 × 750, OPEN-SCREEN.md §1.1). Key: F toggles. -->
+<style>
+  html, body { height: 100%; margin: 0; background: #050505; color: #aaa; font: 13px/1.4 system-ui, sans-serif; }
+  body { display: grid; grid-template-rows: auto 1fr; justify-items: center; gap: 12px; padding: 16px; box-sizing: border-box; }
+  .bar { display: flex; gap: 8px; align-items: center; }
+  button { height: 32px; padding: 0 14px; border: 1px solid #333; border-radius: 16px; background: #111; color: #ddd; font: inherit; cursor: pointer; }
+  button[aria-pressed="true"] { border-color: oklch(86% .12 215); color: #fff; }
+  .stage { display: grid; place-items: center; min-height: 0; }
+  iframe { border: 1px solid #262626; border-radius: 18px; background: #000; transition: none; }
+</style>
+<div class="bar">
+  <button id="closed" aria-pressed="false">Fold · outer 390×760</button>
+  <button id="open" aria-pressed="true">Unfold · inner 1000×750</button>
+  <span id="state"></span>
+</div>
+<div class="stage"><iframe id="app" title="Bend" allow="microphone; camera; clipboard-write"></iframe></div>
+<script>
+  const SIZES = { closed: [390, 760], open: [1000, 750] };
+  const frame = document.getElementById("app");
+  const q = new URLSearchParams(location.search);
+  frame.src = "./?layout=fold" + (q.get("app") ? "&" + q.get("app") : "");
+  function set(posture) {
+    const [w, h] = SIZES[posture];
+    frame.style.width = w + "px"; frame.style.height = h + "px";
+    for (const k of Object.keys(SIZES)) document.getElementById(k).setAttribute("aria-pressed", String(k === posture));
+    document.getElementById("state").textContent = posture + " " + w + "×" + h;
+    window.posture = posture;
+  }
+  document.getElementById("closed").onclick = () => set("closed");
+  document.getElementById("open").onclick = () => set("open");
+  addEventListener("keydown", e => { if (e.key === "f" && !e.metaKey && !e.ctrlKey) set(window.posture === "open" ? "closed" : "open"); });
+  set(q.get("start") === "closed" ? "closed" : "open");
+</script>

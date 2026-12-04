@@ -1,0 +1,512 @@
+//! Curated Eureka Engine model catalog across LLM, Vision, Decision, and Creative Studio.
+//! Every entry carries certified hardware requirements, Hugging Face sources, and auto-fit tuning.
+
+use crate::hardware::HardwareProfile;
+use crate::json::JsonValue;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModelCategory {
+    Llm,
+    Decision,
+    CreativeImage,
+    CreativeVideo,
+    Creative3d,
+    CreativeMusic,
+}
+
+impl ModelCategory {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ModelCategory::Llm => "llm",
+            ModelCategory::Decision => "decision",
+            ModelCategory::CreativeImage => "creative-image",
+            ModelCategory::CreativeVideo => "creative-video",
+            ModelCategory::Creative3d => "creative-3d",
+            ModelCategory::CreativeMusic => "creative-music",
+        }
+    }
+
+    pub fn is_creative(&self) -> bool {
+        matches!(
+            self,
+            ModelCategory::CreativeImage
+                | ModelCategory::CreativeVideo
+                | ModelCategory::Creative3d
+                | ModelCategory::CreativeMusic
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CatalogModel {
+    pub id: &'static str,
+    pub alias: &'static str,
+    pub name: &'static str,
+    pub family: &'static str,
+    pub params: &'static str,
+    pub quant: &'static str,
+    pub category: ModelCategory,
+    pub min_memory_gb: f64,
+    pub size_gb: f64,
+    pub native_ctx: u32,
+    pub hf_repo: &'static str,
+    pub filename: &'static str,
+    pub architecture: &'static str,
+    pub supports_vision: bool,
+    pub supports_tools: bool,
+    pub supports_thinking: bool,
+    pub supports_mtp: bool,
+    pub webgpu_ready: bool,
+    pub certified_speed: &'static str,
+    pub tagline: &'static str,
+}
+
+pub fn catalog() -> Vec<CatalogModel> {
+    vec![
+        // ── LLMs & Coding Agents ─────────────────────────────────────────────
+        CatalogModel {
+            id: "qwen4-35b-a3b",
+            alias: "qwen4",
+            name: "Qwen 4",
+            family: "Alibaba Qwen",
+            params: "35B-A3B",
+            quant: "UD-IQ4_XS",
+            category: ModelCategory::Llm,
+            min_memory_gb: 24.0,
+            size_gb: 18.5,
+            native_ctx: 262144,
+            hf_repo: "unsloth/Qwen4-35B-A3B-GGUF",
+            filename: "UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+            architecture: "qwen4exp",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: true,
+            webgpu_ready: true,
+            certified_speed: "189.9 tok/s B=1 · 391.6–414.1 tok/s MTP · 4,513 pp2048 CUDA · 37.9 tok/s Vulkan (RTX 3090)",
+            tagline: "Flagship sparse MoE coding & reasoning model (CUDA Linux/Win, Metal 4, Vulkan 1.3 NVIDIA/AMD, WebGPU WGSL).",
+        },
+        CatalogModel {
+            id: "qwen3.5-9b",
+            alias: "9b",
+            name: "Qwen 3.5",
+            family: "Alibaba Qwen",
+            params: "9B",
+            quant: "Q4_K_M",
+            category: ModelCategory::Llm,
+            min_memory_gb: 12.0,
+            size_gb: 5.5,
+            native_ctx: 131072,
+            hf_repo: "unsloth/Qwen3.5-9B-GGUF",
+            filename: "Qwen3.5-9B-Q4_K_M.gguf",
+            architecture: "qwen35",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: true,
+            webgpu_ready: true,
+            certified_speed: "120–285 tok/s · 1.10 s vision E2E (RTX 3090)",
+            tagline: "Balanced daily driver for coding, research, and multimodal vision with hybrid DeltaNet attention.",
+        },
+        CatalogModel {
+            id: "qwen3.5-4b",
+            alias: "4b",
+            name: "Qwen 3.5",
+            family: "Alibaba Qwen",
+            params: "4B",
+            quant: "Q4_K_M",
+            category: ModelCategory::Llm,
+            min_memory_gb: 8.0,
+            size_gb: 2.6,
+            native_ctx: 131072,
+            hf_repo: "unsloth/Qwen3.5-4B-GGUF",
+            filename: "Qwen3.5-4B-Q4_K_M.gguf",
+            architecture: "qwen35",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: true,
+            webgpu_ready: true,
+            certified_speed: "195–530 tok/s · 692 ms vision E2E (RTX 3090)",
+            tagline: "Ultra-fast local assistant & resident vision companion that fits comfortably on 8 GB GPUs and laptops.",
+        },
+        CatalogModel {
+            id: "qwen3.5-0.8b",
+            alias: "08b",
+            name: "Qwen 3.5",
+            family: "Alibaba Qwen",
+            params: "0.8B",
+            quant: "Q4_K_M",
+            category: ModelCategory::Llm,
+            min_memory_gb: 4.0,
+            size_gb: 0.5,
+            native_ctx: 32768,
+            hf_repo: "unsloth/Qwen3.5-0.8B-GGUF",
+            filename: "Qwen3.5-0.8B-Q4_K_M.gguf",
+            architecture: "qwen35",
+            supports_vision: true,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: true,
+            certified_speed: "483 tok/s CUDA · 169 tok/s WebGPU (M3 Ultra)",
+            tagline: "Instant-start micro model and speculative draft engine — also runs zero-install in the browser.",
+        },
+        CatalogModel {
+            id: "inkling-2-mini",
+            alias: "inkling",
+            name: "Inkling 2 Mini",
+            family: "Thinking Machines Lab",
+            params: "26B-A3B",
+            quant: "Q4_K_M",
+            category: ModelCategory::Llm,
+            min_memory_gb: 24.0,
+            size_gb: 15.8,
+            native_ctx: 131072,
+            hf_repo: "ggml-org/Inkling-2-Mini-GGUF",
+            filename: "Inkling-2-Mini-Q4_K_M.gguf",
+            architecture: "inkling",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "Native CUDA & CPU kernels in Eureka Engine",
+            tagline: "Multimodal sparse agent model with vision, tool use, and adjustable reasoning effort.",
+        },
+        CatalogModel {
+            id: "qwen3.8-27b",
+            alias: "27b",
+            name: "Qwen 3.8",
+            family: "Alibaba Qwen",
+            params: "27B",
+            quant: "Q4_K_M",
+            category: ModelCategory::Llm,
+            min_memory_gb: 24.0,
+            size_gb: 17.7,
+            native_ctx: 262144,
+            hf_repo: "unsloth/Qwen3.8-27B-GGUF",
+            filename: "Qwen3.8-27B-Q4_K_M.gguf",
+            architecture: "qwen35",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: true,
+            webgpu_ready: false,
+            certified_speed: "38.8 tok/s · 65.4 tok/s spec k=2 (RTX 3090)",
+            tagline: "Dense 27B coding and long-document synthesis model with DP4A=9 + FP16/Q8_0 KV compression.",
+        },
+        // ── Decision Models (Single-Pass System-1) ───────────────────────────
+        CatalogModel {
+            id: "kev-4b-decision",
+            alias: "kev",
+            name: "Kev 4B Decision",
+            family: "Eureka / CLEF",
+            params: "4B",
+            quant: "Q4_K_M",
+            category: ModelCategory::Decision,
+            min_memory_gb: 8.0,
+            size_gb: 2.7,
+            native_ctx: 32768,
+            hf_repo: "OmenWorks/bend-4b",
+            filename: "Kev-4B-Q4_K_M.gguf",
+            architecture: "qwen35",
+            supports_vision: false,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "Single forward pass · /v1/decide & /v1/systemone",
+            tagline: "Calibrated yes/no (noul), ordinal score, and multi-choice classification in one pass.",
+        },
+        CatalogModel {
+            id: "clef-flash-9b",
+            alias: "clef",
+            name: "CLEF Flash 9B",
+            family: "Eureka / CLEF",
+            params: "9B",
+            quant: "Q4_K_M",
+            category: ModelCategory::Decision,
+            min_memory_gb: 12.0,
+            size_gb: 5.3,
+            native_ctx: 32768,
+            hf_repo: "OmenWorks/clef-flash-9b",
+            filename: "CLEF-Flash-9B-Q4_K_M.gguf",
+            architecture: "clef",
+            supports_vision: false,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "Dual-mode chat + calibrated schema-conditioned routing",
+            tagline: "High-accuracy decision + chat hybrid trunk for ticket routing, triage, and guardrails.",
+        },
+        // ── Creative Studio (Image · Video · 3D · Music) ─────────────────────
+        CatalogModel {
+            id: "flux2-klein-4b",
+            alias: "flux2",
+            name: "FLUX.2 Klein",
+            family: "Black Forest Labs · Eureka Creative",
+            params: "4B DiT",
+            quant: "Q8_G64",
+            category: ModelCategory::CreativeImage,
+            min_memory_gb: 12.0,
+            size_gb: 4.8,
+            native_ctx: 0,
+            hf_repo: "black-forest-labs/FLUX.2-klein-4B",
+            filename: "flux2-klein-4b",
+            architecture: "flux2",
+            supports_vision: false,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "1.63 s @ 1024² (4 steps) · PSNR 33.5 dB",
+            tagline: "Sub-2-second photorealistic 1024×1024 image generation with SageAttn-I8 & NHWC VAE.",
+        },
+        CatalogModel {
+            id: "zimage-turbo-6b",
+            alias: "zimage",
+            name: "Z-Image-Turbo",
+            family: "Eureka Creative",
+            params: "6.15B DiT",
+            quant: "Q8_G64",
+            category: ModelCategory::CreativeImage,
+            min_memory_gb: 16.0,
+            size_gb: 6.8,
+            native_ctx: 0,
+            hf_repo: "Tongyi-MAI/Z-Image-Turbo",
+            filename: "z-image-turbo",
+            architecture: "zimage",
+            supports_vision: false,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "4.27 s @ 1024² · 240 ms NHWC VAE (RTX 3090)",
+            tagline: "High-craft editorial image synthesis with native PTX TensorCore GEMMs and LoRA hot-swapping.",
+        },
+        CatalogModel {
+            id: "wan22-video",
+            alias: "wan22",
+            name: "Wan 2.2 Video",
+            family: "Alibaba Wan · Eureka Creative",
+            params: "5B / 14B",
+            quant: "Q8_G64",
+            category: ModelCategory::CreativeVideo,
+            min_memory_gb: 16.0,
+            size_gb: 9.2,
+            native_ctx: 0,
+            hf_repo: "Wan-AI/Wan2.2-TI2V-5B",
+            filename: "wan22",
+            architecture: "wan22",
+            supports_vision: true,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "NVENC H.264/HEVC/AV1 MP4 · Hero-I2V + BT.709",
+            tagline: "Native text-to-video and image-to-video generation across CUDA, Metal, and Vulkan.",
+        },
+        CatalogModel {
+            id: "ltx23-av-22b",
+            alias: "ltx23",
+            name: "LTX-2.3 Joint A/V",
+            family: "Lightricks · Eureka Creative",
+            params: "22B",
+            quant: "Q8_G64",
+            category: ModelCategory::CreativeVideo,
+            min_memory_gb: 24.0,
+            size_gb: 18.5,
+            native_ctx: 0,
+            hf_repo: "Lightricks/LTX-2.3",
+            filename: "ltx23",
+            architecture: "ltx2",
+            supports_vision: true,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "Synchronized video + stereo audio in one native pass",
+            tagline: "Frontier 22B joint audio-video generation with Cowrie v2 prompt caching and W-SHARD takes.",
+        },
+        CatalogModel {
+            id: "trellis2-3d-4b",
+            alias: "trellis2",
+            name: "TRELLIS.2 3D PBR",
+            family: "Microsoft · Eureka Creative",
+            params: "4B O-Voxel",
+            quant: "FP16/Q8",
+            category: ModelCategory::Creative3d,
+            min_memory_gb: 16.0,
+            size_gb: 8.4,
+            native_ctx: 0,
+            hf_repo: "microsoft/TRELLIS.2-4B",
+            filename: "trellis2",
+            architecture: "trellis2",
+            supports_vision: true,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "3-stage 512³ O-Voxel PBR GLB export",
+            tagline: "Image-to-3D textured PBR mesh generation with clean topology and BFS matte extraction.",
+        },
+        CatalogModel {
+            id: "idol-3dgs",
+            alias: "idol",
+            name: "IDOL 1M 3DGS",
+            family: "SperidLabs · Eureka Creative",
+            params: "1M Splats",
+            quant: "FP16",
+            category: ModelCategory::Creative3d,
+            min_memory_gb: 16.0,
+            size_gb: 3.2,
+            native_ctx: 0,
+            hf_repo: "speridlabs/idol",
+            filename: "idol-3dgs",
+            architecture: "idol",
+            supports_vision: true,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "Native CUDA 1M 3D Gaussian Splatting (Apache-2.0)",
+            tagline: "Instant single-image 3D Gaussian Splatting reconstruction and orbit turntable rendering.",
+        },
+        CatalogModel {
+            id: "acestep-15-xl",
+            alias: "acestep",
+            name: "ACE-Step 1.5 XL",
+            family: "ACE Studio · Eureka Creative",
+            params: "4B SFT",
+            quant: "FP16/Q8",
+            category: ModelCategory::CreativeMusic,
+            min_memory_gb: 12.0,
+            size_gb: 5.4,
+            native_ctx: 0,
+            hf_repo: "ACE-Step/ACE-Step-v1.5-XL",
+            filename: "acestep-15",
+            architecture: "acestep",
+            supports_vision: false,
+            supports_tools: false,
+            supports_thinking: false,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "493–635 ms for 10 s 48 kHz stereo (~20× realtime)",
+            tagline: "Full-band 48 kHz music & 8-stem synthesis with lyrics, vocal control, and FP32 mastering.",
+        },
+    ]
+}
+
+pub fn find_by_query(q: &str) -> Option<CatalogModel> {
+    let ql = q.trim().to_ascii_lowercase();
+    catalog().into_iter().find(|m| {
+        m.id.eq_ignore_ascii_case(&ql)
+            || m.alias.eq_ignore_ascii_case(&ql)
+            || m.hf_repo.eq_ignore_ascii_case(&ql)
+            || m.filename.eq_ignore_ascii_case(&ql)
+            || ql.contains(&m.id.to_ascii_lowercase())
+    })
+}
+
+pub fn auto_settings_json(m: &CatalogModel, hw: &HardwareProfile) -> JsonValue {
+    let mem = hw.effective_ai_memory_gb();
+    let fits = mem + 0.5 >= m.min_memory_gb;
+    let ctx = if m.native_ctx > 0 {
+        hw.auto_context_size(m.size_gb, m.native_ctx)
+    } else {
+        0
+    };
+    JsonValue::from_pairs([
+        ("fits", JsonValue::from(fits)),
+        ("quantization", JsonValue::from(m.quant)),
+        ("context_size", JsonValue::from(ctx)),
+        ("kv_cache", JsonValue::from(hw.auto_kv_type(m.size_gb))),
+        ("batch_size", JsonValue::from(hw.auto_batch_size())),
+        ("speculative_decoding", JsonValue::from(m.supports_mtp)),
+        ("vision_input", JsonValue::from(m.supports_vision)),
+        ("tier", JsonValue::from("fast")),
+    ])
+}
+
+pub fn recommended_for_hardware(hw: &HardwareProfile) -> Vec<CatalogModel> {
+    let mem = hw.effective_ai_memory_gb();
+    let all = catalog();
+    let mut picks = Vec::new();
+    // Pick best LLM that comfortably fits (ties keep flagship catalog order: Qwen 4 first on 24 GB+)
+    if let Some(best_llm) = all
+        .iter()
+        .filter(|m| m.category == ModelCategory::Llm && m.min_memory_gb <= mem + 0.5)
+        .fold(None::<&CatalogModel>, |best, cur| match best {
+            None => Some(cur),
+            Some(b) if cur.min_memory_gb > b.min_memory_gb => Some(cur),
+            _ => best,
+        })
+    {
+        picks.push(best_llm.clone());
+    }
+    // Always include fast 4B or 0.8B companion if not already selected
+    if let Some(fast) = all.iter().find(|m| m.id == "qwen3.5-4b" && m.min_memory_gb <= mem + 0.5) {
+        if !picks.iter().any(|p| p.id == fast.id) {
+            picks.push(fast.clone());
+        }
+    }
+    // Pick best Decision model that fits
+    if let Some(dec) = all
+        .iter()
+        .filter(|m| m.category == ModelCategory::Decision && m.min_memory_gb <= mem + 0.5)
+        .max_by(|a, b| a.min_memory_gb.partial_cmp(&b.min_memory_gb).unwrap())
+    {
+        picks.push(dec.clone());
+    }
+    // Pick flagship Creative image + music that fit
+    if let Some(img) = all
+        .iter()
+        .filter(|m| m.category == ModelCategory::CreativeImage && m.min_memory_gb <= mem + 0.5)
+        .min_by(|a, b| a.min_memory_gb.partial_cmp(&b.min_memory_gb).unwrap())
+    {
+        picks.push(img.clone());
+    }
+    if let Some(mus) = all
+        .iter()
+        .find(|m| m.category == ModelCategory::CreativeMusic && m.min_memory_gb <= mem + 0.5)
+    {
+        picks.push(mus.clone());
+    }
+    picks
+}
+
+pub fn model_to_json(m: &CatalogModel, hw: &HardwareProfile, installed_path: Option<&str>, is_recommended: bool) -> JsonValue {
+    JsonValue::from_pairs([
+        ("id", JsonValue::from(m.id)),
+        ("alias", JsonValue::from(m.alias)),
+        ("name", JsonValue::from(m.name)),
+        ("family", JsonValue::from(m.family)),
+        ("params", JsonValue::from(m.params)),
+        ("quant", JsonValue::from(m.quant)),
+        ("category", JsonValue::from(m.category.as_str())),
+        ("min_memory_gb", JsonValue::from(m.min_memory_gb)),
+        ("size_gb", JsonValue::from(m.size_gb)),
+        ("native_ctx", JsonValue::from(m.native_ctx)),
+        ("hf_repo", JsonValue::from(m.hf_repo)),
+        ("filename", JsonValue::from(m.filename)),
+        ("architecture", JsonValue::from(m.architecture)),
+        ("supports_vision", JsonValue::from(m.supports_vision)),
+        ("supports_tools", JsonValue::from(m.supports_tools)),
+        ("supports_thinking", JsonValue::from(m.supports_thinking)),
+        ("supports_mtp", JsonValue::from(m.supports_mtp)),
+        ("webgpu_ready", JsonValue::from(m.webgpu_ready)),
+        ("certified_speed", JsonValue::from(m.certified_speed)),
+        ("tagline", JsonValue::from(m.tagline)),
+        ("installed", JsonValue::from(installed_path.is_some())),
+        (
+            "installed_path",
+            installed_path
+                .map(JsonValue::from)
+                .unwrap_or(JsonValue::Null),
+        ),
+        ("recommended", JsonValue::from(is_recommended)),
+        ("auto_settings", auto_settings_json(m, hw)),
+    ])
+}
