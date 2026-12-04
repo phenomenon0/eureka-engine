@@ -571,6 +571,37 @@ typedef struct {
   int dump_trace;      // 1 = print layer-by-layer L2 norms & samples
 } Q4RunOpts;
 
+// ---- Full-VRAM M=1 CUDA Graph Position-Patch Descriptor ---------------------
+typedef struct {
+  CUgraphNode             node;
+  CUDA_KERNEL_NODE_PARAMS kp;
+  void*                   arg_ptrs[20];
+  uint8_t                 arg_vals[20][8];
+  int                     kind; // 1=ple_conv, 2=gdn_conv, 3=qsa_qkg, 4=idx_raw, 5=idx_pool, 6=qsa_attn
+} Q4GraphPosNode;
+
+// ---- Persistent 4-Thread Expert pread Pool (ZERO per-layer pthread_create!) ----
+typedef struct {
+  pthread_t         th[3];
+  pthread_mutex_t   mu;
+  pthread_cond_t    cv_work;
+  pthread_cond_t    cv_done;
+  int               started;
+  int               shutdown;
+  uint64_t          gen;
+  int               active_workers;
+  const Q4LayerDev* L;
+  const int32_t*    miss_eids;
+  uint8_t**         dst_ptrs;
+  int               n_miss;
+  int               n_thr;
+} Q4PreadPool;
+
+typedef struct {
+  Q4PreadPool* pool;
+  int          tid;
+} Q4PreadPoolArg;
+
 // ---- Main Qwen4 GPU Runtime Struct ------------------------------------------
 #define Q4_M_MAX        64
 #define Q4_LOGITS_MAX   8
@@ -648,6 +679,18 @@ typedef struct {
   double        mtp_draft_ms, mtp_verify_ms;
   FILE*         router_dump_fp;
   int32_t       router_dump_step;
+
+  // Full-VRAM M=1 CUDA Graph (cuts ~450 kernel launches/tok -> 1 cuGraphLaunch, gated by LLB_Q4_NO_GRAPH=1!)
+  int            graph_disabled;
+  int            in_graph_capture;
+  int            graph_captured;
+  CUgraph        m1_graph;
+  CUgraphExec    m1_exec;
+  Q4GraphPosNode m1_pos_nodes[96];
+  int            n_m1_pos_nodes;
+  int            g_pos0, g_bfirst, g_nblks;
+  Q4PreadPool    pread_pool;
+  Q4PreadPoolArg pread_args[3];
 } Q4Runtime;
 
 // ---- Helper: upload tensor to VRAM (with optional BF16->F32 upcast or BF16->Q8_0 quant) ----
@@ -1037,6 +1080,7 @@ static inline int q4_rt_load(Q4Runtime* rt, const char* gguf_path, const char* p
   {
     const char* rdp = getenv("LLB_Q4_DUMP_ROUTER");
     if (rdp && *rdp) rt->router_dump_fp = fopen(rdp, "wb");
+    if (getenv("LLB_Q4_NO_GRAPH") && atoi(getenv("LLB_Q4_NO_GRAPH")) != 0) rt->graph_disabled = 1;
   }
 
   // 4. Inspect routed experts & plan Optimal Q6_K-First VRAM Residency + GPU LRU Cache!
@@ -1301,23 +1345,12 @@ static inline void q4_run_hc_combine(Q4Runtime* rt, CUdeviceptr res_hc, CUdevice
   cuLaunchKernel(rt->qc.fn_hc_combine, (unsigned)((D + 255) / 256), (unsigned)(M * hc), 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
 }
 
-// ---- Parallel pread worker helper for multi-miss overflow batches -----------
-typedef struct {
-  const Q4LayerDev* L;
-  const int32_t*    miss_eids;
-  uint8_t**         dst_ptrs;
-  int               n_miss;
-  int               tid;
-  int               n_thr;
-} Q4PreadJob;
-
-static void* q4_pread_exp_worker(void* arg) {
-  Q4PreadJob* j = (Q4PreadJob*)arg;
-  const Q4LayerDev* L = j->L;
+static inline void q4_pread_do_slice(const Q4LayerDev* L, const int32_t* miss_eids,
+                                     uint8_t** dst_ptrs, int n_miss, int tid, int n_thr) {
   size_t gb = (size_t)L->exp_gate_bytes, ub = (size_t)L->exp_up_bytes, db = (size_t)L->exp_down_bytes;
-  for (int u = j->tid; u < j->n_miss; u += j->n_thr) {
-    int32_t eid = j->miss_eids[u];
-    uint8_t* dst_h = j->dst_ptrs[u];
+  for (int u = tid; u < n_miss; u += n_thr) {
+    int32_t eid = miss_eids[u];
+    uint8_t* dst_h = dst_ptrs[u];
     if (L->gate_mm) memcpy(dst_h, L->gate_mm + (size_t)eid * gb, gb);
     else q4_pread_exact(L->gate_fd, dst_h, gb, L->gate_off + (uint64_t)eid * gb);
     if (L->up_mm) memcpy(dst_h + gb, L->up_mm + (size_t)eid * ub, ub);
@@ -1325,7 +1358,66 @@ static void* q4_pread_exp_worker(void* arg) {
     if (L->down_mm) memcpy(dst_h + gb + ub, L->down_mm + (size_t)eid * db, db);
     else q4_pread_exact(L->down_fd, dst_h + gb + ub, db, L->down_off + (uint64_t)eid * db);
   }
+}
+
+static void* q4_pread_pool_thread(void* arg) {
+  Q4PreadPoolArg* a = (Q4PreadPoolArg*)arg;
+  Q4PreadPool* p = a->pool;
+  int tid = a->tid;
+  uint64_t my_gen = 0;
+  for (;;) {
+    pthread_mutex_lock(&p->mu);
+    while (!p->shutdown && p->gen == my_gen) pthread_cond_wait(&p->cv_work, &p->mu);
+    if (p->shutdown) { pthread_mutex_unlock(&p->mu); break; }
+    my_gen = p->gen;
+    const Q4LayerDev* L = p->L;
+    const int32_t* eids = p->miss_eids;
+    uint8_t** dsts = p->dst_ptrs;
+    int nm = p->n_miss, nt = p->n_thr;
+    pthread_mutex_unlock(&p->mu);
+
+    if (tid < nt) q4_pread_do_slice(L, eids, dsts, nm, tid, nt);
+
+    pthread_mutex_lock(&p->mu);
+    if (tid < nt) {
+      p->active_workers--;
+      if (p->active_workers == 0) pthread_cond_signal(&p->cv_done);
+    }
+    pthread_mutex_unlock(&p->mu);
+  }
   return NULL;
+}
+
+static inline void q4_pread_pool_run(Q4Runtime* rt, const Q4LayerDev* L, const int32_t* eids, uint8_t** dsts, int n_miss) {
+  if (n_miss <= 1) {
+    if (n_miss == 1) q4_pread_do_slice(L, eids, dsts, 1, 0, 1);
+    return;
+  }
+  Q4PreadPool* p = &rt->pread_pool;
+  if (!p->started) {
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv_work, NULL);
+    pthread_cond_init(&p->cv_done, NULL);
+    p->started = 1;
+    for (int i = 0; i < 3; i++) {
+      rt->pread_args[i].pool = p;
+      rt->pread_args[i].tid = i + 1;
+      pthread_create(&p->th[i], NULL, q4_pread_pool_thread, &rt->pread_args[i]);
+    }
+  }
+  int n_thr = n_miss < 4 ? n_miss : 4;
+  pthread_mutex_lock(&p->mu);
+  p->L = L; p->miss_eids = eids; p->dst_ptrs = dsts; p->n_miss = n_miss; p->n_thr = n_thr;
+  p->active_workers = n_thr - 1;
+  p->gen++;
+  pthread_cond_broadcast(&p->cv_work);
+  pthread_mutex_unlock(&p->mu);
+
+  q4_pread_do_slice(L, eids, dsts, n_miss, 0, n_thr);
+
+  pthread_mutex_lock(&p->mu);
+  while (p->active_workers > 0) pthread_cond_wait(&p->cv_done, &p->mu);
+  pthread_mutex_unlock(&p->mu);
 }
 
 // ---- Resolve overflow layer experts through GPU LRU Cache + Async Copy Stream ----
@@ -1407,21 +1499,7 @@ static inline int q4_resolve_overflow_experts(Q4Runtime* rt, int il, int M) {
       st_ids[k] = st_i;
       dst_ptrs[k] = c->h_stage + (size_t)st_i * c->slot_bytes;
     }
-    if (chunk >= 2) {
-      int n_thr = chunk < 4 ? chunk : 4;
-      pthread_t th[4];
-      Q4PreadJob jobs[4];
-      for (int t = 0; t < n_thr; t++) {
-        jobs[t].L = L; jobs[t].miss_eids = miss_eids + off; jobs[t].dst_ptrs = dst_ptrs;
-        jobs[t].n_miss = chunk; jobs[t].tid = t; jobs[t].n_thr = n_thr;
-      }
-      for (int t = 1; t < n_thr; t++) pthread_create(&th[t], NULL, q4_pread_exp_worker, &jobs[t]);
-      q4_pread_exp_worker(&jobs[0]);
-      for (int t = 1; t < n_thr; t++) pthread_join(th[t], NULL);
-    } else {
-      Q4PreadJob job = { L, miss_eids + off, dst_ptrs, chunk, 0, 1 };
-      q4_pread_exp_worker(&job);
-    }
+    q4_pread_pool_run(rt, L, miss_eids + off, dst_ptrs, chunk);
     for (int k = 0; k < chunk; k++) {
       CUdeviceptr dst_d = c->d_pool + (size_t)miss_victims[off + k] * c->slot_bytes;
       cuMemcpyHtoDAsync(dst_d, dst_ptrs[k], tot_b, rt->qc.copy_stream);
@@ -1512,10 +1590,11 @@ static inline void q4_run_qsa_layer(Q4Runtime* rt, int il, int pos0, int M) {
     int b_last  = (pos0 + M) / kpool; // exclusive count of complete blocks after this batch
     // Re-pool any block completed in [pos0 .. pos0+M-1] (or touched by MTP rollback)
     int n_new_blks = b_last - b_first;
-    if (n_new_blks > 0) {
+    if (n_new_blks > 0 || rt->in_graph_capture) {
+      int grid_b = n_new_blks > 0 ? n_new_blks : 1;
       void* ap[] = { &L->idx_raw_cache, &L->idx_pool_cache, &L->idx_k_norm,
                      &b_first, &n_new_blks, &id, &rd, &th, &eps, &kpool };
-      cuLaunchKernel(rt->qc.fn_idx_pool_blocks, (unsigned)n_new_blks, 1, 1, 128, 1, 1, 0, rt->qc.stream, ap, NULL);
+      cuLaunchKernel(rt->qc.fn_idx_pool_blocks, (unsigned)grid_b, 1, 1, 128, 1, 1, 0, rt->qc.stream, ap, NULL);
     }
     // Exact sparse threshold: dense when (pos0 + M) / kpool <= top_k_blocks (i.e. seq_len <= 2051)!
     if (b_last > top_k_blocks) {
@@ -1646,6 +1725,76 @@ static inline void q4_run_moe_layer(Q4Runtime* rt, int il, int M) {
   }
 }
 
+// ---- Register position-dependent kernel nodes in captured M=1 CUDA Graph ----
+static inline int q4_graph_register_nodes(Q4Runtime* rt) {
+  static const uint8_t sz_ple[10]  = {8,8,8,8,8, 4,4,4,4,4};
+  static const uint8_t sz_gdn[8]   = {8,4,8,8,4, 8,4,4};
+  static const uint8_t sz_qkg[18]  = {8,8,8,8,8, 8,8,8,8, 4,4, 4,4,4,4,4, 4,4};
+  static const uint8_t sz_iraw[5]  = {8,8, 4,4,4};
+  static const uint8_t sz_ipool[10]= {8,8,8, 4,4, 4,4, 4,4, 4};
+  static const uint8_t sz_attn[15] = {8,8,8,8, 4, 8, 4,4, 8, 4, 4,4,4,4, 4};
+
+  size_t n_nodes = 0;
+  if (cuGraphGetNodes(rt->m1_graph, NULL, &n_nodes) != CUDA_SUCCESS || n_nodes == 0) return -1;
+  CUgraphNode* nodes = (CUgraphNode*)malloc(n_nodes * sizeof(CUgraphNode));
+  if (!nodes) return -1;
+  if (cuGraphGetNodes(rt->m1_graph, nodes, &n_nodes) != CUDA_SUCCESS) { free(nodes); return -1; }
+  rt->n_m1_pos_nodes = 0;
+
+  for (size_t i = 0; i < n_nodes; i++) {
+    CUgraphNodeType ntype = CU_GRAPH_NODE_TYPE_EMPTY;
+    if (cuGraphNodeGetType(nodes[i], &ntype) != CUDA_SUCCESS || ntype != CU_GRAPH_NODE_TYPE_KERNEL) continue;
+    CUDA_KERNEL_NODE_PARAMS kp;
+    memset(&kp, 0, sizeof kp);
+    if (cuGraphKernelNodeGetParams(nodes[i], &kp) != CUDA_SUCCESS) continue;
+
+    int kind = 0, nargs = 0;
+    const uint8_t* sz = NULL;
+    if      (kp.func == rt->qc.fn_ple_conv1d_add)       { kind = 1; nargs = 10; sz = sz_ple; }
+    else if (kp.func == rt->qc.fn_gdn_conv_silu)        { kind = 2; nargs = 8;  sz = sz_gdn; }
+    else if (kp.func == rt->qc.fn_qsa_qkg_norm_rope_kv) { kind = 3; nargs = 18; sz = sz_qkg; }
+    else if (kp.func == rt->qc.fn_idx_store_raw)        { kind = 4; nargs = 5;  sz = sz_iraw; }
+    else if (kp.func == rt->qc.fn_idx_pool_blocks)      { kind = 5; nargs = 10; sz = sz_ipool; }
+    else if (kp.func == rt->qc.fn_qsa_flash_attn)       { kind = 6; nargs = 15; sz = sz_attn; }
+    if (!kind) continue;
+    if (rt->n_m1_pos_nodes >= 96 || !kp.kernelParams) { free(nodes); return -1; }
+
+    Q4GraphPosNode* pn = &rt->m1_pos_nodes[rt->n_m1_pos_nodes++];
+    pn->node = nodes[i];
+    pn->kp = kp;
+    pn->kind = kind;
+    for (int a = 0; a < nargs; a++) {
+      memcpy(pn->arg_vals[a], kp.kernelParams[a], sz[a]);
+      pn->arg_ptrs[a] = pn->arg_vals[a];
+    }
+    if      (kind == 1) pn->arg_ptrs[5]  = &rt->g_pos0;
+    else if (kind == 2) pn->arg_ptrs[4]  = &rt->g_pos0;
+    else if (kind == 3) pn->arg_ptrs[10] = &rt->g_pos0;
+    else if (kind == 4) pn->arg_ptrs[2]  = &rt->g_pos0;
+    else if (kind == 5) { pn->arg_ptrs[3] = &rt->g_bfirst; pn->arg_ptrs[4] = &rt->g_nblks; }
+    else if (kind == 6) pn->arg_ptrs[9]  = &rt->g_pos0;
+    pn->kp.kernelParams = pn->arg_ptrs;
+  }
+  free(nodes);
+  return 0;
+}
+
+static inline int q4_graph_launch_m1(Q4Runtime* rt, int pos0, int32_t* out_argmax) {
+  int kpool = rt->meta.hp.idx_kpool > 0 ? rt->meta.hp.idx_kpool : 4;
+  rt->g_pos0   = pos0;
+  rt->g_bfirst = pos0 / kpool;
+  rt->g_nblks  = ((pos0 + 1) % kpool == 0) ? 1 : 0;
+  for (int i = 0; i < rt->n_m1_pos_nodes; i++) {
+    Q4GraphPosNode* pn = &rt->m1_pos_nodes[i];
+    if (cuGraphExecKernelNodeSetParams(rt->m1_exec, pn->node, &pn->kp) != CUDA_SUCCESS) return -1;
+  }
+  if (cuGraphLaunch(rt->m1_exec, rt->qc.stream) != CUDA_SUCCESS) return -1;
+  cuMemcpyDtoHAsync(out_argmax, rt->d_argmax_id, 4, rt->qc.stream);
+  cuStreamSynchronize(rt->qc.stream);
+  rt->pos = pos0 + 1;
+  return 0;
+}
+
 // ---- Forward M tokens (1..Q4_M_MAX) through all 40 trunk layers! ------------
 // all_logits == 0: computes LM head ONLY for the last token (m = M-1) -> fast prefill!
 // all_logits == 1: computes LM head for all M tokens (M <= Q4_LOGITS_MAX) -> MTP verify / TF-2400!
@@ -1658,16 +1807,45 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
   if (M <= 0 || M > Q4_M_MAX || pos0 + M > rt->opts.ctx_cap) return -1;
   if (all_logits && M > Q4_LOGITS_MAX) return -1;
 
-  // 0. Kick async PLE/Engram gather on CPU + HtoD upload on copy_stream (overlaps Layer 0!)
+  // Full-VRAM M=1 CUDA Graph fast path (dense QSA pos0 < idx_top_k, 100% bit-exact!)
   int has_ple = (hp->ple_layer >= 0 && hp->ple_n_heads > 0);
+  int can_graph = (M == 1 && !all_logits && !save_for_mtp_rb && out_argmax != NULL && out_logits_h == NULL &&
+                   rt->n_overflow_layers == 0 && !rt->opts.dump_trace && !rt->router_dump_fp &&
+                   !rt->graph_disabled && pos0 < hp->idx_top_k);
+  if (can_graph && rt->graph_captured) {
+    if (has_ple) {
+      if (q4_ple_gather_batch(&rt->meta.ple, hp, ids, 1, rt->ple_prev_hist, rt->h_ple_emb) != 0) return -1;
+      cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)D * 4, rt->qc.stream);
+    }
+    cuMemcpyHtoDAsync(rt->d_ids, ids, 4, rt->qc.stream);
+    if (q4_graph_launch_m1(rt, pos0, out_argmax) == 0) return 0;
+    rt->graph_disabled = 1; // fall back cleanly if driver ever rejects param update
+  }
+
+  // 0. Kick PLE/Engram gather on CPU + HtoD upload
+  int32_t ple_bak_cap[Q4_MAX_PLE_NGRAM];
+  memcpy(ple_bak_cap, rt->ple_prev_hist, sizeof ple_bak_cap);
   if (has_ple) {
     if (q4_ple_gather_batch(&rt->meta.ple, hp, ids, M, rt->ple_prev_hist, rt->h_ple_emb) != 0) return -1;
-    cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)M * D * 4, rt->qc.copy_stream);
-    cuEventRecord(rt->ev_ple, rt->qc.copy_stream);
+    if (can_graph) {
+      cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)D * 4, rt->qc.stream);
+    } else {
+      cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)M * D * 4, rt->qc.copy_stream);
+      cuEventRecord(rt->ev_ple, rt->qc.copy_stream);
+    }
   }
 
   // 1. Embedding lookup + HC 4-branch init
   cuMemcpyHtoDAsync(rt->d_ids, ids, (size_t)M * 4, rt->qc.stream);
+  int capturing = 0;
+  if (can_graph && !rt->graph_captured) {
+    if (cuStreamBeginCapture(rt->qc.stream, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS) {
+      capturing = 1;
+      rt->in_graph_capture = 1;
+    } else {
+      rt->graph_disabled = 1;
+    }
+  }
   {
     int ty = (int)rt->tok_embd.ty;
     void* ae[] = { &rt->tok_embd.ptr, &ty, &rt->d_ids, &rt->d_res_hc, &M, &D, &hc };
@@ -1681,7 +1859,7 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
 
     // Layer-1 PLE / Engram injection
     if (L->is_ple) {
-      cuStreamWaitEvent(rt->qc.stream, rt->ev_ple, 0);
+      if (!capturing) cuStreamWaitEvent(rt->qc.stream, rt->ev_ple, 0);
       if (rt->opts.dump_trace && getenv("LLB_Q4_TRACE_BLK0")) q4_trace_tensor(rt, "ple_emb", rt->d_ple_emb, M * D);
       CUdeviceptr pe_q8 = 0;
       if (rt->opts.use_dp4a_q8) {
@@ -1875,7 +2053,24 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
   if (out_argmax) {
     void* aa[] = { &rt->d_logits, &rt->d_argmax_id, &rt->d_argmax_val, &m_out, &V };
     cuLaunchKernel(rt->qc.fn_argmax, (unsigned)m_out, 1, 1, 256, 1, 1, 0, rt->qc.stream, aa, NULL);
-    cuMemcpyDtoHAsync(out_argmax, rt->d_argmax_id, (size_t)m_out * 4, rt->qc.stream);
+    if (!capturing) cuMemcpyDtoHAsync(out_argmax, rt->d_argmax_id, (size_t)m_out * 4, rt->qc.stream);
+  }
+  if (capturing) {
+    rt->in_graph_capture = 0;
+    if (cuStreamEndCapture(rt->qc.stream, &rt->m1_graph) == CUDA_SUCCESS &&
+        cuGraphInstantiate(&rt->m1_exec, rt->m1_graph, 0) == CUDA_SUCCESS &&
+        q4_graph_register_nodes(rt) == 0) {
+      rt->graph_captured = 1;
+      fprintf(stderr, "qwen4: captured full-VRAM M=1 CUDA Graph (%d pos-patched nodes, 0 launch overhead!)\n",
+        rt->n_m1_pos_nodes);
+      if (q4_graph_launch_m1(rt, pos0, out_argmax) == 0) return 0;
+    }
+    // Capture failed: disable graph, restore ple_prev_hist, and execute eagerly once for this token
+    rt->graph_disabled = 1;
+    rt->graph_captured = 0;
+    rt->pos = pos0;
+    memcpy(rt->ple_prev_hist, ple_bak_cap, sizeof ple_bak_cap);
+    return q4_forward_chunk(rt, ids, M, all_logits, save_for_mtp_rb, out_argmax, out_logits_h);
   }
   if (out_logits_h) {
     cuMemcpyDtoHAsync(out_logits_h, rt->d_logits, (size_t)m_out * (size_t)V * 4, rt->qc.stream);
