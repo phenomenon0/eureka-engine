@@ -63,6 +63,7 @@ enum Em4cProfile {
   EM4C_PROF_Q34_TURBO     = 4, // Same as Q34_SENS + Q4_M5_G64 LM head + Q4_M5_G64 HC (Class-3 max speed)
   EM4C_PROF_ALPHA_4BIT    = 5, // Apples-to-apples MLX-4bit bitrate: Q4_M5_G64 everywhere + F16 router + BF16 output_hc
   EM4C_PROF_QUAROT4       = 6, // QuaRot Hybrid NAX: Q8_HROW dense trunk+HC (57 TOPS, 10x lower MSE) + Q4_HROW MoE (W4A8 NAX) + Q6_M5 LM
+  EM4C_PROF_QUAROT4_TURBO = 7, // QuaRot Single-Cartridge Apex: Q8_HROW HC (10x clean) + Q4_HROW dense trunk & MoE (-63 MB/tok vs alpha4!) + Q6_M5 LM
 };
 
 enum Em4cHeaderFlags {
@@ -475,31 +476,33 @@ static inline void em4c_quant_row_q4_hrow(float* row_io, int K, uint8_t* dst_q, 
     return;
   }
   float rms = sqrtf((float)(ss / (double)K));
-  static const float kMult[8] = { 0.275f, 0.300f, 0.320f, 0.335f, 0.352f, 0.375f, 0.410f, 0.460f };
+  static const float kMult[6] = { 0.295f, 0.315f, 0.335f, 0.355f, 0.380f, 0.420f };
   float best_s = amax / 7.5f;
-  double best_err = 1e30;
-  for (int ci = 0; ci < 9; ci++) {
-    float s = (ci < 8) ? (rms * kMult[ci]) : (amax / 7.5f);
+  float best_err = 1e30f;
+  for (int ci = 0; ci < 6; ci++) {
+    float s = rms * kMult[ci];
     if (s <= 1e-12f) continue;
     float inv = 1.0f / s;
-    double err = 0.0;
+    float err = 0.0f;
     for (int k = 0; k < K; k++) {
       float vf = row_io[k];
-      float qf = nearbyintf(vf * inv);
-      if (qf < -8.0f) qf = -8.0f;
-      else if (qf > 7.0f) qf = 7.0f;
+      float t = vf * inv;
+      if (t < -8.0f) t = -8.0f; else if (t > 7.0f) t = 7.0f;
+      float qf = (float)((int)(t + 8.5f) - 8);
       float d = vf - qf * s;
-      err += (double)d * (double)d;
+      err += d * d;
     }
     if (err < best_err) { best_err = err; best_s = s; }
   }
   *dst_sw = best_s;
   float inv = 1.0f / best_s;
   for (int k = 0; k < K; k += 2) {
-    int q0 = (int)lrintf(row_io[k]     * inv);
-    int q1 = (int)lrintf(row_io[k + 1] * inv);
-    if (q0 < -8) q0 = -8; else if (q0 > 7) q0 = 7;
-    if (q1 < -8) q1 = -8; else if (q1 > 7) q1 = 7;
+    float t0 = row_io[k]     * inv;
+    float t1 = row_io[k + 1] * inv;
+    if (t0 < -8.0f) t0 = -8.0f; else if (t0 > 7.0f) t0 = 7.0f;
+    if (t1 < -8.0f) t1 = -8.0f; else if (t1 > 7.0f) t1 = 7.0f;
+    int q0 = (int)(t0 + 8.5f) - 8;
+    int q1 = (int)(t1 + 8.5f) - 8;
     dst_q[k >> 1] = (uint8_t)((q0 & 0xF) | ((q1 & 0xF) << 4));
   }
 }
@@ -605,7 +608,7 @@ static inline uint32_t em4c_pick_dtype(const char* name, uint32_t src_ty, int n_
   if (strstr(name, "hc_attn_down") || strstr(name, "hc_attn_up") ||
       strstr(name, "hc_ffn_down")  || strstr(name, "hc_ffn_up")  ||
       strstr(name, "nextn.hc_head_down") || strstr(name, "nextn.hc_head_up")) {
-    if (profile == EM4C_PROF_QUAROT4 && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q8_HROW;
+    if ((profile == EM4C_PROF_QUAROT4 || profile == EM4C_PROF_QUAROT4_TURBO) && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q8_HROW;
     return (profile >= EM4C_PROF_Q34_TURBO) ? EM4C_Q4_M5_G64 : EM4C_Q8_0_M5;
   }
   if (strstr(name, "ple_key") || strstr(name, "ple_value") ||
@@ -616,18 +619,18 @@ static inline uint32_t em4c_pick_dtype(const char* name, uint32_t src_ty, int n_
     return (profile >= EM4C_PROF_COMPACT) ? EM4C_F16 : EM4C_F32;
   }
   if (!strcmp(name, "output.weight")) {
-    if (profile == EM4C_PROF_QUAROT4) return EM4C_Q6_M5_G64;
+    if (profile == EM4C_PROF_QUAROT4 || profile == EM4C_PROF_QUAROT4_TURBO) return EM4C_Q6_M5_G64;
     return (profile >= EM4C_PROF_Q34_TURBO) ? EM4C_Q4_M5_G64 : EM4C_Q6_M5_G64;
   }
   if (!strcmp(name, "token_embd.weight")) return EM4C_Q4_M5_G64;
   if (strstr(name, "ffn_gate_exps") || strstr(name, "ffn_up_exps")) {
-    if (profile == EM4C_PROF_QUAROT4 && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q4_HROW;
+    if ((profile == EM4C_PROF_QUAROT4 || profile == EM4C_PROF_QUAROT4_TURBO) && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q4_HROW;
     if (profile == EM4C_PROF_COMPACT) return EM4C_Q4_M5_G128;
     if (profile == EM4C_PROF_Q34_SENS || profile == EM4C_PROF_Q34_TURBO) return EM4C_Q3_M5_G64;
     return EM4C_Q4_M5_G64;
   }
   if (strstr(name, "ffn_down_exps")) {
-    if (profile == EM4C_PROF_QUAROT4 && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q4_HROW;
+    if ((profile == EM4C_PROF_QUAROT4 || profile == EM4C_PROF_QUAROT4_TURBO) && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q4_HROW;
     if (profile == EM4C_PROF_COMPACT) return EM4C_Q4_M5_G128;
     if (profile == EM4C_PROF_Q34_SENS || profile == EM4C_PROF_Q34_TURBO) {
       int il = -1;
@@ -637,7 +640,8 @@ static inline uint32_t em4c_pick_dtype(const char* name, uint32_t src_ty, int n_
     return EM4C_Q4_M5_G64;
   }
   // All remaining 2D linear projections (gdn_qkv_gate, ssm_out, attn_q/k/v/o, shexp_*, nextn.eh_proj)
-  if (profile == EM4C_PROF_QUAROT4 && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q8_HROW;
+  if (profile == EM4C_PROF_QUAROT4       && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q8_HROW;
+  if (profile == EM4C_PROF_QUAROT4_TURBO && K >= 256 && K <= 8192 && (K & (K - 1)) == 0) return EM4C_Q4_HROW;
   if (K >= 256) return EM4C_Q4_M5_G64;
   return src_ty;
 }
