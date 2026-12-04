@@ -31,6 +31,8 @@ enum Q4GgmlType {
   Q4_TY_IQ4_XS  = 23,  // 136 B / 256
   Q4_TY_BF16    = 30,  // 2 B / 1     (hc_*, ssm_beta_alpha, ple_*)
   Q4_TY_Q8_SPLIT = 108,// 34 B / 32   (16B-aligned split-plane Q8_0: K i8 + (K/32) f16 scales)
+  Q4_TY_IQ4_XS_SPLIT = 109, // 136 B / 256 (16B-aligned split-plane IQ4_XS: nsb*128 qs + nsb*8 hdr, 0B extra VRAM!)
+  Q4_TY_Q6_K_SPLIT   = 110, // 210..224 B / 256 (16B-aligned split-plane Q6_K: ql + qh + sc + align16(d))
 };
 
 // Device-side Q8_1 quantized activation block (40 bytes per 32 floats, 8-byte aligned for int4/dp4a!)
@@ -49,6 +51,15 @@ typedef struct {
   uint64_t up_ptr;
   uint64_t down_ptr;
 } Q4ExpPtr; // 24 bytes
+
+// Wave-6A Single-Kernel All-Layer GDN Rollback Descriptor (40 bytes, host/device identical!)
+typedef struct {
+  uint64_t gdn_S;
+  uint64_t gdn_S_ring;
+  uint64_t gdn_conv_hist;
+  uint64_t gdn_conv_bak;
+  uint64_t gdn_qkv_sav;
+} Q4GdnRbDesc; // 40 bytes
 
 /* ============================================================================
  * EXACT KERNEL ABI CONTRACT (all `extern "C" __global__ void` in host/llb_qwen4.cuh)

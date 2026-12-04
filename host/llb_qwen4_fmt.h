@@ -54,11 +54,17 @@ static inline int q4_ggml_type_info(uint32_t ty, int* blck_bytes, int* blck_elem
     case Q4_TY_IQ4_XS:  *blck_bytes = 136; *blck_elems = 256; return 1;
     case Q4_TY_BF16:    *blck_bytes = 2;   *blck_elems = 1;   return 1;
     case Q4_TY_Q8_SPLIT:*blck_bytes = 34;  *blck_elems = 32;  return 1;
+    case Q4_TY_IQ4_XS_SPLIT:*blck_bytes = 136; *blck_elems = 256; return 1;
+    case Q4_TY_Q6_K_SPLIT:  *blck_bytes = 210; *blck_elems = 256; return 1;
     default: return 0;
   }
 }
 
 static inline uint64_t q4_row_bytes(uint32_t ty, uint64_t ne0) {
+  if (ty == Q4_TY_Q6_K_SPLIT) {
+    uint64_t nsb = ne0 >> 8;
+    return nsb * 208ull + ((nsb * 2ull + 15ull) & ~15ull);
+  }
   int bb = 0, el = 1;
   if (!q4_ggml_type_info(ty, &bb, &el)) return 0;
   return (ne0 / (uint64_t)el) * (uint64_t)bb;
@@ -82,6 +88,8 @@ static inline const char* q4_ggml_type_name(uint32_t ty) {
     case Q4_TY_IQ4_XS: return "IQ4_XS";
     case Q4_TY_BF16: return "BF16";
     case Q4_TY_Q8_SPLIT: return "Q8_SPLIT";
+    case Q4_TY_IQ4_XS_SPLIT: return "IQ4_XS_SPLIT";
+    case Q4_TY_Q6_K_SPLIT: return "Q6_K_SPLIT";
     default: return "UNK";
   }
 }
