@@ -30,6 +30,7 @@ enum Q4GgmlType {
   Q4_TY_IQ2_S   = 22,  // 82 B / 256
   Q4_TY_IQ4_XS  = 23,  // 136 B / 256
   Q4_TY_BF16    = 30,  // 2 B / 1     (hc_*, ssm_beta_alpha, ple_*)
+  Q4_TY_Q8_SPLIT = 108,// 34 B / 32   (16B-aligned split-plane Q8_0: K i8 + (K/32) f16 scales)
 };
 
 // Device-side Q8_1 quantized activation block (40 bytes per 32 floats, 8-byte aligned for int4/dp4a!)

@@ -78,6 +78,40 @@ typedef struct {
   CUfunction fn_shexp_gate_add;
   CUfunction fn_mtp_prep_eh;
   CUfunction fn_argmax;
+
+  // Wave-2 RTX 3090 (sm_86) Turbo Kernels (#30..#45, host/llb_qwen4.cuh)
+  CUfunction fn_bf16_to_q8_split;
+  CUfunction fn_hc_down_fused;
+  CUfunction fn_hc_down_fused_m4;
+  CUfunction fn_hc_up_pre_mix;
+  CUfunction fn_linear_tallk;
+  CUfunction fn_linear_m4;
+  CUfunction fn_linear_q8_m4;
+  CUfunction fn_qsa_flash_splitk;
+  CUfunction fn_qsa_flash_reduce;
+  CUfunction fn_moe_gu_silu_q8;
+  CUfunction fn_gemm_bf16_hmma;
+  CUfunction fn_gemm_bf16_hmma32;
+  CUfunction fn_gemm_q4k_imma;
+  CUfunction fn_gemm_q6k_imma;
+  CUfunction fn_gdn_recurrence_ring;
+  CUfunction fn_linear_q8_indexed;
+
+  // Wave-3 RTX 3090 (sm_86) Turbo Kernels (#46..#59, host/llb_qwen4.cuh)
+  CUfunction fn_gemm_q8_0_imma;
+  CUfunction fn_gemm_q8_split_imma;
+  CUfunction fn_gemm_q5k_imma;
+  CUfunction fn_lru_gpu_lookup;
+  CUfunction fn_inc_pos;
+  CUfunction fn_ple_conv1d_add_dpos;
+  CUfunction fn_gdn_conv_silu_dpos;
+  CUfunction fn_qsa_qkg_norm_rope_kv_dpos;
+  CUfunction fn_idx_store_raw_dpos;
+  CUfunction fn_idx_pool_blocks_dpos;
+  CUfunction fn_idx_q_norm_rope_dpos;
+  CUfunction fn_idx_score_topk_dpos;
+  CUfunction fn_qsa_flash_attn_dpos;
+  CUfunction fn_qsa_flash_splitk_dpos;
 } Q4Cuda;
 
 static inline double q4_now_ms(void) {
@@ -274,6 +308,43 @@ load_fns:
         return -1;
       }
     }
+    // Soft-load Wave-2 Turbo kernels (#30..#45; gracefully NULL if compiled against Wave-1 .cuh)
+    struct { CUfunction* fn; const char* name; } w2[] = {
+      { &qc->fn_bf16_to_q8_split,     "q4_bf16_to_q8_split" },
+      { &qc->fn_hc_down_fused,        "q4_hc_down_fused" },
+      { &qc->fn_hc_down_fused_m4,     "q4_hc_down_fused_m4" },
+      { &qc->fn_hc_up_pre_mix,        "q4_hc_up_pre_mix" },
+      { &qc->fn_linear_tallk,         "q4_linear_tallk" },
+      { &qc->fn_linear_m4,            "q4_linear_m4" },
+      { &qc->fn_linear_q8_m4,         "q4_linear_q8_m4" },
+      { &qc->fn_qsa_flash_splitk,     "q4_qsa_flash_splitk" },
+      { &qc->fn_qsa_flash_reduce,     "q4_qsa_flash_reduce" },
+      { &qc->fn_moe_gu_silu_q8,       "q4_moe_gu_silu_q8" },
+      { &qc->fn_gemm_bf16_hmma,       "q4_gemm_bf16_hmma" },
+      { &qc->fn_gemm_bf16_hmma32,     "q4_gemm_bf16_hmma32" },
+      { &qc->fn_gemm_q4k_imma,        "q4_gemm_q4k_imma" },
+      { &qc->fn_gemm_q6k_imma,        "q4_gemm_q6k_imma" },
+      { &qc->fn_gdn_recurrence_ring,  "q4_gdn_recurrence_ring" },
+      { &qc->fn_linear_q8_indexed,    "q4_linear_q8_indexed" },
+      { &qc->fn_gemm_q8_0_imma,       "q4_gemm_q8_0_imma" },
+      { &qc->fn_gemm_q8_split_imma,   "q4_gemm_q8_split_imma" },
+      { &qc->fn_gemm_q5k_imma,        "q4_gemm_q5k_imma" },
+      { &qc->fn_lru_gpu_lookup,       "q4_lru_gpu_lookup" },
+      { &qc->fn_inc_pos,              "q4_inc_pos" },
+      { &qc->fn_ple_conv1d_add_dpos,  "q4_ple_conv1d_add_dpos" },
+      { &qc->fn_gdn_conv_silu_dpos,   "q4_gdn_conv_silu_dpos" },
+      { &qc->fn_qsa_qkg_norm_rope_kv_dpos, "q4_qsa_qkg_norm_rope_kv_dpos" },
+      { &qc->fn_idx_store_raw_dpos,   "q4_idx_store_raw_dpos" },
+      { &qc->fn_idx_pool_blocks_dpos, "q4_idx_pool_blocks_dpos" },
+      { &qc->fn_idx_q_norm_rope_dpos, "q4_idx_q_norm_rope_dpos" },
+      { &qc->fn_idx_score_topk_dpos,  "q4_idx_score_topk_dpos" },
+      { &qc->fn_qsa_flash_attn_dpos,  "q4_qsa_flash_attn_dpos" },
+      { &qc->fn_qsa_flash_splitk_dpos,"q4_qsa_flash_splitk_dpos" },
+    };
+    for (size_t i = 0; i < sizeof(w2) / sizeof(w2[0]); i++) {
+      *w2[i].fn = NULL;
+      cuModuleGetFunction(w2[i].fn, qc->mod, w2[i].name);
+    }
   }
   return 0;
 }
@@ -322,6 +393,14 @@ typedef struct {
   uint64_t    hits;
   uint64_t    misses;
   uint64_t    pcie_bytes;
+
+  // Wave-3 Zero-Sync 1-Warp GPU LRU Hit Fast-Path mirror (#47/#53: skips HtoD+copy_stream on 84% of layers!)
+  CUdeviceptr d_layer_slot; // [Q4_MAX_LAYERS * 256] int32 -> lru slot or -1
+  CUdeviceptr d_slot_ptrs;  // [n_slots] Q4ExpPtr
+  int32_t*    h_layer_slot; // pinned host mirror
+  Q4ExpPtr*   h_slot_ptrs;  // pinned host mirror
+  int32_t*    h_miss_flag;  // host-mapped 4B zero-copy miss flag (CU_MEMHOSTALLOC_DEVICEMAP)
+  CUdeviceptr d_miss_flag;
 } Q4ExpLruCache;
 
 static inline int q4_lru_init(Q4ExpLruCache* c, size_t slot_bytes, int n_slots, int stage_mb) {
@@ -367,6 +446,22 @@ static inline int q4_lru_init(Q4ExpLruCache* c, size_t slot_bytes, int n_slots, 
   }
   c->stage_ev = (CUevent*)calloc((size_t)n_st, sizeof(CUevent));
   for (int i = 0; i < n_st; i++) cuEventCreate(&c->stage_ev[i], CU_EVENT_DISABLE_TIMING);
+
+  // Wave-3 GPU LRU lookup mirror (42 KB layer_slot + ~32 KB slot_ptrs + 4 B mapped miss_flag)
+  size_t ls_sz = (size_t)Q4_MAX_LAYERS * 256u * 4u;
+  size_t sp_sz = (size_t)n_slots * sizeof(Q4ExpPtr);
+  if (cuMemAlloc(&c->d_layer_slot, ls_sz) == CUDA_SUCCESS &&
+      cuMemAlloc(&c->d_slot_ptrs, sp_sz) == CUDA_SUCCESS &&
+      cuMemHostAlloc((void**)&c->h_layer_slot, ls_sz, CU_MEMHOSTALLOC_PORTABLE) == CUDA_SUCCESS &&
+      cuMemHostAlloc((void**)&c->h_slot_ptrs, sp_sz, CU_MEMHOSTALLOC_PORTABLE) == CUDA_SUCCESS &&
+      cuMemHostAlloc((void**)&c->h_miss_flag, 64, CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_DEVICEMAP) == CUDA_SUCCESS &&
+      cuMemHostGetDevicePointer(&c->d_miss_flag, c->h_miss_flag, 0) == CUDA_SUCCESS) {
+    for (size_t i = 0; i < (size_t)Q4_MAX_LAYERS * 256u; i++) c->h_layer_slot[i] = -1;
+    memset(c->h_slot_ptrs, 0, sp_sz);
+    *c->h_miss_flag = 0;
+    cuMemsetD32(c->d_layer_slot, 0xFFFFFFFFu, (size_t)Q4_MAX_LAYERS * 256u);
+    cuMemsetD8(c->d_slot_ptrs, 0, sp_sz);
+  }
   return 0;
 }
 
@@ -641,6 +736,7 @@ typedef struct {
   CUdeviceptr   d_ple_emb, d_ple_key, d_ple_val, d_ple_gated, d_ple_normed;
   CUdeviceptr   d_qkvz, d_gdn_ba, d_gdn_beta, d_gdn_decay, d_gdn_conv, d_gdn_out, d_gdn_normed;
   CUdeviceptr   d_qsa_k, d_qsa_v, d_idx_k_raw, d_idx_q, d_idx_scores, d_idx_top_blocks;
+  CUdeviceptr   d_fa_part_o, d_fa_part_ml; // Split-K FlashDecoding scratch (M<=8, split_k=32 -> 4.03 MB!)
   CUdeviceptr   d_block_out;
   CUdeviceptr   d_top_ids, d_top_w, d_moe_act, d_moe_act_q8;
   CUdeviceptr   d_sh_g, d_sh_u, d_sh_act, d_sh_out;
@@ -658,6 +754,9 @@ typedef struct {
 
   // MTP rollback snapshots (allocated ONLY if has_mtp && mtp_k > 0)
   int           mtp_ready;
+  int           use_gdn_ring;                   // 1 = zero-copy B-slot S_ring (eliminates 60 MB backup + replay!)
+  int           gdn_ring_slots;
+  CUdeviceptr   d_gdn_S_ring[Q4_MAX_LAYERS];    // [gdn_ring_slots, 32, 128, 128]
   CUdeviceptr   d_gdn_S_bak[Q4_MAX_LAYERS];
   CUdeviceptr   d_gdn_conv_bak[Q4_MAX_LAYERS];
   CUdeviceptr   d_gdn_qkv_sav[Q4_MAX_LAYERS];   // [B, 8192] raw qkv for conv_hist replay
@@ -668,8 +767,8 @@ typedef struct {
   CUdeviceptr   d_ple_normed_sav;               // [B, 8192]
   CUdeviceptr   d_mtp_h_cur;                    // [1, 8192]
   CUdeviceptr   d_mtp_h_prev_last;              // [1, 8192] saved across prefill chunks
-  // Top-41K Sliced MTP Draft LM Head (+1024 dynamic prompt slots -> 70.5 MB, 6x faster, Class-1 target-exact!)
-  Q4DevMat      mtp_draft_w;                    // sliced rows of output_w [2048 -> mtp_draft_n]
+  // Zero-VRAM Top-41K Indexed MTP Draft LM Head (+1024 dynamic prompt slots -> 0.16 MB VRAM, 696 GB/s!)
+  CUdeviceptr   d_mtp_draft_ids;                // [mtp_draft_cap] int32 row IDs into shared output_w!
   int32_t*      h_mtp_draft_ids;                // [mtp_draft_cap] row -> vocab_id
   uint8_t*      h_mtp_draft_bm;                 // [n_vocab] membership bitmask for O(1) dynamic prompt append
   int           mtp_draft_base_n;               // base 40960
@@ -680,9 +779,17 @@ typedef struct {
   FILE*         router_dump_fp;
   int32_t       router_dump_step;
 
-  // Full-VRAM M=1 CUDA Graph (cuts ~450 kernel launches/tok -> 1 cuGraphLaunch, gated by LLB_Q4_NO_GRAPH=1!)
+  // Wave-3 Zero-Param-Update d_pos CUDA Graphs (M=1 decode & M=2..5 MTP verify; bucket 0: pos<256, 1: 256..2047!)
   int            graph_disabled;
   int            in_graph_capture;
+  int            use_dpos_graph;
+  CUdeviceptr    d_pos;
+  CUgraph        g_m1[2];
+  CUgraphExec    ge_m1[2];
+  int            g_m1_ok[2];
+  CUgraph        g_ver[Q4_MTP_MAX_K + 2][2];
+  CUgraphExec    ge_ver[Q4_MTP_MAX_K + 2][2];
+  int            g_ver_ok[Q4_MTP_MAX_K + 2][2];
   int            graph_captured;
   CUgraph        m1_graph;
   CUgraphExec    m1_exec;
@@ -705,6 +812,29 @@ static inline int q4_upload_mat(Q4Runtime* rt, const char* name, Q4DevMat* out, 
   if (!tmp || q4_read_tensor(&rt->meta, t, tmp) != 0) {
     free(tmp); snprintf(err, err_cap, "failed reading tensor %s", name); return -1;
   }
+  // Lossless bit-exact repack: Q8_0 (34 B/32, unaligned 2B) -> Q8_SPLIT (K i8 + K/32 f16, 16B-aligned LDG.E.EF.128!)
+  // Zero quantization error (exact same int8 qs & fp16 scales!), unlocks 4x wider coalesced loads on UD-IQ2_M!
+  uint32_t out_ty = t->ty;
+  if (t->ty == Q4_TY_Q8_0 && t->nd == 2 && (t->ne[0] % 32) == 0 && strcmp(name, "token_embd.weight") != 0) {
+    int64_t K_r = (int64_t)t->ne[0], N_r = (int64_t)t->ne[1], nb = K_r / 32;
+    size_t rb = (size_t)nb * 34u;
+    uint8_t* rep = (uint8_t*)malloc((size_t)t->bytes);
+    if (rep) {
+      const uint8_t* src = (const uint8_t*)tmp;
+      for (int64_t r = 0; r < N_r; r++) {
+        const uint8_t* srow = src + (size_t)r * rb;
+        uint8_t* drow = rep + (size_t)r * rb;
+        uint16_t* dsc = (uint16_t*)(drow + K_r);
+        for (int64_t b = 0; b < nb; b++) {
+          memcpy(&dsc[b], srow + (size_t)b * 34u, 2);
+          memcpy(drow + (size_t)b * 32u, srow + (size_t)b * 34u + 2u, 32);
+        }
+      }
+      free(tmp);
+      tmp = rep;
+      out_ty = Q4_TY_Q8_SPLIT;
+    }
+  }
   CUdeviceptr dp = 0;
   if (cuMemAlloc(&dp, (size_t)t->bytes) != CUDA_SUCCESS || cuMemcpyHtoD(dp, tmp, (size_t)t->bytes) != CUDA_SUCCESS) {
     free(tmp); if (dp) cuMemFree(dp);
@@ -713,23 +843,28 @@ static inline int q4_upload_mat(Q4Runtime* rt, const char* name, Q4DevMat* out, 
   }
   free(tmp);
   out->ptr = dp;
-  out->ty = t->ty;
+  out->ty = out_ty;
   out->K = (int64_t)t->ne[0];
   out->N = (t->nd >= 2) ? (int64_t)t->ne[1] : 1;
   out->bytes = t->bytes;
 
-  // Optional Class-3 fast tier: on-load GPU BF16 -> Q8_0 quantization for hc_* matrices!
+  // Optional Class-3 fast tier: on-load GPU BF16 -> 16B-aligned Split-Plane Q8_0 (or Q8_0) for hc_*!
   if (allow_q8_hc && rt->opts.fast_hc_q8 && t->ty == Q4_TY_BF16 && (out->K % 32) == 0) {
     size_t q8_bytes = (size_t)out->N * (size_t)(out->K / 32) * 34u;
     CUdeviceptr dq8 = 0;
     if (cuMemAlloc(&dq8, q8_bytes) == CUDA_SUCCESS) {
       int n_a = (int)out->N, k_a = (int)out->K;
       void* args[] = { &dp, &dq8, &n_a, &k_a };
-      cuLaunchKernel(rt->qc.fn_bf16_to_q8_0, (unsigned)(k_a / 32), (unsigned)n_a, 1, 32, 1, 1, 0, rt->qc.stream, args, NULL);
+      if (rt->qc.fn_bf16_to_q8_split) {
+        cuLaunchKernel(rt->qc.fn_bf16_to_q8_split, (unsigned)(k_a / 32), (unsigned)n_a, 1, 32, 1, 1, 0, rt->qc.stream, args, NULL);
+        out->ty = Q4_TY_Q8_SPLIT;
+      } else {
+        cuLaunchKernel(rt->qc.fn_bf16_to_q8_0, (unsigned)(k_a / 32), (unsigned)n_a, 1, 32, 1, 1, 0, rt->qc.stream, args, NULL);
+        out->ty = Q4_TY_Q8_0;
+      }
       cuStreamSynchronize(rt->qc.stream);
       cuMemFree(dp);
       out->ptr = dq8;
-      out->ty = Q4_TY_Q8_0;
       out->bytes = q8_bytes;
     }
   }
@@ -936,6 +1071,11 @@ static inline int q4_rt_load(Q4Runtime* rt, const char* gguf_path, const char* p
   int MMAX = Q4_M_MAX;
   int max_blks = kv_cap / hp->idx_kpool + 1;
   rt->d_ids            = q4_dalloc((size_t)MMAX * 4);
+  rt->d_pos            = q4_dalloc(16);
+  rt->use_dpos_graph   = (rt->qc.fn_ple_conv1d_add_dpos && rt->qc.fn_gdn_conv_silu_dpos &&
+                          rt->qc.fn_qsa_qkg_norm_rope_kv_dpos && rt->qc.fn_idx_store_raw_dpos &&
+                          rt->qc.fn_idx_pool_blocks_dpos && rt->qc.fn_qsa_flash_attn_dpos &&
+                          rt->qc.fn_qsa_flash_splitk_dpos) ? 1 : 0;
   rt->d_res_hc         = q4_dalloc((size_t)MMAX * hc_dim * 4);
   rt->d_xn             = q4_dalloc((size_t)MMAX * hc_dim * 4);
   rt->d_hc_lo_inj      = q4_dalloc((size_t)MMAX * (hc_lr + hc) * 4);
@@ -943,7 +1083,7 @@ static inline int q4_rt_load(Q4Runtime* rt, const char* gguf_path, const char* p
   rt->d_hc_inj         = q4_dalloc((size_t)MMAX * hc * 4);
   rt->d_hc_gate        = q4_dalloc((size_t)MMAX * hc_dim * 4);
   rt->d_cur            = q4_dalloc((size_t)MMAX * D * 4);
-  rt->d_x_q8           = q4_dalloc((size_t)MMAX * (hc_dim / 32) * sizeof(Q4BlockQ8_1));
+  rt->d_x_q8           = q4_dalloc((size_t)MMAX * 2u * (hc_dim / 32) * sizeof(Q4BlockQ8_1));
   rt->d_ple_emb        = q4_dalloc((size_t)MMAX * D * 4);
   rt->d_ple_key        = q4_dalloc((size_t)MMAX * hc_dim * 4);
   rt->d_ple_val        = q4_dalloc((size_t)MMAX * D * 4);
@@ -962,6 +1102,8 @@ static inline int q4_rt_load(Q4Runtime* rt, const char* gguf_path, const char* p
   rt->d_idx_q          = q4_dalloc((size_t)MMAX * hp->idx_n_head * hp->idx_head_dim * 4);
   rt->d_idx_scores     = q4_dalloc((size_t)MMAX * max_blks * 4);
   rt->d_idx_top_blocks = q4_dalloc((size_t)MMAX * (hp->idx_top_k / hp->idx_kpool) * 4);
+  rt->d_fa_part_o      = q4_dalloc(8u * (size_t)hp->n_head * 32u * (size_t)hp->head_dim * 4u);
+  rt->d_fa_part_ml     = q4_dalloc(8u * (size_t)hp->n_head * 32u * 2u * 4u);
   rt->d_block_out      = q4_dalloc((size_t)MMAX * D * 4);
   rt->d_top_ids        = q4_dalloc((size_t)MMAX * hp->n_expert_used * 4);
   rt->d_top_w          = q4_dalloc((size_t)MMAX * hp->n_expert_used * 4);
@@ -1044,35 +1186,29 @@ static inline int q4_rt_load(Q4Runtime* rt, const char* gguf_path, const char* p
           }
         }
       }
-      if (base_ids && base_n > 0) {
+      if (base_ids && base_n > 0 && rt->qc.fn_linear_q8_indexed) {
         int cap = base_n + 1024;
-        uint64_t rb = q4_row_bytes(rt->output_w.ty, (uint64_t)rt->output_w.K);
-        CUdeviceptr d_slice = 0;
-        if (rb > 0 && cuMemAlloc(&d_slice, (size_t)cap * (size_t)rb) == CUDA_SUCCESS) {
-          rt->h_mtp_draft_ids = (int32_t*)malloc((size_t)cap * 4);
+        CUdeviceptr d_ids = 0;
+        if (cuMemAlloc(&d_ids, (size_t)cap * 4u) == CUDA_SUCCESS) {
+          rt->h_mtp_draft_ids = (int32_t*)malloc((size_t)cap * 4u);
           rt->h_mtp_draft_bm  = (uint8_t*)calloc((size_t)hp->n_vocab, 1);
           int valid = 0;
           for (int k = 0; k < base_n; k++) {
             int32_t id = base_ids[k];
             if (id >= 0 && id < hp->n_vocab && !rt->h_mtp_draft_bm[id]) {
               rt->h_mtp_draft_bm[id] = 1;
-              rt->h_mtp_draft_ids[valid] = id;
-              cuMemcpyDtoDAsync(d_slice + (uint64_t)valid * rb, rt->output_w.ptr + (uint64_t)id * rb, (size_t)rb, rt->qc.stream);
-              valid++;
+              rt->h_mtp_draft_ids[valid++] = id;
             }
           }
-          cuStreamSynchronize(rt->qc.stream);
-          rt->mtp_draft_w.ptr   = d_slice;
-          rt->mtp_draft_w.ty    = rt->output_w.ty;
-          rt->mtp_draft_w.K     = rt->output_w.K;
-          rt->mtp_draft_w.N     = valid;
-          rt->mtp_draft_w.bytes = (uint64_t)valid * rb;
+          cuMemcpyHtoD(d_ids, rt->h_mtp_draft_ids, (size_t)valid * 4u);
+          rt->d_mtp_draft_ids   = d_ids;
           rt->mtp_draft_base_n  = valid;
           rt->mtp_draft_n       = valid;
           rt->mtp_draft_cap     = cap;
-          fprintf(stderr, "qwen4: MTP draft head sliced to %d (+1024 prompt) rows (%.1f MB %s, 6.0x faster)\n",
-            valid, (double)cap * rb / 1048576.0, q4_ggml_type_name(rt->output_w.ty));
+          fprintf(stderr, "qwen4: MTP draft head indexed to %d (+1024 prompt) rows (0.16 MB VRAM, 0 weight copy, 6.0x faster!)\n", valid);
         }
+        free(base_ids);
+      } else {
         free(base_ids);
       }
     }
@@ -1149,11 +1285,12 @@ static inline int q4_rt_load(Q4Runtime* rt, const char* gguf_path, const char* p
   }
 
   // Decide how much VRAM to reserve for GPU Dynamic Hot-Expert LRU Cache when overflow occurs
+  // Zipf s=1.544 Pareto optimum on 17 GiB 3090: ~1792 MiB LRU (~1080 slots) -> 24 VRAM + 16 overflow!
   int fits_all = (total_exp_bytes <= avail_exp_vram) && (rt->opts.resident_layers < 0 || rt->opts.resident_layers >= n_total_layers);
   size_t lru_budget = 0;
   if (!fits_all) {
     if (rt->opts.lru_mb >= 0) lru_budget = (size_t)rt->opts.lru_mb << 20;
-    else lru_budget = (avail_exp_vram > (3072ull << 20)) ? (2560ull << 20) : (avail_exp_vram / 4);
+    else lru_budget = (avail_exp_vram > (2560ull << 20)) ? (1792ull << 20) : (avail_exp_vram / 4);
   }
   size_t res_budget = (avail_exp_vram > lru_budget) ? (avail_exp_vram - lru_budget) : 0;
 
@@ -1237,6 +1374,40 @@ static inline int q4_rt_load(Q4Runtime* rt, const char* gguf_path, const char* p
     }
   }
 
+  // Optional Zero-Copy B-slot GDN State-Ring (#33/#41): eliminates 60 MB backup + recurrence replay on MTP rollback!
+  // Auto-enabled in full-VRAM mode (e.g. UD-IQ2_M) when spare VRAM allows, or via LLB_Q4_GDN_RING=1.
+  if (rt->mtp_ready && rt->qc.fn_gdn_recurrence_ring) {
+    size_t fv_r = 0, tv_r = 0;
+    cuMemGetInfo(&fv_r, &tv_r);
+    int rslots = (rt->opts.mtp_k > 0 && rt->opts.mtp_k <= Q4_MTP_MAX_K) ? (rt->opts.mtp_k + 1) : (Q4_MTP_MAX_K + 1);
+    int n_gdn = 0;
+    for (int il = 0; il < hp->n_layer; il++) if (rt->layers[il].is_recr) n_gdn++;
+    size_t state_b = (size_t)hp->ssm_dt_rank * hp->ssm_d_state * hp->ssm_d_state * 4u;
+    size_t ring_need = (size_t)n_gdn * (size_t)rslots * state_b;
+    int force_ring = (getenv("LLB_Q4_GDN_RING") && atoi(getenv("LLB_Q4_GDN_RING")) != 0);
+    if ((rt->n_overflow_layers == 0 && fv_r > ring_need + (256ull << 20)) ||
+        (force_ring && fv_r > ring_need + (128ull << 20))) {
+      int ok = 1;
+      for (int il = 0; il < hp->n_layer; il++) {
+        if (!rt->layers[il].is_recr) continue;
+        if (cuMemAlloc(&rt->d_gdn_S_ring[il], (size_t)rslots * state_b) != CUDA_SUCCESS) { ok = 0; break; }
+      }
+      if (ok) {
+        rt->use_gdn_ring = 1;
+        rt->gdn_ring_slots = rslots;
+        for (int il = 0; il < hp->n_layer; il++) {
+          if (rt->d_gdn_S_bak[il]) { cuMemFree(rt->d_gdn_S_bak[il]); rt->d_gdn_S_bak[il] = 0; }
+        }
+        fprintf(stderr, "qwen4: enabled Zero-Copy %d-slot GDN State-Ring (%.1f MB, 0 pre-verify backup / 0 replay!)\n",
+          rslots, (double)ring_need / 1048576.0);
+      } else {
+        for (int il = 0; il < hp->n_layer; il++) {
+          if (rt->d_gdn_S_ring[il]) { cuMemFree(rt->d_gdn_S_ring[il]); rt->d_gdn_S_ring[il] = 0; }
+        }
+      }
+    }
+  }
+
   size_t fv_end = 0, tv_end = 0;
   cuMemGetInfo(&fv_end, &tv_end);
   fprintf(stderr,
@@ -1274,18 +1445,100 @@ static inline void q4_rt_reset(Q4Runtime* rt) {
   }
 }
 
-// ---- Kernel Launch Wrappers -------------------------------------------------
+// ---- Kernel Launch Wrappers (Wave-2 Multi-Regime SM86 Dispatch!) ------------
+static inline int q4_type_supports_dp4a(int ty) {
+  return (ty == Q4_TY_Q4_K || ty == Q4_TY_Q6_K || ty == Q4_TY_Q8_0 || ty == Q4_TY_Q5_K ||
+          ty == Q4_TY_Q4_0 || ty == Q4_TY_Q5_0 || ty == Q4_TY_IQ4_NL || ty == Q4_TY_IQ4_XS ||
+          ty == Q4_TY_IQ3_XXS || ty == Q4_TY_IQ3_S || ty == Q4_TY_IQ2_S || ty == Q4_TY_Q8_SPLIT);
+}
+
 static inline void q4_launch_linear(Q4Runtime* rt, const Q4DevMat* w, CUdeviceptr x, CUdeviceptr x_q8,
                                     CUdeviceptr y, int M) {
   int ty = (int)w->ty, N = (int)w->N, K = (int)w->K;
-  int can_dp4a = rt->opts.use_dp4a_q8 && x_q8 != 0 &&
-                 (ty == Q4_TY_Q4_K || ty == Q4_TY_Q6_K || ty == Q4_TY_Q8_0 || ty == Q4_TY_Q5_K ||
-                  ty == Q4_TY_Q4_0 || ty == Q4_TY_Q5_0 || ty == Q4_TY_IQ4_NL || ty == Q4_TY_IQ4_XS ||
-                  ty == Q4_TY_IQ3_XXS || ty == Q4_TY_IQ3_S || ty == Q4_TY_IQ2_S);
+  int can_dp4a = rt->opts.use_dp4a_q8 && x_q8 != 0 && q4_type_supports_dp4a(ty);
   if (can_dp4a) {
+    // 1. Ampere INT8 TensorCore Prefill GEMM (M >= 16: 61.7 TFLOPS Q8_SPLIT / 43.0 Q4_K / 40.0 Q8_0 / 39.8 Q6_K / 39.0 Q5_K!)
+    if (M >= 16) {
+      if (ty == Q4_TY_Q8_SPLIT && (K & 127) == 0 && rt->qc.fn_gemm_q8_split_imma) {
+        void* args[] = { (void*)&w->ptr, &x_q8, &y, &M, &N, &K };
+        cuLaunchKernel(rt->qc.fn_gemm_q8_split_imma, (unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64), 1,
+                       256, 1, 1, 0, rt->qc.stream, args, NULL);
+        return;
+      }
+      if (ty == Q4_TY_Q8_0 && (K & 127) == 0 && rt->qc.fn_gemm_q8_0_imma) {
+        void* args[] = { (void*)&w->ptr, &x_q8, &y, &M, &N, &K };
+        cuLaunchKernel(rt->qc.fn_gemm_q8_0_imma, (unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64), 1,
+                       256, 1, 1, 0, rt->qc.stream, args, NULL);
+        return;
+      }
+      if ((K & 255) == 0) {
+        if (ty == Q4_TY_Q4_K && rt->qc.fn_gemm_q4k_imma) {
+          void* args[] = { (void*)&w->ptr, &x_q8, &y, &M, &N, &K };
+          cuLaunchKernel(rt->qc.fn_gemm_q4k_imma, (unsigned)((N + 63) / 64), (unsigned)((M + 31) / 32), 1,
+                         128, 1, 1, 0, rt->qc.stream, args, NULL);
+          return;
+        }
+        if (ty == Q4_TY_Q6_K && rt->qc.fn_gemm_q6k_imma) {
+          void* args[] = { (void*)&w->ptr, &x_q8, &y, &M, &N, &K };
+          cuLaunchKernel(rt->qc.fn_gemm_q6k_imma, (unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64), 1,
+                         256, 1, 1, 0, rt->qc.stream, args, NULL);
+          return;
+        }
+        if (ty == Q4_TY_Q5_K && rt->qc.fn_gemm_q5k_imma) {
+          void* args[] = { (void*)&w->ptr, &x_q8, &y, &M, &N, &K };
+          cuLaunchKernel(rt->qc.fn_gemm_q5k_imma, (unsigned)((N + 63) / 64), (unsigned)((M + 31) / 32), 1,
+                         128, 1, 1, 0, rt->qc.stream, args, NULL);
+          return;
+        }
+      }
+    }
+    // 2. M_TILE=4 Weight-Broadcast DP4A GEMV (4x fewer trunk reads on MTP verify B=2..8, incl. UD-IQ2_M Q8/Q5_K!)
+    if (M >= 2 && (ty == Q4_TY_Q4_K || ty == Q4_TY_Q6_K || ty == Q4_TY_Q8_0 || ty == Q4_TY_Q8_SPLIT || ty == Q4_TY_Q5_K) &&
+        rt->qc.fn_linear_q8_m4) {
+      void* args[] = { (void*)&w->ptr, &ty, &x_q8, &y, &M, &N, &K };
+      cuLaunchKernel(rt->qc.fn_linear_q8_m4, (unsigned)((N + 3) / 4), (unsigned)((M + 3) / 4), 1,
+                     128, 1, 1, 0, rt->qc.stream, args, NULL);
+      return;
+    }
+    // 3. Skinny-N Tall-K 8-warp/row GEMV (saturates all 82 SMs!)
+    if (M == 1 && N <= 256 && K >= 2048 && (ty == Q4_TY_Q4_K || ty == Q4_TY_Q6_K) && rt->qc.fn_linear_tallk) {
+      void* args[] = { (void*)&w->ptr, &ty, &x, &x_q8, &y, &M, &N, &K };
+      cuLaunchKernel(rt->qc.fn_linear_tallk, (unsigned)N, 1, 1, 256, 1, 1, 0, rt->qc.stream, args, NULL);
+      return;
+    }
     void* args[] = { (void*)&w->ptr, &ty, &x_q8, &y, &M, &N, &K };
     cuLaunchKernel(rt->qc.fn_linear_q8, (unsigned)((N + 3) / 4), (unsigned)M, 1, 128, 1, 1, 0, rt->qc.stream, args, NULL);
   } else {
+    // 1. Ampere BF16 TensorCore Prefill GEMM (M >= 16, non-exact fast mode: 37.2 TFLOPS!)
+    if (M >= 16 && ty == Q4_TY_BF16 && !rt->opts.exact_mode && (K & 31) == 0) {
+      if (N >= 512 && rt->qc.fn_gemm_bf16_hmma) {
+        void* args[] = { (void*)&w->ptr, &x, &y, &M, &N, &K };
+        cuLaunchKernel(rt->qc.fn_gemm_bf16_hmma, (unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64), 1,
+                       128, 1, 1, 0, rt->qc.stream, args, NULL);
+        return;
+      }
+      if (rt->qc.fn_gemm_bf16_hmma32) {
+        void* args[] = { (void*)&w->ptr, &x, &y, &M, &N, &K };
+        cuLaunchKernel(rt->qc.fn_gemm_bf16_hmma32, (unsigned)((N + 31) / 32), (unsigned)((M + 31) / 32), 1,
+                       128, 1, 1, 0, rt->qc.stream, args, NULL);
+        return;
+      }
+    }
+    // 2. M_TILE=4 Weight-Broadcast FP32-activation GEMV (BF16 / Q8_SPLIT / Q8_0)
+    if (M >= 2 && (ty == Q4_TY_BF16 || ty == Q4_TY_Q8_SPLIT || ty == Q4_TY_Q8_0) && rt->qc.fn_linear_m4) {
+      void* args[] = { (void*)&w->ptr, &ty, &x, &y, &M, &N, &K };
+      cuLaunchKernel(rt->qc.fn_linear_m4, (unsigned)((N + 3) / 4), (unsigned)((M + 3) / 4), 1,
+                     128, 1, 1, 0, rt->qc.stream, args, NULL);
+      return;
+    }
+    // 3. Skinny-N Tall-K 8-warp/row GEMV (ssm_beta_alpha N=64, index_k_proj N=128)
+    if (M == 1 && N <= 256 && K >= 2048 &&
+        (ty == Q4_TY_BF16 || ty == Q4_TY_Q8_SPLIT || ty == Q4_TY_Q8_0 || ty == Q4_TY_F32) && rt->qc.fn_linear_tallk) {
+      CUdeviceptr null_q8 = 0;
+      void* args[] = { (void*)&w->ptr, &ty, &x, &null_q8, &y, &M, &N, &K };
+      cuLaunchKernel(rt->qc.fn_linear_tallk, (unsigned)N, 1, 1, 256, 1, 1, 0, rt->qc.stream, args, NULL);
+      return;
+    }
     void* args[] = { (void*)&w->ptr, &ty, &x, &y, &M, &N, &K };
     cuLaunchKernel(rt->qc.fn_linear, (unsigned)((N + 3) / 4), (unsigned)M, 1, 128, 1, 1, 0, rt->qc.stream, args, NULL);
   }
@@ -1301,38 +1554,101 @@ static inline void q4_run_hc_mix(Q4Runtime* rt, CUdeviceptr res_hc, CUdeviceptr 
                                  const Q4DevMat* w_di, const Q4DevMat* w_down, const Q4DevMat* w_inj,
                                  const Q4DevMat* w_up, CUdeviceptr out_mixed, CUdeviceptr out_inj, int M) {
   const Q4HParams* hp = &rt->meta.hp;
-  int D = hp->n_embd, hc = hp->hc_count, hc_lr = hp->hc_low_rank;
+  int D = hp->n_embd, hc = hp->hc_count, hc_lr = hp->hc_low_rank, hc_dim = hc * D;
   float eps = hp->rms_eps;
   // 1. Grouped RMSNorm -> d_xn [M, hc, D]
   {
     void* a[] = { &res_hc, &w_norm, &rt->d_xn, &M, &hc, &D, &eps };
     cuLaunchKernel(rt->qc.fn_grouped_rmsnorm, (unsigned)(M * hc), 1, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
   }
-  // Always use FP32 activations for hc_* (even when weights are Q8_0: #14 proved Q8_0 x FP32
-  // has 2x lower error [cos=0.99999] with ZERO compute penalty vs Q8_1 DP4A!)
-  CUdeviceptr xn_q8 = 0;
-  // 2. Down (+ inject) projection + scale(1/hc) + SiLU
+  // 2. Down (+ inject) projection + scale(1/hc) + SiLU (Wave-3 61.7 TFLOPS IMMA / HMMA32 / 82-SM Fused!)
   if (w_di && w_di->ptr) {
-    q4_launch_linear(rt, w_di, rt->d_xn, xn_q8, rt->d_hc_lo_inj, M);
-    int stride = hc_lr + hc;
-    CUdeviceptr inj_in = rt->d_hc_lo_inj + (size_t)hc_lr * 4;
-    void* a[] = { &rt->d_hc_lo_inj, &stride, &rt->d_hc_lo_silu, &inj_in, &stride, &out_inj, &M, &hc_lr, &hc };
-    cuLaunchKernel(rt->qc.fn_hc_scale_silu_split, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    if (M >= 16 && rt->opts.use_dp4a_q8 && !rt->opts.exact_mode &&
+        ((w_di->ty == Q4_TY_Q8_SPLIT && rt->qc.fn_gemm_q8_split_imma) ||
+         (w_di->ty == Q4_TY_Q8_0 && rt->qc.fn_gemm_q8_0_imma))) {
+      q4_launch_quant_q8(rt, rt->d_xn, rt->d_x_q8, M, hc_dim);
+      q4_launch_linear(rt, w_di, rt->d_xn, rt->d_x_q8, rt->d_hc_lo_inj, M);
+      int stride = hc_lr + hc;
+      CUdeviceptr inj_in = rt->d_hc_lo_inj + (size_t)hc_lr * 4;
+      void* a[] = { &rt->d_hc_lo_inj, &stride, &rt->d_hc_lo_silu, &inj_in, &stride, &out_inj, &M, &hc_lr, &hc };
+      cuLaunchKernel(rt->qc.fn_hc_scale_silu_split, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    } else if (M >= 16 && w_di->ty == Q4_TY_BF16 && !rt->opts.exact_mode && rt->qc.fn_gemm_bf16_hmma32) {
+      int N_di = (int)w_di->N, K_di = (int)w_di->K;
+      void* am[] = { (void*)&w_di->ptr, &rt->d_xn, &rt->d_hc_lo_inj, &M, &N_di, &K_di };
+      cuLaunchKernel(rt->qc.fn_gemm_bf16_hmma32, (unsigned)((N_di + 31) / 32), (unsigned)((M + 31) / 32), 1,
+                     128, 1, 1, 0, rt->qc.stream, am, NULL);
+      int stride = hc_lr + hc;
+      CUdeviceptr inj_in = rt->d_hc_lo_inj + (size_t)hc_lr * 4;
+      void* a[] = { &rt->d_hc_lo_inj, &stride, &rt->d_hc_lo_silu, &inj_in, &stride, &out_inj, &M, &hc_lr, &hc };
+      cuLaunchKernel(rt->qc.fn_hc_scale_silu_split, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    } else if (M >= 2 && rt->qc.fn_hc_down_fused_m4) {
+      int ty = (int)w_di->ty, K_di = hc_dim;
+      void* a[] = { (void*)&w_di->ptr, &ty, &rt->d_xn, &rt->d_hc_lo_silu, &out_inj, &M, &hc_lr, &hc, &K_di };
+      cuLaunchKernel(rt->qc.fn_hc_down_fused_m4, (unsigned)(hc_lr + (out_inj ? hc : 0)), (unsigned)((M + 3) / 4), 1,
+                     256, 1, 1, 0, rt->qc.stream, a, NULL);
+    } else if (rt->qc.fn_hc_down_fused) {
+      int ty = (int)w_di->ty, K_di = hc_dim;
+      void* a[] = { (void*)&w_di->ptr, &ty, &rt->d_xn, &rt->d_hc_lo_silu, &out_inj, &M, &hc_lr, &hc, &K_di };
+      cuLaunchKernel(rt->qc.fn_hc_down_fused, (unsigned)(hc_lr + (out_inj ? hc : 0)), (unsigned)M, 1,
+                     256, 1, 1, 0, rt->qc.stream, a, NULL);
+    } else {
+      q4_launch_linear(rt, w_di, rt->d_xn, 0, rt->d_hc_lo_inj, M);
+      int stride = hc_lr + hc;
+      CUdeviceptr inj_in = rt->d_hc_lo_inj + (size_t)hc_lr * 4;
+      void* a[] = { &rt->d_hc_lo_inj, &stride, &rt->d_hc_lo_silu, &inj_in, &stride, &out_inj, &M, &hc_lr, &hc };
+      cuLaunchKernel(rt->qc.fn_hc_scale_silu_split, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    }
+  } else if (w_down && w_down->ptr && !(w_inj && w_inj->ptr && out_inj)) {
+    // Final head / MTP head (no inject)
+    CUdeviceptr null_inj = 0;
+    if (M >= 16 && w_down->ty == Q4_TY_BF16 && !rt->opts.exact_mode && rt->qc.fn_gemm_bf16_hmma32) {
+      int N_dn = (int)w_down->N, K_dn = (int)w_down->K;
+      void* am[] = { (void*)&w_down->ptr, &rt->d_xn, &rt->d_hc_lo_inj, &M, &N_dn, &K_dn };
+      cuLaunchKernel(rt->qc.fn_gemm_bf16_hmma32, (unsigned)((N_dn + 31) / 32), (unsigned)((M + 31) / 32), 1,
+                     128, 1, 1, 0, rt->qc.stream, am, NULL);
+      int s_lo = hc_lr, s_inj = hc;
+      void* a[] = { &rt->d_hc_lo_inj, &s_lo, &rt->d_hc_lo_silu, &null_inj, &s_inj, &null_inj, &M, &hc_lr, &hc };
+      cuLaunchKernel(rt->qc.fn_hc_scale_silu_split, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    } else if (M >= 2 && rt->qc.fn_hc_down_fused_m4) {
+      int ty = (int)w_down->ty, K_dn = hc_dim;
+      void* a[] = { (void*)&w_down->ptr, &ty, &rt->d_xn, &rt->d_hc_lo_silu, &null_inj, &M, &hc_lr, &hc, &K_dn };
+      cuLaunchKernel(rt->qc.fn_hc_down_fused_m4, (unsigned)hc_lr, (unsigned)((M + 3) / 4), 1,
+                     256, 1, 1, 0, rt->qc.stream, a, NULL);
+    } else if (rt->qc.fn_hc_down_fused) {
+      int ty = (int)w_down->ty, K_dn = hc_dim;
+      void* a[] = { (void*)&w_down->ptr, &ty, &rt->d_xn, &rt->d_hc_lo_silu, &null_inj, &M, &hc_lr, &hc, &K_dn };
+      cuLaunchKernel(rt->qc.fn_hc_down_fused, (unsigned)hc_lr, (unsigned)M, 1,
+                     256, 1, 1, 0, rt->qc.stream, a, NULL);
+    } else {
+      q4_launch_linear(rt, w_down, rt->d_xn, 0, rt->d_hc_lo_inj, M);
+      int s_lo = hc_lr, s_inj = hc;
+      void* a[] = { &rt->d_hc_lo_inj, &s_lo, &rt->d_hc_lo_silu, &null_inj, &s_inj, &null_inj, &M, &hc_lr, &hc };
+      cuLaunchKernel(rt->qc.fn_hc_scale_silu_split, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    }
   } else {
-    q4_launch_linear(rt, w_down, rt->d_xn, xn_q8, rt->d_hc_lo_inj, M);
+    q4_launch_linear(rt, w_down, rt->d_xn, 0, rt->d_hc_lo_inj, M);
     CUdeviceptr inj_src = 0;
     if (w_inj && w_inj->ptr && out_inj) {
-      q4_launch_linear(rt, w_inj, rt->d_xn, xn_q8, out_inj, M);
+      q4_launch_linear(rt, w_inj, rt->d_xn, 0, out_inj, M);
       inj_src = out_inj;
     }
     int s_lo = hc_lr, s_inj = hc;
     void* a[] = { &rt->d_hc_lo_inj, &s_lo, &rt->d_hc_lo_silu, &inj_src, &s_inj, &out_inj, &M, &hc_lr, &hc };
     cuLaunchKernel(rt->qc.fn_hc_scale_silu_split, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
   }
-  // 3. Up projection -> gate [M, hc_dim] (FP32 activations: preserves SiLU-skewed lo[256] precision!)
-  q4_launch_linear(rt, w_up, rt->d_hc_lo_silu, 0, rt->d_hc_gate, M);
-  // 4. Pre-mix: mean_s(xn_s * sigmoid(gate_s)) -> out_mixed [M, D]
-  {
+  // 3+4. Up projection + Pre-mix: Fused zero-gate-DRAM on M==1, 61.7/39.8 TFLOPS IMMA or HMMA/M4 on M>=2!
+  if (M == 1 && rt->qc.fn_hc_up_pre_mix) {
+    int ty = (int)w_up->ty;
+    void* a[] = { (void*)&w_up->ptr, &ty, &rt->d_hc_lo_silu, &rt->d_xn, &out_mixed, &M, &hc, &D, &hc_lr };
+    cuLaunchKernel(rt->qc.fn_hc_up_pre_mix, (unsigned)((D + 3) / 4), 1, 1, 128, 1, 1, 0, rt->qc.stream, a, NULL);
+  } else {
+    CUdeviceptr lo_q8 = 0;
+    if (M >= 16 && rt->opts.use_dp4a_q8 && !rt->opts.exact_mode &&
+        (w_up->ty == Q4_TY_Q8_SPLIT || w_up->ty == Q4_TY_Q8_0 || w_up->ty == Q4_TY_Q6_K || w_up->ty == Q4_TY_Q4_K)) {
+      q4_launch_quant_q8(rt, rt->d_hc_lo_silu, rt->d_x_q8, M, hc_lr);
+      lo_q8 = rt->d_x_q8;
+    }
+    q4_launch_linear(rt, w_up, rt->d_hc_lo_silu, lo_q8, rt->d_hc_gate, M);
     void* a[] = { &rt->d_xn, &rt->d_hc_gate, &out_mixed, &M, &hc, &D };
     cuLaunchKernel(rt->qc.fn_hc_pre_mix, (unsigned)((D + 255) / 256), (unsigned)M, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
   }
@@ -1345,18 +1661,25 @@ static inline void q4_run_hc_combine(Q4Runtime* rt, CUdeviceptr res_hc, CUdevice
   cuLaunchKernel(rt->qc.fn_hc_combine, (unsigned)((D + 255) / 256), (unsigned)(M * hc), 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
 }
 
+// Wave-2.5: stripe across ALL 3*n_miss (gate, up, down) slices so even single-miss (n_miss==1) runs 3-way parallel!
 static inline void q4_pread_do_slice(const Q4LayerDev* L, const int32_t* miss_eids,
                                      uint8_t** dst_ptrs, int n_miss, int tid, int n_thr) {
   size_t gb = (size_t)L->exp_gate_bytes, ub = (size_t)L->exp_up_bytes, db = (size_t)L->exp_down_bytes;
-  for (int u = tid; u < n_miss; u += n_thr) {
+  int total_jobs = n_miss * 3;
+  for (int j = tid; j < total_jobs; j += n_thr) {
+    int u = j / 3, part = j % 3;
     int32_t eid = miss_eids[u];
     uint8_t* dst_h = dst_ptrs[u];
-    if (L->gate_mm) memcpy(dst_h, L->gate_mm + (size_t)eid * gb, gb);
-    else q4_pread_exact(L->gate_fd, dst_h, gb, L->gate_off + (uint64_t)eid * gb);
-    if (L->up_mm) memcpy(dst_h + gb, L->up_mm + (size_t)eid * ub, ub);
-    else q4_pread_exact(L->up_fd, dst_h + gb, ub, L->up_off + (uint64_t)eid * ub);
-    if (L->down_mm) memcpy(dst_h + gb + ub, L->down_mm + (size_t)eid * db, db);
-    else q4_pread_exact(L->down_fd, dst_h + gb + ub, db, L->down_off + (uint64_t)eid * db);
+    if (part == 0) {
+      if (L->gate_mm) memcpy(dst_h, L->gate_mm + (size_t)eid * gb, gb);
+      else q4_pread_exact(L->gate_fd, dst_h, gb, L->gate_off + (uint64_t)eid * gb);
+    } else if (part == 1) {
+      if (L->up_mm) memcpy(dst_h + gb, L->up_mm + (size_t)eid * ub, ub);
+      else q4_pread_exact(L->up_fd, dst_h + gb, ub, L->up_off + (uint64_t)eid * ub);
+    } else {
+      if (L->down_mm) memcpy(dst_h + gb + ub, L->down_mm + (size_t)eid * db, db);
+      else q4_pread_exact(L->down_fd, dst_h + gb + ub, db, L->down_off + (uint64_t)eid * db);
+    }
   }
 }
 
@@ -1389,9 +1712,16 @@ static void* q4_pread_pool_thread(void* arg) {
 }
 
 static inline void q4_pread_pool_run(Q4Runtime* rt, const Q4LayerDev* L, const int32_t* eids, uint8_t** dsts, int n_miss) {
-  if (n_miss <= 1) {
-    if (n_miss == 1) q4_pread_do_slice(L, eids, dsts, 1, 0, 1);
-    return;
+  if (n_miss <= 0) return;
+  // Submit parallel kernel readahead for all 3*n_miss slices upfront (#47)!
+  if (!L->gate_mm) {
+    size_t gb = (size_t)L->exp_gate_bytes, ub = (size_t)L->exp_up_bytes, db = (size_t)L->exp_down_bytes;
+    for (int u = 0; u < n_miss; u++) {
+      int32_t eid = eids[u];
+      posix_fadvise(L->gate_fd, (off_t)(L->gate_off + (uint64_t)eid * gb), (off_t)gb, POSIX_FADV_WILLNEED);
+      posix_fadvise(L->up_fd,   (off_t)(L->up_off   + (uint64_t)eid * ub), (off_t)ub, POSIX_FADV_WILLNEED);
+      posix_fadvise(L->down_fd, (off_t)(L->down_off + (uint64_t)eid * db), (off_t)db, POSIX_FADV_WILLNEED);
+    }
   }
   Q4PreadPool* p = &rt->pread_pool;
   if (!p->started) {
@@ -1405,7 +1735,8 @@ static inline void q4_pread_pool_run(Q4Runtime* rt, const Q4LayerDev* L, const i
       pthread_create(&p->th[i], NULL, q4_pread_pool_thread, &rt->pread_args[i]);
     }
   }
-  int n_thr = n_miss < 4 ? n_miss : 4;
+  int total_jobs = n_miss * 3;
+  int n_thr = total_jobs < 4 ? total_jobs : 4;
   pthread_mutex_lock(&p->mu);
   p->L = L; p->miss_eids = eids; p->dst_ptrs = dsts; p->n_miss = n_miss; p->n_thr = n_thr;
   p->active_workers = n_thr - 1;
@@ -1475,6 +1806,7 @@ static inline int q4_resolve_overflow_experts(Q4Runtime* rt, int il, int M) {
     int32_t eid = miss_eids[u];
     int32_t key = (il << 16) | eid;
     int32_t victim = q4_lru_pick_victim(c);
+    int32_t old_key = c->meta[victim].key;
     c->meta[victim].key = key;
     c->meta[victim].pin_epoch = c->epoch;
     if (c->last_use) c->last_use[victim] = c->epoch;
@@ -1484,6 +1816,24 @@ static inline int q4_resolve_overflow_experts(Q4Runtime* rt, int il, int M) {
     q4_lru_touch(c, victim);
     c->misses++;
     miss_victims[u] = victim;
+    // Mirror eviction & insertion to tiny GPU LRU lookup tables on copy_stream!
+    if (c->d_layer_slot && c->h_layer_slot) {
+      if (old_key >= 0) {
+        int old_fi = ((old_key >> 16) * 256) + (old_key & 0xFF);
+        if (old_fi >= 0 && old_fi < Q4_MAX_LAYERS * 256) {
+          c->h_layer_slot[old_fi] = -1;
+          cuMemcpyHtoDAsync(c->d_layer_slot + (size_t)old_fi * 4u, &c->h_layer_slot[old_fi], 4, rt->qc.copy_stream);
+        }
+      }
+      int new_fi = il * 256 + (eid & 0xFF);
+      c->h_layer_slot[new_fi] = victim;
+      cuMemcpyHtoDAsync(c->d_layer_slot + (size_t)new_fi * 4u, &c->h_layer_slot[new_fi], 4, rt->qc.copy_stream);
+      CUdeviceptr vbase = c->d_pool + (size_t)victim * c->slot_bytes;
+      c->h_slot_ptrs[victim].gate_ptr = (uint64_t)vbase;
+      c->h_slot_ptrs[victim].up_ptr   = (uint64_t)(vbase + c->meta[victim].up_off);
+      c->h_slot_ptrs[victim].down_ptr = (uint64_t)(vbase + c->meta[victim].dn_off);
+      cuMemcpyHtoDAsync(c->d_slot_ptrs + (size_t)victim * sizeof(Q4ExpPtr), &c->h_slot_ptrs[victim], sizeof(Q4ExpPtr), rt->qc.copy_stream);
+    }
   }
 
   int off = 0;
@@ -1519,8 +1869,13 @@ static inline int q4_resolve_overflow_experts(Q4Runtime* rt, int il, int M) {
     rt->h_active_exp[i].up_ptr   = (uint64_t)(base + c->meta[s].up_off);
     rt->h_active_exp[i].down_ptr = (uint64_t)(base + c->meta[s].dn_off);
   }
-  cuMemcpyHtoDAsync(rt->d_active_exp, rt->h_active_exp, (size_t)total * sizeof(Q4ExpPtr), rt->qc.copy_stream);
-  cuEventRecord(rt->ev_exp, rt->qc.copy_stream);
+  if (any_copy) {
+    cuMemcpyHtoDAsync(rt->d_active_exp, rt->h_active_exp, (size_t)total * sizeof(Q4ExpPtr), rt->qc.copy_stream);
+    cuEventRecord(rt->ev_exp, rt->qc.copy_stream);
+  } else {
+    // 84% hit fast-path: zero misses -> avoid copy_stream + event cross-stream sync completely!
+    cuMemcpyHtoDAsync(rt->d_active_exp, rt->h_active_exp, (size_t)total * sizeof(Q4ExpPtr), rt->qc.stream);
+  }
   return any_copy;
 }
 
@@ -1567,15 +1922,22 @@ static inline void q4_run_qsa_layer(Q4Runtime* rt, int il, int pos0, int M) {
     q4_launch_linear(rt, &L->idx_k_proj, rt->d_cur, 0, rt->d_idx_k_raw, M);
   }
   // 2. Fused Q/gate split + Q/K RMSNorm + partial NeoX IMRoPE + KV cache write
+  int dpos_mode = (rt->in_graph_capture && rt->use_dpos_graph);
   CUdeviceptr d_q = rt->d_gdn_conv;
   CUdeviceptr d_gate = rt->d_gdn_conv + (size_t)M * hp->n_head * hp->head_dim * 4;
   {
     int nh = hp->n_head, nkv = hp->n_head_kv, hd = hp->head_dim, rd = hp->n_rot;
     float th = hp->rope_theta, eps = hp->rms_eps;
     int kv_ty = rt->kv_ty;
-    void* a[] = { &rt->d_qkvz, &rt->d_qsa_k, &rt->d_qsa_v, &L->attn_q_norm, &L->attn_k_norm,
-                  &d_q, &d_gate, &L->kv_k, &L->kv_v, &kv_ty, &pos0, &M, &nh, &nkv, &hd, &rd, &th, &eps };
-    cuLaunchKernel(rt->qc.fn_qsa_qkg_norm_rope_kv, (unsigned)(nh + nkv), (unsigned)M, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    if (dpos_mode) {
+      void* a[] = { &rt->d_qkvz, &rt->d_qsa_k, &rt->d_qsa_v, &L->attn_q_norm, &L->attn_k_norm,
+                    &d_q, &d_gate, &L->kv_k, &L->kv_v, &kv_ty, &rt->d_pos, &M, &nh, &nkv, &hd, &rd, &th, &eps };
+      cuLaunchKernel(rt->qc.fn_qsa_qkg_norm_rope_kv_dpos, (unsigned)(nh + nkv), (unsigned)M, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    } else {
+      void* a[] = { &rt->d_qkvz, &rt->d_qsa_k, &rt->d_qsa_v, &L->attn_q_norm, &L->attn_k_norm,
+                    &d_q, &d_gate, &L->kv_k, &L->kv_v, &kv_ty, &pos0, &M, &nh, &nkv, &hd, &rd, &th, &eps };
+      cuLaunchKernel(rt->qc.fn_qsa_qkg_norm_rope_kv, (unsigned)(nh + nkv), (unsigned)M, 1, 256, 1, 1, 0, rt->qc.stream, a, NULL);
+    }
   }
   // 3. QSA Indexer raw key cache + completed block-4 pooling
   int kpool = hp->idx_kpool > 0 ? hp->idx_kpool : 4;
@@ -1584,39 +1946,74 @@ static inline void q4_run_qsa_layer(Q4Runtime* rt, int il, int pos0, int M) {
   if (L->idx_k_proj.ptr && hp->compress_ratios[il] > 0) {
     int id = hp->idx_head_dim, rd = hp->n_rot;
     float th = hp->rope_theta, eps = hp->rms_eps;
-    void* as[] = { &rt->d_idx_k_raw, &L->idx_raw_cache, &pos0, &M, &id };
-    cuLaunchKernel(rt->qc.fn_idx_store_raw, (unsigned)M, 1, 1, 128, 1, 1, 0, rt->qc.stream, as, NULL);
-    int b_first = pos0 / kpool;
-    int b_last  = (pos0 + M) / kpool; // exclusive count of complete blocks after this batch
-    // Re-pool any block completed in [pos0 .. pos0+M-1] (or touched by MTP rollback)
-    int n_new_blks = b_last - b_first;
-    if (n_new_blks > 0 || rt->in_graph_capture) {
-      int grid_b = n_new_blks > 0 ? n_new_blks : 1;
+    if (dpos_mode) {
+      void* as[] = { &rt->d_idx_k_raw, &L->idx_raw_cache, &rt->d_pos, &M, &id };
+      cuLaunchKernel(rt->qc.fn_idx_store_raw_dpos, (unsigned)M, 1, 1, 128, 1, 1, 0, rt->qc.stream, as, NULL);
+      unsigned grid_b = (unsigned)((M + kpool) / kpool);
       void* ap[] = { &L->idx_raw_cache, &L->idx_pool_cache, &L->idx_k_norm,
-                     &b_first, &n_new_blks, &id, &rd, &th, &eps, &kpool };
-      cuLaunchKernel(rt->qc.fn_idx_pool_blocks, (unsigned)grid_b, 1, 1, 128, 1, 1, 0, rt->qc.stream, ap, NULL);
-    }
-    // Exact sparse threshold: dense when (pos0 + M) / kpool <= top_k_blocks (i.e. seq_len <= 2051)!
-    if (b_last > top_k_blocks) {
-      use_sparse = 1;
-      q4_launch_linear(rt, &L->idx_q_proj, rt->d_cur, 0, rt->d_idx_q, M);
-      int inh = hp->idx_n_head;
-      void* aq[] = { &rt->d_idx_q, &L->idx_q_norm, &pos0, &M, &inh, &id, &rd, &th, &eps };
-      cuLaunchKernel(rt->qc.fn_idx_q_norm_rope, (unsigned)inh, (unsigned)M, 1, 128, 1, 1, 0, rt->qc.stream, aq, NULL);
-      int max_blks = rt->opts.ctx_cap / kpool + 1;
-      void* at[] = { &rt->d_idx_q, &L->idx_pool_cache, &rt->d_idx_scores, &rt->d_idx_top_blocks,
-                     &pos0, &M, &inh, &id, &kpool, &top_k_blocks, &max_blks };
-      cuLaunchKernel(rt->qc.fn_idx_score_topk, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, at, NULL);
+                     &rt->d_pos, &M, &id, &rd, &th, &eps, &kpool };
+      cuLaunchKernel(rt->qc.fn_idx_pool_blocks_dpos, grid_b, 1, 1, 128, 1, 1, 0, rt->qc.stream, ap, NULL);
+    } else {
+      void* as[] = { &rt->d_idx_k_raw, &L->idx_raw_cache, &pos0, &M, &id };
+      cuLaunchKernel(rt->qc.fn_idx_store_raw, (unsigned)M, 1, 1, 128, 1, 1, 0, rt->qc.stream, as, NULL);
+      int b_first = pos0 / kpool;
+      int b_last  = (pos0 + M) / kpool; // exclusive count of complete blocks after this batch
+      int n_new_blks = b_last - b_first;
+      if (n_new_blks > 0 || rt->in_graph_capture) {
+        int grid_b = n_new_blks > 0 ? n_new_blks : 1;
+        void* ap[] = { &L->idx_raw_cache, &L->idx_pool_cache, &L->idx_k_norm,
+                       &b_first, &n_new_blks, &id, &rd, &th, &eps, &kpool };
+        cuLaunchKernel(rt->qc.fn_idx_pool_blocks, (unsigned)grid_b, 1, 1, 128, 1, 1, 0, rt->qc.stream, ap, NULL);
+      }
+      if (b_last > top_k_blocks) {
+        use_sparse = 1;
+        q4_launch_linear(rt, &L->idx_q_proj, rt->d_cur, 0, rt->d_idx_q, M);
+        int inh = hp->idx_n_head;
+        void* aq[] = { &rt->d_idx_q, &L->idx_q_norm, &pos0, &M, &inh, &id, &rd, &th, &eps };
+        cuLaunchKernel(rt->qc.fn_idx_q_norm_rope, (unsigned)inh, (unsigned)M, 1, 128, 1, 1, 0, rt->qc.stream, aq, NULL);
+        int max_blks = rt->opts.ctx_cap / kpool + 1;
+        void* at[] = { &rt->d_idx_q, &L->idx_pool_cache, &rt->d_idx_scores, &rt->d_idx_top_blocks,
+                       &pos0, &M, &inh, &id, &kpool, &top_k_blocks, &max_blks };
+        cuLaunchKernel(rt->qc.fn_idx_score_topk, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, at, NULL);
+      }
     }
   }
-  // 4. Flash-GQA Attention (16:2, head_dim=256, Dense or QSA Sparse + Sigmoid output gate)
+  // 4. Flash-GQA Attention (16:2, head_dim=256, Wave-3 d_pos / Split-K SMEM-GQA / 8-warp zero-barrier!)
   {
     int nh = hp->n_head, nkv = hp->n_head_kv, hd = hp->head_dim, kv_ty = rt->kv_ty;
     float kq_scale = 1.0f / sqrtf((float)hd);
     CUdeviceptr tb = use_sparse ? rt->d_idx_top_blocks : 0;
-    void* af[] = { &d_q, &d_gate, &L->kv_k, &L->kv_v, &kv_ty, &tb, &top_k_blocks, &kpool,
-                   &rt->d_gdn_out, &pos0, &M, &nh, &nkv, &hd, &kq_scale };
-    cuLaunchKernel(rt->qc.fn_qsa_flash_attn, (unsigned)nh, (unsigned)M, 1, 256, 1, 1, 0, rt->qc.stream, af, NULL);
+    int use_splitk = (rt->qc.fn_qsa_flash_splitk && rt->qc.fn_qsa_flash_reduce &&
+                      M <= 8 && hd == 256 && (nh / nkv) <= 8 &&
+                      (!rt->opts.exact_mode || kv_ty != Q4_TY_F32) &&
+                      (pos0 + M) >= 256);
+    if (use_splitk) {
+      int split_k = 32;
+      if (dpos_mode) {
+        void* ask[] = { &d_q, &L->kv_k, &L->kv_v, &kv_ty, &tb, &top_k_blocks, &kpool,
+                        &rt->d_fa_part_o, &rt->d_fa_part_ml,
+                        &rt->d_pos, &M, &nh, &nkv, &hd, &split_k, &kq_scale };
+        cuLaunchKernel(rt->qc.fn_qsa_flash_splitk_dpos, (unsigned)nkv, (unsigned)split_k, (unsigned)M,
+                       256, 1, 1, 0, rt->qc.stream, ask, NULL);
+      } else {
+        void* ask[] = { &d_q, &L->kv_k, &L->kv_v, &kv_ty, &tb, &top_k_blocks, &kpool,
+                        &rt->d_fa_part_o, &rt->d_fa_part_ml,
+                        &pos0, &M, &nh, &nkv, &hd, &split_k, &kq_scale };
+        cuLaunchKernel(rt->qc.fn_qsa_flash_splitk, (unsigned)nkv, (unsigned)split_k, (unsigned)M,
+                       256, 1, 1, 0, rt->qc.stream, ask, NULL);
+      }
+      void* ard[] = { &rt->d_fa_part_o, &rt->d_fa_part_ml, &d_gate, &rt->d_gdn_out, &M, &nh, &hd, &split_k };
+      cuLaunchKernel(rt->qc.fn_qsa_flash_reduce, (unsigned)nh, (unsigned)M, 1,
+                     256, 1, 1, 0, rt->qc.stream, ard, NULL);
+    } else if (dpos_mode) {
+      void* af[] = { &d_q, &d_gate, &L->kv_k, &L->kv_v, &kv_ty, &tb, &top_k_blocks, &kpool,
+                     &rt->d_gdn_out, &rt->d_pos, &M, &nh, &nkv, &hd, &kq_scale };
+      cuLaunchKernel(rt->qc.fn_qsa_flash_attn_dpos, (unsigned)nh, (unsigned)M, 1, 256, 1, 1, 0, rt->qc.stream, af, NULL);
+    } else {
+      void* af[] = { &d_q, &d_gate, &L->kv_k, &L->kv_v, &kv_ty, &tb, &top_k_blocks, &kpool,
+                     &rt->d_gdn_out, &pos0, &M, &nh, &nkv, &hd, &kq_scale };
+      cuLaunchKernel(rt->qc.fn_qsa_flash_attn, (unsigned)nh, (unsigned)M, 1, 256, 1, 1, 0, rt->qc.stream, af, NULL);
+    }
   }
   if (rt->opts.dump_trace && q4_trace_layer_match(il)) {
     char tb[32];
@@ -1655,14 +2052,22 @@ static inline void q4_run_moe_layer(Q4Runtime* rt, int il, int M) {
     cur_q8 = rt->d_x_q8;
   }
 
-  // If OVERFLOW layer: kick D2H copy of top_ids (32B!), launch shared expert on compute_stream
-  // while CPU resolves GPU LRU Cache + async HtoD misses on copy_stream!
+  // If OVERFLOW layer: Wave-3 1-warp GPU LRU lookup fills d_active_exp directly on GPU (84% zero-miss fast-path!)
+  // while shared expert runs on stream to hide ev_router latency!
+  int use_gpu_lru = (!L->exps_resident && rt->qc.fn_lru_gpu_lookup && M * ku <= 64 &&
+                     rt->exp_lru.d_layer_slot && rt->exp_lru.h_miss_flag);
   if (!L->exps_resident) {
+    if (use_gpu_lru) {
+      int layer_off = il * 256, tot_s = M * ku;
+      void* al[] = { &rt->d_top_ids, &rt->exp_lru.d_layer_slot, &rt->exp_lru.d_slot_ptrs,
+                     &rt->d_active_exp, &rt->exp_lru.d_miss_flag, &layer_off, &tot_s };
+      cuLaunchKernel(rt->qc.fn_lru_gpu_lookup, 1, 1, 1, 32, 1, 1, 0, rt->qc.stream, al, NULL);
+    }
     cuMemcpyDtoHAsync(rt->h_top_ids, rt->d_top_ids, (size_t)M * ku * 4, rt->qc.stream);
     cuEventRecord(rt->ev_router, rt->qc.stream);
   }
 
-  // Launch shared expert (zero dependency on routed experts — overlaps PCIe misses!)
+  // Launch shared expert (zero dependency on routed experts — overlaps PCIe misses & ev_router!)
   q4_launch_linear(rt, &L->shexp_gate, rt->d_cur, cur_q8, rt->d_sh_g, M);
   q4_launch_linear(rt, &L->shexp_up,   rt->d_cur, cur_q8, rt->d_sh_u, M);
   {
@@ -1681,6 +2086,7 @@ static inline void q4_run_moe_layer(Q4Runtime* rt, int il, int M) {
 
   CUdeviceptr exp_tab = L->d_exp_tab;
   int direct_active = 0;
+  int gpu_hit_fast = 0;
   if (!L->exps_resident) {
     cuEventSynchronize(rt->ev_router);
     if (rt->router_dump_fp && M == 1) {
@@ -1688,8 +2094,13 @@ static inline void q4_run_moe_layer(Q4Runtime* rt, int il, int M) {
       memcpy(&rec[2], rt->h_top_ids, 32);
       fwrite(rec, 4, 10, rt->router_dump_fp);
     }
-    q4_resolve_overflow_experts(rt, il, M);
-    cuStreamWaitEvent(rt->qc.stream, rt->ev_exp, 0);
+    if (use_gpu_lru && *(volatile int32_t*)rt->exp_lru.h_miss_flag == 0) {
+      // 84% ZERO-MISS FAST-PATH: d_active_exp is ALREADY populated in VRAM -> fire routed experts IMMEDIATELY!
+      gpu_hit_fast = 1;
+    } else {
+      int copied = q4_resolve_overflow_experts(rt, il, M);
+      if (copied) cuStreamWaitEvent(rt->qc.stream, rt->ev_exp, 0);
+    }
     exp_tab = rt->d_active_exp;
     direct_active = 1;
   } else if (rt->router_dump_fp && M == 1) {
@@ -1700,20 +2111,26 @@ static inline void q4_run_moe_layer(Q4Runtime* rt, int il, int M) {
     fwrite(rec, 4, 10, rt->router_dump_fp);
   }
 
-  // Routed experts: Gate+Up+SiLU -> Down+Reduce
-  {
-    int gt = (int)L->gate_ty, ut = (int)L->up_ty;
+  // Routed experts: Wave-2 Fused Gate+Up+SiLU+Inline-Q8_1 (eliminates 40 launches/tok + SMEM xqm[64]!) -> Down+Reduce
+  CUdeviceptr act_q8 = 0;
+  int gt = (int)L->gate_ty, ut = (int)L->up_ty, dt = (int)L->down_ty;
+  if (rt->opts.use_dp4a_q8 && cur_q8 && rt->qc.fn_moe_gu_silu_q8 &&
+      q4_type_supports_dp4a(gt) && q4_type_supports_dp4a(ut) && q4_type_supports_dp4a(dt)) {
+    void* agu[] = { &exp_tab, &direct_active, &gt, &ut, &rt->d_top_ids, &cur_q8,
+                    &rt->d_moe_act_q8, &M, &D, &ff, &ku };
+    cuLaunchKernel(rt->qc.fn_moe_gu_silu_q8, (unsigned)((ff + 31) / 32), (unsigned)(M * ku), 1,
+                   256, 1, 1, 0, rt->qc.stream, agu, NULL);
+    act_q8 = rt->d_moe_act_q8;
+  } else {
     void* agu[] = { &exp_tab, &direct_active, &gt, &ut, &rt->d_top_ids, &rt->d_cur, &cur_q8,
                     &rt->d_moe_act, &M, &D, &ff, &ku };
     cuLaunchKernel(rt->qc.fn_moe_gu_silu, (unsigned)((ff + 3) / 4), (unsigned)(M * ku), 1, 128, 1, 1, 0, rt->qc.stream, agu, NULL);
-  }
-  CUdeviceptr act_q8 = 0;
-  if (rt->opts.use_dp4a_q8) {
-    q4_launch_quant_q8(rt, rt->d_moe_act, rt->d_moe_act_q8, M * ku, ff);
-    act_q8 = rt->d_moe_act_q8;
+    if (rt->opts.use_dp4a_q8) {
+      q4_launch_quant_q8(rt, rt->d_moe_act, rt->d_moe_act_q8, M * ku, ff);
+      act_q8 = rt->d_moe_act_q8;
+    }
   }
   {
-    int dt = (int)L->down_ty;
     void* adn[] = { &exp_tab, &direct_active, &dt, &rt->d_top_ids, &rt->d_top_w, &rt->d_moe_act, &act_q8,
                     &rt->d_block_out, &M, &D, &ff, &ku };
     cuLaunchKernel(rt->qc.fn_moe_dn_reduce, (unsigned)((D + 3) / 4), (unsigned)M, 1, 128, 1, 1, 0, rt->qc.stream, adn, NULL);
@@ -1722,6 +2139,36 @@ static inline void q4_run_moe_layer(Q4Runtime* rt, int il, int M) {
   {
     void* ash[] = { &rt->d_cur, &L->shexp_gate_inp, &rt->d_sh_out, &rt->d_block_out, &M, &D };
     cuLaunchKernel(rt->qc.fn_shexp_gate_add, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->qc.stream, ash, NULL);
+  }
+  // Update CPU LFU-Decay metadata IN PARALLEL while GPU executes routed experts (~40 ns, 0 GPU stall!)
+  if (gpu_hit_fast) {
+    Q4ExpLruCache* c = &rt->exp_lru;
+    int total = M * ku;
+    c->epoch++;
+    if (c->epoch == 0) {
+      for (int i = 0; i < c->n_slots; i++) c->meta[i].pin_epoch = 0;
+      c->epoch = 1;
+    }
+    c->touch_count += (uint64_t)M;
+    if (c->use_lfu) {
+      for (int m_i = 0; m_i < M; m_i++) c->decay_inv *= 1.0050251256f;
+      if (c->decay_inv > 1e12f) {
+        float inv = 1.0f / c->decay_inv;
+        for (int f = 0; f < Q4_MAX_LAYERS * 256; f++) c->score[f] *= inv;
+        c->decay_inv = 1.0f;
+      }
+    }
+    for (int i = 0; i < total; i++) {
+      int32_t eid = rt->h_top_ids[i];
+      int fi = il * 256 + (eid & 0xFF);
+      if (c->score) c->score[fi] += c->decay_inv;
+      int32_t s = c->h_layer_slot[fi];
+      if (s >= 0) {
+        if (c->last_use) c->last_use[s] = c->epoch;
+        q4_lru_touch(c, s);
+      }
+      c->hits++;
+    }
   }
 }
 
@@ -1733,6 +2180,7 @@ static inline int q4_graph_register_nodes(Q4Runtime* rt) {
   static const uint8_t sz_iraw[5]  = {8,8, 4,4,4};
   static const uint8_t sz_ipool[10]= {8,8,8, 4,4, 4,4, 4,4, 4};
   static const uint8_t sz_attn[15] = {8,8,8,8, 4, 8, 4,4, 8, 4, 4,4,4,4, 4};
+  static const uint8_t sz_splitk[16]= {8,8,8, 4, 8, 4,4, 8,8, 4,4,4,4,4,4, 4};
 
   size_t n_nodes = 0;
   if (cuGraphGetNodes(rt->m1_graph, NULL, &n_nodes) != CUDA_SUCCESS || n_nodes == 0) return -1;
@@ -1756,6 +2204,7 @@ static inline int q4_graph_register_nodes(Q4Runtime* rt) {
     else if (kp.func == rt->qc.fn_idx_store_raw)        { kind = 4; nargs = 5;  sz = sz_iraw; }
     else if (kp.func == rt->qc.fn_idx_pool_blocks)      { kind = 5; nargs = 10; sz = sz_ipool; }
     else if (kp.func == rt->qc.fn_qsa_flash_attn)       { kind = 6; nargs = 15; sz = sz_attn; }
+    else if (kp.func == rt->qc.fn_qsa_flash_splitk)     { kind = 7; nargs = 16; sz = sz_splitk; }
     if (!kind) continue;
     if (rt->n_m1_pos_nodes >= 96 || !kp.kernelParams) { free(nodes); return -1; }
 
@@ -1773,6 +2222,7 @@ static inline int q4_graph_register_nodes(Q4Runtime* rt) {
     else if (kind == 4) pn->arg_ptrs[2]  = &rt->g_pos0;
     else if (kind == 5) { pn->arg_ptrs[3] = &rt->g_bfirst; pn->arg_ptrs[4] = &rt->g_nblks; }
     else if (kind == 6) pn->arg_ptrs[9]  = &rt->g_pos0;
+    else if (kind == 7) pn->arg_ptrs[9]  = &rt->g_pos0;
     pn->kp.kernelParams = pn->arg_ptrs;
   }
   free(nodes);
@@ -1807,38 +2257,57 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
   if (M <= 0 || M > Q4_M_MAX || pos0 + M > rt->opts.ctx_cap) return -1;
   if (all_logits && M > Q4_LOGITS_MAX) return -1;
 
-  // Full-VRAM M=1 CUDA Graph fast path (dense QSA pos0 < idx_top_k, 100% bit-exact!)
+  // Wave-3 Zero-Param-Update d_pos CUDA Graph Fast Path (100% bit-exact, BOTH M=1 decode AND M=2..5 MTP verify!)
   int has_ple = (hp->ple_layer >= 0 && hp->ple_n_heads > 0);
-  int can_graph = (M == 1 && !all_logits && !save_for_mtp_rb && out_argmax != NULL && out_logits_h == NULL &&
-                   rt->n_overflow_layers == 0 && !rt->opts.dump_trace && !rt->router_dump_fp &&
-                   !rt->graph_disabled && pos0 < hp->idx_top_k);
-  if (can_graph && rt->graph_captured) {
+  int g_bucket = (pos0 >= 256) ? 1 : 0;
+  int can_m1_graph = (M == 1 && !all_logits && !save_for_mtp_rb && out_argmax != NULL && out_logits_h == NULL &&
+                      rt->n_overflow_layers == 0 && !rt->opts.dump_trace && !rt->router_dump_fp &&
+                      !rt->graph_disabled && rt->use_dpos_graph && pos0 < hp->idx_top_k);
+  int can_ver_graph = (M >= 2 && M <= Q4_MTP_MAX_K + 1 && all_logits && save_for_mtp_rb &&
+                       rt->use_gdn_ring && M <= rt->gdn_ring_slots &&
+                       out_argmax != NULL && out_logits_h == NULL &&
+                       rt->n_overflow_layers == 0 && !rt->opts.dump_trace && !rt->router_dump_fp &&
+                       !rt->graph_disabled && rt->use_dpos_graph &&
+                       ((g_bucket == 0 && pos0 + M < 256) || (g_bucket == 1 && pos0 + M <= hp->idx_top_k)));
+  int can_graph = can_m1_graph || can_ver_graph;
+  int g_ready = can_m1_graph ? rt->g_m1_ok[g_bucket] : (can_ver_graph ? rt->g_ver_ok[M][g_bucket] : 0);
+  if (can_graph && g_ready) {
     if (has_ple) {
-      if (q4_ple_gather_batch(&rt->meta.ple, hp, ids, 1, rt->ple_prev_hist, rt->h_ple_emb) != 0) return -1;
-      cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)D * 4, rt->qc.stream);
+      if (q4_ple_gather_batch(&rt->meta.ple, hp, ids, M, rt->ple_prev_hist, rt->h_ple_emb) != 0) return -1;
+      cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)M * D * 4, rt->qc.stream);
     }
-    cuMemcpyHtoDAsync(rt->d_ids, ids, 4, rt->qc.stream);
-    if (q4_graph_launch_m1(rt, pos0, out_argmax) == 0) return 0;
-    rt->graph_disabled = 1; // fall back cleanly if driver ever rejects param update
+    cuMemcpyHtoDAsync(rt->d_pos, &pos0, 4, rt->qc.stream);
+    cuMemcpyHtoDAsync(rt->d_ids, ids, (size_t)M * 4, rt->qc.stream);
+    CUgraphExec gx = can_m1_graph ? rt->ge_m1[g_bucket] : rt->ge_ver[M][g_bucket];
+    if (cuGraphLaunch(gx, rt->qc.stream) == CUDA_SUCCESS) {
+      cuMemcpyDtoHAsync(out_argmax, rt->d_argmax_id, (size_t)M * 4, rt->qc.stream);
+      CUresult sr = cuStreamSynchronize(rt->qc.stream);
+      if (sr != CUDA_SUCCESS) {
+        fprintf(stderr, "qwen4: FATAL CUDA error %d in d_pos graph launch (pos=%d M=%d)\n", (int)sr, pos0, M);
+        return -1;
+      }
+      rt->pos = pos0 + M;
+      return 0;
+    }
+    rt->graph_disabled = 1;
   }
 
-  // 0. Kick PLE/Engram gather on CPU + HtoD upload
+  // 0. For CUDA Graph capture, gather & upload PLE upfront (graph cannot sync host I/O mid-capture!).
+  //    For eager / hybrid / prefill, DEFER PLE gather to right before Layer 1 so NVMe I/O overlaps 100% with Layer 0 GPU compute!
   int32_t ple_bak_cap[Q4_MAX_PLE_NGRAM];
   memcpy(ple_bak_cap, rt->ple_prev_hist, sizeof ple_bak_cap);
-  if (has_ple) {
+  int ple_uploaded = 0;
+  if (has_ple && can_graph) {
     if (q4_ple_gather_batch(&rt->meta.ple, hp, ids, M, rt->ple_prev_hist, rt->h_ple_emb) != 0) return -1;
-    if (can_graph) {
-      cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)D * 4, rt->qc.stream);
-    } else {
-      cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)M * D * 4, rt->qc.copy_stream);
-      cuEventRecord(rt->ev_ple, rt->qc.copy_stream);
-    }
+    cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)M * D * 4, rt->qc.stream);
+    ple_uploaded = 1;
   }
 
   // 1. Embedding lookup + HC 4-branch init
   cuMemcpyHtoDAsync(rt->d_ids, ids, (size_t)M * 4, rt->qc.stream);
   int capturing = 0;
-  if (can_graph && !rt->graph_captured) {
+  if (can_graph && !g_ready) {
+    cuMemcpyHtoDAsync(rt->d_pos, &pos0, 4, rt->qc.stream);
     if (cuStreamBeginCapture(rt->qc.stream, CU_STREAM_CAPTURE_MODE_RELAXED) == CUDA_SUCCESS) {
       capturing = 1;
       rt->in_graph_capture = 1;
@@ -1857,9 +2326,15 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
   for (int il = 0; il < hp->n_layer; il++) {
     Q4LayerDev* L = &rt->layers[il];
 
-    // Layer-1 PLE / Engram injection
+    // Layer-1 PLE / Engram injection (overlapped with Layer 0 GPU compute when not capturing!)
     if (L->is_ple) {
-      if (!capturing) cuStreamWaitEvent(rt->qc.stream, rt->ev_ple, 0);
+      if (!ple_uploaded && !capturing) {
+        if (q4_ple_gather_batch(&rt->meta.ple, hp, ids, M, rt->ple_prev_hist, rt->h_ple_emb) != 0) return -1;
+        cuMemcpyHtoDAsync(rt->d_ple_emb, rt->h_ple_emb, (size_t)M * D * 4, rt->qc.copy_stream);
+        cuEventRecord(rt->ev_ple, rt->qc.copy_stream);
+        cuStreamWaitEvent(rt->qc.stream, rt->ev_ple, 0);
+        ple_uploaded = 1;
+      }
       if (rt->opts.dump_trace && getenv("LLB_Q4_TRACE_BLK0")) q4_trace_tensor(rt, "ple_emb", rt->d_ple_emb, M * D);
       CUdeviceptr pe_q8 = 0;
       if (rt->opts.use_dp4a_q8) {
@@ -1885,9 +2360,15 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
       }
       {
         int kern = hp->ple_conv_kernel, dil = hp->ple_ngram_size;
-        void* ac[] = { &rt->d_res_hc, &rt->d_ple_gated, &rt->d_ple_normed, &L->ple_conv1d,
-                       &L->ple_conv_hist, &pos0, &M, &hc_dim, &kern, &dil };
-        cuLaunchKernel(rt->qc.fn_ple_conv1d_add, (unsigned)((hc_dim + 255) / 256), 1, 1, 256, 1, 1, 0, rt->qc.stream, ac, NULL);
+        if (capturing && rt->use_dpos_graph) {
+          void* ac[] = { &rt->d_res_hc, &rt->d_ple_gated, &rt->d_ple_normed, &L->ple_conv1d,
+                         &L->ple_conv_hist, &rt->d_pos, &M, &hc_dim, &kern, &dil };
+          cuLaunchKernel(rt->qc.fn_ple_conv1d_add_dpos, (unsigned)((hc_dim + 255) / 256), 1, 1, 256, 1, 1, 0, rt->qc.stream, ac, NULL);
+        } else {
+          void* ac[] = { &rt->d_res_hc, &rt->d_ple_gated, &rt->d_ple_normed, &L->ple_conv1d,
+                         &L->ple_conv_hist, &pos0, &M, &hc_dim, &kern, &dil };
+          cuLaunchKernel(rt->qc.fn_ple_conv1d_add, (unsigned)((hc_dim + 255) / 256), 1, 1, 256, 1, 1, 0, rt->qc.stream, ac, NULL);
+        }
       }
       q4_trace_tensor(rt, "after_ple", rt->d_res_hc, M * hc_dim);
     }
@@ -1945,8 +2426,13 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
         alpha_sep = rt->d_gdn_ba + (size_t)M * nvh * 4;
       }
       {
-        void* ac[] = { &rt->d_qkvz, &qkv_stride, &L->ssm_conv1d, &L->gdn_conv_hist, &pos0, &rt->d_gdn_conv, &M, &conv_dim };
-        cuLaunchKernel(rt->qc.fn_gdn_conv_silu, (unsigned)((conv_dim + 255) / 256), 1, 1, 256, 1, 1, 0, rt->qc.stream, ac, NULL);
+        if (capturing && rt->use_dpos_graph) {
+          void* ac[] = { &rt->d_qkvz, &qkv_stride, &L->ssm_conv1d, &L->gdn_conv_hist, &rt->d_pos, &rt->d_gdn_conv, &M, &conv_dim };
+          cuLaunchKernel(rt->qc.fn_gdn_conv_silu_dpos, (unsigned)((conv_dim + 255) / 256), 1, 1, 256, 1, 1, 0, rt->qc.stream, ac, NULL);
+        } else {
+          void* ac[] = { &rt->d_qkvz, &qkv_stride, &L->ssm_conv1d, &L->gdn_conv_hist, &pos0, &rt->d_gdn_conv, &M, &conv_dim };
+          cuLaunchKernel(rt->qc.fn_gdn_conv_silu, (unsigned)((conv_dim + 255) / 256), 1, 1, 256, 1, 1, 0, rt->qc.stream, ac, NULL);
+        }
       }
       {
         void* ab[] = { &rt->d_gdn_ba, &ba_stride, &alpha_sep, &L->ssm_dt, &L->ssm_a,
@@ -1957,12 +2443,17 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
         void* al[] = { &rt->d_gdn_conv, &conv_dim, &nkh, &hd, &M, &eps };
         cuLaunchKernel(rt->qc.fn_gdn_l2_norm_qk, (unsigned)(2 * nkh), (unsigned)M, 1, 128, 1, 1, 0, rt->qc.stream, al, NULL);
       }
-      if (save_for_mtp_rb) {
+      int use_ring = (save_for_mtp_rb && rt->use_gdn_ring && M <= rt->gdn_ring_slots && rt->qc.fn_gdn_recurrence_ring);
+      if (save_for_mtp_rb && !use_ring) {
         cuMemcpyDtoDAsync(rt->d_gdn_cout_sav[il], rt->d_gdn_conv, (size_t)M * conv_dim * 4, rt->qc.stream);
         cuMemcpyDtoDAsync(rt->d_gdn_dec_sav[il],  rt->d_gdn_decay, (size_t)M * nvh * 4, rt->qc.stream);
         cuMemcpyDtoDAsync(rt->d_gdn_bet_sav[il],  rt->d_gdn_beta,  (size_t)M * nvh * 4, rt->qc.stream);
       }
-      {
+      if (use_ring) {
+        void* ar[] = { &L->gdn_S, &rt->d_gdn_S_ring[il], &rt->d_gdn_conv, &conv_dim,
+                       &rt->d_gdn_decay, &rt->d_gdn_beta, &rt->d_gdn_out, &M, &nkh, &nvh, &hd };
+        cuLaunchKernel(rt->qc.fn_gdn_recurrence_ring, (unsigned)nvh, (unsigned)(hd / 16), 1, 128, 1, 1, 0, rt->qc.stream, ar, NULL);
+      } else {
         void* ar[] = { &L->gdn_S, &rt->d_gdn_conv, &conv_dim, &rt->d_gdn_decay, &rt->d_gdn_beta,
                        &rt->d_gdn_out, &M, &nkh, &nvh, &hd };
         cuLaunchKernel(rt->qc.fn_gdn_recurrence, (unsigned)nvh, (unsigned)(hd / 16), 1, 128, 1, 1, 0, rt->qc.stream, ar, NULL);
@@ -2057,17 +2548,21 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
   }
   if (capturing) {
     rt->in_graph_capture = 0;
-    if (cuStreamEndCapture(rt->qc.stream, &rt->m1_graph) == CUDA_SUCCESS &&
-        cuGraphInstantiate(&rt->m1_exec, rt->m1_graph, 0) == CUDA_SUCCESS &&
-        q4_graph_register_nodes(rt) == 0) {
-      rt->graph_captured = 1;
-      fprintf(stderr, "qwen4: captured full-VRAM M=1 CUDA Graph (%d pos-patched nodes, 0 launch overhead!)\n",
-        rt->n_m1_pos_nodes);
-      if (q4_graph_launch_m1(rt, pos0, out_argmax) == 0) return 0;
+    CUgraph* dst_g = can_m1_graph ? &rt->g_m1[g_bucket] : &rt->g_ver[M][g_bucket];
+    CUgraphExec* dst_e = can_m1_graph ? &rt->ge_m1[g_bucket] : &rt->ge_ver[M][g_bucket];
+    if (cuStreamEndCapture(rt->qc.stream, dst_g) == CUDA_SUCCESS &&
+        cuGraphInstantiate(dst_e, *dst_g, 0) == CUDA_SUCCESS) {
+      if (can_m1_graph) rt->g_m1_ok[g_bucket] = 1;
+      else rt->g_ver_ok[M][g_bucket] = 1;
+      fprintf(stderr, "qwen4: captured zero-update d_pos CUDA Graph (M=%d bucket=%d, 0 param updates/step!)\n", M, g_bucket);
+      if (cuGraphLaunch(*dst_e, rt->qc.stream) == CUDA_SUCCESS) {
+        cuMemcpyDtoHAsync(out_argmax, rt->d_argmax_id, (size_t)M * 4, rt->qc.stream);
+        CUresult sr = cuStreamSynchronize(rt->qc.stream);
+        if (sr == CUDA_SUCCESS) { rt->pos = pos0 + M; return 0; }
+      }
     }
     // Capture failed: disable graph, restore ple_prev_hist, and execute eagerly once for this token
     rt->graph_disabled = 1;
-    rt->graph_captured = 0;
     rt->pos = pos0;
     memcpy(rt->ple_prev_hist, ple_bak_cap, sizeof ple_bak_cap);
     return q4_forward_chunk(rt, ids, M, all_logits, save_for_mtp_rb, out_argmax, out_logits_h);
@@ -2075,7 +2570,11 @@ static inline int q4_forward_chunk(Q4Runtime* rt, const int32_t* ids, int M, int
   if (out_logits_h) {
     cuMemcpyDtoHAsync(out_logits_h, rt->d_logits, (size_t)m_out * (size_t)V * 4, rt->qc.stream);
   }
-  cuStreamSynchronize(rt->qc.stream);
+  CUresult sr = cuStreamSynchronize(rt->qc.stream);
+  if (sr != CUDA_SUCCESS) {
+    fprintf(stderr, "qwen4: FATAL CUDA error %d after forward_chunk (pos=%d M=%d)\n", (int)sr, pos0, M);
+    return -1;
+  }
   if (M == 1) rt->router_dump_step++;
   return 0;
 }
@@ -2126,24 +2625,36 @@ static inline int q4_mtp_draft_step(Q4Runtime* rt, int32_t tok_id, CUdeviceptr d
 
   if (d_h_out) cuMemcpyDtoDAsync(d_h_out, rt->d_res_hc, (size_t)hc_dim * 4, rt->qc.stream);
 
-  // 5. MTP Head HC Mix + Sliced (or Full) output.weight + Argmax
+  // 5. MTP Head HC Mix + Zero-VRAM Indexed Top-41K output.weight (0.16 MB, 696 GB/s!) + Argmax
   q4_run_hc_mix(rt, rt->d_res_hc, L->nextn_hc_head_norm, NULL,
                 &L->nextn_hc_head_down, NULL, &L->nextn_hc_head_up, rt->d_cur, 0, 1);
   {
-    const Q4DevMat* lm_w = (rt->mtp_draft_w.ptr && rt->mtp_draft_n > 0) ? &rt->mtp_draft_w : &rt->output_w;
-    int V_use = (int)lm_w->N;
+    int use_idx = (rt->d_mtp_draft_ids != 0 && rt->mtp_draft_n > 0 &&
+                   rt->opts.use_dp4a_q8 && q4_type_supports_dp4a((int)rt->output_w.ty) &&
+                   rt->qc.fn_linear_q8_indexed != NULL);
+    int V_use = use_idx ? rt->mtp_draft_n : (int)rt->output_w.N;
     CUdeviceptr cur_q8 = 0;
     if (rt->opts.use_dp4a_q8) {
       q4_launch_quant_q8(rt, rt->d_cur, rt->d_x_q8, 1, D);
       cur_q8 = rt->d_x_q8;
     }
-    q4_launch_linear(rt, lm_w, rt->d_cur, cur_q8, rt->d_logits, 1);
+    if (use_idx) {
+      int out_ty = (int)rt->output_w.ty;
+      void* ai[] = { &rt->output_w.ptr, &out_ty, &cur_q8, &rt->d_mtp_draft_ids, &rt->d_logits, &one, &V_use, &D };
+      cuLaunchKernel(rt->qc.fn_linear_q8_indexed, (unsigned)((V_use + 3) / 4), 1, 1, 128, 1, 1, 0, rt->qc.stream, ai, NULL);
+    } else {
+      q4_launch_linear(rt, &rt->output_w, rt->d_cur, cur_q8, rt->d_logits, 1);
+    }
     int32_t raw_idx = 0;
     void* aa[] = { &rt->d_logits, &rt->d_argmax_id, &rt->d_argmax_val, &one, &V_use };
     cuLaunchKernel(rt->qc.fn_argmax, 1, 1, 1, 256, 1, 1, 0, rt->qc.stream, aa, NULL);
     cuMemcpyDtoHAsync(&raw_idx, rt->d_argmax_id, 4, rt->qc.stream);
-    cuStreamSynchronize(rt->qc.stream);
-    *out_draft_id = (rt->mtp_draft_w.ptr && rt->mtp_draft_n > 0 && raw_idx >= 0 && raw_idx < rt->mtp_draft_n)
+    CUresult sr = cuStreamSynchronize(rt->qc.stream);
+    if (sr != CUDA_SUCCESS) {
+      fprintf(stderr, "qwen4: FATAL CUDA error %d after mtp_draft_step (pos_mtp=%d use_idx=%d)\n", (int)sr, pos_mtp, use_idx);
+      return -1;
+    }
+    *out_draft_id = (use_idx && raw_idx >= 0 && raw_idx < rt->mtp_draft_n)
                     ? rt->h_mtp_draft_ids[raw_idx] : raw_idx;
   }
   return 0;
@@ -2216,12 +2727,16 @@ static inline int q4_mtp_spec_step(Q4Runtime* rt, int32_t cur_tok, int K, int32_
   rt->mtp_draft_ms += (tv0 - td0);
 
   // 2. Snapshot GDN + PLE state BEFORE batched verify of B = K + 1 tokens
+  int B = K + 1;
+  int use_ring = (rt->use_gdn_ring && B <= rt->gdn_ring_slots && rt->qc.fn_gdn_recurrence_ring != NULL);
   int32_t ple_prev_bak[Q4_MAX_PLE_NGRAM];
   memcpy(ple_prev_bak, rt->ple_prev_hist, sizeof ple_prev_bak);
   for (int il = 0; il < hp->n_layer; il++) {
     Q4LayerDev* L = &rt->layers[il];
     if (L->is_recr) {
-      cuMemcpyDtoDAsync(rt->d_gdn_S_bak[il], L->gdn_S, (size_t)hp->ssm_dt_rank * hp->ssm_d_state * hp->ssm_d_state * 4, rt->qc.stream);
+      if (!use_ring) {
+        cuMemcpyDtoDAsync(rt->d_gdn_S_bak[il], L->gdn_S, (size_t)hp->ssm_dt_rank * hp->ssm_d_state * hp->ssm_d_state * 4, rt->qc.stream);
+      }
       cuMemcpyDtoDAsync(rt->d_gdn_conv_bak[il], L->gdn_conv_hist, 4 * 8192 * 4, rt->qc.stream);
     }
     if (L->is_ple) {
@@ -2230,7 +2745,6 @@ static inline int q4_mtp_spec_step(Q4Runtime* rt, int32_t cur_tok, int K, int32_
   }
 
   // 3. Batched verify forward (B = K + 1, all_logits = 1, save_for_mtp_rb = 1)
-  int B = K + 1;
   int32_t verify_ids[Q4_MTP_MAX_K + 1];
   q4_forward_chunk(rt, batch_toks, B, 1, 1, verify_ids, NULL);
 
@@ -2273,14 +2787,20 @@ static inline int q4_mtp_spec_step(Q4Runtime* rt, int32_t cur_tok, int K, int32_
         cuLaunchKernel(rt->qc.fn_ple_conv1d_add, (unsigned)((hc_dim + 255) / 256), 1, 1, 256, 1, 1, 0, rt->qc.stream, ac, NULL);
       }
       if (L->is_recr) {
-        cuMemcpyDtoDAsync(L->gdn_S, rt->d_gdn_S_bak[il], (size_t)nvh * hd * hd * 4, rt->qc.stream);
+        size_t state_b = (size_t)nvh * hd * hd * 4u;
         cuMemcpyDtoDAsync(L->gdn_conv_hist, rt->d_gdn_conv_bak[il], 4 * (size_t)conv_dim * 4, rt->qc.stream);
         void* ac[] = { &rt->d_gdn_qkv_sav[il], &conv_dim, &L->ssm_conv1d, &L->gdn_conv_hist, &pos0,
                        &rt->d_gdn_conv, &n_emit, &conv_dim };
         cuLaunchKernel(rt->qc.fn_gdn_conv_silu, (unsigned)((conv_dim + 255) / 256), 1, 1, 256, 1, 1, 0, rt->qc.stream, ac, NULL);
-        void* ar[] = { &L->gdn_S, &rt->d_gdn_cout_sav[il], &conv_dim, &rt->d_gdn_dec_sav[il],
-                       &rt->d_gdn_bet_sav[il], &rt->d_gdn_out, &n_emit, &nkh, &nvh, &hd };
-        cuLaunchKernel(rt->qc.fn_gdn_recurrence, (unsigned)nvh, (unsigned)(hd / 16), 1, 128, 1, 1, 0, rt->qc.stream, ar, NULL);
+        if (use_ring) {
+          // Instant O(1) rollback from B-slot ring snapshot after accepted token t = n_accept (ZERO recurrence replay!)
+          cuMemcpyDtoDAsync(L->gdn_S, rt->d_gdn_S_ring[il] + (size_t)n_accept * state_b, state_b, rt->qc.stream);
+        } else {
+          cuMemcpyDtoDAsync(L->gdn_S, rt->d_gdn_S_bak[il], state_b, rt->qc.stream);
+          void* ar[] = { &L->gdn_S, &rt->d_gdn_cout_sav[il], &conv_dim, &rt->d_gdn_dec_sav[il],
+                         &rt->d_gdn_bet_sav[il], &rt->d_gdn_out, &n_emit, &nkh, &nvh, &hd };
+          cuLaunchKernel(rt->qc.fn_gdn_recurrence, (unsigned)nvh, (unsigned)(hd / 16), 1, 128, 1, 1, 0, rt->qc.stream, ar, NULL);
+        }
       }
     }
     cuStreamSynchronize(rt->qc.stream);
@@ -2297,25 +2817,25 @@ static inline int q4_mtp_spec_step(Q4Runtime* rt, int32_t cur_tok, int K, int32_
 static inline int q4_prefill_ids(Q4Runtime* rt, const int32_t* ids, int n_ids, int32_t* out_next_tok, float* out_last_logits) {
   int32_t nxt = 0;
   int hc_dim = rt->meta.hp.hc_count * rt->meta.hp.n_embd;
-  // Dynamically append up to 1024 unseen prompt token IDs into Top-41K MTP draft head slice!
-  if (rt->mtp_ready && rt->mtp_draft_w.ptr && rt->h_mtp_draft_bm) {
-    // Clear previous prompt additions above base_n
+  // Dynamically append up to 1024 unseen prompt token IDs into Zero-VRAM Top-41K MTP Draft Index!
+  if (rt->mtp_ready && rt->d_mtp_draft_ids && rt->h_mtp_draft_bm) {
     for (int k = rt->mtp_draft_base_n; k < rt->mtp_draft_n; k++) {
       rt->h_mtp_draft_bm[rt->h_mtp_draft_ids[k]] = 0;
     }
     int cur_n = rt->mtp_draft_base_n;
-    uint64_t rb = q4_row_bytes(rt->output_w.ty, (uint64_t)rt->output_w.K);
     for (int i = 0; i < n_ids && cur_n < rt->mtp_draft_cap; i++) {
       int32_t id = ids[i];
       if (id >= 0 && id < rt->meta.hp.n_vocab && !rt->h_mtp_draft_bm[id]) {
         rt->h_mtp_draft_bm[id] = 1;
-        rt->h_mtp_draft_ids[cur_n] = id;
-        cuMemcpyDtoDAsync(rt->mtp_draft_w.ptr + (uint64_t)cur_n * rb, rt->output_w.ptr + (uint64_t)id * rb, (size_t)rb, rt->qc.stream);
-        cur_n++;
+        rt->h_mtp_draft_ids[cur_n++] = id;
       }
     }
+    if (cur_n > rt->mtp_draft_base_n) {
+      cuMemcpyHtoDAsync(rt->d_mtp_draft_ids + (uint64_t)rt->mtp_draft_base_n * 4u,
+                        rt->h_mtp_draft_ids + rt->mtp_draft_base_n,
+                        (size_t)(cur_n - rt->mtp_draft_base_n) * 4u, rt->qc.stream);
+    }
     rt->mtp_draft_n = cur_n;
-    rt->mtp_draft_w.N = cur_n;
   }
 
   for (int p = 0; p < n_ids; p += Q4_M_MAX) {

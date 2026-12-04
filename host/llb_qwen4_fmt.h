@@ -53,6 +53,7 @@ static inline int q4_ggml_type_info(uint32_t ty, int* blck_bytes, int* blck_elem
     case Q4_TY_IQ2_S:   *blck_bytes = 82;  *blck_elems = 256; return 1;
     case Q4_TY_IQ4_XS:  *blck_bytes = 136; *blck_elems = 256; return 1;
     case Q4_TY_BF16:    *blck_bytes = 2;   *blck_elems = 1;   return 1;
+    case Q4_TY_Q8_SPLIT:*blck_bytes = 34;  *blck_elems = 32;  return 1;
     default: return 0;
   }
 }
@@ -80,6 +81,7 @@ static inline const char* q4_ggml_type_name(uint32_t ty) {
     case Q4_TY_IQ4_NL: return "IQ4_NL";
     case Q4_TY_IQ4_XS: return "IQ4_XS";
     case Q4_TY_BF16: return "BF16";
+    case Q4_TY_Q8_SPLIT: return "Q8_SPLIT";
     default: return "UNK";
   }
 }
@@ -965,6 +967,31 @@ static inline int q4_ple_gather_batch(Q4PleTable* ple, const Q4HParams* hp,
   int hd = hp->ple_head_dim;
   int n_prev = hp->ple_ngram_size - 1;
   int32_t rows[Q4_MAX_PLE_HEADS];
+  // Wave-2.5 I/O: submit parallel kernel readahead (QD=M*n_heads) for all RAM-LRU misses upfront!
+  if (!ple->disabled && ple->fd >= 0) {
+    int32_t tmp_hist[Q4_MAX_PLE_NGRAM];
+    memcpy(tmp_hist, prev_hist, sizeof tmp_hist);
+    for (int m = 0; m < M; m++) {
+      int32_t tok = tokens[m];
+      q4_ple_hash_rows(hp, tok, tmp_hist, rows);
+      for (int h = 0; h < n_heads; h++) {
+        int32_t rid = rows[h];
+        if (rid < 0 || (uint64_t)rid >= ple->n_rows) continue;
+        int hit = 0;
+        if (ple->slots && ple->n_sets > 0) {
+          uint32_t hs = ((uint32_t)rid * 2654435761u) & ple->set_mask;
+          const Q4PleSlot* set = &ple->slots[hs * 4];
+          for (int w = 0; w < 4; w++) if (set[w].row_id == rid) { hit = 1; break; }
+        }
+        if (!hit) {
+          posix_fadvise(ple->fd, (off_t)(ple->base_off + (uint64_t)rid * ple->row_bytes),
+                        (off_t)ple->row_bytes, POSIX_FADV_WILLNEED);
+        }
+      }
+      for (int s = n_prev - 1; s > 0; s--) tmp_hist[s] = tmp_hist[s - 1];
+      if (n_prev > 0) tmp_hist[0] = tok;
+    }
+  }
   for (int m = 0; m < M; m++) {
     int32_t tok = tokens[m];
     q4_ple_hash_rows(hp, tok, prev_hist, rows);
