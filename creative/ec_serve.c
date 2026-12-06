@@ -10,6 +10,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "ec_json.h"
+#include "ec_models.h"
 #include "ec_studio.h"
 #include "ec_wshard.h"
 
@@ -51,7 +52,7 @@ static void send_all(int fd, const void *buf, size_t len) {
 static void send_json(int fd, int code, const char *body) {
   const char *reason = code == 200 ? "OK" : code == 202 ? "Accepted" :
                        code == 401 ? "Unauthorized" : code == 403 ? "Forbidden" :
-                       code == 404 ? "Not Found" :
+                       code == 404 ? "Not Found" : code == 503 ? "Service Unavailable" :
                        code == 500 ? "Internal Server Error" : "Bad Request";
   char hdr[512];
   size_t blen = strlen(body);
@@ -246,7 +247,15 @@ static int json_get_str_array(const char *j, const char *key, char vals[][96], i
   return ec_json_get_str_array(j, key, &vals[0][0], 96, max_n);
 }
 
-// Auth check matching supervisor.mjs (X-Api-Key or Authorization: Bearer <key>)
+static int consttime_streq(const char *a, const char *b) {
+  size_t la = strlen(a), lb = strlen(b);
+  size_t n = la < lb ? la : lb;
+  unsigned char diff = (unsigned char)(la != lb);
+  for (size_t i = 0; i < n; i++) diff |= (unsigned char)(a[i] ^ b[i]);
+  return diff == 0;
+}
+
+// Auth check matching supervisor.mjs (X-Api-Key or Authorization: Bearer <key>, constant-time)
 static int check_auth(const char *raw_req, size_t hdr_len) {
   if (!g_api_key[0]) return 1;
   char *hdr = (char *)malloc(hdr_len + 1);
@@ -254,17 +263,16 @@ static int check_auth(const char *raw_req, size_t hdr_len) {
   memcpy(hdr, raw_req, hdr_len);
   hdr[hdr_len] = '\0';
   int ok = 0;
-  // Case-insensitive header scan line-by-line
   char *line = hdr;
   while (line && *line) {
     char *eol = strstr(line, "\r\n");
     if (eol) *eol = '\0';
     if (!strncasecmp(line, "X-Api-Key:", 10)) {
       const char *v = line + 10; while (*v == ' ') v++;
-      if (!strcmp(v, g_api_key)) ok = 1;
+      if (consttime_streq(v, g_api_key)) ok = 1;
     } else if (!strncasecmp(line, "Authorization:", 14)) {
       const char *v = line + 14; while (*v == ' ') v++;
-      if (!strncasecmp(v, "Bearer ", 7) && !strcmp(v + 7, g_api_key)) ok = 1;
+      if (!strncasecmp(v, "Bearer ", 7) && consttime_streq(v + 7, g_api_key)) ok = 1;
     }
     if (!eol) break;
     line = eol + 2;
@@ -701,6 +709,23 @@ static void stream_job_sse(int cfd, int job_id) {
 // ===========================================================================
 // Per-Connection Worker Thread (Full Parallel HTTP Handling!)
 // ===========================================================================
+#define EC_MAX_ACTIVE_CONNS 64
+static _Atomic int g_active_conns = 0;
+
+static ec_job_t *alloc_job_slot_locked(void) {
+  int start = (g_next_job_id - 1) % EC_MAX_JOBS;
+  for (int off = 0; off < EC_MAX_JOBS; off++) {
+    int slot = (start + off) % EC_MAX_JOBS;
+    ec_job_t *j = &g_jobs[slot];
+    if (j->id == 0 || (j->state != JOB_QUEUED && j->state != JOB_RUNNING)) {
+      free(j->flow_json);
+      memset(j, 0, sizeof *j);
+      return j;
+    }
+  }
+  return NULL;
+}
+
 typedef struct {
   int          cfd;
   ec_studio_t *st;
@@ -714,8 +739,9 @@ static void *client_thread(void *arg) {
 
   const size_t REQ_CAP = 32 * 1024 * 1024; // 32 MiB (supports WAV/MP3 audio + high-res image & ComfyUI PNG uploads)
   char *req = (char *)calloc(1, REQ_CAP);
-  if (!req) { close(cfd); return NULL; }
+  if (!req) { close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL; }
   size_t got = 0, hdr_end = 0, content_len = 0;
+  int bad_cl = 0;
   while (got < REQ_CAP - 1) {
     ssize_t r = read(cfd, req + got, REQ_CAP - 1 - got);
     if (r <= 0) break;
@@ -725,17 +751,28 @@ static void *client_thread(void *arg) {
       char *e = strstr(req, "\r\n\r\n");
       if (e) {
         hdr_end = (size_t)(e - req) + 4;
-        const char *cl = strstr(req, "Content-Length:");
-        if (!cl) cl = strstr(req, "content-length:");
-        if (cl && cl < e) content_len = (size_t)strtoull(cl + 15, NULL, 10);
+        char cl_val[64] = {0};
+        if (find_header_ci(req, hdr_end, "Content-Length", cl_val, sizeof cl_val)) {
+          char *ep = NULL;
+          unsigned long long cl = strtoull(cl_val, &ep, 10);
+          if (ep == cl_val || cl > (unsigned long long)(REQ_CAP - 1 - hdr_end)) {
+            bad_cl = 1;
+            break;
+          }
+          content_len = (size_t)cl;
+        }
       }
     }
-    if (hdr_end && got >= hdr_end + content_len) break;
+    if (hdr_end && got - hdr_end >= content_len) break;
   }
-  if (got < 10) { free(req); close(cfd); return NULL; }
+  if (bad_cl) {
+    send_json(cfd, 400, "{\"error\":\"invalid or oversized Content-Length\"}");
+    free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
+  }
+  if (got < 10) { free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL; }
 
   char method[16] = {0}, path[256] = {0};
-  if (sscanf(req, "%15s %255s", method, path) != 2) { free(req); close(cfd); return NULL; }
+  if (sscanf(req, "%15s %255s", method, path) != 2) { free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL; }
   char query[256] = {0};
   char *qmark = strchr(path, '?');
   if (qmark) { snprintf(query, sizeof query, "%s", qmark + 1); *qmark = '\0'; }
@@ -750,16 +787,20 @@ static void *client_thread(void *arg) {
         "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
         "Connection: close\r\n\r\n";
     send_all(cfd, opt, strlen(opt));
-    free(req); close(cfd); return NULL;
+    free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
   }
 
   if (!check_auth(req, hdr_end ? hdr_end : got)) {
     send_json(cfd, 401, "{\"error\":\"unauthorized\"}");
-    free(req); close(cfd); return NULL;
+    free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
   }
 
   const size_t RESP_CAP = 262144;
   char *resp = (char *)malloc(RESP_CAP);
+  if (!resp) {
+    send_json(cfd, 503, "{\"error\":\"server out of memory\"}");
+    free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
+  }
   ec_studio_info_t info;
   ec_studio_get_info(st, &info);
 
@@ -777,7 +818,7 @@ static void *client_thread(void *arg) {
         "\"vram_pool_used_mb\":%.2f,\"vram_pool_budget_mb\":%.2f,"
         "\"models_discovered\":%d,\"storage_roots\":%d,\"loras_discovered\":%d,"
         "\"checkpoints_discovered\":%d,\"recipes_count\":%d,"
-        "\"modalities\":[\"z_image_turbo_6b\",\"flux2_photoreal\",\"flux2_base_4b\",\"flux2_img2img\",\"flux2_inpaint_outpaint\",\"flux2_tile_upscale_2x\",\"acestep_1.5_xl_4b\",\"acestep_1.5_sft\",\"acestep_1.5_music\",\"acestep_8stem_repaint_extend\",\"studio_master_lufs\",\"trellis2_3d\",\"trellis2_512_ovoxel_pbr\",\"trellis2_color0_pbr\",\"trellis2_photo_multiview\",\"idol_3dgs_1m\",\"ltx2.3_22b_joint_av\",\"wan2.2_video\",\"wan2.2_hero_i2v\",\"wan2.2_i2v_flf2v\",\"qlora_nf4_fp8_dora_loha_lokr\",\"lora_delta_hotswap_8ms\",\"vae_arena_slab\",\"vram_lease_broker\",\"image\",\"3d_glb_splat\",\"music_stems\",\"video_nvenc_mp4\",\"video_av_ltx\",\"realtime_video_shm\",\"comfyui_dag\",\"comfyui_import\",\"lora_stack\",\"network_storage\",\"prompt_recipes\",\"async_jobs_sse\",\"cowrie_v2_shani\",\"cowrie_statepages\",\"cowrie_trust_membrane\",\"cowrie_lenses\",\"wshard_v030_cartridge\"]}",
+        "\"modalities\":[\"z_image_turbo_6b\",\"flux2_photoreal\",\"flux2_base_4b\",\"flux1_mmdit\",\"sd3_5_mmditx\",\"qwen_image_msrope\",\"sana_linear_dit\",\"flux2_img2img\",\"flux2_inpaint_outpaint\",\"flux2_tile_upscale_2x\",\"acestep_1.5_xl_4b\",\"acestep_1.5_sft\",\"acestep_1.5_music\",\"acestep_8stem_repaint_extend\",\"studio_master_lufs\",\"trellis2_3d\",\"trellis2_512_ovoxel_pbr\",\"trellis2_color0_pbr\",\"trellis2_photo_multiview\",\"idol_3dgs_1m\",\"ltx2.3_22b_joint_av\",\"wan2.2_video\",\"hunyuan_video_3d\",\"cogvideox_3d_adaln\",\"wan2.2_hero_i2v\",\"wan2.2_i2v_flf2v\",\"qlora_nf4_fp8_dora_loha_lokr\",\"lora_delta_hotswap_8ms\",\"vae_arena_slab\",\"vram_lease_broker\",\"image\",\"3d_glb_splat\",\"music_stems\",\"video_nvenc_mp4\",\"video_av_ltx\",\"realtime_video_shm\",\"comfyui_dag\",\"comfyui_import\",\"lora_stack\",\"network_storage\",\"prompt_recipes\",\"async_jobs_sse\",\"cowrie_v2_shani\",\"cowrie_statepages\",\"cowrie_trust_membrane\",\"cowrie_lenses\",\"wshard_v030_cartridge\"]}",
         info.backend[0] ? info.backend : "cuda",
         g_api_key[0] ? "true" : "false",
         info.photoreal_ready ? "true" : "false",
@@ -842,8 +883,11 @@ static void *client_thread(void *arg) {
     if (sanitize_artifact_name(out_name_raw, out_name, sizeof out_name) != 0) {
       send_json(cfd, 400, "{\"ok\":false,\"error\":\"invalid output_name\"}");
     } else {
-      if (!strstr(out_name, ".wshard") && strlen(out_name) + 8 < sizeof out_name) {
-        strcat(out_name, ".wshard");
+      if (!strstr(out_name, ".wshard")) {
+        size_t cur_len = strlen(out_name);
+        if (cur_len + 8 < sizeof out_name) {
+          snprintf(out_name + cur_len, sizeof out_name - cur_len, ".wshard");
+        }
       }
       int bad_in = 0;
       uint8_t *media_buf = NULL;
@@ -1042,9 +1086,12 @@ static void *client_thread(void *arg) {
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/jobs")) {
     pthread_mutex_lock(&g_jobs_mu);
-    int slot = (g_next_job_id - 1) % EC_MAX_JOBS;
-    ec_job_t *j = &g_jobs[slot];
-    memset(j, 0, sizeof *j);
+    ec_job_t *j = alloc_job_slot_locked();
+    if (!j) {
+      pthread_mutex_unlock(&g_jobs_mu);
+      send_json(cfd, 503, "{\"error\":\"job queue full\"}");
+      free(resp); free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
+    }
     j->id = g_next_job_id++;
     j->st = st;
     j->state = JOB_QUEUED;
@@ -1122,14 +1169,20 @@ static void *client_thread(void *arg) {
     pthread_mutex_unlock(&g_jobs_mu);
 
     pthread_t th;
-    pthread_create(&th, NULL, job_runner_thread, j);
-    pthread_detach(th);
-
-    snprintf(resp, 32768,
-        "{\"ok\":true,\"job_id\":%d,\"status_url\":\"/v1/jobs/%d\","
-        "\"events_url\":\"/v1/jobs/%d/events\",\"cancel_url\":\"/v1/jobs/%d/cancel\"}",
-        jid, jid, jid, jid);
-    send_json(cfd, 202, resp);
+    if (pthread_create(&th, NULL, job_runner_thread, j) != 0) {
+      pthread_mutex_lock(&g_jobs_mu);
+      j->state = JOB_FAILED;
+      snprintf(j->stage, sizeof j->stage, "spawn_failed");
+      pthread_mutex_unlock(&g_jobs_mu);
+      send_json(cfd, 503, "{\"error\":\"failed to spawn job worker\"}");
+    } else {
+      pthread_detach(th);
+      snprintf(resp, 32768,
+          "{\"ok\":true,\"job_id\":%d,\"status_url\":\"/v1/jobs/%d\","
+          "\"events_url\":\"/v1/jobs/%d/events\",\"cancel_url\":\"/v1/jobs/%d/cancel\"}",
+          jid, jid, jid, jid);
+      send_json(cfd, 202, resp);
+    }
   } else if (!strcmp(method, "GET") && !strncmp(path, "/v1/jobs/", 9)) {
     int jid = atoi(path + 9);
     if (strstr(path, "/events")) {
@@ -1147,6 +1200,9 @@ static void *client_thread(void *arg) {
     if (j) { atomic_store(&j->cancel_req, 1); pthread_cond_broadcast(&g_jobs_cv); }
     pthread_mutex_unlock(&g_jobs_mu);
     send_json(cfd, j ? 200 : 404, j ? "{\"ok\":true,\"cancel_requested\":true}" : "{\"error\":\"job not found\"}");
+  } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/creative/architectures")) {
+    ec_architectures_to_json(resp, RESP_CAP);
+    send_json(cfd, 200, resp);
   } else if (!strcmp(method, "GET") && !strcmp(path, "/v1/creative/models")) {
     ec_studio_models_json(st, resp, 32768);
     send_json(cfd, 200, resp);
@@ -1324,7 +1380,7 @@ static void *client_thread(void *arg) {
   } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/creative/trust/gate")) {
     char action[96], tool[128], dest[128], sess[128];
     char arg_vals[32][96];
-    const char *arg_ptrs[32];
+    const char *arg_ptrs[32] = {0};
     json_get_str(body, "action", action, sizeof action, "unknown");
     json_get_str(body, "tool", tool, sizeof tool, action);
     json_get_str(body, "dest", dest, sizeof dest, "");
@@ -1532,10 +1588,12 @@ static void *client_thread(void *arg) {
     }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/flows/queue")) {
     pthread_mutex_lock(&g_jobs_mu);
-    int slot = (g_next_job_id - 1) % EC_MAX_JOBS;
-    ec_job_t *j = &g_jobs[slot];
-    free(j->flow_json);
-    memset(j, 0, sizeof *j);
+    ec_job_t *j = alloc_job_slot_locked();
+    if (!j) {
+      pthread_mutex_unlock(&g_jobs_mu);
+      send_json(cfd, 503, "{\"error\":\"job queue full\"}");
+      free(resp); free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
+    }
     j->id = g_next_job_id++;
     j->st = st;
     j->state = JOB_QUEUED;
@@ -1543,23 +1601,37 @@ static void *client_thread(void *arg) {
     snprintf(j->kind, sizeof j->kind, "flow");
     snprintf(j->stage, sizeof j->stage, "queued");
     j->flow_json = (char *)malloc(body_len + 1);
-    if (j->flow_json) { memcpy(j->flow_json, body, body_len); j->flow_json[body_len] = '\0'; }
+    if (!j->flow_json) {
+      j->state = JOB_FAILED;
+      pthread_mutex_unlock(&g_jobs_mu);
+      send_json(cfd, 503, "{\"error\":\"out of memory\"}");
+      free(resp); free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
+    }
+    memcpy(j->flow_json, body, body_len);
+    j->flow_json[body_len] = '\0';
     int jid = j->id;
     pthread_mutex_unlock(&g_jobs_mu);
 
     pthread_t th;
-    pthread_create(&th, NULL, job_runner_thread, j);
-    pthread_detach(th);
-
-    snprintf(resp, 4096,
-        "{\"ok\":true,\"job_id\":%d,\"status_url\":\"/v1/jobs/%d\","
-        "\"events_url\":\"/v1/jobs/%d/events\",\"cancel_url\":\"/v1/jobs/%d/cancel\"}",
-        jid, jid, jid, jid);
-    send_json(cfd, 202, resp);
+    if (pthread_create(&th, NULL, job_runner_thread, j) != 0) {
+      pthread_mutex_lock(&g_jobs_mu);
+      j->state = JOB_FAILED;
+      pthread_mutex_unlock(&g_jobs_mu);
+      send_json(cfd, 503, "{\"error\":\"failed to spawn flow worker\"}");
+    } else {
+      pthread_detach(th);
+      snprintf(resp, 4096,
+          "{\"ok\":true,\"job_id\":%d,\"status_url\":\"/v1/jobs/%d\","
+          "\"events_url\":\"/v1/jobs/%d/events\",\"cancel_url\":\"/v1/jobs/%d/cancel\"}",
+          jid, jid, jid, jid);
+      send_json(cfd, 202, resp);
+    }
   } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/flows/run")) {
     ec_studio_result_t r; char err[256] = {0};
     char *nouts = (char *)malloc(24576);
-    if (ec_studio_run_flow_ex(st, body, NULL, NULL, &r, nouts, 24576, err, sizeof err) == 0) {
+    if (!nouts) {
+      send_json(cfd, 503, "{\"error\":\"out of memory\"}");
+    } else if (ec_studio_run_flow_ex(st, body, NULL, NULL, &r, nouts, 24576, err, sizeof err) == 0) {
       snprintf(resp, RESP_CAP,
           "{\"ok\":true,\"executed\":%d,\"cache_hits\":%d,\"vram_evictions\":%d,"
           "\"gpu_ms\":%.2f,\"image_url\":\"%s\",\"glb_url\":\"%s\",\"music_url\":\"%s\",\"mp4_url\":\"%s\","
@@ -1569,10 +1641,12 @@ static void *client_thread(void *arg) {
           r.file_aux[0]  ? basename_safe(r.file_aux)  : "",
           r.stem_files[0][0] ? basename_safe(r.stem_files[0]) : "",
           r.file_mp4[0] ? basename_safe(r.file_mp4) : "",
-          (nouts && nouts[0] == '{') ? nouts : "{}");
+          (nouts[0] == '{') ? nouts : "{}");
       send_json(cfd, 200, resp);
     } else {
-      snprintf(resp, 4096, "{\"error\":\"%s\"}", err[0] ? err : "flow failed");
+      char err_esc[512];
+      ec_json_esc(err[0] ? err : "flow failed", err_esc, sizeof err_esc);
+      snprintf(resp, 4096, "{\"error\":\"%s\"}", err_esc);
       send_json(cfd, 400, resp);
     }
     free(nouts);
@@ -1583,6 +1657,7 @@ static void *client_thread(void *arg) {
   free(resp);
   free(req);
   close(cfd);
+  atomic_fetch_sub(&g_active_conns, 1);
   return NULL;
 }
 
@@ -1621,11 +1696,17 @@ int main(int argc, char **argv) {
 
   if (parent_fd >= 0) {
     pthread_t pw;
-    pthread_create(&pw, NULL, parent_watch_thread, &parent_fd);
-    pthread_detach(pw);
+    if (pthread_create(&pw, NULL, parent_watch_thread, &parent_fd) == 0) {
+      pthread_detach(pw);
+    }
   }
 
   int sfd = socket(AF_INET, SOCK_STREAM, 0);
+  if (sfd < 0) {
+    fprintf(stderr, "eureka-creative-serve: socket() failed: %s\n", strerror(errno));
+    ec_studio_destroy(st);
+    return 1;
+  }
   int yes = 1;
   setsockopt(sfd, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
   struct sockaddr_in addr;
@@ -1635,6 +1716,7 @@ int main(int argc, char **argv) {
   addr.sin_port = htons((uint16_t)port);
   if (bind(sfd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(sfd, 64) != 0) {
     fprintf(stderr, "eureka-creative-serve: bind/listen on 127.0.0.1:%d failed: %s\n", port, strerror(errno));
+    close(sfd);
     ec_studio_destroy(st);
     return 1;
   }
@@ -1656,11 +1738,29 @@ int main(int argc, char **argv) {
     if (sel > 0 && FD_ISSET(sfd, &rfds)) {
       int cfd = accept(sfd, NULL, NULL);
       if (cfd >= 0) {
+        if (atomic_fetch_add(&g_active_conns, 1) >= EC_MAX_ACTIVE_CONNS) {
+          atomic_fetch_sub(&g_active_conns, 1);
+          send_json(cfd, 503, "{\"error\":\"too many concurrent connections\"}");
+          close(cfd);
+          continue;
+        }
         conn_arg_t *ca = (conn_arg_t *)malloc(sizeof *ca);
+        if (!ca) {
+          atomic_fetch_sub(&g_active_conns, 1);
+          send_json(cfd, 503, "{\"error\":\"out of memory\"}");
+          close(cfd);
+          continue;
+        }
         ca->cfd = cfd; ca->st = st;
         pthread_t th;
-        pthread_create(&th, NULL, client_thread, ca);
-        pthread_detach(th);
+        if (pthread_create(&th, NULL, client_thread, ca) != 0) {
+          free(ca);
+          atomic_fetch_sub(&g_active_conns, 1);
+          send_json(cfd, 503, "{\"error\":\"thread spawn failed\"}");
+          close(cfd);
+        } else {
+          pthread_detach(th);
+        }
       }
     }
   }

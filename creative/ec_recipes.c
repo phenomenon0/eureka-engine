@@ -72,7 +72,28 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "Minimalist International Typographic Style architectural exhibition poster on textured heavyweight cotton paper, bold black Helvetica headline 'EUREKA 2026' aligned to crisp Swiss grid, burnt vermilion geometric accent circle, raking gallery spotlight, studio photograph",
     "Z-Image-Turbo 6B · Swiss Typography · 8 steps", "z_image_turbo_bf16", "", 0.0f, 896, 1152, 8, 1968, 1
   },
-  // --- Cinema Video (Wan 2.2 TI2V-5B 720p24 BT.709 CQ16 + RES-Multistep + HSToric/Cinemagraph) (6) ---
+  // --- Expanded Multi-Architecture Image Models (FLUX.1, SD 3.5 MMDiT-X, Qwen-Image, Sana Linear) ---
+  {
+    "flux1-dev-editorial-35mm", "FLUX.1-dev 12B — 19+38 MMDiT Cinema Portrait", "Portrait", "image",
+    "Candid 35mm Leica M11 photograph of an architect sketching blueprints inside a sunlit Nordic timber studio, natural dust motes, authentic skin texture, Kodak Portra 400 color science, shallow f/1.4 bokeh",
+    "FLUX.1-dev (19+38 MMDiT) · 20 steps · CFG 3.5", "flux1_dev_bf16", "", 0.0f, 1024, 1024, 20, 1971, 1
+  },
+  {
+    "sd35-large-mmditx-arch", "SD 3.5 Large MMDiT-X — Dual-Attn Architecture", "Architecture", "image",
+    "Sun-drenched modernist limestone museum atrium with monumental curved skylight casting crisp geometric light ribs across travertine floor, architectural digest photography, 24mm tilt-shift f/8",
+    "SD 3.5 Large MMDiT-X · Dual Img Attn + QK-Norm", "sd35_large_mmditx_bf16", "", 0.0f, 1024, 1024, 28, 3501, 1
+  },
+  {
+    "qwen-image-msrope-poster", "Qwen-Image MMDiT — MSRoPE Bilingual Typography", "Design", "image",
+    "Gallery exhibition poster photograph with crisp bilingual typography 'EUREKA FRONTIER / 2026' embossed on heavy archival rag paper, brushed brass caliper beside warm morning shadow",
+    "Qwen-Image (MSRoPE 2D+Text MMDiT) · 24 steps", "qwen_image_bf16", "", 0.0f, 1024, 1024, 24, 2026, 1
+  },
+  {
+    "sana-linear-4k-fast", "Sana Linear-DiT 1.6B — 32x DC-AE Ultra-Fast", "Landscape", "image",
+    "Sweeping alpine sunrise over jagged Dolomites limestone spires shrouded in translucent gold mist, razor-sharp distant mountain ridges, medium format digital landscape photograph",
+    "Sana Linear-Attn + Mix-FFN · 32x DC-AE · 16 steps", "sana_1600m_linear_bf16", "", 0.0f, 1024, 1024, 16, 1600, 1
+  },
+  // --- Cinema Video (Wan 2.2 TI2V-5B + HunyuanVideo 3D MMDiT + CogVideoX Expert-AdaLN) ---
   {
     "cinema-video-dolly", "720p24 Cinema — 35mm Orbital Dolly", "Video", "video",
     "Slow cinematic 35mm orbital camera dolly around a rain-beaded vintage bronze astrolabe glowing softly by candlelight inside an observatory, smooth temporal continuity, shallow focus pull, warm practical tungsten key light, BT.709 24fps",
@@ -102,6 +123,16 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "vertical-reel-fashion", "Vertical 9:16 Editorial Fashion Reel", "Video Vertical", "video",
     "Vertical 9:16 fashion film of silk trench coat billowing in golden hour wind on a brutalist Milan rooftop, medium telephoto 85mm tracking shot, natural film grain, editorial cinema",
     "Wan 2.2 TI2V-5B · 704x1280 Vertical 24fps", "wan2.2_ti2v_5b_fp16", "", 0.0f, 704, 1280, 28, 916, 1
+  },
+  {
+    "hunyuan-video-3d-cinema", "HunyuanVideo 13B — 20+40 Dual+Single 3D MMDiT", "Video", "video",
+    "Anamorphic 35mm cinema tracking shot following a vintage steam locomotive crossing a mist-veiled Scottish highland stone viaduct at dawn, billowing white plumes, golden sidelight, 24fps",
+    "HunyuanVideo (3D RoPE MMDiT) · 1280x720 24fps", "hunyuan_video_bf16", "", 0.0f, 1280, 720, 30, 8801, 1
+  },
+  {
+    "cogvideox-5b-adaln-motion", "CogVideoX-5B — 3D Expert-AdaLN Fluid Physics", "Video", "video",
+    "High-speed macro cinema shot of molten amber glass being spun and shaped by a master Murano glassblower, glowing incandescent reflections, smooth fluid motion continuity, 24fps",
+    "CogVideoX-5B (3D Expert-AdaLN DiT) · 720x480", "cogvideox_5b_bf16", "", 0.0f, 720, 480, 28, 5001, 1
   },
   // --- 3D Assets (TRELLIS.2 1.3B + 1024px Telephoto Softbox Ref + Taubin + COLOR_0 PBR) (4) ---
   {

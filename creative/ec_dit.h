@@ -12,18 +12,32 @@
 extern "C" {
 #endif
 
+typedef enum {
+  EC_DIT_ATTN_STANDARD    = 0, // Exact FA2 (FP16) or Fast SageAttn-I8
+  EC_DIT_ATTN_LINEAR_RELU = 1, // Sana O(N * D^2) ReLU Linear Attention
+} ec_dit_attn_mode_t;
+
+typedef enum {
+  EC_DIT_FFN_GELU      = 0, // Standard Bias+GELU MLP
+  EC_DIT_FFN_MIX_DW3X3 = 1, // Sana Mix-FFN (Up -> 3x3 Depthwise Conv + SiLU -> Down)
+} ec_dit_ffn_mode_t;
+
 typedef struct {
   int32_t       dim;            // hidden size E = n_heads * head_dim
   int32_t       n_heads;
   int32_t       head_dim;       // 64 or 128
   int32_t       ffn_dim;        // e.g. 4 * dim
-  int32_t       ndims;          // 1 (Music), 2 (Image), 3 (Video / 3D O-Voxel)
+  int32_t       ndims;          // 1 (Music), 2 (Image), 3 (Video / 3D O-Voxel / MSRoPE)
   int32_t       axis_dims[3];   // RoPE dims per axis
   float         rope_theta;
   float         eps;
   int32_t       norm_mode;      // 0=LN, 1=RMSNorm, 2=RMSNorm*w
   int32_t       block_causal;   // 0=bidirectional, >0=chunk size (Self-Forcing realtime video)
   ec_modality_t modality;
+  int32_t       attn_mode;      // ec_dit_attn_mode_t (0=FA2/Sage, 1=Sana Linear ReLU)
+  int32_t       ffn_mode;       // ec_dit_ffn_mode_t  (0=GELU, 1=Mix-FFN 3x3 DWConv+SiLU)
+  int32_t       grid_h;         // optional 2D spatial height for Mix-FFN (0 -> auto sqrt)
+  int32_t       grid_w;         // optional 2D spatial width  for Mix-FFN (0 -> auto N/grid_h)
 } ec_dit_cfg_t;
 
 // Device weight pointers for a single DiT transformer block (F16 matrices, F32 norms/modulations)
@@ -38,6 +52,7 @@ typedef struct {
   float  *b_fc2;    // [E] (optional)
   float  *qk_norm_q;// [head_dim] (optional)
   float  *qk_norm_k;// [head_dim] (optional)
+  float  *dw_conv3x3; // [ffn_dim * 9] optional Sana Mix-FFN depthwise 3x3 kernel
   // adaLN-Zero conditioning vectors [E] for current timestep
   float  *shift_msa;
   float  *scale_msa;
@@ -74,6 +89,8 @@ typedef struct {
   float  *lora_f32;   // [N, max_lora_rank]
   __half *lora_f16;   // [N, max_lora_rank]
   float  *mag_stats;  // [2] GPU L1 stats
+  float  *lin_kv_d;   // [H, D, D] Sana O(N*D^2) linear attention KV accumulator
+  float  *lin_z_d;    // [H, D]    Sana linear attention normalizer
 
   // Captured CUDA Graph for replay (plus portable replay bindings when stream capture is unsupported)
   cudaGraph_t        graph;

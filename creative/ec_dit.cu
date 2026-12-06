@@ -2,6 +2,7 @@
 // 100% Native Eureka CUDA. Zero external ML frameworks.
 
 #include "ec_dit.h"
+#include "ec_av_turbo.cuh"
 #include <math.h>
 #include <stdio.h>
 #include <string.h>
@@ -41,6 +42,8 @@ int ec_dit_ws_alloc(ec_dit_ws_t *ws, const ec_dit_cfg_t *cfg, int32_t n_tokens, 
   EC_CK(cudaMalloc(&ws->lora_f32, N * (size_t)ws->max_lora_rank * sizeof(float)));
   EC_CK(cudaMalloc(&ws->lora_f16, N * (size_t)ws->max_lora_rank * sizeof(__half)));
   EC_CK(cudaMalloc(&ws->mag_stats, 2 * sizeof(float)));
+  EC_CK(cudaMalloc(&ws->lin_kv_d, H * D * D * sizeof(float)));
+  EC_CK(cudaMalloc(&ws->lin_z_d,  H * D * sizeof(float)));
 
   // Zero padded tail of Q/K/V planes once so pad rows never contain NaNs
   EC_CK(cudaMemset(ws->q_h, 0, H * NP * D * sizeof(__half)));
@@ -57,7 +60,8 @@ void ec_dit_ws_free(ec_dit_ws_t *ws) {
   void *ptrs[] = {
     ws->norm_f32, ws->norm_f16, ws->qkv_f32, ws->q_h, ws->k_h, ws->v_h,
     ws->q_i8, ws->k_i8, ws->q_sc, ws->k_sc, ws->attn_f32, ws->attn_f16,
-    ws->proj_f32, ws->ffn_f32, ws->ffn_f16, ws->lora_f32, ws->lora_f16, ws->mag_stats
+    ws->proj_f32, ws->ffn_f32, ws->ffn_f16, ws->lora_f32, ws->lora_f16, ws->mag_stats,
+    ws->lin_kv_d, ws->lin_z_d
   };
   for (size_t i = 0; i < sizeof(ptrs) / sizeof(ptrs[0]); i++) cudaFree(ptrs[i]);
   memset(ws, 0, sizeof *ws);
@@ -107,8 +111,14 @@ int ec_dit_block_forward(
                         cfg->ndims, cfg->axis_dims, cfg->rope_theta, cfg->eps, stream))
     return -1;
 
-  // 4. Dual-Tier Attention (Exact FP16 FA2 Oracle vs Fast SageAttention INT8 Q/K)
-  if (tier == EC_TIER_FAST) {
+  // 4. Multi-Mode Attention: Sana O(N*D^2) ReLU Linear Attention vs SageAttn-I8 vs Exact FA2
+  if (cfg->attn_mode == EC_DIT_ATTN_LINEAR_RELU) {
+    if (ec_av_linear_attn_relu_f16(ws->q_h, ws->k_h, ws->v_h,
+                                   ws->lin_kv_d, ws->lin_z_d,
+                                   ws->attn_f32, ws->attn_f16,
+                                   N, ws->n_pad, cfg->n_heads, cfg->head_dim, stream))
+      return -1;
+  } else if (tier == EC_TIER_FAST) {
     if (ec_launch_sage_attn_i8(ws->q_h, ws->k_h, ws->v_h,
                                ws->q_i8, ws->k_i8, ws->q_sc, ws->k_sc,
                                ws->attn_f32, ws->attn_f16,
@@ -134,10 +144,21 @@ int ec_dit_block_forward(
                            ws->norm_f32, ws->norm_f16, N, E, cfg->eps, cfg->norm_mode, stream))
     return -1;
 
-  // 7. FFN Up (fused bias+GELU -> F16) -> FFN Down -> Gated Residual
-  if (ec_launch_gemm_f16(ws->norm_f16, w->w_fc1, w->b_fc1, nullptr,
-                         ws->ffn_f32, ws->ffn_f16, N, F, E, 3, stream))
-    return -1;
+  // 7. FFN Up -> Optional Mix-FFN 3x3 Depthwise Spatial Conv (Sana) -> FFN Down -> Gated Residual
+  if (cfg->ffn_mode == EC_DIT_FFN_MIX_DW3X3) {
+    if (ec_launch_gemm_f16(ws->norm_f16, w->w_fc1, w->b_fc1, nullptr,
+                           ws->ffn_f32, nullptr, N, F, E, w->b_fc1 ? 1 : 0, stream))
+      return -1;
+    int gh = cfg->grid_h > 0 ? cfg->grid_h : (int)sqrtf((float)N);
+    if (gh < 1) gh = 1;
+    while (gh > 1 && (N % gh) != 0) gh--;
+    int gw = (cfg->grid_w > 0 && cfg->grid_h > 0 && cfg->grid_h * cfg->grid_w == N) ? cfg->grid_w : (N / gh);
+    ec_av_launch_depthwise_conv3x3_silu_f16(ws->ffn_f32, w->dw_conv3x3, nullptr, ws->ffn_f16, gh, gw, F, stream);
+  } else {
+    if (ec_launch_gemm_f16(ws->norm_f16, w->w_fc1, w->b_fc1, nullptr,
+                           ws->ffn_f32, ws->ffn_f16, N, F, E, 3, stream))
+      return -1;
+  }
   if (ec_launch_gemm_f16(ws->ffn_f16, w->w_fc2, w->b_fc2, nullptr,
                          ws->proj_f32, nullptr, N, E, F, w->b_fc2 ? 1 : 0, stream))
     return -1;

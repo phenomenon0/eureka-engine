@@ -671,16 +671,19 @@ typedef struct {
   fx_mat_t img_qkv, img_proj, img_mlp0, img_mlp2;
   fx_mat_t txt_qkv, txt_proj, txt_mlp0, txt_mlp2;
   float   *img_qn, *img_kn, *txt_qn, *txt_kn;
+  uint16_t *img_mod, *txt_mod; // optional FLUX.1 per-block AdaLN [6*E, E]
 } fx_double_w_t;
 
 typedef struct {
   fx_mat_t lin1, lin2;
   float   *qn, *kn;
+  uint16_t *mod; // optional FLUX.1 per-block AdaLN [3*E, E]
 } fx_single_w_t;
 
 typedef struct {
   int loaded;
   int exact_mode;
+  ec_flux_arch_cfg_t arch;
   char ckpt_path[512];
   char lora_sig[1024];
   int  lora_hits;
@@ -689,10 +692,13 @@ typedef struct {
   int  delta_swaps;
 
   uint16_t *img_in, *txt_in, *time_in0, *time_in1;
+  uint16_t *guidance_in0, *guidance_in1; // optional FLUX.1-dev guidance embedder
   uint16_t *mod_img, *mod_txt, *mod_sng;
   uint16_t *final_mod, *final_lin;
-  fx_double_w_t dbl[5];
-  fx_single_w_t sng[20];
+  fx_double_w_t *dbl;
+  fx_single_w_t *sng;
+  int            n_double;
+  int            n_single;
 } fx_dit_resident_t;
 
 typedef struct {
@@ -946,22 +952,93 @@ static void free_fx_mat(fx_mat_t *m) {
   memset(m, 0, sizeof *m);
 }
 
+static void fill_flux_arch_cfg(const ec_safetensors_t *st, ec_flux_arch_cfg_t *cfg) {
+  memset(cfg, 0, sizeof *cfg);
+  int max_dbl = -1, max_sng = -1, has_guidance = 0, has_per_blk_mod = 0, has_shared_mod = 0;
+  int patch_in = 0, txt_in = 0, dim = 0, ffn = 0;
+  for (uint32_t i = 0; i < st->n_tensors; i++) {
+    const ec_st_entry_t *e = &st->entries[i];
+    const char *n = e->name;
+    if (strstr(n, "guidance_in.")) has_guidance = 1;
+    if (strstr(n, "double_blocks.0.img_mod.")) has_per_blk_mod = 1;
+    if (strstr(n, "double_stream_modulation_img.")) has_shared_mod = 1;
+    const char *dp = strstr(n, "double_blocks.");
+    if (dp) { int bi = atoi(dp + 14); if (bi > max_dbl) max_dbl = bi; }
+    const char *sp = strstr(n, "single_blocks.");
+    if (sp) { int bi = atoi(sp + 14); if (bi > max_sng) max_sng = bi; }
+    if (e->rank == 2) {
+      if (strstr(n, "img_in.weight")) { dim = (int)e->shape[0]; patch_in = (int)e->shape[1]; }
+      if (strstr(n, "txt_in.weight")) { txt_in = (int)e->shape[1]; }
+      if (strstr(n, "double_blocks.0.img_mlp.0.weight")) { ffn = (int)e->shape[0]; }
+    }
+  }
+  int is_v1 = (has_per_blk_mod || has_guidance || patch_in == 64) && !has_shared_mod;
+  if (is_v1) {
+    cfg->variant         = has_guidance ? EC_FLUX_VARIANT_V1_DEV : EC_FLUX_VARIANT_V1_SCHNELL;
+    cfg->n_double        = (max_dbl >= 0) ? (max_dbl + 1) : 19;
+    cfg->n_single        = (max_sng >= 0) ? (max_sng + 1) : 38;
+    cfg->dim             = dim > 0 ? dim : 3072;
+    cfg->head_dim        = (cfg->dim >= 512 && cfg->dim % 128 == 0) ? 128 : 64;
+    cfg->n_heads         = cfg->dim / cfg->head_dim;
+    cfg->ffn_dim         = ffn > 0 ? ffn : (cfg->dim * 4);
+    cfg->patch_in_dim    = patch_in > 0 ? patch_in : 64;
+    cfg->txt_in_dim      = txt_in > 0 ? txt_in : 4096;
+    cfg->has_guidance_in = has_guidance;
+    cfg->per_block_mod   = 1;
+    cfg->uses_swiglu     = 0;
+    cfg->rope_theta      = 10000.0f;
+  } else {
+    cfg->variant         = EC_FLUX_VARIANT_V2_KLEIN;
+    cfg->n_double        = (max_dbl >= 0) ? (max_dbl + 1) : 5;
+    cfg->n_single        = (max_sng >= 0) ? (max_sng + 1) : 20;
+    cfg->dim             = dim > 0 ? dim : 3072;
+    cfg->head_dim        = (cfg->dim >= 512 && cfg->dim % 128 == 0) ? 128 : 64;
+    cfg->n_heads         = cfg->dim / cfg->head_dim;
+    cfg->ffn_dim         = (ffn > 0) ? (ffn / 2) : (cfg->dim * 3);
+    cfg->patch_in_dim    = patch_in > 0 ? patch_in : 128;
+    cfg->txt_in_dim      = txt_in > 0 ? txt_in : 7680;
+    cfg->has_guidance_in = 0;
+    cfg->per_block_mod   = 0;
+    cfg->uses_swiglu     = 1;
+    cfg->rope_theta      = 2000.0f;
+  }
+}
+
+extern "C" int ec_flux_probe_variant(const char *ckpt_path, ec_flux_arch_cfg_t *out_cfg) {
+  if (!ckpt_path || !out_cfg) return -1;
+  ec_safetensors_t st;
+  char err[128] = {0};
+  if (ec_st_open(&st, ckpt_path, err, sizeof err) != 0) return -1;
+  fill_flux_arch_cfg(&st, out_cfg);
+  ec_st_close(&st);
+  return 0;
+}
+
 static void free_dit_resident(fx_dit_resident_t *d) {
   if (!d || !d->loaded) return;
   cudaFree(d->img_in); cudaFree(d->txt_in); cudaFree(d->time_in0); cudaFree(d->time_in1);
+  cudaFree(d->guidance_in0); cudaFree(d->guidance_in1);
   cudaFree(d->mod_img); cudaFree(d->mod_txt); cudaFree(d->mod_sng);
   cudaFree(d->final_mod); cudaFree(d->final_lin);
-  for (int i = 0; i < 5; i++) {
-    free_fx_mat(&d->dbl[i].img_qkv); free_fx_mat(&d->dbl[i].img_proj);
-    free_fx_mat(&d->dbl[i].img_mlp0); free_fx_mat(&d->dbl[i].img_mlp2);
-    free_fx_mat(&d->dbl[i].txt_qkv); free_fx_mat(&d->dbl[i].txt_proj);
-    free_fx_mat(&d->dbl[i].txt_mlp0); free_fx_mat(&d->dbl[i].txt_mlp2);
-    cudaFree(d->dbl[i].img_qn); cudaFree(d->dbl[i].img_kn);
-    cudaFree(d->dbl[i].txt_qn); cudaFree(d->dbl[i].txt_kn);
+  if (d->dbl) {
+    for (int i = 0; i < d->n_double; i++) {
+      free_fx_mat(&d->dbl[i].img_qkv); free_fx_mat(&d->dbl[i].img_proj);
+      free_fx_mat(&d->dbl[i].img_mlp0); free_fx_mat(&d->dbl[i].img_mlp2);
+      free_fx_mat(&d->dbl[i].txt_qkv); free_fx_mat(&d->dbl[i].txt_proj);
+      free_fx_mat(&d->dbl[i].txt_mlp0); free_fx_mat(&d->dbl[i].txt_mlp2);
+      cudaFree(d->dbl[i].img_qn); cudaFree(d->dbl[i].img_kn);
+      cudaFree(d->dbl[i].txt_qn); cudaFree(d->dbl[i].txt_kn);
+      cudaFree(d->dbl[i].img_mod); cudaFree(d->dbl[i].txt_mod);
+    }
+    free(d->dbl);
   }
-  for (int i = 0; i < 20; i++) {
-    free_fx_mat(&d->sng[i].lin1); free_fx_mat(&d->sng[i].lin2);
-    cudaFree(d->sng[i].qn); cudaFree(d->sng[i].kn);
+  if (d->sng) {
+    for (int i = 0; i < d->n_single; i++) {
+      free_fx_mat(&d->sng[i].lin1); free_fx_mat(&d->sng[i].lin2);
+      cudaFree(d->sng[i].qn); cudaFree(d->sng[i].kn);
+      cudaFree(d->sng[i].mod);
+    }
+    free(d->sng);
   }
   memset(d, 0, sizeof *d);
 }
@@ -1072,7 +1149,7 @@ static void delta_swap_resident_dit(
   }
   const ec_safetensors_t *bst = has_base ? &base_st : NULL;
   char k[160];
-  for (int i = 0; i < 5; i++) {
+  for (int i = 0; i < d->n_double; i++) {
     snprintf(k, sizeof k, "double_blocks.%d.img_attn.qkv.weight", i);  swap_one_fx_mat(bst, &d->dbl[i].img_qkv,  9216, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
     snprintf(k, sizeof k, "double_blocks.%d.img_attn.proj.weight", i); swap_one_fx_mat(bst, &d->dbl[i].img_proj, 3072, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
     snprintf(k, sizeof k, "double_blocks.%d.img_mlp.0.weight", i);     swap_one_fx_mat(bst, &d->dbl[i].img_mlp0,18432, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
@@ -1082,7 +1159,7 @@ static void delta_swap_resident_dit(
     snprintf(k, sizeof k, "double_blocks.%d.txt_mlp.0.weight", i);     swap_one_fx_mat(bst, &d->dbl[i].txt_mlp0,18432, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
     snprintf(k, sizeof k, "double_blocks.%d.txt_mlp.2.weight", i);     swap_one_fx_mat(bst, &d->dbl[i].txt_mlp2, 3072, 9216, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
   }
-  for (int i = 0; i < 20; i++) {
+  for (int i = 0; i < d->n_single; i++) {
     snprintf(k, sizeof k, "single_blocks.%d.linear1.weight", i); swap_one_fx_mat(bst, &d->sng[i].lin1, 27648,  3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
     snprintf(k, sizeof k, "single_blocks.%d.linear2.weight", i); swap_one_fx_mat(bst, &d->sng[i].lin2,  3072, 12288, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
   }
@@ -1183,11 +1260,23 @@ static int ensure_dit_loaded_ex(
   if (ec_st_open(&st, ckpt_path, err, err_cap) != 0) return -1;
 
   fx_dit_resident_t *d = &fx->dit;
+  fill_flux_arch_cfg(&st, &d->arch);
+  d->n_double = d->arch.n_double;
+  d->n_single = d->arch.n_single;
+  d->dbl = (fx_double_w_t *)calloc((size_t)d->n_double, sizeof(fx_double_w_t));
+  d->sng = (fx_single_w_t *)calloc((size_t)d->n_single, sizeof(fx_single_w_t));
+  if (!d->dbl || !d->sng) {
+    free(d->dbl); free(d->sng); d->dbl = NULL; d->sng = NULL;
+    ec_st_close(&st);
+    snprintf(err, err_cap, "oom allocating flux block tables");
+    return -1;
+  }
   cudaStream_t s = fx->stream;
   ec_lora_apply_stats_t lstats = {};
   uint16_t *stage_bf16 = NULL;
   if (!want_exact) {
     if (cudaMalloc(&stage_bf16, 27648ULL * 3072ULL * 2ULL) != cudaSuccess) {
+      free(d->dbl); free(d->sng); d->dbl = NULL; d->sng = NULL;
       ec_st_close(&st);
       snprintf(err, err_cap, "oom allocating 169MB q8_g64 stage");
       return -1;
@@ -1198,46 +1287,67 @@ static int ensure_dit_loaded_ex(
   int use_w8 = (!is_base_w && !(getenv("EC_NO_W8A8") && atoi(getenv("EC_NO_W8A8")) != 0)) ? 1 : 0;
   #define LOAD_W(field, name, out_d, in_d) do { \
     d->field = load_bf16_gpu(&st, name, NULL, s); \
-    if (!d->field) { cudaFree(stage_bf16); ec_st_close(&st); free_dit_resident(d); snprintf(err, err_cap, "missing %s", name); return -1; } \
+    if (!d->field) { d->loaded = 1; cudaFree(stage_bf16); ec_st_close(&st); free_dit_resident(d); snprintf(err, err_cap, "missing %s", name); return -1; } \
     if (clamped_n > 0) ec_lora_fuse_onto_bf16(d->field, (out_d), (in_d), name, loras, clamped_n, &lstats, s); \
   } while (0)
   #define LOAD_M(field, name, out_d, in_d, row_sc) do { \
     if (load_fx_mat(&st, name, &d->field, (out_d), (in_d), loras, clamped_n, &lstats, stage_bf16, want_exact, (row_sc) ? use_w8 : 0, s) != 0) { \
-      cudaFree(stage_bf16); ec_st_close(&st); free_dit_resident(d); snprintf(err, err_cap, "missing/oom %s", name); return -1; \
+      d->loaded = 1; cudaFree(stage_bf16); ec_st_close(&st); free_dit_resident(d); snprintf(err, err_cap, "missing/oom %s", name); return -1; \
     } \
   } while (0)
 
-  LOAD_W(img_in,    "img_in.weight",    3072, 128);
-  LOAD_W(txt_in,    "txt_in.weight",    3072, 7680);
-  LOAD_W(time_in0,  "time_in.in_layer.weight",  3072, 256);
-  LOAD_W(time_in1,  "time_in.out_layer.weight", 3072, 3072);
-  LOAD_W(mod_img,   "double_stream_modulation_img.lin.weight", 18432, 3072);
-  LOAD_W(mod_txt,   "double_stream_modulation_txt.lin.weight", 18432, 3072);
-  LOAD_W(mod_sng,   "single_stream_modulation.lin.weight",      9216, 3072);
-  LOAD_W(final_mod, "final_layer.adaLN_modulation.1.weight",    6144, 3072);
-  LOAD_W(final_lin, "final_layer.linear.weight",                 128, 3072);
+  const int E = d->arch.dim;
+  const int P_IN = d->arch.patch_in_dim;
+  const int T_IN = d->arch.txt_in_dim;
+  const int MLP0_OUT = d->arch.uses_swiglu ? (2 * d->arch.ffn_dim) : d->arch.ffn_dim;
+  const int MLP2_IN  = d->arch.ffn_dim;
+  const int LIN1_OUT = d->arch.uses_swiglu ? (3 * E + 2 * d->arch.ffn_dim) : (3 * E + d->arch.ffn_dim);
+  const int LIN2_IN  = E + d->arch.ffn_dim;
+
+  LOAD_W(img_in,    "img_in.weight",    E, P_IN);
+  LOAD_W(txt_in,    "txt_in.weight",    E, T_IN);
+  LOAD_W(time_in0,  "time_in.in_layer.weight",  E, 256);
+  LOAD_W(time_in1,  "time_in.out_layer.weight", E, E);
+  if (d->arch.has_guidance_in) {
+    d->guidance_in0 = load_bf16_gpu(&st, "guidance_in.in_layer.weight", NULL, s);
+    d->guidance_in1 = load_bf16_gpu(&st, "guidance_in.out_layer.weight", NULL, s);
+  }
+  if (!d->arch.per_block_mod) {
+    LOAD_W(mod_img,   "double_stream_modulation_img.lin.weight", 6 * E, E);
+    LOAD_W(mod_txt,   "double_stream_modulation_txt.lin.weight", 6 * E, E);
+    LOAD_W(mod_sng,   "single_stream_modulation.lin.weight",     3 * E, E);
+  }
+  LOAD_W(final_mod, "final_layer.adaLN_modulation.1.weight",    2 * E, E);
+  LOAD_W(final_lin, "final_layer.linear.weight",                P_IN,  E);
 
   // Hybrid W8A8 (225 TOPS on AdaLN/attn_out layers = 71% FLOPs!) + Q8_G64 (on SwiGLU/concat layers = 100% outlier safety!)
   char k[160];
-  for (int i = 0; i < 5; i++) {
-    snprintf(k, sizeof k, "double_blocks.%d.img_attn.qkv.weight", i);  LOAD_M(dbl[i].img_qkv,  k, 9216, 3072, 1);
-    snprintf(k, sizeof k, "double_blocks.%d.img_attn.proj.weight", i); LOAD_M(dbl[i].img_proj, k, 3072, 3072, 1);
-    snprintf(k, sizeof k, "double_blocks.%d.img_mlp.0.weight", i);     LOAD_M(dbl[i].img_mlp0, k, 18432, 3072, 1);
-    snprintf(k, sizeof k, "double_blocks.%d.img_mlp.2.weight", i);     LOAD_M(dbl[i].img_mlp2, k, 3072, 9216, 0);
-    snprintf(k, sizeof k, "double_blocks.%d.txt_attn.qkv.weight", i);  LOAD_M(dbl[i].txt_qkv,  k, 9216, 3072, 1);
-    snprintf(k, sizeof k, "double_blocks.%d.txt_attn.proj.weight", i); LOAD_M(dbl[i].txt_proj, k, 3072, 3072, 1);
-    snprintf(k, sizeof k, "double_blocks.%d.txt_mlp.0.weight", i);     LOAD_M(dbl[i].txt_mlp0, k, 18432, 3072, 1);
-    snprintf(k, sizeof k, "double_blocks.%d.txt_mlp.2.weight", i);     LOAD_M(dbl[i].txt_mlp2, k, 3072, 9216, 0);
+  for (int i = 0; i < d->n_double; i++) {
+    snprintf(k, sizeof k, "double_blocks.%d.img_attn.qkv.weight", i);  LOAD_M(dbl[i].img_qkv,  k, 3 * E,    E, 1);
+    snprintf(k, sizeof k, "double_blocks.%d.img_attn.proj.weight", i); LOAD_M(dbl[i].img_proj, k, E,        E, 1);
+    snprintf(k, sizeof k, "double_blocks.%d.img_mlp.0.weight", i);     LOAD_M(dbl[i].img_mlp0, k, MLP0_OUT, E, 1);
+    snprintf(k, sizeof k, "double_blocks.%d.img_mlp.2.weight", i);     LOAD_M(dbl[i].img_mlp2, k, E, MLP2_IN,  0);
+    snprintf(k, sizeof k, "double_blocks.%d.txt_attn.qkv.weight", i);  LOAD_M(dbl[i].txt_qkv,  k, 3 * E,    E, 1);
+    snprintf(k, sizeof k, "double_blocks.%d.txt_attn.proj.weight", i); LOAD_M(dbl[i].txt_proj, k, E,        E, 1);
+    snprintf(k, sizeof k, "double_blocks.%d.txt_mlp.0.weight", i);     LOAD_M(dbl[i].txt_mlp0, k, MLP0_OUT, E, 1);
+    snprintf(k, sizeof k, "double_blocks.%d.txt_mlp.2.weight", i);     LOAD_M(dbl[i].txt_mlp2, k, E, MLP2_IN,  0);
     snprintf(k, sizeof k, "double_blocks.%d.img_attn.norm.query_norm.scale", i); d->dbl[i].img_qn = load_f32_gpu(&st, k, NULL, s);
     snprintf(k, sizeof k, "double_blocks.%d.img_attn.norm.key_norm.scale", i);   d->dbl[i].img_kn = load_f32_gpu(&st, k, NULL, s);
     snprintf(k, sizeof k, "double_blocks.%d.txt_attn.norm.query_norm.scale", i); d->dbl[i].txt_qn = load_f32_gpu(&st, k, NULL, s);
     snprintf(k, sizeof k, "double_blocks.%d.txt_attn.norm.key_norm.scale", i);   d->dbl[i].txt_kn = load_f32_gpu(&st, k, NULL, s);
+    if (d->arch.per_block_mod) {
+      snprintf(k, sizeof k, "double_blocks.%d.img_mod.lin.weight", i); d->dbl[i].img_mod = load_bf16_gpu(&st, k, NULL, s);
+      snprintf(k, sizeof k, "double_blocks.%d.txt_mod.lin.weight", i); d->dbl[i].txt_mod = load_bf16_gpu(&st, k, NULL, s);
+    }
   }
-  for (int i = 0; i < 20; i++) {
-    snprintf(k, sizeof k, "single_blocks.%d.linear1.weight", i); LOAD_M(sng[i].lin1, k, 27648, 3072, 1);
-    snprintf(k, sizeof k, "single_blocks.%d.linear2.weight", i); LOAD_M(sng[i].lin2, k, 3072, 12288, 0);
+  for (int i = 0; i < d->n_single; i++) {
+    snprintf(k, sizeof k, "single_blocks.%d.linear1.weight", i); LOAD_M(sng[i].lin1, k, LIN1_OUT, E, 1);
+    snprintf(k, sizeof k, "single_blocks.%d.linear2.weight", i); LOAD_M(sng[i].lin2, k, E, LIN2_IN,  0);
     snprintf(k, sizeof k, "single_blocks.%d.norm.query_norm.scale", i); d->sng[i].qn = load_f32_gpu(&st, k, NULL, s);
     snprintf(k, sizeof k, "single_blocks.%d.norm.key_norm.scale", i);   d->sng[i].kn = load_f32_gpu(&st, k, NULL, s);
+    if (d->arch.per_block_mod) {
+      snprintf(k, sizeof k, "single_blocks.%d.modulation.lin.weight", i); d->sng[i].mod = load_bf16_gpu(&st, k, NULL, s);
+    }
   }
   #undef LOAD_M
   #undef LOAD_W
@@ -1436,9 +1546,11 @@ static int run_qwen3_text_encoder(
     gemm_bf16(h_bf16, c_wv, NULL, v_d, NULL, L, Hkv * D, E, s);
 
     int total_qk_warps = L * (Hq + Hkv);
+    (void)total_qk_warps;
     EC_DISPATCH_PORT(k_qwen3_qk_rope, (total_qk_warps + 7) / 8, 256, 0, s, q_d, k_d, v_d, c_qn, c_kn, qh_d, kh_d, vh_d, L, Hq, Hkv, D, 1000000.0f, 1e-6f);
 
     int attn_warps = L * Hq;
+    (void)attn_warps;
     EC_DISPATCH_PORT(k_qwen3_gqa_attn, (attn_warps + 7) / 8, 256, 0, s, qh_d, kh_d, vh_d, mask_d, ao_bf16, L, Hq, Hkv, D, attn_scale);
 
     gemm_bf16(ao_bf16, c_wo, NULL, o_d, NULL, L, E, Hq * D, s);
@@ -1715,6 +1827,7 @@ static int run_flux2_dit(
 
   auto pack_qkv_fx = [&](const float *qkv_src, int stride, const float *qn, const float *kn, int n_tok, int tok_off) {
     int warps = n_tok * H;
+    (void)warps;
     EC_DISPATCH_PORT(k_flux2_pack_qkv_rope_bf16, (warps + 7) / 8, 256, 0, s,
         qkv_src, stride, qn, kn, rope_cos, rope_sin, Q_bf, K_bf, V_bf, n_tok, tok_off, N_pad, H, D, 1e-6f);
   };
@@ -1774,8 +1887,12 @@ static int run_flux2_dit(
     gemm_bf16(x_bf16, d->img_in, NULL, img_d, NULL, N_img, E, 128, s);
     gemm_bf16(emb_bf, d->txt_in, NULL, txt_d, NULL, N_txt, E, 7680, s);
 
-    for (int b = 0; b < 5; b++) {
+    for (int b = 0; b < d->n_double; b++) {
       const fx_double_w_t *w = &d->dbl[b];
+      if (d->arch.per_block_mod && w->img_mod && w->txt_mod) {
+        gemm_bf16(silu_temb_bf, w->img_mod, NULL, mod_img_v, NULL, 1, 6 * E, E, s);
+        gemm_bf16(silu_temb_bf, w->txt_mod, NULL, mod_txt_v, NULL, 1, 6 * E, E, s);
+      }
       adaln_gemm_fx(img_d, mod_img_v, mod_img_v + E, w->img_qkv, qkv_img, norm_bf, N_img, 3 * E, E);
       adaln_gemm_fx(txt_d, mod_txt_v, mod_txt_v + E, w->txt_qkv, qkv_txt, norm_txt_bf, N_txt, 3 * E, E);
       pack_qkv_fx(qkv_txt, 3 * E, w->txt_qn, w->txt_kn, N_txt, 0);
@@ -1796,13 +1913,17 @@ static int run_flux2_dit(
     cudaMemcpyAsync(h_cat, txt_d, (size_t)N_txt * E * 4, cudaMemcpyDeviceToDevice, s);
     cudaMemcpyAsync(h_cat + (size_t)N_txt * E, img_d, (size_t)N_img * E * 4, cudaMemcpyDeviceToDevice, s);
 
-    for (int b = 0; b < 20; b++) {
+    for (int b = 0; b < d->n_single; b++) {
       const fx_single_w_t *w = &d->sng[b];
+      if (d->arch.per_block_mod && w->mod) {
+        gemm_bf16(silu_temb_bf, w->mod, NULL, mod_sng_v, NULL, 1, 3 * E, E, s);
+      }
       adaln_gemm_fx(h_cat, mod_sng_v, mod_sng_v + E, w->lin1, lin1_out, norm_bf, N_tot, 3 * E + 2 * F, E);
       pack_qkv_fx(lin1_out, 3 * E + 2 * F, w->qn, w->kn, N_tot, 0);
       attn_fx();
       if (w->lin2.q8 && w->lin2.sc) {
         const long tot_thr = (long)N_tot * ((E + F) >> 6) * 16;
+        (void)tot_thr;
         EC_DISPATCH_PORT(k_flux2_single_cat_q8g64, (int)((tot_thr + 255) / 256), 256, 0, s, attn_out, lin1_out, act_q8, act_sc, N_tot, E, F);
         ec_ops_gemm_q8g64(act_q8, act_sc, w->lin2.q8, w->lin2.sc, NULL, proj_out, NULL, N_tot, E, E + F, s);
       } else {
@@ -2558,53 +2679,58 @@ extern "C" int ec_flux2_generate_rgb(
       uint8_t *tile_in = (uint8_t *)malloc((size_t)TW * TH * 3);
       uint8_t *tile_out = (uint8_t *)malloc((size_t)TW * TH * 3);
       float *tz0 = NULL, *tlat = NULL;
-      cudaMalloc(&tz0, (size_t)T_hp * T_wp * 128 * 4);
-      cudaMalloc(&tlat, (size_t)T_hp * T_wp * 128 * 4);
-      int oxs[2] = { 0, UW - TW }, oys[2] = { 0, UH - TH };
-      int tile_steps = is_base_ckpt ? 12 : 4;
-      float tile_cfg = is_base_ckpt ? 3.2f : 1.0f;
-      for (int ty = 0; ty < 2; ty++) {
-        for (int tx = 0; tx < 2; tx++) {
-          int x0 = oxs[tx], y0 = oys[ty];
-          for (int y = 0; y < TH; y++)
-            memcpy(tile_in + (size_t)y * TW * 3, up_base + ((size_t)(y0 + y) * UW + x0) * 3, (size_t)TW * 3);
-          double e_ms = 0, d_ms = 0, v_ms = 0;
-          if (run_flux2_vae_encode(fx, tile_in, TH, TW, tz0, &e_ms) == 0 &&
-              run_flux2_dit(fx, use_tile_emb, is_base_ckpt ? neg_emb_d : NULL, T_hp, T_wp, tile_steps, tile_cfg,
-                            req->seed + ty * 2 + tx + 11, 0.0f, tz0, NULL, 0.26f, tlat, NULL, NULL, &d_ms, NULL) == 0 &&
-              run_flux2_vae_decode(fx, tlat, T_hp, T_wp, tile_out, &v_ms) == 0) {
-            res->dit_ms += d_ms; res->vae_ms += e_ms + v_ms;
-            for (int y = 0; y < TH; y++) {
-              float wy = fminf(1.0f, fminf((float)(y + 1), (float)(TH - y)) / 64.0f);
-              wy = wy * wy * (3.0f - 2.0f * wy); // smoothstep cosine-like feather!
-              for (int x = 0; x < TW; x++) {
-                float wx = fminf(1.0f, fminf((float)(x + 1), (float)(TW - x)) / 64.0f);
-                wx = wx * wx * (3.0f - 2.0f * wx);
-                float ww = fmaxf(0.01f, wx * wy);
-                size_t gi = (size_t)(y0 + y) * UW + (x0 + x);
-                size_t li = (size_t)y * TW + x;
-                acc[gi * 3 + 0] += tile_out[li * 3 + 0] * ww;
-                acc[gi * 3 + 1] += tile_out[li * 3 + 1] * ww;
-                acc[gi * 3 + 2] += tile_out[li * 3 + 2] * ww;
-                wsum[gi] += ww;
+      if (acc && wsum && tile_in && tile_out &&
+          cudaMalloc(&tz0, (size_t)T_hp * T_wp * 128 * 4) == cudaSuccess &&
+          cudaMalloc(&tlat, (size_t)T_hp * T_wp * 128 * 4) == cudaSuccess) {
+        int oxs[2] = { 0, UW - TW }, oys[2] = { 0, UH - TH };
+        int tile_steps = is_base_ckpt ? 12 : 4;
+        float tile_cfg = is_base_ckpt ? 3.2f : 1.0f;
+        for (int ty = 0; ty < 2; ty++) {
+          for (int tx = 0; tx < 2; tx++) {
+            int x0 = oxs[tx], y0 = oys[ty];
+            for (int y = 0; y < TH; y++)
+              memcpy(tile_in + (size_t)y * TW * 3, up_base + ((size_t)(y0 + y) * UW + x0) * 3, (size_t)TW * 3);
+            double e_ms = 0, d_ms = 0, v_ms = 0;
+            if (run_flux2_vae_encode(fx, tile_in, TH, TW, tz0, &e_ms) == 0 &&
+                run_flux2_dit(fx, use_tile_emb, is_base_ckpt ? neg_emb_d : NULL, T_hp, T_wp, tile_steps, tile_cfg,
+                              req->seed + ty * 2 + tx + 11, 0.0f, tz0, NULL, 0.26f, tlat, NULL, NULL, &d_ms, NULL) == 0 &&
+                run_flux2_vae_decode(fx, tlat, T_hp, T_wp, tile_out, &v_ms) == 0) {
+              res->dit_ms += d_ms; res->vae_ms += e_ms + v_ms;
+              for (int y = 0; y < TH; y++) {
+                float wy = fminf(1.0f, fminf((float)(y + 1), (float)(TH - y)) / 64.0f);
+                wy = wy * wy * (3.0f - 2.0f * wy);
+                for (int x = 0; x < TW; x++) {
+                  float wx = fminf(1.0f, fminf((float)(x + 1), (float)(TW - x)) / 64.0f);
+                  wx = wx * wx * (3.0f - 2.0f * wx);
+                  float ww = fmaxf(0.01f, wx * wy);
+                  size_t gi = (size_t)(y0 + y) * UW + (x0 + x);
+                  size_t li = (size_t)y * TW + x;
+                  acc[gi * 3 + 0] += tile_out[li * 3 + 0] * ww;
+                  acc[gi * 3 + 1] += tile_out[li * 3 + 1] * ww;
+                  acc[gi * 3 + 2] += tile_out[li * 3 + 2] * ww;
+                  wsum[gi] += ww;
+                }
               }
             }
           }
+        }
+        uint8_t *final_up = (uint8_t *)malloc((size_t)UW * UH * 3);
+        if (final_up) {
+          for (size_t i = 0; i < (size_t)UW * UH; i++) {
+            float inv = wsum[i] > 1e-4f ? (1.0f / wsum[i]) : 0.0f;
+            for (int c = 0; c < 3; c++) {
+              float v = acc[i * 3 + c] * inv;
+              final_up[i * 3 + c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v + 0.5f));
+            }
+          }
+          free(rgb);
+          rgb = final_up; W = UW; H = UH;
         }
       }
       cudaFree(tile_emb_d);
       cudaFree(tz0); cudaFree(tlat);
       free(tile_in); free(tile_out); free(up_base);
-      uint8_t *final_up = (uint8_t *)malloc((size_t)UW * UH * 3);
-      for (size_t i = 0; i < (size_t)UW * UH; i++) {
-        float inv = wsum[i] > 1e-4f ? (1.0f / wsum[i]) : 0.0f;
-        for (int c = 0; c < 3; c++) {
-          float v = acc[i * 3 + c] * inv;
-          final_up[i * 3 + c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : v + 0.5f));
-        }
-      }
-      free(acc); free(wsum); free(rgb);
-      rgb = final_up; W = UW; H = UH;
+      free(acc); free(wsum);
     }
   }
   cudaFree(prompt_emb_d); cudaFree(neg_emb_d);

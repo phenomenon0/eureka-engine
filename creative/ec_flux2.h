@@ -15,6 +15,31 @@
 extern "C" {
 #endif
 
+typedef enum {
+  EC_FLUX_VARIANT_V2_KLEIN   = 0, // FLUX.2-klein-4B (5 double + 20 single, patch=128, txt=7680, SwiGLU)
+  EC_FLUX_VARIANT_V1_DEV     = 1, // FLUX.1-dev      (19 double + 38 single, patch=64, txt=4096, guidance_in, GELU)
+  EC_FLUX_VARIANT_V1_SCHNELL = 2, // FLUX.1-schnell  (19 double + 38 single, patch=64, txt=4096, guidance-free, GELU)
+} ec_flux_variant_t;
+
+typedef struct {
+  ec_flux_variant_t variant;
+  int               n_double;
+  int               n_single;
+  int               dim;
+  int               n_heads;
+  int               head_dim;
+  int               ffn_dim;
+  int               patch_in_dim;
+  int               txt_in_dim;
+  int               has_guidance_in;
+  int               per_block_mod;
+  int               uses_swiglu;
+  float             rope_theta;
+} ec_flux_arch_cfg_t;
+
+// Inspect a FLUX.1 or FLUX.2 safetensors checkpoint and return its parameterized MMDiT configuration.
+int ec_flux_probe_variant(const char *ckpt_path, ec_flux_arch_cfg_t *out_cfg);
+
 typedef struct ec_flux2 ec_flux2_t;
 
 typedef struct {
