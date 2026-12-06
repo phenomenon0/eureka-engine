@@ -165,6 +165,7 @@ static int weights(int in, int out, int **bounds, int32_t **kk) {
 static uint8_t *horiz(const uint8_t *__restrict__ src, int in_nx, int in_ny, int out_nx, int ksize,
                       const int *__restrict__ b, const int32_t *__restrict__ w) {
   uint8_t *__restrict__ out = malloc((size_t)out_nx * in_ny * 3);
+  if (!out) return NULL;
   for (int yy = 0; yy < in_ny; yy++) {
     const uint8_t *__restrict__ row = src + (size_t)yy * in_nx * 3;
     uint8_t *__restrict__ dst = out + (size_t)yy * out_nx * 3;
@@ -192,6 +193,7 @@ static uint8_t *vert(const uint8_t *__restrict__ src, int in_nx, int out_ny, int
   const size_t re = (size_t)in_nx * 3;
   uint8_t *__restrict__ out = malloc(re * out_ny);
   int32_t *__restrict__ acc = malloc(re * sizeof *acc);
+  if (!out || !acc) { free(out); free(acc); return NULL; }
   for (int yy = 0; yy < out_ny; yy++) {
     const int ymin = b[yy * 2], ycnt = b[yy * 2 + 1];
     const int32_t *__restrict__ k = &w[yy * ksize];
@@ -219,11 +221,14 @@ static uint8_t *pillow(const VImg *src, int tw, int th) {
   uint8_t *out;
   if (need_h && need_v) {
     uint8_t *tmp = horiz(src->rgb, sw, sh, tw, kh, bh, wh);
-    out = vert(tmp, tw, th, kv, bv, wv);
+    out = tmp ? vert(tmp, tw, th, kv, bv, wv) : NULL;
     free(tmp);
   } else if (need_h) out = horiz(src->rgb, sw, sh, tw, kh, bh, wh);
   else if (need_v) out = vert(src->rgb, sw, th, kv, bv, wv);
-  else out = malloc((size_t)sw * sh * 3), memcpy(out, src->rgb, (size_t)sw * sh * 3);
+  else {
+    out = malloc((size_t)sw * sh * 3);
+    if (out) memcpy(out, src->rgb, (size_t)sw * sh * 3);
+  }
   free(bh), free(bv), free(wh), free(wv);
   return out;
 }
@@ -234,6 +239,7 @@ int vpre_resize(const VImg *src, int tw, int th, VImg *dst, char *err) {
   dst->nx = tw, dst->ny = th;
   if (src->nx == tw && src->ny == th) {  // simple copy
     dst->rgb = malloc((size_t)tw * th * 3);
+    if (!dst->rgb) return snprintf(err, 256, "resize OOM"), -1;
     memcpy(dst->rgb, src->rgb, (size_t)tw * th * 3);
     return 0;
   }
@@ -243,7 +249,9 @@ int vpre_resize(const VImg *src, int tw, int th, VImg *dst, char *err) {
   if (nw > tw) nw = tw;
   if (nh > th) nh = th;
   uint8_t *r = pillow(src, nw, nh);
+  if (!r) return snprintf(err, 256, "resize OOM"), -1;
   dst->rgb = calloc((size_t)tw * th * 3, 1);  // fill(pad_color = 0,0,0)
+  if (!dst->rgb) { free(r); return snprintf(err, 256, "resize OOM"), -1; }
   const int ox = (tw - nw) / 2, oy = (th - nh) / 2;
   const int sx0 = ox < 0 ? -ox : 0;
   const int dx0 = ox < 0 ? 0 : ox;

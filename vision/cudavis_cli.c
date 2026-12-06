@@ -733,7 +733,12 @@ int main(int argc, char **argv) {
   char err[256] = {0};
   const double t0 = now();
   VitcW *w = vitc_load(mm, 0, err);
-  if (!w) { fprintf(stderr, "vitc_load: %s\n", err); return 2; }
+  if (!w) {
+    fprintf(stderr, "vitc_load: %s\n", err);
+    if (c.man) fclose(c.man);
+    free(c.names);
+    return 2;
+  }
   const double t1 = now();
 
   VPreCfg pc;
