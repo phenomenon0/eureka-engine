@@ -41,12 +41,15 @@ extern "C" {
 #define EC_VISION_MAX_SESSIONS 8
 
 typedef struct {
-  int               in_use;
-  int               session_id;
-  int               track_id;
-  uint64_t          last_used_seq;
-  ec_sam3_model_t  *model;
-  ec_sam3_tracker_t tracker;
+  int                in_use;
+  int                session_id;
+  int                track_id;
+  int                is_bytetrack;
+  uint64_t           last_used_seq;
+  ec_sam3_model_t   *model;
+  ec_detect_model_t *det_model;
+  ec_sam3_tracker_t  tracker;
+  ec_bytetrack_t     bt;
 } ec_vision_session_t;
 
 static pthread_mutex_t     g_vision_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -170,6 +173,8 @@ static int v_resolve_or_synth_model_locked(
                                             { alias_arch = EC_P_ARCH_RFDETR;           alias_file = "rfdetr_f32.safetensors"; }
   else if (!strcmp(spec, "dfine") || !strcmp(spec, "d-fine"))
                                             { alias_arch = EC_P_ARCH_DFINE;            alias_file = "dfine_f32.safetensors"; }
+  else if (!strcmp(spec, "deim"))
+                                            { alias_arch = EC_P_ARCH_DEIM;             alias_file = "deim_f32.safetensors"; }
   else if (!strcmp(spec, "gdino") || !strcmp(spec, "grounding-dino") || !strcmp(spec, "grounding_dino"))
                                             { alias_arch = EC_P_ARCH_GROUNDING_DINO;   alias_file = "gdino_f32.safetensors"; }
   else if (!strcmp(spec, "owlv2") || !strcmp(spec, "owl-v2"))
@@ -178,6 +183,8 @@ static int v_resolve_or_synth_model_locked(
                                             { alias_arch = EC_P_ARCH_YOLOV11;          alias_file = "yolo11_f32.safetensors"; }
   else if (!strcmp(spec, "yolo12") || !strcmp(spec, "yolov12"))
                                             { alias_arch = EC_P_ARCH_YOLOV12;          alias_file = "yolo12_f32.safetensors"; }
+  else if (!strcmp(spec, "yolo-world") || !strcmp(spec, "yoloworld") || !strcmp(spec, "yolo_world"))
+                                            { alias_arch = EC_P_ARCH_YOLO_WORLD;       alias_file = "yolo_world_f32.safetensors"; }
   else if (!strcmp(spec, "yolo11-pose") || !strcmp(spec, "yolov11-pose") || !strcmp(spec, "yolo11_pose"))
                                             { alias_arch = EC_P_ARCH_YOLOV11_POSE;     alias_file = "yolo11_pose_f32.safetensors"; }
   else if (!strcmp(spec, "yolo11-obb") || !strcmp(spec, "yolov11-obb") || !strcmp(spec, "yolo11_obb"))
@@ -186,6 +193,8 @@ static int v_resolve_or_synth_model_locked(
                                             { alias_arch = EC_P_ARCH_DEPTH_ANYTHING_V2; alias_file = "depthv2_f32.safetensors"; }
   else if (!strcmp(spec, "depthv3") || !strcmp(spec, "depth-anything-v3") || !strcmp(spec, "depth"))
                                             { alias_arch = EC_P_ARCH_DEPTH_ANYTHING_V3; alias_file = "depthv3_f32.safetensors"; }
+  else if (!strcmp(spec, "depth-pro") || !strcmp(spec, "depthpro") || !strcmp(spec, "depth_pro"))
+                                            { alias_arch = EC_P_ARCH_DEPTH_PRO;         alias_file = "depth_pro_f32.safetensors"; }
 
   if (alias_arch != EC_P_ARCH_UNKNOWN && alias_file) {
     char fdir[PATH_MAX - 64];
@@ -288,7 +297,9 @@ static int v_load_image_or_synth(
 
 static void v_free_session_slot_locked(ec_vision_session_t *s) {
   if (!s || !s->in_use) return;
-  ec_sam3_tracker_free(&s->tracker);
+  if (s->is_bytetrack) ec_bytetrack_free(&s->bt);
+  else ec_sam3_tracker_free(&s->tracker);
+  if (s->det_model) ec_detect_free(s->det_model);
   ec_sam3_free(s->model);
   memset(s, 0, sizeof *s);
 }
@@ -424,9 +435,9 @@ static inline int ec_vision_http_handle(
     snprintf(resp, resp_cap,
         "{\"ok\":true,\"engine\":\"eureka-native-perception-v2\","
         "\"backend\":\"%s\",\"cuda_available\":%s,\"vulkan_available\":%s,\"metal_available\":%s,"
-        "\"architectures\":[\"SAM3\",\"SAM2.1\",\"RT-DETR\",\"RF-DETR\",\"D-FINE\","
-        "\"Grounding-DINO\",\"OWL-v2\",\"YOLOv11\",\"YOLOv12\",\"YOLOv11-Pose\",\"YOLOv11-OBB\","
-        "\"Depth-Anything-V2\",\"Depth-Anything-V3\"],"
+        "\"architectures\":[\"SAM3\",\"SAM2.1\",\"ByteTrack+SAM3\",\"RT-DETR\",\"RF-DETR\",\"D-FINE\",\"DEIM\","
+        "\"Grounding-DINO\",\"OWL-v2\",\"YOLOv11\",\"YOLOv12\",\"YOLO-World\",\"YOLOv11-Pose\",\"YOLOv11-OBB\","
+        "\"Depth-Anything-V2\",\"Depth-Anything-V3\",\"Depth-Pro\"],"
         "\"active_track_sessions\":%d,\"max_track_sessions\":%d,"
         "\"routes\":[\"/v1/vision/health\",\"/v1/vision/segment\",\"/v1/vision/track\","
         "\"/v1/vision/detect\",\"/v1/vision/depth\"]}",
@@ -571,6 +582,90 @@ static inline int ec_vision_http_handle(
     }
 
     if (!strcmp(action, "start")) {
+      char mode_str[32], det_spec[256];
+      ec_json_get_str(body, "mode", mode_str, sizeof mode_str, "");
+      int use_bt = (!strcmp(mode_str, "bytetrack") || !strcmp(mode_str, "bytetrack+sam3") ||
+                    !strcmp(model_spec, "bytetrack") || !strcmp(model_spec, "bytetrack+sam3"));
+      if (use_bt) {
+        ec_json_get_str(body, "detector", det_spec, sizeof det_spec, "yolo11");
+        char sam_spec[256];
+        if (!strcmp(model_spec, "bytetrack") || !strcmp(model_spec, "bytetrack+sam3")) {
+          snprintf(sam_spec, sizeof sam_spec, "sam3");
+        } else {
+          snprintf(sam_spec, sizeof sam_spec, "%s", model_spec);
+        }
+        char spath[PATH_MAX], dpath[PATH_MAX], err[256] = {0};
+        if (v_resolve_or_synth_model_locked(sam_spec, art_dir, models_dir, 1, spath, err) != 0 ||
+            v_resolve_or_synth_model_locked(det_spec, art_dir, models_dir, 0, dpath, err) != 0) {
+          pthread_mutex_unlock(&g_vision_mu);
+          v_err_json(resp, resp_cap, err);
+          return 400;
+        }
+        ec_sam3_model_t *m = NULL;
+        ec_detect_model_t *dm = NULL;
+        if (ec_sam3_load(&g_vision_ctx, spath, &m, err, sizeof err) != 0 ||
+            ec_detect_load(&g_vision_ctx, dpath, &dm, err, sizeof err) != 0) {
+          if (dm) ec_detect_free(dm);
+          if (m) ec_sam3_free(m);
+          pthread_mutex_unlock(&g_vision_mu);
+          v_err_json(resp, resp_cap, err[0] ? err : "bytetrack+sam3 model load failed");
+          return 400;
+        }
+        const ec_detect_cfg_t *dcfg = ec_detect_get_cfg(dm);
+        float *img = NULL; int ow = 0, oh = 0;
+        if (v_load_image_or_synth(img_spec, art_dir, body, dcfg->img_size, dcfg->img_size, &img, &ow, &oh, err) != 0) {
+          ec_detect_free(dm); ec_sam3_free(m);
+          pthread_mutex_unlock(&g_vision_mu);
+          v_err_json(resp, resp_cap, err);
+          return 400;
+        }
+        ec_vision_session_t *s = v_alloc_session_locked();
+        memset(s, 0, sizeof *s);
+        if (ec_bytetrack_init(&s->bt, 0.35f, 0.10f, 0.25f, 30) != 0) {
+          free(img); ec_detect_free(dm); ec_sam3_free(m);
+          pthread_mutex_unlock(&g_vision_mu);
+          v_err_json(resp, resp_cap, "bytetrack init failed");
+          return 500;
+        }
+        ec_detect_result_t dres = {0};
+        ec_sam3_result_t sres = {0};
+        int rc = ec_detect_run(dm, img, dcfg->img_size, dcfg->img_size, text[0] ? text : NULL, 0.10f, 0.45f, 32, &dres);
+        if (rc == 0) {
+          rc = ec_bytetrack_sam3_step(&s->bt, m, img, dcfg->img_size, dcfg->img_size,
+                                      dres.dets, dres.n_dets, 5, &sres);
+        }
+        free(img);
+        if (rc != 0) {
+          ec_sam3_result_free(&sres);
+          ec_detect_result_free(&dres);
+          ec_bytetrack_free(&s->bt);
+          ec_detect_free(dm); ec_sam3_free(m);
+          memset(s, 0, sizeof *s);
+          pthread_mutex_unlock(&g_vision_mu);
+          v_err_json(resp, resp_cap, "bytetrack+sam3 start failed");
+          return 500;
+        }
+        s->in_use = 1;
+        s->is_bytetrack = 1;
+        s->session_id = g_vision_next_sid++;
+        s->track_id = (sres.n_dets > 0) ? sres.dets[0].track_id : 1;
+        s->last_used_seq = g_vision_lru_seq++;
+        s->model = m;
+        s->det_model = dm;
+
+        ec_vjb_t jb = { resp, resp_cap, 0 };
+        vjb_printf(&jb,
+            "{\"ok\":true,\"action\":\"start\",\"mode\":\"bytetrack+sam3\",\"session_id\":%d,"
+            "\"frame_idx\":%d,\"n_dets\":%d,\"elapsed_ms\":%.3f,\"detections\":",
+            s->session_id, s->bt.frame_id, sres.n_dets, dres.elapsed_ms + sres.elapsed_ms);
+        v_write_sam3_dets_json(&jb, &sres);
+        vjb_printf(&jb, "}");
+        ec_sam3_result_free(&sres);
+        ec_detect_result_free(&dres);
+        pthread_mutex_unlock(&g_vision_mu);
+        return 200;
+      }
+
       char mpath[PATH_MAX], err[256] = {0};
       if (v_resolve_or_synth_model_locked(model_spec, art_dir, models_dir, 1, mpath, err) != 0) {
         pthread_mutex_unlock(&g_vision_mu);
@@ -714,6 +809,40 @@ static inline int ec_vision_http_handle(
         v_err_json(resp, resp_cap, "track session not found");
         return 404;
       }
+      if (s->is_bytetrack) {
+        const ec_detect_cfg_t *dcfg = ec_detect_get_cfg(s->det_model);
+        float *img = NULL; int ow = 0, oh = 0;
+        char err[256] = {0};
+        if (v_load_image_or_synth(img_spec, art_dir, body, dcfg->img_size, dcfg->img_size, &img, &ow, &oh, err) != 0) {
+          pthread_mutex_unlock(&g_vision_mu);
+          v_err_json(resp, resp_cap, err);
+          return 400;
+        }
+        ec_detect_result_t dres = {0};
+        ec_sam3_result_t sres = {0};
+        int rc = ec_detect_run(s->det_model, img, dcfg->img_size, dcfg->img_size, text[0] ? text : NULL, 0.10f, 0.45f, 32, &dres);
+        if (rc == 0) {
+          rc = ec_bytetrack_sam3_step(&s->bt, s->model, img, dcfg->img_size, dcfg->img_size,
+                                      dres.dets, dres.n_dets, 5, &sres);
+        }
+        free(img);
+        s->last_used_seq = g_vision_lru_seq++;
+        ec_vjb_t jb = { resp, resp_cap, 0 };
+        if (rc == 0) {
+          vjb_printf(&jb,
+              "{\"ok\":true,\"action\":\"step\",\"mode\":\"bytetrack+sam3\",\"session_id\":%d,"
+              "\"frame_idx\":%d,\"n_dets\":%d,\"elapsed_ms\":%.3f,\"detections\":",
+              s->session_id, s->bt.frame_id, sres.n_dets, dres.elapsed_ms + sres.elapsed_ms);
+          v_write_sam3_dets_json(&jb, &sres);
+          vjb_printf(&jb, "}");
+        } else {
+          v_err_json(resp, resp_cap, "bytetrack+sam3 step failed");
+        }
+        ec_sam3_result_free(&sres);
+        ec_detect_result_free(&dres);
+        pthread_mutex_unlock(&g_vision_mu);
+        return (rc == 0) ? 200 : 500;
+      }
       const ec_sam3_cfg_t *cfg = ec_sam3_get_cfg(s->model);
       float *img = NULL; int ow = 0, oh = 0;
       char err[256] = {0};
@@ -792,7 +921,8 @@ static inline int ec_vision_http_handle(
       return 400;
     }
     const ec_detect_cfg_t *cfg = ec_detect_get_cfg(m);
-    if (cfg->arch == EC_P_ARCH_DEPTH_ANYTHING_V2 || cfg->arch == EC_P_ARCH_DEPTH_ANYTHING_V3) {
+    if (cfg->arch == EC_P_ARCH_DEPTH_ANYTHING_V2 || cfg->arch == EC_P_ARCH_DEPTH_ANYTHING_V3 ||
+        cfg->arch == EC_P_ARCH_DEPTH_PRO) {
       ec_detect_free(m);
       pthread_mutex_unlock(&g_vision_mu);
       v_err_json(resp, resp_cap, "depth model provided to /v1/vision/detect; use /v1/vision/depth");
@@ -873,7 +1003,8 @@ static inline int ec_vision_http_handle(
       return 400;
     }
     const ec_detect_cfg_t *cfg = ec_detect_get_cfg(m);
-    if (cfg->arch != EC_P_ARCH_DEPTH_ANYTHING_V2 && cfg->arch != EC_P_ARCH_DEPTH_ANYTHING_V3) {
+    if (cfg->arch != EC_P_ARCH_DEPTH_ANYTHING_V2 && cfg->arch != EC_P_ARCH_DEPTH_ANYTHING_V3 &&
+        cfg->arch != EC_P_ARCH_DEPTH_PRO) {
       ec_detect_free(m);
       pthread_mutex_unlock(&g_vision_mu);
       v_err_json(resp, resp_cap, "non-depth model provided to /v1/vision/depth");
@@ -905,9 +1036,12 @@ static inline int ec_vision_http_handle(
       snprintf(resp, resp_cap,
           "{\"ok\":true,\"arch\":\"%s\",\"backend\":\"%s\",\"width\":%d,\"height\":%d,"
           "\"min_depth\":%.4f,\"max_depth\":%.4f,\"has_confidence\":%s,"
+          "\"is_metric\":%s,\"focal_px\":%.2f,\"fov_deg\":%.2f,"
           "\"elapsed_ms\":%.3f,\"depth_url\":\"%s\"}",
           arch_nm, be_nm, res.out_W, res.out_H, res.min_depth, res.max_depth,
-          res.confidence ? "true" : "false", res.elapsed_ms, depth_url);
+          res.confidence ? "true" : "false",
+          res.is_metric ? "true" : "false", res.focal_px, res.fov_deg,
+          res.elapsed_ms, depth_url);
     } else {
       v_err_json(resp, resp_cap, "depth inference failed");
     }

@@ -47,13 +47,18 @@ int main(int argc, char **argv) {
     snprintf(p, sizeof p, "%s/sam2_f32.safetensors", dir);    rc |= ec_sam3_write_fixture(p, EC_P_ARCH_SAM2, EC_DTYPE_F32);
     snprintf(p, sizeof p, "%s/rtdetr_f32.safetensors", dir);  rc |= ec_detect_write_fixture(p, EC_P_ARCH_RTDETR, EC_DTYPE_F32);
     snprintf(p, sizeof p, "%s/rfdetr_f32.safetensors", dir);  rc |= ec_detect_write_fixture(p, EC_P_ARCH_RFDETR, EC_DTYPE_F32);
-    snprintf(p, sizeof p, "%s/dfine_f32.safetensors", dir);   rc |= ec_detect_write_fixture(p, EC_P_ARCH_DFINE, EC_DTYPE_F32);
-    snprintf(p, sizeof p, "%s/gdino_f32.safetensors", dir);   rc |= ec_detect_write_fixture(p, EC_P_ARCH_GROUNDING_DINO, EC_DTYPE_F32);
-    snprintf(p, sizeof p, "%s/owlv2_f32.safetensors", dir);   rc |= ec_detect_write_fixture(p, EC_P_ARCH_OWLV2, EC_DTYPE_F32);
-    snprintf(p, sizeof p, "%s/yolo11_f32.safetensors", dir);  rc |= ec_detect_write_fixture(p, EC_P_ARCH_YOLOV11, EC_DTYPE_F32);
-    snprintf(p, sizeof p, "%s/yolo12_f32.safetensors", dir);  rc |= ec_detect_write_fixture(p, EC_P_ARCH_YOLOV12, EC_DTYPE_F32);
-    snprintf(p, sizeof p, "%s/depthv2_f32.safetensors", dir); rc |= ec_detect_write_fixture(p, EC_P_ARCH_DEPTH_ANYTHING_V2, EC_DTYPE_F32);
-    snprintf(p, sizeof p, "%s/depthv3_f32.safetensors", dir); rc |= ec_detect_write_fixture(p, EC_P_ARCH_DEPTH_ANYTHING_V3, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/dfine_f32.safetensors", dir);      rc |= ec_detect_write_fixture(p, EC_P_ARCH_DFINE, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/deim_f32.safetensors", dir);       rc |= ec_detect_write_fixture(p, EC_P_ARCH_DEIM, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/gdino_f32.safetensors", dir);      rc |= ec_detect_write_fixture(p, EC_P_ARCH_GROUNDING_DINO, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/owlv2_f32.safetensors", dir);      rc |= ec_detect_write_fixture(p, EC_P_ARCH_OWLV2, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/yolo11_f32.safetensors", dir);     rc |= ec_detect_write_fixture(p, EC_P_ARCH_YOLOV11, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/yolo12_f32.safetensors", dir);     rc |= ec_detect_write_fixture(p, EC_P_ARCH_YOLOV12, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/yolo_world_f32.safetensors", dir); rc |= ec_detect_write_fixture(p, EC_P_ARCH_YOLO_WORLD, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/yolo11_pose_f32.safetensors", dir);rc |= ec_detect_write_fixture(p, EC_P_ARCH_YOLOV11_POSE, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/yolo11_obb_f32.safetensors", dir); rc |= ec_detect_write_fixture(p, EC_P_ARCH_YOLOV11_OBB, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/depthv2_f32.safetensors", dir);    rc |= ec_detect_write_fixture(p, EC_P_ARCH_DEPTH_ANYTHING_V2, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/depthv3_f32.safetensors", dir);    rc |= ec_detect_write_fixture(p, EC_P_ARCH_DEPTH_ANYTHING_V3, EC_DTYPE_F32);
+    snprintf(p, sizeof p, "%s/depth_pro_f32.safetensors", dir);  rc |= ec_detect_write_fixture(p, EC_P_ARCH_DEPTH_PRO, EC_DTYPE_F32);
     printf("gen-fixtures dir=%s rc=%d\n", dir, rc);
     return rc ? 2 : 0;
   }
@@ -180,9 +185,10 @@ int main(int argc, char **argv) {
     }
     ec_depth_result_t res;
     if (ec_depth_run(m, img, cfg->img_size, cfg->img_size, &res) == 0) {
-      printf("arch=%s dev=%s min=%.4f max=%.4f has_conf=%d elapsed_ms=%.3f\n",
+      printf("arch=%s dev=%s min=%.4f max=%.4f has_conf=%d metric=%d focal_px=%.1f fov_deg=%.1f elapsed_ms=%.3f\n",
              ec_p_arch_name(cfg->arch), ec_p_dev_name(dev),
-             res.min_depth, res.max_depth, res.confidence != NULL, res.elapsed_ms);
+             res.min_depth, res.max_depth, res.confidence != NULL,
+             res.is_metric, res.focal_px, res.fov_deg, res.elapsed_ms);
       if (out_path) ec_p_export_depth_png(out_path, res.depth, res.out_H, res.out_W);
       ec_depth_result_free(&res);
     } else {

@@ -1,8 +1,8 @@
 // vision/ec_perception.wgsl — Portable WebGPU WGSL 1.0 Perception Compute Kernels
 // Mirrors CUDA (ec_perception_cuda.cu), Vulkan SPIR-V 1.3 (ec_perception_vk.comp), and
-// Metal 3.1/4 MSL (ec_perception.metal) with 100% 11-kernel operator parity across all 13 models:
-// SAM 3, SAM 2.1, RT-DETR, RF-DETR, D-FINE, Grounding-DINO, OWL-v2, YOLOv11/12,
-// YOLOv11-Pose (17-kpt), YOLOv11-OBB, and Depth Anything V2/V3.
+// Metal 3.1/4 MSL (ec_perception.metal) with 100% 11-kernel operator parity across all 17 models:
+// SAM 3, SAM 2.1, ByteTrack+SAM3, RT-DETR, RF-DETR, D-FINE, DEIM, Grounding-DINO, OWL-v2,
+// YOLOv11/12, YOLO-World, YOLOv11-Pose (17-kpt), YOLOv11-OBB, and Depth Anything V2/V3/Pro.
 //
 // Uniform Bind Group Layout (shared by all 11 @compute entry points):
 //   @binding(0..4): read-only  storage buffers (b0..b4 : array<u32>)
@@ -33,11 +33,13 @@ const DT_F16:  u32 = 1u;
 const DT_BF16: u32 = 2u;
 const DT_FP8:  u32 = 3u;
 const DT_I8:   u32 = 4u;
+const DT_Q4:   u32 = 9u;
 
-const ACT_NONE: u32 = 0u;
-const ACT_GELU: u32 = 1u;
-const ACT_SILU: u32 = 2u;
-const ACT_RELU: u32 = 3u;
+const ACT_NONE:    u32 = 0u;
+const ACT_GELU:    u32 = 1u;
+const ACT_SILU:    u32 = 2u;
+const ACT_RELU:    u32 = 3u;
+const ACT_SIGMOID: u32 = 4u;
 
 fn f32_b0(i: u32) -> f32 { return bitcast<f32>(b0[pc.o0 + i]); }
 fn f32_b1(i: u32) -> f32 { return bitcast<f32>(b1[pc.o1 + i]); }
@@ -90,6 +92,20 @@ fn read_w_b1(idx: u32, out_ch: u32, dtype: u32, n_scale: u32, scalar_scale: f32)
   return 0.0;
 }
 
+fn read_w_q4_b1(out_ch: u32, col: u32, row_k: u32, n_scale: u32, scalar_scale: f32) -> f32 {
+  let rb_u32 = ((row_k + 31u) >> 5u) << 2u;
+  let blk = col >> 5u;
+  let rem = col & 31u;
+  let j = rem & 15u;
+  let hi = rem >> 4u;
+  let bi = blk * 16u + j;
+  let word = b1[pc.o1 + out_ch * rb_u32 + (bi >> 2u)];
+  let bv = (word >> ((bi & 3u) * 8u)) & 0xffu;
+  let nib = select(bv & 0x0fu, bv >> 4u, hi != 0u);
+  let sc = select(scalar_scale, bitcast<f32>(b2[pc.o2 + out_ch]), out_ch < n_scale);
+  return f32(i32(nib) - 8) * sc;
+}
+
 fn read_w_b3(idx: u32, dtype: u32) -> f32 {
   if (dtype == DT_F32) { return bitcast<f32>(b3[pc.o3 + idx]); }
   if (dtype == DT_F16) {
@@ -123,6 +139,7 @@ fn apply_act(x: f32, act: u32) -> f32 {
   }
   if (act == ACT_SILU) { return x / (1.0 + exp(-x)); }
   if (act == ACT_RELU) { return max(x, 0.0); }
+  if (act == ACT_SIGMOID) { return 1.0 / (1.0 + exp(-x)); }
   return x;
 }
 
@@ -161,7 +178,12 @@ fn op_linear_64(
       let gn = n0 + r;
       let gk = kb + k;
       lin_As[r * 33u + k] = select(0.0, f32_b0(gm * K + gk), gm < M && gk < K);
-      lin_Bs[r * 33u + k] = select(0.0, read_w_b1(gn * K + gk, gn, w_dt, w_nsc, w_sc), gn < N && gk < K);
+      var wv: f32 = 0.0;
+      if (gn < N && gk < K) {
+        if (w_dt == DT_Q4) { wv = read_w_q4_b1(gn, gk, K, w_nsc, w_sc); }
+        else { wv = read_w_b1(gn * K + gk, gn, w_dt, w_nsc, w_sc); }
+      }
+      lin_Bs[r * 33u + k] = wv;
     }
     workgroupBarrier();
 
@@ -219,8 +241,9 @@ fn op_conv2d(@builtin(global_invocation_id) gid: vec3<u32>) {
   let dH = i32((pc.p7 >> 16u) & 0xffu); let dW = i32((pc.p7 >> 24u) & 0xffu);
   let groups = pc.p8;
   let act = pc.p9 & 0xfu; let w_dt = (pc.p9 >> 4u) & 0xfu;
-  let b_dt = (pc.p9 >> 8u) & 0xfu; let has_b = (pc.p9 >> 12u) & 1u;
+  let b_dt = (pc.p9 >> 8u) & 0xfu; let has_b = (pc.p9 >> 12u) & 1u; let has_res = (pc.p9 >> 13u) & 1u;
   let cin_g = C_in / groups; let cout_g = C_out / groups; let ic_base = (oc / cout_g) * cin_g;
+  let row_k = cin_g * kH * kW;
   var acc = select(0.0, read_w_b3(oc, b_dt), has_b != 0u);
   for (var ic: u32 = 0u; ic < cin_g; ic += 1u) {
     let in_c = ic_base + ic;
@@ -232,11 +255,16 @@ fn op_conv2d(@builtin(global_invocation_id) gid: vec3<u32>) {
         let iw = i32(ow * sW) - pW + i32(kw) * dW;
         if (iw < 0 || iw >= i32(W_in)) { continue; }
         let xi = (in_c * H_in + u32(ih)) * W_in + u32(iw);
-        acc += f32_b0(xi) * read_w_b1(wb + kh * kW + kw, oc, w_dt, pc.p10, pc.f0);
+        var wv: f32 = 0.0;
+        if (w_dt == DT_Q4) { wv = read_w_q4_b1(oc, (ic * kH + kh) * kW + kw, row_k, pc.p10, pc.f0); }
+        else { wv = read_w_b1(wb + kh * kW + kw, oc, w_dt, pc.p10, pc.f0); }
+        acc += f32_b0(xi) * wv;
       }
     }
   }
-  store_b7(idx, apply_act(acc, act));
+  var out_v = apply_act(acc, act);
+  if (has_res != 0u) { out_v += f32_b4(idx); }
+  store_b7(idx, out_v);
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -585,9 +613,58 @@ fn sample_lvl(lvl: u32, yy: i32, xx: i32, Hl: u32, Wl: u32, dim: u32, c: u32) ->
   return f32_b6(off);
 }
 
+var<workgroup> tk_val: array<f32, 256>;
+var<workgroup> tk_idx: array<u32, 256>;
+
 @compute @workgroup_size(256, 1, 1)
-fn op_deform_dfl(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn op_deform_dfl(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lvec: vec3<u32>) {
   let idx = gid.x;
+  if (pc.p0 == 2u) {
+    let n_enc = pc.p1; let NC = pc.p2;
+    if (idx >= n_enc) { return; }
+    let base = idx * NC;
+    var mx = f32_b0(base);
+    for (var c: u32 = 1u; c < NC; c += 1u) { mx = max(mx, f32_b0(base + c)); }
+    store_b7(idx, mx);
+    return;
+  }
+  if (pc.p0 == 3u) {
+    let lid = lvec.x;
+    let n_enc = pc.p1; let D = pc.p2; let K = pc.p3;
+    for (var q: u32 = 0u; q < K; q += 1u) {
+      var bv: f32 = -3.402823466e+38;
+      var bi: u32 = 0xffffffffu;
+      for (var i: u32 = lid; i < n_enc; i += 256u) {
+        let v = f32_b5(i);
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+      }
+      tk_val[lid] = bv; tk_idx[lid] = bi;
+      workgroupBarrier();
+      for (var s: u32 = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+          let ov = tk_val[lid + s]; let oi = tk_idx[lid + s];
+          if (ov > tk_val[lid] || (ov == tk_val[lid] && oi < tk_idx[lid])) {
+            tk_val[lid] = ov; tk_idx[lid] = oi;
+          }
+        }
+        workgroupBarrier();
+      }
+      let sel = tk_idx[0];
+      if (sel < n_enc) {
+        if (lid == 0u) {
+          store_b5(sel, -3.402823466e+38);
+          store_b6(q * 2u + 0u, 1.0 / (1.0 + exp(-f32_b1(sel * 4u + 0u))));
+          store_b6(q * 2u + 1u, 1.0 / (1.0 + exp(-f32_b1(sel * 4u + 1u))));
+        }
+        for (var d: u32 = lid; d < D; d += 256u) { store_b7(q * D + d, f32_b0(sel * D + d)); }
+      }
+      storageBarrier();
+      workgroupBarrier();
+    }
+    return;
+  }
   if (pc.p0 == 1u) {
     let N = pc.p1; let rm = pc.p2;
     if (idx >= N * 4u) { return; }

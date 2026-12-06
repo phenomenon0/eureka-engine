@@ -13,11 +13,13 @@ constant uint DT_F16  = 1u;
 constant uint DT_BF16 = 2u;
 constant uint DT_FP8  = 3u;
 constant uint DT_I8   = 4u;
+constant uint DT_Q4   = 9u;
 
-constant uint ACT_NONE = 0u;
-constant uint ACT_GELU = 1u;
-constant uint ACT_SILU = 2u;
-constant uint ACT_RELU = 3u;
+constant uint ACT_NONE    = 0u;
+constant uint ACT_GELU    = 1u;
+constant uint ACT_SILU    = 2u;
+constant uint ACT_RELU    = 3u;
+constant uint ACT_SIGMOID = 4u;
 
 struct EcMtlParams {
   uint  p0, p1, p2, p3;
@@ -69,6 +71,18 @@ static inline float mtl_read_w(
   return 0.0f;
 }
 
+static inline float mtl_read_w_q4(
+    device const uint *wbuf, uint wo, device const float *wsc, uint sco,
+    uint out_ch, uint col, uint row_k, uint n_scale, float scalar_scale) {
+  uint rb = ((row_k + 31u) >> 5u) << 4u;
+  device const uchar *wb = reinterpret_cast<device const uchar *>(wbuf + wo);
+  uint blk = col >> 5u, rem = col & 31u, j = rem & 15u, hi = rem >> 4u;
+  uchar bv = wb[out_ch * rb + blk * 16u + j];
+  uint nib = (hi != 0u) ? uint(bv >> 4u) : uint(bv & 0x0fu);
+  float sc = (out_ch < n_scale) ? wsc[sco + out_ch] : scalar_scale;
+  return float(int(nib) - 8) * sc;
+}
+
 static inline float mtl_apply_act(float x, uint act) {
   if (act == ACT_GELU) {
     const float c = 0.79788456080286535588f;
@@ -76,6 +90,7 @@ static inline float mtl_apply_act(float x, uint act) {
   }
   if (act == ACT_SILU) return x / (1.0f + exp(-x));
   if (act == ACT_RELU) return max(x, 0.0f);
+  if (act == ACT_SIGMOID) return 1.0f / (1.0f + exp(-x));
   return x;
 }
 
@@ -120,7 +135,9 @@ kernel void ec_p_linear_simd_f16(
       float xv = (m0 + r < M && kb + c < K) ? X[pc.o0 + (m0 + r) * K + kb + c] : 0.0f;
       sA[r * STRIDE + c] = half(xv);
       float wv = (n0 + r < N && kb + c < K)
-                     ? mtl_read_w(W, pc.o1, W_scale, pc.o2, (n0 + r) * K + kb + c, n0 + r, w_dt, w_nsc, w_sc)
+                     ? ((w_dt == DT_Q4)
+                            ? mtl_read_w_q4(W, pc.o1, W_scale, pc.o2, n0 + r, kb + c, K, w_nsc, w_sc)
+                            : mtl_read_w(W, pc.o1, W_scale, pc.o2, (n0 + r) * K + kb + c, n0 + r, w_dt, w_nsc, w_sc))
                      : 0.0f;
       sB[r * STRIDE + c] = half(wv);
     }
@@ -184,10 +201,10 @@ kernel void ec_p_linear_tiled_f32(
     As[ty*2u+1u][tx*2u+0u] = (gr+1 < M && gk   < K) ? X[pc.o0 + (gr+1)*K + gk] : 0.0f;
     As[ty*2u+1u][tx*2u+1u] = (gr+1 < M && gk+1 < K) ? X[pc.o0 + (gr+1)*K + gk+1] : 0.0f;
 
-    Bs[ty*2u+0u][tx*2u+0u] = (gn   < N && gk   < K) ? mtl_read_w(W, pc.o1, W_scale, pc.o2, gn*K + gk,     gn,   pc.p4, pc.p5, pc.f0) : 0.0f;
-    Bs[ty*2u+0u][tx*2u+1u] = (gn   < N && gk+1 < K) ? mtl_read_w(W, pc.o1, W_scale, pc.o2, gn*K + gk+1,   gn,   pc.p4, pc.p5, pc.f0) : 0.0f;
-    Bs[ty*2u+1u][tx*2u+0u] = (gn+1 < N && gk   < K) ? mtl_read_w(W, pc.o1, W_scale, pc.o2, (gn+1)*K + gk, gn+1, pc.p4, pc.p5, pc.f0) : 0.0f;
-    Bs[ty*2u+1u][tx*2u+1u] = (gn+1 < N && gk+1 < K) ? mtl_read_w(W, pc.o1, W_scale, pc.o2, (gn+1)*K+gk+1, gn+1, pc.p4, pc.p5, pc.f0) : 0.0f;
+    Bs[ty*2u+0u][tx*2u+0u] = (gn   < N && gk   < K) ? ((pc.p4 == DT_Q4) ? mtl_read_w_q4(W, pc.o1, W_scale, pc.o2, gn,   gk,   K, pc.p5, pc.f0) : mtl_read_w(W, pc.o1, W_scale, pc.o2, gn*K + gk,     gn,   pc.p4, pc.p5, pc.f0)) : 0.0f;
+    Bs[ty*2u+0u][tx*2u+1u] = (gn   < N && gk+1 < K) ? ((pc.p4 == DT_Q4) ? mtl_read_w_q4(W, pc.o1, W_scale, pc.o2, gn,   gk+1, K, pc.p5, pc.f0) : mtl_read_w(W, pc.o1, W_scale, pc.o2, gn*K + gk+1,   gn,   pc.p4, pc.p5, pc.f0)) : 0.0f;
+    Bs[ty*2u+1u][tx*2u+0u] = (gn+1 < N && gk   < K) ? ((pc.p4 == DT_Q4) ? mtl_read_w_q4(W, pc.o1, W_scale, pc.o2, gn+1, gk,   K, pc.p5, pc.f0) : mtl_read_w(W, pc.o1, W_scale, pc.o2, (gn+1)*K + gk, gn+1, pc.p4, pc.p5, pc.f0)) : 0.0f;
+    Bs[ty*2u+1u][tx*2u+1u] = (gn+1 < N && gk+1 < K) ? ((pc.p4 == DT_Q4) ? mtl_read_w_q4(W, pc.o1, W_scale, pc.o2, gn+1, gk+1, K, pc.p5, pc.f0) : mtl_read_w(W, pc.o1, W_scale, pc.o2, (gn+1)*K+gk+1, gn+1, pc.p4, pc.p5, pc.f0)) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint k = 0; k < 32u; k++) {
@@ -237,7 +254,9 @@ kernel void ec_p_conv2d(
         int iw = int(ow * sW) - pW + int(kw) * dW;
         if (iw < 0 || iw >= int(W_in)) continue;
         acc += X[pc.o0 + (in_c * H_in + uint(ih)) * W_in + uint(iw)] *
-               mtl_read_w(W, pc.o1, W_scale, pc.o2, wb + kh * kW + kw, oc, w_dt, pc.p10, pc.f0);
+               ((w_dt == DT_Q4)
+                    ? mtl_read_w_q4(W, pc.o1, W_scale, pc.o2, oc, (ic * kH + kh) * kW + kw, cin_g * kH * kW, pc.p10, pc.f0)
+                    : mtl_read_w(W, pc.o1, W_scale, pc.o2, wb + kh * kW + kw, oc, w_dt, pc.p10, pc.f0));
       }
     }
   }
@@ -569,9 +588,54 @@ kernel void ec_p_deform_dfl(
     device const float *V1 [[buffer(4)]],
     device       float *Out [[buffer(5)]],
     constant EcMtlParams &pc [[buffer(6)]],
-    device const float *V2 [[buffer(7)]],
-    device const float *V3 [[buffer(8)]],
-    uint idx [[thread_position_in_grid]]) {
+    device       float *V2 [[buffer(7)]],
+    device       float *V3 [[buffer(8)]],
+    uint idx [[thread_position_in_grid]],
+    uint lid [[thread_index_in_threadgroup]]) {
+  threadgroup float tk_val[256];
+  threadgroup uint  tk_idx[256];
+  if (pc.p0 == 2u) {
+    uint n_enc = pc.p1, NC = pc.p2;
+    if (idx >= n_enc) return;
+    uint base = pc.o0 + idx * NC;
+    float mx = B0[base];
+    for (uint c = 1u; c < NC; c++) mx = max(mx, B0[base + c]);
+    Out[pc.o5 + idx] = mx;
+    return;
+  }
+  if (pc.p0 == 3u) {
+    uint n_enc = pc.p1, D = pc.p2, K = pc.p3;
+    for (uint q = 0u; q < K; q++) {
+      float bv = -FLT_MAX;
+      uint  bi = 0xffffffffu;
+      for (uint i = lid; i < n_enc; i += 256u) {
+        float v = V2[pc.o6 + i];
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+      }
+      tk_val[lid] = bv; tk_idx[lid] = bi;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+          float ov = tk_val[lid + s]; uint oi = tk_idx[lid + s];
+          if (ov > tk_val[lid] || (ov == tk_val[lid] && oi < tk_idx[lid])) {
+            tk_val[lid] = ov; tk_idx[lid] = oi;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      uint sel = tk_idx[0];
+      if (sel < n_enc) {
+        if (lid == 0u) {
+          V2[pc.o6 + sel] = -FLT_MAX;
+          V3[pc.o7 + q * 2u + 0u] = 1.0f / (1.0f + exp(-B1[pc.o1 + sel * 4u + 0u]));
+          V3[pc.o7 + q * 2u + 1u] = 1.0f / (1.0f + exp(-B1[pc.o1 + sel * 4u + 1u]));
+        }
+        for (uint d = lid; d < D; d += 256u) Out[pc.o5 + q * D + d] = B0[pc.o0 + sel * D + d];
+      }
+      threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+    return;
+  }
   if (pc.p0 == 1u) {
     uint N = pc.p1, rm = pc.p2;
     if (idx >= N * 4u) return;

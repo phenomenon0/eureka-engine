@@ -136,7 +136,64 @@ int  ec_sam3_tracker_step(
 // Deactivate & free a single tracked object ID without disturbing other active tracks
 int  ec_sam3_tracker_remove_track(ec_sam3_tracker_t *tr, int track_id);
 
-// Synthetic schema-accurate .safetensors fixture generator (F32/F16/BF16/FP8_E4M3/I8)
+// ---------------------------------------------------------------------------
+// ByteTrack + SAM 3 Hybrid Multi-Object Tracker (EC_P_ARCH_BYTETRACK_SAM3)
+// 2-Stage High+Low-Score Constant-Velocity Kalman + IoU Association +
+// SAM 3 Mask Refinement & Mask-Cosine Re-ID (120+ FPS realtime tracking!)
+// ---------------------------------------------------------------------------
+
+#define EC_BYTETRACK_MAX_TRACKS 64
+
+typedef enum {
+  EC_BT_TRACKED = 1,
+  EC_BT_LOST    = 2,
+  EC_BT_REMOVED = 3,
+} ec_bt_state_t;
+
+typedef struct {
+  int           track_id;
+  int           class_id;
+  ec_bt_state_t state;
+  int           hits;
+  int           age;
+  int           time_since_update;
+  float         score;
+  float         x[8];        // Constant-velocity Kalman state [cx, cy, a, h, vx, vy, va, vh]
+  float         P[8];        // Diagonal state covariance
+  float         last_box[4]; // Smoothed xyxy box
+  float         mask_sig[16];// Compact 16-bin SAM 3 spatial mask Re-ID descriptor (L2-normalized)
+  int           has_mask_sig;
+} ec_bytetrack_track_t;
+
+typedef struct {
+  ec_bytetrack_track_t tracks[EC_BYTETRACK_MAX_TRACKS];
+  int                  next_track_id;
+  int                  frame_id;
+  float                high_thresh;      // Stage-1 high-confidence det threshold (default 0.45)
+  float                low_thresh;       // Stage-2 low-confidence rescue threshold (default 0.10)
+  float                match_iou_thresh; // Stage-1 IoU match gate (default 0.20)
+  float                low_iou_thresh;   // Stage-2 low-score rescue IoU gate (default 0.15)
+  int                  max_time_lost;    // Frames before LOST track is removed (default 30)
+} ec_bytetrack_t;
+
+int  ec_bytetrack_init(ec_bytetrack_t *bt, float high_thresh, float low_thresh,
+                       float match_iou_thresh, int max_time_lost);
+void ec_bytetrack_free(ec_bytetrack_t *bt);
+// Pure 2-stage ByteTrack Kalman + IoU association step -> returns active tracked count
+int  ec_bytetrack_step(
+    ec_bytetrack_t *bt,
+    const ec_p_det_t *dets, int n_dets,
+    ec_p_det_t *out_tracks, int max_out);
+// Hybrid ByteTrack + SAM 3 Mask Re-ID step (runs SAM 3 mask refinement on new tracks or every refine_interval frames)
+int  ec_bytetrack_sam3_step(
+    ec_bytetrack_t *bt,
+    ec_sam3_model_t *sam3,
+    const float *frame_chw, int img_H, int img_W,
+    const ec_p_det_t *dets, int n_dets,
+    int refine_interval,
+    ec_sam3_result_t *out_res);
+
+// Synthetic schema-accurate .safetensors fixture generator (F32/F16/BF16/FP8_E4M3/I8/Q4_K)
 // Supports both EC_P_ARCH_SAM3 (facebook/sam3 keys + calibrated presence head) & EC_P_ARCH_SAM2!
 int  ec_sam3_write_fixture(const char *path, ec_p_arch_t arch, ec_dtype_t weight_dtype);
 

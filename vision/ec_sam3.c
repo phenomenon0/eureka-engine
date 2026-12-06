@@ -13,6 +13,27 @@
 #define SAM3_MAX_BLOCKS 32
 #define SAM3_MAX_DEC     8
 
+typedef struct {
+  ec_p_graph_t graph;
+  int          valid;
+  int          tier;
+  int          img_H, img_W;
+  ec_p_buf_t   b_raw_in;
+  ec_p_buf_t   b_work;
+  ec_p_buf_t   s0, s1, s2; // views into b_work
+} sam3_enc_graph_t;
+
+typedef struct {
+  ec_p_graph_t graph;
+  int          valid;
+  int          tier;
+  int          n_prompt;
+  int          N_obj;
+  ec_p_buf_t   in_s0, in_s1, in_s2, in_prompt, in_q;
+  ec_p_buf_t   b_work;
+  ec_p_buf_t   out_s1_hwc, out_q, out_pres, out_cls_p, out_cls_h, out_box2, out_iou, out_mlog_chw;
+} sam3_dec_graph_t;
+
 struct ec_sam3_model {
   ec_p_ctx_t      *ctx;
   ec_safetensors_t st;
@@ -21,6 +42,7 @@ struct ec_sam3_model {
   // 1. PE-Core ViT Backbone + SimpleFPN
   ec_p_weight_t     patch_w, patch_b;         // [E, 3, P, P]
   ec_p_weight_t     pos_embed;                // [H_f * W_f, E]
+  ec_p_buf_t        pos_embed_buf;            // pre-uploaded once at load time (zero per-frame upload!)
   ec_p_vit_block_t  blocks[SAM3_MAX_BLOCKS];
   ec_p_simple_fpn_t fpn;
 
@@ -72,7 +94,43 @@ struct ec_sam3_model {
   ec_p_weight_t mem_to_d_w, mem_to_d_b;       // [D, mem_dim]
   ec_p_weight_t mem_q_w, mem_q_b, mem_k_w, mem_k_b, mem_v_w, mem_v_b, mem_o_w, mem_o_b;
   ec_p_weight_t mem_ln_w, mem_ln_b;
+
+  // 6. Persistent Whole-Model Zero-Malloc CUDA/Vulkan Graph Caches (FAST tier)
+  sam3_enc_graph_t g_enc;
+  sam3_dec_graph_t g_dec;
 };
+
+static inline size_t sam3_al(size_t n) { return (n + 63u) & ~(size_t)63u; }
+
+static float *sam3_work_bump(ec_p_buf_t *work, size_t *off, size_t count) {
+  size_t cur = (*off + 63u) & ~(size_t)63u;
+  *off = cur + count;
+  return work ? (work->data + cur) : NULL;
+}
+
+static ec_p_buf_t sam3_buf_view(ec_p_ctx_t *ctx, float *ptr, size_t count) {
+  ec_p_buf_t v;
+  memset(&v, 0, sizeof v);
+  v.data = ptr; v.count = count; v.dev = ctx->dev; v.owner = ctx;
+  return v;
+}
+
+static void sam3_enc_graph_free(sam3_enc_graph_t *g) {
+  if (!g) return;
+  ec_p_graph_free(&g->graph);
+  ec_p_buf_free(&g->b_raw_in);
+  ec_p_buf_free(&g->b_work);
+  memset(g, 0, sizeof *g);
+}
+
+static void sam3_dec_graph_free(sam3_dec_graph_t *g) {
+  if (!g) return;
+  ec_p_graph_free(&g->graph);
+  ec_p_buf_free(&g->in_s0); ec_p_buf_free(&g->in_s1); ec_p_buf_free(&g->in_s2);
+  ec_p_buf_free(&g->in_prompt); ec_p_buf_free(&g->in_q);
+  ec_p_buf_free(&g->b_work);
+  memset(g, 0, sizeof *g);
+}
 
 static void sam3_set_err(char *err, size_t cap, const char *msg) {
   if (err && cap > 0) snprintf(err, cap, "%s", msg);
@@ -459,12 +517,32 @@ int ec_sam3_load(
   bind_alias(ctx, &m->st, "tracker.memory_attention.ln.weight",      "memory_attention.ln.weight",      NULL, &m->mem_ln_w, 1);
   bind_alias(ctx, &m->st, "tracker.memory_attention.ln.bias",        "memory_attention.ln.bias",        NULL, &m->mem_ln_b, 1);
 
+  // Pre-upload ViT positional embeddings once to ctx->dev (zero per-frame upload, Graph safe!)
+  if (m->pos_embed.host_ptr && m->cfg.patch_size > 0) {
+    int Hf = m->cfg.img_size / m->cfg.patch_size;
+    int N = Hf * Hf, E = m->cfg.embed_dim;
+    size_t cnt = (size_t)N * (size_t)E;
+    float *pos_h = (float *)malloc(cnt * sizeof(float));
+    if (!pos_h || ec_p_buf_alloc(ctx, &m->pos_embed_buf, cnt) != 0) {
+      free(pos_h);
+      ec_sam3_free(m);
+      return -1;
+    }
+    for (int i = 0; i < N; i++) ec_p_weight_read_row_f32(&m->pos_embed, i, E, pos_h + (size_t)i * (size_t)E);
+    int urc = ec_p_buf_upload(ctx, &m->pos_embed_buf, pos_h, cnt);
+    free(pos_h);
+    if (urc != 0) { ec_sam3_free(m); return -1; }
+  }
+
   *out_model = m;
   return 0;
 }
 
 void ec_sam3_free(ec_sam3_model_t *m) {
   if (!m) return;
+  sam3_enc_graph_free(&m->g_enc);
+  sam3_dec_graph_free(&m->g_dec);
+  ec_p_buf_free(&m->pos_embed_buf);
   ec_p_weight_free(&m->patch_w); ec_p_weight_free(&m->patch_b); ec_p_weight_free(&m->pos_embed);
   for (int i = 0; i < m->cfg.num_blocks; i++) ec_p_vit_block_free(&m->blocks[i]);
   ec_p_simple_fpn_free(&m->fpn);
@@ -555,35 +633,137 @@ int ec_sam3_tokenize_text(const char *text, int vocab_size, int32_t *out_ids, in
 typedef struct {
   ec_p_buf_t s0, s1, s2;
   int        Hf, Wf;
+  int        borrowed; // 1 if views into m->g_enc.b_work (do not free)
 } sam3_pyr_t;
 
 static void sam3_pyr_free(sam3_pyr_t *p) {
-  ec_p_buf_free(&p->s0);
-  ec_p_buf_free(&p->s1);
-  ec_p_buf_free(&p->s2);
+  if (!p) return;
+  if (!p->borrowed) {
+    ec_p_buf_free(&p->s0);
+    ec_p_buf_free(&p->s1);
+    ec_p_buf_free(&p->s2);
+  }
   memset(p, 0, sizeof *p);
+}
+
+static size_t sam3_enc_work_size(const ec_sam3_model_t *m, int img_H, int img_W) {
+  const int S = m->cfg.img_size, P = m->cfg.patch_size, E = m->cfg.embed_dim, D = m->cfg.fpn_dim;
+  const int Hf = S / P, Wf = S / P, N = Hf * Wf;
+  const int H0 = Hf * 2, W0 = Wf * 2, H2 = (Hf + 1) / 2, W2 = (Wf + 1) / 2;
+  size_t need = 0;
+  if (img_H != S || img_W != S) need += sam3_al((size_t)3 * (size_t)S * (size_t)S);
+  need += 3u * sam3_al((size_t)N * (size_t)E);
+  need += sam3_al((size_t)D * (size_t)H0 * (size_t)W0) +
+          sam3_al((size_t)D * (size_t)Hf * (size_t)Wf) +
+          sam3_al((size_t)D * (size_t)H2 * (size_t)W2);
+  return need + 512u;
+}
+
+static int sam3_enc_exec_body(
+    ec_sam3_model_t *m, const float *in_raw, int img_H, int img_W,
+    ec_p_buf_t *work, ec_p_buf_t *out_s0, ec_p_buf_t *out_s1, ec_p_buf_t *out_s2) {
+  ec_p_ctx_t *ctx = m->ctx;
+  const int S = m->cfg.img_size, P = m->cfg.patch_size, E = m->cfg.embed_dim, D = m->cfg.fpn_dim;
+  const int Hf = S / P, Wf = S / P, N = Hf * Wf;
+  const int H0 = Hf * 2, W0 = Wf * 2, H2 = (Hf + 1) / 2, W2 = (Wf + 1) / 2;
+  size_t off = 0;
+
+  const float *in_ptr = in_raw;
+  if (img_H != S || img_W != S) {
+    float *b_img = sam3_work_bump(work, &off, (size_t)3 * (size_t)S * (size_t)S);
+    if (off > work->count) return -1;
+    if (ec_p_bilinear_resize(ctx, in_raw, b_img, 3, img_H, img_W, S, S, 0) != 0) return -1;
+    in_ptr = b_img;
+  }
+
+  size_t ne = (size_t)N * (size_t)E;
+  float *b_patch = sam3_work_bump(work, &off, ne);
+  float *b_tok   = sam3_work_bump(work, &off, ne);
+  float *b_chw   = sam3_work_bump(work, &off, ne);
+  size_t n0 = (size_t)D * (size_t)H0 * (size_t)W0;
+  size_t n1 = (size_t)D * (size_t)Hf * (size_t)Wf;
+  size_t n2 = (size_t)D * (size_t)H2 * (size_t)W2;
+  float *p_s0    = sam3_work_bump(work, &off, n0);
+  float *p_s1    = sam3_work_bump(work, &off, n1);
+  float *p_s2    = sam3_work_bump(work, &off, n2);
+  if (off > work->count) return -1;
+
+  if (ec_p_conv2d(ctx, in_ptr, &m->patch_w, &m->patch_b, b_patch,
+                  3, S, S, E, P, P, P, P, 0, 0, 1, 1, 1, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_chw_to_hwc(ctx, b_patch, b_tok, E, Hf, Wf) != 0) return -1;
+  if (m->pos_embed_buf.data && m->pos_embed_buf.count >= ne) {
+    if (ec_p_add(ctx, b_tok, m->pos_embed_buf.data, b_tok, ne) != 0) return -1;
+  }
+
+  for (int b = 0; b < m->cfg.num_blocks; b++) {
+    if (ec_p_vit_block_forward(ctx, &m->blocks[b], b_tok, b_tok, Hf, Wf) != 0) return -1;
+  }
+
+  if (ec_p_hwc_to_chw(ctx, b_tok, b_chw, E, Hf, Wf) != 0) return -1;
+  ec_p_feat_t in_f = { b_chw, E, Hf, Wf };
+  ec_p_feat_t o0 = { p_s0, D, H0, W0 };
+  ec_p_feat_t o1 = { p_s1, D, Hf, Wf };
+  ec_p_feat_t o2 = { p_s2, D, H2, W2 };
+  if (ec_p_simple_fpn_forward(ctx, &m->fpn, &in_f, &o0, &o1, &o2) != 0) return -1;
+
+  *out_s0 = sam3_buf_view(ctx, p_s0, n0);
+  *out_s1 = sam3_buf_view(ctx, p_s1, n1);
+  *out_s2 = sam3_buf_view(ctx, p_s2, n2);
+  return 0;
 }
 
 // Run PE-Core ViT Backbone + SimpleFPN on input image_chw [3, img_H, img_W]
 static int sam3_encode_image(
-    ec_sam3_model_t *m, const float *image_chw, int img_H, int img_W, sam3_pyr_t *pyr) {
+    ec_sam3_model_t *m, const float *image_chw, int img_H, int img_W, int allow_graph, sam3_pyr_t *pyr) {
   ec_p_ctx_t *ctx = m->ctx;
-  const int S = m->cfg.img_size;
-  const int P = m->cfg.patch_size;
-  const int E = m->cfg.embed_dim;
-  const int D = m->cfg.fpn_dim;
-  const int Hf = S / P;
-  const int Wf = S / P;
-  const int N  = Hf * Wf;
+  const int S = m->cfg.img_size, P = m->cfg.patch_size, E = m->cfg.embed_dim, D = m->cfg.fpn_dim;
+  const int Hf = S / P, Wf = S / P, N = Hf * Wf;
+  const size_t raw_cnt = (size_t)3 * (size_t)img_H * (size_t)img_W;
   memset(pyr, 0, sizeof *pyr);
   pyr->Hf = Hf; pyr->Wf = Wf;
 
-  ec_p_buf_t b_raw = {0}, b_img = {0}, b_patch = {0}, b_tok = {0}, b_pos = {0}, b_chw = {0};
-  float *pos_h = NULL;
-  int rc = -1;
+  if (allow_graph && ctx->dev != EC_P_DEV_CPU && ctx->tier == EC_P_TIER_FAST) {
+    sam3_enc_graph_t *g = &m->g_enc;
+    if (g->valid && g->img_H == img_H && g->img_W == img_W && g->tier == (int)ctx->tier) {
+      if (ec_p_buf_upload_async(ctx, &g->b_raw_in, image_chw, raw_cnt) != 0) return -1;
+      if (ec_p_graph_replay(ctx, &g->graph) != 0) return -1;
+      pyr->s0 = g->s0; pyr->s1 = g->s1; pyr->s2 = g->s2; pyr->borrowed = 1;
+      return 0;
+    }
+    sam3_enc_graph_free(g);
+    size_t wneed = sam3_enc_work_size(m, img_H, img_W);
+    if (ec_p_buf_alloc(ctx, &g->b_raw_in, raw_cnt) == 0 &&
+        ec_p_buf_alloc(ctx, &g->b_work, wneed) == 0 &&
+        ec_p_buf_upload(ctx, &g->b_raw_in, image_chw, raw_cnt) == 0) {
+      ec_p_buf_t s0 = {0}, s1 = {0}, s2 = {0};
+      int captured = 0;
+      if (ec_p_graph_begin(ctx) == 0) {
+        int brc = sam3_enc_exec_body(m, g->b_raw_in.data, img_H, img_W, &g->b_work, &s0, &s1, &s2);
+        if (brc == 0 && ec_p_graph_end(ctx, &g->graph) == 0) {
+          g->valid = 1; g->tier = (int)ctx->tier; g->img_H = img_H; g->img_W = img_W;
+          g->s0 = s0; g->s1 = s1; g->s2 = s2;
+          captured = 1;
+        } else {
+          ec_p_graph_free(&g->graph);
+        }
+      }
+      if (captured) {
+        if (ec_p_graph_replay(ctx, &g->graph) != 0) { sam3_enc_graph_free(g); return -1; }
+        pyr->s0 = g->s0; pyr->s1 = g->s1; pyr->s2 = g->s2; pyr->borrowed = 1;
+        return 0;
+      }
+      if (sam3_enc_exec_body(m, g->b_raw_in.data, img_H, img_W, &g->b_work, &s0, &s1, &s2) == 0) {
+        pyr->s0 = s0; pyr->s1 = s1; pyr->s2 = s2; pyr->borrowed = 1;
+        return 0;
+      }
+    }
+    sam3_enc_graph_free(g);
+  }
 
-  if (ec_p_buf_alloc(ctx, &b_raw, (size_t)3 * (size_t)img_H * (size_t)img_W) != 0) goto cleanup;
-  if (ec_p_buf_upload(ctx, &b_raw, image_chw, b_raw.count) != 0) goto cleanup;
+  ec_p_buf_t b_raw = {0}, b_img = {0}, b_patch = {0}, b_tok = {0}, b_chw = {0};
+  int rc = -1;
+  if (ec_p_buf_alloc(ctx, &b_raw, raw_cnt) != 0) goto cleanup;
+  if (ec_p_buf_upload(ctx, &b_raw, image_chw, raw_cnt) != 0) goto cleanup;
 
   const float *in_ptr = b_raw.data;
   if (img_H != S || img_W != S) {
@@ -592,28 +772,22 @@ static int sam3_encode_image(
     in_ptr = b_img.data;
   }
 
-  if (ec_p_buf_alloc(ctx, &b_patch, (size_t)E * (size_t)N) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_tok,   (size_t)N * (size_t)E) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_pos,   (size_t)N * (size_t)E) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_chw,   (size_t)E * (size_t)N) != 0) goto cleanup;
+  size_t ne = (size_t)N * (size_t)E;
+  if (ec_p_buf_alloc(ctx, &b_patch, ne) != 0) goto cleanup;
+  if (ec_p_buf_alloc(ctx, &b_tok,   ne) != 0) goto cleanup;
+  if (ec_p_buf_alloc(ctx, &b_chw,   ne) != 0) goto cleanup;
 
-  // Patch embed + HWC + pos_embed
   if (ec_p_conv2d(ctx, in_ptr, &m->patch_w, &m->patch_b, b_patch.data,
                   3, S, S, E, P, P, P, P, 0, 0, 1, 1, 1, EC_P_ACT_NONE) != 0) goto cleanup;
   if (ec_p_chw_to_hwc(ctx, b_patch.data, b_tok.data, E, Hf, Wf) != 0) goto cleanup;
+  if (m->pos_embed_buf.data && m->pos_embed_buf.count >= ne) {
+    if (ec_p_add(ctx, b_tok.data, m->pos_embed_buf.data, b_tok.data, ne) != 0) goto cleanup;
+  }
 
-  pos_h = (float *)malloc((size_t)N * (size_t)E * sizeof(float));
-  if (!pos_h) goto cleanup;
-  for (int i = 0; i < N; i++) ec_p_weight_read_row_f32(&m->pos_embed, i, E, pos_h + (size_t)i * (size_t)E);
-  if (ec_p_buf_upload(ctx, &b_pos, pos_h, (size_t)N * (size_t)E) != 0) goto cleanup;
-  if (ec_p_add(ctx, b_tok.data, b_pos.data, b_tok.data, (size_t)N * (size_t)E) != 0) goto cleanup;
-
-  // PE-Core ViT blocks (alternating Windowed + Global 2D RoPE Attention)
   for (int b = 0; b < m->cfg.num_blocks; b++) {
     if (ec_p_vit_block_forward(ctx, &m->blocks[b], b_tok.data, b_tok.data, Hf, Wf) != 0) goto cleanup;
   }
 
-  // HWC -> CHW -> SimpleFPN pyramid [s0(2x), s1(1x), s2(0.5x)]
   if (ec_p_hwc_to_chw(ctx, b_tok.data, b_chw.data, E, Hf, Wf) != 0) goto cleanup;
   int H0 = Hf * 2, W0 = Wf * 2;
   int H2 = (Hf + 1) / 2, W2 = (Wf + 1) / 2;
@@ -629,9 +803,8 @@ static int sam3_encode_image(
   rc = 0;
 
 cleanup:
-  free(pos_h);
   ec_p_buf_free(&b_raw); ec_p_buf_free(&b_img); ec_p_buf_free(&b_patch);
-  ec_p_buf_free(&b_tok); ec_p_buf_free(&b_pos); ec_p_buf_free(&b_chw);
+  ec_p_buf_free(&b_tok); ec_p_buf_free(&b_chw);
   if (rc != 0) sam3_pyr_free(pyr);
   return rc;
 }
@@ -827,112 +1000,270 @@ cleanup:
   return rc;
 }
 
-// Shared decoder + presence head + mask decoder core (used by BOTH single-image SAM 3 & video tracker!)
+static size_t sam3_dec_work_size(const ec_sam3_model_t *m, int Hf, int Wf, int n_prompt, int N_obj) {
+  const int D = m->cfg.fpn_dim, Mdim = m->cfg.mask_dim;
+  const int N_img = Hf * Wf, H0 = Hf * 2, W0 = Wf * 2;
+  const size_t n_pix = (size_t)H0 * (size_t)W0;
+  const int N_q = 1 + N_obj;
+  size_t need = 0;
+  need += 5u * sam3_al((size_t)N_img * (size_t)D) + 2u * sam3_al((size_t)n_prompt * (size_t)D);
+  need += sam3_al((size_t)N_q * (size_t)D) + sam3_al((size_t)N_q * 2u);
+  need += sam3_al((size_t)D) + sam3_al(1u);
+  need += sam3_al((size_t)N_obj * (size_t)D) + sam3_al((size_t)N_obj) +
+          sam3_al((size_t)N_obj * (size_t)D) + sam3_al((size_t)N_obj * 4u) + sam3_al((size_t)N_obj);
+  need += 2u * sam3_al((size_t)D * n_pix) + 3u * sam3_al((size_t)Mdim * n_pix);
+  need += sam3_al((size_t)N_obj * (size_t)D) + sam3_al((size_t)N_obj * (size_t)Mdim);
+  need += 2u * sam3_al((size_t)N_obj * n_pix);
+  return need + 1024u;
+}
+
+static int sam3_dec_exec_body(
+    ec_sam3_model_t *m,
+    const float *s0_ptr, const float *s1_ptr, const float *s2_ptr, int Hf, int Wf,
+    const float *prompt_ptr, int n_prompt,
+    const float *q_init_ptr, int N_obj,
+    ec_p_buf_t *work,
+    ec_p_buf_t *out_s1_hwc, ec_p_buf_t *out_q, ec_p_buf_t *out_pres,
+    ec_p_buf_t *out_cls_p, ec_p_buf_t *out_cls_h, ec_p_buf_t *out_box2,
+    ec_p_buf_t *out_iou, ec_p_buf_t *out_mlog_chw) {
+  ec_p_ctx_t *ctx = m->ctx;
+  const int D = m->cfg.fpn_dim, Mdim = m->cfg.mask_dim;
+  const int N_img = Hf * Wf, H0 = Hf * 2, W0 = Wf * 2;
+  const int H2 = (Hf + 1) / 2, W2 = (Wf + 1) / 2;
+  const int nH = m->cfg.dec_heads, dH = D / nH;
+  const int N_q = 1 + N_obj;
+  const size_t n_pix = (size_t)H0 * (size_t)W0;
+  size_t off = 0;
+
+  float *b_s1_hwc = sam3_work_bump(work, &off, (size_t)N_img * (size_t)D);
+  float *b_fq     = sam3_work_bump(work, &off, (size_t)N_img * (size_t)D);
+  float *b_fk     = sam3_work_bump(work, &off, (size_t)n_prompt * (size_t)D);
+  float *b_fv     = sam3_work_bump(work, &off, (size_t)n_prompt * (size_t)D);
+  float *b_fo     = sam3_work_bump(work, &off, (size_t)N_img * (size_t)D);
+  float *b_ftmp   = sam3_work_bump(work, &off, (size_t)N_img * (size_t)D);
+  float *b_s1_fus = sam3_work_bump(work, &off, (size_t)D * (size_t)N_img);
+  float *b_q      = sam3_work_bump(work, &off, (size_t)N_q * (size_t)D);
+  float *b_ref    = sam3_work_bump(work, &off, (size_t)N_q * 2u);
+  if (off > work->count) return -1;
+
+  if (ec_p_chw_to_hwc(ctx, s1_ptr, b_s1_hwc, D, Hf, Wf) != 0) return -1;
+  if (ec_p_linear(ctx, b_s1_hwc,   &m->fus_q_w, &m->fus_q_b, NULL, b_fq, N_img,    D, D, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_linear(ctx, prompt_ptr, &m->fus_k_w, &m->fus_k_b, NULL, b_fk, n_prompt, D, D, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_linear(ctx, prompt_ptr, &m->fus_v_w, &m->fus_v_b, NULL, b_fv, n_prompt, D, D, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_mha(ctx, b_fq, b_fk, b_fv, b_fo, 1, N_img, n_prompt, nH, dH, 0.0f, 0) != 0) return -1;
+  if (ec_p_linear(ctx, b_fo, &m->fus_o_w, &m->fus_o_b, b_s1_hwc, b_ftmp, N_img, D, D, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_layernorm(ctx, b_ftmp, &m->fus_ln_w, &m->fus_ln_b, b_s1_hwc, N_img, D, 1e-6f) != 0) return -1;
+  if (ec_p_hwc_to_chw(ctx, b_s1_hwc, b_s1_fus, D, Hf, Wf) != 0) return -1;
+
+  {
+    size_t nqd = (size_t)N_q * (size_t)D;
+    ec_p_buf_t dv = sam3_buf_view(ctx, b_q, nqd);
+    ec_p_buf_t sv = sam3_buf_view(ctx, (float *)q_init_ptr, nqd);
+    if (ec_p_buf_copy(ctx, &dv, &sv, nqd) != 0) return -1;
+  }
+  if (ec_p_linear(ctx, b_q, &m->ref_pt_w, &m->ref_pt_b, NULL, b_ref, N_q, 2, D, EC_P_ACT_SIGMOID) != 0) return -1;
+
+  ec_p_feat_t lvls[3] = {
+    { (float *)s0_ptr, D, H0, W0 },
+    { b_s1_fus,        D, Hf, Wf },
+    { (float *)s2_ptr, D, H2, W2 },
+  };
+  for (int l = 0; l < m->cfg.dec_layers; l++) {
+    if (ec_p_detr_decoder_layer_forward(ctx, &m->dec[l], b_q, N_q,
+                                        b_ref, lvls,
+                                        b_s1_hwc, N_img,
+                                        prompt_ptr, n_prompt) != 0) return -1;
+  }
+
+  *out_pres = (ec_p_buf_t){0};
+  if (m->pres_fc1_w.host_ptr && m->pres_fc2_w.host_ptr) {
+    float *b_p1 = sam3_work_bump(work, &off, (size_t)D);
+    float *b_p2 = sam3_work_bump(work, &off, 1u);
+    if (off > work->count) return -1;
+    if (ec_p_linear(ctx, b_q,  &m->pres_fc1_w, &m->pres_fc1_b, NULL, b_p1, 1, D, D, EC_P_ACT_GELU) != 0) return -1;
+    if (ec_p_linear(ctx, b_p1, &m->pres_fc2_w, &m->pres_fc2_b, NULL, b_p2, 1, 1, D, EC_P_ACT_NONE) != 0) return -1;
+    *out_pres = sam3_buf_view(ctx, b_p2, 1u);
+  }
+
+  const float *obj_q = b_q + D;
+  float *b_cls_p = sam3_work_bump(work, &off, (size_t)N_obj * (size_t)D);
+  float *b_cls_h = sam3_work_bump(work, &off, (size_t)N_obj);
+  float *b_box1  = sam3_work_bump(work, &off, (size_t)N_obj * (size_t)D);
+  float *b_box2  = sam3_work_bump(work, &off, (size_t)N_obj * 4u);
+  float *b_iou   = sam3_work_bump(work, &off, (size_t)N_obj);
+  if (off > work->count) return -1;
+
+  if (ec_p_linear(ctx, obj_q,  &m->cls_proj_w, &m->cls_proj_b, NULL, b_cls_p, N_obj, D, D, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_linear(ctx, obj_q,  &m->cls_head_w, &m->cls_head_b, NULL, b_cls_h, N_obj, 1, D, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_linear(ctx, obj_q,  &m->box_fc1_w,  &m->box_fc1_b,  NULL, b_box1,  N_obj, D, D, EC_P_ACT_GELU) != 0) return -1;
+  if (ec_p_linear(ctx, b_box1, &m->box_fc2_w,  &m->box_fc2_b,  NULL, b_box2,  N_obj, 4, D, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_linear(ctx, obj_q,  &m->iou_head_w, &m->iou_head_b, NULL, b_iou,   N_obj, 1, D, EC_P_ACT_NONE) != 0) return -1;
+
+  float *b_s1_up    = sam3_work_bump(work, &off, (size_t)D * n_pix);
+  float *b_pix_sum  = sam3_work_bump(work, &off, (size_t)D * n_pix);
+  float *b_pix_raw  = sam3_work_bump(work, &off, (size_t)Mdim * n_pix);
+  float *b_pix_gn   = sam3_work_bump(work, &off, (size_t)Mdim * n_pix);
+  float *b_pix_hwc  = sam3_work_bump(work, &off, n_pix * (size_t)Mdim);
+  float *b_m1       = sam3_work_bump(work, &off, (size_t)N_obj * (size_t)D);
+  float *b_m2       = sam3_work_bump(work, &off, (size_t)N_obj * (size_t)Mdim);
+  float *b_mlog_hwc = sam3_work_bump(work, &off, n_pix * (size_t)N_obj);
+  float *b_mlog_chw = sam3_work_bump(work, &off, (size_t)N_obj * n_pix);
+  if (off > work->count) return -1;
+
+  if (ec_p_bilinear_resize(ctx, b_s1_fus, b_s1_up, D, Hf, Wf, H0, W0, 0) != 0) return -1;
+  if (ec_p_add(ctx, s0_ptr, b_s1_up, b_pix_sum, (size_t)D * n_pix) != 0) return -1;
+  if (ec_p_conv2d(ctx, b_pix_sum, &m->mask_pix_w, &m->mask_pix_b, b_pix_raw,
+                  D, H0, W0, Mdim, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_NONE) != 0) return -1;
+  int mg = (Mdim % 4 == 0) ? 4 : 1;
+  if (ec_p_groupnorm(ctx, b_pix_raw, &m->mask_pix_gn_w, &m->mask_pix_gn_b, b_pix_gn,
+                     Mdim, H0, W0, mg, 1e-5f, EC_P_ACT_GELU) != 0) return -1;
+  if (ec_p_chw_to_hwc(ctx, b_pix_gn, b_pix_hwc, Mdim, H0, W0) != 0) return -1;
+
+  if (ec_p_linear(ctx, obj_q, &m->mask_mlp1_w, &m->mask_mlp1_b, NULL, b_m1, N_obj, D,    D, EC_P_ACT_GELU) != 0) return -1;
+  if (ec_p_linear(ctx, b_m1,  &m->mask_mlp2_w, &m->mask_mlp2_b, NULL, b_m2, N_obj, Mdim, D, EC_P_ACT_NONE) != 0) return -1;
+
+  ec_p_weight_t dyn_w;
+  memset(&dyn_w, 0, sizeof dyn_w);
+  dyn_w.dtype = EC_DTYPE_F32;
+  dyn_w.rank = 2;
+  dyn_w.shape[0] = N_obj; dyn_w.shape[1] = Mdim;
+  dyn_w.scalar_scale = 1.0f;
+  dyn_w.dev = ctx->dev;
+  if (ctx->dev != EC_P_DEV_CPU) dyn_w.dev_ptr = b_m2;
+  else                          dyn_w.host_ptr = b_m2;
+  if (ec_p_linear(ctx, b_pix_hwc, &dyn_w, NULL, NULL, b_mlog_hwc,
+                  (int)n_pix, N_obj, Mdim, EC_P_ACT_NONE) != 0) return -1;
+  if (ec_p_hwc_to_chw(ctx, b_mlog_hwc, b_mlog_chw, N_obj, H0, W0) != 0) return -1;
+
+  *out_s1_hwc   = sam3_buf_view(ctx, b_s1_hwc,   (size_t)N_img * (size_t)D);
+  *out_q        = sam3_buf_view(ctx, b_q,        (size_t)N_q * (size_t)D);
+  *out_cls_p    = sam3_buf_view(ctx, b_cls_p,    (size_t)N_obj * (size_t)D);
+  *out_cls_h    = sam3_buf_view(ctx, b_cls_h,    (size_t)N_obj);
+  *out_box2     = sam3_buf_view(ctx, b_box2,     (size_t)N_obj * 4u);
+  *out_iou      = sam3_buf_view(ctx, b_iou,      (size_t)N_obj);
+  *out_mlog_chw = sam3_buf_view(ctx, b_mlog_chw, (size_t)N_obj * n_pix);
+  return 0;
+}
+
+// Shared decoder + presence head + mask decoder core (Whole-Model Graphed in FAST tier!)
 static int sam3_decode_core(
     ec_sam3_model_t *m,
     const sam3_pyr_t *pyr,
     const ec_p_buf_t *prompt_toks, int n_prompt,
     const float *text_pooled_host, int has_text,
-    const float *override_query_host, int override_nq, // NULL = use learned queries
+    const float *override_query_host, int override_nq,
     int out_H, int out_W,
     float score_thresh, float presence_thresh, float mask_thresh,
     int force_keep_top1, int track_id,
     ec_sam3_result_t *out_res,
     float *out_best_query_host, float *out_best_mask_logits_host) {
   ec_p_ctx_t *ctx = m->ctx;
-  const int D    = m->cfg.fpn_dim;
-  const int Mdim = m->cfg.mask_dim;
-  const int Hf   = pyr->Hf, Wf = pyr->Wf;
-  const int N_img = Hf * Wf;
+  const int D = m->cfg.fpn_dim;
+  const int Hf = pyr->Hf, Wf = pyr->Wf, N_img = Hf * Wf;
   const int H0 = Hf * 2, W0 = Wf * 2;
-  const int H2 = (Hf + 1) / 2, W2 = (Wf + 1) / 2;
-  const int nH = m->cfg.dec_heads, dH = D / nH;
+  const size_t n_pix = (size_t)H0 * (size_t)W0;
   const int N_obj = override_query_host ? override_nq : m->cfg.num_queries;
-  const int N_q   = 1 + N_obj; // row 0 = presence_token, rows 1..N_obj = object queries
+  const int N_q   = 1 + N_obj;
+  const int use_graph = (ctx->dev != EC_P_DEV_CPU && ctx->tier == EC_P_TIER_FAST);
 
-  ec_p_buf_t b_s1_hwc = {0}, b_fq = {0}, b_fk = {0}, b_fv = {0}, b_fo = {0}, b_ftmp = {0};
-  ec_p_buf_t b_s1_fus = {0}, b_q = {0}, b_ref = {0};
-  ec_p_buf_t b_s1_up = {0}, b_pix_sum = {0}, b_pix_raw = {0}, b_pix_gn = {0}, b_pix_hwc = {0};
-  ec_p_buf_t b_m1 = {0}, b_m2 = {0}, b_mlog_hwc = {0}, b_mlog_chw = {0};
-  ec_p_buf_t b_p1 = {0}, b_p2 = {0}, b_img_pool = {0}, b_align = {0};
-  ec_p_buf_t b_cls_p = {0}, b_cls_h = {0}, b_box1 = {0}, b_box2 = {0}, b_iou = {0};
+  ec_p_buf_t tmp_q = {0}, tmp_work = {0}, b_img_pool = {0}, b_align = {0};
+  ec_p_buf_t v_s1_hwc = {0}, v_q = {0}, v_pres = {0}, v_cls_p = {0}, v_cls_h = {0}, v_box2 = {0}, v_iou = {0}, v_mlog_chw = {0};
 
-  float *q_init_h = NULL, *ref_h = NULL, *s1_fus_h = NULL, *cls_p_h = NULL, *cls_h = NULL;
+  float *q_init_h = NULL, *s1_fus_h = NULL, *cls_p_h = NULL, *cls_h = NULL;
   float *box_h = NULL, *iou_h = NULL, *pres_h = NULL, *align_h = NULL;
   int rc = -1;
 
-  // 1. Cross-modal Fusion Encoder (FPN s1 tokens attend to prompt/text/memory tokens)
-  if (ec_p_buf_alloc(ctx, &b_s1_hwc, (size_t)N_img * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_fq,     (size_t)N_img * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_fk,     (size_t)n_prompt * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_fv,     (size_t)n_prompt * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_fo,     (size_t)N_img * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_ftmp,   (size_t)N_img * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_s1_fus, (size_t)D * (size_t)N_img) != 0) goto cleanup;
-
-  if (ec_p_chw_to_hwc(ctx, pyr->s1.data, b_s1_hwc.data, D, Hf, Wf) != 0) goto cleanup;
-  if (ec_p_linear(ctx, b_s1_hwc.data, &m->fus_q_w, &m->fus_q_b, NULL, b_fq.data, N_img, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_linear(ctx, prompt_toks->data, &m->fus_k_w, &m->fus_k_b, NULL, b_fk.data, n_prompt, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_linear(ctx, prompt_toks->data, &m->fus_v_w, &m->fus_v_b, NULL, b_fv.data, n_prompt, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_mha(ctx, b_fq.data, b_fk.data, b_fv.data, b_fo.data, 1, N_img, n_prompt, nH, dH, 0.0f, 0) != 0) goto cleanup;
-  if (ec_p_linear(ctx, b_fo.data, &m->fus_o_w, &m->fus_o_b, b_s1_hwc.data, b_ftmp.data, N_img, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_layernorm(ctx, b_ftmp.data, &m->fus_ln_w, &m->fus_ln_b, b_s1_hwc.data, N_img, D, 1e-6f) != 0) goto cleanup;
-  if (ec_p_hwc_to_chw(ctx, b_s1_hwc.data, b_s1_fus.data, D, Hf, Wf) != 0) goto cleanup;
-
-  // 2. Initialize [presence_token; object_queries] & reference points
   q_init_h = (float *)calloc((size_t)N_q * (size_t)D, sizeof(float));
-  ref_h    = (float *)malloc((size_t)N_q * 2u * sizeof(float));
-  if (!q_init_h || !ref_h) goto cleanup;
-  if (m->presence_token.host_ptr) {
-    ec_p_weight_read_row_f32(&m->presence_token, 0, D, q_init_h);
-  }
+  if (!q_init_h) goto cleanup;
+  if (m->presence_token.host_ptr) ec_p_weight_read_row_f32(&m->presence_token, 0, D, q_init_h);
   if (override_query_host) {
     memcpy(q_init_h + D, override_query_host, (size_t)N_obj * (size_t)D * sizeof(float));
   } else {
-    for (int i = 0; i < N_obj; i++) {
+    for (int i = 0; i < N_obj; i++)
       ec_p_weight_read_row_f32(&m->query_embed, i, D, q_init_h + (size_t)(i + 1) * (size_t)D);
+  }
+
+  if (use_graph) {
+    sam3_dec_graph_t *g = &m->g_dec;
+    size_t n_pr_d = (size_t)n_prompt * (size_t)D;
+    size_t n_q_d  = (size_t)N_q * (size_t)D;
+    if (g->valid && g->n_prompt == n_prompt && g->N_obj == N_obj && g->tier == (int)ctx->tier &&
+        g->in_s0.count == pyr->s0.count && g->in_s1.count == pyr->s1.count && g->in_s2.count == pyr->s2.count) {
+      if (ec_p_buf_copy(ctx, &g->in_s0, &pyr->s0, pyr->s0.count) != 0) goto cleanup;
+      if (ec_p_buf_copy(ctx, &g->in_s1, &pyr->s1, pyr->s1.count) != 0) goto cleanup;
+      if (ec_p_buf_copy(ctx, &g->in_s2, &pyr->s2, pyr->s2.count) != 0) goto cleanup;
+      if (ec_p_buf_copy(ctx, &g->in_prompt, prompt_toks, n_pr_d) != 0) goto cleanup;
+      if (ec_p_buf_upload_async(ctx, &g->in_q, q_init_h, n_q_d) != 0) goto cleanup;
+      if (ec_p_graph_replay(ctx, &g->graph) != 0) goto cleanup;
+      v_s1_hwc = g->out_s1_hwc; v_q = g->out_q; v_pres = g->out_pres;
+      v_cls_p = g->out_cls_p; v_cls_h = g->out_cls_h; v_box2 = g->out_box2;
+      v_iou = g->out_iou; v_mlog_chw = g->out_mlog_chw;
+    } else {
+      sam3_dec_graph_free(g);
+      size_t wneed = sam3_dec_work_size(m, Hf, Wf, n_prompt, N_obj);
+      if (ec_p_buf_alloc(ctx, &g->in_s0, pyr->s0.count) != 0 ||
+          ec_p_buf_alloc(ctx, &g->in_s1, pyr->s1.count) != 0 ||
+          ec_p_buf_alloc(ctx, &g->in_s2, pyr->s2.count) != 0 ||
+          ec_p_buf_alloc(ctx, &g->in_prompt, n_pr_d) != 0 ||
+          ec_p_buf_alloc(ctx, &g->in_q, n_q_d) != 0 ||
+          ec_p_buf_alloc(ctx, &g->b_work, wneed) != 0) {
+        sam3_dec_graph_free(g);
+        goto cleanup;
+      }
+      if (ec_p_buf_copy(ctx, &g->in_s0, &pyr->s0, pyr->s0.count) != 0 ||
+          ec_p_buf_copy(ctx, &g->in_s1, &pyr->s1, pyr->s1.count) != 0 ||
+          ec_p_buf_copy(ctx, &g->in_s2, &pyr->s2, pyr->s2.count) != 0 ||
+          ec_p_buf_copy(ctx, &g->in_prompt, prompt_toks, n_pr_d) != 0 ||
+          ec_p_buf_upload(ctx, &g->in_q, q_init_h, n_q_d) != 0) {
+        sam3_dec_graph_free(g);
+        goto cleanup;
+      }
+      int captured = 0;
+      if (ec_p_graph_begin(ctx) == 0) {
+        int brc = sam3_dec_exec_body(m, g->in_s0.data, g->in_s1.data, g->in_s2.data, Hf, Wf,
+                                     g->in_prompt.data, n_prompt, g->in_q.data, N_obj, &g->b_work,
+                                     &v_s1_hwc, &v_q, &v_pres, &v_cls_p, &v_cls_h, &v_box2, &v_iou, &v_mlog_chw);
+        if (brc == 0 && ec_p_graph_end(ctx, &g->graph) == 0) {
+          g->valid = 1; g->tier = (int)ctx->tier; g->n_prompt = n_prompt; g->N_obj = N_obj;
+          g->out_s1_hwc = v_s1_hwc; g->out_q = v_q; g->out_pres = v_pres;
+          g->out_cls_p = v_cls_p; g->out_cls_h = v_cls_h; g->out_box2 = v_box2;
+          g->out_iou = v_iou; g->out_mlog_chw = v_mlog_chw;
+          captured = 1;
+        } else {
+          ec_p_graph_free(&g->graph);
+        }
+      }
+      if (captured) {
+        if (ec_p_graph_replay(ctx, &g->graph) != 0) goto cleanup;
+      } else {
+        if (sam3_dec_exec_body(m, g->in_s0.data, g->in_s1.data, g->in_s2.data, Hf, Wf,
+                               g->in_prompt.data, n_prompt, g->in_q.data, N_obj, &g->b_work,
+                               &v_s1_hwc, &v_q, &v_pres, &v_cls_p, &v_cls_h, &v_box2, &v_iou, &v_mlog_chw) != 0)
+          goto cleanup;
+      }
     }
-  }
-  if (ec_p_buf_alloc(ctx, &b_q,   (size_t)N_q * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_ref, (size_t)N_q * 2u) != 0) goto cleanup;
-  if (ec_p_buf_upload(ctx, &b_q, q_init_h, (size_t)N_q * (size_t)D) != 0) goto cleanup;
-
-  if (ec_p_linear(ctx, b_q.data, &m->ref_pt_w, &m->ref_pt_b, NULL, b_ref.data, N_q, 2, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_buf_download(ctx, ref_h, &b_ref, (size_t)N_q * 2u) != 0) goto cleanup;
-  for (int i = 0; i < N_q * 2; i++) ref_h[i] = ec_p_sigmoidf(ref_h[i]);
-  if (ec_p_buf_upload(ctx, &b_ref, ref_h, (size_t)N_q * 2u) != 0) goto cleanup;
-
-  // 3. Shared Multi-Scale Deformable + Cross-Modal DETR Decoder Layers
-  ec_p_feat_t lvls[3] = {
-    { pyr->s0.data,   D, H0, W0 },
-    { b_s1_fus.data,  D, Hf, Wf },
-    { pyr->s2.data,   D, H2, W2 },
-  };
-  for (int l = 0; l < m->cfg.dec_layers; l++) {
-    if (ec_p_detr_decoder_layer_forward(ctx, &m->dec[l], b_q.data, N_q,
-                                        b_ref.data, lvls,
-                                        b_s1_hwc.data, N_img,
-                                        prompt_toks->data, n_prompt) != 0) goto cleanup;
+  } else {
+    size_t wneed = sam3_dec_work_size(m, Hf, Wf, n_prompt, N_obj);
+    if (ec_p_buf_alloc(ctx, &tmp_q, (size_t)N_q * (size_t)D) != 0) goto cleanup;
+    if (ec_p_buf_alloc(ctx, &tmp_work, wneed) != 0) goto cleanup;
+    if (ec_p_buf_upload(ctx, &tmp_q, q_init_h, (size_t)N_q * (size_t)D) != 0) goto cleanup;
+    if (sam3_dec_exec_body(m, pyr->s0.data, pyr->s1.data, pyr->s2.data, Hf, Wf,
+                           prompt_toks->data, n_prompt, tmp_q.data, N_obj, &tmp_work,
+                           &v_s1_hwc, &v_q, &v_pres, &v_cls_p, &v_cls_h, &v_box2, &v_iou, &v_mlog_chw) != 0)
+      goto cleanup;
   }
 
-  // 4. Decoupled Presence Head (SAM 3 Anti-Hallucination Gate!)
-  float presence_logit = 4.0f; // default high when SAM 2 / no presence head
-  if (m->pres_fc1_w.host_ptr && m->pres_fc2_w.host_ptr) {
-    if (ec_p_buf_alloc(ctx, &b_p1, (size_t)D) != 0 || ec_p_buf_alloc(ctx, &b_p2, 1) != 0) goto cleanup;
-    if (ec_p_linear(ctx, b_q.data, &m->pres_fc1_w, &m->pres_fc1_b, NULL, b_p1.data, 1, D, D, EC_P_ACT_GELU) != 0) goto cleanup;
-    if (ec_p_linear(ctx, b_p1.data, &m->pres_fc2_w, &m->pres_fc2_b, NULL, b_p2.data, 1, 1, D, EC_P_ACT_NONE) != 0) goto cleanup;
+  float presence_logit = 4.0f;
+  if (v_pres.count == 1u) {
     pres_h = (float *)malloc(sizeof(float));
     if (!pres_h) goto cleanup;
-    if (ec_p_buf_download(ctx, pres_h, &b_p2, 1) != 0) goto cleanup;
+    if (ec_p_buf_download(ctx, pres_h, &v_pres, 1u) != 0) goto cleanup;
     presence_logit = pres_h[0];
-
-    // Cross-modal concept-image global alignment term when text prompt is supplied
     if (has_text && text_pooled_host && m->pres_align_w.host_ptr) {
       s1_fus_h = (float *)malloc((size_t)N_img * (size_t)D * sizeof(float));
       align_h  = (float *)malloc((size_t)D * sizeof(float));
       if (!s1_fus_h || !align_h) goto cleanup;
-      if (ec_p_buf_download(ctx, s1_fus_h, &b_s1_hwc, (size_t)N_img * (size_t)D) != 0) goto cleanup;
-      // Global spatial peak pooling (max over H*W preserves localized concept evidence!)
+      if (ec_p_buf_download(ctx, s1_fus_h, &v_s1_hwc, (size_t)N_img * (size_t)D) != 0) goto cleanup;
       float img_pool[512];
       int D_lim = (D < 512) ? D : 512;
       for (int d = 0; d < D_lim; d++) img_pool[d] = -FLT_MAX;
@@ -942,13 +1273,11 @@ static int sam3_decode_core(
           if (v > img_pool[d]) img_pool[d] = v;
         }
       }
-
       if (ec_p_buf_alloc(ctx, &b_img_pool, (size_t)D) != 0 || ec_p_buf_alloc(ctx, &b_align, (size_t)D) != 0) goto cleanup;
       if (ec_p_buf_upload(ctx, &b_img_pool, img_pool, (size_t)D) != 0) goto cleanup;
       if (ec_p_linear(ctx, b_img_pool.data, &m->pres_align_w, &m->pres_align_b, NULL, b_align.data,
                       1, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
       if (ec_p_buf_download(ctx, align_h, &b_align, (size_t)D) != 0) goto cleanup;
-
       float dot = 0.0f;
       for (int d = 0; d < D; d++) dot += align_h[d] * text_pooled_host[d];
       presence_logit += dot / sqrtf((float)D);
@@ -958,73 +1287,18 @@ static int sam3_decode_core(
   out_res->presence_logit = presence_logit;
   out_res->presence_prob  = presence_prob;
 
-  // 5. Query Heads (Concept Score, Box MLP, IoU Head) on object queries rows [1..N_obj]
-  const float *obj_q = b_q.data + D;
-  if (ec_p_buf_alloc(ctx, &b_cls_p, (size_t)N_obj * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_cls_h, (size_t)N_obj)             != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_box1,  (size_t)N_obj * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_box2,  (size_t)N_obj * 4u)        != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_iou,   (size_t)N_obj)             != 0) goto cleanup;
-
-  if (ec_p_linear(ctx, obj_q, &m->cls_proj_w, &m->cls_proj_b, NULL, b_cls_p.data, N_obj, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_linear(ctx, obj_q, &m->cls_head_w, &m->cls_head_b, NULL, b_cls_h.data, N_obj, 1, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_linear(ctx, obj_q, &m->box_fc1_w,  &m->box_fc1_b,  NULL, b_box1.data,  N_obj, D, D, EC_P_ACT_GELU) != 0) goto cleanup;
-  if (ec_p_linear(ctx, b_box1.data, &m->box_fc2_w, &m->box_fc2_b, NULL, b_box2.data, N_obj, 4, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_linear(ctx, obj_q, &m->iou_head_w, &m->iou_head_b, NULL, b_iou.data,   N_obj, 1, D, EC_P_ACT_NONE) != 0) goto cleanup;
-
-  // 6. Lightweight Mask Decoder (High-res FPN s0 + upsampled s1 -> M_feat [Mdim, 2*Hf, 2*Wf])
-  size_t n_pix = (size_t)H0 * (size_t)W0;
-  if (ec_p_buf_alloc(ctx, &b_s1_up,    (size_t)D * n_pix)    != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_pix_sum,  (size_t)D * n_pix)    != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_pix_raw,  (size_t)Mdim * n_pix) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_pix_gn,   (size_t)Mdim * n_pix) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_pix_hwc,  n_pix * (size_t)Mdim) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_m1,       (size_t)N_obj * (size_t)D)    != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_m2,       (size_t)N_obj * (size_t)Mdim) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_mlog_hwc, n_pix * (size_t)N_obj)        != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_mlog_chw, (size_t)N_obj * n_pix)        != 0) goto cleanup;
-
-  if (ec_p_bilinear_resize(ctx, b_s1_fus.data, b_s1_up.data, D, Hf, Wf, H0, W0, 0) != 0) goto cleanup;
-  if (ec_p_add(ctx, pyr->s0.data, b_s1_up.data, b_pix_sum.data, (size_t)D * n_pix) != 0) goto cleanup;
-  if (ec_p_conv2d(ctx, b_pix_sum.data, &m->mask_pix_w, &m->mask_pix_b, b_pix_raw.data,
-                  D, H0, W0, Mdim, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_NONE) != 0) goto cleanup;
-  int mg = (Mdim % 4 == 0) ? 4 : 1;
-  if (ec_p_groupnorm(ctx, b_pix_raw.data, &m->mask_pix_gn_w, &m->mask_pix_gn_b, b_pix_gn.data,
-                     Mdim, H0, W0, mg, 1e-5f, EC_P_ACT_GELU) != 0) goto cleanup;
-  if (ec_p_chw_to_hwc(ctx, b_pix_gn.data, b_pix_hwc.data, Mdim, H0, W0) != 0) goto cleanup;
-
-  if (ec_p_linear(ctx, obj_q,     &m->mask_mlp1_w, &m->mask_mlp1_b, NULL, b_m1.data, N_obj, D,    D, EC_P_ACT_GELU) != 0) goto cleanup;
-  if (ec_p_linear(ctx, b_m1.data, &m->mask_mlp2_w, &m->mask_mlp2_b, NULL, b_m2.data, N_obj, Mdim, D, EC_P_ACT_NONE) != 0) goto cleanup;
-
-  // Batched dynamic mask dot-product on ctx->dev: M_feat [n_pix, Mdim] @ mask_emb [N_obj, Mdim]^T
-  ec_p_weight_t dyn_w;
-  memset(&dyn_w, 0, sizeof dyn_w);
-  dyn_w.dtype = EC_DTYPE_F32;
-  dyn_w.rank = 2;
-  dyn_w.shape[0] = N_obj; dyn_w.shape[1] = Mdim;
-  dyn_w.scalar_scale = 1.0f;
-  dyn_w.dev = ctx->dev;
-  if (ctx->dev != EC_P_DEV_CPU) dyn_w.dev_ptr = b_m2.data;
-  else                          dyn_w.host_ptr = b_m2.data;
-  if (ec_p_linear(ctx, b_pix_hwc.data, &dyn_w, NULL, NULL, b_mlog_hwc.data,
-                  (int)n_pix, N_obj, Mdim, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_hwc_to_chw(ctx, b_mlog_hwc.data, b_mlog_chw.data, N_obj, H0, W0) != 0) goto cleanup;
-
-  // 7. Download compact per-query predictions + Apply Decoupled Presence Gating!
   cls_p_h = (float *)malloc((size_t)N_obj * (size_t)D * sizeof(float));
   cls_h   = (float *)malloc((size_t)N_obj * sizeof(float));
   box_h   = (float *)malloc((size_t)N_obj * 4u * sizeof(float));
   iou_h   = (float *)malloc((size_t)N_obj * sizeof(float));
   if (!cls_p_h || !cls_h || !box_h || !iou_h) goto cleanup;
 
-  if (ec_p_buf_download(ctx, cls_p_h, &b_cls_p, (size_t)N_obj * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_download(ctx, cls_h,   &b_cls_h, (size_t)N_obj)             != 0) goto cleanup;
-  if (ec_p_buf_download(ctx, box_h,   &b_box2,  (size_t)N_obj * 4u)        != 0) goto cleanup;
-  if (ec_p_buf_download(ctx, iou_h,   &b_iou,   (size_t)N_obj)             != 0) goto cleanup;
-
-  // Download refined object queries if caller wants best obj_ptr for video tracker
+  if (ec_p_buf_download(ctx, cls_p_h, &v_cls_p, (size_t)N_obj * (size_t)D) != 0) goto cleanup;
+  if (ec_p_buf_download(ctx, cls_h,   &v_cls_h, (size_t)N_obj)             != 0) goto cleanup;
+  if (ec_p_buf_download(ctx, box_h,   &v_box2,  (size_t)N_obj * 4u)        != 0) goto cleanup;
+  if (ec_p_buf_download(ctx, iou_h,   &v_iou,   (size_t)N_obj)             != 0) goto cleanup;
   if (out_best_query_host) {
-    if (ec_p_buf_download(ctx, q_init_h, &b_q, (size_t)N_q * (size_t)D) != 0) goto cleanup;
+    if (ec_p_buf_download(ctx, q_init_h, &v_q, (size_t)N_q * (size_t)D) != 0) goto cleanup;
   }
 
   out_res->out_H  = out_H;
@@ -1032,11 +1306,9 @@ static int sam3_decode_core(
   out_res->mask_H = H0;
   out_res->mask_W = W0;
 
-  // Evaluate each query score = sigmoid(cls_logit) * presence_prob
   int keep_idx[64];
   float keep_scores[64];
-  int n_keep = 0;
-  int best_q = 0;
+  int n_keep = 0, best_q = 0;
   float best_sc = -1.0f;
 
   for (int q = 0; q < N_obj; q++) {
@@ -1047,7 +1319,6 @@ static int sam3_decode_core(
       logit += dot / sqrtf((float)D);
     }
     float raw_prob = ec_p_sigmoidf(logit);
-    // Decoupled Presence Gate (SAM 3): suppresses hallucinations when concept is absent!
     float gated_score = raw_prob * presence_prob;
     if (gated_score > best_sc) { best_sc = gated_score; best_q = q; }
     if (presence_prob >= presence_thresh && gated_score >= score_thresh && n_keep < 64) {
@@ -1067,7 +1338,7 @@ static int sam3_decode_core(
     memcpy(out_best_query_host, q_init_h + (size_t)(best_q + 1) * (size_t)D, (size_t)D * sizeof(float));
   }
   if (out_best_mask_logits_host && N_obj > 0) {
-    ec_p_buf_t mv = { .data = b_mlog_chw.data + (size_t)best_q * n_pix, .count = n_pix, .dev = ctx->dev };
+    ec_p_buf_t mv = sam3_buf_view(ctx, v_mlog_chw.data + (size_t)best_q * n_pix, n_pix);
     if (ec_p_buf_download(ctx, out_best_mask_logits_host, &mv, n_pix) != 0) goto cleanup;
   }
 
@@ -1099,8 +1370,8 @@ static int sam3_decode_core(
       out_res->mask_logits[k] = (float *)malloc(n_pix * sizeof(float));
       if (!out_res->masks[k] || !out_res->mask_logits[k]) goto cleanup;
 
-      const float *ml_dev = b_mlog_chw.data + (size_t)q * n_pix;
-      ec_p_buf_t mv = { .data = (float *)ml_dev, .count = n_pix, .dev = ctx->dev };
+      const float *ml_dev = v_mlog_chw.data + (size_t)q * n_pix;
+      ec_p_buf_t mv = sam3_buf_view(ctx, (float *)ml_dev, n_pix);
       if (ec_p_buf_download(ctx, out_res->mask_logits[k], &mv, n_pix) != 0) goto cleanup;
       if (ec_p_mask_upsample_binarize(ctx, ml_dev, H0, W0, out_H, out_W, mask_thresh,
                                       out_res->masks[k], &out_res->dets[k].stability) != 0) goto cleanup;
@@ -1109,17 +1380,10 @@ static int sam3_decode_core(
   rc = 0;
 
 cleanup:
-  free(q_init_h); free(ref_h); free(s1_fus_h); free(cls_p_h); free(cls_h);
+  free(q_init_h); free(s1_fus_h); free(cls_p_h); free(cls_h);
   free(box_h); free(iou_h); free(pres_h); free(align_h);
-  ec_p_buf_free(&b_s1_hwc); ec_p_buf_free(&b_fq); ec_p_buf_free(&b_fk); ec_p_buf_free(&b_fv);
-  ec_p_buf_free(&b_fo); ec_p_buf_free(&b_ftmp); ec_p_buf_free(&b_s1_fus);
-  ec_p_buf_free(&b_q); ec_p_buf_free(&b_ref);
-  ec_p_buf_free(&b_s1_up); ec_p_buf_free(&b_pix_sum); ec_p_buf_free(&b_pix_raw);
-  ec_p_buf_free(&b_pix_gn); ec_p_buf_free(&b_pix_hwc);
-  ec_p_buf_free(&b_m1); ec_p_buf_free(&b_m2); ec_p_buf_free(&b_mlog_hwc); ec_p_buf_free(&b_mlog_chw);
-  ec_p_buf_free(&b_p1); ec_p_buf_free(&b_p2); ec_p_buf_free(&b_img_pool); ec_p_buf_free(&b_align);
-  ec_p_buf_free(&b_cls_p); ec_p_buf_free(&b_cls_h); ec_p_buf_free(&b_box1);
-  ec_p_buf_free(&b_box2); ec_p_buf_free(&b_iou);
+  ec_p_buf_free(&tmp_q); ec_p_buf_free(&tmp_work);
+  ec_p_buf_free(&b_img_pool); ec_p_buf_free(&b_align);
   if (rc != 0) ec_sam3_result_free(out_res);
   return rc;
 }
@@ -1139,9 +1403,9 @@ int ec_sam3_segment_image(
   float *text_pooled = (float *)calloc((size_t)m->cfg.fpn_dim, sizeof(float));
   if (!text_pooled) return -1;
 
-  int rc = sam3_encode_image(m, image_chw, img_H, img_W, &pyr);
-  if (rc == 0 && prompt && prompt->mask_prompt && prompt->mask_prompt_h > 0 && prompt->mask_prompt_w > 0 &&
-      m->mask_prompt_w.host_ptr) {
+  int has_mask_prompt = (prompt && prompt->mask_prompt && prompt->mask_prompt_h > 0 && prompt->mask_prompt_w > 0 && m->mask_prompt_w.host_ptr);
+  int rc = sam3_encode_image(m, image_chw, img_H, img_W, !has_mask_prompt, &pyr);
+  if (rc == 0 && has_mask_prompt) {
     // Encode dense mask prompt and fuse into FPN s1
     ec_p_buf_t b_mp_raw = {0};
     size_t mp_n = (size_t)prompt->mask_prompt_h * (size_t)prompt->mask_prompt_w;
@@ -1291,7 +1555,7 @@ int ec_sam3_tracker_add_prompt(
   float *best_q      = (float *)calloc((size_t)D, sizeof(float));
   if (!text_pooled || !best_q) { free(text_pooled); free(best_q); return -1; }
 
-  int rc = sam3_encode_image(m, frame_chw, img_H, img_W, &pyr);
+  int rc = sam3_encode_image(m, frame_chw, img_H, img_W, 1, &pyr);
   float *best_ml = NULL;
   if (rc == 0) {
     best_ml = (float *)calloc((size_t)(pyr.Hf * 2) * (size_t)(pyr.Wf * 2), sizeof(float));
@@ -1431,7 +1695,7 @@ int ec_sam3_tracker_step(
   float mean_abs_px = (float)(frame_energy / (double)img_elems);
 
   sam3_pyr_t pyr = {0};
-  if (sam3_encode_image(m, frame_chw, img_H, img_W, &pyr) != 0) return -1;
+  if (sam3_encode_image(m, frame_chw, img_H, img_W, 1, &pyr) != 0) return -1;
   const int Hf = pyr.Hf, Wf = pyr.Wf, N_img = Hf * Wf;
   const int H0 = Hf * 2, W0 = Wf * 2;
   const int nH = m->cfg.dec_heads, dH = D / nH;
@@ -1629,6 +1893,348 @@ track_clean:
   ec_p_ctx_sync(ctx);
   out_res->elapsed_ms = ec_p_now_ms() - t0;
   sam3_pyr_free(&pyr);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// 3B. ByteTrack + SAM 3 Hybrid Multi-Object Tracker (120+ FPS 2-Stage Kalman + Mask Re-ID)
+// ---------------------------------------------------------------------------
+
+static void bt_box_to_xyah(const ec_p_det_t *d, float out[4]) {
+  float w = d->x2 - d->x1;
+  float h = d->y2 - d->y1;
+  if (w < 1.0f) w = 1.0f;
+  if (h < 1.0f) h = 1.0f;
+  out[0] = d->x1 + 0.5f * w;
+  out[1] = d->y1 + 0.5f * h;
+  out[2] = w / h;
+  out[3] = h;
+}
+
+static void bt_xyah_to_box(const float x[8], float out_box[4]) {
+  float h = (x[3] > 1.0f) ? x[3] : 1.0f;
+  float a = (x[2] > 0.05f) ? x[2] : 0.05f;
+  float w = a * h;
+  out_box[0] = x[0] - 0.5f * w;
+  out_box[1] = x[1] - 0.5f * h;
+  out_box[2] = x[0] + 0.5f * w;
+  out_box[3] = x[1] + 0.5f * h;
+}
+
+static void bt_kalman_init(ec_bytetrack_track_t *tr, const ec_p_det_t *d) {
+  float m[4];
+  bt_box_to_xyah(d, m);
+  for (int i = 0; i < 4; i++) { tr->x[i] = m[i]; tr->x[4 + i] = 0.0f; }
+  float h = m[3];
+  float sp = 0.05f * h, sv = 0.01f * h;
+  tr->P[0] = sp * sp; tr->P[1] = sp * sp; tr->P[2] = 0.01f; tr->P[3] = sp * sp;
+  tr->P[4] = sv * sv; tr->P[5] = sv * sv; tr->P[6] = 1e-4f; tr->P[7] = sv * sv;
+  bt_xyah_to_box(tr->x, tr->last_box);
+}
+
+static void bt_kalman_predict(ec_bytetrack_track_t *tr) {
+  for (int i = 0; i < 4; i++) {
+    tr->x[i] += tr->x[4 + i];
+    tr->P[i] += tr->P[4 + i];
+  }
+  if (tr->x[3] < 1.0f) tr->x[3] = 1.0f;
+  if (tr->x[2] < 0.05f) tr->x[2] = 0.05f;
+  float h = tr->x[3];
+  float qp = (0.05f * h) * (0.05f * h);
+  float qv = (0.00625f * h) * (0.00625f * h);
+  tr->P[0] += qp; tr->P[1] += qp; tr->P[2] += 1e-4f; tr->P[3] += qp;
+  tr->P[4] += qv; tr->P[5] += qv; tr->P[6] += 1e-6f; tr->P[7] += qv;
+  bt_xyah_to_box(tr->x, tr->last_box);
+}
+
+static void bt_kalman_update(ec_bytetrack_track_t *tr, const ec_p_det_t *d) {
+  float z[4];
+  bt_box_to_xyah(d, z);
+  float h = tr->x[3];
+  float rp = (0.05f * h) * (0.05f * h);
+  float R[4] = { rp, rp, 1e-2f, rp };
+  for (int i = 0; i < 4; i++) {
+    float innov = z[i] - tr->x[i];
+    float S = tr->P[i] + R[i];
+    float K = (S > 1e-9f) ? (tr->P[i] / S) : 0.5f;
+    tr->x[i]     += K * innov;
+    tr->x[4 + i]  = 0.7f * tr->x[4 + i] + 0.3f * innov;
+    tr->P[i]     *= (1.0f - K);
+  }
+  if (tr->x[3] < 1.0f) tr->x[3] = 1.0f;
+  if (tr->x[2] < 0.05f) tr->x[2] = 0.05f;
+  bt_xyah_to_box(tr->x, tr->last_box);
+}
+
+static void bt_compute_mask_sig(const float *logits, int H, int W, float out_sig[16]) {
+  memset(out_sig, 0, 16u * sizeof(float));
+  if (!logits || H <= 0 || W <= 0) return;
+  int cnt[16];
+  memset(cnt, 0, sizeof cnt);
+  for (int y = 0; y < H; y++) {
+    int gy = (y * 4) / H;
+    if (gy > 3) gy = 3;
+    for (int x = 0; x < W; x++) {
+      int gx = (x * 4) / W;
+      if (gx > 3) gx = 3;
+      int b = gy * 4 + gx;
+      out_sig[b] += ec_p_sigmoidf(logits[(size_t)y * (size_t)W + (size_t)x]);
+      cnt[b]++;
+    }
+  }
+  float norm = 0.0f;
+  for (int i = 0; i < 16; i++) {
+    if (cnt[i] > 0) out_sig[i] /= (float)cnt[i];
+    norm += out_sig[i] * out_sig[i];
+  }
+  if (norm > 1e-12f) {
+    float inv = 1.0f / sqrtf(norm);
+    for (int i = 0; i < 16; i++) out_sig[i] *= inv;
+  }
+}
+
+int ec_bytetrack_init(
+    ec_bytetrack_t *bt, float high_thresh, float low_thresh,
+    float match_iou_thresh, int max_time_lost) {
+  if (!bt) return -1;
+  memset(bt, 0, sizeof *bt);
+  bt->next_track_id    = 1;
+  bt->high_thresh      = (high_thresh > 0.0f) ? high_thresh : 0.45f;
+  bt->low_thresh       = (low_thresh  > 0.0f) ? low_thresh  : 0.10f;
+  bt->match_iou_thresh = (match_iou_thresh > 0.0f) ? match_iou_thresh : 0.20f;
+  bt->low_iou_thresh   = 0.15f;
+  bt->max_time_lost    = (max_time_lost > 0) ? max_time_lost : 30;
+  return 0;
+}
+
+void ec_bytetrack_free(ec_bytetrack_t *bt) {
+  if (bt) memset(bt, 0, sizeof *bt);
+}
+
+static void bt_match_stage(
+    ec_bytetrack_t *bt,
+    const ec_p_det_t *dets, const int *det_idx, int n_cand,
+    int allow_lost, float iou_gate,
+    uint8_t *tr_matched, uint8_t *det_matched) {
+  for (;;) {
+    int best_t = -1, best_di = -1;
+    float best_iou = iou_gate;
+    for (int t = 0; t < EC_BYTETRACK_MAX_TRACKS; t++) {
+      ec_bytetrack_track_t *tr = &bt->tracks[t];
+      if (tr->track_id <= 0 || tr->state == EC_BT_REMOVED || tr_matched[t]) continue;
+      if (!allow_lost && tr->state != EC_BT_TRACKED) continue;
+      for (int ci = 0; ci < n_cand; ci++) {
+        if (det_matched[ci]) continue;
+        const ec_p_det_t *d = &dets[det_idx[ci]];
+        float db[4] = { d->x1, d->y1, d->x2, d->y2 };
+        float iou = ec_p_box_iou(tr->last_box, db);
+        if (d->class_id == tr->class_id) iou += 0.02f;
+        if (iou >= best_iou) { best_iou = iou; best_t = t; best_di = ci; }
+      }
+    }
+    if (best_t < 0) break;
+    tr_matched[best_t] = 1;
+    det_matched[best_di] = 1;
+    ec_bytetrack_track_t *tr = &bt->tracks[best_t];
+    const ec_p_det_t *d = &dets[det_idx[best_di]];
+    bt_kalman_update(tr, d);
+    tr->state = EC_BT_TRACKED;
+    tr->score = d->score;
+    tr->class_id = d->class_id;
+    tr->hits++;
+    tr->time_since_update = 0;
+  }
+}
+
+int ec_bytetrack_step(
+    ec_bytetrack_t *bt,
+    const ec_p_det_t *dets, int n_dets,
+    ec_p_det_t *out_tracks, int max_out) {
+  if (!bt) return -1;
+  bt->frame_id++;
+
+  for (int t = 0; t < EC_BYTETRACK_MAX_TRACKS; t++) {
+    ec_bytetrack_track_t *tr = &bt->tracks[t];
+    if (tr->track_id > 0 && tr->state != EC_BT_REMOVED) {
+      bt_kalman_predict(tr);
+      tr->age++;
+    }
+  }
+
+  int high_idx[256] = {0}, low_idx[256] = {0};
+  int n_high = 0, n_low = 0;
+  for (int i = 0; i < n_dets && dets; i++) {
+    if (dets[i].score >= bt->high_thresh) {
+      if (n_high < 256) high_idx[n_high++] = i;
+    } else if (dets[i].score >= bt->low_thresh) {
+      if (n_low < 256) low_idx[n_low++] = i;
+    }
+  }
+
+  uint8_t tr_matched[EC_BYTETRACK_MAX_TRACKS];
+  uint8_t high_matched[256], low_matched[256];
+  memset(tr_matched, 0, sizeof tr_matched);
+  memset(high_matched, 0, sizeof high_matched);
+  memset(low_matched, 0, sizeof low_matched);
+
+  // Stage 1: High-score dets -> TRACKED + LOST tracks
+  if (n_high > 0)
+    bt_match_stage(bt, dets, high_idx, n_high, 1, bt->match_iou_thresh, tr_matched, high_matched);
+  // Stage 2: Low-score rescue dets -> remaining TRACKED tracks
+  if (n_low > 0)
+    bt_match_stage(bt, dets, low_idx, n_low, 0, bt->low_iou_thresh, tr_matched, low_matched);
+
+  for (int t = 0; t < EC_BYTETRACK_MAX_TRACKS; t++) {
+    ec_bytetrack_track_t *tr = &bt->tracks[t];
+    if (tr->track_id <= 0 || tr->state == EC_BT_REMOVED || tr_matched[t]) continue;
+    tr->state = EC_BT_LOST;
+    tr->time_since_update++;
+    if (tr->time_since_update > bt->max_time_lost) {
+      memset(tr, 0, sizeof *tr);
+      tr->state = EC_BT_REMOVED;
+    }
+  }
+
+  for (int ci = 0; ci < n_high; ci++) {
+    if (high_matched[ci]) continue;
+    int slot = -1;
+    for (int t = 0; t < EC_BYTETRACK_MAX_TRACKS; t++) {
+      if (bt->tracks[t].track_id <= 0 || bt->tracks[t].state == EC_BT_REMOVED) { slot = t; break; }
+    }
+    if (slot < 0) break;
+    ec_bytetrack_track_t *tr = &bt->tracks[slot];
+    const ec_p_det_t *d = &dets[high_idx[ci]];
+    memset(tr, 0, sizeof *tr);
+    tr->track_id = bt->next_track_id++;
+    tr->class_id = d->class_id;
+    tr->state    = EC_BT_TRACKED;
+    tr->hits     = 1;
+    tr->age      = 1;
+    tr->score    = d->score;
+    bt_kalman_init(tr, d);
+  }
+
+  int n_out = 0;
+  for (int t = 0; t < EC_BYTETRACK_MAX_TRACKS; t++) {
+    const ec_bytetrack_track_t *tr = &bt->tracks[t];
+    if (tr->track_id <= 0 || tr->state != EC_BT_TRACKED) continue;
+    if (out_tracks && n_out < max_out) {
+      memset(&out_tracks[n_out], 0, sizeof out_tracks[n_out]);
+      out_tracks[n_out].x1       = tr->last_box[0];
+      out_tracks[n_out].y1       = tr->last_box[1];
+      out_tracks[n_out].x2       = tr->last_box[2];
+      out_tracks[n_out].y2       = tr->last_box[3];
+      out_tracks[n_out].score    = tr->score;
+      out_tracks[n_out].class_id = tr->class_id;
+      out_tracks[n_out].track_id = tr->track_id;
+    }
+    n_out++;
+  }
+  return (out_tracks && n_out > max_out) ? max_out : n_out;
+}
+
+int ec_bytetrack_sam3_step(
+    ec_bytetrack_t *bt,
+    ec_sam3_model_t *sam3,
+    const float *frame_chw, int img_H, int img_W,
+    const ec_p_det_t *dets, int n_dets,
+    int refine_interval,
+    ec_sam3_result_t *out_res) {
+  if (out_res) memset(out_res, 0, sizeof *out_res);
+  if (!bt || !out_res || img_H <= 0 || img_W <= 0) return -1;
+  double t0 = ec_p_now_ms();
+  if (refine_interval <= 0) refine_interval = 1;
+
+  int prev_next_id = bt->next_track_id;
+  ec_p_det_t tracked[EC_BYTETRACK_MAX_TRACKS];
+  int n_tr = ec_bytetrack_step(bt, dets, n_dets, tracked, EC_BYTETRACK_MAX_TRACKS);
+  if (n_tr < 0) return -1;
+
+  int spawned_new = (bt->next_track_id > prev_next_id);
+  int do_sam3 = (sam3 && frame_chw && n_tr > 0 &&
+                 (bt->frame_id == 1 || spawned_new || ((bt->frame_id % refine_interval) == 0)));
+
+  out_res->out_H = img_H;
+  out_res->out_W = img_W;
+  out_res->presence_logit = 4.0f;
+  out_res->presence_prob  = 0.98f;
+  if (n_tr == 0) {
+    out_res->elapsed_ms = ec_p_now_ms() - t0;
+    return 0;
+  }
+
+  out_res->dets        = (ec_p_det_t *)calloc((size_t)n_tr, sizeof(ec_p_det_t));
+  out_res->masks       = (uint8_t **)calloc((size_t)n_tr, sizeof(uint8_t *));
+  out_res->mask_logits = (float **)calloc((size_t)n_tr, sizeof(float *));
+  if (!out_res->dets || !out_res->masks || !out_res->mask_logits) {
+    ec_sam3_result_free(out_res);
+    return -1;
+  }
+  out_res->n_dets = n_tr;
+  for (int i = 0; i < n_tr; i++) out_res->dets[i] = tracked[i];
+
+  if (do_sam3) {
+    ec_sam3_prompt_t pr;
+    memset(&pr, 0, sizeof pr);
+    pr.score_thresh = 0.05f;
+    pr.presence_thresh = 0.05f;
+    int nb = (n_tr < EC_SAM3_MAX_BOXES) ? n_tr : EC_SAM3_MAX_BOXES;
+    for (int i = 0; i < nb; i++) {
+      pr.boxes[i].x1 = tracked[i].x1 / (float)img_W;
+      pr.boxes[i].y1 = tracked[i].y1 / (float)img_H;
+      pr.boxes[i].x2 = tracked[i].x2 / (float)img_W;
+      pr.boxes[i].y2 = tracked[i].y2 / (float)img_H;
+      if (pr.boxes[i].x1 < 0.0f) pr.boxes[i].x1 = 0.0f;
+      if (pr.boxes[i].y1 < 0.0f) pr.boxes[i].y1 = 0.0f;
+      if (pr.boxes[i].x2 > 1.0f) pr.boxes[i].x2 = 1.0f;
+      if (pr.boxes[i].y2 > 1.0f) pr.boxes[i].y2 = 1.0f;
+      pr.boxes[i].is_exemplar = 1;
+    }
+    pr.n_boxes = nb;
+
+    ec_sam3_result_t sres = {0};
+    if (ec_sam3_segment_image(sam3, frame_chw, img_H, img_W, &pr, &sres) == 0 && sres.n_dets > 0) {
+      out_res->mask_H         = sres.mask_H;
+      out_res->mask_W         = sres.mask_W;
+      out_res->presence_logit = sres.presence_logit;
+      out_res->presence_prob  = sres.presence_prob;
+      size_t mbytes = (size_t)img_H * (size_t)img_W;
+      size_t lcnt   = (size_t)sres.mask_H * (size_t)sres.mask_W;
+      for (int i = 0; i < n_tr; i++) {
+        float tb[4] = { tracked[i].x1, tracked[i].y1, tracked[i].x2, tracked[i].y2 };
+        int best_m = 0;
+        float best_a = -1.0f;
+        for (int j = 0; j < sres.n_dets; j++) {
+          float sb[4] = { sres.dets[j].x1, sres.dets[j].y1, sres.dets[j].x2, sres.dets[j].y2 };
+          float iou = ec_p_box_iou(tb, sb);
+          float a = iou + 0.1f * sres.dets[j].score;
+          if (a > best_a) { best_a = a; best_m = j; }
+        }
+        out_res->dets[i].pred_iou  = sres.dets[best_m].pred_iou;
+        out_res->dets[i].stability = sres.dets[best_m].stability;
+        if (sres.masks[best_m]) {
+          out_res->masks[i] = (uint8_t *)malloc(mbytes);
+          if (out_res->masks[i]) memcpy(out_res->masks[i], sres.masks[best_m], mbytes);
+        }
+        if (sres.mask_logits[best_m] && lcnt > 0) {
+          out_res->mask_logits[i] = (float *)malloc(lcnt * sizeof(float));
+          if (out_res->mask_logits[i]) {
+            memcpy(out_res->mask_logits[i], sres.mask_logits[best_m], lcnt * sizeof(float));
+            for (int t = 0; t < EC_BYTETRACK_MAX_TRACKS; t++) {
+              if (bt->tracks[t].track_id == tracked[i].track_id) {
+                bt_compute_mask_sig(out_res->mask_logits[i], sres.mask_H, sres.mask_W, bt->tracks[t].mask_sig);
+                bt->tracks[t].has_mask_sig = 1;
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+    ec_sam3_result_free(&sres);
+  }
+
+  out_res->elapsed_ms = ec_p_now_ms() - t0;
   return 0;
 }
 

@@ -78,6 +78,11 @@ int ec_p_mtl_ms_deform_sample(
     const float *const *val_levels, const int *H_levels, const int *W_levels,
     float *out, int N_q, int dim, int n_heads, int n_levels, int n_pts);
 int ec_p_mtl_dfl_decode(ec_p_ctx_t *ctx, const float *dfl_logits, float *out_ltrb, int N, int reg_max);
+int ec_p_mtl_detr_topk_select(
+    ec_p_ctx_t *ctx,
+    const float *enc_tok, const float *enc_cls, const float *enc_box,
+    float *out_q, float *out_ref,
+    int n_enc, int NC, int D, int K, float *scores_scratch);
 
 #ifdef __cplusplus
 }

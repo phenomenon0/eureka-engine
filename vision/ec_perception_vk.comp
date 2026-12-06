@@ -33,11 +33,13 @@ const uint DT_F16  = 1u;
 const uint DT_BF16 = 2u;
 const uint DT_FP8  = 3u;
 const uint DT_I8   = 4u;
+const uint DT_Q4   = 9u;
 
-const uint ACT_NONE = 0u;
-const uint ACT_GELU = 1u;
-const uint ACT_SILU = 2u;
-const uint ACT_RELU = 3u;
+const uint ACT_NONE    = 0u;
+const uint ACT_GELU    = 1u;
+const uint ACT_SILU    = 2u;
+const uint ACT_RELU    = 3u;
+const uint ACT_SIGMOID = 4u;
 
 float f32_b0(uint i) { return uintBitsToFloat(b0[pc.o0 + i]); }
 float f32_b1(uint i) { return uintBitsToFloat(b1[pc.o1 + i]); }
@@ -88,6 +90,20 @@ float read_w_b1(uint idx, uint out_ch, uint dtype, uint n_scale, float scalar_sc
   return v;
 }
 
+float read_w_q4_b1(uint out_ch, uint col, uint row_k, uint n_scale, float scalar_scale) {
+  uint rb_u32 = ((row_k + 31u) >> 5u) << 2u;
+  uint blk = col >> 5u;
+  uint rem = col & 31u;
+  uint j = rem & 15u;
+  uint hi = rem >> 4u;
+  uint byte_idx = blk * 16u + j;
+  uint word = b1[pc.o1 + out_ch * rb_u32 + (byte_idx >> 2u)];
+  uint bv = (word >> ((byte_idx & 3u) * 8u)) & 0xffu;
+  uint nib = (hi != 0u) ? (bv >> 4u) : (bv & 0x0fu);
+  float sc = (out_ch < n_scale) ? uintBitsToFloat(b2[pc.o2 + out_ch]) : scalar_scale;
+  return float(int(nib) - 8) * sc;
+}
+
 float read_w_b3(uint idx, uint dtype) {
   if (dtype == DT_F32) return uintBitsToFloat(b3[pc.o3 + idx]);
   if (dtype == DT_F16) {
@@ -125,6 +141,9 @@ float apply_act(float x, uint act) {
   }
   if (act == ACT_RELU) {
     return max(x, 0.0);
+  }
+  if (act == ACT_SIGMOID) {
+    return 1.0 / (1.0 + exp(-x));
   }
   return x;
 }
@@ -207,6 +226,13 @@ void main() {
         uint gn = n0 + r, gk = kb + k;
         Bs[r][k] = (gn < N && gk < K) ? uintBitsToFloat(b1[pc.o1 + gn * K + gk]) : 0.0;
       }
+    } else if (w_dt == DT_Q4) {
+      for (uint it = 0u; it < 8u; it++) {
+        uint idx = tid + it * 256u;
+        uint r = idx >> 5u, k = idx & 31u;
+        uint gn = n0 + r, gk = kb + k;
+        Bs[r][k] = (gn < N && gk < K) ? read_w_q4_b1(gn, gk, K, w_nsc, w_sc) : 0.0;
+      }
     } else {
       for (uint it = 0u; it < 8u; it++) {
         uint idx = tid + it * 256u;
@@ -282,17 +308,19 @@ void main() {
   int  dH = int((pc.p7 >> 16u) & 0xffu), dW = int((pc.p7 >> 24u) & 0xffu);
   uint groups = pc.p8;
   uint act = pc.p9 & 0xfu, w_dt = (pc.p9 >> 4u) & 0xfu;
-  uint b_dt = (pc.p9 >> 8u) & 0xfu, has_b = (pc.p9 >> 12u) & 1u;
+  uint b_dt = (pc.p9 >> 8u) & 0xfu, has_b = (pc.p9 >> 12u) & 1u, has_res = (pc.p9 >> 13u) & 1u;
   uint w_nsc = pc.p10;
 
   uint cin_g = C_in / groups;
   uint cout_g = C_out / groups;
   uint g = oc / cout_g;
   uint ic_base = g * cin_g;
+  uint row_k = cin_g * kH * kW;
 
   float acc = (has_b != 0u) ? read_w_b3(oc, b_dt) : 0.0;
   for (uint ic = 0u; ic < cin_g; ic++) {
     uint in_c = ic_base + ic;
+    uint col_base = ic * (kH * kW);
     uint w_base = (oc * cin_g + ic) * (kH * kW);
     for (uint kh = 0u; kh < kH; kh++) {
       int ih = int(oh * sH) - pH + int(kh) * dH;
@@ -301,12 +329,16 @@ void main() {
         int iw = int(ow * sW) - pW + int(kw) * dW;
         if (iw < 0 || iw >= int(W_in)) continue;
         float xv = f32_b0((in_c * H_in + uint(ih)) * W_in + uint(iw));
-        float wv = read_w_b1(w_base + kh * kW + kw, oc, w_dt, w_nsc, pc.f0);
+        float wv = (w_dt == DT_Q4)
+            ? read_w_q4_b1(oc, col_base + kh * kW + kw, row_k, w_nsc, pc.f0)
+            : read_w_b1(w_base + kh * kW + kw, oc, w_dt, w_nsc, pc.f0);
         acc += xv * wv;
       }
     }
   }
-  store_b7(idx, apply_act(acc, act));
+  float out_v = apply_act(acc, act);
+  if (has_res != 0u) out_v += f32_b4(idx);
+  store_b7(idx, out_v);
 }
 #endif
 
@@ -347,8 +379,12 @@ void main() {
         int iw = nw / sW;
         if (iw >= int(W_in)) continue;
         float xv = f32_b0((ic * H_in + uint(ih)) * W_in + uint(iw));
+        uint col = (oc * kH + kh) * kW + kw;
         uint wi = (((ic * C_out + oc) * kH + kh) * kW) + kw;
-        acc += xv * read_w_b1(wi, ic, w_dt, w_nsc, pc.f0);
+        float wv = (w_dt == DT_Q4)
+            ? read_w_q4_b1(ic, col, C_out * kH * kW, w_nsc, pc.f0)
+            : read_w_b1(wi, ic, w_dt, w_nsc, pc.f0);
+        acc += xv * wv;
       }
     }
   }
@@ -774,14 +810,20 @@ void main() {
 #endif
 
 // =========================================================================
-// 11. OP_DEFORM_DFL: Multi-Scale Deformable Sampling (mode=0) & DFL Decode (mode=1)
+// 11. OP_DEFORM_DFL: Multi-Scale Deformable Sampling (mode=0), DFL Decode (mode=1),
+//     DETR Top-K Row-Max (mode=2), and DETR Top-K Deterministic Gather (mode=3)
 //     mode=0: b0=ref_pts, b1=offsets, b2=attn_w, b3=val0, b4=val1, b5=val2, b6=val3, b7=out
 //       p1=N_q, p2=dim, p3=nH, p4=nL, p5=nP,
 //       p6=(h0 | w0<<16), p7=(h1 | w1<<16), p8=(h2 | w2<<16), p9=(h3 | w3<<16)
 //     mode=1: b0=dfl_logits, b7=out_ltrb, p1=N, p2=reg_max
+//     mode=2: b0=enc_cls[n_enc,NC], b7=scores[n_enc], p1=n_enc, p2=NC
+//     mode=3: b0=enc_tok[n_enc,D], b1=enc_box[n_enc,4], b5=scores[n_enc](rw),
+//             b6=out_ref[K,2], b7=out_q[K,D], p1=n_enc, p2=D, p3=K
 // =========================================================================
 #ifdef OP_DEFORM_DFL
 layout(local_size_x = 256) in;
+shared float tk_val[256];
+shared uint  tk_idx[256];
 float sample_lvl(uint l, int y, int x, uint H, uint W, uint dim, uint c) {
   if (y < 0 || y >= int(H) || x < 0 || x >= int(W)) return 0.0;
   uint idx = (uint(y) * W + uint(x)) * dim + c;
@@ -792,6 +834,60 @@ float sample_lvl(uint l, int y, int x, uint H, uint W, uint dim, uint c) {
 }
 void main() {
   uint idx = gl_GlobalInvocationID.x;
+  if (pc.p0 == 2u) {
+    uint n_enc = pc.p1, NC = pc.p2;
+    if (idx >= n_enc) return;
+    uint base = idx * NC;
+    float mx = f32_b0(base);
+    for (uint c = 1u; c < NC; c++) mx = max(mx, f32_b0(base + c));
+    store_b7(idx, mx);
+    return;
+  }
+  if (pc.p0 == 3u) {
+    uint lid = gl_LocalInvocationID.x;
+    uint n_enc = pc.p1, D = pc.p2, K = pc.p3;
+    for (uint q = 0u; q < K; q++) {
+      float bv = -3.402823466e+38;
+      uint  bi = 0xffffffffu;
+      for (uint i = lid; i < n_enc; i += 256u) {
+        float v = f32_b5(i);
+        if (v > bv || (v == bv && i < bi)) { bv = v; bi = i; }
+      }
+      tk_val[lid] = bv;
+      tk_idx[lid] = bi;
+      memoryBarrierShared();
+      barrier();
+      for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (lid < s) {
+          float ov = tk_val[lid + s];
+          uint  oi = tk_idx[lid + s];
+          if (ov > tk_val[lid] || (ov == tk_val[lid] && oi < tk_idx[lid])) {
+            tk_val[lid] = ov;
+            tk_idx[lid] = oi;
+          }
+        }
+        memoryBarrierShared();
+        barrier();
+      }
+      uint sel = tk_idx[0];
+      if (sel < n_enc) {
+        if (lid == 0u) {
+          store_b5(sel, -3.402823466e+38);
+          float bx = f32_b1(sel * 4u + 0u);
+          float by = f32_b1(sel * 4u + 1u);
+          store_b6(q * 2u + 0u, 1.0 / (1.0 + exp(-bx)));
+          store_b6(q * 2u + 1u, 1.0 / (1.0 + exp(-by)));
+        }
+        for (uint d = lid; d < D; d += 256u) {
+          store_b7(q * D + d, f32_b0(sel * D + d));
+        }
+      }
+      memoryBarrierBuffer();
+      memoryBarrierShared();
+      barrier();
+    }
+    return;
+  }
   if (pc.p0 == 1u) {
     uint N = pc.p1, reg_max = pc.p2;
     if (idx >= N * 4u) return;

@@ -54,6 +54,9 @@ typedef enum {
   PVK_PIPE_COOP_GEMM_F16,
   PVK_PIPE_COOP_GEMM_BF16,
   PVK_PIPE_COOP_GEMM_I8,
+  PVK_PIPE_COOP_GEMM_W4A8,
+  PVK_PIPE_COOP_CONV2D_F16,
+  PVK_PIPE_COOP_FA2_F16,
   PVK_PIPE_COUNT
 } pvk_pipe_id_t;
 
@@ -68,9 +71,9 @@ typedef struct {
 
 #define PVK_MAX_ALLOCS     2048
 #define PVK_RING_SIZE      2048
-#define PVK_GRAPH_DS_MAX   1024
+#define PVK_GRAPH_DS_MAX   4096
 #define PVK_STAGE_BYTES   (16u * 1024u * 1024u)
-#define PVK_COOP_SCRATCH  (8u  * 1024u * 1024u)
+#define PVK_COOP_SCRATCH  (16u * 1024u * 1024u)
 
 typedef struct {
   uintptr_t      vaddr;
@@ -186,9 +189,13 @@ typedef struct ec_p_vk_state {
   // Vulkan 1.3 + VK_KHR_cooperative_matrix runtime state
   int                              has_vk13;
   int                              has_sub_ctrl;
+  int                              has_sub_shuffle;
   int                              has_coop_f16;
   int                              has_coop_bf16;
   int                              has_coop_i8;
+  int                              has_coop_w4a8;
+  int                              has_coop_conv;
+  int                              has_coop_fa2;
   void                            *coop_scratch;
   size_t                           coop_scratch_bytes;
 } ec_p_vk_state_t;
@@ -535,6 +542,9 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
     ec_p_vk_spv_op_coop_gemm_f16,
     ec_p_vk_spv_op_coop_gemm_bf16,
     ec_p_vk_spv_op_coop_gemm_i8,
+    ec_p_vk_spv_op_coop_gemm_w4a8,
+    ec_p_vk_spv_op_coop_conv2d_f16,
+    ec_p_vk_spv_op_coop_fa2_f16,
   };
   const size_t spv_bytes[PVK_PIPE_COUNT] = {
     sizeof(ec_p_vk_spv_op_linear_64),
@@ -554,13 +564,19 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
     sizeof(ec_p_vk_spv_op_coop_gemm_f16),
     sizeof(ec_p_vk_spv_op_coop_gemm_bf16),
     sizeof(ec_p_vk_spv_op_coop_gemm_i8),
+    sizeof(ec_p_vk_spv_op_coop_gemm_w4a8),
+    sizeof(ec_p_vk_spv_op_coop_conv2d_f16),
+    sizeof(ec_p_vk_spv_op_coop_fa2_f16),
   };
 
   for (int i = 0; i < PVK_PIPE_COUNT; i++) {
     int is_coop = (i >= PVK_PIPE_COOP_GEMM_F16);
-    if (i == PVK_PIPE_COOP_GEMM_F16  && !vk->has_coop_f16)  continue;
-    if (i == PVK_PIPE_COOP_GEMM_BF16 && !vk->has_coop_bf16) continue;
-    if (i == PVK_PIPE_COOP_GEMM_I8   && !vk->has_coop_i8)   continue;
+    if (i == PVK_PIPE_COOP_GEMM_F16   && !vk->has_coop_f16)  continue;
+    if (i == PVK_PIPE_COOP_GEMM_BF16  && !vk->has_coop_bf16) continue;
+    if (i == PVK_PIPE_COOP_GEMM_I8    && !vk->has_coop_i8)   continue;
+    if (i == PVK_PIPE_COOP_GEMM_W4A8  && !vk->has_coop_w4a8) continue;
+    if (i == PVK_PIPE_COOP_CONV2D_F16 && !vk->has_coop_conv) continue;
+    if (i == PVK_PIPE_COOP_FA2_F16    && !vk->has_coop_fa2)  continue;
 
     VkShaderModuleCreateInfo smci = {0};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -568,9 +584,12 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
     smci.pCode = spv_code[i];
     if (vk->p_CreateShaderModule(vk->dev, &smci, NULL, &vk->shaders[i]) != VK_SUCCESS) {
       if (is_coop) {
-        if (i == PVK_PIPE_COOP_GEMM_F16)  vk->has_coop_f16 = 0;
-        if (i == PVK_PIPE_COOP_GEMM_BF16) vk->has_coop_bf16 = 0;
-        if (i == PVK_PIPE_COOP_GEMM_I8)   vk->has_coop_i8 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_F16)   vk->has_coop_f16 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_BF16)  vk->has_coop_bf16 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_I8)    vk->has_coop_i8 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_W4A8)  vk->has_coop_w4a8 = 0;
+        if (i == PVK_PIPE_COOP_CONV2D_F16) vk->has_coop_conv = 0;
+        if (i == PVK_PIPE_COOP_FA2_F16)    vk->has_coop_fa2 = 0;
         continue;
       }
       return -1;
@@ -595,9 +614,12 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
       if (is_coop) {
         vk->p_DestroyShaderModule(vk->dev, vk->shaders[i], NULL);
         vk->shaders[i] = VK_NULL_HANDLE;
-        if (i == PVK_PIPE_COOP_GEMM_F16)  vk->has_coop_f16 = 0;
-        if (i == PVK_PIPE_COOP_GEMM_BF16) vk->has_coop_bf16 = 0;
-        if (i == PVK_PIPE_COOP_GEMM_I8)   vk->has_coop_i8 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_F16)   vk->has_coop_f16 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_BF16)  vk->has_coop_bf16 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_I8)    vk->has_coop_i8 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_W4A8)  vk->has_coop_w4a8 = 0;
+        if (i == PVK_PIPE_COOP_CONV2D_F16) vk->has_coop_conv = 0;
+        if (i == PVK_PIPE_COOP_FA2_F16)    vk->has_coop_fa2 = 0;
         continue;
       }
       return -1;
@@ -726,6 +748,8 @@ int ec_p_vk_init_ctx(ec_p_ctx_t *ctx) {
     props2.pNext = &sub_props;
     vk->p_GetPhysicalDeviceProperties2(vk->phys, &props2);
     sub_size = sub_props.subgroupSize;
+    vk->has_sub_shuffle = ((sub_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                           (sub_props.supportedOperations & VK_SUBGROUP_FEATURE_SHUFFLE_BIT)) ? 1 : 0;
 
     VkPhysicalDeviceFeatures2 f2 = {0};
     f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
@@ -785,6 +809,10 @@ int ec_p_vk_init_ctx(ec_p_ctx_t *ctx) {
   if (vk->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !vk->has_coop_bf16 && !vk->has_coop_i8) {
     vk->has_coop_f16 = 0;
   }
+  vk->has_coop_w4a8 = vk->has_coop_i8;
+  vk->has_coop_conv = vk->has_coop_f16;
+  vk->has_coop_fa2  = (vk->has_coop_f16 && vk->has_sub_shuffle &&
+                       vk->props.limits.maxComputeSharedMemorySize >= 24576u) ? 1 : 0;
 
   float qprio = 1.0f;
   VkDeviceQueueCreateInfo dqci = {0};
@@ -1273,6 +1301,24 @@ int ec_p_vk_linear(
           return pvk_dispatch(vk, PVK_PIPE_COOP_GEMM_I8, gp, &pc, gx, gy, 1u);
         }
       }
+      if (W->dtype == EC_DTYPE_Q4_K && vk->has_coop_w4a8 && (K & 15) == 0) {
+        size_t xi8_bytes = ((size_t)M * (size_t)K + 255u) & ~(size_t)255u;
+        size_t need = xi8_bytes + (size_t)M * sizeof(float);
+        if (need <= vk->coop_scratch_bytes) {
+          void *x_i8 = vk->coop_scratch;
+          void *x_sc = (uint8_t *)vk->coop_scratch + xi8_bytes;
+          const void *qp[8] = { X, NULL, NULL, NULL, NULL, NULL, x_sc, x_i8 };
+          pvk_pc_t qpc = {0};
+          qpc.p0 = (uint32_t)M;
+          qpc.p1 = (uint32_t)K;
+          if (pvk_dispatch(vk, PVK_PIPE_QUANT_X_I8, qp, &qpc, (uint32_t)M, 1u, 1u) != 0) return -1;
+          const void *gp[8] = {
+            x_i8, W->dev_ptr, W->dev_scale,
+            (bias && bias->dev_ptr) ? bias->dev_ptr : NULL, res, x_sc, NULL, Y
+          };
+          return pvk_dispatch(vk, PVK_PIPE_COOP_GEMM_W4A8, gp, &pc, gx, gy, 1u);
+        }
+      }
     }
   }
 
@@ -1287,7 +1333,7 @@ int ec_p_vk_linear(
 
 int ec_p_vk_conv2d(
     ec_p_ctx_t *ctx,
-    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
+    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias, const float *res,
     float *Y, int C_in, int H_in, int W_in,
     int C_out, int kH, int kW, int stride_h, int stride_w,
     int pad_h, int pad_w, int dil_h, int dil_w, int groups, ec_p_act_t act) {
@@ -1298,7 +1344,7 @@ int ec_p_vk_conv2d(
   const void *ptrs[8] = {
     X, W->dev_ptr, W->dev_scale,
     (bias && bias->dev_ptr) ? bias->dev_ptr : NULL,
-    NULL, NULL, NULL, Y
+    res, NULL, NULL, Y
   };
   pvk_pc_t pc = {0};
   pc.p0 = (uint32_t)C_in;  pc.p1 = (uint32_t)H_in;  pc.p2 = (uint32_t)W_in;
@@ -1308,12 +1354,21 @@ int ec_p_vk_conv2d(
   pc.p7 = ((uint32_t)pad_h & 0xffu) | (((uint32_t)pad_w & 0xffu) << 8) |
           (((uint32_t)dil_h & 0xffu) << 16) | (((uint32_t)dil_w & 0xffu) << 24);
   pc.p8 = (uint32_t)groups;
-  uint32_t has_b = (bias && bias->dev_ptr) ? 1u : 0u;
-  uint32_t b_dt  = has_b ? (uint32_t)bias->dtype : 0u;
+  uint32_t has_b   = (bias && bias->dev_ptr) ? 1u : 0u;
+  uint32_t has_res = res ? 1u : 0u;
+  uint32_t b_dt    = has_b ? (uint32_t)bias->dtype : 0u;
   pc.p9 = ((uint32_t)act & 0xfu) | (((uint32_t)W->dtype & 0xfu) << 4) |
-          ((b_dt & 0xfu) << 8) | (has_b << 12);
+          ((b_dt & 0xfu) << 8) | (has_b << 12) | (has_res << 13);
   pc.p10 = (uint32_t)(W->dev_scale ? W->n_scale : 0u);
   pc.f0  = W->scalar_scale;
+
+  int64_t ops = (int64_t)C_out * (int64_t)H_out * (int64_t)W_out *
+                (int64_t)(C_in / groups) * (int64_t)kH * (int64_t)kW;
+  if (ctx->tier == EC_P_TIER_FAST && vk->has_coop_conv && groups == 1 && ops >= 65536LL) {
+    uint32_t M_sp = (uint32_t)((size_t)H_out * (size_t)W_out);
+    return pvk_dispatch(vk, PVK_PIPE_COOP_CONV2D_F16, ptrs, &pc,
+                        (uint32_t)((C_out + 63) / 64), (M_sp + 63u) / 64u, 1u);
+  }
   size_t tot = (size_t)C_out * (size_t)H_out * (size_t)W_out;
   return pvk_dispatch(vk, PVK_PIPE_CONV2D, ptrs, &pc, (uint32_t)((tot + 255u) / 256u), 1u, 1u);
 }
@@ -1549,6 +1604,10 @@ int ec_p_vk_mha(
   pc.p0 = (uint32_t)batch; pc.p1 = (uint32_t)n_q; pc.p2 = (uint32_t)n_kv;
   pc.p3 = (uint32_t)n_heads; pc.p4 = (uint32_t)head_dim; pc.p5 = is_causal ? 1u : 0u;
   pc.f0 = scale;
+  if (ctx->tier == EC_P_TIER_FAST && vk->has_coop_fa2 && head_dim <= 64 && n_q >= 16 && n_kv >= 16) {
+    return pvk_dispatch(vk, PVK_PIPE_COOP_FA2_F16, ptrs, &pc,
+                        (uint32_t)((n_q + 63) / 64), (uint32_t)(batch * n_heads), 1u);
+  }
   return pvk_dispatch(vk, PVK_PIPE_FA2, ptrs, &pc,
                       (uint32_t)((n_q + 3) / 4), (uint32_t)(batch * n_heads), 1u);
 }
@@ -1585,4 +1644,21 @@ int ec_p_vk_dfl_decode(ec_p_ctx_t *ctx, const float *dfl_logits, float *out_ltrb
   pc.p0 = 1u; pc.p1 = (uint32_t)N; pc.p2 = (uint32_t)reg_max;
   size_t tot = (size_t)N * 4u;
   return pvk_dispatch(vk, PVK_PIPE_DEFORM_DFL, ptrs, &pc, (uint32_t)((tot + 255u) / 256u), 1u, 1u);
+}
+
+int ec_p_vk_detr_topk_select(
+    ec_p_ctx_t *ctx,
+    const float *enc_tok, const float *enc_cls, const float *enc_box,
+    float *out_q, float *out_ref,
+    int n_enc, int NC, int D, int K, float *scores_scratch) {
+  if (!ctx || !ctx->hal_ctx || !scores_scratch) return -1;
+  ec_p_vk_state_t *vk = (ec_p_vk_state_t *)ctx->hal_ctx;
+  const void *p_max[8] = { enc_cls, NULL, NULL, NULL, NULL, NULL, NULL, scores_scratch };
+  pvk_pc_t pc = {0};
+  pc.p0 = 2u; pc.p1 = (uint32_t)n_enc; pc.p2 = (uint32_t)NC;
+  if (pvk_dispatch(vk, PVK_PIPE_DEFORM_DFL, p_max, &pc, (uint32_t)((n_enc + 255) / 256), 1u, 1u) != 0) return -1;
+  const void *p_tk[8] = { enc_tok, enc_box, NULL, NULL, NULL, scores_scratch, out_ref, out_q };
+  memset(&pc, 0, sizeof pc);
+  pc.p0 = 3u; pc.p1 = (uint32_t)n_enc; pc.p2 = (uint32_t)D; pc.p3 = (uint32_t)K;
+  return pvk_dispatch(vk, PVK_PIPE_DEFORM_DFL, p_tk, &pc, 1u, 1u, 1u);
 }

@@ -199,6 +199,15 @@ static inline uint16_t read_u16_unaligned(const void *base, size_t idx) {
   return v;
 }
 
+static inline size_t weight_row_len(const ec_p_weight_t *w) {
+  if (!w || w->rank <= 1) return 1u;
+  size_t k = 1u;
+  for (int32_t d = 1; d < w->rank; d++) {
+    if (w->shape[d] > 0) k *= (size_t)w->shape[d];
+  }
+  return k ? k : 1u;
+}
+
 static inline float read_weight_elem(const ec_p_weight_t *w, size_t idx, size_t out_ch) {
   if (!w || !w->host_ptr) return 0.0f;
   float v = 0.0f;
@@ -218,11 +227,23 @@ static inline float read_weight_elem(const ec_p_weight_t *w, size_t idx, size_t 
     case EC_DTYPE_I8:
       v = (float)((const int8_t *)w->host_ptr)[idx];
       break;
+    case EC_DTYPE_Q4_K: {
+      size_t k_row = weight_row_len(w);
+      size_t row = idx / k_row;
+      size_t k   = idx % k_row;
+      size_t rb  = ec_p_w4a8_row_bytes((int)k_row);
+      size_t blk = k >> 5;
+      size_t j   = k & 31u;
+      uint8_t byte = ((const uint8_t *)w->host_ptr)[row * rb + blk * 16u + (j & 15u)];
+      int u = (j < 16u) ? (int)(byte & 0x0fu) : (int)((byte >> 4) & 0x0fu);
+      v = (float)(u - 8);
+      break;
+    }
     default:
       v = 0.0f;
       break;
   }
-  if (w->dtype == EC_DTYPE_I8 || w->dtype == EC_DTYPE_FP8_E4M3) {
+  if (w->dtype == EC_DTYPE_I8 || w->dtype == EC_DTYPE_FP8_E4M3 || w->dtype == EC_DTYPE_Q4_K) {
     float sc = w->scalar_scale;
     if (w->host_scale && out_ch < w->n_scale) sc = read_f32_unaligned(w->host_scale, out_ch);
     v *= sc;
@@ -241,6 +262,8 @@ static inline float apply_act(float x, ec_p_act_t act) {
       return x / (1.0f + expf(-x));
     case EC_P_ACT_RELU:
       return x > 0.0f ? x : 0.0f;
+    case EC_P_ACT_SIGMOID:
+      return ec_p_sigmoidf(x);
     default:
       return x;
   }
@@ -447,7 +470,7 @@ int ec_p_ctx_init(ec_p_ctx_t *ctx, ec_p_dev_t dev) {
 #ifdef EC_PERCEPTION_CUDA
     if (ec_p_cuda_init_ctx(ctx) != 0) return -1;
     ctx->cuda_ready = 1;
-    (void)ec_p_arena_reserve(ctx, 6u * 1024u * 1024u);
+    (void)ec_p_arena_reserve(ctx, 16u * 1024u * 1024u);
     return 0;
 #else
     return -1;
@@ -457,7 +480,7 @@ int ec_p_ctx_init(ec_p_ctx_t *ctx, ec_p_dev_t dev) {
 #ifdef EC_PERCEPTION_VULKAN
     if (ec_p_vk_init_ctx(ctx) != 0) return -1;
     ctx->cuda_ready = 1;
-    (void)ec_p_arena_reserve(ctx, 6u * 1024u * 1024u);
+    (void)ec_p_arena_reserve(ctx, 12u * 1024u * 1024u);
     return 0;
 #else
     return -1;
@@ -629,6 +652,10 @@ const char *ec_p_arch_name(ec_p_arch_t arch) {
     case EC_P_ARCH_DEPTH_ANYTHING_V3: return "Depth-Anything-V3";
     case EC_P_ARCH_YOLOV11_POSE:      return "YOLOv11-Pose";
     case EC_P_ARCH_YOLOV11_OBB:       return "YOLOv11-OBB";
+    case EC_P_ARCH_DEIM:              return "DEIM";
+    case EC_P_ARCH_YOLO_WORLD:        return "YOLO-World";
+    case EC_P_ARCH_DEPTH_PRO:         return "Depth-Pro";
+    case EC_P_ARCH_BYTETRACK_SAM3:    return "ByteTrack-SAM3";
     default:                          return "Unknown";
   }
 }
@@ -645,11 +672,11 @@ ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st) {
   if (!st || !st->entries || st->n_tensors == 0) return EC_P_ARCH_UNKNOWN;
 
   int has_presence = 0, has_sam3_det = 0, has_sam2_mem = 0, has_sam_mask = 0;
-  int has_rtdetr = 0, has_rfdetr = 0, has_dfine = 0;
-  int has_gdino = 0, has_owlv2 = 0;
+  int has_rtdetr = 0, has_rfdetr = 0, has_dfine = 0, has_deim = 0;
+  int has_gdino = 0, has_owlv2 = 0, has_yolo_world = 0;
   int has_yolo_c2psa = 0, has_yolo12_area = 0, has_yolo_dfl = 0;
   int has_yolo_pose = 0, has_yolo_obb = 0;
-  int has_dpt = 0, has_dpt_conf = 0;
+  int has_dpt = 0, has_dpt_conf = 0, has_depth_pro = 0;
 
   for (uint32_t i = 0; i < st->n_tensors; i++) {
     const char *n = st->entries[i].name;
@@ -666,11 +693,15 @@ ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st) {
       has_sam2_mem = 1;
     }
     if (has_substr(n, "mask_decoder.") || has_substr(n, "sam_prompt_encoder.")) has_sam_mask = 1;
+    if (has_prefix(n, "deim.") || has_substr(n, "mal_head.") || has_substr(n, "sta_encoder."))
+      has_deim = 1;
     if (has_prefix(n, "rtdetr.") || has_substr(n, "hybrid_encoder.") ||
         has_substr(n, "enc_score_head.")) has_rtdetr = 1;
     if (has_prefix(n, "rfdetr.") || has_substr(n, "rf_detr.")) has_rfdetr = 1;
     if (has_prefix(n, "dfine.") || has_substr(n, "fdr_head.") ||
         has_substr(n, "lqe_head.")) has_dfine = 1;
+    if (has_prefix(n, "yolo_world.") || has_substr(n, "repvl_pan.") || has_substr(n, "text_contrastive."))
+      has_yolo_world = 1;
     if (has_prefix(n, "grounding_dino.") || has_substr(n, "text_enhance_layer.") ||
         has_substr(n, "feat_map.") || has_substr(n, "text_backbone.")) has_gdino = 1;
     if (has_prefix(n, "owlv2.") || has_substr(n, "objectness_head.") ||
@@ -684,6 +715,8 @@ ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st) {
     if (has_prefix(n, "yolo11.") || has_substr(n, "c2psa.") || has_substr(n, "c3k2."))
       has_yolo_c2psa = 1;
     if (has_substr(n, "dfl.") || has_substr(n, "detect.cv2.")) has_yolo_dfl = 1;
+    if (has_prefix(n, "depth_pro.") || has_substr(n, "fov_head.") || has_substr(n, "focal_head."))
+      has_depth_pro = 1;
     if (has_prefix(n, "depth_head.") || has_substr(n, "dpt_head.") ||
         has_substr(n, "neck.reassemble") || has_substr(n, "scratch.refinenet")) {
       has_dpt = 1;
@@ -696,10 +729,13 @@ ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st) {
 
   if (has_presence || has_sam3_det) return EC_P_ARCH_SAM3;
   if (has_sam2_mem || has_sam_mask) return EC_P_ARCH_SAM2;
+  if (has_depth_pro)                return EC_P_ARCH_DEPTH_PRO;
   if (has_dpt && has_dpt_conf)      return EC_P_ARCH_DEPTH_ANYTHING_V3;
   if (has_dpt)                      return EC_P_ARCH_DEPTH_ANYTHING_V2;
+  if (has_yolo_world)               return EC_P_ARCH_YOLO_WORLD;
   if (has_owlv2)                    return EC_P_ARCH_OWLV2;
   if (has_gdino)                    return EC_P_ARCH_GROUNDING_DINO;
+  if (has_deim)                     return EC_P_ARCH_DEIM;
   if (has_dfine)                    return EC_P_ARCH_DFINE;
   if (has_rfdetr)                   return EC_P_ARCH_RFDETR;
   if (has_rtdetr)                   return EC_P_ARCH_RTDETR;
@@ -788,6 +824,56 @@ int ec_p_buf_upload(ec_p_ctx_t *ctx, ec_p_buf_t *dst, const float *src_host, siz
   return 0;
 }
 
+int ec_p_buf_upload_async(ec_p_ctx_t *ctx, ec_p_buf_t *dst, const float *src_host, size_t count) {
+  if (!ctx || !dst || !src_host || count > dst->count) return -1;
+  if (count == 0) return 0;
+  size_t nb = count * sizeof(float);
+#ifdef EC_PERCEPTION_CUDA
+  if (dst->dev == EC_P_DEV_CUDA) return ec_p_cuda_memcpy_h2d_async(dst->data, src_host, nb, ctx->cuda_stream);
+#endif
+  if (dev_is_gpu(dst->dev)) return dev_h2d(ctx, dst->data, src_host, nb);
+  memcpy(dst->data, src_host, nb);
+  return 0;
+}
+
+int ec_p_w4a8_pack_f32(const float *src, int N, int K, uint8_t *out_q4, float *out_scales) {
+  if (!src || !out_q4 || !out_scales || N <= 0 || K <= 0) return -1;
+  size_t rb = ec_p_w4a8_row_bytes(K);
+  size_t n_blk = rb / 16u;
+  for (int n = 0; n < N; n++) {
+    const float *row = src + (size_t)n * (size_t)K;
+    float mx = 1e-6f;
+    for (int k = 0; k < K; k++) {
+      float a = fabsf(row[k]);
+      if (a > mx) mx = a;
+    }
+    float sc = mx / 7.0f;
+    float inv = 7.0f / mx;
+    out_scales[n] = sc;
+    uint8_t *dst = out_q4 + (size_t)n * rb;
+    for (size_t b = 0; b < n_blk; b++) {
+      int k0 = (int)(b * 32u);
+      for (int j = 0; j < 16; j++) {
+        int q0 = 0, q1 = 0;
+        if (k0 + j < K) {
+          q0 = (int)lrintf(row[k0 + j] * inv);
+          if (q0 > 7) q0 = 7;
+          if (q0 < -7) q0 = -7;
+        }
+        if (k0 + j + 16 < K) {
+          q1 = (int)lrintf(row[k0 + j + 16] * inv);
+          if (q1 > 7) q1 = 7;
+          if (q1 < -7) q1 = -7;
+        }
+        uint8_t u0 = (uint8_t)(q0 + 8);
+        uint8_t u1 = (uint8_t)(q1 + 8);
+        dst[b * 16u + (size_t)j] = (uint8_t)((u0 & 0x0fu) | ((u1 & 0x0fu) << 4));
+      }
+    }
+  }
+  return 0;
+}
+
 int ec_p_buf_download(ec_p_ctx_t *ctx, float *dst_host, const ec_p_buf_t *src, size_t count) {
   if (!ctx || !dst_host || !src || count > src->count) return -1;
   if (count == 0) return 0;
@@ -816,23 +902,42 @@ int ec_p_weight_from_host(
     ec_p_weight_t *out) {
   if (!ctx || !host_data || !out || rank < 0 || rank > 5) return -1;
   memset(out, 0, sizeof *out);
-  size_t esz = ec_dtype_size(dtype);
-  if (esz == 0) return -1;
-  size_t ne = 1;
-  for (int32_t d = 0; d < rank; d++) {
-    if (shape[d] < 0) return -1;
-    if (shape[d] > 0 && ne > SIZE_MAX / (size_t)shape[d]) return -1;
-    ne *= (size_t)shape[d];
-    out->shape[d] = shape[d];
+  size_t total_bytes = 0;
+  if (dtype == EC_DTYPE_Q4_K) {
+    if (rank < 2) return -1;
+    int64_t n_rows = shape[0];
+    if (n_rows < 0) return -1;
+    size_t k_row = 1u;
+    out->shape[0] = n_rows;
+    for (int32_t d = 1; d < rank; d++) {
+      if (shape[d] < 0) return -1;
+      if (shape[d] > 0 && k_row > SIZE_MAX / (size_t)shape[d]) return -1;
+      k_row *= (size_t)shape[d];
+      out->shape[d] = shape[d];
+    }
+    size_t rb = ec_p_w4a8_row_bytes((int)k_row);
+    if (n_rows > 0 && rb > SIZE_MAX / (size_t)n_rows) return -1;
+    total_bytes = (size_t)n_rows * rb;
+  } else {
+    size_t esz = ec_dtype_size(dtype);
+    if (esz == 0) return -1;
+    size_t ne = 1;
+    for (int32_t d = 0; d < rank; d++) {
+      if (shape[d] < 0) return -1;
+      if (shape[d] > 0 && ne > SIZE_MAX / (size_t)shape[d]) return -1;
+      ne *= (size_t)shape[d];
+      out->shape[d] = shape[d];
+    }
+    if (ne > SIZE_MAX / esz) return -1;
+    total_bytes = ne * esz;
   }
-  if (ne > SIZE_MAX / esz) return -1;
   out->host_ptr = host_data;
   out->host_scale = host_scale;
   out->n_scale = n_scale;
   out->scalar_scale = (scalar_scale == 0.0f) ? 1.0f : scalar_scale;
   out->dtype = dtype;
   out->rank = rank;
-  out->nbytes = ne * esz;
+  out->nbytes = total_bytes;
   out->dev = ctx->dev;
   out->owner = ctx;
 
@@ -877,7 +982,7 @@ int ec_p_weight_bind(
   const float *h_scale = NULL;
   size_t n_scale = 0;
   float sc_scalar = 1.0f;
-  if (e->dtype == EC_DTYPE_I8 || e->dtype == EC_DTYPE_FP8_E4M3) {
+  if (e->dtype == EC_DTYPE_I8 || e->dtype == EC_DTYPE_FP8_E4M3 || e->dtype == EC_DTYPE_Q4_K) {
     char sname[192];
     snprintf(sname, sizeof sname, "%s.scale", name);
     const ec_st_entry_t *se = ec_st_find(st, sname);
@@ -949,9 +1054,9 @@ int ec_p_linear(
   return 0;
 }
 
-int ec_p_conv2d(
+int ec_p_conv2d_res(
     ec_p_ctx_t *ctx,
-    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
+    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias, const float *res,
     float *Y, int C_in, int H_in, int W_in,
     int C_out, int kH, int kW, int stride_h, int stride_w,
     int pad_h, int pad_w, int dil_h, int dil_w, int groups,
@@ -965,8 +1070,39 @@ int ec_p_conv2d(
   int W_out = (W_in + 2 * pad_w - dil_w * (kW - 1) - 1) / stride_w + 1;
   if (H_out <= 0 || W_out <= 0) return -1;
 
-  EC_P_DISPATCH_GPU(ctx, conv2d, X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
-                    stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups, act);
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    void *sc_ptr = NULL;
+    size_t sc_bytes = 0;
+    if (ctx->arena_ptr && ctx->arena_cap > ctx->arena_top) {
+      sc_ptr = (void *)(ctx->arena_ptr + ctx->arena_top);
+      sc_bytes = (ctx->arena_cap - ctx->arena_top) * sizeof(float);
+    }
+    return ec_p_cuda_conv2d(X, W, bias, res, Y, C_in, H_in, W_in, C_out, kH, kW,
+                            stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups,
+                            act, ctx->tier, ctx->sm_major, sc_ptr, sc_bytes, ctx->cuda_stream);
+#else
+    return -1;
+#endif
+  }
+  if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_conv2d(ctx, X, W, bias, res, Y, C_in, H_in, W_in, C_out, kH, kW,
+                          stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups, act);
+#else
+    return -1;
+#endif
+  }
+  if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    int rc_m = ec_p_mtl_conv2d(ctx, X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
+                               stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups, act);
+    if (rc_m == 0 && res) rc_m = ec_p_mtl_add(ctx, Y, res, Y, (size_t)C_out * (size_t)H_out * (size_t)W_out);
+    return rc_m;
+#else
+    return -1;
+#endif
+  }
 
   int cin_g  = C_in / groups;
   int cout_g = C_out / groups;
@@ -991,10 +1127,97 @@ int ec_p_conv2d(
             }
           }
         }
-        Y[((size_t)oc * (size_t)H_out + (size_t)oh) * (size_t)W_out + (size_t)ow] = apply_act(acc, act);
+        size_t o_idx = ((size_t)oc * (size_t)H_out + (size_t)oh) * (size_t)W_out + (size_t)ow;
+        float v = apply_act(acc, act);
+        if (res) v += res[o_idx];
+        Y[o_idx] = v;
       }
     }
   }
+  return 0;
+}
+
+int ec_p_conv2d(
+    ec_p_ctx_t *ctx,
+    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
+    float *Y, int C_in, int H_in, int W_in,
+    int C_out, int kH, int kW, int stride_h, int stride_w,
+    int pad_h, int pad_w, int dil_h, int dil_w, int groups,
+    ec_p_act_t act) {
+  return ec_p_conv2d_res(ctx, X, W, bias, NULL, Y, C_in, H_in, W_in, C_out, kH, kW,
+                         stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups, act);
+}
+
+int ec_p_detr_topk_select(
+    ec_p_ctx_t *ctx,
+    const float *enc_tok, const float *enc_cls, const float *enc_box,
+    float *out_q, float *out_ref,
+    int n_enc, int NC, int D, int K) {
+  if (!ctx || !enc_tok || !enc_cls || !enc_box || !out_q || !out_ref ||
+      n_enc <= 0 || NC <= 0 || D <= 0 || K <= 0 || K > n_enc) return -1;
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    size_t mark = ctx->arena_top;
+    ec_p_tmp_t b_sc = {0};
+    if (tmp_alloc(ctx, &b_sc, (size_t)n_enc) != 0) return -1;
+    int rc = ec_p_cuda_detr_topk_select(enc_tok, enc_cls, enc_box, out_q, out_ref,
+                                        n_enc, NC, D, K, b_sc.data, (size_t)n_enc * sizeof(float),
+                                        ctx->cuda_stream);
+    tmp_free(&b_sc);
+    ctx->arena_top = mark;
+    return rc;
+#else
+    return -1;
+#endif
+  }
+  if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    size_t mark = ctx->arena_top;
+    ec_p_tmp_t b_sc = {0};
+    if (tmp_alloc(ctx, &b_sc, (size_t)n_enc) != 0) return -1;
+    int rc = ec_p_vk_detr_topk_select(ctx, enc_tok, enc_cls, enc_box, out_q, out_ref,
+                                      n_enc, NC, D, K, b_sc.data);
+    tmp_free(&b_sc);
+    ctx->arena_top = mark;
+    return rc;
+#else
+    return -1;
+#endif
+  }
+  if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    size_t mark = ctx->arena_top;
+    ec_p_tmp_t b_sc = {0};
+    if (tmp_alloc(ctx, &b_sc, (size_t)n_enc) != 0) return -1;
+    int rc = ec_p_mtl_detr_topk_select(ctx, enc_tok, enc_cls, enc_box, out_q, out_ref,
+                                       n_enc, NC, D, K, b_sc.data);
+    tmp_free(&b_sc);
+    ctx->arena_top = mark;
+    return rc;
+#else
+    return -1;
+#endif
+  }
+  uint8_t *used = (uint8_t *)calloc((size_t)n_enc, 1);
+  if (!used) return -1;
+  for (int q = 0; q < K; q++) {
+    int best_i = 0;
+    float best_s = -FLT_MAX;
+    for (int i = 0; i < n_enc; i++) {
+      if (used[i]) continue;
+      float mx = enc_cls[(size_t)i * (size_t)NC];
+      for (int c = 1; c < NC; c++) {
+        float v = enc_cls[(size_t)i * (size_t)NC + (size_t)c];
+        if (v > mx) mx = v;
+      }
+      if (mx > best_s) { best_s = mx; best_i = i; }
+    }
+    used[best_i] = 1;
+    memcpy(out_q + (size_t)q * (size_t)D, enc_tok + (size_t)best_i * (size_t)D, (size_t)D * sizeof(float));
+    out_ref[q * 2 + 0] = ec_p_sigmoidf(enc_box[best_i * 4 + 0]);
+    out_ref[q * 2 + 1] = ec_p_sigmoidf(enc_box[best_i * 4 + 1]);
+  }
+  free(used);
   return 0;
 }
 
@@ -1385,7 +1608,15 @@ int ec_p_mha(
   if (!ctx || !Q || !K || !V || !O || batch <= 0 || n_q <= 0 || n_kv <= 0 || n_heads <= 0 || head_dim <= 0)
     return -1;
   if (scale <= 0.0f) scale = 1.0f / sqrtf((float)head_dim);
-  EC_P_DISPATCH_GPU(ctx, mha, Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim, scale, is_causal);
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_mha(Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim,
+                         scale, is_causal, ctx->tier, ctx->sm_major, ctx->cuda_stream);
+#else
+    return -1;
+#endif
+  }
+  EC_P_DISPATCH_XPLAT(ctx, mha, Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim, scale, is_causal);
   int D_all = n_heads * head_dim;
   for (int b = 0; b < batch; b++) {
     for (int h = 0; h < n_heads; h++) {
@@ -1450,7 +1681,6 @@ int ec_p_vit_block_forward(
   ec_p_tmp_t b_norm = {0}, b_in = {0}, b_qkv = {0}, b_q = {0}, b_k = {0}, b_v = {0};
   ec_p_tmp_t b_o = {0}, b_unp = {0}, b_res = {0}, b_mlp = {0};
   int rc = -1;
-  if (tmp_alloc(ctx, &b_norm, (size_t)N * (size_t)D) != 0) goto cleanup;
   if (tmp_alloc(ctx, &b_qkv,  n_att_tok * (size_t)(3 * D)) != 0) goto cleanup;
   if (tmp_alloc(ctx, &b_q,    n_att_tok * (size_t)D) != 0) goto cleanup;
   if (tmp_alloc(ctx, &b_k,    n_att_tok * (size_t)D) != 0) goto cleanup;
@@ -1458,6 +1688,27 @@ int ec_p_vit_block_forward(
   if (tmp_alloc(ctx, &b_o,    n_att_tok * (size_t)D) != 0) goto cleanup;
   if (tmp_alloc(ctx, &b_res,  (size_t)N * (size_t)D) != 0) goto cleanup;
   if (tmp_alloc(ctx, &b_mlp,  (size_t)N * (size_t)blk->mlp_dim) != 0) goto cleanup;
+
+#ifdef EC_PERCEPTION_CUDA
+  if (ctx->dev == EC_P_DEV_CUDA && ctx->tier == EC_P_TIER_FAST && ctx->sm_major >= 8 &&
+      D <= 2048 && head_dim <= 128 &&
+      (blk->qkv_w.dtype  == EC_DTYPE_I8 || blk->qkv_w.dtype  == EC_DTYPE_Q4_K) &&
+      (blk->proj_w.dtype == EC_DTYPE_I8 || blk->proj_w.dtype == EC_DTYPE_Q4_K) &&
+      (blk->fc1_w.dtype  == EC_DTYPE_I8 || blk->fc1_w.dtype  == EC_DTYPE_Q4_K) &&
+      (blk->fc2_w.dtype  == EC_DTYPE_I8 || blk->fc2_w.dtype  == EC_DTYPE_Q4_K) &&
+      ctx->arena_ptr && ctx->arena_cap > ctx->arena_top) {
+    void *sc_ptr = (void *)(ctx->arena_ptr + ctx->arena_top);
+    size_t sc_bytes = (ctx->arena_cap - ctx->arena_top) * sizeof(float);
+    if (ec_p_cuda_vit_block_quant(blk, X, Y, H, W, ctx->sm_major,
+                                  b_qkv.data, b_q.data, b_k.data, b_v.data, b_o.data, b_res.data, b_mlp.data,
+                                  sc_ptr, sc_bytes, ctx->cuda_stream) == 0) {
+      rc = 0;
+      goto cleanup;
+    }
+  }
+#endif
+
+  if (tmp_alloc(ctx, &b_norm, (size_t)N * (size_t)D) != 0) goto cleanup;
 
   // 1. LN1
   if (ec_p_layernorm(ctx, X, &blk->ln1_w, &blk->ln1_b, b_norm.data, N, D, 1e-6f) != 0) goto cleanup;
@@ -1709,30 +1960,26 @@ int ec_p_c3k2_forward(
   int Ch = blk->C_h;
   size_t hw = (size_t)H * (size_t)W;
   const size_t arena_mark = ctx->arena_top;
-  ec_p_tmp_t split = {0}, b1 = {0}, b2 = {0}, cat = {0};
+  // Zero-copy contiguous [x1, x2, b2] buffer eliminates split/concat copies + fuses residual add!
+  ec_p_tmp_t cat = {0}, b1 = {0};
   int rc = -1;
-  if (tmp_alloc(ctx, &split, (size_t)(2 * Ch) * hw) != 0) goto cleanup;
-  if (tmp_alloc(ctx, &b1,    (size_t)Ch * hw)       != 0) goto cleanup;
-  if (tmp_alloc(ctx, &b2,    (size_t)Ch * hw)       != 0) goto cleanup;
-  if (tmp_alloc(ctx, &cat,   (size_t)(3 * Ch) * hw) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &cat, (size_t)(3 * Ch) * hw) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b1,  (size_t)Ch * hw)       != 0) goto cleanup;
 
-  if (ec_p_conv2d(ctx, X, &blk->cv1_w, &blk->cv1_b, split.data,
+  if (ec_p_conv2d(ctx, X, &blk->cv1_w, &blk->cv1_b, cat.data,
                   blk->C_in, H, W, 2 * Ch, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_SILU) != 0) goto cleanup;
-  // Second half feeds residual bottleneck: b1 = conv3x3(x2), b2 = conv3x3(b1) + x2
-  const float *x2 = split.data + (size_t)Ch * hw;
+  const float *x2 = cat.data + (size_t)Ch * hw;
+  float *b2_slot  = cat.data + (size_t)(2 * Ch) * hw;
   if (ec_p_conv2d(ctx, x2, &blk->b1_w, &blk->b1_b, b1.data,
                   Ch, H, W, Ch, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU) != 0) goto cleanup;
-  if (ec_p_conv2d(ctx, b1.data, &blk->b2_w, &blk->b2_b, b2.data,
-                  Ch, H, W, Ch, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU) != 0) goto cleanup;
-  if (ec_p_add(ctx, b2.data, x2, b2.data, (size_t)Ch * hw) != 0) goto cleanup;
-  // Concat [x1, x2, b2] -> 3*Ch -> 1x1 cv2
-  if (ec_p_concat_c(ctx, split.data, 2 * Ch, b2.data, Ch, cat.data, H, W) != 0) goto cleanup;
+  if (ec_p_conv2d_res(ctx, b1.data, &blk->b2_w, &blk->b2_b, x2, b2_slot,
+                      Ch, H, W, Ch, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU) != 0) goto cleanup;
   if (ec_p_conv2d(ctx, cat.data, &blk->cv2_w, &blk->cv2_b, Y,
                   3 * Ch, H, W, blk->C_out, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_SILU) != 0) goto cleanup;
   rc = 0;
 
 cleanup:
-  tmp_free(&split); tmp_free(&b1); tmp_free(&b2); tmp_free(&cat);
+  tmp_free(&b1); tmp_free(&cat);
   ctx->arena_top = arena_mark;
   return rc;
 }

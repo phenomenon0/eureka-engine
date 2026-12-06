@@ -136,14 +136,16 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
     ec_p_linear(cpu, x_h, &wf32, &bf32, r_h, y_ref, M, N, K, EC_P_ACT_GELU);
     ec_p_weight_free(&wf32); ec_p_weight_free(&bf32);
 
-    ec_dtype_t dts[5] = { EC_DTYPE_F32, EC_DTYPE_F16, EC_DTYPE_BF16, EC_DTYPE_FP8_E4M3, EC_DTYPE_I8 };
-    const char *dtn[5] = { "F32", "F16", "BF16", "FP8_E4M3", "I8" };
-    float q_tol[5] = { 1e-5f, 1e-3f, 5e-3f, 5e-2f, 2e-2f };
+    ec_dtype_t dts[6] = { EC_DTYPE_F32, EC_DTYPE_F16, EC_DTYPE_BF16, EC_DTYPE_FP8_E4M3, EC_DTYPE_I8, EC_DTYPE_Q4_K };
+    const char *dtn[6] = { "F32", "F16", "BF16", "FP8_E4M3", "I8", "W4A8" };
+    float q_tol[6] = { 1e-5f, 1e-3f, 5e-3f, 5e-2f, 2e-2f, 1.5e-1f };
 
-    for (int di = 0; di < 5; di++) {
+    for (int di = 0; di < 6; di++) {
       ec_dtype_t dt = dts[di];
       size_t ne = (size_t)N * (size_t)K;
       void *raw = NULL;
+      float *row_sc = NULL;
+      size_t n_sc = 0;
       float sc = 1.0f;
       if (dt == EC_DTYPE_F32) {
         raw = xmalloc(ne * 4u); memcpy(raw, w_h, ne * 4u);
@@ -159,6 +161,11 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
         uint8_t *p = (uint8_t *)xmalloc(ne);
         for (size_t i = 0; i < ne; i++) p[i] = ec_p_f32_to_fp8_e4m3(w_h[i]);
         raw = p;
+      } else if (dt == EC_DTYPE_Q4_K) {
+        raw = xmalloc((size_t)N * ec_p_w4a8_row_bytes(K));
+        row_sc = (float *)xmalloc((size_t)N * sizeof(float));
+        ec_p_w4a8_pack_f32(w_h, N, K, (uint8_t *)raw, row_sc);
+        n_sc = (size_t)N;
       } else {
         float mx = 1e-6f;
         for (size_t i = 0; i < ne; i++) if (fabsf(w_h[i]) > mx) mx = fabsf(w_h[i]);
@@ -169,7 +176,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
       }
 
       ec_p_weight_t wc, bc;
-      ec_p_weight_from_host(cpu, raw, dt, 2, wsh, NULL, 0, sc, &wc);
+      ec_p_weight_from_host(cpu, raw, dt, 2, wsh, row_sc, n_sc, sc, &wc);
       ec_p_weight_from_host(cpu, b_h, EC_DTYPE_F32, 1, bsh, NULL, 0, 1.0f, &bc);
       float *y_cpu = (float *)xmalloc((size_t)M * (size_t)N * sizeof(float));
       ec_p_linear(cpu, x_h, &wc, &bc, r_h, y_cpu, M, N, K, EC_P_ACT_GELU);
@@ -178,7 +185,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
 
       if (gpu) {
         ec_p_weight_t wg, bg;
-        ec_p_weight_from_host(gpu, raw, dt, 2, wsh, NULL, 0, sc, &wg);
+        ec_p_weight_from_host(gpu, raw, dt, 2, wsh, row_sc, n_sc, sc, &wg);
         ec_p_weight_from_host(gpu, b_h, EC_DTYPE_F32, 1, bsh, NULL, 0, 1.0f, &bg);
         ec_p_buf_t dx = {0}, dr = {0}, dy = {0};
         ec_p_buf_alloc(gpu, &dx, (size_t)M * (size_t)K);
@@ -193,7 +200,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
         CHECK(cg_err <= 1e-5f, "linear[%s] CPU vs %s EXACT max_err=%.2e (<= 1e-5)", dtn[di], gname, cg_err);
 
         // FAST TensorCore / GPU fast-path parity check on odd dims
-        float tc_tol[5] = { 2e-3f, 2e-3f, 2e-2f, 2e-3f, 5e-2f };
+        float tc_tol[6] = { 2e-3f, 2e-3f, 2e-2f, 2e-3f, 5e-2f, 5e-2f };
         ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
         ec_p_linear(gpu, dx.data, &wg, &bg, dr.data, dy.data, M, N, K, EC_P_ACT_GELU);
         ec_p_buf_download(gpu, y_gpu, &dy, dy.count);
@@ -205,7 +212,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
         ec_p_buf_free(&dx); ec_p_buf_free(&dr); ec_p_buf_free(&dy);
         ec_p_weight_free(&wg); ec_p_weight_free(&bg);
       }
-      free(y_cpu); ec_p_weight_free(&wc); ec_p_weight_free(&bc); free(raw);
+      free(y_cpu); ec_p_weight_free(&wc); ec_p_weight_free(&bc); free(raw); free(row_sc);
     }
     free(x_h); free(w_h); free(b_h); free(r_h); free(y_ref);
   }
@@ -226,9 +233,9 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
     ec_p_stb_fill_rand(r_h, (size_t)M * (size_t)N, 104u, 0.1f);
     int64_t wsh[5] = { N, K, 0, 0, 0 }, bsh[5] = { N, 0, 0, 0, 0 };
 
-    ec_dtype_t adts[3] = { EC_DTYPE_F16, EC_DTYPE_BF16, EC_DTYPE_I8 };
-    const char *adtn[3] = { "F16-HMMA", "BF16-HMMA", "I8-IMMA" };
-    float atol[3] = { 2.5e-3f, 2.5e-2f, 6e-2f };
+    ec_dtype_t adts[4] = { EC_DTYPE_F16, EC_DTYPE_BF16, EC_DTYPE_I8, EC_DTYPE_Q4_K };
+    const char *adtn[4] = { "F16-HMMA", "BF16-HMMA", "I8-IMMA", "W4A8-IMMA" };
+    float atol[4] = { 2.5e-3f, 2.5e-2f, 6e-2f, 6e-2f };
     ec_p_buf_t dx = {0}, dr = {0}, dy = {0};
     ec_p_buf_alloc(gpu, &dx, (size_t)M * (size_t)K);
     ec_p_buf_alloc(gpu, &dr, (size_t)M * (size_t)N);
@@ -236,9 +243,10 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
     ec_p_buf_upload(gpu, &dx, x_h, dx.count);
     ec_p_buf_upload(gpu, &dr, r_h, dr.count);
 
-    for (int di = 0; di < 3; di++) {
+    for (int di = 0; di < 4; di++) {
       size_t ne = (size_t)N * (size_t)K;
       void *raw = NULL; float sc = 1.0f;
+      float *row_sc = NULL; size_t n_sc = 0;
       if (adts[di] == EC_DTYPE_F16) {
         uint16_t *p = (uint16_t *)xmalloc(ne * 2u);
         for (size_t i = 0; i < ne; i++) p[i] = ec_p_f32_to_f16(w_h[i]);
@@ -247,6 +255,11 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
         uint16_t *p = (uint16_t *)xmalloc(ne * 2u);
         for (size_t i = 0; i < ne; i++) p[i] = ec_p_f32_to_bf16(w_h[i]);
         raw = p;
+      } else if (adts[di] == EC_DTYPE_Q4_K) {
+        raw = xmalloc((size_t)N * ec_p_w4a8_row_bytes(K));
+        row_sc = (float *)xmalloc((size_t)N * sizeof(float));
+        ec_p_w4a8_pack_f32(w_h, N, K, (uint8_t *)raw, row_sc);
+        n_sc = (size_t)N;
       } else {
         float mx = 1e-6f;
         for (size_t i = 0; i < ne; i++) if (fabsf(w_h[i]) > mx) mx = fabsf(w_h[i]);
@@ -256,9 +269,9 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
         raw = p;
       }
       ec_p_weight_t wc, bc, wg, bg;
-      ec_p_weight_from_host(cpu, raw, adts[di], 2, wsh, NULL, 0, sc, &wc);
+      ec_p_weight_from_host(cpu, raw, adts[di], 2, wsh, row_sc, n_sc, sc, &wc);
       ec_p_weight_from_host(cpu, b_h, EC_DTYPE_F32, 1, bsh, NULL, 0, 1.0f, &bc);
-      ec_p_weight_from_host(gpu, raw, adts[di], 2, wsh, NULL, 0, sc, &wg);
+      ec_p_weight_from_host(gpu, raw, adts[di], 2, wsh, row_sc, n_sc, sc, &wg);
       ec_p_weight_from_host(gpu, b_h, EC_DTYPE_F32, 1, bsh, NULL, 0, 1.0f, &bg);
 
       ec_p_linear(cpu, x_h, &wc, &bc, r_h, y_cpu, M, N, K, EC_P_ACT_GELU);
@@ -266,7 +279,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
       ec_p_linear(gpu, dx.data, &wg, &bg, dr.data, dy.data, M, N, K, EC_P_ACT_GELU);
       ec_p_buf_download(gpu, y_gpu, &dy, dy.count);
 
-      // Capture & replay via CUDA Graph and assert bit-exact 0.00e+00 match vs eager
+      // Capture & replay via CUDA/Vulkan Graph and assert bit-exact 0.00e+00 match vs eager
       ec_p_graph_t gr = {0};
       int cap_ok = (ec_p_graph_begin(gpu) == 0 &&
                     ec_p_linear(gpu, dx.data, &wg, &bg, dr.data, dy.data, M, N, K, EC_P_ACT_GELU) == 0 &&
@@ -284,7 +297,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
             adtn[di], e_cpu, atol[di], e_gr);
       ec_p_weight_free(&wc); ec_p_weight_free(&bc);
       ec_p_weight_free(&wg); ec_p_weight_free(&bg);
-      free(raw);
+      free(raw); free(row_sc);
     }
     ec_p_buf_free(&dx); ec_p_buf_free(&dr); ec_p_buf_free(&dy);
     free(x_h); free(w_h); free(b_h); free(r_h); free(y_cpu); free(y_gpu); free(y_gr);
@@ -385,6 +398,162 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
       CHECK(max_abs_diff(oc, og, dlo.count) <= 1e-5f, "DFL decode CPU vs %s max_err=%.2e", gname, max_abs_diff(oc, og, dlo.count));
       free(dl); free(oc); free(og);
       ec_p_buf_free(&ddl); ec_p_buf_free(&dlo);
+    }
+
+    // 1B-TC: Implicit-GEMM Conv2D (F16 + I8 + W4A8 + fused res + odd channels), HMMA FA2 (d=64 & d=128 causal), DETR Top-K
+    {
+      // Implicit-GEMM Conv2D (32->32 16x16 3x3 + fused residual)
+      const int Cc = 32, Hc = 16, Wc = 16, Nc = Hc * Wc;
+      float *cx = (float *)xmalloc((size_t)Cc * (size_t)Nc * sizeof(float));
+      float *cr = (float *)xmalloc((size_t)Cc * (size_t)Nc * sizeof(float));
+      float *cw = (float *)xmalloc((size_t)Cc * (size_t)Cc * 9u * sizeof(float));
+      float *cb = (float *)xmalloc((size_t)Cc * sizeof(float));
+      float *cyc = (float *)xmalloc((size_t)Cc * (size_t)Nc * sizeof(float));
+      float *cyg = (float *)xmalloc((size_t)Cc * (size_t)Nc * sizeof(float));
+      ec_p_stb_fill_rand(cx, (size_t)Cc * (size_t)Nc, 51u, 0.4f);
+      ec_p_stb_fill_rand(cr, (size_t)Cc * (size_t)Nc, 52u, 0.2f);
+      ec_p_stb_fill_rand(cw, (size_t)Cc * (size_t)Cc * 9u, 53u, 0.15f);
+      ec_p_stb_fill_rand(cb, (size_t)Cc, 54u, 0.1f);
+      int64_t sh4[5] = { Cc, Cc, 3, 3, 0 }, sh1[5] = { Cc, 0, 0, 0, 0 };
+      ec_p_buf_t gcx={0}, gcr={0}, gcy={0};
+      ec_p_buf_alloc(gpu, &gcx, (size_t)Cc * (size_t)Nc);
+      ec_p_buf_alloc(gpu, &gcr, (size_t)Cc * (size_t)Nc);
+      ec_p_buf_alloc(gpu, &gcy, (size_t)Cc * (size_t)Nc);
+      ec_p_buf_upload(gpu, &gcx, cx, gcx.count);
+      ec_p_buf_upload(gpu, &gcr, cr, gcr.count);
+
+      ec_dtype_t cdts[3] = { EC_DTYPE_F16, EC_DTYPE_I8, EC_DTYPE_Q4_K };
+      const char *cdtn[3] = { "F16", "I8", "W4A8" };
+      float ctol[3] = { 3e-3f, 6e-2f, 6e-2f };
+      for (int ci = 0; ci < 3; ci++) {
+        size_t ne = (size_t)Cc * (size_t)Cc * 9u;
+        void *raw = NULL; float *rsc = NULL; size_t nsc = 0; float sc = 1.0f;
+        if (cdts[ci] == EC_DTYPE_F16) {
+          uint16_t *p = (uint16_t *)xmalloc(ne * 2u);
+          for (size_t k = 0; k < ne; k++) p[k] = ec_p_f32_to_f16(cw[k]);
+          raw = p;
+        } else if (cdts[ci] == EC_DTYPE_I8) {
+          float mx = 1e-6f;
+          for (size_t k = 0; k < ne; k++) if (fabsf(cw[k]) > mx) mx = fabsf(cw[k]);
+          sc = mx / 127.0f;
+          int8_t *p = (int8_t *)xmalloc(ne);
+          for (size_t k = 0; k < ne; k++) p[k] = (int8_t)lrintf(cw[k] / sc);
+          raw = p;
+        } else {
+          raw = xmalloc((size_t)Cc * ec_p_w4a8_row_bytes(Cc * 9));
+          rsc = (float *)xmalloc((size_t)Cc * sizeof(float));
+          ec_p_w4a8_pack_f32(cw, Cc, Cc * 9, (uint8_t *)raw, rsc);
+          nsc = (size_t)Cc;
+        }
+        ec_p_weight_t w_c, b_c, w_g, b_g;
+        ec_p_weight_from_host(cpu, raw, cdts[ci], 4, sh4, rsc, nsc, sc, &w_c);
+        ec_p_weight_from_host(cpu, cb, EC_DTYPE_F32, 1, sh1, NULL, 0, 1.0f, &b_c);
+        ec_p_weight_from_host(gpu, raw, cdts[ci], 4, sh4, rsc, nsc, sc, &w_g);
+        ec_p_weight_from_host(gpu, cb, EC_DTYPE_F32, 1, sh1, NULL, 0, 1.0f, &b_g);
+
+        ec_p_conv2d_res(cpu, cx, &w_c, &b_c, cr, cyc, Cc, Hc, Wc, Cc, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU);
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+        ec_p_conv2d_res(gpu, gcx.data, &w_g, &b_g, gcr.data, gcy.data, Cc, Hc, Wc, Cc, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU);
+        ec_p_buf_download(gpu, cyg, &gcy, gcy.count);
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+        float cerr = max_abs_diff(cyc, cyg, gcy.count);
+        CHECK(cerr <= ctol[ci], "Implicit-GEMM Conv2D+res [%s] FAST vs CPU max_err=%.2e (<= %.1e)", cdtn[ci], cerr, ctol[ci]);
+        ec_p_weight_free(&w_c); ec_p_weight_free(&b_c);
+        ec_p_weight_free(&w_g); ec_p_weight_free(&b_g);
+        free(raw); free(rsc);
+      }
+      ec_p_buf_free(&gcx); ec_p_buf_free(&gcr); ec_p_buf_free(&gcy);
+      free(cx); free(cr); free(cw); free(cb); free(cyc); free(cyg);
+
+      // Odd-channel/odd-spatial Conv2D FAST alignment stress (C_in=19, C_out=23, 9x11, 3x3 -> K=171!)
+      {
+        const int Ci = 19, Co = 23, Ho = 9, Wo = 11;
+        float *ox = (float *)xmalloc((size_t)Ci * Ho * Wo * sizeof(float));
+        float *ow = (float *)xmalloc((size_t)Co * Ci * 9u * sizeof(float));
+        float *oyc = (float *)xmalloc((size_t)Co * Ho * Wo * sizeof(float));
+        float *oyg = (float *)xmalloc((size_t)Co * Ho * Wo * sizeof(float));
+        ec_p_stb_fill_rand(ox, (size_t)Ci * Ho * Wo, 55u, 0.3f);
+        ec_p_stb_fill_rand(ow, (size_t)Co * Ci * 9u, 56u, 0.2f);
+        int64_t osh[5] = { Co, Ci, 3, 3, 0 };
+        ec_p_weight_t owc, owg;
+        ec_p_weight_from_host(cpu, ow, EC_DTYPE_F32, 4, osh, NULL, 0, 1.0f, &owc);
+        ec_p_weight_from_host(gpu, ow, EC_DTYPE_F32, 4, osh, NULL, 0, 1.0f, &owg);
+        ec_p_buf_t gox={0}, goy={0};
+        ec_p_buf_alloc(gpu, &gox, (size_t)Ci * Ho * Wo);
+        ec_p_buf_alloc(gpu, &goy, (size_t)Co * Ho * Wo);
+        ec_p_buf_upload(gpu, &gox, ox, gox.count);
+        ec_p_conv2d(cpu, ox, &owc, NULL, oyc, Ci, Ho, Wo, Co, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_RELU);
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+        ec_p_conv2d(gpu, gox.data, &owg, NULL, goy.data, Ci, Ho, Wo, Co, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_RELU);
+        ec_p_buf_download(gpu, oyg, &goy, goy.count);
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+        float oerr = max_abs_diff(oyc, oyg, goy.count);
+        CHECK(oerr <= 3e-3f, "Implicit-GEMM Conv2D odd-shape (19->23 9x11) FAST parity=%.2e (<= 3e-3)", oerr);
+        ec_p_buf_free(&gox); ec_p_buf_free(&goy);
+        ec_p_weight_free(&owc); ec_p_weight_free(&owg);
+        free(ox); free(ow); free(oyc); free(oyg);
+      }
+
+      // HMMA/CoopMat FlashAttention-2 FAST parity (d=64 non-causal + d=64 causal + d=128 causal)
+      {
+        const int cfgs[3][4] = { {64, 64, 4, 0}, {49, 49, 4, 1}, {32, 128, 2, 1} };
+        for (int fi = 0; fi < 3; fi++) {
+          int Nt = cfgs[fi][0], Dh = cfgs[fi][1], nH = cfgs[fi][2], caus = cfgs[fi][3];
+          size_t qn = (size_t)Nt * (size_t)(nH * Dh);
+          float *qh = (float *)xmalloc(qn * sizeof(float));
+          float *kh = (float *)xmalloc(qn * sizeof(float));
+          float *vh = (float *)xmalloc(qn * sizeof(float));
+          float *oc = (float *)xmalloc(qn * sizeof(float));
+          float *og = (float *)xmalloc(qn * sizeof(float));
+          ec_p_stb_fill_rand(qh, qn, (uint32_t)(61 + fi * 3), 0.5f);
+          ec_p_stb_fill_rand(kh, qn, (uint32_t)(62 + fi * 3), 0.5f);
+          ec_p_stb_fill_rand(vh, qn, (uint32_t)(63 + fi * 3), 0.5f);
+          ec_p_buf_t dq={0}, dk={0}, dv={0}, do_={0};
+          ec_p_buf_alloc(gpu, &dq, qn); ec_p_buf_alloc(gpu, &dk, qn);
+          ec_p_buf_alloc(gpu, &dv, qn); ec_p_buf_alloc(gpu, &do_, qn);
+          ec_p_buf_upload(gpu, &dq, qh, qn); ec_p_buf_upload(gpu, &dk, kh, qn); ec_p_buf_upload(gpu, &dv, vh, qn);
+          ec_p_mha(cpu, qh, kh, vh, oc, 1, Nt, Nt, nH, Dh, 0.0f, caus);
+          ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+          ec_p_mha(gpu, dq.data, dk.data, dv.data, do_.data, 1, Nt, Nt, nH, Dh, 0.0f, caus);
+          ec_p_buf_download(gpu, og, &do_, qn);
+          ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+          float fe = max_abs_diff(oc, og, qn);
+          CHECK(fe <= 3e-3f, "TensorCore FA2 FAST (N=%d d=%d causal=%d) CPU vs %s max_err=%.2e (<= 3e-3)",
+                Nt, Dh, caus, gname, fe);
+          ec_p_buf_free(&dq); ec_p_buf_free(&dk); ec_p_buf_free(&dv); ec_p_buf_free(&do_);
+          free(qh); free(kh); free(vh); free(oc); free(og);
+        }
+      }
+
+      // On-GPU DETR Top-K selection parity
+      {
+        const int ne = 64, nc = 7, dd = 32, tk = 12;
+        float *et = (float *)xmalloc((size_t)ne * dd * sizeof(float));
+        float *ec = (float *)xmalloc((size_t)ne * nc * sizeof(float));
+        float *eb = (float *)xmalloc((size_t)ne * 4u * sizeof(float));
+        float *oqc = (float *)xmalloc((size_t)tk * dd * sizeof(float));
+        float *orc = (float *)xmalloc((size_t)tk * 2u * sizeof(float));
+        float *oqg = (float *)xmalloc((size_t)tk * dd * sizeof(float));
+        float *org = (float *)xmalloc((size_t)tk * 2u * sizeof(float));
+        ec_p_stb_fill_rand(et, (size_t)ne * dd, 81u, 1.0f);
+        ec_p_stb_fill_rand(ec, (size_t)ne * nc, 82u, 2.0f);
+        ec_p_stb_fill_rand(eb, (size_t)ne * 4u, 83u, 1.0f);
+        ec_p_buf_t get={0}, gec={0}, geb={0}, goq={0}, gor={0};
+        ec_p_buf_alloc(gpu, &get, (size_t)ne * dd); ec_p_buf_alloc(gpu, &gec, (size_t)ne * nc);
+        ec_p_buf_alloc(gpu, &geb, (size_t)ne * 4u); ec_p_buf_alloc(gpu, &goq, (size_t)tk * dd);
+        ec_p_buf_alloc(gpu, &gor, (size_t)tk * 2u);
+        ec_p_buf_upload(gpu, &get, et, get.count); ec_p_buf_upload(gpu, &gec, ec, gec.count);
+        ec_p_buf_upload(gpu, &geb, eb, geb.count);
+        ec_p_detr_topk_select(cpu, et, ec, eb, oqc, orc, ne, nc, dd, tk);
+        ec_p_detr_topk_select(gpu, get.data, gec.data, geb.data, goq.data, gor.data, ne, nc, dd, tk);
+        ec_p_buf_download(gpu, oqg, &goq, goq.count);
+        ec_p_buf_download(gpu, org, &gor, gor.count);
+        float qe = max_abs_diff(oqc, oqg, goq.count);
+        float re = max_abs_diff(orc, org, gor.count);
+        CHECK(qe <= 1e-6f && re <= 1e-5f, "DETR on-GPU Top-K select CPU vs %s parity (q=%.2e ref=%.2e)", gname, qe, re);
+        ec_p_buf_free(&get); ec_p_buf_free(&gec); ec_p_buf_free(&geb); ec_p_buf_free(&goq); ec_p_buf_free(&gor);
+        free(et); free(ec); free(eb); free(oqc); free(orc); free(oqg); free(org);
+      }
     }
 
     free(x); free(w); free(b); free(yc); free(yg);
@@ -575,6 +744,23 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
       ec_sam3_result_free(&rbf);
       ec_sam3_free(m_bf16);
     }
+
+    // Whole-model SAM 3 Graph bit-exact (0.00e+00) replay verification in FAST tier
+    {
+      ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+      ec_sam3_result_t rg1 = {0}, rg2 = {0};
+      ec_sam3_segment_image(m_gpu, scene, 64, 64, &pr_pos, &rg1); // captures persistent g_enc & g_dec
+      ec_sam3_segment_image(m_gpu, scene, 64, 64, &pr_pos, &rg2); // replays persistent whole-model graphs
+      ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+      float gd = (rg1.n_dets > 0 && rg2.n_dets > 0)
+                     ? max_abs_diff(rg1.mask_logits[0], rg2.mask_logits[0],
+                                    (size_t)rg1.mask_H * (size_t)rg1.mask_W)
+                     : 1.0f;
+      CHECK(rg1.n_dets == rg2.n_dets && fabsf(rg1.presence_logit - rg2.presence_logit) == 0.0f && gd == 0.0f,
+            "SAM 3 whole-model %s Graph bit-exact replay diff=%.2e", gname, gd);
+      ec_sam3_result_free(&rg1);
+      ec_sam3_result_free(&rg2);
+    }
   }
   ec_sam3_result_free(&r_pos_c);
   ec_sam3_result_free(&r_neg_c);
@@ -713,6 +899,56 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
     for (int f = 0; f < 5; f++) free(mf[f]);
   }
 
+  // Suite 3C: ByteTrack + SAM 3 Hybrid Multi-Object Tracker (2-stage low-score rescue + SAM 3 mask Re-ID + 120+ FPS)
+  {
+    ec_bytetrack_t bt = {0};
+    int bt_ok = (ec_bytetrack_init(&bt, 0.45f, 0.10f, 0.20f, 30) == 0);
+    // 5-frame sequence: Object A moves right (drops to LOW score 0.18 on frame 2 -> rescued by Stage-2!),
+    // Object B moves left (high confidence throughout), Object A disappears on frame 3, reappears frame 4!
+    ec_p_det_t f0[2] = { {10,20,26,36, 0.85f, 0, -1, 0,0,0,0,0}, {40,20,56,36, 0.88f, 0, -1, 0,0,0,0,0} };
+    ec_p_det_t f1[2] = { {13,20,29,36, 0.82f, 0, -1, 0,0,0,0,0}, {37,20,53,36, 0.86f, 0, -1, 0,0,0,0,0} };
+    ec_p_det_t f2[2] = { {16,20,32,36, 0.18f, 0, -1, 0,0,0,0,0}, {34,20,50,36, 0.84f, 0, -1, 0,0,0,0,0} }; // A = low score!
+    ec_p_det_t f3[1] = {                                         {31,20,47,36, 0.85f, 0, -1, 0,0,0,0,0} }; // A = occluded!
+    ec_p_det_t f4[2] = { {22,20,38,36, 0.80f, 0, -1, 0,0,0,0,0}, {28,20,44,36, 0.87f, 0, -1, 0,0,0,0,0} }; // A = reappears!
+    ec_p_det_t tr[8];
+    int n0 = ec_bytetrack_step(&bt, f0, 2, tr, 8);
+    int idA = (n0 >= 1) ? tr[0].track_id : -1;
+    int idB = (n0 >= 2) ? tr[1].track_id : -1;
+    int n1 = ec_bytetrack_step(&bt, f1, 2, tr, 8);
+    int n2 = ec_bytetrack_step(&bt, f2, 2, tr, 8); // Stage-2 rescues low-score A!
+    int rescued_A = 0;
+    for (int i = 0; i < n2; i++) if (tr[i].track_id == idA) rescued_A = 1;
+    int n3 = ec_bytetrack_step(&bt, f3, 1, tr, 8);
+    int n4 = ec_bytetrack_step(&bt, f4, 2, tr, 8);
+    int reid_A = 0, kept_B = 0;
+    for (int i = 0; i < n4; i++) {
+      if (tr[i].track_id == idA) reid_A = 1;
+      if (tr[i].track_id == idB) kept_B = 1;
+    }
+    CHECK(bt_ok && n0 == 2 && n1 == 2 && n2 == 2 && rescued_A && n3 == 1 && n4 == 2 && reid_A && kept_B,
+          "ByteTrack 2-stage Kalman+IoU: IDs=%d,%d low_score_rescue=%d occ_reid=%d",
+          idA, idB, rescued_A, reid_A);
+
+    // Hybrid ByteTrack + SAM 3 Mask Re-ID refinement
+    ec_bytetrack_t bts = {0};
+    ec_bytetrack_init(&bts, 0.45f, 0.10f, 0.20f, 30);
+    ec_sam3_result_t h0 = {0}, h1 = {0};
+    ec_sam3_model_t *hm = m_gpu ? m_gpu : m_cpu;
+    int rc0 = ec_bytetrack_sam3_step(&bts, hm, scene, 64, 64, f0, 2, 3, &h0);
+    int rc1 = ec_bytetrack_sam3_step(&bts, hm, scene, 64, 64, f1, 2, 3, &h1);
+    int has_sig = 0;
+    for (int i = 0; i < EC_BYTETRACK_MAX_TRACKS; i++) {
+      if (bts.tracks[i].state == EC_BT_TRACKED && bts.tracks[i].has_mask_sig) has_sig++;
+    }
+    CHECK(rc0 == 0 && rc1 == 0 && h0.n_dets == 2 && h1.n_dets == 2 && has_sig >= 1,
+          "ByteTrack+SAM3 hybrid step: f0=%d f1=%d tracks, mask_reid_sigs=%d",
+          h0.n_dets, h1.n_dets, has_sig);
+    ec_sam3_result_free(&h0);
+    ec_sam3_result_free(&h1);
+    ec_bytetrack_free(&bts);
+    ec_bytetrack_free(&bt);
+  }
+
   free(scene);
   ec_sam3_free(m_cpu);
   ec_sam3_free(m_gpu);
@@ -723,17 +959,17 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
 // ---------------------------------------------------------------------------
 
 static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_dir) {
-  printf("\n=== Suite 4: Unified Detection, Pose, OBB & Depth Paradigms (All 11 Detector/Depth Architectures) ===\n");
+  printf("\n=== Suite 4: Unified Detection, Pose, OBB & Depth Paradigms (All 14 Detector/Depth Architectures) ===\n");
   float *scene = (float *)xmalloc(3u * 64u * 64u * sizeof(float));
   make_scene(scene, 64, 64, 1, 32.0f, 32.0f, 14.0f);
 
-  ec_p_arch_t det_arches[9] = {
-    EC_P_ARCH_RTDETR, EC_P_ARCH_RFDETR, EC_P_ARCH_DFINE,
+  ec_p_arch_t det_arches[11] = {
+    EC_P_ARCH_RTDETR, EC_P_ARCH_RFDETR, EC_P_ARCH_DFINE, EC_P_ARCH_DEIM,
     EC_P_ARCH_GROUNDING_DINO, EC_P_ARCH_OWLV2,
-    EC_P_ARCH_YOLOV11, EC_P_ARCH_YOLOV12,
+    EC_P_ARCH_YOLOV11, EC_P_ARCH_YOLOV12, EC_P_ARCH_YOLO_WORLD,
     EC_P_ARCH_YOLOV11_POSE, EC_P_ARCH_YOLOV11_OBB
   };
-  for (int i = 0; i < 9; i++) {
+  for (int i = 0; i < 11; i++) {
     ec_p_arch_t a = det_arches[i];
     char path[512], err[256] = {0};
     snprintf(path, sizeof path, "%s/det_%d.safetensors", tmp_dir, (int)a);
@@ -780,15 +1016,36 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
       CHECK(cnt_ok && derr <= 1e-4f, "%s CPU vs %s parity: dets=%d/%d max_err=%.2e",
             ec_p_arch_name(a), gname, rg.n_dets, rc.n_dets, derr);
       ec_detect_result_free(&rg);
+
+      // Whole-model Graph bit-exact replay check on representative architectures
+      if (a == EC_P_ARCH_RTDETR || a == EC_P_ARCH_DEIM || a == EC_P_ARCH_YOLOV11) {
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+        ec_detect_result_t gr1 = {0}, gr2 = {0};
+        ec_detect_run(mg, scene, 64, 64, "red ball . dog . car", 0.15f, 0.45f, 16, &gr1);
+        ec_detect_run(mg, scene, 64, 64, "red ball . dog . car", 0.15f, 0.45f, 16, &gr2);
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+        float gerr = 0.0f;
+        int geq = (gr1.n_dets == gr2.n_dets);
+        for (int k = 0; k < gr1.n_dets && geq; k++) {
+          float ds = fabsf(gr1.dets[k].score - gr2.dets[k].score);
+          float dx = fabsf(gr1.dets[k].x1 - gr2.dets[k].x1) + fabsf(gr1.dets[k].y2 - gr2.dets[k].y2);
+          if (ds > gerr) gerr = ds;
+          if (dx > gerr) gerr = dx;
+        }
+        CHECK(geq && gerr == 0.0f, "%s whole-model %s Graph bit-exact replay diff=%.2e",
+              ec_p_arch_name(a), gname, gerr);
+        ec_detect_result_free(&gr1);
+        ec_detect_result_free(&gr2);
+      }
       ec_detect_free(mg);
     }
     ec_detect_result_free(&rc);
     ec_detect_free(mc);
   }
 
-  // Depth Anything V2 & V3
-  ec_p_arch_t dep_arches[2] = { EC_P_ARCH_DEPTH_ANYTHING_V2, EC_P_ARCH_DEPTH_ANYTHING_V3 };
-  for (int i = 0; i < 2; i++) {
+  // Depth Anything V2, V3 & Depth Pro (Metric + FOV/focal_px)
+  ec_p_arch_t dep_arches[3] = { EC_P_ARCH_DEPTH_ANYTHING_V2, EC_P_ARCH_DEPTH_ANYTHING_V3, EC_P_ARCH_DEPTH_PRO };
+  for (int i = 0; i < 3; i++) {
     ec_p_arch_t a = dep_arches[i];
     char path[512], png[512], err[256] = {0};
     snprintf(path, sizeof path, "%s/depth_%d.safetensors", tmp_dir, (int)a);
@@ -803,9 +1060,12 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
     ec_detect_model_t *mc = NULL, *mg = NULL;
     ec_detect_load(cpu, path, &mc, err, sizeof err);
     ec_depth_result_t dc = {0};
-    CHECK(ec_depth_run(mc, scene, 64, 64, &dc) == 0 && dc.min_depth >= 0.0f &&
-          ((a == EC_P_ARCH_DEPTH_ANYTHING_V3) ? (dc.confidence != NULL) : (dc.confidence == NULL)),
-          "run %s CPU (range=[%.3f, %.3f], conf=%d)", ec_p_arch_name(a), dc.min_depth, dc.max_depth, dc.confidence != NULL);
+    int dep_ok = (ec_depth_run(mc, scene, 64, 64, &dc) == 0 && dc.min_depth >= 0.0f);
+    if (a == EC_P_ARCH_DEPTH_ANYTHING_V3) dep_ok = dep_ok && (dc.confidence != NULL);
+    else if (a == EC_P_ARCH_DEPTH_PRO)    dep_ok = dep_ok && (dc.is_metric == 1 && dc.focal_px > 0.0f && dc.fov_deg > 5.0f && dc.fov_deg < 175.0f);
+    else                                  dep_ok = dep_ok && (dc.confidence == NULL);
+    CHECK(dep_ok, "run %s CPU (range=[%.3f, %.3f], conf=%d, metric=%d, focal=%.1fpx, fov=%.1fdeg)",
+          ec_p_arch_name(a), dc.min_depth, dc.max_depth, dc.confidence != NULL, dc.is_metric, dc.focal_px, dc.fov_deg);
     CHECK(ec_p_export_depth_png(png, dc.depth, 64, 64) == 0, "export %s PNG (%s)", ec_p_arch_name(a), png);
 
     if (gpu) {
@@ -814,9 +1074,24 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
       ec_depth_run(mg, scene, 64, 64, &dg);
       float err_d = (dc.depth && dg.depth) ? max_abs_diff(dc.depth, dg.depth, 64u * 64u) : 1.0f;
       float err_c = (dc.confidence && dg.confidence) ? max_abs_diff(dc.confidence, dg.confidence, 64u * 64u) : 0.0f;
-      CHECK(err_d <= 1e-5f && err_c <= 1e-5f,
-            "%s CPU vs %s parity: depth_err=%.2e conf_err=%.2e (<= 1e-5)", ec_p_arch_name(a), ec_p_dev_name(gpu->dev), err_d, err_c);
+      float err_f = (a == EC_P_ARCH_DEPTH_PRO) ? fabsf(dc.focal_px - dg.focal_px) : 0.0f;
+      CHECK(err_d <= 1e-5f && err_c <= 1e-5f && err_f <= 1e-4f,
+            "%s CPU vs %s parity: depth_err=%.2e conf_err=%.2e focal_err=%.2e (<= 1e-5)",
+            ec_p_arch_name(a), ec_p_dev_name(gpu->dev), err_d, err_c, err_f);
       ec_depth_result_free(&dg);
+
+      if (a == EC_P_ARCH_DEPTH_PRO) {
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+        ec_depth_result_t g1 = {0}, g2 = {0};
+        ec_depth_run(mg, scene, 64, 64, &g1);
+        ec_depth_run(mg, scene, 64, 64, &g2);
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+        float gd = (g1.depth && g2.depth) ? max_abs_diff(g1.depth, g2.depth, 64u * 64u) : 1.0f;
+        CHECK(gd == 0.0f && fabsf(g1.focal_px - g2.focal_px) == 0.0f,
+              "Depth-Pro whole-model %s Graph bit-exact replay diff=%.2e", ec_p_dev_name(gpu->dev), gd);
+        ec_depth_result_free(&g1);
+        ec_depth_result_free(&g2);
+      }
       ec_detect_free(mg);
     }
     ec_depth_result_free(&dc);
@@ -857,14 +1132,14 @@ static void bench_vit_scale(
   int64_t sh_qkv[5] = { 3 * D, D, 0, 0, 0 }, sh_dd[5] = { D, D, 0, 0, 0 };
   int64_t sh_f1[5]  = { MLP, D, 0, 0, 0 },   sh_f2[5] = { D, MLP, 0, 0, 0 }, sh_d[5] = { D, 0, 0, 0, 0 };
 
-  // Helper to benchmark a specific weight dtype + tier + optional CUDA Graph
-  ec_dtype_t modes_dt[4]    = { EC_DTYPE_F32, EC_DTYPE_F16, EC_DTYPE_BF16, EC_DTYPE_I8 };
-  const char *modes_nm[4]   = { "EXACT-F32",  "FAST-FP16-TC", "FAST-BF16-TC", "FAST-INT8-IMMA" };
-  ec_p_tier_t modes_tr[4]   = { EC_P_TIER_EXACT, EC_P_TIER_FAST, EC_P_TIER_FAST, EC_P_TIER_FAST };
+  // Helper to benchmark a specific weight dtype + tier + optional CUDA/Vulkan Graph
+  ec_dtype_t modes_dt[5]    = { EC_DTYPE_F32, EC_DTYPE_F16, EC_DTYPE_BF16, EC_DTYPE_I8, EC_DTYPE_Q4_K };
+  const char *modes_nm[5]   = { "EXACT-F32",  "FAST-FP16-TC", "FAST-BF16-TC", "FAST-INT8-IMMA", "FAST-W4A8-IMMA" };
+  ec_p_tier_t modes_tr[5]   = { EC_P_TIER_EXACT, EC_P_TIER_FAST, EC_P_TIER_FAST, EC_P_TIER_FAST, EC_P_TIER_FAST };
   float *ref_host = (float *)xmalloc((size_t)N * (size_t)D * sizeof(float));
   float *cur_host = (float *)xmalloc((size_t)N * (size_t)D * sizeof(float));
 
-  for (int mi = 0; mi < 4; mi++) {
+  for (int mi = 0; mi < 5; mi++) {
     // Skip EXACT-F32 on ViT-Large to keep benchmark burst snappy (< 30s lock budget)
     if (mi == 0 && n_blocks >= 24) continue;
     ec_dtype_t dt = modes_dt[mi];
@@ -873,9 +1148,13 @@ static void bench_vit_scale(
     blk.window_size = win; blk.use_rope_2d = 1; blk.rope_theta = 10000.0f;
 
     void *rqkv = NULL, *rpr = NULL, *rf1 = NULL, *rf2 = NULL;
+    float *qsc[4] = { NULL, NULL, NULL, NULL };
+    size_t qnsc[4] = { 0, 0, 0, 0 };
     float sc_qkv = 1.0f, sc_pr = 1.0f, sc_f1 = 1.0f, sc_f2 = 1.0f;
     const float *srcs[4] = { w_qkv, w_pr, w_fc1, w_fc2 };
     size_t       lens[4] = { n_qkv, n_dd, n_f1,  n_f2 };
+    int          rows[4] = { 3 * D, D,    MLP,   D };
+    int          cols[4] = { D,     D,    D,     MLP };
     void       **dsts[4] = { &rqkv, &rpr, &rf1,  &rf2 };
     float       *scs[4]  = { &sc_qkv, &sc_pr, &sc_f1, &sc_f2 };
     for (int k = 0; k < 4; k++) {
@@ -890,6 +1169,11 @@ static void bench_vit_scale(
         uint16_t *p = (uint16_t *)xmalloc(ne * 2u);
         for (size_t i = 0; i < ne; i++) p[i] = ec_p_f32_to_bf16(srcs[k][i]);
         *dsts[k] = p;
+      } else if (dt == EC_DTYPE_Q4_K) {
+        *dsts[k] = xmalloc((size_t)rows[k] * ec_p_w4a8_row_bytes(cols[k]));
+        qsc[k] = (float *)xmalloc((size_t)rows[k] * sizeof(float));
+        ec_p_w4a8_pack_f32(srcs[k], rows[k], cols[k], (uint8_t *)(*dsts[k]), qsc[k]);
+        qnsc[k] = (size_t)rows[k];
       } else {
         float mx = 1e-6f;
         for (size_t i = 0; i < ne; i++) if (fabsf(srcs[k][i]) > mx) mx = fabsf(srcs[k][i]);
@@ -900,12 +1184,12 @@ static void bench_vit_scale(
       }
     }
 
-    ec_p_weight_from_host(gpu, w_ln, EC_DTYPE_F32, 1, sh_d,   NULL, 0, 1.0f,   &blk.ln1_w);
-    ec_p_weight_from_host(gpu, rqkv, dt,           2, sh_qkv, NULL, 0, sc_qkv, &blk.qkv_w);
-    ec_p_weight_from_host(gpu, rpr,  dt,           2, sh_dd,  NULL, 0, sc_pr,  &blk.proj_w);
-    ec_p_weight_from_host(gpu, w_ln, EC_DTYPE_F32, 1, sh_d,   NULL, 0, 1.0f,   &blk.ln2_w);
-    ec_p_weight_from_host(gpu, rf1,  dt,           2, sh_f1,  NULL, 0, sc_f1,  &blk.fc1_w);
-    ec_p_weight_from_host(gpu, rf2,  dt,           2, sh_f2,  NULL, 0, sc_f2,  &blk.fc2_w);
+    ec_p_weight_from_host(gpu, w_ln, EC_DTYPE_F32, 1, sh_d,   NULL,   0,       1.0f,   &blk.ln1_w);
+    ec_p_weight_from_host(gpu, rqkv, dt,           2, sh_qkv, qsc[0], qnsc[0], sc_qkv, &blk.qkv_w);
+    ec_p_weight_from_host(gpu, rpr,  dt,           2, sh_dd,  qsc[1], qnsc[1], sc_pr,  &blk.proj_w);
+    ec_p_weight_from_host(gpu, w_ln, EC_DTYPE_F32, 1, sh_d,   NULL,   0,       1.0f,   &blk.ln2_w);
+    ec_p_weight_from_host(gpu, rf1,  dt,           2, sh_f1,  qsc[2], qnsc[2], sc_f1,  &blk.fc1_w);
+    ec_p_weight_from_host(gpu, rf2,  dt,           2, sh_f2,  qsc[3], qnsc[3], sc_f2,  &blk.fc2_w);
 
     ec_p_ctx_set_tier(gpu, modes_tr[mi]);
     // Warmup + single-block reference capture for parity
@@ -916,7 +1200,7 @@ static void bench_vit_scale(
     } else if (n_blocks == 12) {
       ec_p_buf_download(gpu, cur_host, &by, by.count);
       float perr = max_abs_diff(ref_host, cur_host, by.count);
-      float ptol = (dt == EC_DTYPE_F16) ? 2e-3f : ((dt == EC_DTYPE_BF16) ? 2e-2f : 5e-2f);
+      float ptol = (dt == EC_DTYPE_F16) ? 2e-3f : ((dt == EC_DTYPE_BF16) ? 2e-2f : ((dt == EC_DTYPE_Q4_K) ? 1.5e-1f : 5e-2f));
       CHECK(perr <= ptol, "%s %s 1-blk vs EXACT-F32 max_err=%.2e (<= %.1e)", tag, modes_nm[mi], perr, ptol);
     }
 
@@ -967,6 +1251,7 @@ static void bench_vit_scale(
     ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
     ec_p_vit_block_free(&blk);
     free(rqkv); free(rpr); free(rf1); free(rf2);
+    for (int k = 0; k < 4; k++) free(qsc[k]);
   }
 
   free(ref_host); free(cur_host); free(x_init);
@@ -1016,25 +1301,29 @@ static void run_benchmarks(ec_p_ctx_t *gpu, const char *tmp_dir) {
     }
   }
 
-  // 2. All Detectors & Depth Models (FAST TensorCore)
+  // 2. All Detectors & Depth Models (FAST TensorCore + Whole-Model Graph!)
   ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
-  ec_p_arch_t arches[6] = {
-    EC_P_ARCH_RTDETR, EC_P_ARCH_RFDETR, EC_P_ARCH_DFINE,
-    EC_P_ARCH_GROUNDING_DINO, EC_P_ARCH_YOLOV11, EC_P_ARCH_DEPTH_ANYTHING_V3
+  ec_p_arch_t arches[10] = {
+    EC_P_ARCH_RTDETR, EC_P_ARCH_RFDETR, EC_P_ARCH_DFINE, EC_P_ARCH_DEIM,
+    EC_P_ARCH_GROUNDING_DINO, EC_P_ARCH_YOLOV11, EC_P_ARCH_YOLOV12, EC_P_ARCH_YOLO_WORLD,
+    EC_P_ARCH_DEPTH_ANYTHING_V3, EC_P_ARCH_DEPTH_PRO
   };
-  for (int a = 0; a < 6; a++) {
-    if (arches[a] == EC_P_ARCH_DEPTH_ANYTHING_V3)
+  for (int a = 0; a < 10; a++) {
+    int is_dep = (arches[a] == EC_P_ARCH_DEPTH_ANYTHING_V3 || arches[a] == EC_P_ARCH_DEPTH_PRO);
+    if (is_dep)
       snprintf(path, sizeof path, "%s/depth_%d.safetensors", tmp_dir, (int)arches[a]);
     else
       snprintf(path, sizeof path, "%s/det_%d.safetensors", tmp_dir, (int)arches[a]);
     ec_detect_model_t *m = NULL;
     if (ec_detect_load(gpu, path, &m, err, sizeof err) == 0) {
-      if (arches[a] == EC_P_ARCH_DEPTH_ANYTHING_V3) {
+      if (is_dep) {
         for (int i = 0; i < warmup; i++) { ec_depth_result_t r; ec_depth_run(m, scene, 64, 64, &r); ec_depth_result_free(&r); }
         double t0 = ec_p_now_ms();
         for (int i = 0; i < iters; i++) { ec_depth_result_t r; ec_depth_run(m, scene, 64, 64, &r); ec_depth_result_free(&r); }
         double ms = (ec_p_now_ms() - t0) / iters;
-        printf("  [BENCH] %-28s : %7.3f ms/frame  (%7.1f FPS)\n", "Depth-Anything-V3 (FAST-TC)", ms, 1000.0 / ms);
+        char lbl[40];
+        snprintf(lbl, sizeof lbl, "%s (FAST-TC)", ec_p_arch_name(arches[a]));
+        printf("  [BENCH] %-28s : %7.3f ms/frame  (%7.1f FPS)\n", lbl, ms, 1000.0 / ms);
       } else {
         for (int i = 0; i < warmup; i++) { ec_detect_result_t r; ec_detect_run(m, scene, 64, 64, "red ball . dog", 0.25f, 0.45f, 16, &r); ec_detect_result_free(&r); }
         double t0 = ec_p_now_ms();
@@ -1050,10 +1339,58 @@ static void run_benchmarks(ec_p_ctx_t *gpu, const char *tmp_dir) {
   ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
 
   // 3. Production-Scale ViT-Base (D=768, 12h, 256t, 12 blk) & ViT-Large (D=1024, 16h, 256t, 24 blk)
-  printf("\n  --- Production-Scale ViT-Base & ViT-Large (%s: FP16/BF16/INT8 + Graph Replay) ---\n",
+  printf("\n  --- Production-Scale ViT-Base & ViT-Large (%s: FP16/BF16/INT8/W4A8 + Graph Replay) ---\n",
          ec_p_dev_name(gpu->dev));
   bench_vit_scale(gpu, "ViT-Base",  16, 16,  768, 3072, 12, 12, 8);
   bench_vit_scale(gpu, "ViT-Large", 16, 16, 1024, 4096, 16, 24, 8);
+
+  // 4. Full-Resolution 640x640 YOLO Conv3x3/C3k2 & 1024x1024 SAM 3 FlashAttention-2
+  printf("\n  --- Production Full-Res 640x640 Conv/C3k2 & 1024x1024 SAM 3 FA2 (%s FAST-TC) ---\n",
+         ec_p_dev_name(gpu->dev));
+  {
+    ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+    // 640px-P3 Conv3x3 (80x80 C=128 F16)
+    const int H3 = 80, W3 = 80, C3 = 128;
+    ec_p_buf_t bx={0}, by={0};
+    ec_p_buf_alloc(gpu, &bx, (size_t)C3 * H3 * W3);
+    ec_p_buf_alloc(gpu, &by, (size_t)C3 * H3 * W3);
+    ec_p_buf_zero(gpu, &bx);
+    uint16_t *wh = (uint16_t *)xcalloc((size_t)C3 * C3 * 9u, sizeof(uint16_t));
+    int64_t sh[5] = { C3, C3, 3, 3, 0 };
+    ec_p_weight_t ww = {0};
+    ec_p_weight_from_host(gpu, wh, EC_DTYPE_F16, 4, sh, NULL, 0, 1.0f, &ww);
+    for (int i = 0; i < 3; i++) ec_p_conv2d(gpu, bx.data, &ww, NULL, by.data, C3, H3, W3, C3, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU);
+    ec_p_ctx_sync(gpu);
+    double t0 = ec_p_now_ms();
+    for (int i = 0; i < 20; i++) ec_p_conv2d(gpu, bx.data, &ww, NULL, by.data, C3, H3, W3, C3, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU);
+    ec_p_ctx_sync(gpu);
+    double c_ms = (ec_p_now_ms() - t0) / 20.0;
+    printf("  [BENCH] %-28s : %7.3f ms/op     (%7.1f ops/s)\n", "640px-P3 Conv3x3 (80x80 C128)", c_ms, 1000.0 / c_ms);
+    ec_p_weight_free(&ww); ec_p_buf_free(&bx); ec_p_buf_free(&by); free(wh);
+
+    // 1024px SAM 3 Global (N=4096) & Win16 (16x256) FA2 (12h d=64)
+    const int Nt = 4096, D = 768;
+    ec_p_buf_t bq={0}, bk={0}, bv={0}, bo={0};
+    ec_p_buf_alloc(gpu, &bq, (size_t)Nt * D); ec_p_buf_alloc(gpu, &bk, (size_t)Nt * D);
+    ec_p_buf_alloc(gpu, &bv, (size_t)Nt * D); ec_p_buf_alloc(gpu, &bo, (size_t)Nt * D);
+    ec_p_buf_zero(gpu, &bq); ec_p_buf_zero(gpu, &bk); ec_p_buf_zero(gpu, &bv);
+    for (int i = 0; i < 2; i++) ec_p_mha(gpu, bq.data, bk.data, bv.data, bo.data, 1, 4096, 4096, 12, 64, 0.125f, 0);
+    ec_p_ctx_sync(gpu);
+    t0 = ec_p_now_ms();
+    for (int i = 0; i < 10; i++) ec_p_mha(gpu, bq.data, bk.data, bv.data, bo.data, 1, 4096, 4096, 12, 64, 0.125f, 0);
+    ec_p_ctx_sync(gpu);
+    double g_ms = (ec_p_now_ms() - t0) / 10.0;
+    printf("  [BENCH] %-28s : %7.3f ms/op     (%7.1f ops/s)\n", "1024px SAM3 FA2 Global(4096)", g_ms, 1000.0 / g_ms);
+    for (int i = 0; i < 3; i++) ec_p_mha(gpu, bq.data, bk.data, bv.data, bo.data, 16, 256, 256, 12, 64, 0.125f, 0);
+    ec_p_ctx_sync(gpu);
+    t0 = ec_p_now_ms();
+    for (int i = 0; i < 20; i++) ec_p_mha(gpu, bq.data, bk.data, bv.data, bo.data, 16, 256, 256, 12, 64, 0.125f, 0);
+    ec_p_ctx_sync(gpu);
+    double w_ms = (ec_p_now_ms() - t0) / 20.0;
+    printf("  [BENCH] %-28s : %7.3f ms/op     (%7.1f ops/s)\n", "1024px SAM3 FA2 Win16(16x256)", w_ms, 1000.0 / w_ms);
+    ec_p_buf_free(&bq); ec_p_buf_free(&bk); ec_p_buf_free(&bv); ec_p_buf_free(&bo);
+    ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+  }
   free(scene);
 }
 
@@ -1064,8 +1401,10 @@ static void test_vision_http_router(const char *tmp_dir) {
   int st = 0;
 
   st = ec_vision_http_handle("GET", "/v1/vision/health", "{}", 2, tmp_dir, NULL, resp, 65536u);
-  CHECK(st == 200 && strstr(resp, "\"ok\":true") && strstr(resp, "SAM3"),
-        "HTTP GET /v1/vision/health status=%d", st);
+  CHECK(st == 200 && strstr(resp, "\"ok\":true") && strstr(resp, "SAM3") &&
+        strstr(resp, "DEIM") && strstr(resp, "YOLO-World") &&
+        strstr(resp, "Depth-Pro") && strstr(resp, "ByteTrack+SAM3"),
+        "HTTP GET /v1/vision/health (17 arches) status=%d", st);
 
   const char *seg_ok = "{\"model\":\"sam3\",\"image\":\"synthetic\",\"prompt\":\"red ball\"}";
   st = ec_vision_http_handle("POST", "/v1/vision/segment", seg_ok, strlen(seg_ok), tmp_dir, NULL, resp, 65536u);
@@ -1128,6 +1467,35 @@ static void test_vision_http_router(const char *tmp_dir) {
   st = ec_vision_http_handle("POST", "/v1/vision/depth", dep_q, strlen(dep_q), tmp_dir, NULL, resp, 65536u);
   CHECK(st == 200 && strstr(resp, "\"has_confidence\":true"),
         "HTTP POST /v1/vision/depth depthv3 status=%d", st);
+
+  const char *deim_q = "{\"model\":\"deim\",\"image\":\"synthetic\",\"score_thresh\":0.15}";
+  st = ec_vision_http_handle("POST", "/v1/vision/detect", deim_q, strlen(deim_q), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"arch\":\"DEIM\""),
+        "HTTP POST /v1/vision/detect deim status=%d", st);
+
+  const char *yw_q = "{\"model\":\"yolo-world\",\"image\":\"synthetic\",\"prompt\":\"red ball . dog\",\"score_thresh\":0.15}";
+  st = ec_vision_http_handle("POST", "/v1/vision/detect", yw_q, strlen(yw_q), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"arch\":\"YOLO-World\""),
+        "HTTP POST /v1/vision/detect yolo-world status=%d", st);
+
+  const char *dpro_q = "{\"model\":\"depth-pro\",\"image\":\"synthetic\"}";
+  st = ec_vision_http_handle("POST", "/v1/vision/depth", dpro_q, strlen(dpro_q), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"arch\":\"Depth-Pro\"") && strstr(resp, "\"is_metric\":true") && strstr(resp, "\"focal_px\":"),
+        "HTTP POST /v1/vision/depth depth-pro (metric+FOV) status=%d", st);
+
+  const char *bt_s = "{\"action\":\"start\",\"mode\":\"bytetrack\",\"detector\":\"yolo11\",\"image\":\"synthetic\"}";
+  st = ec_vision_http_handle("POST", "/v1/vision/track", bt_s, strlen(bt_s), tmp_dir, NULL, resp, 65536u);
+  int bt_sid = (int)ec_json_get_num(resp, "session_id", 0.0);
+  int bt_st2 = 0, bt_cl = 0;
+  if (bt_sid > 0) {
+    char bt_step[160], bt_cls[128];
+    snprintf(bt_step, sizeof bt_step, "{\"action\":\"step\",\"session_id\":%d,\"image\":\"synthetic\"}", bt_sid);
+    bt_st2 = ec_vision_http_handle("POST", "/v1/vision/track", bt_step, strlen(bt_step), tmp_dir, NULL, resp, 65536u);
+    snprintf(bt_cls, sizeof bt_cls, "{\"action\":\"close\",\"session_id\":%d}", bt_sid);
+    bt_cl = ec_vision_http_handle("POST", "/v1/vision/track", bt_cls, strlen(bt_cls), tmp_dir, NULL, resp, 65536u);
+  }
+  CHECK(st == 200 && bt_sid > 0 && bt_st2 == 200 && bt_cl == 200,
+        "HTTP POST /v1/vision/track bytetrack+sam3 start/step/close (%d,%d,%d)", st, bt_st2, bt_cl);
 
   // Real-image PNG, ASCII PPM (P3), Binary PPM (P6) & PGM (P2) decode + HTTP inference
   {

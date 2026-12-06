@@ -434,6 +434,17 @@ int ec_p_mtl_dfl_decode(ec_p_ctx_t *ctx, const float *dfl, float *out, int N, in
   const void *bp[6] = { dfl, NULL, NULL, NULL, NULL, out }; EcMtlParams pc = {0}; pc.p0 = 1u; pc.p1 = (uint32_t)N; pc.p2 = (uint32_t)rm;
   return mtl_dispatch((EcMtlState *)ctx->hal_ctx, MTL_PIPE_DEFORM_DFL, bp, NULL, NULL, &pc, MTLSizeMake(((size_t)N * 4u + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 }
+int ec_p_mtl_detr_topk_select(
+    ec_p_ctx_t *ctx, const float *enc_tok, const float *enc_cls, const float *enc_box,
+    float *out_q, float *out_ref, int n_enc, int NC, int D, int K, float *scores_scratch) {
+  EcMtlState *m = (EcMtlState *)ctx->hal_ctx;
+  const void *p_max[6] = { enc_cls, NULL, NULL, NULL, NULL, scores_scratch };
+  EcMtlParams pc = {0}; pc.p0 = 2u; pc.p1 = (uint32_t)n_enc; pc.p2 = (uint32_t)NC;
+  if (mtl_dispatch(m, MTL_PIPE_DEFORM_DFL, p_max, NULL, NULL, &pc, MTLSizeMake(((size_t)n_enc + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1)) != 0) return -1;
+  const void *p_tk[6] = { enc_tok, enc_box, NULL, NULL, NULL, out_q };
+  memset(&pc, 0, sizeof pc); pc.p0 = 3u; pc.p1 = (uint32_t)n_enc; pc.p2 = (uint32_t)D; pc.p3 = (uint32_t)K;
+  return mtl_dispatch(m, MTL_PIPE_DEFORM_DFL, p_tk, scores_scratch, out_ref, &pc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+}
 
 } // extern "C"
 #endif // __APPLE__ && (EC_PERCEPTION_METAL || EC_P_METAL)

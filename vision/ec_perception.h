@@ -32,27 +32,32 @@ typedef enum {
 } ec_p_tier_t;
 
 typedef enum {
-  EC_P_ACT_NONE = 0,
-  EC_P_ACT_GELU = 1,
-  EC_P_ACT_SILU = 2,
-  EC_P_ACT_RELU = 3,
+  EC_P_ACT_NONE    = 0,
+  EC_P_ACT_GELU    = 1,
+  EC_P_ACT_SILU    = 2,
+  EC_P_ACT_RELU    = 3,
+  EC_P_ACT_SIGMOID = 4,
 } ec_p_act_t;
 
 typedef enum {
-  EC_P_ARCH_UNKNOWN          = 0,
-  EC_P_ARCH_SAM3             = 1, // facebook/sam3, avencera/sam3-safetensors
-  EC_P_ARCH_SAM2             = 2, // facebook/sam2.1-*
-  EC_P_ARCH_RTDETR           = 3, // PekingU/rtdetr, RT-DETR v1/v2
-  EC_P_ARCH_RFDETR           = 4, // Roboflow RF-DETR (ViT + deformable DETR)
-  EC_P_ARCH_DFINE            = 5, // D-FINE (Fine-grained Distribution Refinement)
-  EC_P_ARCH_GROUNDING_DINO   = 6, // IDEA-Research/grounding-dino
-  EC_P_ARCH_OWLV2            = 7, // google/owlv2-*
-  EC_P_ARCH_YOLOV11          = 8, // Ultralytics YOLOv11 (C3k2 + C2PSA + DFL)
-  EC_P_ARCH_YOLOV12          = 9, // YOLOv12 (Area Attention + R-ELAN + DFL)
+  EC_P_ARCH_UNKNOWN           = 0,
+  EC_P_ARCH_SAM3              = 1, // facebook/sam3, avencera/sam3-safetensors
+  EC_P_ARCH_SAM2              = 2, // facebook/sam2.1-*
+  EC_P_ARCH_RTDETR            = 3, // PekingU/rtdetr, RT-DETR v1/v2
+  EC_P_ARCH_RFDETR            = 4, // Roboflow RF-DETR (ViT + deformable DETR)
+  EC_P_ARCH_DFINE             = 5, // D-FINE (Fine-grained Distribution Refinement)
+  EC_P_ARCH_GROUNDING_DINO    = 6, // IDEA-Research/grounding-dino
+  EC_P_ARCH_OWLV2             = 7, // google/owlv2-*
+  EC_P_ARCH_YOLOV11           = 8, // Ultralytics YOLOv11 (C3k2 + C2PSA + DFL)
+  EC_P_ARCH_YOLOV12           = 9, // YOLOv12 (Area Attention + R-ELAN + DFL)
   EC_P_ARCH_DEPTH_ANYTHING_V2 = 10, // Depth Anything V2 (ViT + DPT)
   EC_P_ARCH_DEPTH_ANYTHING_V3 = 11, // Depth Anything V3 (ViT + DPT + confidence)
   EC_P_ARCH_YOLOV11_POSE      = 12, // Ultralytics YOLOv11-Pose (17-keypoint human pose)
   EC_P_ARCH_YOLOV11_OBB       = 13, // Ultralytics YOLOv11-OBB (oriented rotated boxes)
+  EC_P_ARCH_DEIM              = 14, // DEIM (Dense-Matching Real-Time DETR + MAL/STA + FDR)
+  EC_P_ARCH_YOLO_WORLD        = 15, // YOLO-World (Real-time open-vocab RepVL-PAN + text)
+  EC_P_ARCH_DEPTH_PRO         = 16, // Apple Depth Pro (Zero-shot metric depth + focal/FOV head)
+  EC_P_ARCH_BYTETRACK_SAM3    = 17, // ByteTrack 2-stage Kalman+IoU + SAM 3 Mask Re-ID Hybrid
 } ec_p_arch_t;
 
 #define EC_P_POOL_MAX 64
@@ -139,8 +144,15 @@ int  ec_p_buf_alloc(ec_p_ctx_t *ctx, ec_p_buf_t *b, size_t count);
 void ec_p_buf_free(ec_p_buf_t *b);
 int  ec_p_buf_zero(ec_p_ctx_t *ctx, ec_p_buf_t *b);
 int  ec_p_buf_upload(ec_p_ctx_t *ctx, ec_p_buf_t *dst, const float *src_host, size_t count);
+int  ec_p_buf_upload_async(ec_p_ctx_t *ctx, ec_p_buf_t *dst, const float *src_host, size_t count);
 int  ec_p_buf_download(ec_p_ctx_t *ctx, float *dst_host, const ec_p_buf_t *src, size_t count);
 int  ec_p_buf_copy(ec_p_ctx_t *ctx, ec_p_buf_t *dst, const ec_p_buf_t *src, size_t count);
+
+// W4A8 packed INT4 weight helpers (EC_DTYPE_Q4_K: 32-elem interleaved nibbles [w[j]|w[j+16]<<4] biased +8)
+static inline size_t ec_p_w4a8_row_bytes(int K) {
+  return (K > 0) ? ((((size_t)K + 31u) / 32u) * 16u) : 0u;
+}
+int  ec_p_w4a8_pack_f32(const float *src, int N, int K, uint8_t *out_q4, float *out_scales);
 
 // Bind a tensor from ec_safetensors_t (and optional "<name>.scale" for I8/FP8) and upload if CUDA.
 int  ec_p_weight_bind(ec_p_ctx_t *ctx, const ec_safetensors_t *st, const char *name,
@@ -179,6 +191,22 @@ int ec_p_conv2d(
     int C_out, int kH, int kW, int stride_h, int stride_w,
     int pad_h, int pad_w, int dil_h, int dil_w, int groups,
     ec_p_act_t act);
+
+// Fused 2D Convolution + Activation + Residual: Y = act(conv2d(X, W) + bias) + optional res
+int ec_p_conv2d_res(
+    ec_p_ctx_t *ctx,
+    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias, const float *res,
+    float *Y, int C_in, int H_in, int W_in,
+    int C_out, int kH, int kW, int stride_h, int stride_w,
+    int pad_h, int pad_w, int dil_h, int dil_w, int groups,
+    ec_p_act_t act);
+
+// On-device Top-K DETR Query Selection (enables whole-model zero-sync CUDA/Vulkan Graphs!)
+int ec_p_detr_topk_select(
+    ec_p_ctx_t *ctx,
+    const float *enc_tok, const float *enc_cls, const float *enc_box,
+    float *out_q, float *out_ref,
+    int n_enc, int NC, int D, int K);
 
 // 2D Transposed Convolution (upsampling in SimpleFPN, Mask Decoder, DPT).
 // W: [C_in, C_out, kH, kW] (PyTorch/safetensors standard ConvTranspose2d layout).
@@ -503,6 +531,7 @@ int  ec_p_cuda_malloc(void **ptr, size_t nbytes);
 void ec_p_cuda_free(void *ptr);
 int  ec_p_cuda_memset(void *ptr, int val, size_t nbytes, void *stream);
 int  ec_p_cuda_memcpy_h2d(void *dst, const void *src, size_t nbytes, void *stream);
+int  ec_p_cuda_memcpy_h2d_async(void *dst, const void *src, size_t nbytes, void *stream);
 int  ec_p_cuda_memcpy_d2h(void *dst, const void *src, size_t nbytes, void *stream);
 int  ec_p_cuda_memcpy_d2d(void *dst, const void *src, size_t nbytes, void *stream);
 
@@ -519,11 +548,12 @@ int  ec_p_cuda_graph_end(ec_p_ctx_t *ctx, ec_p_graph_t *out_graph);
 int  ec_p_cuda_graph_replay(ec_p_ctx_t *ctx, const ec_p_graph_t *g);
 void ec_p_cuda_graph_free(ec_p_graph_t *g);
 int ec_p_cuda_conv2d(
-    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
+    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias, const float *res,
     float *Y, int C_in, int H_in, int W_in,
     int C_out, int kH, int kW, int stride_h, int stride_w,
     int pad_h, int pad_w, int dil_h, int dil_w, int groups,
-    ec_p_act_t act, void *stream);
+    ec_p_act_t act, ec_p_tier_t tier, int sm_major,
+    void *scratch_dev, size_t scratch_bytes, void *stream);
 int ec_p_cuda_conv_transpose2d(
     const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
     float *Y, int C_in, int H_in, int W_in,
@@ -560,7 +590,18 @@ int ec_p_cuda_rope_2d(
 int ec_p_cuda_mha(
     const float *Q, const float *K, const float *V, float *O,
     int batch, int n_q, int n_kv, int n_heads, int head_dim,
-    float scale, int is_causal, void *stream);
+    float scale, int is_causal, ec_p_tier_t tier, int sm_major, void *stream);
+int ec_p_cuda_detr_topk_select(
+    const float *enc_tok, const float *enc_cls, const float *enc_box,
+    float *out_q, float *out_ref,
+    int n_enc, int NC, int D, int K,
+    void *scratch_dev, size_t scratch_bytes, void *stream);
+int ec_p_cuda_vit_block_quant(
+    const ec_p_vit_block_t *blk,
+    const float *X, float *Y, int H, int W,
+    int sm_major,
+    float *b_qkv, float *b_q, float *b_k, float *b_v, float *b_o, float *b_res, float *b_mlp,
+    void *scratch_dev, size_t scratch_bytes, void *stream);
 int ec_p_cuda_ms_deform_sample(
     const float *ref_pts, const float *offsets, const float *attn_w,
     const float *const *val_levels, const int *H_levels, const int *W_levels,

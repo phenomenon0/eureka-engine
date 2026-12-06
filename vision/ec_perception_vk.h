@@ -33,7 +33,7 @@ int ec_p_vk_linear(
     float *Y, int M, int N, int K, ec_p_act_t act);
 int ec_p_vk_conv2d(
     ec_p_ctx_t *ctx,
-    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
+    const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias, const float *res,
     float *Y, int C_in, int H_in, int W_in,
     int C_out, int kH, int kW, int stride_h, int stride_w,
     int pad_h, int pad_w, int dil_h, int dil_w, int groups, ec_p_act_t act);
@@ -91,6 +91,11 @@ int ec_p_vk_ms_deform_sample(
     float *out, int N_q, int dim, int n_heads, int n_levels, int n_pts);
 int ec_p_vk_dfl_decode(
     ec_p_ctx_t *ctx, const float *dfl_logits, float *out_ltrb, int N, int reg_max);
+int ec_p_vk_detr_topk_select(
+    ec_p_ctx_t *ctx,
+    const float *enc_tok, const float *enc_cls, const float *enc_box,
+    float *out_q, float *out_ref,
+    int n_enc, int NC, int D, int K, float *scores_scratch);
 
 #ifdef __cplusplus
 }
