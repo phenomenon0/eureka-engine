@@ -136,15 +136,24 @@ function renderModelCards() {
   const wrap = $("curated-model-list");
   wrap.innerHTML = "";
   for (const m of CURATED_MODELS) {
+    // Keep top-row size compact so all 5 model buttons align cleanly on desktop & mobile (P1-4)
+    let compactSize = m.sizeLabel;
+    let extraNote = "";
+    const parenIdx = m.sizeLabel.indexOf(" (");
+    if (parenIdx > 0) {
+      compactSize = m.sizeLabel.slice(0, parenIdx).replace(/\s+GPU$/i, "");
+      extraNote = m.sizeLabel.slice(parenIdx + 2).replace(/\)$/, "").replace(/10\.7 GiB\s*/i, "");
+    }
+    const metaLine = extraNote ? `${m.tier} · ${extraNote}` : m.tier;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `model-card${selectedSource.kind === "preset" && selectedSource.id === m.id ? " selected" : ""}`;
     btn.innerHTML = `
       <div class="model-card-top">
         <span class="model-name">${escHtml(m.name)} <span class="model-quant-inline">${escHtml(m.quant)}</span></span>
-        <span class="model-size">${escHtml(m.sizeLabel)}</span>
+        <span class="model-size">${escHtml(compactSize)}</span>
       </div>
-      <div class="model-meta">${escHtml(m.tier)}</div>
+      <div class="model-meta">${escHtml(metaLine)}</div>
     `;
     btn.addEventListener("click", () => {
       selectedSource = {
@@ -605,6 +614,7 @@ async function probeLocalBridge() {
   const base = bridgeBase();
   const badge = $("bridge-status-badge");
   const info = $("bridge-info");
+  const primaryLbl = $("probe-primary-label");
   const mBadge = $("probe-models-badge");
   const vBadge = $("probe-vision-badge");
   const aBadge = $("probe-arch-badge");
@@ -616,26 +626,50 @@ async function probeLocalBridge() {
   [mBadge, vBadge, aBadge, rBadge].forEach((b) => { b.className = "badge"; b.textContent = "Probing…"; });
 
   const hdrs = bridgeHeaders();
-  const [rModels, rVision, rArchs, rRecipes] = await Promise.allSettled([
-    fetchJsonWithTimeout(`${base}/v1/models`, { headers: hdrs }),
+  // Probe Creative & Vision health/discovery routes first (supported by BOTH standalone
+  // eureka-creative-serve and unified eureka serve) to avoid HTTP 404 console errors (P0-3).
+  const [rCreativeHealth, rVision, rArchs, rRecipes] = await Promise.allSettled([
+    fetchJsonWithTimeout(`${base}/v1/creative/health`, { headers: hdrs }),
     fetchJsonWithTimeout(`${base}/v1/vision/health`, { headers: hdrs }),
     fetchJsonWithTimeout(`${base}/v1/creative/architectures`, { headers: hdrs }),
     fetchJsonWithTimeout(`${base}/v1/creative/recipes`, { headers: hdrs }),
   ]);
 
   let anyOk = false;
+  let creativeHealth = null;
   const summaryParts = [];
 
-  if (rModels.status === "fulfilled") {
+  const isStandaloneCreative =
+    rCreativeHealth.status === "fulfilled" &&
+    String(rCreativeHealth.value?.engine || "").startsWith("eureka-creative-native");
+
+  if (rCreativeHealth.status === "fulfilled" && (rCreativeHealth.value?.status === "ok" || rCreativeHealth.value?.ok)) {
     anyOk = true;
-    const ids = (rModels.value?.data || rModels.value?.models || []).map((m) => m.id || m.name).filter(Boolean);
-    if (ids[0]) $("bridge-model").value = ids[0];
+    creativeHealth = rCreativeHealth.value;
+    const be = String(creativeHealth.backend || "native").toUpperCase();
+    if (primaryLbl) primaryLbl.textContent = "/v1/creative/health";
     mBadge.className = "badge ok";
-    mBadge.textContent = ids.length ? `${ids.length} model(s)` : "200 OK";
-    summaryParts.push(`LLM (${ids.length || "OK"})`);
-  } else {
-    mBadge.className = "badge";
-    mBadge.textContent = "N/A";
+    mBadge.textContent = `${be} · Ready`;
+    summaryParts.push(`Creative ${be}`);
+  }
+
+  // Only query /v1/models when NOT talking to standalone eureka-creative-serve (prevents 404).
+  if (!isStandaloneCreative) {
+    try {
+      const mData = await fetchJsonWithTimeout(`${base}/v1/models`, { headers: hdrs });
+      anyOk = true;
+      const ids = (mData?.data || mData?.models || []).map((m) => m.id || m.name).filter(Boolean);
+      if (ids[0]) $("bridge-model").value = ids[0];
+      if (primaryLbl) primaryLbl.textContent = "/v1/models";
+      mBadge.className = "badge ok";
+      mBadge.textContent = ids.length ? `${ids.length} model(s)` : "200 OK";
+      summaryParts.push(`LLM (${ids.length || "OK"})`);
+    } catch (_) {
+      if (!creativeHealth) {
+        mBadge.className = "badge";
+        mBadge.textContent = "N/A";
+      }
+    }
   }
 
   if (rVision.status === "fulfilled" && rVision.value?.ok) {

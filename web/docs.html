@@ -226,6 +226,33 @@
       border-radius: var(--r, 2px);
       padding: 1px 5px;
       color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .docs-article .metric-mono {
+      font-family: var(--font-mono);
+      font-size: 0.92em;
+      color: var(--ink);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .docs-article .head-cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 16px;
+      margin-top: 18px;
+    }
+    .docs-article .quiet-link {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      transition: color 120ms ease;
+    }
+    .docs-article .quiet-link:hover {
+      color: var(--accent);
     }
 
     /* Warm-stone Light / Obsidian Dark Code Blocks with Header + Copy */
@@ -331,13 +358,6 @@
     }
     .callout-note strong {
       color: var(--ink);
-    }
-
-    .head-cta-row {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 8px;
-      margin-top: 16px;
     }
 
     @media (max-width: 960px) {
@@ -462,15 +482,15 @@
           <strong>Eureka Engine v2</strong> is a zero-Python, zero-cuBLAS, zero-ggml, zero-ONNX native AI runtime written in C11, CUDA PTX, SPIR-V 1.3 Vulkan, Metal 4 MSL, WebGPU WGSL, and Rust. One CLI binary (<code>eureka</code>) and two focused local servers expose four execution pillars over localhost HTTP:
         </p>
         <ul>
-          <li><strong>LLMs &amp; Reasoning</strong> — Qwen4-35B-A3B (<code>189.9 tok/s</code> pure B=1 · <code>391.6 tok/s</code> lossless Top-8 MTP K=4 · <code>4,513 tok/s</code> pp2048 on 1x RTX 3090), Inkling 2 Mini (<code>171.3 tok/s</code> SQ-10 CUDA / <code>80.8 tok/s</code> Vulkan 1.3 Graph), Qwen3.5/3.6/3.8, and universal GGUF v2/v3.</li>
+          <li><strong>LLMs &amp; Reasoning</strong> — Qwen4-35B-A3B (<span class="metric-mono">189.9 tok/s</span> pure B=1 · <span class="metric-mono">391.6 tok/s</span> lossless Top-8 MTP K=4 · <span class="metric-mono">4,513 tok/s</span> pp2048 on 1x RTX 3090), Inkling 2 Mini (<span class="metric-mono">171.3 tok/s</span> SQ-10 CUDA / <span class="metric-mono">80.8 tok/s</span> Vulkan 1.3 Graph), Qwen3.5/3.6/3.8, and universal GGUF v2/v3.</li>
           <li><strong>Creative Studio</strong> — 20 verified Hugging Face safetensors image/video/audio/3D architectures + 45 built-in recipes (<code>creative/ec_recipes.c</code>) + 100% GPU-resident audio vocoder &amp; 3D Causal Video VAE.</li>
-          <li><strong>Native Perception</strong> — From-scratch SAM 3 (Presence Head + multi-object occlusion video tracker) and 12 unified detectors/depth models (<code>490.2 FPS</code> ViT-B INT8 CUDA / <code>365.9 FPS</code> Vulkan CoopMat).</li>
+          <li><strong>Native Perception</strong> — From-scratch SAM 3 (Presence Head + multi-object occlusion video tracker) and 12 unified detectors/depth models (13 total · <span class="metric-mono">490.2 FPS</span> ViT-B INT8 CUDA / <span class="metric-mono">365.9 FPS</span> Vulkan CoopMat).</li>
           <li><strong>Browser WebGPU Runtime</strong> — Zero-install client-side WGSL + WASM inference and GGUF header inspection in <a class="inline-link" href="./studio.html">Studio</a> and <a class="inline-link" href="./app/">WebGPU App</a>.</li>
         </ul>
         <div class="head-cta-row">
           <a class="btn btn-primary" href="#installation">Install Eureka</a>
-          <a class="btn" href="./models.html">Browse 47 Models &amp; 45 Recipes</a>
-          <a class="btn" href="./vision.html">Open SAM 3 Workbench →</a>
+          <a class="quiet-link" href="./models.html">Browse 47 Models &amp; 45 Recipes</a>
+          <a class="quiet-link" href="./vision.html">Open SAM 3 Workbench →</a>
         </div>
       </section>
 
@@ -582,7 +602,7 @@ eureka serve -m qwen4 --exact</pre>
 
         <h3>Inkling 2 Mini (<code>inkling2_loop</code>, 48 Visits, <code>.strata</code> SQ-10/15/20)</h3>
         <p>
-          Inkling 2 Mini routes automatically through <code>engine_inkling_gpu</code> (CUDA zero-update <code>d_pos</code> Graph: <code>171.33 tok/s</code> SQ-10 / <code>128.70</code> SQ-15 / <code>104.95</code> SQ-20; <code>1,600.1 tok/s</code> pp512) or Vulkan 1.3 BDA <code>VkCommandBuffer</code> Graph (<code>80.80 tok/s</code> on RTX 3090), with Metal 4, multi-core AVX2/NEON CPU, and Dawn-verified WGSL parity.
+          Inkling 2 Mini routes automatically through <code>engine_inkling_gpu</code> (CUDA zero-update <code>d_pos</code> Graph: <span class="metric-mono">171.33 tok/s</span> SQ-10 / <span class="metric-mono">128.70</span> SQ-15 / <span class="metric-mono">104.95</span> SQ-20; <span class="metric-mono">1,600.1 tok/s</span> pp512) or Vulkan 1.3 BDA <code>VkCommandBuffer</code> Graph (<span class="metric-mono">80.80 tok/s</span> on RTX 3090), with Metal 4, multi-core AVX2/NEON CPU, and Dawn-verified WGSL parity.
         </p>
         <div class="doc-code">
           <div class="doc-code-bar"><span>shell · Inkling 2 Mini serving &amp; direct backend launch</span><button type="button" class="btn btn-sm" data-copy="eureka pull inkling&#10;eureka serve -m inkling --ctx-size 32768&#10;&#10;# Direct Vulkan 1.3 Graph engine (cross-vendor AMD / Intel / NVIDIA)&#10;engine_vulkan --template inkling --ctx 8192">Copy</button></div>
@@ -596,7 +616,7 @@ engine_vulkan --template inkling --ctx 8192</pre>
 
       <!-- 05 · EUREKA VISION CLI -->
       <section id="vision-cli">
-        <h2><code>eureka vision</code> CLI — SAM 3 &amp; 13 Unified Architectures</h2>
+        <h2><code>eureka vision</code> CLI — SAM 3 &amp; 12 Unified Architectures (13 Total)</h2>
         <p>
           The native perception stack (<code>vision/</code>) runs with zero Python, zero PyTorch, zero ONNX Runtime, and zero cuBLAS/cuDNN across all 5 backends. Use <code>eureka vision</code> against a running daemon or append <code>--local</code> to execute the standalone <code>ec-perception-cli</code> binary directly. Try every mode interactively in the <a class="inline-link" href="./vision.html">SAM 3 Workbench</a>.
         </p>

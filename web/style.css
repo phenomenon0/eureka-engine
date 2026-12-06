@@ -368,14 +368,22 @@ input[type="range"]::-moz-range-thumb {
   font-size: 13px;
   font-weight: 500;
   color: var(--ink);
+  min-width: 0;
 }
 .model-quant-inline {
   color: var(--accent);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 500;
+  white-space: nowrap;
 }
-.model-size,
+.model-size {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
 .model-meta {
   font-family: var(--font-mono);
   font-size: 11px;

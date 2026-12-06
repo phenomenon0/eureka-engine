@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Models, Architectures &amp; 45 Recipes — Eureka Engine v2</title>
-  <meta name="description" content="Unified Eureka Engine v2 specification matrix: Qwen4, Inkling 2 Mini, 20 Creative Studio architectures, 45 built-in recipes, and SAM 3 + 13 Perception models." />
+  <meta name="description" content="Unified Eureka Engine v2 specification matrix: Qwen4, Inkling 2 Mini, 20 Creative Studio architectures, 45 built-in recipes, and SAM 3 &amp; 12 unified Perception architectures (13 total)." />
   <link rel="canonical" href="https://omenworks.dev/eureka-engine/models.html" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -527,6 +527,13 @@
       align-items: center;
       padding-top: 6px;
     }
+    .drawer-receipt-meta {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px solid var(--rule);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
     .drawer-prompt-box {
       padding: 12px 14px;
       border: 1px solid var(--rule);
@@ -558,26 +565,86 @@
         grid-column: 1 / -1;
       }
     }
-    @media (max-width: 640px) {
+    @media (max-width: 720px) {
       .catalog-main {
-        padding: 24px 0 56px;
+        padding: 18px 0 48px;
       }
       .catalog-head {
-        gap: 14px;
-        padding-bottom: 18px;
+        gap: 10px;
+        padding-bottom: 12px;
+      }
+      .catalog-eyebrow {
+        margin-bottom: 6px;
+      }
+      .catalog-title {
+        font-size: clamp(24px, 6.8vw, 32px);
+      }
+      .catalog-sub {
+        margin-top: 8px;
+        font-size: 13.5px;
+        line-height: 1.45;
+      }
+      .catalog-head-actions {
+        gap: 6px;
+      }
+      .catalog-head-actions .btn {
+        height: 30px;
+        padding: 0 10px;
+        font-size: 12px;
+      }
+      .ledger-strip {
+        margin-bottom: 12px;
       }
       .ledger-cell {
-        padding: 12px 10px 12px 0;
+        padding: 8px 8px 8px 0;
       }
       .ledger-cell:nth-child(even) {
-        padding-left: 12px;
+        padding-left: 10px;
+      }
+      .ledger-num {
+        font-size: 19px;
+      }
+      .ledger-lbl {
+        margin-top: 2px;
+        font-size: 10.5px;
+        line-height: 1.3;
+      }
+      .catalog-tabs-row {
+        gap: 6px;
+        margin-bottom: 10px;
+      }
+      .result-meta {
+        padding-bottom: 6px;
+        font-size: 11px;
+      }
+      .controls-stack {
+        gap: 8px;
+        margin-bottom: 12px;
       }
       .controls-primary {
-        grid-template-columns: 1fr;
+        grid-template-columns: 1fr 1fr auto;
+        gap: 6px;
+      }
+      .controls-primary .search-slot {
+        grid-column: 1 / -1;
+      }
+      .modality-bar {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        padding-bottom: 2px;
+      }
+      .modality-bar::-webkit-scrollbar { display: none; }
+      .modality-btn {
+        flex-shrink: 0;
+        height: 28px;
+        padding: 0 9px;
+        font-size: 11px;
       }
       .catalog-tab {
         font-size: 13px;
-        padding: 10px 8px 10px 0;
+        padding: 8px 8px 8px 0;
         margin-right: 6px;
       }
       .drawer-head,
@@ -635,7 +702,7 @@
         <div class="catalog-eyebrow">Unified Spec Matrix · Phase A v2 (ddea0b7)</div>
         <h1 class="catalog-title" id="catalog-h1">Every model &amp; recipe. <span>Measured on real hardware.</span></h1>
         <p class="catalog-sub">
-          Filter all four Eureka Engine v2 pillars — LLMs &amp; Reasoning, 20 Creative Studio HF Safetensors architectures, 45 built-in recipes from <code>creative/ec_recipes.c</code>, and SAM 3 + 13 Perception models. Select any row to open its spec sheet, VRAM fit, CLI command, and HTTP payload.
+          Filter all four Eureka Engine v2 pillars — LLMs &amp; Reasoning, 20 Creative Studio HF Safetensors architectures, 45 built-in recipes from <code>creative/ec_recipes.c</code>, and SAM 3 &amp; 12 unified Perception architectures (13 total). Select any row to inspect its spec sheet, VRAM fit, CLI command, and HTTP payload.
         </p>
       </div>
       <div class="catalog-head-actions">
@@ -765,7 +832,7 @@
           modality: "llm",
           family: "Sparse MoE · HC-4 · Zero-VRAM Layer-1 PLE",
           params: "35B total / 3B active",
-          quant: "UD-IQ4_XS / UD-IQ2_M",
+          quant: "UD\u2011IQ4_XS / UD\u2011IQ2_M",
           mem: 24,
           vramFit: "18.5 GB GPU (+0-VRAM PLE streamed) · 13.7 GB UD-IQ2_M",
           backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
@@ -792,7 +859,7 @@
           modality: "llm",
           family: "Looped MoE (48 visits, V=200,058) · .strata v1.1",
           params: "30B-A3.8B",
-          quant: ".strata SQ-10 / SQ-15 / SQ-20",
+          quant: ".strata SQ\u201110 / SQ\u201115 / SQ\u201120",
           mem: 12,
           vramFit: "10.5 GB (SQ-10) · 14.4 GB (SQ-15) · 19.3 GB (SQ-20) · hybrid offload to 4 GB",
           backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
@@ -2575,7 +2642,10 @@
 
             <div>
               <h3 class="drawer-section-lbl">Verified Hardware Receipt (ddea0b7)</h3>
-              <div class="drawer-receipt-box">${esc(item.receipt)}</div>
+              <div class="drawer-receipt-box">
+                <div>${esc(item.receipt)}</div>
+                <div class="drawer-receipt-meta">Source: receipts/v2-frontier-swarm/LEDGER.md · commit ddea0b7</div>
+              </div>
             </div>
 
             <div>
