@@ -51,6 +51,8 @@ typedef enum {
   EC_P_ARCH_YOLOV12          = 9, // YOLOv12 (Area Attention + R-ELAN + DFL)
   EC_P_ARCH_DEPTH_ANYTHING_V2 = 10, // Depth Anything V2 (ViT + DPT)
   EC_P_ARCH_DEPTH_ANYTHING_V3 = 11, // Depth Anything V3 (ViT + DPT + confidence)
+  EC_P_ARCH_YOLOV11_POSE      = 12, // Ultralytics YOLOv11-Pose (17-keypoint human pose)
+  EC_P_ARCH_YOLOV11_OBB       = 13, // Ultralytics YOLOv11-OBB (oriented rotated boxes)
 } ec_p_arch_t;
 
 #define EC_P_POOL_MAX 64
@@ -390,11 +392,17 @@ typedef struct {
   int32_t track_id;     // >= 0 for video tracker object IDs, else -1
   float pred_iou;       // predicted mask/box IoU quality
   float stability;      // mask stability score
+  float angle_rad;      // oriented box rotation angle in radians (OBB models, 0 otherwise)
+  int32_t has_obb;      // 1 if oriented bounding box (center=(x1+x2)/2, (y1+y2)/2, w=x2-x1, h=y2-y1, angle_rad)
+  int32_t aux_idx;      // optional index into auxiliary per-detection data (e.g. pose keypoints before NMS)
 } ec_p_det_t;
 
 void  ec_p_cxcywh_to_xyxy(const float cxcywh[4], float xyxy[4], float img_w, float img_h);
 float ec_p_box_iou(const float a[4], const float b[4]);
 float ec_p_box_giou(const float a[4], const float b[4]);
+// Exact 2D Oriented Bounding Box IoU via Sutherland-Hodgman convex polygon clipping
+// a_xywha / b_xywha = { cx, cy, w, h, angle_rad }
+float ec_p_obb_iou(const float a_xywha[5], const float b_xywha[5]);
 
 // DFL integral decode: logits [N, 4 * reg_max] -> distances [N, 4] (left, top, right, bottom)
 int ec_p_dfl_decode(
@@ -404,6 +412,12 @@ int ec_p_dfl_decode(
 // Returns count of kept detections written to out_dets (sorted by descending score).
 int ec_p_nms(
     ec_p_ctx_t *ctx,
+    const ec_p_det_t *in_dets, int n_in,
+    float score_thresh, float iou_thresh, int class_agnostic, int max_keep,
+    ec_p_det_t *out_dets);
+
+// Oriented Bounding Box NMS using exact rotated polygon IoU (ec_p_obb_iou)
+int ec_p_nms_obb(
     const ec_p_det_t *in_dets, int n_in,
     float score_thresh, float iou_thresh, int class_agnostic, int max_keep,
     ec_p_det_t *out_dets);

@@ -178,6 +178,10 @@ static int v_resolve_or_synth_model_locked(
                                             { alias_arch = EC_P_ARCH_YOLOV11;          alias_file = "yolo11_f32.safetensors"; }
   else if (!strcmp(spec, "yolo12") || !strcmp(spec, "yolov12"))
                                             { alias_arch = EC_P_ARCH_YOLOV12;          alias_file = "yolo12_f32.safetensors"; }
+  else if (!strcmp(spec, "yolo11-pose") || !strcmp(spec, "yolov11-pose") || !strcmp(spec, "yolo11_pose"))
+                                            { alias_arch = EC_P_ARCH_YOLOV11_POSE;     alias_file = "yolo11_pose_f32.safetensors"; }
+  else if (!strcmp(spec, "yolo11-obb") || !strcmp(spec, "yolov11-obb") || !strcmp(spec, "yolo11_obb"))
+                                            { alias_arch = EC_P_ARCH_YOLOV11_OBB;      alias_file = "yolo11_obb_f32.safetensors"; }
   else if (!strcmp(spec, "depthv2") || !strcmp(spec, "depth-anything-v2"))
                                             { alias_arch = EC_P_ARCH_DEPTH_ANYTHING_V2; alias_file = "depthv2_f32.safetensors"; }
   else if (!strcmp(spec, "depthv3") || !strcmp(spec, "depth-anything-v3") || !strcmp(spec, "depth"))
@@ -368,6 +372,32 @@ static inline void ec_vision_http_shutdown(void) {
 }
 
 // Handle any /v1/vision/* request; returns HTTP status code and writes JSON into resp[resp_cap].
+static void v_parse_sam3_geom(const char *body, int img_size, ec_sam3_prompt_t *pr) {
+  double px = ec_json_get_num(body, "point_x", -1.0);
+  double py = ec_json_get_num(body, "point_y", -1.0);
+  if (isfinite(px) && isfinite(py) && px >= 0.0 && py >= 0.0) {
+    float nx = (px > 1.0) ? (float)(px / (double)img_size) : (float)px;
+    float ny = (py > 1.0) ? (float)(py / (double)img_size) : (float)py;
+    pr->points[0].x = v_clamp_unit(nx, 0.5f);
+    pr->points[0].y = v_clamp_unit(ny, 0.5f);
+    pr->points[0].label = (int)ec_json_get_num(body, "point_label", 1.0) ? 1 : 0;
+    pr->n_points = 1;
+  }
+  double bx1 = ec_json_get_num(body, "box_x1", -1.0);
+  double bx2 = ec_json_get_num(body, "box_x2", -1.0);
+  double by1 = ec_json_get_num(body, "box_y1", 0.0);
+  double by2 = ec_json_get_num(body, "box_y2", (double)img_size);
+  if (isfinite(bx1) && isfinite(bx2) && isfinite(by1) && isfinite(by2) && bx2 > bx1 && by2 > by1) {
+    float inv_s = (bx2 > 1.0 || by2 > 1.0) ? (1.0f / (float)img_size) : 1.0f;
+    pr->boxes[0].x1 = v_clamp_unit(bx1 * inv_s, 0.0f);
+    pr->boxes[0].y1 = v_clamp_unit(by1 * inv_s, 0.0f);
+    pr->boxes[0].x2 = v_clamp_unit(bx2 * inv_s, 1.0f);
+    pr->boxes[0].y2 = v_clamp_unit(by2 * inv_s, 1.0f);
+    pr->boxes[0].is_exemplar = ec_json_get_bool(body, "box_exemplar", 0);
+    pr->n_boxes = 1;
+  }
+}
+
 static inline int ec_vision_http_handle(
     const char *method, const char *path,
     const char *body, size_t body_len,
@@ -395,7 +425,8 @@ static inline int ec_vision_http_handle(
         "{\"ok\":true,\"engine\":\"eureka-native-perception-v2\","
         "\"backend\":\"%s\",\"cuda_available\":%s,\"vulkan_available\":%s,\"metal_available\":%s,"
         "\"architectures\":[\"SAM3\",\"SAM2.1\",\"RT-DETR\",\"RF-DETR\",\"D-FINE\","
-        "\"Grounding-DINO\",\"OWL-v2\",\"YOLOv11\",\"YOLOv12\",\"Depth-Anything-V2\",\"Depth-Anything-V3\"],"
+        "\"Grounding-DINO\",\"OWL-v2\",\"YOLOv11\",\"YOLOv12\",\"YOLOv11-Pose\",\"YOLOv11-OBB\","
+        "\"Depth-Anything-V2\",\"Depth-Anything-V3\"],"
         "\"active_track_sessions\":%d,\"max_track_sessions\":%d,"
         "\"routes\":[\"/v1/vision/health\",\"/v1/vision/segment\",\"/v1/vision/track\","
         "\"/v1/vision/detect\",\"/v1/vision/depth\"]}",
@@ -448,29 +479,7 @@ static inline int ec_vision_http_handle(
     pr.score_thresh = score_th;
     pr.presence_thresh = pres_th;
 
-    double px = ec_json_get_num(body, "point_x", -1.0);
-    double py = ec_json_get_num(body, "point_y", -1.0);
-    if (isfinite(px) && isfinite(py) && px >= 0.0 && py >= 0.0) {
-      float nx = (px > 1.0) ? (float)(px / (double)cfg->img_size) : (float)px;
-      float ny = (py > 1.0) ? (float)(py / (double)cfg->img_size) : (float)py;
-      pr.points[0].x = v_clamp_unit(nx, 0.5f);
-      pr.points[0].y = v_clamp_unit(ny, 0.5f);
-      pr.points[0].label = (int)ec_json_get_num(body, "point_label", 1.0) ? 1 : 0;
-      pr.n_points = 1;
-    }
-    double bx1 = ec_json_get_num(body, "box_x1", -1.0);
-    double bx2 = ec_json_get_num(body, "box_x2", -1.0);
-    double by1 = ec_json_get_num(body, "box_y1", 0.0);
-    double by2 = ec_json_get_num(body, "box_y2", (double)cfg->img_size);
-    if (isfinite(bx1) && isfinite(bx2) && isfinite(by1) && isfinite(by2) && bx2 > bx1 && by2 > by1) {
-      float inv_s = (bx2 > 1.0 || by2 > 1.0) ? (1.0f / (float)cfg->img_size) : 1.0f;
-      pr.boxes[0].x1 = v_clamp_unit(bx1 * inv_s, 0.0f);
-      pr.boxes[0].y1 = v_clamp_unit(by1 * inv_s, 0.0f);
-      pr.boxes[0].x2 = v_clamp_unit(bx2 * inv_s, 1.0f);
-      pr.boxes[0].y2 = v_clamp_unit(by2 * inv_s, 1.0f);
-      pr.boxes[0].is_exemplar = ec_json_get_bool(body, "box_exemplar", 0);
-      pr.n_boxes = 1;
-    }
+    v_parse_sam3_geom(body, cfg->img_size, &pr);
 
     ec_sam3_result_t res;
     memset(&res, 0, sizeof res);
@@ -595,6 +604,7 @@ static inline int ec_vision_http_handle(
       pr.text_prompt = text[0] ? text : NULL;
       pr.score_thresh = score_th;
       pr.presence_thresh = pres_th;
+      v_parse_sam3_geom(body, cfg->img_size, &pr);
       int tid = 0;
       ec_sam3_result_t res;
       memset(&res, 0, sizeof res);
@@ -637,6 +647,63 @@ static inline int ec_vision_http_handle(
       vjb_printf(&jb, "}");
       ec_sam3_result_free(&res);
       pthread_mutex_unlock(&g_vision_mu);
+      return 200;
+    }
+
+    if (!strcmp(action, "add_prompt")) {
+      ec_vision_session_t *s = v_find_session_locked(sid_in);
+      if (!s) {
+        pthread_mutex_unlock(&g_vision_mu);
+        v_err_json(resp, resp_cap, "track session not found");
+        return 404;
+      }
+      const ec_sam3_cfg_t *cfg = ec_sam3_get_cfg(s->model);
+      float *img = NULL; int ow = 0, oh = 0;
+      char err[256] = {0};
+      if (v_load_image_or_synth(img_spec, art_dir, body, cfg->img_size, cfg->img_size, &img, &ow, &oh, err) != 0) {
+        pthread_mutex_unlock(&g_vision_mu);
+        v_err_json(resp, resp_cap, err);
+        return 400;
+      }
+      ec_sam3_prompt_t pr;
+      memset(&pr, 0, sizeof pr);
+      pr.text_prompt = text[0] ? text : NULL;
+      pr.score_thresh = score_th;
+      pr.presence_thresh = pres_th;
+      v_parse_sam3_geom(body, cfg->img_size, &pr);
+      int tid = 0;
+      ec_sam3_result_t res;
+      memset(&res, 0, sizeof res);
+      int rc = ec_sam3_tracker_add_prompt(&s->tracker, img, cfg->img_size, cfg->img_size, &pr, &tid, &res);
+      free(img);
+      s->last_used_seq = g_vision_lru_seq++;
+      ec_vjb_t jb = { resp, resp_cap, 0 };
+      if (rc == 0) {
+        vjb_printf(&jb,
+            "{\"ok\":true,\"action\":\"add_prompt\",\"session_id\":%d,\"track_id\":%d,"
+            "\"frame_idx\":%d,\"mem_slots\":%d,\"n_dets\":%d,\"elapsed_ms\":%.3f,\"detections\":",
+            s->session_id, tid, s->tracker.frame_index,
+            v_tracker_mem_slots(&s->tracker, tid), res.n_dets, res.elapsed_ms);
+        v_write_sam3_dets_json(&jb, &res);
+        vjb_printf(&jb, "}");
+      } else {
+        v_err_json(resp, resp_cap, "sam3 tracker add_prompt failed");
+      }
+      ec_sam3_result_free(&res);
+      pthread_mutex_unlock(&g_vision_mu);
+      return (rc == 0) ? 200 : 500;
+    }
+
+    if (!strcmp(action, "remove")) {
+      ec_vision_session_t *s = v_find_session_locked(sid_in);
+      int tid_rm = (int)ec_json_get_num(body, "track_id", 0.0);
+      if (!s || ec_sam3_tracker_remove_track(&s->tracker, tid_rm) != 0) {
+        pthread_mutex_unlock(&g_vision_mu);
+        v_err_json(resp, resp_cap, "track session or track_id not found");
+        return 404;
+      }
+      pthread_mutex_unlock(&g_vision_mu);
+      snprintf(resp, resp_cap, "{\"ok\":true,\"action\":\"remove\",\"session_id\":%d,\"track_id\":%d}", sid_in, tid_rm);
       return 200;
     }
 
@@ -690,7 +757,7 @@ static inline int ec_vision_http_handle(
     }
 
     pthread_mutex_unlock(&g_vision_mu);
-    v_err_json(resp, resp_cap, "invalid track action (expected start|step|close|list)");
+    v_err_json(resp, resp_cap, "invalid track action (expected start|add_prompt|step|remove|close|list)");
     return 400;
   }
 
@@ -755,8 +822,19 @@ static inline int ec_vision_http_handle(
       for (int i = 0; i < res.n_dets; i++) {
         if (i > 0) vjb_printf(&jb, ",");
         const ec_p_det_t *d = &res.dets[i];
-        vjb_printf(&jb, "{\"box\":[%.2f,%.2f,%.2f,%.2f],\"score\":%.4f,\"class_id\":%d}",
+        vjb_printf(&jb, "{\"box\":[%.2f,%.2f,%.2f,%.2f],\"score\":%.4f,\"class_id\":%d",
             d->x1, d->y1, d->x2, d->y2, d->score, d->class_id);
+        if (d->has_obb) vjb_printf(&jb, ",\"angle_rad\":%.5f", d->angle_rad);
+        if (res.keypoints && res.num_kpts > 0) {
+          vjb_printf(&jb, ",\"keypoints\":[");
+          const float *kp = res.keypoints + (size_t)i * (size_t)res.num_kpts * 3u;
+          for (int k = 0; k < res.num_kpts; k++) {
+            if (k > 0) vjb_printf(&jb, ",");
+            vjb_printf(&jb, "[%.1f,%.1f,%.3f]", kp[k * 3 + 0], kp[k * 3 + 1], kp[k * 3 + 2]);
+          }
+          vjb_printf(&jb, "]");
+        }
+        vjb_printf(&jb, "}");
       }
       vjb_printf(&jb, "]}");
     } else {

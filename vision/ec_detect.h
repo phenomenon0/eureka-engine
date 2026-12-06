@@ -23,11 +23,14 @@ typedef struct {
   int         dec_layers;  // DETR family
   int         reg_max;     // DFL bins (YOLOv11/12, D-FINE)
   int         vocab_size;  // Grounding-DINO / OWL-v2
+  int         num_kpts;    // Pose keypoints per detection (17 for YOLOv11-Pose, 0 otherwise)
 } ec_detect_cfg_t;
 
 typedef struct {
   ec_p_det_t *dets;
   int         n_dets;
+  float      *keypoints;   // optional [n_dets * num_kpts * 3] interleaved (x, y, visibility)
+  int         num_kpts;    // > 0 for Pose models (e.g. 17 COCO keypoints), 0 otherwise
   int         out_H, out_W;
   double      elapsed_ms;
 } ec_detect_result_t;

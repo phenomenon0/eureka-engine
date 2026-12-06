@@ -400,12 +400,12 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
     CHECK(fabsf(iou - (100.0f / 700.0f)) < 1e-5f && giou < iou, "box IoU=%.4f GIoU=%.4f", iou, giou);
 
     ec_p_det_t in_d[6] = {
-      {10, 10, 40, 40, 0.95f, 0, -1, 0, 0},
-      {12, 11, 41, 39, 0.85f, 0, -1, 0, 0}, // overlaps #0 same class -> suppressed
-      {12, 11, 41, 39, 0.80f, 1, -1, 0, 0}, // overlaps #0 diff class -> kept!
-      {50, 50, 80, 80, 0.70f, 0, -1, 0, 0},
-      {52, 52, 79, 78, 0.60f, 0, -1, 0, 0}, // overlaps #3 same class -> suppressed
-      {0,  0,  10, 10, 0.10f, 0, -1, 0, 0}, // below score_thresh -> dropped
+      {10, 10, 40, 40, 0.95f, 0, -1, 0, 0, 0.0f, 0, 0},
+      {12, 11, 41, 39, 0.85f, 0, -1, 0, 0, 0.0f, 0, 0}, // overlaps #0 same class -> suppressed
+      {12, 11, 41, 39, 0.80f, 1, -1, 0, 0, 0.0f, 0, 0}, // overlaps #0 diff class -> kept!
+      {50, 50, 80, 80, 0.70f, 0, -1, 0, 0, 0.0f, 0, 0},
+      {52, 52, 79, 78, 0.60f, 0, -1, 0, 0, 0.0f, 0, 0}, // overlaps #3 same class -> suppressed
+      {0,  0,  10, 10, 0.10f, 0, -1, 0, 0, 0.0f, 0, 0}, // below score_thresh -> dropped
     };
     ec_p_det_t out_c[6], out_g[6];
     int kc = ec_p_nms(cpu, in_d, 6, 0.25f, 0.50f, 0, 6, out_c);
@@ -416,6 +416,30 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
       for (int i = 0; i < kc && eq; i++)
         if (out_c[i].class_id != out_g[i].class_id || fabsf(out_c[i].score - out_g[i].score) > 1e-6f) eq = 0;
       CHECK(eq, "%s NMS exact match vs CPU (kept=%d)", gname, kg);
+    }
+
+    // Exact 2D Oriented Bounding Box (OBB) Polygon IoU & Rotated NMS
+    {
+      float ob_a[5] = { 20.0f, 20.0f, 20.0f, 20.0f, 0.0f };
+      float ob_b[5] = { 20.0f, 20.0f, 20.0f, 20.0f, 0.7853981634f }; // 45 deg -> exact IoU = 1/sqrt(2)
+      float ob_c[5] = { 30.0f, 30.0f, 20.0f, 20.0f, 0.0f };
+      float ob_r[5] = { 20.0f, 20.0f, 30.0f, 10.0f, 0.7f };
+      float iou_same = ec_p_obb_iou(ob_r, ob_r);
+      float iou_45   = ec_p_obb_iou(ob_a, ob_b);
+      float iou_aa   = ec_p_obb_iou(ob_a, ob_c);
+      float exp_45   = 1.0f / sqrtf(2.0f);
+      CHECK(fabsf(iou_same - 1.0f) < 1e-5f && fabsf(iou_45 - exp_45) < 1e-5f && fabsf(iou_aa - iou) < 1e-5f,
+            "exact OBB polygon IoU: self=%.5f rot45=%.5f(exp=%.5f) aa=%.5f", iou_same, iou_45, exp_45, iou_aa);
+
+      ec_p_det_t obb_in[3] = {
+        {10, 15, 50, 25, 0.95f, 0, -1, 0, 0, 0.0f,          1, 0}, // horizontal 40x10 at (30,20)
+        {10, 15, 50, 25, 0.85f, 0, -1, 0, 0, 0.02f,         1, 1}, // nearly identical -> suppressed
+        {10, 15, 50, 25, 0.80f, 0, -1, 0, 0, 1.5707963268f, 1, 2}, // 90 deg cross (IoU=100/700=0.143) -> KEPT!
+      };
+      ec_p_det_t obb_out[3];
+      int ko = ec_p_nms_obb(obb_in, 3, 0.25f, 0.45f, 0, 3, obb_out);
+      CHECK(ko == 2 && obb_out[0].aux_idx == 0 && obb_out[1].aux_idx == 2,
+            "rotated OBB NMS kept=%d (perpendicular box preserved, co-aligned suppressed)", ko);
     }
 
     // RLE round-trip + Polygon + PNG export
@@ -607,6 +631,88 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
     for (int f = 0; f < 4; f++) free(frames[f]);
   }
 
+  // Suite 3B: SAM 3 Multi-Object Simultaneous Tracking (2 IDs + Partial Single-Object Occlusion + Reappearance + Remove)
+  {
+    float *mf[5];
+    for (int f = 0; f < 5; f++) mf[f] = (float *)xcalloc(3u * 64u * 64u, sizeof(float));
+    // Helper lambda-free inline draw of two distinct red balls: Left (16,32) and Right (48,32)
+    for (int f = 0; f < 5; f++) {
+      int has_L = (f != 2); // Object 1 occluded ONLY on frame 2 while Object 2 stays visible!
+      int has_R = 1;
+      size_t hw = 64u * 64u;
+      for (int y = 0; y < 64; y++) {
+        for (int x = 0; x < 64; x++) {
+          size_t p = (size_t)y * 64u + (size_t)x;
+          float r = 0.0f, g = 0.0f, b = 0.0f;
+          if (has_L) {
+            float dx = (float)x - (16.0f + (float)f * 1.0f), dy = (float)y - 32.0f;
+            if (dx * dx + dy * dy <= 100.0f) { r = 2.4f; g = -0.6f; b = -0.6f; }
+          }
+          if (has_R) {
+            float dx = (float)x - (48.0f - (float)f * 1.0f), dy = (float)y - 32.0f;
+            if (dx * dx + dy * dy <= 100.0f) { r = 2.4f; g = -0.6f; b = -0.6f; }
+          }
+          mf[f][0 * hw + p] = r; mf[f][1 * hw + p] = g; mf[f][2 * hw + p] = b;
+        }
+      }
+    }
+
+    ec_sam3_prompt_t pL = {0}, pR = {0};
+    pL.text_prompt = "red ball"; pL.score_thresh = 0.25f; pL.presence_thresh = 0.45f;
+    pL.n_boxes = 1; pL.boxes[0] = (ec_sam3_box_t){ 0.05f, 0.25f, 0.45f, 0.75f, 1 };
+    pR.text_prompt = "red ball"; pR.score_thresh = 0.25f; pR.presence_thresh = 0.45f;
+    pR.n_boxes = 1; pR.boxes[0] = (ec_sam3_box_t){ 0.55f, 0.25f, 0.95f, 0.75f, 1 };
+
+    ec_sam3_tracker_t mt_c = {0}, mt_g = {0};
+    int ok_mc = (m_cpu && ec_sam3_tracker_init(&mt_c, m_cpu, 0.35f) == 0);
+    int ok_mg = (m_gpu && ec_sam3_tracker_init(&mt_g, m_gpu, 0.35f) == 0);
+    if (ok_mc) {
+      int id1 = 0, id2 = 0;
+      ec_sam3_result_t a1 = {0}, a2 = {0}, s1 = {0}, s2 = {0}, s3 = {0}, s4 = {0};
+      ec_sam3_tracker_add_prompt(&mt_c, mf[0], 64, 64, &pL, &id1, &a1);
+      ec_sam3_tracker_add_prompt(&mt_c, mf[0], 64, 64, &pR, &id2, &a2);
+      ec_sam3_tracker_step(&mt_c, mf[1], 64, 64, &s1); // both visible
+      ec_sam3_tracker_step(&mt_c, mf[2], 64, 64, &s2); // Left occluded, Right visible!
+      int mem1_occ = mt_c.slots[0].n_mem, mem2_occ = mt_c.slots[1].n_mem;
+      ec_sam3_tracker_step(&mt_c, mf[3], 64, 64, &s3); // both visible again!
+      int mem1_rec = mt_c.slots[0].n_mem, mem2_rec = mt_c.slots[1].n_mem;
+      int rm_ok = (ec_sam3_tracker_remove_track(&mt_c, id1) == 0);
+      ec_sam3_tracker_step(&mt_c, mf[4], 64, 64, &s4); // only id2 remains
+
+      int f1_both = (s1.n_dets == 2 && s1.dets[0].track_id != s1.dets[1].track_id);
+      int f2_part = (s2.n_dets == 1 && s2.dets[0].track_id == id2 && mem1_occ == 2 && mem2_occ == 3);
+      int f3_rec  = (s3.n_dets == 2 && s3.dets[0].track_id != s3.dets[1].track_id &&
+                     mem1_rec == 3 && mem2_rec == 4);
+      int f4_rem  = (rm_ok && s4.n_dets == 1 && s4.dets[0].track_id == id2);
+      CHECK(id1 == 1 && id2 == 2 && f1_both && f2_part && f3_rec && f4_rem,
+            "SAM 3 multi-object tracker: IDs=%d,%d both=%d partial_occ=%d reacquire=%d remove=%d",
+            id1, id2, f1_both, f2_part, f3_rec, f4_rem);
+
+      if (ok_mg) {
+        int g1 = 0, g2 = 0;
+        ec_sam3_result_t ga1 = {0}, ga2 = {0}, gs1 = {0}, gs2 = {0}, gs3 = {0};
+        ec_sam3_tracker_add_prompt(&mt_g, mf[0], 64, 64, &pL, &g1, &ga1);
+        ec_sam3_tracker_add_prompt(&mt_g, mf[0], 64, 64, &pR, &g2, &ga2);
+        ec_sam3_tracker_step(&mt_g, mf[1], 64, 64, &gs1);
+        ec_sam3_tracker_step(&mt_g, mf[2], 64, 64, &gs2);
+        ec_sam3_tracker_step(&mt_g, mf[3], 64, 64, &gs3);
+        float m_err = (s3.n_dets == 2 && gs3.n_dets == 2)
+                          ? max_abs_diff(s3.mask_logits[0], gs3.mask_logits[0],
+                                         (size_t)s3.mask_H * (size_t)s3.mask_W)
+                          : 1.0f;
+        CHECK(g1 == 1 && g2 == 2 && gs1.n_dets == 2 && gs2.n_dets == 1 && gs3.n_dets == 2 && m_err <= 1e-5f,
+              "SAM 3 multi-object tracker CPU vs %s parity (frame 3 mask_err=%.2e <= 1e-5)", gname, m_err);
+        ec_sam3_result_free(&ga1); ec_sam3_result_free(&ga2);
+        ec_sam3_result_free(&gs1); ec_sam3_result_free(&gs2); ec_sam3_result_free(&gs3);
+      }
+      ec_sam3_result_free(&a1); ec_sam3_result_free(&a2);
+      ec_sam3_result_free(&s1); ec_sam3_result_free(&s2); ec_sam3_result_free(&s3); ec_sam3_result_free(&s4);
+    }
+    ec_sam3_tracker_free(&mt_g);
+    ec_sam3_tracker_free(&mt_c);
+    for (int f = 0; f < 5; f++) free(mf[f]);
+  }
+
   free(scene);
   ec_sam3_free(m_cpu);
   ec_sam3_free(m_gpu);
@@ -617,16 +723,17 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
 // ---------------------------------------------------------------------------
 
 static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_dir) {
-  printf("\n=== Suite 4: Unified Detection & Depth Paradigms (All 9 Architectures) ===\n");
+  printf("\n=== Suite 4: Unified Detection, Pose, OBB & Depth Paradigms (All 11 Detector/Depth Architectures) ===\n");
   float *scene = (float *)xmalloc(3u * 64u * 64u * sizeof(float));
   make_scene(scene, 64, 64, 1, 32.0f, 32.0f, 14.0f);
 
-  ec_p_arch_t det_arches[7] = {
+  ec_p_arch_t det_arches[9] = {
     EC_P_ARCH_RTDETR, EC_P_ARCH_RFDETR, EC_P_ARCH_DFINE,
     EC_P_ARCH_GROUNDING_DINO, EC_P_ARCH_OWLV2,
-    EC_P_ARCH_YOLOV11, EC_P_ARCH_YOLOV12
+    EC_P_ARCH_YOLOV11, EC_P_ARCH_YOLOV12,
+    EC_P_ARCH_YOLOV11_POSE, EC_P_ARCH_YOLOV11_OBB
   };
-  for (int i = 0; i < 7; i++) {
+  for (int i = 0; i < 9; i++) {
     ec_p_arch_t a = det_arches[i];
     char path[512], err[256] = {0};
     snprintf(path, sizeof path, "%s/det_%d.safetensors", tmp_dir, (int)a);
@@ -640,8 +747,16 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
     ec_detect_model_t *mc = NULL, *mg = NULL;
     CHECK(ec_detect_load(cpu, path, &mc, err, sizeof err) == 0, "load %s CPU", ec_p_arch_name(a));
     ec_detect_result_t rc = {0};
-    CHECK(ec_detect_run(mc, scene, 64, 64, "red ball . dog . car", 0.15f, 0.45f, 16, &rc) == 0 && rc.n_dets >= 1,
-          "run %s CPU (dets=%d, top_score=%.4f)", ec_p_arch_name(a), rc.n_dets, rc.n_dets > 0 ? rc.dets[0].score : 0.0f);
+    int run_ok = (ec_detect_run(mc, scene, 64, 64, "red ball . dog . car", 0.15f, 0.45f, 16, &rc) == 0 && rc.n_dets >= 1);
+    if (a == EC_P_ARCH_YOLOV11_POSE) {
+      run_ok = run_ok && (rc.num_kpts == 17 && rc.keypoints != NULL &&
+                          isfinite(rc.keypoints[0]) && rc.keypoints[2] >= 0.0f && rc.keypoints[2] <= 1.0f);
+    } else if (a == EC_P_ARCH_YOLOV11_OBB) {
+      run_ok = run_ok && (rc.dets[0].has_obb == 1 && isfinite(rc.dets[0].angle_rad));
+    }
+    CHECK(run_ok, "run %s CPU (dets=%d, top_score=%.4f, kpts=%d, obb=%d)",
+          ec_p_arch_name(a), rc.n_dets, rc.n_dets > 0 ? rc.dets[0].score : 0.0f,
+          rc.num_kpts, rc.n_dets > 0 ? rc.dets[0].has_obb : 0);
 
     if (gpu) {
       const char *gname = ec_p_dev_name(gpu->dev);
@@ -653,8 +768,14 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
       for (int k = 0; k < rc.n_dets && cnt_ok; k++) {
         float ds = fabsf(rc.dets[k].score - rg.dets[k].score);
         float dx = fabsf(rc.dets[k].x1 - rg.dets[k].x1) + fabsf(rc.dets[k].y2 - rg.dets[k].y2);
+        float da = fabsf(rc.dets[k].angle_rad - rg.dets[k].angle_rad);
         if (ds > derr) derr = ds;
         if (dx > derr) derr = dx;
+        if (da > derr) derr = da;
+      }
+      if (a == EC_P_ARCH_YOLOV11_POSE && cnt_ok && rc.keypoints && rg.keypoints) {
+        float kerr = max_abs_diff(rc.keypoints, rg.keypoints, (size_t)rc.n_dets * (size_t)rc.num_kpts * 3u);
+        if (kerr > derr) derr = kerr;
       }
       CHECK(cnt_ok && derr <= 1e-4f, "%s CPU vs %s parity: dets=%d/%d max_err=%.2e",
             ec_p_arch_name(a), gname, rg.n_dets, rc.n_dets, derr);
@@ -962,11 +1083,25 @@ static void test_vision_http_router(const char *tmp_dir) {
   CHECK(st == 200 && sid > 0 && strstr(resp, "\"track_id\":1"),
         "HTTP POST /v1/vision/track start sid=%d status=%d", sid, st);
 
+  char tr_add[256];
+  snprintf(tr_add, sizeof tr_add,
+           "{\"action\":\"add_prompt\",\"session_id\":%d,\"image\":\"synthetic\",\"prompt\":\"red ball\","
+           "\"box_x1\":0.55,\"box_y1\":0.25,\"box_x2\":0.95,\"box_y2\":0.75}", sid);
+  st = ec_vision_http_handle("POST", "/v1/vision/track", tr_add, strlen(tr_add), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"track_id\":2"),
+        "HTTP POST /v1/vision/track add_prompt multi-object status=%d", st);
+
   char tr_step[256];
   snprintf(tr_step, sizeof tr_step, "{\"action\":\"step\",\"session_id\":%d,\"image\":\"synthetic\"}", sid);
   st = ec_vision_http_handle("POST", "/v1/vision/track", tr_step, strlen(tr_step), tmp_dir, NULL, resp, 65536u);
   CHECK(st == 200 && strstr(resp, "\"mem_slots\":2"),
         "HTTP POST /v1/vision/track step status=%d", st);
+
+  char tr_rm[128];
+  snprintf(tr_rm, sizeof tr_rm, "{\"action\":\"remove\",\"session_id\":%d,\"track_id\":2}", sid);
+  st = ec_vision_http_handle("POST", "/v1/vision/track", tr_rm, strlen(tr_rm), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"action\":\"remove\""),
+        "HTTP POST /v1/vision/track remove track_id=2 status=%d", st);
 
   char tr_cl[128];
   snprintf(tr_cl, sizeof tr_cl, "{\"action\":\"close\",\"session_id\":%d}", sid);
@@ -978,6 +1113,16 @@ static void test_vision_http_router(const char *tmp_dir) {
   st = ec_vision_http_handle("POST", "/v1/vision/detect", det_q, strlen(det_q), tmp_dir, NULL, resp, 65536u);
   CHECK(st == 200 && strstr(resp, "\"arch\":\"YOLOv11\""),
         "HTTP POST /v1/vision/detect yolo11 status=%d", st);
+
+  const char *pose_q = "{\"model\":\"yolo11-pose\",\"image\":\"synthetic\",\"score_thresh\":0.15}";
+  st = ec_vision_http_handle("POST", "/v1/vision/detect", pose_q, strlen(pose_q), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"arch\":\"YOLOv11-Pose\"") && strstr(resp, "\"keypoints\":["),
+        "HTTP POST /v1/vision/detect yolo11-pose (17-kpt) status=%d", st);
+
+  const char *obb_q = "{\"model\":\"yolo11-obb\",\"image\":\"synthetic\",\"score_thresh\":0.15}";
+  st = ec_vision_http_handle("POST", "/v1/vision/detect", obb_q, strlen(obb_q), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"arch\":\"YOLOv11-OBB\"") && strstr(resp, "\"angle_rad\":"),
+        "HTTP POST /v1/vision/detect yolo11-obb (rotated) status=%d", st);
 
   const char *dep_q = "{\"model\":\"depthv3\",\"image\":\"synthetic\"}";
   st = ec_vision_http_handle("POST", "/v1/vision/depth", dep_q, strlen(dep_q), tmp_dir, NULL, resp, 65536u);
@@ -1046,6 +1191,26 @@ static void test_vision_http_router(const char *tmp_dir) {
     int st_p6  = ec_vision_http_handle("POST", "/v1/vision/depth", q_p6, strlen(q_p6), tmp_dir, NULL, resp, 65536u);
     CHECK(st_png == 200 && st_ppm == 200 && st_p6 == 200,
           "HTTP real-image segment(PNG=%d) detect(P3=%d) depth(P6=%d)", st_png, st_ppm, st_p6);
+
+    // Regression test (#98): binary P6 with maxv < 255 must clamp raw bytes > maxv to 255 (no mod-256 wrap!)
+    char clamp_p[512];
+    snprintf(clamp_p, sizeof clamp_p, "%s/p6_clamp_maxv15.ppm", tmp_dir);
+    FILE *fc = fopen(clamp_p, "wb");
+    if (fc) {
+      fprintf(fc, "P6\n2 1\n15\n");
+      uint8_t raw6[6] = { 200, 16, 15, 0, 7, 255 }; // bytes > 15 must clamp to 15 -> 255 -> 1.0f!
+      fwrite(raw6, 1, 6, fc);
+      fclose(fc);
+    }
+    float *im_cl = NULL;
+    const float z_mean[3] = { 0.0f, 0.0f, 0.0f }, o_std[3] = { 1.0f, 1.0f, 1.0f };
+    int l_cl = (ec_p_load_image_chw(clamp_p, 1, 2, z_mean, o_std, &im_cl, &ow, &oh) == 0);
+    int cl_ok = (l_cl && ow == 2 && oh == 1 &&
+                 fabsf(im_cl[0] - 1.0f) < 1e-5f && fabsf(im_cl[2] - 1.0f) < 1e-5f &&
+                 fabsf(im_cl[4] - 1.0f) < 1e-5f && fabsf(im_cl[1] - 0.0f) < 1e-5f &&
+                 fabsf(im_cl[5] - 1.0f) < 1e-5f);
+    CHECK(cl_ok, "binary P6 maxv<255 non-conforming byte clamp regression (#98)");
+    free(im_cl);
   }
 
   // Security: path traversal & bad model suffix & non-existent session must return 400/404 cleanly

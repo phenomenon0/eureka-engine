@@ -48,6 +48,12 @@ typedef enum {
   PVK_PIPE_ROPE_QKV,
   PVK_PIPE_FA2,
   PVK_PIPE_DEFORM_DFL,
+  PVK_PIPE_CAST_X_F16,
+  PVK_PIPE_CAST_X_BF16,
+  PVK_PIPE_QUANT_X_I8,
+  PVK_PIPE_COOP_GEMM_F16,
+  PVK_PIPE_COOP_GEMM_BF16,
+  PVK_PIPE_COOP_GEMM_I8,
   PVK_PIPE_COUNT
 } pvk_pipe_id_t;
 
@@ -60,10 +66,11 @@ typedef struct {
   float    f0, f1, f2, f3;
 } pvk_pc_t;
 
-#define PVK_MAX_ALLOCS    2048
-#define PVK_RING_SIZE     2048
-#define PVK_GRAPH_DS_MAX   512
-#define PVK_STAGE_BYTES  (16u * 1024u * 1024u)
+#define PVK_MAX_ALLOCS     2048
+#define PVK_RING_SIZE      2048
+#define PVK_GRAPH_DS_MAX   1024
+#define PVK_STAGE_BYTES   (16u * 1024u * 1024u)
+#define PVK_COOP_SCRATCH  (8u  * 1024u * 1024u)
 
 typedef struct {
   uintptr_t      vaddr;
@@ -90,6 +97,9 @@ typedef struct ec_p_vk_state {
   PFN_vkGetPhysicalDeviceProperties     p_GetPhysicalDeviceProperties;
   PFN_vkGetPhysicalDeviceMemoryProperties p_GetPhysicalDeviceMemoryProperties;
   PFN_vkGetPhysicalDeviceQueueFamilyProperties p_GetPhysicalDeviceQueueFamilyProperties;
+  PFN_vkEnumerateDeviceExtensionProperties p_EnumerateDeviceExtensionProperties;
+  PFN_vkGetPhysicalDeviceProperties2    p_GetPhysicalDeviceProperties2;
+  PFN_vkGetPhysicalDeviceFeatures2      p_GetPhysicalDeviceFeatures2;
   PFN_vkCreateDevice                    p_CreateDevice;
   PFN_vkDestroyDevice                   p_DestroyDevice;
   PFN_vkGetDeviceProcAddr               p_GetDeviceProcAddr;
@@ -172,6 +182,15 @@ typedef struct ec_p_vk_state {
   uintptr_t                        next_vaddr;
 
   pvk_graph_t                     *capturing_graph;
+
+  // Vulkan 1.3 + VK_KHR_cooperative_matrix runtime state
+  int                              has_vk13;
+  int                              has_sub_ctrl;
+  int                              has_coop_f16;
+  int                              has_coop_bf16;
+  int                              has_coop_i8;
+  void                            *coop_scratch;
+  size_t                           coop_scratch_bytes;
 } ec_p_vk_state_t;
 
 #define LOAD_INST(vk, fn) do { \
@@ -380,7 +399,30 @@ static int pvk_load_instance_fns(ec_p_vk_state_t *vk) {
   LOAD_INST(vk, GetPhysicalDeviceQueueFamilyProperties);
   LOAD_INST(vk, CreateDevice);
   LOAD_INST(vk, GetDeviceProcAddr);
+  // Optional Vulkan 1.1+ / 1.3 probing functions (NULL-checked before use)
+  vk->p_EnumerateDeviceExtensionProperties =
+      (PFN_vkEnumerateDeviceExtensionProperties)vk->p_GetInstanceProcAddr(vk->inst, "vkEnumerateDeviceExtensionProperties");
+  vk->p_GetPhysicalDeviceProperties2 =
+      (PFN_vkGetPhysicalDeviceProperties2)vk->p_GetInstanceProcAddr(vk->inst, "vkGetPhysicalDeviceProperties2");
+  vk->p_GetPhysicalDeviceFeatures2 =
+      (PFN_vkGetPhysicalDeviceFeatures2)vk->p_GetInstanceProcAddr(vk->inst, "vkGetPhysicalDeviceFeatures2");
   return 0;
+}
+
+static int pvk_dev_has_ext(const ec_p_vk_state_t *vk, VkPhysicalDevice phys, const char *name) {
+  if (!vk->p_EnumerateDeviceExtensionProperties) return 0;
+  uint32_t cnt = 0;
+  if (vk->p_EnumerateDeviceExtensionProperties(phys, NULL, &cnt, NULL) != VK_SUCCESS || cnt == 0) return 0;
+  VkExtensionProperties *ex = (VkExtensionProperties *)calloc(cnt, sizeof *ex);
+  if (!ex) return 0;
+  int found = 0;
+  if (vk->p_EnumerateDeviceExtensionProperties(phys, NULL, &cnt, ex) == VK_SUCCESS) {
+    for (uint32_t i = 0; i < cnt; i++) {
+      if (strcmp(ex[i].extensionName, name) == 0) { found = 1; break; }
+    }
+  }
+  free(ex);
+  return found;
 }
 
 static int pvk_load_device_fns(ec_p_vk_state_t *vk) {
@@ -487,6 +529,12 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
     ec_p_vk_spv_op_rope_qkv,
     ec_p_vk_spv_op_fa2,
     ec_p_vk_spv_op_deform_dfl,
+    ec_p_vk_spv_op_cast_x_f16,
+    ec_p_vk_spv_op_cast_x_bf16,
+    ec_p_vk_spv_op_quant_x_i8,
+    ec_p_vk_spv_op_coop_gemm_f16,
+    ec_p_vk_spv_op_coop_gemm_bf16,
+    ec_p_vk_spv_op_coop_gemm_i8,
   };
   const size_t spv_bytes[PVK_PIPE_COUNT] = {
     sizeof(ec_p_vk_spv_op_linear_64),
@@ -500,14 +548,37 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
     sizeof(ec_p_vk_spv_op_rope_qkv),
     sizeof(ec_p_vk_spv_op_fa2),
     sizeof(ec_p_vk_spv_op_deform_dfl),
+    sizeof(ec_p_vk_spv_op_cast_x_f16),
+    sizeof(ec_p_vk_spv_op_cast_x_bf16),
+    sizeof(ec_p_vk_spv_op_quant_x_i8),
+    sizeof(ec_p_vk_spv_op_coop_gemm_f16),
+    sizeof(ec_p_vk_spv_op_coop_gemm_bf16),
+    sizeof(ec_p_vk_spv_op_coop_gemm_i8),
   };
 
   for (int i = 0; i < PVK_PIPE_COUNT; i++) {
+    int is_coop = (i >= PVK_PIPE_COOP_GEMM_F16);
+    if (i == PVK_PIPE_COOP_GEMM_F16  && !vk->has_coop_f16)  continue;
+    if (i == PVK_PIPE_COOP_GEMM_BF16 && !vk->has_coop_bf16) continue;
+    if (i == PVK_PIPE_COOP_GEMM_I8   && !vk->has_coop_i8)   continue;
+
     VkShaderModuleCreateInfo smci = {0};
     smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
     smci.codeSize = spv_bytes[i];
     smci.pCode = spv_code[i];
-    if (vk->p_CreateShaderModule(vk->dev, &smci, NULL, &vk->shaders[i]) != VK_SUCCESS) return -1;
+    if (vk->p_CreateShaderModule(vk->dev, &smci, NULL, &vk->shaders[i]) != VK_SUCCESS) {
+      if (is_coop) {
+        if (i == PVK_PIPE_COOP_GEMM_F16)  vk->has_coop_f16 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_BF16) vk->has_coop_bf16 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_I8)   vk->has_coop_i8 = 0;
+        continue;
+      }
+      return -1;
+    }
+
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub_req = {0};
+    sub_req.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+    sub_req.requiredSubgroupSize = 32u;
 
     VkComputePipelineCreateInfo cpci = {0};
     cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
@@ -515,8 +586,20 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
     cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cpci.stage.module = vk->shaders[i];
     cpci.stage.pName = "main";
+    if (is_coop && vk->has_sub_ctrl) {
+      cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+      cpci.stage.pNext = &sub_req;
+    }
     cpci.layout = vk->pipe_layout;
     if (vk->p_CreateComputePipelines(vk->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &vk->pipes[i]) != VK_SUCCESS) {
+      if (is_coop) {
+        vk->p_DestroyShaderModule(vk->dev, vk->shaders[i], NULL);
+        vk->shaders[i] = VK_NULL_HANDLE;
+        if (i == PVK_PIPE_COOP_GEMM_F16)  vk->has_coop_f16 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_BF16) vk->has_coop_bf16 = 0;
+        if (i == PVK_PIPE_COOP_GEMM_I8)   vk->has_coop_i8 = 0;
+        continue;
+      }
       return -1;
     }
   }
@@ -540,10 +623,18 @@ int ec_p_vk_init_ctx(ec_p_ctx_t *ctx) {
   vk->p_CreateInstance = (PFN_vkCreateInstance)vk->p_GetInstanceProcAddr(VK_NULL_HANDLE, "vkCreateInstance");
   if (!vk->p_CreateInstance) goto fail;
 
+  uint32_t inst_ver = VK_API_VERSION_1_2;
+  PFN_vkEnumerateInstanceVersion p_enum_ver =
+      (PFN_vkEnumerateInstanceVersion)vk->p_GetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion");
+  if (p_enum_ver) {
+    uint32_t v = 0;
+    if (p_enum_ver(&v) == VK_SUCCESS && v >= VK_API_VERSION_1_3) inst_ver = VK_API_VERSION_1_3;
+  }
+
   VkApplicationInfo app = {0};
   app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
   app.pApplicationName = "eureka-perception";
-  app.apiVersion = VK_API_VERSION_1_2;
+  app.apiVersion = inst_ver;
   VkInstanceCreateInfo ici = {0};
   ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
   ici.pApplicationInfo = &app;
@@ -586,7 +677,114 @@ int ec_p_vk_init_ctx(ec_p_ctx_t *ctx) {
   }
   if (vk->phys == VK_NULL_HANDLE) goto fail;
   vk->p_GetPhysicalDeviceMemoryProperties(vk->phys, &vk->mem_props);
-  snprintf(vk->gpu_name, sizeof vk->gpu_name, "%s", vk->props.deviceName);
+
+  // Runtime-probe Vulkan 1.3 + VK_KHR_cooperative_matrix (F16/BF16/I8 TensorCores)
+  vk->has_vk13 = (inst_ver >= VK_API_VERSION_1_3 && vk->props.apiVersion >= VK_API_VERSION_1_3 &&
+                  vk->p_GetPhysicalDeviceProperties2 && vk->p_GetPhysicalDeviceFeatures2) ? 1 : 0;
+  const char *no_cm = getenv("EC_VULKAN_NO_COOPMAT");
+  int allow_cm = !(no_cm && no_cm[0] == '1') && vk->has_vk13;
+
+  uint32_t sub_size = 0;
+  int ext_coop = 0, ext_bf16 = 0;
+  VkPhysicalDeviceVulkan11Features f11 = {0};
+  VkPhysicalDeviceVulkan12Features f12 = {0};
+  VkPhysicalDeviceVulkan13Features f13 = {0};
+  f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+  f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  f12.pNext = &f11;
+  f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+  f13.pNext = &f12;
+  void *feat_chain = vk->has_vk13 ? (void *)&f13 : NULL;
+
+#ifdef VK_KHR_cooperative_matrix
+  VkPhysicalDeviceCooperativeMatrixFeaturesKHR f_cm = {0};
+  f_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+  if (allow_cm && pvk_dev_has_ext(vk, vk->phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) {
+    ext_coop = 1;
+    f_cm.pNext = feat_chain;
+    feat_chain = &f_cm;
+  }
+#endif
+#ifdef VK_KHR_shader_bfloat16
+  VkPhysicalDeviceShaderBfloat16FeaturesKHR f_bf16 = {0};
+  f_bf16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+  if (ext_coop && pvk_dev_has_ext(vk, vk->phys, VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME)) {
+    ext_bf16 = 1;
+    f_bf16.pNext = feat_chain;
+    feat_chain = &f_bf16;
+  }
+#endif
+
+  if (vk->has_vk13) {
+    VkPhysicalDeviceSubgroupSizeControlProperties sub_ctrl_props = {0};
+    sub_ctrl_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+    VkPhysicalDeviceSubgroupProperties sub_props = {0};
+    sub_props.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+    sub_props.pNext = &sub_ctrl_props;
+    VkPhysicalDeviceProperties2 props2 = {0};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &sub_props;
+    vk->p_GetPhysicalDeviceProperties2(vk->phys, &props2);
+    sub_size = sub_props.subgroupSize;
+
+    VkPhysicalDeviceFeatures2 f2 = {0};
+    f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    f2.pNext = feat_chain;
+    vk->p_GetPhysicalDeviceFeatures2(vk->phys, &f2);
+    vk->has_sub_ctrl = (f13.subgroupSizeControl &&
+                        (sub_ctrl_props.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                        sub_ctrl_props.minSubgroupSize <= 32u && sub_ctrl_props.maxSubgroupSize >= 32u) ? 1 : 0;
+  }
+
+  int can_wave32 = (vk->has_sub_ctrl || sub_size == 32u);
+  int base_coop_ok = (ext_coop && can_wave32 &&
+                      f11.storageBuffer16BitAccess && f12.storageBuffer8BitAccess &&
+                      f12.shaderFloat16 && f12.shaderInt8 &&
+                      vk->props.limits.maxComputeSharedMemorySize >= 16384u);
+
+#ifdef VK_KHR_cooperative_matrix
+  if (base_coop_ok && f_cm.cooperativeMatrix) {
+    PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR fn_cm =
+        (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+            vk->p_GetInstanceProcAddr(vk->inst, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+    if (fn_cm) {
+      uint32_t cnt = 0;
+      fn_cm(vk->phys, &cnt, NULL);
+      if (cnt > 0 && cnt < 256) {
+        VkCooperativeMatrixPropertiesKHR *cmps = (VkCooperativeMatrixPropertiesKHR *)calloc(cnt, sizeof *cmps);
+        if (cmps) {
+          for (uint32_t k = 0; k < cnt; k++) cmps[k].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+          fn_cm(vk->phys, &cnt, cmps);
+          for (uint32_t k = 0; k < cnt; k++) {
+            if (cmps[k].scope != VK_SCOPE_SUBGROUP_KHR || cmps[k].saturatingAccumulation) continue;
+            if (cmps[k].MSize == 16 && cmps[k].NSize == 16 && cmps[k].KSize == 16 &&
+                cmps[k].AType == VK_COMPONENT_TYPE_FLOAT16_KHR && cmps[k].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                cmps[k].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && cmps[k].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+              vk->has_coop_f16 = 1;
+            }
+            if (cmps[k].MSize == 16 && cmps[k].NSize == 16 && cmps[k].KSize == 32 &&
+                cmps[k].AType == VK_COMPONENT_TYPE_SINT8_KHR && cmps[k].BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                cmps[k].CType == VK_COMPONENT_TYPE_SINT32_KHR && cmps[k].ResultType == VK_COMPONENT_TYPE_SINT32_KHR) {
+              vk->has_coop_i8 = 1;
+            }
+#ifdef VK_KHR_shader_bfloat16
+            if (ext_bf16 && f_bf16.shaderBFloat16Type && f_bf16.shaderBFloat16CooperativeMatrix &&
+                cmps[k].MSize == 16 && cmps[k].NSize == 16 && cmps[k].KSize == 16 &&
+                cmps[k].AType == VK_COMPONENT_TYPE_BFLOAT16_KHR && cmps[k].BType == VK_COMPONENT_TYPE_BFLOAT16_KHR &&
+                cmps[k].CType == VK_COMPONENT_TYPE_FLOAT32_KHR && cmps[k].ResultType == VK_COMPONENT_TYPE_FLOAT32_KHR) {
+              vk->has_coop_bf16 = 1;
+            }
+#endif
+          }
+          free(cmps);
+        }
+      }
+    }
+  }
+#endif
+  if (vk->props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && !vk->has_coop_bf16 && !vk->has_coop_i8) {
+    vk->has_coop_f16 = 0;
+  }
 
   float qprio = 1.0f;
   VkDeviceQueueCreateInfo dqci = {0};
@@ -594,10 +792,59 @@ int ec_p_vk_init_ctx(ec_p_ctx_t *ctx) {
   dqci.queueFamilyIndex = vk->qfam;
   dqci.queueCount = 1;
   dqci.pQueuePriorities = &qprio;
+
+  const char *en_exts[4];
+  uint32_t n_en_exts = 0;
+  VkPhysicalDeviceVulkan11Features en_f11 = {0};
+  VkPhysicalDeviceVulkan12Features en_f12 = {0};
+  VkPhysicalDeviceVulkan13Features en_f13 = {0};
+  en_f11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+  en_f12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+  en_f12.pNext = &en_f11;
+  en_f13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+  en_f13.pNext = &en_f12;
+  void *en_pnext = NULL;
+
+  int any_coop = (vk->has_coop_f16 || vk->has_coop_bf16 || vk->has_coop_i8);
+  if (vk->has_vk13 && any_coop) {
+    en_f11.storageBuffer16BitAccess = VK_TRUE;
+    en_f12.storageBuffer8BitAccess = VK_TRUE;
+    en_f12.shaderFloat16 = VK_TRUE;
+    en_f12.shaderInt8 = VK_TRUE;
+    en_f12.vulkanMemoryModel = f12.vulkanMemoryModel;
+    en_f12.vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope;
+    en_f13.subgroupSizeControl = vk->has_sub_ctrl ? VK_TRUE : VK_FALSE;
+    en_pnext = &en_f13;
+  }
+#ifdef VK_KHR_cooperative_matrix
+  VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_cm = {0};
+  en_cm.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+  en_cm.cooperativeMatrix = VK_TRUE;
+  if (any_coop) {
+    en_exts[n_en_exts++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    en_cm.pNext = en_pnext;
+    en_pnext = &en_cm;
+  }
+#endif
+#ifdef VK_KHR_shader_bfloat16
+  VkPhysicalDeviceShaderBfloat16FeaturesKHR en_bf16 = {0};
+  en_bf16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR;
+  en_bf16.shaderBFloat16Type = VK_TRUE;
+  en_bf16.shaderBFloat16CooperativeMatrix = VK_TRUE;
+  if (vk->has_coop_bf16) {
+    en_exts[n_en_exts++] = VK_KHR_SHADER_BFLOAT16_EXTENSION_NAME;
+    en_bf16.pNext = en_pnext;
+    en_pnext = &en_bf16;
+  }
+#endif
+
   VkDeviceCreateInfo dci = {0};
   dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+  dci.pNext = en_pnext;
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &dqci;
+  dci.enabledExtensionCount = n_en_exts;
+  dci.ppEnabledExtensionNames = n_en_exts ? en_exts : NULL;
   if (vk->p_CreateDevice(vk->phys, &dci, NULL, &vk->dev) != VK_SUCCESS) goto fail;
   if (pvk_load_device_fns(vk) != 0) goto fail;
   vk->p_GetDeviceQueue(vk->dev, vk->qfam, 0, &vk->queue);
@@ -634,6 +881,15 @@ int ec_p_vk_init_ctx(ec_p_ctx_t *ctx) {
   if (pvk_build_pipelines(vk) != 0) goto fail;
 
   ctx->hal_ctx = vk;
+  if (vk->has_coop_f16 || vk->has_coop_bf16 || vk->has_coop_i8) {
+    if (ec_p_vk_malloc(ctx, &vk->coop_scratch, PVK_COOP_SCRATCH) == 0) {
+      vk->coop_scratch_bytes = PVK_COOP_SCRATCH;
+    } else {
+      vk->has_coop_f16 = vk->has_coop_bf16 = vk->has_coop_i8 = 0;
+    }
+  }
+  snprintf(vk->gpu_name, sizeof vk->gpu_name, "%.245s%s", vk->props.deviceName,
+           (vk->has_coop_f16 || vk->has_coop_bf16 || vk->has_coop_i8) ? " [CoopMat]" : "");
   return 0;
 
 fail:
@@ -858,14 +1114,20 @@ int ec_p_vk_graph_begin(ec_p_ctx_t *ctx) {
   if (vk->p_CreateDescriptorPool(vk->dev, &dpci, NULL, &g->dpool) != VK_SUCCESS) {
     free(g->dsets); free(g); return -1;
   }
-  VkDescriptorSetLayout layouts[PVK_GRAPH_DS_MAX];
+  VkDescriptorSetLayout *layouts = (VkDescriptorSetLayout *)malloc(g->dset_cap * sizeof(VkDescriptorSetLayout));
+  if (!layouts) {
+    vk->p_DestroyDescriptorPool(vk->dev, g->dpool, NULL);
+    free(g->dsets); free(g); return -1;
+  }
   for (uint32_t i = 0; i < g->dset_cap; i++) layouts[i] = vk->dsl;
   VkDescriptorSetAllocateInfo dsai = {0};
   dsai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
   dsai.descriptorPool = g->dpool;
   dsai.descriptorSetCount = g->dset_cap;
   dsai.pSetLayouts = layouts;
-  if (vk->p_AllocateDescriptorSets(vk->dev, &dsai, g->dsets) != VK_SUCCESS) {
+  VkResult ds_rc = vk->p_AllocateDescriptorSets(vk->dev, &dsai, g->dsets);
+  free(layouts);
+  if (ds_rc != VK_SUCCESS) {
     vk->p_DestroyDescriptorPool(vk->dev, g->dpool, NULL);
     free(g->dsets); free(g); return -1;
   }
@@ -948,11 +1210,6 @@ int ec_p_vk_linear(
     float *Y, int M, int N, int K, ec_p_act_t act) {
   if (!ctx || !ctx->hal_ctx || !W || !W->dev_ptr) return -1;
   ec_p_vk_state_t *vk = (ec_p_vk_state_t *)ctx->hal_ctx;
-  const void *ptrs[8] = {
-    X, W->dev_ptr, W->dev_scale,
-    (bias && bias->dev_ptr) ? bias->dev_ptr : NULL,
-    res, NULL, NULL, Y
-  };
   pvk_pc_t pc = {0};
   pc.p0 = (uint32_t)M;
   pc.p1 = (uint32_t)N;
@@ -964,6 +1221,66 @@ int ec_p_vk_linear(
   pc.p7 = (bias && bias->dev_ptr) ? (uint32_t)bias->dtype : 0u;
   pc.p8 = res ? 1u : 0u;
   pc.f0 = W->scalar_scale;
+
+  // Tier-1 Hardware TensorCore VK_KHR_cooperative_matrix fast path (F16 / BF16 / INT8)
+  if (ctx->tier == EC_P_TIER_FAST && M >= 16 && N >= 16 && vk->coop_scratch) {
+    VkBuffer wb = VK_NULL_HANDLE;
+    size_t wbo = 0;
+    if (pvk_resolve_bytes(vk, W->dev_ptr, &wb, &wbo) == 0 && (wbo & 15u) == 0u) {
+      uint32_t gx = (uint32_t)((N + 63) / 64);
+      uint32_t gy = (uint32_t)((M + 63) / 64);
+      if (W->dtype == EC_DTYPE_F16 && vk->has_coop_f16 && (K & 7) == 0 &&
+          (size_t)M * (size_t)K * 2u <= vk->coop_scratch_bytes) {
+        uint32_t npairs = (uint32_t)(((size_t)M * (size_t)K) >> 1);
+        const void *cp[8] = { X, NULL, NULL, NULL, NULL, NULL, NULL, vk->coop_scratch };
+        pvk_pc_t cpc = {0};
+        cpc.p0 = npairs;
+        if (pvk_dispatch(vk, PVK_PIPE_CAST_X_F16, cp, &cpc, (npairs + 255u) / 256u, 1u, 1u) != 0) return -1;
+        const void *gp[8] = {
+          vk->coop_scratch, W->dev_ptr, W->dev_scale,
+          (bias && bias->dev_ptr) ? bias->dev_ptr : NULL, res, NULL, NULL, Y
+        };
+        return pvk_dispatch(vk, PVK_PIPE_COOP_GEMM_F16, gp, &pc, gx, gy, 1u);
+      }
+      if (W->dtype == EC_DTYPE_BF16 && vk->has_coop_bf16 && (K & 7) == 0 &&
+          (size_t)M * (size_t)K * 2u <= vk->coop_scratch_bytes) {
+        uint32_t npairs = (uint32_t)(((size_t)M * (size_t)K) >> 1);
+        const void *cp[8] = { X, NULL, NULL, NULL, NULL, NULL, NULL, vk->coop_scratch };
+        pvk_pc_t cpc = {0};
+        cpc.p0 = npairs;
+        if (pvk_dispatch(vk, PVK_PIPE_CAST_X_BF16, cp, &cpc, (npairs + 255u) / 256u, 1u, 1u) != 0) return -1;
+        const void *gp[8] = {
+          vk->coop_scratch, W->dev_ptr, W->dev_scale,
+          (bias && bias->dev_ptr) ? bias->dev_ptr : NULL, res, NULL, NULL, Y
+        };
+        return pvk_dispatch(vk, PVK_PIPE_COOP_GEMM_BF16, gp, &pc, gx, gy, 1u);
+      }
+      if (W->dtype == EC_DTYPE_I8 && vk->has_coop_i8 && (K & 15) == 0) {
+        size_t xi8_bytes = ((size_t)M * (size_t)K + 255u) & ~(size_t)255u;
+        size_t need = xi8_bytes + (size_t)M * sizeof(float);
+        if (need <= vk->coop_scratch_bytes) {
+          void *x_i8 = vk->coop_scratch;
+          void *x_sc = (uint8_t *)vk->coop_scratch + xi8_bytes;
+          const void *qp[8] = { X, NULL, NULL, NULL, NULL, NULL, x_sc, x_i8 };
+          pvk_pc_t qpc = {0};
+          qpc.p0 = (uint32_t)M;
+          qpc.p1 = (uint32_t)K;
+          if (pvk_dispatch(vk, PVK_PIPE_QUANT_X_I8, qp, &qpc, (uint32_t)M, 1u, 1u) != 0) return -1;
+          const void *gp[8] = {
+            x_i8, W->dev_ptr, W->dev_scale,
+            (bias && bias->dev_ptr) ? bias->dev_ptr : NULL, res, x_sc, NULL, Y
+          };
+          return pvk_dispatch(vk, PVK_PIPE_COOP_GEMM_I8, gp, &pc, gx, gy, 1u);
+        }
+      }
+    }
+  }
+
+  const void *ptrs[8] = {
+    X, W->dev_ptr, W->dev_scale,
+    (bias && bias->dev_ptr) ? bias->dev_ptr : NULL,
+    res, NULL, NULL, Y
+  };
   return pvk_dispatch(vk, PVK_PIPE_LINEAR_64, ptrs, &pc,
                       (uint32_t)((N + 63) / 64), (uint32_t)((M + 63) / 64), 1u);
 }

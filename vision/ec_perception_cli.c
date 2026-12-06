@@ -151,9 +151,12 @@ int main(int argc, char **argv) {
              ec_p_arch_name(cfg->arch), ec_p_dev_name(dev),
              res.n_dets, res.elapsed_ms);
       for (int i = 0; i < res.n_dets; i++) {
-        printf("  [%d] cls=%d box=(%.1f,%.1f,%.1f,%.1f) score=%.4f\n",
+        printf("  [%d] cls=%d box=(%.1f,%.1f,%.1f,%.1f) score=%.4f",
                i, res.dets[i].class_id, res.dets[i].x1, res.dets[i].y1,
                res.dets[i].x2, res.dets[i].y2, res.dets[i].score);
+        if (res.dets[i].has_obb) printf(" angle=%.4frad", res.dets[i].angle_rad);
+        if (res.keypoints && res.num_kpts > 0) printf(" kpts=%d", res.num_kpts);
+        printf("\n");
       }
       ec_detect_result_free(&res);
     } else {

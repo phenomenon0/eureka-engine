@@ -1315,11 +1315,51 @@ int ec_sam3_tracker_add_prompt(
     s->n_mem = 1;
     s->mem_write_cursor = 1;
     s->mem_frames[0] = tr->frame_index;
-    s->last_box[0] = out_res->dets[0].x1;
-    s->last_box[1] = out_res->dets[0].y1;
-    s->last_box[2] = out_res->dets[0].x2;
-    s->last_box[3] = out_res->dets[0].y2;
-    s->last_score  = out_res->dets[0].score;
+
+    // Anchor track spatial ROI when geometric box or point prompt is provided (multi-object disambiguation)
+    s->has_spatial_anchor = 0;
+    if (prompt && prompt->n_boxes > 0) {
+      s->anchor_box[0] = prompt->boxes[0].x1 * (float)img_W;
+      s->anchor_box[1] = prompt->boxes[0].y1 * (float)img_H;
+      s->anchor_box[2] = prompt->boxes[0].x2 * (float)img_W;
+      s->anchor_box[3] = prompt->boxes[0].y2 * (float)img_H;
+      s->has_spatial_anchor = 1;
+    } else if (prompt && prompt->n_points > 0) {
+      float px = prompt->points[0].x * (float)img_W;
+      float py = prompt->points[0].y * (float)img_H;
+      float rw = 0.18f * (float)img_W, rh = 0.18f * (float)img_H;
+      s->anchor_box[0] = (px - rw > 0.0f) ? (px - rw) : 0.0f;
+      s->anchor_box[1] = (py - rh > 0.0f) ? (py - rh) : 0.0f;
+      s->anchor_box[2] = (px + rw < (float)img_W) ? (px + rw) : (float)img_W;
+      s->anchor_box[3] = (py + rh < (float)img_H) ? (py + rh) : (float)img_H;
+      s->has_spatial_anchor = 1;
+    }
+
+    int pick = 0;
+    if (s->has_spatial_anchor && out_res->n_dets > 1) {
+      float best_a = -1.0f;
+      for (int k = 0; k < out_res->n_dets; k++) {
+        float kb[4] = { out_res->dets[k].x1, out_res->dets[k].y1, out_res->dets[k].x2, out_res->dets[k].y2 };
+        float a = out_res->dets[k].score * (0.5f + 0.5f * ec_p_box_iou(kb, s->anchor_box));
+        if (a > best_a) { best_a = a; pick = k; }
+      }
+      if (pick > 0) {
+        ec_p_det_t td = out_res->dets[0]; out_res->dets[0] = out_res->dets[pick]; out_res->dets[pick] = td;
+        uint8_t *tm = out_res->masks[0]; out_res->masks[0] = out_res->masks[pick]; out_res->masks[pick] = tm;
+        float *tl = out_res->mask_logits[0]; out_res->mask_logits[0] = out_res->mask_logits[pick]; out_res->mask_logits[pick] = tl;
+      }
+    }
+
+    if (s->has_spatial_anchor) {
+      memcpy(s->last_box, s->anchor_box, sizeof s->last_box);
+    } else {
+      s->last_box[0] = out_res->dets[0].x1;
+      s->last_box[1] = out_res->dets[0].y1;
+      s->last_box[2] = out_res->dets[0].x2;
+      s->last_box[3] = out_res->dets[0].y2;
+      memcpy(s->anchor_box, s->last_box, sizeof s->anchor_box);
+    }
+    s->last_score = out_res->dets[0].score;
     rc = sam3_encode_memory_slot(m, &pyr, best_ml, best_q, &s->mem_feats[0], &s->obj_ptrs[0]);
     if (out_track_id) *out_track_id = tid;
   }
@@ -1330,6 +1370,44 @@ int ec_sam3_tracker_add_prompt(
   ec_p_buf_free(&b_prompt);
   sam3_pyr_free(&pyr);
   return rc;
+}
+
+int ec_sam3_tracker_remove_track(ec_sam3_tracker_t *tr, int track_id) {
+  if (!tr || track_id <= 0) return -1;
+  for (int i = 0; i < EC_SAM3_MAX_TRACKS; i++) {
+    if (tr->slots[i].active && tr->slots[i].track_id == track_id) {
+      for (int k = 0; k < EC_SAM3_MAX_MEM; k++) {
+        ec_p_buf_free(&tr->slots[i].mem_feats[k]);
+        ec_p_buf_free(&tr->slots[i].obj_ptrs[k]);
+      }
+      memset(&tr->slots[i], 0, sizeof tr->slots[i]);
+      return 0;
+    }
+  }
+  return -1;
+}
+
+static float sam3_roi_energy(const float *chw, int H, int W, const float box[4]) {
+  float bw = box[2] - box[0], bh = box[3] - box[1];
+  float mx = bw * 0.25f, my = bh * 0.25f;
+  int x0 = (int)floorf(box[0] - mx), y0 = (int)floorf(box[1] - my);
+  int x1 = (int)ceilf(box[2] + mx),  y1 = (int)ceilf(box[3] + my);
+  if (x0 < 0) x0 = 0;
+  if (y0 < 0) y0 = 0;
+  if (x1 > W) x1 = W;
+  if (y1 > H) y1 = H;
+  if (x1 <= x0 || y1 <= y0) return 0.0f;
+  size_t hw = (size_t)H * (size_t)W;
+  double sum = 0.0;
+  size_t cnt = 0;
+  for (int y = y0; y < y1; y++) {
+    for (int x = x0; x < x1; x++) {
+      size_t p = (size_t)y * (size_t)W + (size_t)x;
+      sum += (double)fabsf(chw[0 * hw + p]) + (double)fabsf(chw[1 * hw + p]) + (double)fabsf(chw[2 * hw + p]);
+      cnt += 3u;
+    }
+  }
+  return cnt ? (float)(sum / (double)cnt) : 0.0f;
 }
 
 int ec_sam3_tracker_step(
@@ -1374,6 +1452,18 @@ int ec_sam3_tracker_step(
     return -1;
   }
 
+  // Track-level decoded candidates for simultaneous multi-object IoU + mask-score association
+  ec_sam3_result_t slot_res[EC_SAM3_MAX_TRACKS];
+  float *slot_best_q[EC_SAM3_MAX_TRACKS];
+  float *slot_best_ml[EC_SAM3_MAX_TRACKS];
+  int    slot_ok[EC_SAM3_MAX_TRACKS];
+  float  slot_roi_e[EC_SAM3_MAX_TRACKS];
+  memset(slot_res, 0, sizeof slot_res);
+  memset(slot_best_q, 0, sizeof slot_best_q);
+  memset(slot_best_ml, 0, sizeof slot_best_ml);
+  memset(slot_ok, 0, sizeof slot_ok);
+  memset(slot_roi_e, 0, sizeof slot_roi_e);
+
   for (int si = 0; si < EC_SAM3_MAX_TRACKS; si++) {
     ec_sam3_track_slot_t *s = &tr->slots[si];
     if (!s->active || s->n_mem <= 0) continue;
@@ -1403,7 +1493,6 @@ int ec_sam3_tracker_step(
       } else {
         if (ec_p_buf_copy(ctx, &b_m_proj, &b_m_hwc, (size_t)N_img * (size_t)D) != 0) goto track_clean;
       }
-      // Copy spatial memory tokens + object pointer token
       ec_p_buf_t dv1 = { .data = b_mem_toks.data + tok_off, .count = (size_t)N_img * (size_t)D, .dev = ctx->dev };
       if (ec_p_buf_copy(ctx, &dv1, &b_m_proj, dv1.count) != 0) goto track_clean;
       tok_off += dv1.count;
@@ -1421,7 +1510,7 @@ int ec_sam3_tracker_step(
     if (ec_p_buf_alloc(ctx, &b_mtmp,    (size_t)N_img * (size_t)D) != 0) goto track_clean;
     if (ec_p_buf_alloc(ctx, &cond_pyr.s1, (size_t)D * (size_t)N_img) != 0) goto track_clean;
     cond_pyr.Hf = Hf; cond_pyr.Wf = Wf;
-    cond_pyr.s0 = pyr.s0; // borrowed view (do not free)
+    cond_pyr.s0 = pyr.s0;
     cond_pyr.s2 = pyr.s2;
 
     if (ec_p_chw_to_hwc(ctx, pyr.s1.data, b_cur_hwc.data, D, Hf, Wf) != 0) goto track_clean;
@@ -1434,51 +1523,20 @@ int ec_sam3_tracker_step(
       if (ec_p_layernorm(ctx, b_mtmp.data, &m->mem_ln_w, &m->mem_ln_b, b_cur_hwc.data, N_img, D, 1e-6f) != 0) goto track_clean;
     }
     if (ec_p_hwc_to_chw(ctx, b_cur_hwc.data, cond_pyr.s1.data, D, Hf, Wf) != 0) goto track_clean;
-
-    // Seed decoder query with anchor obj_ptr[0] so track identity persists across occlusions!
     if (ec_p_buf_download(ctx, q_seed, &s->obj_ptrs[0], (size_t)D) != 0) goto track_clean;
 
-    // 3. Decode mask + box + confidence for this tracked object
-    ec_sam3_result_t tr_res = {0};
+    // 3. Decode mask + box + confidence candidates for this tracked object
     trc = sam3_decode_core(m, &cond_pyr, &b_mem_toks, n_mem_tok, NULL, 0,
                            q_seed, 1, img_H, img_W, 0.0f, 0.0f, 0.0f, 1, s->track_id,
-                           &tr_res, best_q, best_ml);
-
-    if (trc == 0 && tr_res.n_dets > 0) {
-      // Occlusion gating: combine decoder score with foreground signal presence (handles full occlusion cleanly!)
-      float obj_score = tr_res.dets[0].score;
-      if (mean_abs_px < 0.02f) obj_score *= (mean_abs_px / 0.02f); // blackout/occluded frame suppression
-      tr_res.dets[0].score = obj_score;
-
-      if (obj_score >= tr->occlusion_thresh) {
-        // Confident re-lock / tracking: update rolling memory bank slot (never overwrite anchor slot 0!)
-        s->occluded_streak = 0;
-        s->last_frame_idx = tr->frame_index;
-        s->last_score = obj_score;
-        s->last_box[0] = tr_res.dets[0].x1; s->last_box[1] = tr_res.dets[0].y1;
-        s->last_box[2] = tr_res.dets[0].x2; s->last_box[3] = tr_res.dets[0].y2;
-
-        int max_m = m->cfg.max_mem_frames;
-        if (max_m > EC_SAM3_MAX_MEM) max_m = EC_SAM3_MAX_MEM;
-        if (max_m < 2) max_m = 2;
-        int wslot = (s->n_mem < max_m) ? s->n_mem++ : s->mem_write_cursor;
-        if (wslot == 0) wslot = 1;
-        s->mem_write_cursor = (wslot + 1 < max_m) ? (wslot + 1) : 1;
-        s->mem_frames[wslot] = tr->frame_index;
-        sam3_encode_memory_slot(m, &pyr, best_ml, best_q, &s->mem_feats[wslot], &s->obj_ptrs[wslot]);
-
-        int dst_i = out_res->n_dets++;
-        out_res->dets[dst_i]        = tr_res.dets[0];
-        out_res->masks[dst_i]       = tr_res.masks[0];       tr_res.masks[0] = NULL;
-        out_res->mask_logits[dst_i] = tr_res.mask_logits[0]; tr_res.mask_logits[0] = NULL;
-        out_res->presence_logit = tr_res.presence_logit;
-        out_res->presence_prob  = tr_res.presence_prob;
-      } else {
-        // Object occluded: preserve existing clean memory bank without polluting it!
-        s->occluded_streak++;
-      }
+                           &slot_res[si], best_q, best_ml);
+    if (trc == 0 && slot_res[si].n_dets > 0) {
+      slot_ok[si] = 1;
+      slot_roi_e[si] = (n_active > 1 && s->has_spatial_anchor)
+                           ? sam3_roi_energy(frame_chw, img_H, img_W, s->last_box)
+                           : mean_abs_px;
+      slot_best_q[si]  = best_q;  best_q  = NULL;
+      slot_best_ml[si] = best_ml; best_ml = NULL;
     }
-    ec_sam3_result_free(&tr_res);
 
 track_clean:
     free(q_seed); free(best_q); free(best_ml);
@@ -1486,6 +1544,86 @@ track_clean:
     ec_p_buf_free(&b_cur_hwc); ec_p_buf_free(&b_mq); ec_p_buf_free(&b_mk);
     ec_p_buf_free(&b_mv); ec_p_buf_free(&b_mo); ec_p_buf_free(&b_mtmp);
     ec_p_buf_free(&cond_pyr.s1);
+  }
+
+  // 4. Multi-Object IoU + Mask-Score 1-to-1 Association & Per-Track Occlusion Gating
+  int assigned[EC_SAM3_MAX_TRACKS];
+  int used_qidx[64];
+  memset(assigned, 0, sizeof assigned);
+  memset(used_qidx, 0, sizeof used_qidx);
+
+  for (int pass = 0; pass < n_active; pass++) {
+    int best_si = -1, best_ci = -1;
+    float best_assoc = -1.0f;
+    for (int si = 0; si < EC_SAM3_MAX_TRACKS; si++) {
+      if (!slot_ok[si] || assigned[si]) continue;
+      ec_sam3_track_slot_t *s = &tr->slots[si];
+      ec_sam3_result_t *sr = &slot_res[si];
+      if (n_active == 1) {
+        // Exact single-track path (preserves <= 1e-5 parity)
+        best_si = si; best_ci = 0; best_assoc = sr->dets[0].score;
+        break;
+      }
+      // Per-object local ROI occlusion gating (handles partial single-object occlusion!)
+      if (mean_abs_px < 0.02f || (s->has_spatial_anchor && slot_roi_e[si] < 0.12f)) continue;
+      for (int ci = 0; ci < sr->n_dets; ci++) {
+        float cb[4] = { sr->dets[ci].x1, sr->dets[ci].y1, sr->dets[ci].x2, sr->dets[ci].y2 };
+        float iou_p = ec_p_box_iou(cb, s->last_box);
+        float mq    = 0.5f * (sr->dets[ci].pred_iou + sr->dets[ci].stability);
+        float dup_pen = (ci < 64 && used_qidx[ci]) ? 0.35f : 1.0f;
+        float assoc = sr->dets[ci].score * (0.40f + 0.35f * iou_p + 0.25f * mq) * dup_pen;
+        if (assoc > best_assoc) { best_assoc = assoc; best_si = si; best_ci = ci; }
+      }
+    }
+    if (best_si < 0) break;
+    assigned[best_si] = 1;
+    if (best_ci >= 0 && best_ci < 64) used_qidx[best_ci] = 1;
+
+    ec_sam3_track_slot_t *s = &tr->slots[best_si];
+    ec_sam3_result_t *sr = &slot_res[best_si];
+    float obj_score = sr->dets[best_ci].score;
+    if (mean_abs_px < 0.02f) obj_score *= (mean_abs_px / 0.02f);
+    sr->dets[best_ci].score = obj_score;
+
+    if (obj_score >= tr->occlusion_thresh) {
+      s->occluded_streak = 0;
+      s->last_frame_idx = tr->frame_index;
+      s->last_score = obj_score;
+      if (!s->has_spatial_anchor) {
+        s->last_box[0] = sr->dets[best_ci].x1; s->last_box[1] = sr->dets[best_ci].y1;
+        s->last_box[2] = sr->dets[best_ci].x2; s->last_box[3] = sr->dets[best_ci].y2;
+      }
+
+      int max_m = m->cfg.max_mem_frames;
+      if (max_m > EC_SAM3_MAX_MEM) max_m = EC_SAM3_MAX_MEM;
+      if (max_m < 2) max_m = 2;
+      int wslot = (s->n_mem < max_m) ? s->n_mem++ : s->mem_write_cursor;
+      if (wslot == 0) wslot = 1;
+      s->mem_write_cursor = (wslot + 1 < max_m) ? (wslot + 1) : 1;
+      s->mem_frames[wslot] = tr->frame_index;
+      sam3_encode_memory_slot(m, &pyr, sr->mask_logits[best_ci], slot_best_q[best_si],
+                              &s->mem_feats[wslot], &s->obj_ptrs[wslot]);
+
+      int dst_i = out_res->n_dets++;
+      out_res->dets[dst_i]        = sr->dets[best_ci];
+      out_res->dets[dst_i].track_id = s->track_id;
+      out_res->masks[dst_i]       = sr->masks[best_ci];       sr->masks[best_ci] = NULL;
+      out_res->mask_logits[dst_i] = sr->mask_logits[best_ci]; sr->mask_logits[best_ci] = NULL;
+      out_res->presence_logit = sr->presence_logit;
+      out_res->presence_prob  = sr->presence_prob;
+    } else {
+      s->occluded_streak++;
+    }
+  }
+
+  // Increment occluded_streak for any active tracks that were gated as occluded
+  for (int si = 0; si < EC_SAM3_MAX_TRACKS; si++) {
+    if (tr->slots[si].active && slot_ok[si] && !assigned[si]) {
+      tr->slots[si].occluded_streak++;
+    }
+    ec_sam3_result_free(&slot_res[si]);
+    free(slot_best_q[si]);
+    free(slot_best_ml[si]);
   }
 
   ec_p_ctx_sync(ctx);

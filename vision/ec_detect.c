@@ -50,13 +50,15 @@ struct ec_detect_model {
   ec_p_weight_t fus_q_w, fus_q_b, fus_k_w, fus_k_b, fus_v_w, fus_v_b, fus_o_w, fus_o_b;
   ec_p_weight_t fus_ln_w, fus_ln_b;
 
-  // YOLOv11 / YOLOv12 Backbone C3k2 + SPPF + C2PSA + CSP-PAN + Decoupled DFL Head
+  // YOLOv11 / YOLOv12 / YOLOv11-Pose / YOLOv11-OBB Backbone C3k2 + SPPF + C2PSA + CSP-PAN + DFL Head
   ec_p_c3k2_t   y_c3[3];     // backbone P3, P4, P5 C3k2
   ec_p_weight_t y_sppf_w, y_sppf_b; // [D, 4*D, 1, 1]
   ec_p_c3k2_t   y_pan[4];    // td4, td3, bu4, bu5
   ec_p_weight_t y_dn3_w, y_dn3_b, y_dn4_w, y_dn4_b; // bottom-up stride-2 convs
   ec_p_weight_t y_box1_w[3], y_box1_b[3], y_box2_w[3], y_box2_b[3]; // -> 4*reg_max
   ec_p_weight_t y_cls1_w[3], y_cls1_b[3], y_cls2_w[3], y_cls2_b[3]; // -> num_classes
+  ec_p_weight_t y_kpt1_w[3], y_kpt1_b[3], y_kpt2_w[3], y_kpt2_b[3]; // -> num_kpts*3 (YOLOv11-Pose)
+  ec_p_weight_t y_ang1_w[3], y_ang1_b[3], y_ang2_w[3], y_ang2_b[3]; // -> 1 angle (YOLOv11-OBB)
 
   // Depth Anything V2 / V3 DPT Head (Reassemble + RefineNet + Depth + V3 Confidence)
   ec_p_weight_t dpt_re_w[4], dpt_re_b[4];   // reassemble 4 taps (up2x, 1x1, dn2x, dn4x)
@@ -221,6 +223,8 @@ static const char *arch_prefix(ec_p_arch_t a) {
     case EC_P_ARCH_OWLV2:             return "owlv2.";
     case EC_P_ARCH_YOLOV11:           return "yolo11.";
     case EC_P_ARCH_YOLOV12:           return "yolo12.";
+    case EC_P_ARCH_YOLOV11_POSE:      return "yolo11_pose.";
+    case EC_P_ARCH_YOLOV11_OBB:       return "yolo11_obb.";
     case EC_P_ARCH_DEPTH_ANYTHING_V2: return "depth_head.";
     case EC_P_ARCH_DEPTH_ANYTHING_V3: return "depth_head.";
     default:                          return "";
@@ -361,8 +365,9 @@ int ec_detect_load(
     snprintf(k, sizeof k, "%sbox_fc2.weight", px);  ec_p_weight_bind(ctx, &m->st, k, &m->box_fc2_w, 0);
     snprintf(k, sizeof k, "%sbox_fc2.bias", px);    ec_p_weight_bind(ctx, &m->st, k, &m->box_fc2_b, 1);
   }
-  // C. YOLOv11 / YOLOv12 (Anchor-Free CSP-PAN + C3k2 + SPPF + C2PSA + DFL + NMS)
-  else if (a == EC_P_ARCH_YOLOV11 || a == EC_P_ARCH_YOLOV12) {
+  // C. YOLOv11 / YOLOv12 / YOLOv11-Pose / YOLOv11-OBB (CSP-PAN + C3k2 + SPPF + C2PSA + DFL)
+  else if (a == EC_P_ARCH_YOLOV11 || a == EC_P_ARCH_YOLOV12 ||
+           a == EC_P_ARCH_YOLOV11_POSE || a == EC_P_ARCH_YOLOV11_OBB) {
     m->cfg.img_size = 64;
     snprintf(k, sizeof k, "%sstem.weight", px); if (ec_p_weight_bind(ctx, &m->st, k, &m->stem_w, 0)) { ec_detect_free(m); return -1; }
     m->cfg.dim = (int)m->stem_w.shape[0];
@@ -403,9 +408,21 @@ int ec_detect_load(
       snprintf(k, sizeof k, "%sdetect.cv3.%d.0.bias",   px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_cls1_b[s], 1);
       snprintf(k, sizeof k, "%sdetect.cv3.%d.1.weight", px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_cls2_w[s], 0);
       snprintf(k, sizeof k, "%sdetect.cv3.%d.1.bias",   px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_cls2_b[s], 1);
+      if (a == EC_P_ARCH_YOLOV11_POSE) {
+        snprintf(k, sizeof k, "%sdetect.cv4.%d.0.weight", px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_kpt1_w[s], 0);
+        snprintf(k, sizeof k, "%sdetect.cv4.%d.0.bias",   px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_kpt1_b[s], 1);
+        snprintf(k, sizeof k, "%sdetect.cv4.%d.1.weight", px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_kpt2_w[s], 0);
+        snprintf(k, sizeof k, "%sdetect.cv4.%d.1.bias",   px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_kpt2_b[s], 1);
+      } else if (a == EC_P_ARCH_YOLOV11_OBB) {
+        snprintf(k, sizeof k, "%sdetect.cv_ang.%d.0.weight", px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_ang1_w[s], 0);
+        snprintf(k, sizeof k, "%sdetect.cv_ang.%d.0.bias",   px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_ang1_b[s], 1);
+        snprintf(k, sizeof k, "%sdetect.cv_ang.%d.1.weight", px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_ang2_w[s], 0);
+        snprintf(k, sizeof k, "%sdetect.cv_ang.%d.1.bias",   px, s); ec_p_weight_bind(ctx, &m->st, k, &m->y_ang2_b[s], 1);
+      }
     }
     m->cfg.reg_max     = (int)(m->y_box2_w[0].shape[0] / 4);
     m->cfg.num_classes = (int)m->y_cls2_w[0].shape[0];
+    m->cfg.num_kpts    = (a == EC_P_ARCH_YOLOV11_POSE) ? (int)(m->y_kpt2_w[0].shape[0] / 3) : 0;
   }
   // D. Depth Anything V2 / V3 (Shared ViT Backbone + DPT RefineNet)
   else if (a == EC_P_ARCH_DEPTH_ANYTHING_V2 || a == EC_P_ARCH_DEPTH_ANYTHING_V3) {
@@ -483,6 +500,10 @@ void ec_detect_free(ec_detect_model_t *m) {
     ec_p_weight_free(&m->y_box2_w[i]); ec_p_weight_free(&m->y_box2_b[i]);
     ec_p_weight_free(&m->y_cls1_w[i]); ec_p_weight_free(&m->y_cls1_b[i]);
     ec_p_weight_free(&m->y_cls2_w[i]); ec_p_weight_free(&m->y_cls2_b[i]);
+    ec_p_weight_free(&m->y_kpt1_w[i]); ec_p_weight_free(&m->y_kpt1_b[i]);
+    ec_p_weight_free(&m->y_kpt2_w[i]); ec_p_weight_free(&m->y_kpt2_b[i]);
+    ec_p_weight_free(&m->y_ang1_w[i]); ec_p_weight_free(&m->y_ang1_b[i]);
+    ec_p_weight_free(&m->y_ang2_w[i]); ec_p_weight_free(&m->y_ang2_b[i]);
   }
   for (int i = 0; i < 4; i++) { ec_p_weight_free(&m->dpt_re_w[i]); ec_p_weight_free(&m->dpt_re_b[i]); }
   for (int i = 0; i < 3; i++) {
@@ -1060,10 +1081,14 @@ static int run_yolo_family(
     if (ec_p_c3k2_forward(ctx, &m->y_pan[3], b_cat5b.data, b_o[2].data, Hs[2], Hs[2]) != 0) goto cleanup;
   }
 
-  // Decoupled Anchor-Free Box (DFL) + Class Heads across 3 scales -> Fast GPU/CPU NMS
+  // Decoupled Anchor-Free Box (DFL) + Class + Optional Pose (17-kpt) / OBB Angle Heads -> NMS
+  const int is_pose = (m->cfg.arch == EC_P_ARCH_YOLOV11_POSE && m->cfg.num_kpts > 0);
+  const int is_obb  = (m->cfg.arch == EC_P_ARCH_YOLOV11_OBB);
+  const int NK = is_pose ? m->cfg.num_kpts : 0;
   int max_raw = Hs[0] * Hs[0] + Hs[1] * Hs[1] + Hs[2] * Hs[2];
   raw_dets = (ec_p_det_t *)calloc((size_t)max_raw, sizeof(ec_p_det_t));
-  if (!raw_dets) goto cleanup;
+  float *raw_kpts = is_pose ? (float *)calloc((size_t)max_raw * (size_t)NK * 3u, sizeof(float)) : NULL;
+  if (!raw_dets || (is_pose && !raw_kpts)) { free(raw_kpts); goto cleanup; }
   int n_raw = 0;
 
   float sx = (float)out_W / (float)S;
@@ -1072,7 +1097,8 @@ static int run_yolo_family(
   for (int l = 0; l < 3; l++) {
     int Hl = Hs[l], Wl = Hs[l], Nl = Hl * Wl;
     ec_p_buf_t bb1 = {0}, bb2 = {0}, bb_hwc = {0}, b_ltrb = {0}, bc1 = {0}, bc2 = {0}, bc_hwc = {0};
-    float *ltrb_h = NULL, *cls_h = NULL;
+    ec_p_buf_t bk1 = {0}, bk2 = {0}, bk_hwc = {0}, ba1 = {0}, ba2 = {0};
+    float *ltrb_h = NULL, *cls_h = NULL, *kpt_h = NULL, *ang_h = NULL;
     int lrc = -1;
     if (ec_p_buf_alloc(ctx, &bb1,    (size_t)D * (size_t)Nl)          != 0) goto lvl_clean;
     if (ec_p_buf_alloc(ctx, &bb2,    (size_t)(4 * RM) * (size_t)Nl)   != 0) goto lvl_clean;
@@ -1090,6 +1116,24 @@ static int run_yolo_family(
     if (ec_p_conv2d(ctx, b_o[l].data, &m->y_cls1_w[l], &m->y_cls1_b[l], bc1.data, D, Hl, Wl, D, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU) != 0) goto lvl_clean;
     if (ec_p_conv2d(ctx, bc1.data,    &m->y_cls2_w[l], &m->y_cls2_b[l], bc2.data, D, Hl, Wl, NC, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_NONE) != 0) goto lvl_clean;
     if (ec_p_chw_to_hwc(ctx, bc2.data, bc_hwc.data, NC, Hl, Wl) != 0) goto lvl_clean;
+
+    if (is_pose) {
+      if (ec_p_buf_alloc(ctx, &bk1,    (size_t)D * (size_t)Nl)          != 0) goto lvl_clean;
+      if (ec_p_buf_alloc(ctx, &bk2,    (size_t)(NK * 3) * (size_t)Nl)   != 0) goto lvl_clean;
+      if (ec_p_buf_alloc(ctx, &bk_hwc, (size_t)Nl * (size_t)(NK * 3))   != 0) goto lvl_clean;
+      if (ec_p_conv2d(ctx, b_o[l].data, &m->y_kpt1_w[l], &m->y_kpt1_b[l], bk1.data, D, Hl, Wl, D, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU) != 0) goto lvl_clean;
+      if (ec_p_conv2d(ctx, bk1.data,    &m->y_kpt2_w[l], &m->y_kpt2_b[l], bk2.data, D, Hl, Wl, NK * 3, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_NONE) != 0) goto lvl_clean;
+      if (ec_p_chw_to_hwc(ctx, bk2.data, bk_hwc.data, NK * 3, Hl, Wl) != 0) goto lvl_clean;
+      kpt_h = (float *)malloc((size_t)Nl * (size_t)(NK * 3) * sizeof(float));
+      if (!kpt_h || ec_p_buf_download(ctx, kpt_h, &bk_hwc, (size_t)Nl * (size_t)(NK * 3)) != 0) goto lvl_clean;
+    } else if (is_obb) {
+      if (ec_p_buf_alloc(ctx, &ba1, (size_t)D * (size_t)Nl) != 0) goto lvl_clean;
+      if (ec_p_buf_alloc(ctx, &ba2, (size_t)Nl)             != 0) goto lvl_clean;
+      if (ec_p_conv2d(ctx, b_o[l].data, &m->y_ang1_w[l], &m->y_ang1_b[l], ba1.data, D, Hl, Wl, D, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU) != 0) goto lvl_clean;
+      if (ec_p_conv2d(ctx, ba1.data,    &m->y_ang2_w[l], &m->y_ang2_b[l], ba2.data, D, Hl, Wl, 1, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_NONE) != 0) goto lvl_clean;
+      ang_h = (float *)malloc((size_t)Nl * sizeof(float));
+      if (!ang_h || ec_p_buf_download(ctx, ang_h, &ba2, (size_t)Nl) != 0) goto lvl_clean;
+    }
 
     ltrb_h = (float *)malloc((size_t)Nl * 4u * sizeof(float));
     cls_h  = (float *)malloc((size_t)Nl * (size_t)NC * sizeof(float));
@@ -1123,6 +1167,26 @@ static int run_yolo_family(
             raw_dets[n_raw].score = best_p;
             raw_dets[n_raw].class_id = best_c;
             raw_dets[n_raw].track_id = -1;
+            raw_dets[n_raw].aux_idx = n_raw;
+            if (is_obb && ang_h) {
+              raw_dets[n_raw].angle_rad = (ec_p_sigmoidf(ang_h[i]) - 0.25f) * 3.1415926535f;
+              raw_dets[n_raw].has_obb = 1;
+            }
+            if (is_pose && kpt_h) {
+              float *dk = raw_kpts + (size_t)n_raw * (size_t)NK * 3u;
+              const float *sk = kpt_h + (size_t)i * (size_t)NK * 3u;
+              for (int k = 0; k < NK; k++) {
+                float kx = (((float)x + 0.5f) + sk[k * 3 + 0] * 2.0f) * st * sx;
+                float ky = (((float)y + 0.5f) + sk[k * 3 + 1] * 2.0f) * st * sy;
+                if (kx < 0.0f) kx = 0.0f;
+                if (kx > (float)out_W) kx = (float)out_W;
+                if (ky < 0.0f) ky = 0.0f;
+                if (ky > (float)out_H) ky = (float)out_H;
+                dk[k * 3 + 0] = kx;
+                dk[k * 3 + 1] = ky;
+                dk[k * 3 + 2] = ec_p_sigmoidf(sk[k * 3 + 2]);
+              }
+            }
             n_raw++;
           }
         }
@@ -1131,18 +1195,36 @@ static int run_yolo_family(
     lrc = 0;
 
 lvl_clean:
-    free(ltrb_h); free(cls_h);
+    free(ltrb_h); free(cls_h); free(kpt_h); free(ang_h);
     ec_p_buf_free(&bb1); ec_p_buf_free(&bb2); ec_p_buf_free(&bb_hwc); ec_p_buf_free(&b_ltrb);
     ec_p_buf_free(&bc1); ec_p_buf_free(&bc2); ec_p_buf_free(&bc_hwc);
-    if (lrc != 0) goto cleanup;
+    ec_p_buf_free(&bk1); ec_p_buf_free(&bk2); ec_p_buf_free(&bk_hwc);
+    ec_p_buf_free(&ba1); ec_p_buf_free(&ba2);
+    if (lrc != 0) { free(raw_kpts); goto cleanup; }
   }
 
   int cap_keep = (max_dets > 0) ? max_dets : 64;
   out_res->dets = (ec_p_det_t *)calloc((size_t)cap_keep, sizeof(ec_p_det_t));
-  if (!out_res->dets) goto cleanup;
-  int kept = ec_p_nms(ctx, raw_dets, n_raw, score_thresh, iou_thresh, 0, cap_keep, out_res->dets);
-  if (kept < 0) goto cleanup;
+  if (!out_res->dets) { free(raw_kpts); goto cleanup; }
+  int kept = is_obb
+                 ? ec_p_nms_obb(raw_dets, n_raw, score_thresh, iou_thresh, 0, cap_keep, out_res->dets)
+                 : ec_p_nms(ctx, raw_dets, n_raw, score_thresh, iou_thresh, 0, cap_keep, out_res->dets);
+  if (kept < 0) { free(raw_kpts); goto cleanup; }
   out_res->n_dets = kept;
+  if (is_pose && kept > 0) {
+    out_res->keypoints = (float *)calloc((size_t)kept * (size_t)NK * 3u, sizeof(float));
+    if (!out_res->keypoints) { free(raw_kpts); goto cleanup; }
+    out_res->num_kpts = NK;
+    for (int i = 0; i < kept; i++) {
+      int ai = out_res->dets[i].aux_idx;
+      if (ai >= 0 && ai < n_raw) {
+        memcpy(out_res->keypoints + (size_t)i * (size_t)NK * 3u,
+               raw_kpts + (size_t)ai * (size_t)NK * 3u,
+               (size_t)NK * 3u * sizeof(float));
+      }
+    }
+  }
+  free(raw_kpts);
   rc = 0;
 
 cleanup:
@@ -1177,7 +1259,8 @@ int ec_detect_run(
     rc = run_detr_family(m, b_img.data, img_H, img_W, score_thresh, max_dets, out_res);
   } else if (a == EC_P_ARCH_GROUNDING_DINO || a == EC_P_ARCH_OWLV2) {
     rc = run_openvocab_family(m, b_img.data, img_H, img_W, text_prompts, score_thresh, max_dets, out_res);
-  } else if (a == EC_P_ARCH_YOLOV11 || a == EC_P_ARCH_YOLOV12) {
+  } else if (a == EC_P_ARCH_YOLOV11 || a == EC_P_ARCH_YOLOV12 ||
+             a == EC_P_ARCH_YOLOV11_POSE || a == EC_P_ARCH_YOLOV11_OBB) {
     rc = run_yolo_family(m, b_img.data, img_H, img_W, score_thresh, iou_thresh, max_dets, out_res);
   }
 
@@ -1191,6 +1274,7 @@ int ec_detect_run(
 void ec_detect_result_free(ec_detect_result_t *res) {
   if (!res) return;
   free(res->dets);
+  free(res->keypoints);
   memset(res, 0, sizeof *res);
 }
 
@@ -1521,7 +1605,8 @@ int ec_detect_write_fixture(const char *path, ec_p_arch_t arch, ec_dtype_t dt) {
     snprintf(k, sizeof k, "%sbox_fc1.bias", px);    rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, D, 0, 0, 0, 0.0f);
     snprintf(k, sizeof k, "%sbox_fc2.weight", px);  rc |= ec_p_stb_add_rand(&b,  k, dt, 2, 4, D, 0, 0, sd++, 0.10f);
     snprintf(k, sizeof k, "%sbox_fc2.bias", px);    rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, 4, 0, 0, 0, -0.3f);
-  } else if (arch == EC_P_ARCH_YOLOV11 || arch == EC_P_ARCH_YOLOV12) {
+  } else if (arch == EC_P_ARCH_YOLOV11 || arch == EC_P_ARCH_YOLOV12 ||
+             arch == EC_P_ARCH_YOLOV11_POSE || arch == EC_P_ARCH_YOLOV11_OBB) {
     snprintf(k, sizeof k, "%sstem.weight", px); rc |= ec_p_stb_add_rand(&b,  k, dt, 4, D, 3, 3, 3, sd++, 0.12f);
     snprintf(k, sizeof k, "%sstem.bias", px);   rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, D, 0, 0, 0, 0.0f);
     snprintf(k, sizeof k, "%ss2.weight", px);   rc |= ec_p_stb_add_rand(&b,  k, dt, 4, D, D, 3, 3, sd++, 0.10f);
@@ -1557,6 +1642,18 @@ int ec_detect_write_fixture(const char *path, ec_p_arch_t arch, ec_dtype_t dt) {
       snprintf(k, sizeof k, "%sdetect.cv3.%d.0.bias",   px, s); rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, D, 0, 0, 0, 0.0f);
       snprintf(k, sizeof k, "%sdetect.cv3.%d.1.weight", px, s); rc |= ec_p_stb_add_rand(&b,  k, dt, 4, NC, D, 1, 1, sd++, 0.10f);
       snprintf(k, sizeof k, "%sdetect.cv3.%d.1.bias",   px, s); rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, NC, 0, 0, 0, 0.3f);
+      if (arch == EC_P_ARCH_YOLOV11_POSE) {
+        const int NK = 17;
+        snprintf(k, sizeof k, "%sdetect.cv4.%d.0.weight", px, s); rc |= ec_p_stb_add_rand(&b,  k, dt, 4, D, D, 3, 3, sd++, 0.10f);
+        snprintf(k, sizeof k, "%sdetect.cv4.%d.0.bias",   px, s); rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, D, 0, 0, 0, 0.0f);
+        snprintf(k, sizeof k, "%sdetect.cv4.%d.1.weight", px, s); rc |= ec_p_stb_add_rand(&b,  k, dt, 4, NK * 3, D, 1, 1, sd++, 0.12f);
+        snprintf(k, sizeof k, "%sdetect.cv4.%d.1.bias",   px, s); rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, NK * 3, 0, 0, 0, 0.4f);
+      } else if (arch == EC_P_ARCH_YOLOV11_OBB) {
+        snprintf(k, sizeof k, "%sdetect.cv_ang.%d.0.weight", px, s); rc |= ec_p_stb_add_rand(&b,  k, dt, 4, D, D, 3, 3, sd++, 0.10f);
+        snprintf(k, sizeof k, "%sdetect.cv_ang.%d.0.bias",   px, s); rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, D, 0, 0, 0, 0.0f);
+        snprintf(k, sizeof k, "%sdetect.cv_ang.%d.1.weight", px, s); rc |= ec_p_stb_add_rand(&b,  k, dt, 4, 1, D, 1, 1, sd++, 0.15f);
+        snprintf(k, sizeof k, "%sdetect.cv_ang.%d.1.bias",   px, s); rc |= ec_p_stb_add_const(&b, k, EC_DTYPE_F32, 1, 1, 0, 0, 0, 0.35f);
+      }
     }
   } else if (arch == EC_P_ARCH_DEPTH_ANYTHING_V2 || arch == EC_P_ARCH_DEPTH_ANYTHING_V3) {
     rc |= ec_p_stb_add_rand(&b,  "backbone.patch_embed.weight", dt, 4, D, 3, P, P, sd++, 0.10f);

@@ -88,6 +88,8 @@ typedef struct {
   ec_p_buf_t obj_ptrs[EC_SAM3_MAX_MEM];  // object pointer [fpn_dim] on ctx->dev
   int        mem_frames[EC_SAM3_MAX_MEM];
   float      last_box[4];                // last confident xyxy box (pixel coords)
+  float      anchor_box[4];              // initial prompted ROI box (pixel coords)
+  int        has_spatial_anchor;         // 1 if track was initialized with explicit box/point ROI
   float      last_score;
 } ec_sam3_track_slot_t;
 
@@ -131,6 +133,8 @@ int  ec_sam3_tracker_step(
     ec_sam3_tracker_t *tr,
     const float *frame_chw, int img_H, int img_W,
     ec_sam3_result_t *out_res);
+// Deactivate & free a single tracked object ID without disturbing other active tracks
+int  ec_sam3_tracker_remove_track(ec_sam3_tracker_t *tr, int track_id);
 
 // Synthetic schema-accurate .safetensors fixture generator (F32/F16/BF16/FP8_E4M3/I8)
 // Supports both EC_P_ARCH_SAM3 (facebook/sam3 keys + calibrated presence head) & EC_P_ARCH_SAM2!

@@ -627,6 +627,8 @@ const char *ec_p_arch_name(ec_p_arch_t arch) {
     case EC_P_ARCH_YOLOV12:           return "YOLOv12";
     case EC_P_ARCH_DEPTH_ANYTHING_V2: return "Depth-Anything-V2";
     case EC_P_ARCH_DEPTH_ANYTHING_V3: return "Depth-Anything-V3";
+    case EC_P_ARCH_YOLOV11_POSE:      return "YOLOv11-Pose";
+    case EC_P_ARCH_YOLOV11_OBB:       return "YOLOv11-OBB";
     default:                          return "Unknown";
   }
 }
@@ -646,6 +648,7 @@ ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st) {
   int has_rtdetr = 0, has_rfdetr = 0, has_dfine = 0;
   int has_gdino = 0, has_owlv2 = 0;
   int has_yolo_c2psa = 0, has_yolo12_area = 0, has_yolo_dfl = 0;
+  int has_yolo_pose = 0, has_yolo_obb = 0;
   int has_dpt = 0, has_dpt_conf = 0;
 
   for (uint32_t i = 0; i < st->n_tensors; i++) {
@@ -672,6 +675,10 @@ ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st) {
         has_substr(n, "feat_map.") || has_substr(n, "text_backbone.")) has_gdino = 1;
     if (has_prefix(n, "owlv2.") || has_substr(n, "objectness_head.") ||
         has_substr(n, "class_head.dense0.")) has_owlv2 = 1;
+    if (has_prefix(n, "yolo11_pose.") || has_substr(n, "detect.cv4.") || has_substr(n, "kpt_head."))
+      has_yolo_pose = 1;
+    if (has_prefix(n, "yolo11_obb.") || has_substr(n, "detect.cv_ang.") || has_substr(n, "angle_head."))
+      has_yolo_obb = 1;
     if (has_prefix(n, "yolo12.") || has_substr(n, "a2c2f.") || has_substr(n, "area_attn."))
       has_yolo12_area = 1;
     if (has_prefix(n, "yolo11.") || has_substr(n, "c2psa.") || has_substr(n, "c3k2."))
@@ -696,6 +703,8 @@ ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st) {
   if (has_dfine)                    return EC_P_ARCH_DFINE;
   if (has_rfdetr)                   return EC_P_ARCH_RFDETR;
   if (has_rtdetr)                   return EC_P_ARCH_RTDETR;
+  if (has_yolo_pose)                return EC_P_ARCH_YOLOV11_POSE;
+  if (has_yolo_obb)                 return EC_P_ARCH_YOLOV11_OBB;
   if (has_yolo12_area)              return EC_P_ARCH_YOLOV12;
   if (has_yolo_c2psa || has_yolo_dfl) return EC_P_ARCH_YOLOV11;
   return EC_P_ARCH_UNKNOWN;
@@ -2124,6 +2133,108 @@ int ec_p_nms(
   return kept;
 }
 
+typedef struct { float x, y; } obb_pt_t;
+
+static void obb_corners_ccw(const float b[5], obb_pt_t out[4]) {
+  float cx = b[0], cy = b[1], hw = 0.5f * b[2], hh = 0.5f * b[3];
+  float ca = cosf(b[4]), sa = sinf(b[4]);
+  float dx_w = hw * ca, dy_w = hw * sa;
+  float dx_h = -hh * sa, dy_h = hh * ca;
+  out[0] = (obb_pt_t){ cx - dx_w - dx_h, cy - dy_w - dy_h };
+  out[1] = (obb_pt_t){ cx + dx_w - dx_h, cy + dy_w - dy_h };
+  out[2] = (obb_pt_t){ cx + dx_w + dx_h, cy + dy_w + dy_h };
+  out[3] = (obb_pt_t){ cx - dx_w + dx_h, cy - dy_w + dy_h };
+}
+
+static float obb_cross(obb_pt_t a, obb_pt_t b, obb_pt_t p) {
+  return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+
+float ec_p_obb_iou(const float a[5], const float b[5]) {
+  if (!a || !b || a[2] <= 0.0f || a[3] <= 0.0f || b[2] <= 0.0f || b[3] <= 0.0f) return 0.0f;
+  float area_a = a[2] * a[3];
+  float area_b = b[2] * b[3];
+  obb_pt_t poly[16], tmp[16], clip[4];
+  obb_corners_ccw(a, poly);
+  obb_corners_ccw(b, clip);
+  int n = 4;
+
+  for (int e = 0; e < 4 && n > 0; e++) {
+    obb_pt_t c0 = clip[e], c1 = clip[(e + 1) & 3];
+    int m = 0;
+    obb_pt_t s = poly[n - 1];
+    float ds = obb_cross(c0, c1, s);
+    for (int i = 0; i < n; i++) {
+      obb_pt_t p = poly[i];
+      float dp = obb_cross(c0, c1, p);
+      if (dp >= 0.0f) {
+        if (ds < 0.0f && m < 16) {
+          float den = ds - dp;
+          float t = (fabsf(den) > 1e-12f) ? (ds / den) : 0.0f;
+          tmp[m++] = (obb_pt_t){ s.x + t * (p.x - s.x), s.y + t * (p.y - s.y) };
+        }
+        if (m < 16) tmp[m++] = p;
+      } else if (ds >= 0.0f && m < 16) {
+        float den = ds - dp;
+        float t = (fabsf(den) > 1e-12f) ? (ds / den) : 0.0f;
+        tmp[m++] = (obb_pt_t){ s.x + t * (p.x - s.x), s.y + t * (p.y - s.y) };
+      }
+      s = p;
+      ds = dp;
+    }
+    n = m;
+    for (int i = 0; i < n; i++) poly[i] = tmp[i];
+  }
+  if (n < 3) return 0.0f;
+  float sum = 0.0f;
+  for (int i = 0; i < n; i++) {
+    int j = (i + 1 == n) ? 0 : (i + 1);
+    sum += poly[i].x * poly[j].y - poly[j].x * poly[i].y;
+  }
+  float inter = 0.5f * fabsf(sum);
+  float uni = area_a + area_b - inter;
+  return (uni > 1e-7f) ? (inter / uni) : 0.0f;
+}
+
+int ec_p_nms_obb(
+    const ec_p_det_t *in_dets, int n_in,
+    float score_thresh, float iou_thresh, int class_agnostic, int max_keep,
+    ec_p_det_t *out_dets) {
+  if (!in_dets || !out_dets || n_in <= 0 || max_keep <= 0) return 0;
+  ec_p_det_t *cand = (ec_p_det_t *)malloc((size_t)n_in * sizeof(ec_p_det_t));
+  if (!cand) return -1;
+  int n_cand = 0;
+  for (int i = 0; i < n_in; i++) {
+    if (in_dets[i].score >= score_thresh) cand[n_cand++] = in_dets[i];
+  }
+  if (n_cand == 0) { free(cand); return 0; }
+  qsort(cand, (size_t)n_cand, sizeof(ec_p_det_t), cmp_det_desc);
+
+  uint8_t *suppressed = (uint8_t *)calloc((size_t)n_cand, 1);
+  if (!suppressed) { free(cand); return -1; }
+  int kept = 0;
+  for (int i = 0; i < n_cand && kept < max_keep; i++) {
+    if (suppressed[i]) continue;
+    out_dets[kept++] = cand[i];
+    float oa[5] = {
+      0.5f * (cand[i].x1 + cand[i].x2), 0.5f * (cand[i].y1 + cand[i].y2),
+      cand[i].x2 - cand[i].x1, cand[i].y2 - cand[i].y1, cand[i].angle_rad
+    };
+    for (int j = i + 1; j < n_cand; j++) {
+      if (suppressed[j]) continue;
+      if (!class_agnostic && cand[j].class_id != cand[i].class_id) continue;
+      float ob[5] = {
+        0.5f * (cand[j].x1 + cand[j].x2), 0.5f * (cand[j].y1 + cand[j].y2),
+        cand[j].x2 - cand[j].x1, cand[j].y2 - cand[j].y1, cand[j].angle_rad
+      };
+      if (ec_p_obb_iou(oa, ob) > iou_thresh) suppressed[j] = 1;
+    }
+  }
+  free(suppressed);
+  free(cand);
+  return kept;
+}
+
 int ec_p_mask_upsample_binarize(
     ec_p_ctx_t *ctx,
     const float *mask_logits_dev, int Hm, int Wm,
@@ -2458,7 +2569,11 @@ static unsigned char *load_pnm_rgb(const char *path, int *out_w, int *out_h) {
       free(gray);
     }
     if (maxv != 255) {
-      for (size_t i = 0; i < npix * 3u; i++) rgb[i] = (unsigned char)((rgb[i] * 255u) / (unsigned)maxv);
+      for (size_t i = 0; i < npix * 3u; i++) {
+        unsigned v = rgb[i];
+        if (v > (unsigned)maxv) v = (unsigned)maxv;
+        rgb[i] = (unsigned char)((v * 255u) / (unsigned)maxv);
+      }
     }
   } else {
     char tok[32];

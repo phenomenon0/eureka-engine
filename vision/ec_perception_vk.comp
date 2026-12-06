@@ -846,3 +846,84 @@ void main() {
   store_b7(idx, acc);
 }
 #endif
+
+// =========================================================================
+// 12. OP_CAST_X_F16: Pack F32 X[N] -> F16 pairs (uint[N/2]) for CoopMat
+//     b0=X (F32), b7=X_f16 (packed uint32 pairs), p0=n_pairs (N/2)
+// =========================================================================
+#ifdef OP_CAST_X_F16
+layout(local_size_x = 256) in;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.p0) return;
+  float v0 = f32_b0(i * 2u + 0u);
+  float v1 = f32_b0(i * 2u + 1u);
+  b7[pc.o7 + i] = packHalf2x16(vec2(v0, v1));
+}
+#endif
+
+// =========================================================================
+// 13. OP_CAST_X_BF16: Pack F32 X[N] -> BF16 RNE pairs (uint[N/2]) for CoopMat
+//     b0=X (F32), b7=X_bf16 (packed uint32 pairs), p0=n_pairs (N/2)
+// =========================================================================
+#ifdef OP_CAST_X_BF16
+layout(local_size_x = 256) in;
+uint f32_to_bf16_u16(float x) {
+  uint u = floatBitsToUint(x);
+  uint lsb = (u >> 16u) & 1u;
+  return (u + 0x7fffu + lsb) >> 16u;
+}
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i >= pc.p0) return;
+  uint b0_v = f32_to_bf16_u16(f32_b0(i * 2u + 0u));
+  uint b1_v = f32_to_bf16_u16(f32_b0(i * 2u + 1u));
+  b7[pc.o7 + i] = (b0_v & 0xffffu) | (b1_v << 16u);
+}
+#endif
+
+// =========================================================================
+// 14. OP_QUANT_X_I8: Per-row symmetric INT8 quantize F32 X[M,K] -> I8 quads + x_scale[M]
+//     b0=X (F32), b6=x_scale (F32[M]), b7=X_i8 (packed 4xI8 uint[M*K/4])
+//     p0=M, p1=K (multiple of 4). Grid: (M, 1, 1), local_size = (256, 1, 1)
+// =========================================================================
+#ifdef OP_QUANT_X_I8
+layout(local_size_x = 256) in;
+shared float sm[256];
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint M = pc.p0, K = pc.p1;
+  if (row >= M) return;
+  uint lid = gl_LocalInvocationID.x;
+  uint base = row * K;
+
+  float mx = 0.0;
+  for (uint k = lid; k < K; k += 256u) {
+    mx = max(mx, abs(f32_b0(base + k)));
+  }
+  sm[lid] = mx;
+  memoryBarrierShared();
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) sm[lid] = max(sm[lid], sm[lid + s]);
+    memoryBarrierShared();
+    barrier();
+  }
+  float scale = max(sm[0] / 127.0, 1e-8);
+  if (lid == 0u) store_b6(row, scale);
+  float inv_s = 1.0 / scale;
+
+  uint K4 = K >> 2u;
+  uint out_base = row * K4;
+  for (uint kq = lid; kq < K4; kq += 256u) {
+    uint k0 = base + kq * 4u;
+    int q0 = clamp(int(roundEven(f32_b0(k0 + 0u) * inv_s)), -127, 127);
+    int q1 = clamp(int(roundEven(f32_b0(k0 + 1u) * inv_s)), -127, 127);
+    int q2 = clamp(int(roundEven(f32_b0(k0 + 2u) * inv_s)), -127, 127);
+    int q3 = clamp(int(roundEven(f32_b0(k0 + 3u) * inv_s)), -127, 127);
+    uint pack = (uint(q0) & 0xffu) | ((uint(q1) & 0xffu) << 8u) |
+                ((uint(q2) & 0xffu) << 16u) | ((uint(q3) & 0xffu) << 24u);
+    b7[pc.o7 + out_base + kq] = pack;
+  }
+}
+#endif
