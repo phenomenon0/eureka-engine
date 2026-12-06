@@ -140,7 +140,7 @@ static inline double ink_now_ms(void) {
   return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
 #else
   struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
+  timespec_get(&ts, TIME_UTC);
   return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
 #endif
 }

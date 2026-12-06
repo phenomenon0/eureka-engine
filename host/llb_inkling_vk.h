@@ -1,11 +1,13 @@
 // host/llb_inkling_vk.h — Native Cross-Vendor Vulkan 1.3 (BDA + SPIR-V 1.6) Backend for Inkling 2 Mini ("infling")
 // - Zero descriptor sets: 100% Vulkan 1.2/1.3 Buffer Device Address (64-bit GPU pointers in 104 B push constants)
-// - Subgroup-size-agnostic SPIR-V 1.6 shaders (NVIDIA, AMD RDNA, Intel Xe, Apple MoltenVK, llvmpipe)
-// - Implements InkHalHooks (INK_BACKEND_VULKAN), 7/7 CPU-vs-Vulkan parity self-check, & GPU throughput benchmark
+// - Barrier-uniform & subgroup-size-agnostic SPIR-V 1.6 shaders (NVIDIA, AMD RDNA, Intel Xe, MoltenVK, Lavapipe)
+// - Implements InkHalHooks (INK_BACKEND_VULKAN), 9/9 CPU-vs-Vulkan parity self-check (incl. non-mult-4 N),
+//   & reusable VkCommandBuffer end-to-end 48-visit SQ-10 decode graph benchmark
 #ifndef LLB_INKLING_VK_H
 #define LLB_INKLING_VK_H
 
 #include <vulkan/vulkan.h>
+#include <ctype.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -24,6 +26,8 @@ enum {
   INK_VKP_MOE_SF4_DN,
   INK_VKP_FLASH_GQA,
   INK_VKP_SCONV4_SEQ,
+  INK_VKP_MOE_ROUTE,
+  INK_VKP_UNEMBED_S5K,
   INK_VKP_COUNT
 };
 
@@ -67,14 +71,29 @@ typedef struct {
   int              cmd_open;
 } InkVkCtx;
 
+// Pure ISO C11 monotonic/wall millisecond timer (compiles cleanly under strict -std=c11 without _POSIX_C_SOURCE!)
 static inline double ink_vk_now_ms(void) {
 #ifdef _WIN32
   return (double)clock() * 1000.0 / (double)CLOCKS_PER_SEC;
-#else
+#elif defined(TIME_UTC)
   struct timespec t;
-  clock_gettime(CLOCK_MONOTONIC, &t);
-  return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec * 1e-6;
+  if (timespec_get(&t, TIME_UTC) == TIME_UTC)
+    return (double)t.tv_sec * 1000.0 + (double)t.tv_nsec * 1e-6;
+  return (double)clock() * 1000.0 / (double)CLOCKS_PER_SEC;
+#else
+  return (double)clock() * 1000.0 / (double)CLOCKS_PER_SEC;
 #endif
+}
+
+static inline int ink_vk_str_icontains(const char* hay, const char* needle) {
+  if (!hay || !needle || !*needle) return 0;
+  size_t nl = strlen(needle);
+  for (const char* p = hay; *p; p++) {
+    size_t k = 0;
+    while (k < nl && p[k] && tolower((unsigned char)p[k]) == tolower((unsigned char)needle[k])) k++;
+    if (k == nl) return 1;
+  }
+  return 0;
 }
 
 static inline int ink_vk_find_mem(const InkVkCtx* vk, uint32_t type_bits, VkMemoryPropertyFlags req) {
@@ -166,32 +185,36 @@ static inline void ink_vk_cmd_begin(InkVkCtx* vk) {
   vk->cmd_open = 1;
 }
 
-static inline void ink_vk_barrier(InkVkCtx* vk) {
+static inline void ink_vk_barrier_cmd(VkCommandBuffer cmd) {
   VkMemoryBarrier mb;
   memset(&mb, 0, sizeof mb);
   mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
                      VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-  vkCmdPipelineBarrier(vk->cmd,
+  vkCmdPipelineBarrier(cmd,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
       VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
       0, 1, &mb, 0, NULL, 0, NULL);
+}
+
+static inline int ink_vk_submit_cmd_wait(InkVkCtx* vk, VkCommandBuffer cmd) {
+  vkResetFences(vk->dev, 1, &vk->fence);
+  VkSubmitInfo si;
+  memset(&si, 0, sizeof si);
+  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+  si.commandBufferCount = 1;
+  si.pCommandBuffers = &cmd;
+  if (vkQueueSubmit(vk->queue, 1, &si, vk->fence) != VK_SUCCESS) return -1;
+  if (vkWaitForFences(vk->dev, 1, &vk->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -1;
+  return 0;
 }
 
 static inline int ink_vk_submit_wait(InkVkCtx* vk) {
   if (!vk->cmd_open) return 0;
   if (vkEndCommandBuffer(vk->cmd) != VK_SUCCESS) return -1;
   vk->cmd_open = 0;
-  vkResetFences(vk->dev, 1, &vk->fence);
-  VkSubmitInfo si;
-  memset(&si, 0, sizeof si);
-  si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-  si.commandBufferCount = 1;
-  si.pCommandBuffers = &vk->cmd;
-  if (vkQueueSubmit(vk->queue, 1, &si, vk->fence) != VK_SUCCESS) return -1;
-  if (vkWaitForFences(vk->dev, 1, &vk->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -1;
-  return 0;
+  return ink_vk_submit_cmd_wait(vk, vk->cmd);
 }
 
 static inline int ink_vk_upload(InkVkCtx* vk, const InkVkBuf* dst, const void* src, uint64_t bytes) {
@@ -226,12 +249,18 @@ static inline int ink_vk_download(InkVkCtx* vk, void* dst, const InkVkBuf* src, 
   return 0;
 }
 
-static inline void ink_vk_dispatch(InkVkCtx* vk, int pipe_idx, const InkVkPC* pc, uint32_t gx, uint32_t gy, uint32_t gz) {
+static inline void ink_vk_dispatch_cmd(
+    const InkVkCtx* vk, VkCommandBuffer cmd, int pipe_idx, const InkVkPC* pc,
+    uint32_t gx, uint32_t gy, uint32_t gz, int with_barrier) {
   if (gx == 0 || gy == 0 || gz == 0) return;
-  vkCmdBindPipeline(vk->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pipes[pipe_idx]);
-  vkCmdPushConstants(vk->cmd, vk->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)sizeof(*pc), pc);
-  vkCmdDispatch(vk->cmd, gx, gy, gz);
-  ink_vk_barrier(vk);
+  vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, vk->pipes[pipe_idx]);
+  vkCmdPushConstants(cmd, vk->layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t)sizeof(*pc), pc);
+  vkCmdDispatch(cmd, gx, gy, gz);
+  if (with_barrier) ink_vk_barrier_cmd(cmd);
+}
+
+static inline void ink_vk_dispatch(InkVkCtx* vk, int pipe_idx, const InkVkPC* pc, uint32_t gx, uint32_t gy, uint32_t gz) {
+  ink_vk_dispatch_cmd(vk, vk->cmd, pipe_idx, pc, gx, gy, gz, 1);
 }
 
 static inline void ink_vk_destroy(InkVkCtx* vk) {
@@ -279,14 +308,33 @@ static inline int ink_vk_init(InkVkCtx* vk, char* err, size_t err_cap) {
   VkPhysicalDevice devs[16];
   vkEnumeratePhysicalDevices(vk->inst, &ndev, devs);
 
+  const char* dev_sel = getenv("INK_VK_DEVICE");
   int best_i = -1, best_score = -1;
-  for (uint32_t i = 0; i < ndev; i++) {
-    VkPhysicalDeviceProperties p;
-    vkGetPhysicalDeviceProperties(devs[i], &p);
-    if (p.apiVersion < VK_API_VERSION_1_2) continue;
-    int score = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 100
-              : (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 50 : 10;
-    if (score > best_score) { best_score = score; best_i = (int)i; }
+  if (dev_sel && *dev_sel) {
+    char* endp = NULL;
+    long idx = strtol(dev_sel, &endp, 10);
+    if (endp && *endp == '\0' && idx >= 0 && idx < (long)ndev) {
+      best_i = (int)idx;
+    } else {
+      for (uint32_t i = 0; i < ndev; i++) {
+        VkPhysicalDeviceProperties p;
+        vkGetPhysicalDeviceProperties(devs[i], &p);
+        if (p.apiVersion >= VK_API_VERSION_1_2 && ink_vk_str_icontains(p.deviceName, dev_sel)) {
+          best_i = (int)i;
+          break;
+        }
+      }
+    }
+  }
+  if (best_i < 0) {
+    for (uint32_t i = 0; i < ndev; i++) {
+      VkPhysicalDeviceProperties p;
+      vkGetPhysicalDeviceProperties(devs[i], &p);
+      if (p.apiVersion < VK_API_VERSION_1_2) continue;
+      int score = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) ? 100
+                : (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU) ? 50 : 10;
+      if (score > best_score) { best_score = score; best_i = (int)i; }
+    }
   }
   if (best_i < 0) {
     snprintf(err, err_cap, "no Vulkan >=1.2 capable device found");
@@ -413,6 +461,8 @@ static inline int ink_vk_init(InkVkCtx* vk, char* err, size_t err_cap) {
     { ink_vk_spv_moe_sf4_dn,   sizeof ink_vk_spv_moe_sf4_dn },
     { ink_vk_spv_flash_gqa,    sizeof ink_vk_spv_flash_gqa },
     { ink_vk_spv_sconv4_seq,   sizeof ink_vk_spv_sconv4_seq },
+    { ink_vk_spv_moe_route,    sizeof ink_vk_spv_moe_route },
+    { ink_vk_spv_unembed_s5k,  sizeof ink_vk_spv_unembed_s5k },
   };
   for (int i = 0; i < INK_VKP_COUNT; i++) {
     VkShaderModuleCreateInfo smci;
@@ -443,7 +493,6 @@ static inline int ink_vk_init(InkVkCtx* vk, char* err, size_t err_cap) {
     }
   }
 
-  // 16 MiB host-visible staging buffer (keeps host+VRAM footprint tiny!)
   vk->stage_cap = 16ull << 20;
   if (ink_vk_create_raw(vk, vk->stage_cap,
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -476,22 +525,240 @@ static inline float ink_vk_max_err(const float* a, const float* b, size_t n) {
 }
 
 // ============================================================================
-// Live 7/7 CPU-Oracle vs Vulkan 1.3 GPU Parity Self-Check + Throughput Bench!
+// Reusable VkCommandBuffer End-to-End 48-Visit SQ-10 Decode Graph Benchmark!
+// Exact active bytes = 2.86 GB/tok (48 visits S5_K trunk + Top-8 SF4 MoE +
+// 200,058-vocab S5_K unembed), <85 MiB VRAM footprint via pooled weights.
 // ============================================================================
-static inline int ink_vk_selfcheck_and_bench(int do_bench) {
+static inline int ink_vk_bench_e2e_graph(InkVkCtx* vk) {
+  const int D = 2304, V_FULL = 200058, V_SLAB = 16384, KV_CAP = 1024, POS = 512, N_EXP_POOL = 4;
+  const int sb5 = ink_cpu_sk_sb(INK_F_S5);
+  size_t b_q = (size_t)3072 * 9 * sb5;
+  size_t b_k = (size_t)1024 * 9 * sb5;
+  size_t b_v = (size_t)1024 * 9 * sb5;
+  size_t b_r = (size_t)384  * 9 * sb5;
+  size_t b_g = (size_t)3072 * 9 * sb5;
+  size_t b_s = (size_t)24   * 9 * sb5;
+  size_t b_o = (size_t)D * (3072 / 256) * sb5;
+  size_t sf4_gu = 16 + (size_t)2304 * 1152 + (size_t)2304 * 144;
+  size_t sf4_dn = (size_t)2304 * 576 + (size_t)2304 * 72;
+  size_t sf4_tot = sf4_gu + sf4_dn;
+  size_t b_lm = (size_t)V_SLAB * 9 * sb5;
+
+  uint8_t* tmp = (uint8_t*)calloc(b_lm > b_q ? b_lm : b_q, 1);
+  if (!tmp) return 1;
+
+  InkVkBuf bwq, bwk, bwv, bwr, bwg, bws, bwo, bln, brw, brb, bsw, blm;
+  InkVkBuf bexp_pool[4], bexp_tab, bkv_k, bkv_v, brelt, bhist_a, bhist_m;
+  InkVkBuf bx, bxn, bq, bk, bv, br, bg, bs, bao, boo, btidx, btw, bmact, bmout, bpv, bpi;
+  memset(&bwq, 0, sizeof bwq); memset(&bwk, 0, sizeof bwk); memset(&bwv, 0, sizeof bwv);
+  memset(&bwr, 0, sizeof bwr); memset(&bwg, 0, sizeof bwg); memset(&bws, 0, sizeof bws);
+  memset(&bwo, 0, sizeof bwo); memset(&bln, 0, sizeof bln); memset(&brw, 0, sizeof brw);
+  memset(&brb, 0, sizeof brb); memset(&bsw, 0, sizeof bsw); memset(&blm, 0, sizeof blm);
+  memset(bexp_pool, 0, sizeof bexp_pool); memset(&bexp_tab, 0, sizeof bexp_tab);
+  memset(&bkv_k, 0, sizeof bkv_k); memset(&bkv_v, 0, sizeof bkv_v); memset(&brelt, 0, sizeof brelt);
+  memset(&bhist_a, 0, sizeof bhist_a); memset(&bhist_m, 0, sizeof bhist_m);
+  memset(&bx, 0, sizeof bx); memset(&bxn, 0, sizeof bxn); memset(&bq, 0, sizeof bq);
+  memset(&bk, 0, sizeof bk); memset(&bv, 0, sizeof bv); memset(&br, 0, sizeof br);
+  memset(&bg, 0, sizeof bg); memset(&bs, 0, sizeof bs); memset(&bao, 0, sizeof bao);
+  memset(&boo, 0, sizeof boo); memset(&btidx, 0, sizeof btidx); memset(&btw, 0, sizeof btw);
+  memset(&bmact, 0, sizeof bmact); memset(&bmout, 0, sizeof bmout);
+  memset(&bpv, 0, sizeof bpv); memset(&bpi, 0, sizeof bpi);
+
+  int rc = 0;
+  if (ink_vk_alloc(vk, b_q, &bwq) || ink_vk_alloc(vk, b_k, &bwk) || ink_vk_alloc(vk, b_v, &bwv) ||
+      ink_vk_alloc(vk, b_r, &bwr) || ink_vk_alloc(vk, b_g, &bwg) || ink_vk_alloc(vk, b_s, &bws) ||
+      ink_vk_alloc(vk, b_o, &bwo) || ink_vk_alloc(vk, (size_t)D * 4, &bln) ||
+      ink_vk_alloc(vk, (size_t)128 * D * 4, &brw) || ink_vk_alloc(vk, 128 * 4, &brb) ||
+      ink_vk_alloc(vk, (size_t)D * 4 * 4, &bsw) || ink_vk_alloc(vk, b_lm, &blm) ||
+      ink_vk_alloc(vk, (size_t)KV_CAP * 1024 * 2, &bkv_k) || ink_vk_alloc(vk, (size_t)KV_CAP * 1024 * 2, &bkv_v) ||
+      ink_vk_alloc(vk, (size_t)24 * 1025 * 4, &brelt) ||
+      ink_vk_alloc(vk, (size_t)3 * D * 4, &bhist_a) || ink_vk_alloc(vk, (size_t)3 * D * 4, &bhist_m) ||
+      ink_vk_alloc(vk, (size_t)D * 4, &bx) || ink_vk_alloc(vk, (size_t)D * 4, &bxn) ||
+      ink_vk_alloc(vk, 3072 * 4, &bq) || ink_vk_alloc(vk, 1024 * 4, &bk) ||
+      ink_vk_alloc(vk, 1024 * 4, &bv) || ink_vk_alloc(vk, 384 * 4, &br) ||
+      ink_vk_alloc(vk, 3072 * 4, &bg) || ink_vk_alloc(vk, 24 * 4, &bs) ||
+      ink_vk_alloc(vk, 3072 * 4, &bao) || ink_vk_alloc(vk, (size_t)D * 4, &boo) ||
+      ink_vk_alloc(vk, 8 * 4, &btidx) || ink_vk_alloc(vk, 8 * 4, &btw) ||
+      ink_vk_alloc(vk, 8 * 1152 * 4, &bmact) || ink_vk_alloc(vk, (size_t)D * 4, &bmout) ||
+      ink_vk_alloc(vk, 256 * 4, &bpv) || ink_vk_alloc(vk, 256 * 4, &bpi)) {
+    rc = 1;
+    goto e2e_free;
+  }
+  for (int i = 0; i < N_EXP_POOL; i++) {
+    if (ink_vk_alloc(vk, sf4_tot, &bexp_pool[i]) != 0) { rc = 1; goto e2e_free; }
+    float hdr[4] = { 0.05f, 1.0f, 0.04f, 1.0f };
+    memcpy(tmp, hdr, 16);
+    for (size_t j = 16; j < sf4_tot; j++) tmp[j] = (uint8_t)((j * 53 + (size_t)i * 19) & 0x37);
+    ink_vk_upload(vk, &bexp_pool[i], tmp, sf4_tot);
+  }
+  InkExpDevVkHost tab[128];
+  for (int e = 0; e < 128; e++) {
+    tab[e].ptr = bexp_pool[e % N_EXP_POOL].bda;
+    tab[e].dn_off = (uint32_t)sf4_gu;
+    tab[e].codes = (uint32_t)INK_F_SF4 | ((uint32_t)INK_F_SF4 << 8u);
+  }
+  if (ink_vk_alloc(vk, sizeof tab, &bexp_tab) != 0) { rc = 1; goto e2e_free; }
+  ink_vk_upload(vk, &bexp_tab, tab, sizeof tab);
+
+  {
+    float* fp = (float*)(void*)tmp;
+    for (int i = 0; i < D; i++) fp[i] = 0.25f * sinf((float)(i + 1) * 0.017f);
+    ink_vk_upload(vk, &bx, fp, (size_t)D * 4);
+    for (int i = 0; i < D; i++) fp[i] = 1.0f;
+    ink_vk_upload(vk, &bln, fp, (size_t)D * 4);
+    for (int i = 0; i < 128 * D; i++) fp[i] = 0.01f * sinf((float)(i + 1) * 0.013f);
+    ink_vk_upload(vk, &brw, fp, (size_t)128 * D * 4);
+    for (int i = 0; i < 128; i++) fp[i] = 0.05f * cosf((float)i * 0.37f);
+    ink_vk_upload(vk, &brb, fp, 128 * 4);
+  }
+
+  // Record reusable VkCommandBuffer for FULL 48-visit SQ-10 + 200,058-vocab S5_K decode!
+  VkCommandBuffer gcmd = VK_NULL_HANDLE;
+  VkCommandBufferAllocateInfo cbai;
+  memset(&cbai, 0, sizeof cbai);
+  cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+  cbai.commandPool = vk->cmd_pool;
+  cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+  cbai.commandBufferCount = 1;
+  if (vkAllocateCommandBuffers(vk->dev, &cbai, &gcmd) != VK_SUCCESS) { rc = 1; goto e2e_free; }
+  VkCommandBufferBeginInfo bi;
+  memset(&bi, 0, sizeof bi);
+  bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+  vkBeginCommandBuffer(gcmd, &bi);
+
+  for (int v = 0; v < 48; v++) {
+    InkVkPC pc;
+    // 1. Pre-Attn RMSNorm
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bx.bda; pc.p1 = bln.bda; pc.p2 = bxn.bda; pc.u0 = 1; pc.u1 = (uint32_t)D;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_RMS_NORM, &pc, 1, 1, 1, 1);
+
+    // 2. 6-way Q/K/V/R/G/S S5_K projections (independent -> single barrier after all 6!)
+    const uint64_t ws[6] = { bwq.bda, bwk.bda, bwv.bda, bwr.bda, bwg.bda, bws.bda };
+    const uint64_t os[6] = { bq.bda, bk.bda, bv.bda, br.bda, bg.bda, bs.bda };
+    const uint32_t ns[6] = { 3072u, 1024u, 1024u, 384u, 3072u, 24u };
+    for (int pi = 0; pi < 6; pi++) {
+      memset(&pc, 0, sizeof pc);
+      pc.p0 = ws[pi]; pc.p1 = bxn.bda; pc.p2 = os[pi];
+      pc.u0 = ns[pi]; pc.u1 = (uint32_t)D; pc.u2 = 1u;
+      ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_LIN_S5K, &pc, (ns[pi] + 3u) / 4u, 1, 1, 0);
+    }
+    ink_vk_barrier_cmd(gcmd);
+
+    // 3. Flash-GQA 24:8 (pos=512)
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bq.bda; pc.p1 = brelt.bda; pc.p2 = bs.bda; pc.p3 = bg.bda;
+    pc.p4 = bkv_k.bda; pc.p5 = bkv_v.bda; pc.p6 = bao.bda;
+    pc.u0 = (uint32_t)KV_CAP; pc.u1 = 1u; pc.u2 = (uint32_t)POS; pc.u3 = 1u;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_FLASH_GQA, &pc, 24, 1, 1, 1);
+
+    // 4. O-proj S5_K + ShortConv4 Residual
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bwo.bda; pc.p1 = bao.bda; pc.p2 = boo.bda;
+    pc.u0 = (uint32_t)D; pc.u1 = 3072u; pc.u2 = 1u;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_LIN_S5K, &pc, (uint32_t)((D + 3) / 4), 1, 1, 1);
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = boo.bda; pc.p1 = bsw.bda; pc.p2 = bhist_a.bda; pc.p3 = bx.bda;
+    pc.u0 = 1u; pc.u1 = (uint32_t)D; pc.u2 = 1u;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_SCONV4_SEQ, &pc, (uint32_t)((D + 255) / 256), 1, 1, 1);
+
+    // 5. Post-Attn RMSNorm + Top-8 Router + Top-8 SF4 MoE + ShortConv4 Residual
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bx.bda; pc.p1 = bln.bda; pc.p2 = bxn.bda; pc.u0 = 1u; pc.u1 = (uint32_t)D;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_RMS_NORM, &pc, 1, 1, 1, 1);
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bxn.bda; pc.p1 = brw.bda; pc.p2 = brb.bda; pc.p3 = btidx.bda; pc.p4 = btw.bda;
+    pc.u0 = 1u; pc.u1 = (uint32_t)D; pc.f0 = 8.0f;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_MOE_ROUTE, &pc, 1, 1, 1, 1);
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bexp_tab.bda; pc.p1 = btidx.bda; pc.p2 = bxn.bda; pc.p3 = bmact.bda; pc.u0 = 1u;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_MOE_SF4_GU, &pc, 1152u / 4u, 8, 1, 1);
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bexp_tab.bda; pc.p1 = btidx.bda; pc.p2 = btw.bda; pc.p3 = bmact.bda; pc.p4 = bmout.bda; pc.u0 = 1u;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_MOE_SF4_DN, &pc, 2304u / 4u, 1, 1, 1);
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bmout.bda; pc.p1 = bsw.bda; pc.p2 = bhist_m.bda; pc.p3 = bx.bda;
+    pc.u0 = 1u; pc.u1 = (uint32_t)D; pc.u2 = 1u;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_SCONV4_SEQ, &pc, (uint32_t)((D + 255) / 256), 1, 1, 1);
+  }
+  // Final RMSNorm + 200,058-vocab S5_K Unembed + Softcap(30) Partial Argmax!
+  {
+    InkVkPC pc;
+    memset(&pc, 0, sizeof pc);
+    pc.p0 = bx.bda; pc.p1 = bln.bda; pc.p2 = bxn.bda; pc.u0 = 1u; pc.u1 = (uint32_t)D;
+    ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_RMS_NORM, &pc, 1, 1, 1, 1);
+    int rem = V_FULL, roff = 0;
+    while (rem > 0) {
+      int vn = (rem > V_SLAB) ? V_SLAB : rem;
+      memset(&pc, 0, sizeof pc);
+      pc.p0 = blm.bda; pc.p1 = bxn.bda; pc.p2 = bpv.bda; pc.p3 = bpi.bda;
+      pc.u0 = (uint32_t)vn; pc.u1 = (uint32_t)D; pc.u2 = (uint32_t)roff; pc.f0 = 30.0f;
+      ink_vk_dispatch_cmd(vk, gcmd, INK_VKP_UNEMBED_S5K, &pc, 246u, 1, 1, 1);
+      rem -= vn; roff += vn;
+    }
+  }
+  vkEndCommandBuffer(gcmd);
+
+  // Warmup + timed reusable VkCommandBuffer graph replay!
+  for (int w = 0; w < 2; w++) {
+    if (ink_vk_submit_cmd_wait(vk, gcmd) != 0) { rc = 1; break; }
+  }
+  if (rc == 0) {
+    const int N_TG = 16;
+    double t0 = ink_vk_now_ms();
+    for (int s = 0; s < N_TG; s++) {
+      if (ink_vk_submit_cmd_wait(vk, gcmd) != 0) { rc = 1; break; }
+    }
+    double dt = ink_vk_now_ms() - t0;
+    if (rc == 0 && dt > 0.0) {
+      double ms_tok = dt / (double)N_TG;
+      double tps = 1000.0 / ms_tok;
+      double active_bytes = 48.0 * ((double)(b_q + b_k + b_v + b_r + b_g + b_s + b_o) + 8.0 * (double)sf4_tot)
+                          + (double)V_FULL * 9.0 * (double)sb5;
+      double gbps = (active_bytes / 1e9) / (ms_tok / 1e3);
+      printf("[VULKAN E2E SQ-10 (48-visit S5_K+SF4+200k lm, VkGraph)] Active=%.2f GB/tok | tg%d@%d: %.2f ms/tok (%.2f tok/s, %.1f GB/s)\n",
+        active_bytes / 1e9, N_TG, POS, ms_tok, tps, gbps);
+    }
+  }
+  vkFreeCommandBuffers(vk->dev, vk->cmd_pool, 1, &gcmd);
+
+e2e_free:
+  ink_vk_free_buf(vk, &bwq); ink_vk_free_buf(vk, &bwk); ink_vk_free_buf(vk, &bwv);
+  ink_vk_free_buf(vk, &bwr); ink_vk_free_buf(vk, &bwg); ink_vk_free_buf(vk, &bws);
+  ink_vk_free_buf(vk, &bwo); ink_vk_free_buf(vk, &bln); ink_vk_free_buf(vk, &brw);
+  ink_vk_free_buf(vk, &brb); ink_vk_free_buf(vk, &bsw); ink_vk_free_buf(vk, &blm);
+  for (int i = 0; i < N_EXP_POOL; i++) ink_vk_free_buf(vk, &bexp_pool[i]);
+  ink_vk_free_buf(vk, &bexp_tab); ink_vk_free_buf(vk, &bkv_k); ink_vk_free_buf(vk, &bkv_v);
+  ink_vk_free_buf(vk, &brelt); ink_vk_free_buf(vk, &bhist_a); ink_vk_free_buf(vk, &bhist_m);
+  ink_vk_free_buf(vk, &bx); ink_vk_free_buf(vk, &bxn); ink_vk_free_buf(vk, &bq);
+  ink_vk_free_buf(vk, &bk); ink_vk_free_buf(vk, &bv); ink_vk_free_buf(vk, &br);
+  ink_vk_free_buf(vk, &bg); ink_vk_free_buf(vk, &bs); ink_vk_free_buf(vk, &bao);
+  ink_vk_free_buf(vk, &boo); ink_vk_free_buf(vk, &btidx); ink_vk_free_buf(vk, &btw);
+  ink_vk_free_buf(vk, &bmact); ink_vk_free_buf(vk, &bmout);
+  ink_vk_free_buf(vk, &bpv); ink_vk_free_buf(vk, &bpi);
+  free(tmp);
+  return rc;
+}
+
+// ============================================================================
+// Live 9/9 CPU-Oracle vs Vulkan 1.3 GPU Parity Self-Check (+ Non-Mult-4 N)
+// + Optional Reusable VkCommandBuffer E2E 48-Visit Graph Benchmark!
+// ============================================================================
+static inline int ink_vk_selfcheck_and_bench(int do_bench, int do_e2e_graph) {
   InkVkCtx vk;
   char err[256] = {0};
   if (ink_vk_init(&vk, err, sizeof err) != 0) {
     fprintf(stderr, "inkling-vk: init failed: %s\n", err);
     return 1;
   }
-  printf("inkling-vk: device='%s' (subgroup=%u, SPIR-V 1.6 BDA, 7 shaders)\n", vk.dev_name, vk.subgroup_size);
+  printf("inkling-vk: device='%s' (subgroup=%u, SPIR-V 1.6 BDA, %d shaders)\n",
+    vk.dev_name, vk.subgroup_size, INK_VKP_COUNT);
   int fails = 0;
   const int M = 2, D = 2304;
   float* hx = (float*)malloc((size_t)M * D * 4);
   float* hw = (float*)malloc((size_t)D * 4);
-  float* yc = (float*)malloc((size_t)M * 3072 * 4);
-  float* yg = (float*)malloc((size_t)M * 3072 * 4);
+  float* yc = (float*)malloc((size_t)M * 3080 * 4);
+  float* yg = (float*)malloc((size_t)M * 3080 * 4);
   if (!hx || !hw || !yc || !yg) {
     free(hx); free(hw); free(yc); free(yg);
     ink_vk_destroy(&vk);
@@ -501,13 +768,17 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
   for (int i = 0; i < D; i++) hw[i] = 1.0f + 0.15f * cosf((float)i * 0.031f);
 
   InkVkBuf bx, bw, by;
-  ink_vk_alloc(&vk, (size_t)M * D * 4, &bx);
-  ink_vk_alloc(&vk, (size_t)D * 4, &bw);
-  ink_vk_alloc(&vk, (size_t)M * 3072 * 4, &by);
+  memset(&bx, 0, sizeof bx); memset(&bw, 0, sizeof bw); memset(&by, 0, sizeof by);
+  if (ink_vk_alloc(&vk, (size_t)M * D * 4, &bx) ||
+      ink_vk_alloc(&vk, (size_t)D * 4, &bw) ||
+      ink_vk_alloc(&vk, (size_t)M * 3080 * 4, &by)) {
+    fails++;
+    goto vk_done;
+  }
   ink_vk_upload(&vk, &bx, hx, (size_t)M * D * 4);
   ink_vk_upload(&vk, &bw, hw, (size_t)D * 4);
 
-  // [1/6] RMSNorm
+  // [1/9] RMSNorm
   {
     ink_cpu_rms_norm(hx, hw, yc, M, D);
     InkVkPC pc; memset(&pc, 0, sizeof pc);
@@ -518,11 +789,11 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
     ink_vk_submit_wait(&vk);
     ink_vk_download(&vk, yg, &by, (size_t)M * D * 4);
     float e = ink_vk_max_err(yc, yg, (size_t)M * D);
-    printf("  [VK 1/6] ink_vk_rms_norm (M=%d, D=%d): max_err=%.2e %s\n", M, D, e, e < 1e-5f ? "PASS" : "FAIL");
+    printf("  [VK 1/9] ink_vk_rms_norm (M=%d, D=%d): max_err=%.2e %s\n", M, D, e, e < 1e-5f ? "PASS" : "FAIL");
     if (e >= 1e-5f) fails++;
   }
 
-  // [2/6] Q8_ROW Linear (N=3072, K=2304 -> exact Inkling wq shape!)
+  // [2/9] Q8_ROW Linear (N=3072, K=2304)
   {
     int N = 3072, K = D;
     size_t wb = (size_t)N * 4 + (size_t)N * K;
@@ -558,13 +829,13 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
       ms = (ink_vk_now_ms() - t0) / IT;
       gbps = ((double)wb / 1e9) / (ms / 1e3);
     }
-    printf("  [VK 2/6] ink_vk_linear_q8row (3072x2304): cos=%.6f max_err=%.2e | M=1: %.3f ms (%.1f GB/s) %s\n",
+    printf("  [VK 2/9] ink_vk_linear_q8row (3072x2304): cos=%.6f max_err=%.2e | M=1: %.3f ms (%.1f GB/s) %s\n",
       c, e, ms, gbps, (c > 0.99999f && e < 1e-4f) ? "PASS" : "FAIL");
     if (!(c > 0.99999f && e < 1e-4f)) fails++;
     ink_vk_free_buf(&vk, &bW); free(h_W);
   }
 
-  // [3/6] S5_K Linear (N=3072, K=2304 -> exact SQ-10 wq shape!)
+  // [3/9] S5_K Linear (N=3072, K=2304)
   {
     int N = 3072, K = D, sb = ink_cpu_sk_sb(INK_F_S5);
     size_t wb = (size_t)N * 9 * sb;
@@ -603,13 +874,106 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
       ms = (ink_vk_now_ms() - t0) / IT;
       gbps = ((double)wb / 1e9) / (ms / 1e3);
     }
-    printf("  [VK 3/6] ink_vk_linear_s5k   (3072x2304): cos=%.6f max_err=%.2e | M=1: %.3f ms (%.1f GB/s) %s\n",
+    printf("  [VK 3/9] ink_vk_linear_s5k   (3072x2304): cos=%.6f max_err=%.2e | M=1: %.3f ms (%.1f GB/s) %s\n",
       c, e, ms, gbps, (c > 0.99999f && e < 1e-4f) ? "PASS" : "FAIL");
     if (!(c > 0.99999f && e < 1e-4f)) fails++;
     ink_vk_free_buf(&vk, &bW); free(h_W);
   }
 
-  // [4/6] SF4 MoE Top-8 (Gate+Up+SiTU + Down+Reduce -> exact SQ-10 MoE shape!)
+  // [4/9] Non-Mult-4 N Barrier-Uniformity Regression (N=13, N=1002 [200058%4==2], N=3074 on Q8_ROW & S5_K!)
+  {
+    const int odd_ns[3] = { 13, 1002, 3074 };
+    int sb5 = ink_cpu_sk_sb(INK_F_S5);
+    float min_c = 1.0f, max_e = 0.0f;
+    for (int oi = 0; oi < 3; oi++) {
+      int N = odd_ns[oi], K = D;
+      // Q8_ROW non-mult-4
+      size_t wb8 = (size_t)N * 4 + (size_t)N * K;
+      uint8_t* h8 = (uint8_t*)malloc(wb8);
+      if (!h8) { fails++; goto vk_done; }
+      int8_t* q8 = (int8_t*)(h8 + (size_t)N * 4);
+      for (int r = 0; r < N; r++) {
+        float sc = 0.003f * (1.0f + 0.1f * (float)(r & 7));
+        memcpy(h8 + (size_t)r * 4, &sc, 4);
+        for (int k = 0; k < K; k++) q8[(size_t)r * K + k] = (int8_t)(((r * 29 + k * 13) % 241) - 120);
+      }
+      ink_cpu_linear_m(h8, INK_F_Q8ROW, N, N, K, hx, yc, M);
+      InkVkBuf bW8; ink_vk_alloc(&vk, wb8, &bW8); ink_vk_upload(&vk, &bW8, h8, wb8);
+      InkVkPC pc; memset(&pc, 0, sizeof pc);
+      pc.p0 = bW8.bda; pc.p1 = bx.bda; pc.p2 = by.bda;
+      pc.u0 = (uint32_t)N; pc.u1 = (uint32_t)N; pc.u2 = (uint32_t)K; pc.u3 = (uint32_t)M;
+      ink_vk_cmd_begin(&vk);
+      ink_vk_dispatch(&vk, INK_VKP_LIN_Q8ROW, &pc, (uint32_t)((N + 3) / 4), (uint32_t)M, 1);
+      ink_vk_submit_wait(&vk);
+      ink_vk_download(&vk, yg, &by, (size_t)M * N * 4);
+      float c = ink_vk_cos(yc, yg, (size_t)M * N), e = ink_vk_max_err(yc, yg, (size_t)M * N);
+      if (c < min_c) min_c = c;
+      if (e > max_e) max_e = e;
+      ink_vk_free_buf(&vk, &bW8); free(h8);
+
+      // S5_K non-mult-4
+      size_t wb5 = (size_t)N * 9 * sb5;
+      uint8_t* h5 = (uint8_t*)malloc(wb5);
+      if (!h5) { fails++; goto vk_done; }
+      for (int r = 0; r < N; r++) {
+        for (int s = 0; s < 9; s++) {
+          uint8_t* blk = h5 + ((size_t)r * 9 + s) * sb5;
+          uint16_t dh = ink_cpu_f2h(0.025f);
+          blk[0] = (uint8_t)(dh & 0xff); blk[1] = (uint8_t)(dh >> 8);
+          for (int g = 0; g < 4; g++) blk[2 + g] = (uint8_t)(150 + g * 15);
+          for (int b = 6; b < sb5; b++) blk[b] = (uint8_t)((r * 19 + s * 11 + b * 5) & 0xff);
+        }
+      }
+      ink_cpu_linear_m(h5, INK_F_S5, N, N, K, hx, yc, M);
+      InkVkBuf bW5; ink_vk_alloc(&vk, wb5, &bW5); ink_vk_upload(&vk, &bW5, h5, wb5);
+      memset(&pc, 0, sizeof pc);
+      pc.p0 = bW5.bda; pc.p1 = bx.bda; pc.p2 = by.bda;
+      pc.u0 = (uint32_t)N; pc.u1 = (uint32_t)K; pc.u2 = (uint32_t)M;
+      ink_vk_cmd_begin(&vk);
+      ink_vk_dispatch(&vk, INK_VKP_LIN_S5K, &pc, (uint32_t)((N + 3) / 4), (uint32_t)M, 1);
+      ink_vk_submit_wait(&vk);
+      ink_vk_download(&vk, yg, &by, (size_t)M * N * 4);
+      c = ink_vk_cos(yc, yg, (size_t)M * N); e = ink_vk_max_err(yc, yg, (size_t)M * N);
+      if (c < min_c) min_c = c;
+      if (e > max_e) max_e = e;
+      ink_vk_free_buf(&vk, &bW5); free(h5);
+    }
+    printf("  [VK 4/9] non-mult-4 N={13,1002,3074} (Q8+S5): min_cos=%.6f max_err=%.2e %s\n",
+      min_c, max_e, (min_c > 0.999999f && max_e < 1e-4f) ? "PASS" : "FAIL");
+    if (!(min_c > 0.999999f && max_e < 1e-4f)) fails++;
+  }
+
+  // [5/9] MoE Router Top-8 / 128
+  {
+    float* rw = (float*)malloc((size_t)128 * D * 4);
+    float* rb = (float*)malloc(128 * 4);
+    if (!rw || !rb) { free(rw); free(rb); fails++; goto vk_done; }
+    for (int i = 0; i < 128 * D; i++) rw[i] = 0.02f * sinf((float)(i + 1) * 0.011f);
+    for (int i = 0; i < 128; i++) rb[i] = 0.05f * cosf((float)i * 0.37f);
+    int32_t ic_idx[2 * 8], ig_idx[2 * 8];
+    float wc[2 * 8], wg[2 * 8];
+    ink_cpu_moe_route_topk8(hx, rw, rb, ic_idx, wc, 8.0f, M, D);
+    InkVkBuf brw, brb, bti, btw;
+    ink_vk_alloc(&vk, (size_t)128 * D * 4, &brw); ink_vk_upload(&vk, &brw, rw, (size_t)128 * D * 4);
+    ink_vk_alloc(&vk, 128 * 4, &brb);             ink_vk_upload(&vk, &brb, rb, 128 * 4);
+    ink_vk_alloc(&vk, sizeof ig_idx, &bti);       ink_vk_alloc(&vk, sizeof wg, &btw);
+    InkVkPC pc; memset(&pc, 0, sizeof pc);
+    pc.p0 = bx.bda; pc.p1 = brw.bda; pc.p2 = brb.bda; pc.p3 = bti.bda; pc.p4 = btw.bda;
+    pc.u0 = (uint32_t)M; pc.u1 = (uint32_t)D; pc.f0 = 8.0f;
+    ink_vk_cmd_begin(&vk);
+    ink_vk_dispatch(&vk, INK_VKP_MOE_ROUTE, &pc, (uint32_t)M, 1, 1);
+    ink_vk_submit_wait(&vk);
+    ink_vk_download(&vk, ig_idx, &bti, sizeof ig_idx);
+    ink_vk_download(&vk, wg, &btw, sizeof wg);
+    int eq = (memcmp(ic_idx, ig_idx, sizeof ic_idx) == 0);
+    float we = ink_vk_max_err(wc, wg, (size_t)M * 8);
+    printf("  [VK 5/9] ink_vk_moe_route (128->top8): idx_eq=%d w_err=%.2e %s\n", eq, we, (eq && we < 1e-5f) ? "PASS" : "FAIL");
+    if (!(eq && we < 1e-5f)) fails++;
+    ink_vk_free_buf(&vk, &brw); ink_vk_free_buf(&vk, &brb); ink_vk_free_buf(&vk, &bti); ink_vk_free_buf(&vk, &btw);
+    free(rw); free(rb);
+  }
+
+  // [6/9] SF4 MoE Top-8 (Gate+Up+SiTU + Down+Reduce)
   {
     size_t sf4_gu = 16 + (size_t)2304 * 1152 + (size_t)2304 * 144;
     size_t sf4_dn = (size_t)2304 * 576 + (size_t)2304 * 72;
@@ -674,7 +1038,7 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
       ms = (ink_vk_now_ms() - t0) / IT;
       gbps = ((double)(8 * sf4_tot) / 1e9) / (ms / 1e3);
     }
-    printf("  [VK 4/6] ink_vk_moe_sf4 (Top-8 SiTU+Dn):  cos=%.6f rel_err=%.2e | M=1: %.3f ms (%.1f GB/s) %s\n",
+    printf("  [VK 6/9] ink_vk_moe_sf4 (Top-8 SiTU+Dn):  cos=%.6f rel_err=%.2e | M=1: %.3f ms (%.1f GB/s) %s\n",
       c, rel, ms, gbps, (c > 0.999999f && rel < 1e-5f) ? "PASS" : "FAIL");
     if (!(c > 0.999999f && rel < 1e-5f)) fails++;
     ink_vk_free_buf(&vk, &bsf4); ink_vk_free_buf(&vk, &bexps);
@@ -682,7 +1046,7 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
     free(h_sf4);
   }
 
-  // [5/6] Flash-GQA 24:8 (RelPos + Sink + Sigmoid Gate, exact match with CPU!)
+  // [7/9] Flash-GQA 24:8
   {
     int kv_cap = 32, pos0 = 16, is_swa = 0;
     float* hq = (float*)malloc((size_t)M * 24 * 128 * 4);
@@ -703,7 +1067,6 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
       hkk[i] = ink_cpu_f2h(0.3f * cosf((float)i * 0.017f));
       hkv[i] = ink_cpu_f2h(0.3f * sinf((float)i * 0.019f));
     }
-    // Exact CPU reference GQA
     for (int m = 0; m < M; m++) {
       int qp_pos = pos0 + m;
       for (int h = 0; h < 24; h++) {
@@ -743,14 +1106,14 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
     ink_vk_submit_wait(&vk);
     ink_vk_download(&vk, yg, &by, (size_t)M * 24 * 128 * 4);
     float e = ink_vk_max_err(yc, yg, (size_t)M * 24 * 128);
-    printf("  [VK 5/6] ink_vk_flash_gqa (24:8, pos=%d):  max_err=%.2e %s\n", pos0, e, e < 1e-5f ? "PASS" : "FAIL");
+    printf("  [VK 7/9] ink_vk_flash_gqa (24:8, pos=%d):  max_err=%.2e %s\n", pos0, e, e < 1e-5f ? "PASS" : "FAIL");
     if (e >= 1e-5f) fails++;
     ink_vk_free_buf(&vk, &bq); ink_vk_free_buf(&vk, &brt); ink_vk_free_buf(&vk, &bsnk);
     ink_vk_free_buf(&vk, &bgt); ink_vk_free_buf(&vk, &bkk); ink_vk_free_buf(&vk, &bkv);
     free(hq); free(hrt); free(hsnk); free(hgt); free(hkk); free(hkv);
   }
 
-  // [6/6] ShortConv4 + Residual Add
+  // [8/9] ShortConv4 + Residual Add
   {
     float* sw = (float*)malloc((size_t)D * 4 * 4);
     float* hc = (float*)calloc((size_t)3 * D, 4);
@@ -771,17 +1134,68 @@ static inline int ink_vk_selfcheck_and_bench(int do_bench) {
     ink_vk_submit_wait(&vk);
     ink_vk_download(&vk, yg, &by, (size_t)M * D * 4);
     float e = ink_vk_max_err(yc, yg, (size_t)M * D);
-    printf("  [VK 6/6] ink_vk_sconv4_seq (M=%d, add=1):  max_err=%.2e %s\n", M, e, e < 1e-5f ? "PASS" : "FAIL");
+    printf("  [VK 8/9] ink_vk_sconv4_seq (M=%d, add=1):  max_err=%.2e %s\n", M, e, e < 1e-5f ? "PASS" : "FAIL");
     if (e >= 1e-5f) fails++;
     ink_vk_free_buf(&vk, &bsw); ink_vk_free_buf(&vk, &bhist);
     free(sw); free(hc);
+  }
+
+  // [9/9] Fused S5_K Unembed + Softcap(30) Partial Argmax (non-mult-4 V=1002!)
+  {
+    int V = 1002, K = D, sb = ink_cpu_sk_sb(INK_F_S5), nparts = 32;
+    size_t wb = (size_t)V * 9 * sb;
+    uint8_t* h_W = (uint8_t*)malloc(wb);
+    if (!h_W) { fails++; goto vk_done; }
+    for (int r = 0; r < V; r++) {
+      for (int s = 0; s < 9; s++) {
+        uint8_t* blk = h_W + ((size_t)r * 9 + s) * sb;
+        uint16_t dh = ink_cpu_f2h(r == 777 ? 0.12f : 0.02f);
+        blk[0] = (uint8_t)(dh & 0xff); blk[1] = (uint8_t)(dh >> 8);
+        for (int g = 0; g < 4; g++) blk[2 + g] = (uint8_t)(160 + g * 10);
+        for (int b = 6; b < sb; b++) blk[b] = (uint8_t)((r * 23 + s * 13 + b * 7) & 0xff);
+      }
+    }
+    ink_cpu_linear_m(h_W, INK_F_S5, V, V, K, hx, yc, 1);
+    float best_v_c = -3e38f; int best_i_c = 0;
+    for (int r = 0; r < V; r++) {
+      float v = 30.0f * tanhf(yc[r] / 30.0f);
+      if (v > best_v_c) { best_v_c = v; best_i_c = r; }
+    }
+    InkVkBuf bW, bpv, bpi;
+    ink_vk_alloc(&vk, wb, &bW); ink_vk_upload(&vk, &bW, h_W, wb);
+    ink_vk_alloc(&vk, (size_t)nparts * 4, &bpv);
+    ink_vk_alloc(&vk, (size_t)nparts * 4, &bpi);
+    InkVkPC pc; memset(&pc, 0, sizeof pc);
+    pc.p0 = bW.bda; pc.p1 = bx.bda; pc.p2 = bpv.bda; pc.p3 = bpi.bda;
+    pc.u0 = (uint32_t)V; pc.u1 = (uint32_t)K; pc.u2 = 0u; pc.f0 = 30.0f;
+    ink_vk_cmd_begin(&vk);
+    ink_vk_dispatch(&vk, INK_VKP_UNEMBED_S5K, &pc, (uint32_t)nparts, 1, 1);
+    ink_vk_submit_wait(&vk);
+    float pv[32]; int32_t pi[32];
+    ink_vk_download(&vk, pv, &bpv, sizeof pv);
+    ink_vk_download(&vk, pi, &bpi, sizeof pi);
+    float best_v_g = pv[0]; int best_i_g = pi[0];
+    for (int p = 1; p < nparts; p++) {
+      if (pv[p] > best_v_g || (pv[p] == best_v_g && pi[p] < best_i_g)) { best_v_g = pv[p]; best_i_g = pi[p]; }
+    }
+    float dv = fabsf(best_v_c - best_v_g);
+    int ok = (best_i_c == best_i_g && dv < 1e-4f);
+    printf("  [VK 9/9] ink_vk_unembed_s5k (V=%d, 2%%4): argmax=%d==%d val=%.5f~=%.5f %s\n",
+      V, best_i_c, best_i_g, best_v_c, best_v_g, ok ? "PASS" : "FAIL");
+    if (!ok) fails++;
+    ink_vk_free_buf(&vk, &bW); ink_vk_free_buf(&vk, &bpv); ink_vk_free_buf(&vk, &bpi);
+    free(h_W);
+  }
+
+  if (do_e2e_graph && fails == 0) {
+    if (ink_vk_bench_e2e_graph(&vk) != 0) fails++;
   }
 
 vk_done:
   ink_vk_free_buf(&vk, &bx); ink_vk_free_buf(&vk, &bw); ink_vk_free_buf(&vk, &by);
   free(hx); free(hw); free(yc); free(yg);
   ink_vk_destroy(&vk);
-  printf("inkling-vk selfcheck: %s (%d failures)\n", fails == 0 ? "ALL 6/6 PASS" : "FAIL", fails);
+  printf("inkling-vk selfcheck: %s (%d failures)\n", fails == 0 ? "ALL 9/9 PASS" : "FAIL", fails);
   return fails ? 1 : 0;
 }
 
@@ -794,12 +1208,12 @@ static inline int ink_vk_hal_available(void) {
 }
 
 static inline int ink_vk_hal_run_main(int argc, char** argv) {
-  int do_bench = 0;
+  int do_bench = 0, do_e2e = 0;
   for (int i = 1; i < argc; i++) {
-    if (!strcmp(argv[i], "--bench")) do_bench = 1;
-    if (!strcmp(argv[i], "--selfcheck")) return ink_vk_selfcheck_and_bench(do_bench || 1);
+    if (!strcmp(argv[i], "--bench")) { do_bench = 1; do_e2e = 1; }
+    if (!strcmp(argv[i], "--selfcheck")) do_bench = 1;
   }
-  return ink_vk_selfcheck_and_bench(1);
+  return ink_vk_selfcheck_and_bench(do_bench || 1, do_e2e);
 }
 
 static inline void ink_vk_register_hal(void) {

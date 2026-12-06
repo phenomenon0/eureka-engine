@@ -20,6 +20,8 @@ SPECS = [
     ("moe_sf4_dn",   4),
     ("flash_gqa",    5),
     ("sconv4_seq",   6),
+    ("moe_route",    7),
+    ("unembed_s5k",  8),
 ]
 
 def main():
