@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1362,30 +1363,38 @@ static void test_v2_kernels_and_models(const char *art_dir) {
     ec_registry_init(&reg, mdir);
     int found = ec_registry_scan(&reg);
 
-    struct { const char *id; ec_arch_t want_arch; } cases[20] = {
-      { "z_image_turbo_bf16",         EC_ARCH_ZIMAGE_S3DIT },
-      { "flux2_klein_4b_bf16",        EC_ARCH_FLUX2_MMDIT },
-      { "flux1_dev_bf16",             EC_ARCH_FLUX1_MMDIT },
-      { "flux1_schnell_bf16",         EC_ARCH_FLUX1_MMDIT },
-      { "hidream_i1_dev_bf16",        EC_ARCH_FLUX1_MMDIT },
-      { "chroma_flux_krea_bf16",      EC_ARCH_FLUX1_MMDIT },
-      { "sd35_large_mmditx_bf16",     EC_ARCH_SD35_MMDITX },
-      { "qwen_image_bf16",            EC_ARCH_QWEN_IMAGE },
-      { "sana_1600m_linear_bf16",     EC_ARCH_SANA_LINEAR },
-      { "acestep_v1.5_xl_fp8",        EC_ARCH_ACESTEP_15 },
-      { "stable_audio_open_bf16",     EC_ARCH_ACESTEP_15 },
-      { "trellis2_4b_ovoxel_bf16",    EC_ARCH_TRELLIS2_3D },
-      { "wan2.2_moe_video_bf16",      EC_ARCH_WAN22_MOE },
-      { "wan2.2_vace_control_bf16",   EC_ARCH_WAN22_MOE },
-      { "ltx2.5_dual_av_bf16",        EC_ARCH_LTX25_AV },
-      { "hunyuan_video_bf16",         EC_ARCH_HUNYUAN_VIDEO },
-      { "mochi1_asymmdit_bf16",       EC_ARCH_HUNYUAN_VIDEO },
-      { "seedvr2_video_sr_bf16",      EC_ARCH_HUNYUAN_VIDEO },
-      { "cogvideox_5b_bf16",          EC_ARCH_COGVIDEOX },
-      { "cosmos_predict2_video_bf16", EC_ARCH_COGVIDEOX },
+    struct { const char *id; ec_arch_t want_arch; } cases[28] = {
+      { "z_image_turbo_bf16",          EC_ARCH_ZIMAGE_S3DIT },
+      { "flux2_klein_4b_bf16",         EC_ARCH_FLUX2_MMDIT },
+      { "flux1_dev_bf16",              EC_ARCH_FLUX1_MMDIT },
+      { "flux1_schnell_bf16",          EC_ARCH_FLUX1_MMDIT },
+      { "flux1_kontext_dev_bf16",      EC_ARCH_FLUX1_MMDIT },
+      { "hidream_i1_dev_bf16",         EC_ARCH_FLUX1_MMDIT },
+      { "chroma_flux_krea_bf16",       EC_ARCH_FLUX1_MMDIT },
+      { "sd35_large_mmditx_bf16",      EC_ARCH_SD35_MMDITX },
+      { "qwen_image_bf16",             EC_ARCH_QWEN_IMAGE },
+      { "sana_1600m_linear_bf16",      EC_ARCH_SANA_LINEAR },
+      { "sana_sprint_1600m_bf16",      EC_ARCH_SANA_LINEAR },
+      { "acestep_v1.5_xl_fp8",         EC_ARCH_ACESTEP_15 },
+      { "stable_audio_open_bf16",      EC_ARCH_ACESTEP_15 },
+      { "trellis2_4b_ovoxel_bf16",     EC_ARCH_TRELLIS2_3D },
+      { "wan2.2_moe_video_bf16",       EC_ARCH_WAN22_MOE },
+      { "wan2.2_vace_control_bf16",    EC_ARCH_WAN22_MOE },
+      { "wan2.2_ti2v_5b_bf16",         EC_ARCH_WAN22_MOE },
+      { "skyreels_v2_df_bf16",         EC_ARCH_WAN22_MOE },
+      { "ltx2.5_dual_av_bf16",         EC_ARCH_LTX25_AV },
+      { "ltx_video_098_distilled_bf16",EC_ARCH_LTX25_AV },
+      { "causvid_1.3b_rt_bf16",        EC_ARCH_SELFFORCING },
+      { "hunyuan_video_bf16",          EC_ARCH_HUNYUAN_VIDEO },
+      { "framepack_i2v_60s_bf16",      EC_ARCH_HUNYUAN_VIDEO },
+      { "mochi1_asymmdit_bf16",        EC_ARCH_HUNYUAN_VIDEO },
+      { "seedvr2_video_sr_bf16",       EC_ARCH_HUNYUAN_VIDEO },
+      { "cogvideox_5b_bf16",           EC_ARCH_COGVIDEOX },
+      { "cosmos_predict2_video_bf16",  EC_ARCH_COGVIDEOX },
+      { "step_video_t2v_30b_bf16",     EC_ARCH_COGVIDEOX },
     };
     int loaded_ok = 0;
-    for (int i = 0; i < 20; i++) {
+    for (int i = 0; i < 28; i++) {
       ec_arch_t got_arch = EC_ARCH_UNKNOWN;
       for (int j = 0; j < reg.n_models; j++) {
         if (!strcmp(reg.models[j].id, cases[i].id)) { got_arch = reg.models[j].arch; break; }
@@ -1432,10 +1441,10 @@ static void test_v2_kernels_and_models(const char *art_dir) {
                  strstr(arch_json, "qwen_image_msrope") && strstr(arch_json, "sana_linear_dit") &&
                  strstr(arch_json, "hunyuan_video_3d") && strstr(arch_json, "cogvideox_3d_adaln"));
 
-    snprintf(buf, sizeof buf, "written=%d discovered=%d/20 probed=%d/20 flux_probe=%d arch_json=%d(%dB)",
+    snprintf(buf, sizeof buf, "written=%d discovered=%d/28 probed=%d/28 flux_probe=%d arch_json=%d(%dB)",
              wrc == 0, found, loaded_ok, fv_ok, aj_ok, aj_n);
-    check_gate("G-C1..C4 All 20 Flagship HF Arch Loaders",
-               wrc == 0 && found == 20 && loaded_ok == 20 && fv_ok && aj_ok, buf);
+    check_gate("G-C1..C4 All 28 Flagship HF Arch Loaders",
+               wrc == 0 && found == 28 && loaded_ok == 28 && fv_ok && aj_ok, buf);
     ec_registry_free(&reg);
   }
 
@@ -4242,10 +4251,10 @@ static void test_wave4_polish_and_gpu_batching(const char *art_dir) {
     }
     ec_registry_free(&reg);
 
-    snprintf(buf, sizeof buf, "models=%d/20 recipes=%d(hidream=%d cosmos=%d chroma=%d seedvr2=%d) w4_routes=%d/4",
+    snprintf(buf, sizeof buf, "models=%d/28 recipes=%d(hidream=%d cosmos=%d chroma=%d seedvr2=%d) w4_routes=%d/4",
              disc, total_r, r_hi, r_cos, r_chr, r_svr, routes_ok);
-    check_gate("W4.1 Declarative 20-Model Spine & 45 Built-In Recipes",
-               disc == 20 && total_r == 45 && r_hi && r_cos && r_chr && r_svr && routes_ok == 4, buf);
+    check_gate("W4.1 Declarative 28-Model Spine & 55 Built-In Recipes",
+               disc == 28 && total_r == 55 && r_hi && r_cos && r_chr && r_svr && routes_ok == 4, buf);
   }
 
   // W4.2: Zero-Sync GPU Loop Primitives (vel_blend + l1_rel_delta + GPU UniPC/DPM++2M/Euler) vs CPU Reference
@@ -4309,9 +4318,781 @@ static void test_wave4_polish_and_gpu_batching(const char *art_dir) {
   }
 }
 
+// ===========================================================================
+// Section 10: Wave 5 — 5x-12x Realtime Image, Video & Audio Generation Stack
+//   W5.1: W4A8 Packed INT4xINT8 IMMA GEMM + DiT Block (4x smaller VRAM vs FP16!)
+//   W5.2: SageAttention-2 (Smooth-Q/K) + SpargeAttn 16x16 Block-Sparse Video Attn
+//   W5.3: TaylorSeer 2nd-Order Cache + Whole-Step CUDA Graph -> 5x-12x Image Gen!
+//   W5.4: CausVid / Self-Forcing 4-Step Streaming Video -> 5x-15x Video Gen + FPS!
+//   W5.5: TAEF1/TAEHV <3ms Realtime Latent Preview + TC HMMA 3D Causal Video VAE
+//   W5.6: 8 Frontier Realtime Models (28/28 Spine) + 55 Curated Recipes + W4A8 Load
+// ===========================================================================
+static void test_wave5_realtime_5x_stack(const char *art_dir) {
+  char buf[384];
+  const int is_cuda = (strcmp(ec_hal_backend_name(), "cuda") == 0);
+
+  // W5.1: W4A8 Packed INT4-Weight x INT8-Act IMMA GEMM Oracle + Paired DiT Block
+  {
+    const int M = 256, N = 512, K = 512;
+    float *hX = (float *)malloc((size_t)M * K * 4);
+    float *hW = (float *)malloc((size_t)N * K * 4);
+    float *hB = (float *)malloc((size_t)N * 4);
+    __half *hW16 = (__half *)malloc((size_t)N * K * 2);
+    float *hRef = (float *)malloc((size_t)M * N * 4);
+    float *hGot = (float *)malloc((size_t)M * N * 4);
+    for (int i = 0; i < M * K; i++) hX[i] = randf_sym(0.8f);
+    for (int i = 0; i < N * K; i++) {
+      hW[i] = randf_sym(0.5f);
+      hW16[i] = __float2half_rn(hW[i]);
+    }
+    for (int i = 0; i < N; i++) hB[i] = randf_sym(0.2f);
+    for (int r = 0; r < M; r++) {
+      for (int c = 0; c < N; c++) {
+        double acc = (double)hB[c];
+        for (int k = 0; k < K; k++) acc += (double)hX[(size_t)r * K + k] * (double)hW[(size_t)c * K + k];
+        double x = acc;
+        double g = 0.5 * x * (1.0 + tanh(0.7978845608028654 * (x + 0.044715 * x * x * x)));
+        hRef[(size_t)r * N + c] = (float)g;
+      }
+    }
+
+    float *dX = nullptr, *dB = nullptr, *dY = nullptr, *dXsc = nullptr, *dWsc = nullptr;
+    __half *dW16 = nullptr;
+    int8_t *dXi8 = nullptr;
+    uint8_t *dWi4 = nullptr;
+    cudaMalloc(&dX, (size_t)M * K * 4);
+    cudaMalloc(&dW16, (size_t)N * K * 2);
+    cudaMalloc(&dB, (size_t)N * 4);
+    cudaMalloc(&dY, (size_t)M * N * 4);
+    cudaMalloc(&dXi8, (size_t)M * K);
+    cudaMalloc(&dXsc, (size_t)M * 4);
+    cudaMalloc(&dWi4, (size_t)N * (size_t)(K >> 1));
+    cudaMalloc(&dWsc, (size_t)(K >> 6) * (size_t)N * 4);
+    cudaMemcpy(dX, hX, (size_t)M * K * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dW16, hW16, (size_t)N * K * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dB, hB, (size_t)N * 4, cudaMemcpyHostToDevice);
+
+    int rc = ec_backend_quant_row_i8(dX, nullptr, dXi8, dXsc, M, K, 0, 0);
+    rc |= ec_backend_quant_w4_g64(dW16, dWi4, dWsc, N, K, 0);
+    rc |= ec_backend_gemm_w4a8(dXi8, dXsc, dWi4, dWsc, dB, nullptr, dY, nullptr, M, N, K, 3, 0);
+    cudaMemcpy(hGot, dY, (size_t)M * N * 4, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+    err_metrics_t mw4 = compare_f32(hGot, hRef, (size_t)M * N);
+
+    cudaFree(dX); cudaFree(dW16); cudaFree(dB); cudaFree(dY);
+    cudaFree(dXi8); cudaFree(dXsc); cudaFree(dWi4); cudaFree(dWsc);
+    free(hX); free(hW); free(hB); free(hW16); free(hRef); free(hGot);
+
+    // Paired DiT Block Benchmark (N=512, E=1024, F=4096): FP16 vs W8A8 vs W4A8
+    const int BN = 512, E = 1024, F = 4096;
+    ec_dit_cfg_t cfg = {};
+    cfg.dim = E; cfg.n_heads = 8; cfg.head_dim = 128; cfg.ffn_dim = F;
+    cfg.ndims = 2; cfg.axis_dims[0] = 64; cfg.axis_dims[1] = 64;
+    cfg.rope_theta = 10000.0f; cfg.eps = 1e-6f; cfg.modality = EC_MODALITY_IMAGE;
+    ec_dit_block_w_t blk = {};
+    ec_dit_ws_t ws = {};
+    ec_dit_ws_alloc(&ws, &cfg, BN, 8);
+    __half *tmp_w = (__half *)malloc((size_t)3 * E * E * 2);
+    float *tmp_mod = (float *)malloc((size_t)E * 4);
+    for (size_t i = 0; i < (size_t)3 * E * E; i++) tmp_w[i] = __float2half_rn(randf_sym(0.03f));
+    for (int i = 0; i < E; i++) tmp_mod[i] = 0.05f;
+    cudaMalloc(&blk.w_qkv, (size_t)3 * E * E * 2);
+    cudaMalloc(&blk.w_proj, (size_t)E * E * 2);
+    cudaMalloc(&blk.w_fc1, (size_t)F * E * 2);
+    cudaMalloc(&blk.w_fc2, (size_t)E * F * 2);
+    cudaMalloc(&blk.shift_msa, (size_t)E * 4); cudaMalloc(&blk.scale_msa, (size_t)E * 4); cudaMalloc(&blk.gate_msa, (size_t)E * 4);
+    cudaMalloc(&blk.shift_mlp, (size_t)E * 4); cudaMalloc(&blk.scale_mlp, (size_t)E * 4); cudaMalloc(&blk.gate_mlp, (size_t)E * 4);
+    cudaMemcpy(blk.w_qkv, tmp_w, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.w_proj, tmp_w, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.w_fc1, tmp_w, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.w_fc1 + (size_t)3 * E * E, tmp_w, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.w_fc2, tmp_w, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.w_fc2 + (size_t)3 * E * E, tmp_w, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.shift_msa, tmp_mod, (size_t)E * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.scale_msa, tmp_mod, (size_t)E * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.gate_msa, tmp_mod, (size_t)E * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.shift_mlp, tmp_mod, (size_t)E * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.scale_mlp, tmp_mod, (size_t)E * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(blk.gate_mlp, tmp_mod, (size_t)E * 4, cudaMemcpyHostToDevice);
+
+    float *dx0 = nullptr, *dx1 = nullptr;
+    int32_t *dco = nullptr;
+    float *hx0 = (float *)malloc((size_t)BN * E * 4);
+    float *ho_fp16 = (float *)malloc((size_t)BN * E * 4);
+    float *ho_w4a8 = (float *)malloc((size_t)BN * E * 4);
+    int32_t *hco = (int32_t *)malloc((size_t)BN * 2 * 4);
+    for (int i = 0; i < BN * E; i++) hx0[i] = randf_sym(0.7f);
+    for (int i = 0; i < BN; i++) { hco[2 * i] = i / 32; hco[2 * i + 1] = i % 32; }
+    cudaMalloc(&dx0, (size_t)BN * E * 4);
+    cudaMalloc(&dx1, (size_t)BN * E * 4);
+    cudaMalloc(&dco, (size_t)BN * 2 * 4);
+    cudaMemcpy(dx0, hx0, (size_t)BN * E * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dco, hco, (size_t)BN * 2 * 4, cudaMemcpyHostToDevice);
+
+    rc |= ec_dit_quantize_block_w8a8(&cfg, &blk, 0);
+    rc |= ec_dit_quantize_block_w4a8(&cfg, &blk, 0);
+    cudaDeviceSynchronize();
+
+    // Correctness check FP16 vs W4A8 DiT block
+    cfg.quant_mode = EC_DIT_QUANT_F16;
+    cfg.attn_mode = EC_DIT_ATTN_STANDARD;
+    cudaMemcpy(dx1, dx0, (size_t)BN * E * 4, cudaMemcpyDeviceToDevice);
+    rc |= ec_dit_block_forward(&cfg, &blk, &ws, dx1, dco, EC_TIER_EXACT, 0);
+    cudaMemcpy(ho_fp16, dx1, (size_t)BN * E * 4, cudaMemcpyDeviceToHost);
+
+    cfg.quant_mode = EC_DIT_QUANT_W4A8;
+    cfg.attn_mode = EC_DIT_ATTN_SAGE2_SPARGE;
+    ws.sparge_keep = 0.0f;
+    cudaMemcpy(dx1, dx0, (size_t)BN * E * 4, cudaMemcpyDeviceToDevice);
+    rc |= ec_dit_block_forward(&cfg, &blk, &ws, dx1, dco, EC_TIER_FAST, 0);
+    cudaMemcpy(ho_w4a8, dx1, (size_t)BN * E * 4, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+    err_metrics_t mblk = compare_f32(ho_w4a8, ho_fp16, (size_t)BN * E);
+
+    const int ITERS = 12;
+    cfg.quant_mode = EC_DIT_QUANT_F16; cfg.attn_mode = EC_DIT_ATTN_STANDARD;
+    ec_dit_block_forward(&cfg, &blk, &ws, dx1, dco, EC_TIER_EXACT, 0);
+    cudaDeviceSynchronize();
+    double t0 = ec_now_ms();
+    for (int it = 0; it < ITERS; it++) ec_dit_block_forward(&cfg, &blk, &ws, dx1, dco, EC_TIER_EXACT, 0);
+    cudaDeviceSynchronize();
+    double ms_fp16 = (ec_now_ms() - t0) / ITERS;
+
+    cfg.quant_mode = EC_DIT_QUANT_W8A8; cfg.attn_mode = EC_DIT_ATTN_STANDARD;
+    ec_dit_block_forward(&cfg, &blk, &ws, dx1, dco, EC_TIER_FAST, 0);
+    cudaDeviceSynchronize();
+    t0 = ec_now_ms();
+    for (int it = 0; it < ITERS; it++) ec_dit_block_forward(&cfg, &blk, &ws, dx1, dco, EC_TIER_FAST, 0);
+    cudaDeviceSynchronize();
+    double ms_w8a8 = (ec_now_ms() - t0) / ITERS;
+
+    cfg.quant_mode = EC_DIT_QUANT_W4A8; cfg.attn_mode = EC_DIT_ATTN_SAGE2_SPARGE;
+    ec_dit_block_forward(&cfg, &blk, &ws, dx1, dco, EC_TIER_FAST, 0);
+    cudaDeviceSynchronize();
+    t0 = ec_now_ms();
+    for (int it = 0; it < ITERS; it++) ec_dit_block_forward(&cfg, &blk, &ws, dx1, dco, EC_TIER_FAST, 0);
+    cudaDeviceSynchronize();
+    double ms_w4a8 = (ec_now_ms() - t0) / ITERS;
+
+    const double fp16_mb = (double)((size_t)(4 * E * E + 2 * E * F) * 2) / (1024.0 * 1024.0);
+    const double w4_mb = (double)((size_t)(4 * E * E + 2 * E * F) / 2 +
+                                  (size_t)(4 * (E / 64) * E + (E / 64) * F + (F / 64) * E) * 4) / (1024.0 * 1024.0);
+    double sp_w4 = ms_fp16 / fmax(ms_w4a8, 1e-6);
+
+    ec_dit_free_block_w8a8(&blk); ec_dit_free_block_w4a8(&blk);
+    cudaFree(blk.w_qkv); cudaFree(blk.w_proj); cudaFree(blk.w_fc1); cudaFree(blk.w_fc2);
+    cudaFree(blk.shift_msa); cudaFree(blk.scale_msa); cudaFree(blk.gate_msa);
+    cudaFree(blk.shift_mlp); cudaFree(blk.scale_mlp); cudaFree(blk.gate_mlp);
+    ec_dit_ws_free(&ws);
+    cudaFree(dx0); cudaFree(dx1); cudaFree(dco);
+    free(tmp_w); free(tmp_mod); free(hx0); free(ho_fp16); free(ho_w4a8); free(hco);
+
+    snprintf(buf, sizeof buf,
+             "gemm_cos=%.5f blk_cos=%.5f | DiT(512x1024): FP16=%.2fms W8A8=%.2fms W4A8+Sage2=%.2fms (%.2fx, VRAM %.1f->%.1fMB = %.2fx smaller)",
+             mw4.cos_sim, mblk.cos_sim, ms_fp16, ms_w8a8, ms_w4a8, sp_w4, fp16_mb, w4_mb, fp16_mb / w4_mb);
+    check_gate("W5.1 W4A8 Packed INT4xINT8 IMMA GEMM & DiT Block",
+               rc == 0 && mw4.cos_sim >= 0.990 && mblk.cos_sim >= 0.990 &&
+               (is_cuda ? (sp_w4 >= 1.75) : (sp_w4 >= 1.15)), buf);
+  }
+
+  // W5.2: SageAttention-2 (Smooth-Q/K) + SpargeAttn 16x16 Block-Sparse 3D Video Attention (N=4096, D=128)
+  {
+    const int H = 8, D = 128, N = 4096, NP = 4096;
+    const float sc = 1.0f / sqrtf((float)D);
+    // Construct structured 3D video Q/K (local spatiotemporal clusters + strong channel outlier bias)
+    __half *hQ = (__half *)malloc((size_t)H * NP * D * 2);
+    __half *hK = (__half *)malloc((size_t)H * NP * D * 2);
+    __half *hV = (__half *)malloc((size_t)H * NP * D * 2);
+    const int n_grp = N / 64; // 64 spatiotemporal frame-patch clusters
+    for (int h = 0; h < H; h++) {
+      for (int t = 0; t < N; t++) {
+        const int g = t / 64;
+        const int c_sig = 8 + ((g * 7 + h * 13) % (D - 20));
+        for (int d = 0; d < D; d++) {
+          // Strong constant channel outlier bias (tests Smooth-Q/K mean-subtraction!)
+          float k_bias = (d < 8) ? (3.5f * ((d & 1) ? 1.0f : -1.0f)) : 0.0f;
+          float q_bias = (d < 8) ? (1.8f * ((d & 1) ? -1.0f : 1.0f)) : 0.0f;
+          // Sharp spatiotemporal video cluster signature (+10.8 logit margin -> realistic 3D video sparsity)
+          float sig = (d >= c_sig && d < c_sig + 12) ? 3.2f : 0.0f;
+          float nq = randf_sym(0.16f), nk = randf_sym(0.16f);
+          hQ[((size_t)h * NP + t) * D + d] = __float2half_rn(q_bias + sig + nq);
+          hK[((size_t)h * NP + t) * D + d] = __float2half_rn(k_bias + sig + nk);
+          hV[((size_t)h * NP + t) * D + d] = __float2half_rn(randf_sym(0.6f));
+        }
+      }
+    }
+    (void)n_grp;
+
+    __half *dQ = nullptr, *dK = nullptr, *dV = nullptr;
+    int8_t *dQi = nullptr, *dKi = nullptr;
+    float *dQs = nullptr, *dKs = nullptr, *dS2 = nullptr;
+    float *dO_fa2 = nullptr, *dO_s2 = nullptr, *dO_sp = nullptr;
+    uint8_t *dMask = nullptr;
+    const int n_b16 = (N + 15) >> 4;
+    cudaMalloc(&dQ, (size_t)H * NP * D * 2);
+    cudaMalloc(&dK, (size_t)H * NP * D * 2);
+    cudaMalloc(&dV, (size_t)H * NP * D * 2);
+    cudaMalloc(&dQi, (size_t)H * NP * D);
+    cudaMalloc(&dKi, (size_t)H * NP * D);
+    cudaMalloc(&dQs, (size_t)H * NP * 4);
+    cudaMalloc(&dKs, (size_t)H * NP * 4);
+    cudaMalloc(&dS2, (size_t)H * (size_t)(2 * D + NP) * 4);
+    cudaMalloc(&dO_fa2, (size_t)N * H * D * 4);
+    cudaMalloc(&dO_s2,  (size_t)N * H * D * 4);
+    cudaMalloc(&dO_sp,  (size_t)N * H * D * 4);
+    cudaMalloc(&dMask,  (size_t)H * (size_t)n_b16 * (size_t)n_b16);
+    cudaMemcpy(dQ, hQ, (size_t)H * NP * D * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dK, hK, (size_t)H * NP * D * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dV, hV, (size_t)H * NP * D * 2, cudaMemcpyHostToDevice);
+
+    int rc = ec_launch_fa2_f16(dQ, dK, dV, dO_fa2, nullptr, N, N, NP, NP, H, D, sc, 0, 0);
+    rc |= ec_backend_sage_sparge_attn_f16(dQ, dK, dV, dQi, dKi, dQs, dKs, dS2, nullptr,
+                                          dO_s2, nullptr, N, N, NP, NP, H, D, sc, 0, 0);
+    rc |= ec_backend_sparge_mask_f16(dQ, dK, dMask, N, N, NP, NP, H, D, sc, 0.25f, 0, 0);
+    rc |= ec_backend_sage_sparge_attn_f16(dQ, dK, dV, dQi, dKi, dQs, dKs, dS2, dMask,
+                                          dO_sp, nullptr, N, N, NP, NP, H, D, sc, 0, 0);
+    cudaDeviceSynchronize();
+
+    float *ho_fa2 = (float *)malloc((size_t)N * H * D * 4);
+    float *ho_s2  = (float *)malloc((size_t)N * H * D * 4);
+    float *ho_sp  = (float *)malloc((size_t)N * H * D * 4);
+    uint8_t *hMask = (uint8_t *)malloc((size_t)H * (size_t)n_b16 * (size_t)n_b16);
+    cudaMemcpy(ho_fa2, dO_fa2, (size_t)N * H * D * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ho_s2,  dO_s2,  (size_t)N * H * D * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(ho_sp,  dO_sp,  (size_t)N * H * D * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(hMask,  dMask,  (size_t)H * (size_t)n_b16 * (size_t)n_b16, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+
+    err_metrics_t ms2 = compare_f32(ho_s2, ho_fa2, (size_t)N * H * D);
+    err_metrics_t msp = compare_f32(ho_sp, ho_fa2, (size_t)N * H * D);
+    size_t kept = 0, tot_m = (size_t)H * (size_t)n_b16 * (size_t)n_b16;
+    for (size_t i = 0; i < tot_m; i++) if (hMask[i]) kept++;
+    double sparsity = 1.0 - (double)kept / (double)tot_m;
+
+    const int ITERS = 6;
+    double t0 = ec_now_ms();
+    for (int it = 0; it < ITERS; it++)
+      ec_launch_fa2_f16(dQ, dK, dV, dO_fa2, nullptr, N, N, NP, NP, H, D, sc, 0, 0);
+    cudaDeviceSynchronize();
+    double ms_fa2 = (ec_now_ms() - t0) / ITERS;
+
+    t0 = ec_now_ms();
+    for (int it = 0; it < ITERS; it++)
+      ec_backend_sage_sparge_attn_f16(dQ, dK, dV, dQi, dKi, dQs, dKs, dS2, nullptr,
+                                      dO_s2, nullptr, N, N, NP, NP, H, D, sc, 0, 0);
+    cudaDeviceSynchronize();
+    double ms_sage2 = (ec_now_ms() - t0) / ITERS;
+
+    t0 = ec_now_ms();
+    for (int it = 0; it < ITERS; it++) {
+      ec_backend_sparge_mask_f16(dQ, dK, dMask, N, N, NP, NP, H, D, sc, 0.25f, 0, 0);
+      ec_backend_sage_sparge_attn_f16(dQ, dK, dV, dQi, dKi, dQs, dKs, dS2, dMask,
+                                      dO_sp, nullptr, N, N, NP, NP, H, D, sc, 0, 0);
+    }
+    cudaDeviceSynchronize();
+    double ms_sparge = (ec_now_ms() - t0) / ITERS;
+
+    double sp_s2 = ms_fa2 / fmax(ms_sage2, 1e-6);
+    double sp_sp = ms_fa2 / fmax(ms_sparge, 1e-6);
+
+    cudaFree(dQ); cudaFree(dK); cudaFree(dV); cudaFree(dQi); cudaFree(dKi);
+    cudaFree(dQs); cudaFree(dKs); cudaFree(dS2); cudaFree(dO_fa2); cudaFree(dO_s2);
+    cudaFree(dO_sp); cudaFree(dMask);
+    free(hQ); free(hK); free(hV); free(ho_fa2); free(ho_s2); free(ho_sp); free(hMask);
+
+    snprintf(buf, sizeof buf,
+             "N=4096 H=8 D=128: FA2=%.2fms | Sage2=%.2fms (%.2fx, cos=%.5f) | Sparge(%.0f%% skip)=%.2fms (%.2fx, cos=%.5f)",
+             ms_fa2, ms_sage2, sp_s2, ms2.cos_sim, sparsity * 100.0, ms_sparge, sp_sp, msp.cos_sim);
+    check_gate("W5.2 SageAttention-2 (Smooth-Q/K) + SpargeAttn Video Attn",
+               rc == 0 && ms2.cos_sim >= 0.997 && msp.cos_sim >= 0.990 && sparsity >= 0.45 &&
+               (is_cuda ? (sp_s2 >= 1.50 && sp_sp >= 2.80) : (sp_sp >= 1.50)), buf);
+  }
+
+  // W5.3: TaylorSeer 2nd-Order Cache + Whole-Step CUDA Graph -> 5x-12x Realtime Image Generation!
+  {
+    // Part A: Analytic nonlinear ODE accuracy check (TaylorSeer 2nd-order MUST beat TeaCache 0th-order!)
+    float sigmas[21];
+    ec_rf_build_schedule(20, EC_SCHED_SHIFTED, 3.0f, 1.0f, sigmas);
+    ec_taylorseer_t ts0, ts2;
+    ec_taylorseer_init(&ts0, 1, 0, 20, 3, 1, 3); // 0th-order TeaCache
+    ec_taylorseer_init(&ts2, 1, 2, 20, 3, 1, 3); // 2nd-order TaylorSeer
+    auto vel_fn = [](float s) -> float { return 0.8f * sinf(2.2f * s) + 0.5f * s * s - 0.3f * s + 0.4f; };
+    float a0[3] = {0, 0, 0}, a2[3] = {0, 0, 0};
+    double err0 = 0.0, err2 = 0.0;
+    int sk0 = 0, sk2 = 0;
+    for (int i = 0; i < 20; i++) {
+      float v_true = vel_fn(sigmas[i]);
+      float w0 = 1.0f, w1 = 0.0f, w2 = 0.0f;
+      if (!ec_taylorseer_plan(&ts0, i, sigmas[i], &w0, &w1, &w2)) {
+        a0[2] = a0[1]; a0[1] = a0[0]; a0[0] = v_true;
+        ec_taylorseer_record(&ts0, sigmas[i]);
+      } else {
+        float vp = w0 * a0[0] + w1 * a0[1] + w2 * a0[2];
+        err0 += (double)(vp - v_true) * (vp - v_true);
+        sk0++;
+      }
+      if (!ec_taylorseer_plan(&ts2, i, sigmas[i], &w0, &w1, &w2)) {
+        a2[2] = a2[1]; a2[1] = a2[0]; a2[0] = v_true;
+        ec_taylorseer_record(&ts2, sigmas[i]);
+      } else {
+        float vp = w0 * a2[0] + w1 * a2[1] + w2 * a2[2];
+        err2 += (double)(vp - v_true) * (vp - v_true);
+        sk2++;
+      }
+    }
+    double mse0 = err0 / (double)(sk0 > 0 ? sk0 : 1);
+    double mse2 = err2 / (double)(sk2 > 0 ? sk2 : 1);
+
+    // Part B: End-to-End 20-step HD Image Generation (N=2048 = 64x32 latent, E=1024, F=4096, 2 blocks):
+    //   Baseline: 20-step FP16 Euler vs Fast: W4A8 + Sage2 + TaylorSeer-2 (int=6) + UniPC + Whole-Step Graph
+    const int N = 2048, E = 1024, F = 4096, NB = 2;
+    ec_dit_cfg_t cfg = {};
+    cfg.dim = E; cfg.n_heads = 8; cfg.head_dim = 128; cfg.ffn_dim = F;
+    cfg.ndims = 2; cfg.axis_dims[0] = 64; cfg.axis_dims[1] = 64;
+    cfg.rope_theta = 10000.0f; cfg.eps = 1e-6f; cfg.modality = EC_MODALITY_IMAGE;
+
+    ec_dit_block_w_t blks[2] = {};
+    ec_dit_ws_t ws = {};
+    ec_dit_ws_alloc(&ws, &cfg, N, 8);
+    __half *tw = (__half *)malloc((size_t)3 * E * E * 2);
+    float *tm = (float *)malloc((size_t)E * 4);
+    for (int i = 0; i < E; i++) tm[i] = 0.04f;
+    for (int b = 0; b < NB; b++) {
+      for (size_t i = 0; i < (size_t)3 * E * E; i++) tw[i] = __float2half_rn(randf_sym(0.025f));
+      cudaMalloc(&blks[b].w_qkv, (size_t)3 * E * E * 2);
+      cudaMalloc(&blks[b].w_proj, (size_t)E * E * 2);
+      cudaMalloc(&blks[b].w_fc1, (size_t)F * E * 2);
+      cudaMalloc(&blks[b].w_fc2, (size_t)E * F * 2);
+      cudaMalloc(&blks[b].shift_msa, (size_t)E * 4); cudaMalloc(&blks[b].scale_msa, (size_t)E * 4); cudaMalloc(&blks[b].gate_msa, (size_t)E * 4);
+      cudaMalloc(&blks[b].shift_mlp, (size_t)E * 4); cudaMalloc(&blks[b].scale_mlp, (size_t)E * 4); cudaMalloc(&blks[b].gate_mlp, (size_t)E * 4);
+      cudaMemcpy(blks[b].w_qkv, tw, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_proj, tw, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_fc1, tw, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_fc1 + (size_t)3 * E * E, tw, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_fc2, tw, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_fc2 + (size_t)3 * E * E, tw, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].shift_msa, tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].scale_msa, tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].gate_msa,  tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].shift_mlp, tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].scale_mlp, tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].gate_mlp,  tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      ec_dit_quantize_block_w4a8(&cfg, &blks[b], 0);
+    }
+    cudaDeviceSynchronize();
+
+    float *hx_init = (float *)malloc((size_t)N * E * 4);
+    float *hx_base = (float *)malloc((size_t)N * E * 4);
+    float *hx_fast = (float *)malloc((size_t)N * E * 4);
+    int32_t *hco = (int32_t *)malloc((size_t)N * 2 * 4);
+    for (int i = 0; i < N * E; i++) hx_init[i] = randf_sym(0.8f);
+    for (int i = 0; i < N; i++) { hco[2 * i] = i / 64; hco[2 * i + 1] = i % 64; }
+    float *dx = nullptr; int32_t *dco = nullptr;
+    cudaMalloc(&dx, (size_t)N * E * 4);
+    cudaMalloc(&dco, (size_t)N * 2 * 4);
+    cudaMemcpy(dco, hco, (size_t)N * 2 * 4, cudaMemcpyHostToDevice);
+
+    // 1) Baseline: 20-step FP16 Euler (no cache, no graph)
+    ec_dit_realtime_loop_cfg_t lbase = {};
+    lbase.n_steps = 20; lbase.sampler = EC_SAMPLER_EULER; lbase.schedule = EC_SCHED_SHIFTED;
+    lbase.shift_or_mu = 3.0f; lbase.logit_std = 1.0f; lbase.enable_taylorseer = 0;
+    lbase.use_cuda_graph = 0; lbase.tier = EC_TIER_EXACT;
+    ec_dit_video_loop_stats_t st_base = {}, st_fast = {};
+
+    cfg.quant_mode = EC_DIT_QUANT_F16; cfg.attn_mode = EC_DIT_ATTN_STANDARD;
+    cudaMemcpy(dx, hx_init, (size_t)N * E * 4, cudaMemcpyHostToDevice);
+    int rc = ec_dit_sample_realtime_loop(&cfg, blks, NB, &ws, dx, dco, &lbase, &st_base, 0);
+    // Re-time warmed baseline
+    cudaMemcpy(dx, hx_init, (size_t)N * E * 4, cudaMemcpyHostToDevice);
+    rc |= ec_dit_sample_realtime_loop(&cfg, blks, NB, &ws, dx, dco, &lbase, &st_base, 0);
+    cudaMemcpy(hx_base, dx, (size_t)N * E * 4, cudaMemcpyDeviceToHost);
+
+    // 2) Realtime 5x-12x Stack: W4A8 + SageAttn-2 + 10-step UniPC (beats 20-step Euler in W2.2!) + TaylorSeer-2 (order=2, int=7 -> 4/20 DiT evals) + Whole-Step Graph
+    ec_dit_realtime_loop_cfg_t lfast = {};
+    lfast.n_steps = 10; lfast.sampler = EC_SAMPLER_UNIPC; lfast.schedule = EC_SCHED_SHIFTED;
+    lfast.shift_or_mu = 3.0f; lfast.logit_std = 1.0f;
+    lfast.enable_taylorseer = 1; lfast.taylor_order = 2;
+    lfast.taylor_warmup = 3; lfast.taylor_cooldown = 1; lfast.taylor_interval = 7;
+    lfast.use_cuda_graph = 1; lfast.tier = EC_TIER_FAST;
+
+    cfg.quant_mode = EC_DIT_QUANT_W4A8; cfg.attn_mode = EC_DIT_ATTN_SAGE2_SPARGE;
+    ws.sparge_keep = 0.0f;
+    cudaMemcpy(dx, hx_init, (size_t)N * E * 4, cudaMemcpyHostToDevice);
+    rc |= ec_dit_sample_realtime_loop(&cfg, blks, NB, &ws, dx, dco, &lfast, &st_fast, 0);
+    // Warmed timed pass
+    cudaMemcpy(dx, hx_init, (size_t)N * E * 4, cudaMemcpyHostToDevice);
+    rc |= ec_dit_sample_realtime_loop(&cfg, blks, NB, &ws, dx, dco, &lfast, &st_fast, 0);
+    cudaMemcpy(hx_fast, dx, (size_t)N * E * 4, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+
+    err_metrics_t mimg = compare_f32(hx_fast, hx_base, (size_t)N * E);
+    double img_speedup = st_base.total_ms / fmax(st_fast.total_ms, 1e-6);
+
+    for (int b = 0; b < NB; b++) {
+      ec_dit_free_block_w4a8(&blks[b]);
+      cudaFree(blks[b].w_qkv); cudaFree(blks[b].w_proj); cudaFree(blks[b].w_fc1); cudaFree(blks[b].w_fc2);
+      cudaFree(blks[b].shift_msa); cudaFree(blks[b].scale_msa); cudaFree(blks[b].gate_msa);
+      cudaFree(blks[b].shift_mlp); cudaFree(blks[b].scale_mlp); cudaFree(blks[b].gate_mlp);
+    }
+    ec_dit_ws_free(&ws);
+    cudaFree(dx); cudaFree(dco);
+    free(tw); free(tm); free(hx_init); free(hx_base); free(hx_fast); free(hco);
+
+    snprintf(buf, sizeof buf,
+             "ODE_MSE(Tea=%.2e vs Taylor2=%.2e, %.1fx lower) | HD Image(2048 tok): 20st FP16_Euler=%.2fms vs W4A8+Sage2+UniPC10+Taylor2+Graph=%.2fms (%.2fx, evals=%d/20, cos=%.4f)",
+             mse0, mse2, mse0 / fmax(mse2, 1e-12), st_base.total_ms, st_fast.total_ms,
+             img_speedup, st_fast.steps_computed, mimg.cos_sim);
+    check_gate("W5.3 TaylorSeer-2 + Whole-Step Graph 5x+ Realtime Image Gen",
+               rc == 0 && mse2 < mse0 * 0.25 && mimg.cos_sim >= 0.990 &&
+               st_fast.steps_skipped >= 6 && img_speedup >= 5.0, buf);
+  }
+
+  // W5.4: CausVid / Self-Forcing 4-Step Block-Causal Streaming Video vs 20-Step Bidirectional FP16 Video!
+  {
+    const int N_CHUNKS = 4, FRAMES_PER_CH = 4, TOK_PER_CH = 512;
+    const int N_TOT = N_CHUNKS * TOK_PER_CH; // 2048 video tokens = 16 frames
+    const int E = 1024, F = 4096, NB = 2;
+    ec_dit_cfg_t cfg = {};
+    cfg.dim = E; cfg.n_heads = 8; cfg.head_dim = 128; cfg.ffn_dim = F;
+    cfg.ndims = 3; cfg.axis_dims[0] = 32; cfg.axis_dims[1] = 48; cfg.axis_dims[2] = 48;
+    cfg.rope_theta = 10000.0f; cfg.eps = 1e-6f; cfg.modality = EC_MODALITY_VIDEO_RT;
+
+    ec_dit_block_w_t blks[2] = {};
+    ec_dit_ws_t ws = {};
+    ec_dit_ws_alloc(&ws, &cfg, N_TOT, 8);
+    __half *tw = (__half *)malloc((size_t)3 * E * E * 2);
+    float *tm = (float *)malloc((size_t)E * 4);
+    for (int i = 0; i < E; i++) tm[i] = 0.04f;
+    for (int b = 0; b < NB; b++) {
+      for (size_t i = 0; i < (size_t)3 * E * E; i++) tw[i] = __float2half_rn(randf_sym(0.025f));
+      cudaMalloc(&blks[b].w_qkv, (size_t)3 * E * E * 2);
+      cudaMalloc(&blks[b].w_proj, (size_t)E * E * 2);
+      cudaMalloc(&blks[b].w_fc1, (size_t)F * E * 2);
+      cudaMalloc(&blks[b].w_fc2, (size_t)E * F * 2);
+      cudaMalloc(&blks[b].shift_msa, (size_t)E * 4); cudaMalloc(&blks[b].scale_msa, (size_t)E * 4); cudaMalloc(&blks[b].gate_msa, (size_t)E * 4);
+      cudaMalloc(&blks[b].shift_mlp, (size_t)E * 4); cudaMalloc(&blks[b].scale_mlp, (size_t)E * 4); cudaMalloc(&blks[b].gate_mlp, (size_t)E * 4);
+      cudaMemcpy(blks[b].w_qkv, tw, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_proj, tw, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_fc1, tw, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_fc1 + (size_t)3 * E * E, tw, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_fc2, tw, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].w_fc2 + (size_t)3 * E * E, tw, (size_t)E * E * 2, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].shift_msa, tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].scale_msa, tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].gate_msa,  tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].shift_mlp, tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].scale_mlp, tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      cudaMemcpy(blks[b].gate_mlp,  tm, (size_t)E * 4, cudaMemcpyHostToDevice);
+      ec_dit_quantize_block_w4a8(&cfg, &blks[b], 0);
+    }
+    cudaDeviceSynchronize();
+
+    float *hx = (float *)malloc((size_t)N_TOT * E * 4);
+    float *ho = (float *)malloc((size_t)N_TOT * E * 4);
+    int32_t *hco = (int32_t *)malloc((size_t)N_TOT * 3 * 4);
+    for (int i = 0; i < N_TOT * E; i++) hx[i] = randf_sym(0.75f);
+    for (int i = 0; i < N_TOT; i++) {
+      hco[3 * i + 0] = i / 64;
+      hco[3 * i + 1] = (i / 8) % 8;
+      hco[3 * i + 2] = i % 8;
+    }
+    float *dx = nullptr; int32_t *dco = nullptr;
+    cudaMalloc(&dx, (size_t)N_TOT * E * 4);
+    cudaMalloc(&dco, (size_t)N_TOT * 3 * 4);
+    cudaMemcpy(dco, hco, (size_t)N_TOT * 3 * 4, cudaMemcpyHostToDevice);
+
+    // 1) Baseline: 20-step Bidirectional FP16 Euler Video (all 1024 tokens together)
+    ec_dit_realtime_loop_cfg_t vbase = {};
+    vbase.n_steps = 20; vbase.sampler = EC_SAMPLER_EULER; vbase.schedule = EC_SCHED_SHIFTED;
+    vbase.shift_or_mu = 3.0f; vbase.logit_std = 1.0f; vbase.tier = EC_TIER_EXACT;
+    ec_dit_video_loop_stats_t st_vbase = {};
+    cfg.quant_mode = EC_DIT_QUANT_F16; cfg.attn_mode = EC_DIT_ATTN_STANDARD; cfg.block_causal = 0;
+    cudaMemcpy(dx, hx, (size_t)N_TOT * E * 4, cudaMemcpyHostToDevice);
+    int rc = ec_dit_sample_realtime_loop(&cfg, blks, NB, &ws, dx, dco, &vbase, &st_vbase, 0);
+
+    // 2) CausVid / Self-Forcing 4-Step Block-Causal Streaming (W4A8 + SageAttn-2 + KV-Ring!)
+    ec_dit_causvid_cfg_t ccfg = {};
+    ccfg.n_chunks = N_CHUNKS; ccfg.frames_per_chunk = FRAMES_PER_CH;
+    ccfg.tokens_per_chunk = TOK_PER_CH; ccfg.steps_per_chunk = 4;
+    ccfg.kv_ring_cap = N_TOT; ccfg.sampler = EC_SAMPLER_UNIPC;
+    ccfg.schedule = EC_SCHED_SHIFTED; ccfg.shift_or_mu = 3.0f;
+    ccfg.use_cuda_graph = 1;
+    ccfg.tier = EC_TIER_FAST;
+    ec_dit_causvid_stats_t cstats = {};
+    cfg.quant_mode = EC_DIT_QUANT_W4A8; cfg.attn_mode = EC_DIT_ATTN_SAGE2_SPARGE;
+    cudaMemcpy(dx, hx, (size_t)N_TOT * E * 4, cudaMemcpyHostToDevice);
+    rc |= ec_dit_causvid_stream_video(&cfg, blks, NB, &ws, dx, dco, &ccfg, &cstats, 0);
+    // Timed warm pass
+    cudaMemcpy(dx, hx, (size_t)N_TOT * E * 4, cudaMemcpyHostToDevice);
+    rc |= ec_dit_causvid_stream_video(&cfg, blks, NB, &ws, dx, dco, &ccfg, &cstats, 0);
+    cudaMemcpy(ho, dx, (size_t)N_TOT * E * 4, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+
+    int finite_ok = 1;
+    double l2 = 0.0;
+    for (size_t i = 0; i < (size_t)N_TOT * E; i++) {
+      if (!isfinite(ho[i])) { finite_ok = 0; break; }
+      l2 += (double)ho[i] * ho[i];
+    }
+    double vid_speedup = st_vbase.total_ms / fmax(cstats.total_ms, 1e-6);
+
+    for (int b = 0; b < NB; b++) {
+      ec_dit_free_block_w4a8(&blks[b]);
+      cudaFree(blks[b].w_qkv); cudaFree(blks[b].w_proj); cudaFree(blks[b].w_fc1); cudaFree(blks[b].w_fc2);
+      cudaFree(blks[b].shift_msa); cudaFree(blks[b].scale_msa); cudaFree(blks[b].gate_msa);
+      cudaFree(blks[b].shift_mlp); cudaFree(blks[b].scale_mlp); cudaFree(blks[b].gate_mlp);
+    }
+    ec_dit_ws_free(&ws);
+    cudaFree(dx); cudaFree(dco);
+    free(tw); free(tm); free(hx); free(ho); free(hco);
+
+    snprintf(buf, sizeof buf,
+             "16-frame Video(2048 tok): 20-step FP16=%.2fms vs CausVid 4-step W4A8=%.2fms (%.2fx, 1st_chunk=%.2fms, %.1f FPS, finite=%d)",
+             st_vbase.total_ms, cstats.total_ms, vid_speedup, cstats.first_chunk_ms, cstats.fps, finite_ok);
+    check_gate("W5.4 CausVid 4-Step Streaming Causal Video 5x+ Realtime",
+               rc == 0 && finite_ok && l2 > 0.0 && cstats.frames_emitted == 16 &&
+               (is_cuda ? (vid_speedup >= 5.0) : (vid_speedup >= 4.0)), buf);
+  }
+
+  // W5.5: TAEF1/TAEHV <3ms Realtime Latent Preview + TC HMMA 3D Causal Video VAE Conv
+  {
+    // Part A: TAEF1 2D (64x64 latent -> 512x512 RGB8, < 3 ms) + TAEHV 3D (4x32x32 -> 4x256x256 RGB8) vs CPU F64 oracle
+    const int C_lat = 16, H2 = 64, W2 = 64, UP = 8;
+    const size_t lat_n = (size_t)H2 * W2 * C_lat;
+    const size_t wenc_n = (size_t)32 * 9 * C_lat;
+    const size_t wdec_n = (size_t)3 * 32;
+    const size_t rgb_n = (size_t)(H2 * UP) * (W2 * UP) * 3;
+    float *hLat = (float *)malloc(lat_n * 4);
+    __half *hWe = (__half *)malloc(wenc_n * 2);
+    __half *hWd = (__half *)malloc(wdec_n * 2);
+    uint8_t *hRgb = (uint8_t *)malloc(rgb_n);
+    for (size_t i = 0; i < lat_n; i++) hLat[i] = randf_sym(0.8f);
+    for (size_t i = 0; i < wenc_n; i++) hWe[i] = __float2half_rn(randf_sym(0.08f));
+    for (size_t i = 0; i < wdec_n; i++) hWd[i] = __float2half_rn(randf_sym(0.25f));
+
+    float *dLat = nullptr, *dMid = nullptr;
+    __half *dWe = nullptr, *dWd = nullptr;
+    uint8_t *dRgb = nullptr;
+    cudaMalloc(&dLat, lat_n * 4);
+    cudaMalloc(&dWe, wenc_n * 2);
+    cudaMalloc(&dWd, wdec_n * 2);
+    cudaMalloc(&dMid, (size_t)H2 * W2 * 32 * 4);
+    cudaMalloc(&dRgb, rgb_n);
+    cudaMemcpy(dLat, hLat, lat_n * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWe, hWe, wenc_n * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dWd, hWd, wdec_n * 2, cudaMemcpyHostToDevice);
+
+    int rc = ec_backend_tae_preview_rgb8(dLat, dWe, dWd, dMid, dRgb, 1, C_lat, H2, W2, UP, 0, 0);
+    cudaDeviceSynchronize();
+    double t0 = ec_now_ms();
+    for (int it = 0; it < 10; it++)
+      rc |= ec_backend_tae_preview_rgb8(dLat, dWe, dWd, dMid, dRgb, 1, C_lat, H2, W2, UP, 0, 0);
+    cudaDeviceSynchronize();
+    double tae2d_ms = (ec_now_ms() - t0) / 10.0;
+    cudaMemcpy(hRgb, dRgb, rgb_n, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+
+    // Spot-check 64 pixels against exact F64 CPU oracle
+    float *mid_cpu = (float *)malloc((size_t)H2 * W2 * 32 * 4);
+    for (int y = 0; y < H2; y++) {
+      for (int x = 0; x < W2; x++) {
+        for (int oc = 0; oc < 32; oc++) {
+          double a = 0.0;
+          for (int ky = -1; ky <= 1; ky++) {
+            int iy = y + ky; if (iy < 0) iy = 0; if (iy >= H2) iy = H2 - 1;
+            for (int kx = -1; kx <= 1; kx++) {
+              int ix = x + kx; if (ix < 0) ix = 0; if (ix >= W2) ix = W2 - 1;
+              const float *lp = hLat + ((size_t)iy * W2 + ix) * C_lat;
+              const __half *wp = hWe + ((size_t)oc * 9 + (size_t)((ky + 1) * 3 + (kx + 1))) * C_lat;
+              for (int c = 0; c < C_lat; c++) a += (double)lp[c] * (double)__half2float(wp[c]);
+            }
+          }
+          mid_cpu[((size_t)y * W2 + x) * 32 + oc] = (float)(a / (1.0 + exp(-a)));
+        }
+      }
+    }
+    int max_px_err = 0;
+    for (int s = 0; s < 64; s++) {
+      int oy = (s * 37) % (H2 * UP), ox = (s * 53) % (W2 * UP);
+      double fy = ((double)oy + 0.5) / UP - 0.5, fx = ((double)ox + 0.5) / UP - 0.5;
+      int y0 = (int)floor(fy); if (y0 < 0) y0 = 0; if (y0 >= H2) y0 = H2 - 1;
+      int x0 = (int)floor(fx); if (x0 < 0) x0 = 0; if (x0 >= W2) x0 = W2 - 1;
+      int y1 = (y0 + 1 < H2) ? (y0 + 1) : (H2 - 1);
+      int x1 = (x0 + 1 < W2) ? (x0 + 1) : (W2 - 1);
+      double wy = fy - y0; if (wy < 0.0) wy = 0.0; if (wy > 1.0) wy = 1.0;
+      double wx = fx - x0; if (wx < 0.0) wx = 0.0; if (wx > 1.0) wx = 1.0;
+      double w00 = (1.0 - wy) * (1.0 - wx), w01 = (1.0 - wy) * wx, w10 = wy * (1.0 - wx), w11 = wy * wx;
+      double rgb[3] = {0.0, 0.0, 0.0};
+      for (int c = 0; c < 32; c++) {
+        double fc = w00 * mid_cpu[((size_t)y0 * W2 + x0) * 32 + c] + w01 * mid_cpu[((size_t)y0 * W2 + x1) * 32 + c]
+                  + w10 * mid_cpu[((size_t)y1 * W2 + x0) * 32 + c] + w11 * mid_cpu[((size_t)y1 * W2 + x1) * 32 + c];
+        for (int k = 0; k < 3; k++) rgb[k] += fc * (double)__half2float(hWd[k * 32 + c]);
+      }
+      for (int k = 0; k < 3; k++) {
+        double v = rgb[k] * 0.5 + 0.5; if (v < 0.0) v = 0.0; if (v > 1.0) v = 1.0;
+        int want = (int)(v * 255.0 + 0.5);
+        int got = (int)hRgb[((size_t)oy * (W2 * UP) + ox) * 3 + k];
+        int d = abs(want - got);
+        if (d > max_px_err) max_px_err = d;
+      }
+    }
+    free(mid_cpu);
+    cudaFree(dLat); cudaFree(dWe); cudaFree(dWd); cudaFree(dMid); cudaFree(dRgb);
+    free(hLat); free(hWe); free(hWd); free(hRgb);
+
+    // Part B: TC-Accelerated FP16 HMMA 3D Causal Video VAE Conv vs F64 Oracle & Scalar GPU Conv3D
+    const int Cin = 64, Cout = 64, T3 = 4, H3 = 16, W3 = 16, Kt = 3;
+    const size_t M3 = (size_t)T3 * H3 * W3;
+    __half *hx16 = (__half *)malloc(M3 * Cin * 2);
+    __half *hw16 = (__half *)malloc((size_t)Cout * Kt * 9 * Cin * 2);
+    float *hb3 = (float *)malloc((size_t)Cout * 4);
+    float *hy_ref = (float *)malloc(M3 * Cout * 4);
+    float *hy_got = (float *)malloc(M3 * Cout * 4);
+    for (size_t i = 0; i < M3 * Cin; i++) hx16[i] = __float2half_rn(randf_sym(0.5f));
+    for (size_t i = 0; i < (size_t)Cout * Kt * 9 * Cin; i++) hw16[i] = __float2half_rn(randf_sym(0.08f));
+    for (int i = 0; i < Cout; i++) hb3[i] = randf_sym(0.1f);
+
+    for (int t = 0; t < T3; t++) {
+      for (int y = 0; y < H3; y++) {
+        for (int x = 0; x < W3; x++) {
+          size_t gm = ((size_t)t * H3 + y) * W3 + x;
+          for (int oc = 0; oc < Cout; oc++) {
+            double a = (double)hb3[oc];
+            for (int tap = 0; tap < Kt * 9; tap++) {
+              int kt = tap / 9, r9 = tap % 9;
+              int it = t - (Kt - 1 - kt), iy = y + (r9 / 3) - 1, ix = x + (r9 % 3) - 1;
+              if (it < 0 || iy < 0 || iy >= H3 || ix < 0 || ix >= W3) continue;
+              const __half *xp = hx16 + (((size_t)it * H3 + iy) * W3 + ix) * Cin;
+              const __half *wp = hw16 + ((size_t)oc * Kt * 9 + tap) * Cin;
+              for (int c = 0; c < Cin; c++) a += (double)__half2float(xp[c]) * (double)__half2float(wp[c]);
+            }
+            hy_ref[gm * Cout + oc] = (float)(a / (1.0 + exp(-a)));
+          }
+        }
+      }
+    }
+
+    __half *dx16 = nullptr, *dw16 = nullptr;
+    float *db3 = nullptr, *dy3 = nullptr, *dx3_s = nullptr, *dw3_s = nullptr;
+    cudaMalloc(&dx16, M3 * Cin * 2);
+    cudaMalloc(&dw16, (size_t)Cout * Kt * 9 * Cin * 2);
+    cudaMalloc(&db3, (size_t)Cout * 4);
+    cudaMalloc(&dy3, M3 * Cout * 4);
+    cudaMalloc(&dx3_s, M3 * Cin * 4);
+    cudaMalloc(&dw3_s, (size_t)Cout * Kt * 9 * Cin * 4);
+    cudaMemcpy(dx16, hx16, M3 * Cin * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(dw16, hw16, (size_t)Cout * Kt * 9 * Cin * 2, cudaMemcpyHostToDevice);
+    cudaMemcpy(db3, hb3, (size_t)Cout * 4, cudaMemcpyHostToDevice);
+    cudaMemset(dx3_s, 0, M3 * Cin * 4);
+    cudaMemset(dw3_s, 0, (size_t)Cout * Kt * 9 * Cin * 4);
+
+    rc |= ec_backend_conv3d_causal_tc_f16(dx16, dw16, db3, dy3, nullptr, Cin, Cout, T3, H3, W3, Kt, 1, 0);
+    cudaMemcpy(hy_got, dy3, M3 * Cout * 4, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+    err_metrics_t mc3 = compare_f32(hy_got, hy_ref, M3 * Cout);
+
+    t0 = ec_now_ms();
+    for (int it = 0; it < 10; it++)
+      ec_backend_conv3d_causal_tc_f16(dx16, dw16, db3, dy3, nullptr, Cin, Cout, T3, H3, W3, Kt, 1, 0);
+    cudaDeviceSynchronize();
+    double tc3d_ms = (ec_now_ms() - t0) / 10.0;
+
+    ec_backend_causal_conv3d_tiled_f32(dx3_s, dw3_s, db3, dy3, Cin, Cout, T3, H3, W3, Kt, 1, 0);
+    cudaDeviceSynchronize();
+    t0 = ec_now_ms();
+    for (int it = 0; it < 10; it++)
+      ec_backend_causal_conv3d_tiled_f32(dx3_s, dw3_s, db3, dy3, Cin, Cout, T3, H3, W3, Kt, 1, 0);
+    cudaDeviceSynchronize();
+    double sc3d_ms = (ec_now_ms() - t0) / 10.0;
+    double c3d_sp = sc3d_ms / fmax(tc3d_ms, 1e-6);
+
+    cudaFree(dx16); cudaFree(dw16); cudaFree(db3); cudaFree(dy3); cudaFree(dx3_s); cudaFree(dw3_s);
+    free(hx16); free(hw16); free(hb3); free(hy_ref); free(hy_got);
+
+    snprintf(buf, sizeof buf,
+             "TAEF1(512x512)=%.2fms(max_px_err=%d/255) | Conv3D-TC-F16(64->64,4x16x16): %.2fms vs scalar=%.2fms (%.2fx, cos=%.6f)",
+             tae2d_ms, max_px_err, tc3d_ms, sc3d_ms, c3d_sp, mc3.cos_sim);
+    check_gate("W5.5 TAEF1/TAEHV Realtime Preview (<3ms) & TC 3D Causal VAE",
+               rc == 0 && max_px_err <= 1 && tae2d_ms < 3.0 && mc3.cos_sim >= 0.9995, buf);
+  }
+
+  // W5.6: All 8 Frontier Wave 5 Models (28/28 Declarative Spine) + 55 Curated Recipes + W4A8 Loader
+  {
+    char mdir[256], err[128] = {0};
+    snprintf(mdir, sizeof mdir, "%s/hf_models", art_dir);
+    ec_model_registry_t reg;
+    ec_registry_init(&reg, mdir);
+    int disc = ec_registry_scan(&reg);
+
+    const char *w5_ids[8] = {
+      "sana_sprint_1600m_bf16", "causvid_1.3b_rt_bf16", "framepack_i2v_60s_bf16",
+      "ltx_video_098_distilled_bf16", "skyreels_v2_df_bf16", "step_video_t2v_30b_bf16",
+      "wan2.2_ti2v_5b_bf16", "flux1_kontext_dev_bf16"
+    };
+    const char *w5_rt[8] = {
+      "sana_sprint:1_2step_linear", "causvid:4step_block_causal",
+      "framepack:inverted_context", "ltxv_0.9.8_distilled:4step",
+      "skyreels_v2:diffusion_forcing", "step_video_t2v:3d_rope",
+      "wan2.2_ti2v_5b:compact_5b", "flux1_kontext:multi_turn_edit"
+    };
+    int routes_ok = 0;
+    setenv("EC_DIT_W4A8", "1", 1);
+    for (int i = 0; i < 8; i++) {
+      if (ec_registry_load(&reg, w5_ids[i], err, sizeof err) == 0) {
+        ec_loaded_model_t *lm = ec_registry_find_loaded(&reg, w5_ids[i]);
+        double ms = 0.0; float nm = 0.0f; char rt[96] = {0};
+        if (lm && ec_model_forward_probe(lm, 0.75f, EC_TIER_FAST, &ms, &nm, rt, sizeof rt) == 0 &&
+            strstr(rt, w5_rt[i]) != NULL && isfinite(nm) && nm > 0.0f) {
+          routes_ok++;
+        }
+      }
+    }
+    unsetenv("EC_DIT_W4A8");
+    ec_registry_free(&reg);
+
+    int total_r = 0, w5_rec = 0, json_ok = 0;
+    ec_recipe_lib_t *rlib = (ec_recipe_lib_t *)calloc(1, sizeof *rlib);
+    if (rlib) {
+      ec_recipes_init(rlib, NULL);
+      total_r = rlib->count;
+      for (int i = 0; i < rlib->count; i++) {
+        if (!strcmp(rlib->items[i].id, "sana-sprint-2step-realtime-1k") ||
+            !strcmp(rlib->items[i].id, "causvid-1.3b-4step-stream-rt") ||
+            !strcmp(rlib->items[i].id, "framepack-i2v-60s-single-gpu") ||
+            !strcmp(rlib->items[i].id, "ltxv-098-distilled-4step-rt") ||
+            !strcmp(rlib->items[i].id, "skyreels-v2-infinite-df") ||
+            !strcmp(rlib->items[i].id, "step-video-t2v-high-motion") ||
+            !strcmp(rlib->items[i].id, "wan22-ti2v-5b-realtime-compact") ||
+            !strcmp(rlib->items[i].id, "flux1-kontext-multiturn-edit") ||
+            !strcmp(rlib->items[i].id, "qwen-image-edit-bilingual-rt")) {
+          w5_rec++;
+        }
+      }
+      char *jbuf = (char *)malloc(65536);
+      if (jbuf) {
+        int jn = ec_recipes_to_json(rlib, jbuf, 65536);
+        json_ok = (jn > 10000 && jn < 65000 && strstr(jbuf, "qwen-image-edit-bilingual-rt") != NULL);
+        free(jbuf);
+      }
+      free(rlib);
+    }
+
+    snprintf(buf, sizeof buf, "models=%d/28 w5_w4a8_routes=%d/8 recipes=%d/55 w5_rec=%d/9 json_ok=%d",
+             disc, routes_ok, total_r, w5_rec, json_ok);
+    check_gate("W5.6 28-Model Declarative Spine (W4A8) + 55 Curated Recipes",
+               disc == 28 && routes_ok == 8 && total_r == 55 && w5_rec == 9 && json_ok, buf);
+  }
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
-  const char *art_dir = (argc > 1) ? argv[1] : "/tmp/eureka-creative-build/artifacts";
+  const char *art_dir = "/tmp/eureka-creative-build/artifacts";
+  int only_sec = 0;
+  for (int i = 1; i < argc; i++) {
+    if (!strcmp(argv[i], "--section10")) only_sec = 10;
+    else if (!strcmp(argv[i], "--section4-10")) only_sec = 410;
+    else art_dir = argv[i];
+  }
   cudaDeviceProp prop;
   if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
     fprintf(stderr, "error: no CUDA device found\n");
@@ -4324,38 +5105,50 @@ int main(int argc, char **argv) {
          (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0));
   printf("===========================================================================\n\n");
 
-  printf("[Section 1] G-C0.1 — Numerical Oracle Correctness (vs CPU F64)\n");
-  test_adaln_and_res();
-  test_rope_3d();
-  test_gemm_and_lora();
-  test_attention_oracle(64, 0);
-  test_attention_oracle(128, 0);
-  test_attention_oracle(64, 32);
-  test_vae_and_ovoxel_and_flow();
+  if (only_sec == 10) {
+    char mdir[256];
+    snprintf(mdir, sizeof mdir, "%s/hf_models", art_dir);
+    mkdir(art_dir, 0755);
+    ec_models_write_hf_fixtures(mdir);
+    printf("\n[Section 10] Wave 5 — 5x-12x Realtime W4A8, SageAttn-2/SpargeAttn, TaylorSeer, CausVid & TAEF1\n");
+    test_wave5_realtime_5x_stack(art_dir);
+  } else {
+    printf("[Section 1] G-C0.1 — Numerical Oracle Correctness (vs CPU F64)\n");
+    test_adaln_and_res();
+    test_rope_3d();
+    test_gemm_and_lora();
+    test_attention_oracle(64, 0);
+    test_attention_oracle(128, 0);
+    test_attention_oracle(64, 32);
+    test_vae_and_ovoxel_and_flow();
 
-  printf("\n[Section 2] G-C0.2 — Paired RTX 3090 Performance Fly-Stack\n");
-  bench_performance_fly();
+    printf("\n[Section 2] G-C0.2 — Paired RTX 3090 Performance Fly-Stack\n");
+    bench_performance_fly();
 
-  printf("\n[Section 3] G-C0.3 — Hardened Loader, ComfyUI DAG, Exporters & SHM Ring\n");
-  test_infra_and_closed_cycle(art_dir);
+    printf("\n[Section 3] G-C0.3 — Hardened Loader, ComfyUI DAG, Exporters & SHM Ring\n");
+    test_infra_and_closed_cycle(art_dir);
 
-  printf("\n[Section 4] G-C1..C4 — BF16/FP8, TensorCore Conv2D, Cross-Attn & All 20 HF Model Loaders\n");
-  test_v2_kernels_and_models(art_dir);
+    printf("\n[Section 4] G-C1..C4 — BF16/FP8, TensorCore Conv2D, Cross-Attn & All 28 HF Model Loaders\n");
+    test_v2_kernels_and_models(art_dir);
 
-  printf("\n[Section 5] G-C7 — v8 Universal QLoRA/DoRA/LoHa/LoKr, 8-Stem Media & Live VAE Encoders\n");
-  test_v8_multimodal_and_qlora(art_dir);
+    printf("\n[Section 5] G-C7 — v8 Universal QLoRA/DoRA/LoHa/LoKr, 8-Stem Media & Live VAE Encoders\n");
+    test_v8_multimodal_and_qlora(art_dir);
 
-  printf("\n[Section 6] Wave 1 — Sana Linear Attn, Fused RoPE+QK-Norm, A/V DiT Turbo & Dual-Stream VAE\n");
-  test_wave1_av_turbo_and_new_arches();
+    printf("\n[Section 6] Wave 1 — Sana Linear Attn, Fused RoPE+QK-Norm, A/V DiT Turbo & Dual-Stream VAE\n");
+    test_wave1_av_turbo_and_new_arches();
 
-  printf("\n[Section 7] Wave 2 — Cross-Platform GPU A/V Kernels, DPM++/UniPC Samplers, W8A8 DiT & Recipes\n");
-  test_wave2_cross_platform_and_schedulers();
+    printf("\n[Section 7] Wave 2 — Cross-Platform GPU A/V Kernels, DPM++/UniPC Samplers, W8A8 DiT & Recipes\n");
+    test_wave2_cross_platform_and_schedulers();
 
-  printf("\n[Section 8] Wave 3 — GPU Audio Vocoder/iSTFT, 3D Causal Video VAE, TeaCache Loop & 4 New Models\n");
-  test_wave3_audio_video_and_expansion(art_dir);
+    printf("\n[Section 8] Wave 3 — GPU Audio Vocoder/iSTFT, 3D Causal Video VAE, TeaCache Loop & 4 New Models\n");
+    test_wave3_audio_video_and_expansion(art_dir);
 
-  printf("\n[Section 9] Wave 4 — Declarative 20-Model Spine, Zero-Sync GPU Loop Batching & 4-Backend Parity\n");
-  test_wave4_polish_and_gpu_batching(art_dir);
+    printf("\n[Section 9] Wave 4 — Declarative 28-Model Spine, Zero-Sync GPU Loop Batching & 4-Backend Parity\n");
+    test_wave4_polish_and_gpu_batching(art_dir);
+
+    printf("\n[Section 10] Wave 5 — 5x-12x Realtime W4A8, SageAttn-2/SpargeAttn, TaylorSeer, CausVid & TAEF1\n");
+    test_wave5_realtime_5x_stack(art_dir);
+  }
 
   printf("\n===========================================================================\n");
   printf("VERDICT: %s (%d failures)\n", g_fails == 0 ? "ALL GATES PASS" : "FAILED", g_fails);

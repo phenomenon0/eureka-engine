@@ -241,6 +241,57 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "seedvr2-4k-video-upscale", "SeedVR2 — 1-Step 4K Cinema Video Super-Res", "Video SR", "video",
     "1-step diffusion temporal super-resolution restoring razor-sharp 4K film grain, crisp foliage detail, and flicker-free motion coherence on archival 720p wildlife documentary footage",
     "SeedVR2 1-Step Video SR DiT · Causal3D Upsampler · 1 step", "seedvr2_video_sr_bf16", "", 0.0f, 3840, 2160, 1, 4096, 1
+  },
+  // --- Wave 5 Frontier Realtime Image, Video & Editing Models (10 -> 55 Total Curated Recipes!) ---
+  {
+    "sana-sprint-2step-realtime-1k", "Sana-Sprint 1.6B — 2-Step Realtime 1024px Photo", "Realtime Image", "image",
+    "Crisp 35mm architectural photograph of a glass-and-basalt coastal observatory in Iceland at subarctic golden hour, clear ocean spray catching low amber sunlight, Leica SL3 28mm f/2, instant 2-step sCM realism",
+    "Sana-Sprint 1.6B · Linear-DiT + Mix-FFN · 2 steps sCM", "sana_sprint_1600m_bf16", "", 0.0f, 1024, 1024, 2, 1602, 1
+  },
+  {
+    "causvid-1.3b-4step-stream-rt", "CausVid-1.3B — 4-Step Realtime Streaming Video", "Realtime Video", "video",
+    "Continuous interactive camera glide down a lantern-lit Kyoto alley in light rain, shimmering wet cobblestone reflections and softly swaying paper lanterns, zero drift across streaming 4-frame chunks",
+    "CausVid-1.3B · 4-Step Block-Causal KV-Ring · W4A8+Sage2", "causvid_1.3b_rt_bf16", "", 0.0f, 832, 480, 4, 4041, 1
+  },
+  {
+    "causvid-14b-w4a8-cinema-rt", "CausVid-14B W4A8 — 4-Step 1-GPU Streaming Cinema", "Realtime Video", "video",
+    "Anamorphic 35mm continuous tracking shot through a sunlit Mediterranean pine forest opening onto turquoise sea cliffs, fluid handheld cinema motion, packed W4A8 resident on single 24GB GPU",
+    "CausVid-14B · W4A8 INT4/INT8 + SageAttn-2 · 4 steps", "causvid_1.3b_rt_bf16", "", 0.0f, 1280, 720, 4, 1404, 1
+  },
+  {
+    "framepack-i2v-60s-single-gpu", "FramePack I2V — 60-Second 1-GPU Long Video", "Long Video", "video",
+    "Long-form 60-second anti-drifting I2V sequence of a vintage wooden sailboat tacking smoothly across a misty Nordic archipelago from sunrise through bright morning light, consistent hull and sail continuity",
+    "FramePack Inverted Context Pyramid · 30fps · 1-GPU 60s", "framepack_i2v_60s_bf16", "", 0.0f, 832, 480, 12, 6001, 1
+  },
+  {
+    "ltxv-098-distilled-4step-rt", "LTX-Video-0.9.8-Distilled — 4-Step Realtime T2V/I2V", "Realtime Video", "video",
+    "Dynamic 24fps macro tracking shot of espresso crema swirling into cold milk inside a fluted glass tumbler under crisp morning window sidelight, razor-sharp fluid turbulence, 4-step distilled realtime video",
+    "LTX-Video-0.9.8-Distilled · 4 steps · TaylorSeer + Sage2", "ltx_video_098_distilled_bf16", "", 0.0f, 1216, 704, 4, 9804, 1
+  },
+  {
+    "skyreels-v2-infinite-df", "SkyReels-V2 — Infinite Diffusion-Forcing Film", "Long Video", "video",
+    "Multi-shot continuous narrative tracking shot following a vintage bicycle courier weaving through autumn Prague tram streets at dusk, smooth diffusion-forcing temporal continuity across extended duration",
+    "SkyReels-V2 Diffusion-Forcing · Causal3D + SpargeAttn", "skyreels_v2_df_bf16", "", 0.0f, 960, 544, 16, 2027, 1
+  },
+  {
+    "step-video-t2v-high-motion", "Step-Video-T2V — 3D-RoPE High-Motion Action", "Video Action", "video",
+    "High-speed 35mm cinema tracking shot of a rally car drifting across wet gravel switchbacks in Scottish mist, dramatic rooster-tail spray and crisp headlight beams slicing through twilight fog",
+    "Step-Video-T2V · 3D-RoPE + TaylorSeer 2nd-Order · 12 steps", "step_video_t2v_30b_bf16", "", 0.0f, 1280, 720, 12, 3009, 1
+  },
+  {
+    "wan22-ti2v-5b-realtime-compact", "Wan 2.2 TI2V-5B — Compact 5B Realtime T2V+I2V", "Realtime Video", "video",
+    "Crisp 720p24 dolly push-in on a master watchmaker assembling a gold balance wheel under warm jeweler lamp light, micro-sharp reflections and steady hands, compact 5B dense T2V+I2V W4A8 realtime path",
+    "Wan 2.2 TI2V-5B Compact · W4A8 + TaylorSeer + Causal3D", "wan2.2_ti2v_5b_bf16", "", 0.0f, 1280, 704, 12, 5022, 1
+  },
+  {
+    "flux1-kontext-multiturn-edit", "FLUX.1-Kontext-Dev — Realtime Multi-Turn Edit", "Image Edit", "image",
+    "Transform the daytime studio portrait seamlessly into moody rain-slicked twilight street lighting with neon reflections on glasses while locking subject identity, hair silhouette, and wardrobe weave verbatim",
+    "FLUX.1-Kontext-Dev · W4A8 + TaylorSeer + UniPC 10 steps", "flux1_kontext_dev_bf16", "", 0.0f, 1024, 1024, 10, 1099, 1
+  },
+  {
+    "qwen-image-edit-bilingual-rt", "Qwen-Image-Edit — Realtime Typography & Scene Edit", "Image Edit", "image",
+    "Replace the storefront awning sign cleanly with crisp gold-leaf typography reading 'EUREKA ATELIER 2026' matching exact perspective, brick texture, ambient shadows, and natural 35mm lens depth",
+    "Qwen-Image-Edit MSRoPE · W4A8 + SageAttn-2 · 10 steps", "qwen_image_bf16", "", 0.0f, 1024, 1024, 10, 2088, 1
   }
 };
 

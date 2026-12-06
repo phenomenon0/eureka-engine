@@ -82,11 +82,22 @@ typedef enum {
   VK_PIPE_VEL_BLEND_F32,
   VK_PIPE_L1_REL_DELTA_F32,
   VK_PIPE_RF_SAMPLER_STEP_F32,
+  // Wave 5 realtime 5x-12x SPIR-V 1.3 GPU shaders
+  VK_PIPE_QUANT_W4_G64,
+  VK_PIPE_GEMM_W4A8,
+  VK_PIPE_TAYLORSEER_PREDICT,
+  VK_PIPE_SPARGE_POOL16,
+  VK_PIPE_SPARGE_MASK_F16,
+  VK_PIPE_CAUSVID_KV_APPEND,
+  VK_PIPE_CONV3D_CAUSAL_TC_F16,
+  VK_PIPE_TAE_STAGE1_CONV,
+  VK_PIPE_TAE_STAGE2_RGB8,
   // T4 runtime-probed VK_KHR_cooperative_matrix (SPIR-V 1.6)
   VK_PIPE_COOP_GEMM_BF16,
   VK_PIPE_COOP_GEMM_F16,
   VK_PIPE_COOP_GEMM_I8,
   VK_PIPE_COOP_GEMM_Q8,
+  VK_PIPE_COOP_GEMM_W4A8,
   VK_PIPE_COOP_CONV3X3,
   VK_PIPE_COOP_FA2_F16,
   VK_PIPE_COOP_FA2_BF16,
@@ -176,6 +187,8 @@ static struct {
 
   float                           *tmp_y_f32;
   size_t                           tmp_y_cap;
+  float                           *sparge_pool_f32;
+  size_t                           sparge_pool_cap;
 
   ec_vk_alloc_t                    allocs[EC_VK_MAX_ALLOCS];
   int                              n_allocs;
@@ -920,11 +933,22 @@ static int vk_ensure_pipe_locked(ec_vk_pipe_id_t pid) {
     [VK_PIPE_VEL_BLEND_F32]       = { ec_spv_vel_blend_f32,           sizeof ec_spv_vel_blend_f32,           "main",                    0 },
     [VK_PIPE_L1_REL_DELTA_F32]    = { ec_spv_l1_rel_delta_f32,        sizeof ec_spv_l1_rel_delta_f32,        "main",                    0 },
     [VK_PIPE_RF_SAMPLER_STEP_F32] = { ec_spv_rf_sampler_step_f32,     sizeof ec_spv_rf_sampler_step_f32,     "main",                    0 },
+    // Wave 5 realtime 5x-12x SPIR-V 1.3 GPU shaders
+    [VK_PIPE_QUANT_W4_G64]        = { ec_spv_quant_w4_g64,            sizeof ec_spv_quant_w4_g64,            "main",                    0 },
+    [VK_PIPE_GEMM_W4A8]           = { ec_spv_gemm_w4a8,               sizeof ec_spv_gemm_w4a8,               "main",                    0 },
+    [VK_PIPE_TAYLORSEER_PREDICT]  = { ec_spv_taylorseer_predict,      sizeof ec_spv_taylorseer_predict,      "main",                    0 },
+    [VK_PIPE_SPARGE_POOL16]       = { ec_spv_sparge_pool16,           sizeof ec_spv_sparge_pool16,           "main",                    0 },
+    [VK_PIPE_SPARGE_MASK_F16]     = { ec_spv_sparge_mask_f16,         sizeof ec_spv_sparge_mask_f16,         "main",                    0 },
+    [VK_PIPE_CAUSVID_KV_APPEND]   = { ec_spv_causvid_kv_append,       sizeof ec_spv_causvid_kv_append,       "main",                    0 },
+    [VK_PIPE_CONV3D_CAUSAL_TC_F16]= { ec_spv_conv3d_causal_tc_f16,    sizeof ec_spv_conv3d_causal_tc_f16,    "main",                    0 },
+    [VK_PIPE_TAE_STAGE1_CONV]     = { ec_spv_tae_stage1_conv,         sizeof ec_spv_tae_stage1_conv,         "main",                    0 },
+    [VK_PIPE_TAE_STAGE2_RGB8]     = { ec_spv_tae_stage2_rgb8,         sizeof ec_spv_tae_stage2_rgb8,         "main",                    0 },
     // T4 Cooperative Matrix shaders (GLSL -> SPIR-V 1.6, entry "main", wave32)
     [VK_PIPE_COOP_GEMM_BF16]      = { ec_spv_coop_gemm_bf16,          sizeof ec_spv_coop_gemm_bf16,          "main",                    1 },
     [VK_PIPE_COOP_GEMM_F16]       = { ec_spv_coop_gemm_f16,           sizeof ec_spv_coop_gemm_f16,           "main",                    1 },
     [VK_PIPE_COOP_GEMM_I8]        = { ec_spv_coop_gemm_i8,            sizeof ec_spv_coop_gemm_i8,            "main",                    1 },
     [VK_PIPE_COOP_GEMM_Q8]        = { ec_spv_coop_gemm_q8g64,         sizeof ec_spv_coop_gemm_q8g64,         "main",                    1 },
+    [VK_PIPE_COOP_GEMM_W4A8]      = { ec_spv_coop_gemm_w4a8,          sizeof ec_spv_coop_gemm_w4a8,          "main",                    1 },
     [VK_PIPE_COOP_CONV3X3]        = { ec_spv_coop_conv3x3_bf16,       sizeof ec_spv_coop_conv3x3_bf16,       "main",                    1 },
     [VK_PIPE_COOP_FA2_F16]        = { ec_spv_coop_fa2_f16,            sizeof ec_spv_coop_fa2_f16,            "main",                    1 },
     [VK_PIPE_COOP_FA2_BF16]       = { ec_spv_coop_fa2_bf16,           sizeof ec_spv_coop_fa2_bf16,           "main",                    1 },
@@ -990,7 +1014,9 @@ static int pipe_writes_b6(ec_vk_pipe_id_t pid) {
          pid == VK_PIPE_SANA_KV_ACCUM || pid == VK_PIPE_SANA_Q_APPLY ||
          pid == VK_PIPE_AXIAL_ROPE_QK_NORM || pid == VK_PIPE_AV_CROSS_ATTN_F16 ||
          pid == VK_PIPE_DWCONV3X3_SILU_F16 || pid == VK_PIPE_QUANT_ROW_I8 ||
-         pid == VK_PIPE_RF_SAMPLER_STEP_F32;
+         pid == VK_PIPE_RF_SAMPLER_STEP_F32 || pid == VK_PIPE_QUANT_W4_G64 ||
+         pid == VK_PIPE_SPARGE_MASK_F16 || pid == VK_PIPE_CAUSVID_KV_APPEND ||
+         pid == VK_PIPE_TAE_STAGE2_RGB8;
 }
 
 static int pipe_reads_b5(ec_vk_pipe_id_t pid) {
@@ -999,6 +1025,7 @@ static int pipe_reads_b5(ec_vk_pipe_id_t pid) {
 
 static int pipe_is_pure_gemm_b5(ec_vk_pipe_id_t pid) {
   return pid == VK_PIPE_COOP_GEMM_I8 || pid == VK_PIPE_GEMM_I8 ||
+         pid == VK_PIPE_COOP_GEMM_W4A8 || pid == VK_PIPE_GEMM_W4A8 ||
          pid == VK_PIPE_COOP_GEMM_F16 || pid == VK_PIPE_GEMM_F16 ||
          pid == VK_PIPE_COOP_GEMM_BF16 || pid == VK_PIPE_GEMM_BF16;
 }
@@ -2582,6 +2609,273 @@ int ec_backend_rf_sampler_step_f32(
   int rc = vk_dispatch_locked(VK_PIPE_RF_SAMPLER_STEP_F32, &p,
                               v, 4, NULL, 4, prev_h0, 4, prev_h1, 4, x, 4, prev_x, 4,
                               (n + 255u) / 256u, 1, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+// ===========================================================================
+// Wave 5 Realtime 5x-12x Vulkan 1.3 CoopMat + SPIR-V 1.3 Operators
+// ===========================================================================
+int ec_backend_quant_w4_g64(
+    const __half *src_f16, uint8_t *dst_w4, float *dst_sc,
+    int rows, int cols, cudaStream_t stream) {
+  (void)stream;
+  if (!src_f16 || !dst_w4 || !dst_sc || rows <= 0 || cols <= 0 || (cols & 63) != 0) return -1;
+  if ((((uintptr_t)src_f16 | (uintptr_t)dst_w4) & 3u) != 0) return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t total_g = (uint32_t)rows * (uint32_t)(cols >> 6);
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = { .p0 = (uint32_t)rows, .p1 = (uint32_t)cols };
+  int rc = vk_dispatch_locked(VK_PIPE_QUANT_W4_G64, &p,
+                              src_f16, 4, NULL, 4, NULL, 4, NULL, 4,
+                              dst_sc, 4, dst_w4, 4,
+                              total_g, 1, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_gemm_w4a8(
+    const int8_t *X_i8, const float *x_sc,
+    const uint8_t *W_i4, const float *w_sc,
+    const float *bias, const float *res,
+    float *Y_f32, __half *Y_f16,
+    int M, int N, int K, int epilogue, cudaStream_t stream) {
+  (void)stream;
+  if (!X_i8 || !x_sc || !W_i4 || !w_sc || M <= 0 || N <= 0 || K <= 0 || (K & 63) != 0 || (!Y_f32 && !Y_f16))
+    return -1;
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_vk.mu);
+  float *dst_f32 = Y_f32 ? Y_f32 : ensure_vk_tmp_f32_locked((size_t)M * (size_t)N);
+  if (!dst_f32) { pthread_mutex_unlock(&g_vk.mu); return -1; }
+  uint32_t ep = (epilogue == 4) ? (bias ? 1u : 0u) : (uint32_t)epilogue;
+  ec_vk_params_t p = {
+    .p0 = (uint32_t)M, .p1 = (uint32_t)N, .p2 = (uint32_t)K,
+    .p3 = ep, .p4 = (bias && epilogue >= 1) ? 1u : 0u,
+  };
+  int rc;
+  if (g_vk.has_coop_i8 && (((uintptr_t)X_i8) & 15u) == 0 && (((uintptr_t)W_i4) & 15u) == 0) {
+    rc = vk_dispatch_locked(VK_PIPE_COOP_GEMM_W4A8, &p,
+                            X_i8, 16, W_i4, 16, x_sc, 4, w_sc, 4, dst_f32, 4, (void *)bias, 4,
+                            (uint32_t)((N + 63) / 64), (uint32_t)((M + 127) / 128), 1);
+  } else {
+    rc = vk_dispatch_locked(VK_PIPE_GEMM_W4A8, &p,
+                            X_i8, 4, W_i4, 4, x_sc, 4, w_sc, 4, dst_f32, 4, (void *)bias, 4,
+                            (uint32_t)((N + 15) / 16), (uint32_t)((M + 15) / 16), 1);
+  }
+  if (rc == 0 && epilogue == 4 && res) {
+    uint32_t n = (uint32_t)((size_t)M * (size_t)N);
+    ec_vk_params_t pa = { .p0 = n, .p1 = 0u };
+    rc = vk_dispatch_locked(VK_PIPE_ELEMWISE, &pa, NULL, 4, NULL, 4, res, 4, NULL, 4, dst_f32, 4, NULL, 4,
+                            (n + 255u) / 256u, 1, 1);
+  }
+  if (rc == 0 && Y_f16) pack_f32_to_f16_host_or_gpu_locked(dst_f32, Y_f16, (size_t)M * (size_t)N);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_taylorseer_predict_f32(
+    const float *f0, const float *f1, const float *f2, float *out,
+    float w0, float w1, float w2, size_t n_elems, cudaStream_t stream) {
+  (void)stream;
+  if (!f0 || !out || n_elems == 0 || n_elems > 0x7FFFFFFFu) return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t n = (uint32_t)n_elems;
+  uint32_t fl = (f1 ? 1u : 0u) | (f2 ? 2u : 0u);
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = { .p0 = n, .p1 = fl, .f0 = w0, .f1 = w1, .f2 = w2 };
+  int rc = vk_dispatch_locked(VK_PIPE_TAYLORSEER_PREDICT, &p,
+                              f0, 4, NULL, 4, f1, 4, f2, 4, out, 4, NULL, 4,
+                              (n + 255u) / 256u, 1, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+static float *ensure_vk_sparge_pool_locked(size_t n_elems) {
+  size_t need = n_elems * sizeof(float);
+  if (need <= g_vk.sparge_pool_cap && g_vk.sparge_pool_f32) return g_vk.sparge_pool_f32;
+  pthread_mutex_unlock(&g_vk.mu);
+  if (g_vk.sparge_pool_f32) ec_hal_free_raw(g_vk.sparge_pool_f32);
+  void *p = NULL;
+  ec_hal_malloc_raw(&p, need);
+  pthread_mutex_lock(&g_vk.mu);
+  g_vk.sparge_pool_f32 = (float *)p;
+  g_vk.sparge_pool_cap = p ? need : 0;
+  return g_vk.sparge_pool_f32;
+}
+
+int ec_backend_sparge_mask_f16(
+    const __half *Q_h, const __half *K_h, uint8_t *mask_out,
+    int n_q, int n_kv, int n_q_pad, int n_kv_pad,
+    int n_heads, int head_dim, float scale, float keep_ratio, int block_causal_size,
+    cudaStream_t stream) {
+  if (!Q_h || !K_h || !mask_out || n_q <= 0 || n_kv <= 0 || n_heads <= 0 ||
+      head_dim <= 0 || head_dim > 128 || (head_dim & 1) != 0)
+    return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t n_qb = (uint32_t)((n_q + 15) >> 4);
+  uint32_t n_kb = (uint32_t)((n_kv + 15) >> 4);
+  size_t mask_b4 = (((size_t)n_heads * (size_t)n_qb * (size_t)n_kb) + 3u) & ~3u;
+  ec_hal_memset_async(mask_out, 0, mask_b4, stream);
+  float kr = keep_ratio;
+  if (kr < 0.05f) kr = 0.05f;
+  if (kr > 1.0f)  kr = 1.0f;
+  size_t q16_elems = (size_t)n_heads * (size_t)n_qb * (size_t)head_dim;
+  size_t k16_elems = (size_t)n_heads * (size_t)n_kb * (size_t)head_dim;
+  size_t q16_align = (q16_elems + 63u) & ~63u;
+  pthread_mutex_lock(&g_vk.mu);
+  float *pool = ensure_vk_sparge_pool_locked(q16_align + k16_elems);
+  if (!pool) { pthread_mutex_unlock(&g_vk.mu); return -1; }
+  float *Q16 = pool;
+  float *K16 = pool + q16_align;
+  ec_vk_params_t pq = { .p0 = (uint32_t)n_q,  .p1 = (uint32_t)n_q_pad,  .p2 = (uint32_t)n_heads, .p3 = (uint32_t)head_dim };
+  ec_vk_params_t pk = { .p0 = (uint32_t)n_kv, .p1 = (uint32_t)n_kv_pad, .p2 = (uint32_t)n_heads, .p3 = (uint32_t)head_dim };
+  int rc = vk_dispatch_locked(VK_PIPE_SPARGE_POOL16, &pq,
+                              Q_h, 4, NULL, 4, NULL, 4, NULL, 4, Q16, 4, NULL, 4,
+                              n_qb, (uint32_t)n_heads, 1);
+  if (rc == 0) {
+    rc = vk_dispatch_locked(VK_PIPE_SPARGE_POOL16, &pk,
+                            K_h, 4, NULL, 4, NULL, 4, NULL, 4, K16, 4, NULL, 4,
+                            n_kb, (uint32_t)n_heads, 1);
+  }
+  if (rc == 0) {
+    ec_vk_params_t pm = {
+      .p0 = (uint32_t)n_q, .p1 = (uint32_t)n_kv, .p2 = n_qb, .p3 = n_kb,
+      .p4 = (uint32_t)n_heads, .p5 = (uint32_t)head_dim,
+      .p6 = (uint32_t)(block_causal_size > 0 ? block_causal_size : 0),
+      .f0 = scale, .f1 = kr,
+    };
+    rc = vk_dispatch_locked(VK_PIPE_SPARGE_MASK_F16, &pm,
+                            NULL, 4, NULL, 4, Q16, 4, K16, 4, NULL, 4, mask_out, 4,
+                            n_qb, (uint32_t)n_heads, 1);
+  }
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_sage_sparge_attn_f16(
+    const __half *Q_h, const __half *K_h, const __half *V_h,
+    int8_t *q_i8, int8_t *k_i8, float *q_sc, float *k_sc, float *sage2_buf,
+    const uint8_t *sparge_mask16,
+    float *O_f32, __half *O_f16,
+    int n_q, int n_kv, int n_q_pad, int n_kv_pad,
+    int n_heads, int head_dim, float scale, int block_causal_size,
+    cudaStream_t stream) {
+  (void)q_i8; (void)k_i8; (void)q_sc; (void)k_sc; (void)sage2_buf;
+  if (!Q_h || !K_h || !V_h || n_q <= 0 || n_kv <= 0 || n_heads <= 0 ||
+      (head_dim != 64 && head_dim != 128) || (!O_f32 && !O_f16))
+    return -1;
+  if (ec_hal_init() != 0) return -1;
+  if (g_vk.has_coop_f16 &&
+      (((uintptr_t)Q_h | (uintptr_t)K_h | (uintptr_t)V_h) & 15u) == 0 &&
+      (!sparge_mask16 || (((uintptr_t)sparge_mask16) & 3u) == 0)) {
+    pthread_mutex_lock(&g_vk.mu);
+    size_t out_elems = (size_t)n_q * (size_t)n_heads * (size_t)head_dim;
+    float *dst_f32 = O_f32 ? O_f32 : ensure_vk_tmp_f32_locked(out_elems);
+    if (!dst_f32) { pthread_mutex_unlock(&g_vk.mu); return -1; }
+    ec_vk_params_t p = {
+      .p0 = (uint32_t)n_q, .p1 = (uint32_t)n_kv, .p2 = (uint32_t)n_q_pad, .p3 = (uint32_t)n_kv_pad,
+      .p4 = (uint32_t)n_heads, .p5 = (uint32_t)head_dim,
+      .p6 = (uint32_t)(block_causal_size > 0 ? block_causal_size : 0),
+      .p7 = sparge_mask16 ? 1u : 0u,
+      .f0 = scale,
+    };
+    int rc = vk_dispatch_locked(VK_PIPE_COOP_FA2_F16, &p,
+                                Q_h, 16, K_h, 16, sparge_mask16, 4, NULL, 4, dst_f32, 4, (void *)V_h, 16,
+                                (uint32_t)((n_q + 63) / 64), (uint32_t)n_heads, 1);
+    if (rc == 0 && O_f16) pack_f32_to_f16_host_or_gpu_locked(dst_f32, O_f16, out_elems);
+    pthread_mutex_unlock(&g_vk.mu);
+    return rc;
+  }
+  return ec_launch_fa2_f16(Q_h, K_h, V_h, O_f32, O_f16,
+                           n_q, n_kv, n_q_pad, n_kv_pad, n_heads, head_dim,
+                           scale, block_causal_size, stream);
+}
+
+int ec_backend_causvid_kv_append_f16(
+    __half *k_ring, __half *v_ring,
+    const __half *chunk_k, const __half *chunk_v,
+    int H, int cap_tokens, int chunk_tokens, int chunk_pad, int D, int write_pos,
+    cudaStream_t stream) {
+  (void)stream;
+  if (!k_ring || !v_ring || !chunk_k || !chunk_v || H <= 0 || cap_tokens <= 0 ||
+      chunk_tokens <= 0 || D <= 0 || (D & 1) != 0)
+    return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t tot = (uint32_t)H * (uint32_t)chunk_tokens * (uint32_t)(D >> 1);
+  uint32_t wp  = (uint32_t)((write_pos % cap_tokens + cap_tokens) % cap_tokens);
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = {
+    .p0 = (uint32_t)H, .p1 = (uint32_t)cap_tokens, .p2 = (uint32_t)chunk_tokens,
+    .p3 = (uint32_t)chunk_pad, .p4 = (uint32_t)D, .p5 = wp,
+  };
+  int rc = vk_dispatch_locked(VK_PIPE_CAUSVID_KV_APPEND, &p,
+                              chunk_k, 4, NULL, 4, NULL, 4, NULL, 4, NULL, 4, k_ring, 4,
+                              (tot + 255u) / 256u, 1, 1);
+  if (rc == 0) {
+    rc = vk_dispatch_locked(VK_PIPE_CAUSVID_KV_APPEND, &p,
+                            chunk_v, 4, NULL, 4, NULL, 4, NULL, 4, NULL, 4, v_ring, 4,
+                            (tot + 255u) / 256u, 1, 1);
+  }
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_conv3d_causal_tc_f16(
+    const __half *x_f16, const __half *w_f16, const float *bias,
+    float *y_f32, __half *y_f16,
+    int Cin, int Cout, int T, int H, int W, int Kt, int apply_silu,
+    cudaStream_t stream) {
+  (void)stream;
+  if (!x_f16 || !w_f16 || (!y_f32 && !y_f16) || Cin <= 0 || (Cin & 1) != 0 ||
+      Cout <= 0 || T <= 0 || H <= 0 || W <= 0 || Kt <= 0)
+    return -1;
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_vk.mu);
+  size_t M = (size_t)T * (size_t)H * (size_t)W;
+  float *dst_f32 = y_f32 ? y_f32 : ensure_vk_tmp_f32_locked(M * (size_t)Cout);
+  if (!dst_f32) { pthread_mutex_unlock(&g_vk.mu); return -1; }
+  uint32_t fl = (bias ? 1u : 0u) | (apply_silu ? 2u : 0u);
+  ec_vk_params_t p = {
+    .p0 = (uint32_t)Cin, .p1 = (uint32_t)Cout, .p2 = (uint32_t)T,
+    .p3 = (uint32_t)H, .p4 = (uint32_t)W, .p5 = (uint32_t)Kt, .p6 = fl,
+  };
+  int rc = vk_dispatch_locked(VK_PIPE_CONV3D_CAUSAL_TC_F16, &p,
+                              x_f16, 4, w_f16, 4, bias, 4, NULL, 4, dst_f32, 4, NULL, 4,
+                              ((uint32_t)M + 127u) / 128u, (uint32_t)Cout, 1);
+  if (rc == 0 && y_f16) pack_f32_to_f16_host_or_gpu_locked(dst_f32, y_f16, M * (size_t)Cout);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_tae_preview_rgb8(
+    const float *latent_f32, const __half *w_enc_f16, const __half *w_dec_f16,
+    float *mid_scratch, uint8_t *rgb8_out,
+    int T, int C_lat, int H_lat, int W_lat, int up_scale, int is_video_3d,
+    cudaStream_t stream) {
+  (void)stream;
+  if (!latent_f32 || !w_enc_f16 || !w_dec_f16 || !mid_scratch || !rgb8_out ||
+      T <= 0 || C_lat <= 0 || (C_lat & 1) != 0 || H_lat <= 0 || W_lat <= 0 ||
+      up_scale <= 0 || ((W_lat * up_scale) & 3) != 0)
+    return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t n_sp = (uint32_t)T * (uint32_t)H_lat * (uint32_t)W_lat;
+  uint32_t tot_q = (uint32_t)T * (uint32_t)(H_lat * up_scale) * (uint32_t)((W_lat * up_scale) >> 2);
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p1 = {
+    .p0 = (uint32_t)T, .p1 = (uint32_t)C_lat, .p2 = (uint32_t)H_lat,
+    .p3 = (uint32_t)W_lat, .p4 = is_video_3d ? 1u : 0u,
+  };
+  int rc = vk_dispatch_locked(VK_PIPE_TAE_STAGE1_CONV, &p1,
+                              latent_f32, 4, w_enc_f16, 4, NULL, 4, NULL, 4, mid_scratch, 4, NULL, 4,
+                              (n_sp + 127u) / 128u, 32u, 1);
+  if (rc == 0) {
+    ec_vk_params_t p2 = {
+      .p0 = (uint32_t)T, .p1 = (uint32_t)H_lat, .p2 = (uint32_t)W_lat, .p3 = (uint32_t)up_scale,
+    };
+    rc = vk_dispatch_locked(VK_PIPE_TAE_STAGE2_RGB8, &p2,
+                            NULL, 4, w_dec_f16, 4, mid_scratch, 4, NULL, 4, NULL, 4, rgb8_out, 4,
+                            (tot_q + 127u) / 128u, 1, 1);
+  }
   pthread_mutex_unlock(&g_vk.mu);
   return rc;
 }

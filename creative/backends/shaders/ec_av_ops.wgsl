@@ -682,3 +682,385 @@ fn rf_sampler_step_f32(
   if (has_h1) { b_in3[u.o3 + i] = h0; }
   if (has_h0) { b_in2[u.o2 + i] = x0_cur; }
 }
+
+// =========================================================================
+// Wave 5 Realtime 5x-12x WebGPU WGSL Compute Entry Points (13..20)
+// =========================================================================
+var<workgroup> w5_vals: array<f32, 64>;
+var<workgroup> w5_max:  array<f32, 64>;
+var<workgroup> w5_nib:  array<u32, 64>;
+
+@compute @workgroup_size(64)
+fn quant_w4_g64(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>) {
+  let rows = u.p0;
+  let cols = u.p1;
+  let ng = cols >> 6u;
+  let gid = u.pad0 + wid.x;
+  if (gid >= rows * ng) { return; }
+  let r = gid / ng;
+  let g = gid - r * ng;
+  let lid = lid_v.x;
+  let f16_idx = r * cols + (g << 6u) + lid;
+  let h2 = unpack2x16float(b_in0[u.o0 + (f16_idx >> 1u)]);
+  let v = select(h2.y, h2.x, (lid & 1u) == 0u);
+  w5_vals[lid] = v;
+  w5_max[lid] = abs(v);
+  workgroupBarrier();
+  var s: u32 = 32u;
+  while (s > 0u) {
+    if (lid < s) { w5_max[lid] = max(w5_max[lid], w5_max[lid + s]); }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  let amax = w5_max[0];
+  let sc  = select(1e-30, amax / 7.0, amax > 1e-30);
+  let inv = select(0.0, 7.0 / amax, amax > 1e-30);
+  if (lid == 0u) { b_out0[u.o4 + g * rows + r] = sc; }
+  let qi = clamp(i32(round(w5_vals[lid] * inv)), -7, 7);
+  w5_nib[lid] = u32(qi) & 0xFu;
+  workgroupBarrier();
+  if (lid < 8u) {
+    let sub = lid >> 2u;
+    let w_in_sub = lid & 3u;
+    let base = sub * 32u + w_in_sub * 4u;
+    let b0 = w5_nib[base + 0u] | (w5_nib[base + 16u] << 4u);
+    let b1 = w5_nib[base + 1u] | (w5_nib[base + 17u] << 4u);
+    let b2 = w5_nib[base + 2u] | (w5_nib[base + 18u] << 4u);
+    let b3 = w5_nib[base + 3u] | (w5_nib[base + 19u] << 4u);
+    b_out1[u.o5 + r * (cols >> 3u) + (g << 3u) + lid] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+  }
+}
+
+fn w5_s8(w: u32, b: u32) -> i32 { return extractBits(bitcast<i32>(w), b * 8u, 8u); }
+fn w5_s4(w: u32, n: u32) -> i32 { return extractBits(bitcast<i32>(w), n * 4u, 4u); }
+fn w5_gelu(x: f32) -> f32 {
+  return 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)));
+}
+
+@compute @workgroup_size(16, 16)
+fn gemm_w4a8(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>) {
+  let M = u.p0;
+  let N = u.p1;
+  let K = u.p2;
+  let epilogue = u.p3;
+  let has_bias = u.p4;
+  let col = (u.pad0 + wid.x) * 16u + lid.x;
+  let row = (u.pad1 + wid.y) * 16u + lid.y;
+  if (row >= M || col >= N) { return; }
+  let ng = K >> 6u;
+  let x_row = row * (K >> 2u);
+  let w_row = col * (K >> 3u);
+  var acc: f32 = 0.0;
+  for (var g: u32 = 0u; g < ng; g = g + 1u) {
+    var gsum: i32 = 0;
+    for (var sub: u32 = 0u; sub < 2u; sub = sub + 1u) {
+      let xb = x_row + (g << 4u) + (sub << 3u);
+      let wb = w_row + (g << 3u) + (sub << 2u);
+      for (var j: u32 = 0u; j < 4u; j = j + 1u) {
+        let xlo = b_in0[u.o0 + xb + j];
+        let xhi = b_in0[u.o0 + xb + 4u + j];
+        let wp  = b_in1[u.o1 + wb + j];
+        gsum = gsum + w5_s8(xlo, 0u) * w5_s4(wp, 0u) + w5_s8(xhi, 0u) * w5_s4(wp, 1u);
+        gsum = gsum + w5_s8(xlo, 1u) * w5_s4(wp, 2u) + w5_s8(xhi, 1u) * w5_s4(wp, 3u);
+        gsum = gsum + w5_s8(xlo, 2u) * w5_s4(wp, 4u) + w5_s8(xhi, 2u) * w5_s4(wp, 5u);
+        gsum = gsum + w5_s8(xlo, 3u) * w5_s4(wp, 6u) + w5_s8(xhi, 3u) * w5_s4(wp, 7u);
+      }
+    }
+    acc = fma(f32(gsum), b_in3[u.o3 + g * N + col], acc);
+  }
+  var v = acc * b_in2[u.o2 + row];
+  if (has_bias != 0u) { v = v + bitcast<f32>(b_out1[u.o5 + col]); }
+  if (epilogue == 2u) { v = silu_f(v); }
+  else if (epilogue == 3u) { v = w5_gelu(v); }
+  b_out0[u.o4 + row * N + col] = v;
+}
+
+@compute @workgroup_size(256)
+fn taylorseer_predict(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>) {
+  let n = u.p0;
+  let fl = u.p1;
+  let i = (u.pad0 + wid.x) * 256u + lid.x;
+  if (i >= n) { return; }
+  var v = u.f0 * f32_at_in0(i);
+  if ((fl & 1u) != 0u) { v = fma(u.f1, b_in2[u.o2 + i], v); }
+  if ((fl & 2u) != 0u) { v = fma(u.f2, b_in3[u.o3 + i], v); }
+  b_out0[u.o4 + i] = v;
+}
+
+var<workgroup> w5_sp_q:   array<f32, 128>;
+var<workgroup> w5_sp_sc:  array<f32, 512>;
+var<workgroup> w5_sp_red: array<f32, 128>;
+
+@compute @workgroup_size(128)
+fn sparge_mask_f16(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>) {
+  let n_q = u.p0;
+  let n_kv = u.p1;
+  let n_q_pad = u.p2;
+  let n_kv_pad = u.p3;
+  let H = u.p4;
+  let D = u.p5;
+  let bcs = u.p6;
+  let n_qb = (n_q + 15u) >> 4u;
+  let n_kb = (n_kv + 15u) >> 4u;
+  let qb = u.pad0 + wid.x;
+  let hh = u.pad1 + wid.y;
+  if (qb >= n_qb || hh >= H) { return; }
+  let lid = lid_v.x;
+  let half_d = D >> 1u;
+  let q0 = qb << 4u;
+  let q_cnt = min(16u, n_q - q0);
+  let inv_q = select(0.0, 1.0 / f32(q_cnt), q_cnt > 0u);
+  if (lid < D) {
+    var sum: f32 = 0.0;
+    let q_hb = hh * n_q_pad * half_d;
+    for (var t: u32 = 0u; t < q_cnt; t = t + 1u) {
+      let h2 = unpack2x16float(b_in0[u.o0 + q_hb + (q0 + t) * half_d + (lid >> 1u)]);
+      sum = sum + select(h2.y, h2.x, (lid & 1u) == 0u);
+    }
+    w5_sp_q[lid] = sum * inv_q;
+  }
+  workgroupBarrier();
+  var max_kb = n_kb;
+  if (bcs > 0u) {
+    let mk = min(n_kv, ((min(q0 + 15u, n_q - 1u) / bcs) + 1u) * bcs);
+    max_kb = (mk + 15u) >> 4u;
+  }
+  var lmx: f32 = -1e30;
+  var lmn: f32 = 1e30;
+  let k_hb = hh * n_kv_pad * half_d;
+  for (var kb: u32 = lid; kb < n_kb; kb = kb + 128u) {
+    var sc: f32 = -1e30;
+    if (kb < max_kb) {
+      let k0 = kb << 4u;
+      let k_cnt = min(16u, n_kv - k0);
+      let inv_k = select(0.0, 1.0 / f32(k_cnt), k_cnt > 0u);
+      var dot: f32 = 0.0;
+      for (var dp: u32 = 0u; dp < half_d; dp = dp + 1u) {
+        var ks0: f32 = 0.0;
+        var ks1: f32 = 0.0;
+        for (var t: u32 = 0u; t < k_cnt; t = t + 1u) {
+          let h2 = unpack2x16float(b_in1[u.o1 + k_hb + (k0 + t) * half_d + dp]);
+          ks0 = ks0 + h2.x;
+          ks1 = ks1 + h2.y;
+        }
+        dot = fma(w5_sp_q[dp * 2u], ks0 * inv_k, dot);
+        dot = fma(w5_sp_q[dp * 2u + 1u], ks1 * inv_k, dot);
+      }
+      sc = dot * u.f0;
+      lmx = max(lmx, sc);
+      lmn = min(lmn, sc);
+    }
+    if (kb < 512u) { w5_sp_sc[kb] = sc; }
+  }
+  w5_sp_red[lid] = lmx;
+  workgroupBarrier();
+  var s: u32 = 64u;
+  while (s > 0u) {
+    if (lid < s) { w5_sp_red[lid] = max(w5_sp_red[lid], w5_sp_red[lid + s]); }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  let gmx = w5_sp_red[0];
+  workgroupBarrier();
+  w5_sp_red[lid] = lmn;
+  workgroupBarrier();
+  s = 64u;
+  while (s > 0u) {
+    if (lid < s) { w5_sp_red[lid] = min(w5_sp_red[lid], w5_sp_red[lid + s]); }
+    workgroupBarrier();
+    s = s >> 1u;
+  }
+  let gmn = w5_sp_red[0];
+  let thresh = max(gmx - (gmx - gmn) * u.f1, gmx - 5.5);
+  let rbase = (hh * n_qb + qb) * n_kb;
+  for (var kb: u32 = lid; kb < n_kb; kb = kb + 128u) {
+    var keep: f32 = 0.0;
+    if (kb < max_kb) {
+      if (kb == 0u || kb == qb || kb + 1u == qb || qb + 1u == kb) { keep = 1.0; }
+      else if (kb < 512u) { keep = select(0.0, 1.0, w5_sp_sc[kb] >= thresh); }
+      else { keep = 1.0; }
+    }
+    b_out0[u.o4 + rbase + kb] = keep;
+  }
+}
+
+@compute @workgroup_size(256)
+fn causvid_kv_append(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>) {
+  let H = u.p0;
+  let cap = u.p1;
+  let ch_tok = u.p2;
+  let ch_pad = u.p3;
+  let D = u.p4;
+  let wpos = u.p5;
+  let half_d = D >> 1u;
+  let tot = H * ch_tok * half_d;
+  let idx = (u.pad0 + wid.x) * 256u + lid.x;
+  if (idx >= tot) { return; }
+  let dp = idx % half_d;
+  let rem = idx / half_d;
+  let t = rem % ch_tok;
+  let h = rem / ch_tok;
+  let dst_t = (wpos + t) % cap;
+  b_out1[u.o5 + (h * cap + dst_t) * half_d + dp] = b_in0[u.o0 + (h * ch_pad + t) * half_d + dp];
+}
+
+@compute @workgroup_size(128)
+fn conv3d_causal_tc_f16(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>) {
+  let Cin = u.p0;
+  let Cout = u.p1;
+  let T = u.p2;
+  let H = u.p3;
+  let W = u.p4;
+  let Kt = u.p5;
+  let fl = u.p6;
+  let M = T * H * W;
+  let gm = (u.pad0 + wid.x) * 128u + lid.x;
+  let oc = u.pad1 + wid.y;
+  if (gm >= M || oc >= Cout) { return; }
+  let hw = H * W;
+  let ot = gm / hw;
+  let rem = gm - ot * hw;
+  let oy = i32(rem / W);
+  let ox = i32(rem % W);
+  let half_cin = Cin >> 1u;
+  let n_taps = Kt * 9u;
+  let w_oc = oc * n_taps * half_cin;
+  var acc: f32 = select(0.0, b_in2[u.o2 + oc], (fl & 1u) != 0u);
+  for (var tap: u32 = 0u; tap < n_taps; tap = tap + 1u) {
+    let kt = tap / 9u;
+    let r9 = tap - kt * 9u;
+    let it = i32(ot) - i32(Kt - 1u - kt);
+    let iy = oy + i32(r9 / 3u) - 1;
+    let ix = ox + i32(r9 % 3u) - 1;
+    if (it < 0 || iy < 0 || iy >= i32(H) || ix < 0 || ix >= i32(W)) { continue; }
+    let xr = (u32(it) * hw + u32(iy) * W + u32(ix)) * half_cin;
+    let wr = w_oc + tap * half_cin;
+    for (var cp: u32 = 0u; cp < half_cin; cp = cp + 1u) {
+      let xv = unpack2x16float(b_in0[u.o0 + xr + cp]);
+      let wv = unpack2x16float(b_in1[u.o1 + wr + cp]);
+      acc = fma(xv.x, wv.x, fma(xv.y, wv.y, acc));
+    }
+  }
+  if ((fl & 2u) != 0u) { acc = silu_f(acc); }
+  b_out0[u.o4 + gm * Cout + oc] = acc;
+}
+
+@compute @workgroup_size(128)
+fn tae_stage1_conv(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>) {
+  let T = u.p0;
+  let C_lat = u.p1;
+  let H = u.p2;
+  let W = u.p3;
+  let is_3d = u.p4;
+  let n_sp = T * H * W;
+  let idx = (u.pad0 + wid.x) * 128u + lid.x;
+  let oc = u.pad1 + wid.y;
+  if (idx >= n_sp || oc >= 32u) { return; }
+  let hw = H * W;
+  let t = idx / hw;
+  let rem = idx - t * hw;
+  let y = i32(rem / W);
+  let x = i32(rem % W);
+  let n_k = select(1u, 2u, is_3d != 0u);
+  let half_c = C_lat >> 1u;
+  var acc: f32 = 0.0;
+  for (var kt: u32 = 0u; kt < n_k; kt = kt + 1u) {
+    let it = i32(t) - i32(kt);
+    if (it < 0) { continue; }
+    for (var ky: i32 = -1; ky <= 1; ky = ky + 1) {
+      let iy = clamp(y + ky, 0, i32(H) - 1);
+      for (var kx: i32 = -1; kx <= 1; kx = kx + 1) {
+        let ix = clamp(x + kx, 0, i32(W) - 1);
+        let lo = (u32(it) * hw + u32(iy) * W + u32(ix)) * C_lat;
+        let wo = ((oc * n_k + kt) * 9u + u32((ky + 1) * 3 + (kx + 1))) * half_c;
+        for (var cp: u32 = 0u; cp < half_c; cp = cp + 1u) {
+          let wv = unpack2x16float(b_in1[u.o1 + wo + cp]);
+          acc = fma(f32_at_in0(lo + cp * 2u), wv.x, fma(f32_at_in0(lo + cp * 2u + 1u), wv.y, acc));
+        }
+      }
+    }
+  }
+  b_out0[u.o4 + idx * 32u + oc] = silu_f(acc);
+}
+
+fn w5_tae_px(t: u32, oy: u32, ox: u32, H_lat: u32, W_lat: u32, up: u32) -> vec3<u32> {
+  let fy = (f32(oy) + 0.5) / f32(up) - 0.5;
+  let fx = (f32(ox) + 0.5) / f32(up) - 0.5;
+  let y0 = clamp(i32(floor(fy)), 0, i32(H_lat) - 1);
+  let x0 = clamp(i32(floor(fx)), 0, i32(W_lat) - 1);
+  let y1 = min(y0 + 1, i32(H_lat) - 1);
+  let x1 = min(x0 + 1, i32(W_lat) - 1);
+  let wy = clamp(fy - f32(y0), 0.0, 1.0);
+  let wx = clamp(fx - f32(x0), 0.0, 1.0);
+  let w00 = (1.0 - wy) * (1.0 - wx);
+  let w01 = (1.0 - wy) * wx;
+  let w10 = wy * (1.0 - wx);
+  let w11 = wy * wx;
+  let hw = H_lat * W_lat;
+  let b00 = (t * hw + u32(y0) * W_lat + u32(x0)) * 32u;
+  let b01 = (t * hw + u32(y0) * W_lat + u32(x1)) * 32u;
+  let b10 = (t * hw + u32(y1) * W_lat + u32(x0)) * 32u;
+  let b11 = (t * hw + u32(y1) * W_lat + u32(x1)) * 32u;
+  var r: f32 = 0.0;
+  var g: f32 = 0.0;
+  var b: f32 = 0.0;
+  for (var cp: u32 = 0u; cp < 16u; cp = cp + 1u) {
+    let c0 = cp * 2u;
+    let c1 = c0 + 1u;
+    let f0 = w00 * b_in2[u.o2 + b00 + c0] + w01 * b_in2[u.o2 + b01 + c0] + w10 * b_in2[u.o2 + b10 + c0] + w11 * b_in2[u.o2 + b11 + c0];
+    let f1 = w00 * b_in2[u.o2 + b00 + c1] + w01 * b_in2[u.o2 + b01 + c1] + w10 * b_in2[u.o2 + b10 + c1] + w11 * b_in2[u.o2 + b11 + c1];
+    let wr = unpack2x16float(b_in1[u.o1 + cp]);
+    let wg = unpack2x16float(b_in1[u.o1 + 16u + cp]);
+    let wb = unpack2x16float(b_in1[u.o1 + 32u + cp]);
+    r = fma(f0, wr.x, fma(f1, wr.y, r));
+    g = fma(f0, wg.x, fma(f1, wg.y, g));
+    b = fma(f0, wb.x, fma(f1, wb.y, b));
+  }
+  return vec3<u32>(
+    u32(clamp(r * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5),
+    u32(clamp(g * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5),
+    u32(clamp(b * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5));
+}
+
+@compute @workgroup_size(128)
+fn tae_stage2_rgb8(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>) {
+  let T = u.p0;
+  let H_lat = u.p1;
+  let W_lat = u.p2;
+  let up = u.p3;
+  let H_out = H_lat * up;
+  let W_out = W_lat * up;
+  let q_row = W_out >> 2u;
+  let tot_q = T * H_out * q_row;
+  let qid = (u.pad0 + wid.x) * 128u + lid.x;
+  if (qid >= tot_q) { return; }
+  let qx = qid % q_row;
+  let rem = qid / q_row;
+  let oy = rem % H_out;
+  let t = rem / H_out;
+  let ox = qx << 2u;
+  let p0 = w5_tae_px(t, oy, ox + 0u, H_lat, W_lat, up);
+  let p1 = w5_tae_px(t, oy, ox + 1u, H_lat, W_lat, up);
+  let p2 = w5_tae_px(t, oy, ox + 2u, H_lat, W_lat, up);
+  let p3 = w5_tae_px(t, oy, ox + 3u, H_lat, W_lat, up);
+  let bu = qid * 3u;
+  b_out1[u.o5 + bu + 0u] = p0.x | (p0.y << 8u) | (p0.z << 16u) | (p1.x << 24u);
+  b_out1[u.o5 + bu + 1u] = p1.y | (p1.z << 8u) | (p2.x << 16u) | (p2.y << 24u);
+  b_out1[u.o5 + bu + 2u] = p2.z | (p3.x << 8u) | (p3.y << 16u) | (p3.z << 24u);
+}

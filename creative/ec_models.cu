@@ -1,9 +1,10 @@
 // ec_models.cu — 100% Native 2026 HF Safetensors Multi-Architecture Model Loader & Execution Graphs
-// Declarative zero-bloat spine supporting BF16 / FP8_E4M3 / F16 / F32 across 20 flagship models:
-//   Image: Z-Image-Turbo, FLUX.2 Klein/Dev, FLUX.1 Dev/Schnell, SD 3.5 MMDiT-X, Qwen-Image MSRoPE,
-//          Sana Linear-DiT, HiDream-I1 MoE MMDiT, Chroma / FLUX-Krea
-//   Video: Wan 2.2 MoE / VACE Control, LTX-2.3/2.5 Dual-Stream A/V, Self-Forcing RT, HunyuanVideo,
-//          Mochi-1 AsymmDiT, CogVideoX Expert-AdaLN, Cosmos-Predict2, SeedVR2 Video SR
+// Declarative zero-bloat spine supporting BF16 / FP8_E4M3 / F16 / F32 across 28 flagship models:
+//   Image: Z-Image-Turbo, FLUX.2 Klein/Dev, FLUX.1 Dev/Schnell/Kontext, SD 3.5 MMDiT-X,
+//          Qwen-Image/Edit MSRoPE, Sana/Sana-Sprint Linear-DiT, HiDream-I1 MoE, Chroma/FLUX-Krea
+//   Video: Wan 2.2 MoE / VACE / TI2V-5B, LTX-2.3/2.5 Dual-AV & LTX-Video-0.9.8-Distilled,
+//          CausVid/Self-Forcing 4-Step RT, FramePack 60s, SkyReels-V2 DF, Step-Video-T2V,
+//          HunyuanVideo, Mochi-1 AsymmDiT, CogVideoX, Cosmos-Predict2, SeedVR2 Video SR
 //   Audio: ACE-Step 1.5, Stable Audio Open | 3D: TRELLIS.2 Sparse O-Voxel
 
 #define _POSIX_C_SOURCE 200809L
@@ -59,8 +60,17 @@ typedef struct {
   int         run_secondary;
 } ec_variant_spec_t;
 
-// Ordered most-specific first (e.g. Chroma & HiDream before guidance-free FLUX.1-Schnell)
+// Ordered most-specific first (e.g. Wave 5 frontier realtime variants, Chroma & HiDream before Schnell)
 static const ec_variant_spec_t EC_VARIANT_TABLE[] = {
+  { "sana_sprint_rt",      EC_ARCH_SANA_LINEAR,   "scm_logvar_linear.weight",                              NULL,                              NULL,                         "sana_sprint:1_2step_linear_dit+mix_ffn_dcae32x", NULL,                             EC_AUX_NONE,      0 },
+  { "causvid_rt",          EC_ARCH_SELFFORCING,   "kv_cache_proj.weight",                                  NULL,                              NULL,                         "causvid:4step_block_causal_kv_ring_rt",          NULL,                             EC_AUX_NONE,      0 },
+  { "framepack_i2v_60s",   EC_ARCH_HUNYUAN_VIDEO, "clean_x_embedder.proj.weight",                          NULL,                              NULL,                         "framepack:inverted_context_pyramid_3d_mmdit",    NULL,                             EC_AUX_CAUSAL3D,  1 },
+  { "ltxv_098_distilled",  EC_ARCH_LTX25_AV,      "adaln_single.linear.weight",                            NULL,                              NULL,                         "ltxv_0.9.8_distilled:4step_realtime_t2v_i2v",    NULL,                             EC_AUX_CAUSAL3D,  0 },
+  { "skyreels_v2_df",      EC_ARCH_WAN22_MOE,     "df_time_embed.weight",                                  NULL,                              NULL,                         "skyreels_v2:diffusion_forcing_infinite_video",   NULL,                             EC_AUX_CAUSAL3D,  0 },
+  { "step_video_t2v",      EC_ARCH_COGVIDEOX,     "step_video.rope_3d_freqs.weight",                       NULL,                              NULL,                         "step_video_t2v:3d_rope_high_motion_dit",         NULL,                             EC_AUX_CAUSAL3D,  1 },
+  { "wan2.2_ti2v_5b",      EC_ARCH_WAN22_MOE,     "ti2v_patch_embed.weight",                               NULL,                              NULL,                         "wan2.2_ti2v_5b:compact_5b_t2v_i2v+causal3d",     NULL,                             EC_AUX_CAUSAL3D,  0 },
+  { "flux1_kontext_edit",  EC_ARCH_FLUX1_MMDIT,   "kontext_ref_embed.weight",                              NULL,                              NULL,                         "flux1_kontext:multi_turn_edit_mmdit_3d_rope",    NULL,                             EC_AUX_NONE,      1 },
+  { "qwen_image_edit",     EC_ARCH_QWEN_IMAGE,    "qwen_image_edit.ref_proj.weight",                       NULL,                              NULL,                         "qwen_image_edit:multi_turn_msrope_mmdit",        NULL,                             EC_AUX_NONE,      0 },
   { "mochi1_asymmdit",     EC_ARCH_UNKNOWN,       "blocks.0.attn.qkv_x.weight",                            "blocks.0.attn.qkv_y.weight",      NULL,                         "mochi1:asymm_dit_3d_rope+dual_mlp",            NULL,                               EC_AUX_NONE,      1 },
   { "seedvr2_video_sr",    EC_ARCH_UNKNOWN,       "blocks.0.attn.proj_qkv_vid.weight",                     "upsampler_3d.conv_causal.weight", NULL,                         "seedvr2:1step_video_sr_dit+causal3d",          NULL,                               EC_AUX_CAUSAL3D,  1 },
   { "cosmos_predict2",     EC_ARCH_UNKNOWN,       "net.blocks.0.adaln_modulation_self_attn.1.weight",      "cosmos_vae3d.conv_causal.weight", NULL,                         "cosmos_predict2:world_video_dit_3d_causal_vae",NULL,                               EC_AUX_CAUSAL3D,  1 },
@@ -176,6 +186,8 @@ enum {
   DET_LTX_V       = 1u << 20,
   DET_LTX_A       = 1u << 21,
   DET_LTX_AV      = 1u << 22,
+  DET_SELFFORCING = 1u << 23,
+  DET_LTXV_DIST   = 1u << 24,
 };
 
 typedef struct { const char *substr; uint32_t bit; } ec_detect_rule_t;
@@ -240,6 +252,14 @@ static const ec_detect_rule_t EC_DETECT_RULES[] = {
   { "audio_blocks.",                             DET_LTX_A },
   { "av_cross_attn",                             DET_LTX_AV },
   { "audio_patchify_proj",                       DET_LTX_AV },
+  { "causal_blocks.",                            DET_SELFFORCING },
+  { "kv_cache_proj.",                            DET_SELFFORCING },
+  { "adaln_single.",                             DET_LTXV_DIST },
+  { "ltxv_distilled.",                           DET_LTXV_DIST },
+  { "step_video.",                               DET_COGVIDEOX },
+  { "clean_x_embedder.",                         DET_HUNYUAN },
+  { "scm_logvar_linear.",                        DET_SANA },
+  { "kontext_ref_embed.",                        DET_FLUX1_SIG },
 };
 
 static int extract_index_after(const char *name, const char *prefix) {
@@ -290,7 +310,7 @@ extern "C" int ec_model_probe_safetensors(const char *path, ec_model_info_t *out
   };
   static const char *const SNG_PFX[] = { "single_blocks.", "single_stream_blocks.", "single_transformer_blocks." };
   static const char *const LYR_PFX[] = { "double_blocks.", "double_stream_blocks.", "transformer_blocks.",
-                                         "joint_blocks.", "video_blocks.", "blocks.", "layers." };
+                                         "joint_blocks.", "video_blocks.", "causal_blocks.", "blocks.", "layers." };
 
   uint32_t det = 0;
   int max_layer = -1, max_single = -1;
@@ -351,6 +371,8 @@ extern "C" int ec_model_probe_safetensors(const char *path, ec_model_info_t *out
   if ((det & DET_NORM1_LIN) && (det & DET_ATTN1_Q) && !(det & (DET_SANA | DET_SD35_ATTN2))) det |= DET_COGVIDEOX;
 
   if ((det & DET_LTX_V) && (det & DET_LTX_A))                out->arch = EC_ARCH_LTX25_AV;
+  else if (det & DET_SELFFORCING)                            out->arch = EC_ARCH_SELFFORCING;
+  else if (det & DET_LTXV_DIST)                              out->arch = EC_ARCH_LTX25_AV;
   else if (det & DET_HUNYUAN)                                out->arch = EC_ARCH_HUNYUAN_VIDEO;
   else if (det & DET_SANA)                                   out->arch = EC_ARCH_SANA_LINEAR;
   else if (det & (DET_SD35_ATTN2 | DET_SD35_JOINT))          out->arch = EC_ARCH_SD35_MMDITX;
@@ -505,6 +527,7 @@ struct ec_loaded_model {
 
 static void free_block_w(ec_dit_block_w_t *b) {
   ec_dit_free_block_w8a8(b);
+  ec_dit_free_block_w4a8(b);
   cudaFree(b->w_qkv); cudaFree(b->w_proj); cudaFree(b->w_fc1); cudaFree(b->w_fc2);
   cudaFree(b->qk_norm_q); cudaFree(b->qk_norm_k); cudaFree(b->dw_conv3x3);
   cudaFree(b->shift_msa); cudaFree(b->scale_msa); cudaFree(b->gate_msa);
@@ -589,6 +612,7 @@ static void configure_arch_dit_cfg(ec_dit_cfg_t *cfg, const ec_model_info_t *mi)
   cfg->modality = mi->modality;
   cfg->attn_mode = meta->uses_linear_attn ? EC_DIT_ATTN_LINEAR_RELU : EC_DIT_ATTN_STANDARD;
   cfg->ffn_mode  = meta->uses_mix_ffn     ? EC_DIT_FFN_MIX_DW3X3    : EC_DIT_FFN_GELU;
+  if (mi->arch == EC_ARCH_SELFFORCING) cfg->block_causal = 32;
   if (cfg->ffn_mode == EC_DIT_FFN_MIX_DW3X3) { cfg->grid_h = 8; cfg->grid_w = 16; }
   if (meta->ndims_rope == 1) {
     cfg->ndims = 1; cfg->axis_dims[0] = mi->head_dim;
@@ -624,11 +648,12 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
   const int E = mi->dim, F = mi->ffn_dim, D = mi->head_dim;
   configure_arch_dit_cfg(&m->cfg, mi);
 
-  // Unified candidate key lists across all 20 HF architectures & variants
+  // Unified candidate key lists across all 28 HF architectures & variants
   static const char *const QKV_CANDS[] = {
     "layers.0.attention.qkv.weight", "layers.0.attention.to_qkv.weight",
     "double_blocks.0.img_attn.qkv.weight", "double_blocks.0.img_attn_qkv.weight",
     "double_stream_blocks.0.block.attn1.to_qkv.weight",
+    "causal_blocks.0.self_attn.to_qkv.weight",
     "blocks.0.self_attn.to_qkv.weight", "slat_flow.blocks.0.self_attn.to_qkv.weight",
     "high_noise.blocks.0.self_attn.to_qkv.weight", "video_blocks.0.self_attn.to_qkv.weight",
     "transformer_blocks.0.attn.to_qkv.weight", "transformer_blocks.0.attn1.to_qkv.weight",
@@ -641,6 +666,7 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
     "layers.0.attention.out.weight", "layers.0.attention.to_out.weight",
     "double_blocks.0.img_attn.proj.weight", "double_blocks.0.img_attn_proj.weight",
     "double_stream_blocks.0.block.attn1.to_out.weight",
+    "causal_blocks.0.self_attn.to_out.weight",
     "decoder.layers.0.self_attn.o_proj.weight", "acestep.transformer_blocks.0.attn.to_out.weight",
     "high_noise.blocks.0.self_attn.to_out.weight", "video_blocks.0.self_attn.to_out.weight",
     "blocks.0.self_attn.to_out.weight", "blocks.0.self_attn.o.weight",
@@ -652,6 +678,7 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
   static const char *const FC1_CANDS[] = {
     "layers.0.feed_forward.w1.weight", "double_blocks.0.img_mlp.0.weight",
     "double_blocks.0.img_mlp.fc1.weight", "double_stream_blocks.0.block.ff_i.experts.0.w1.weight",
+    "causal_blocks.0.ffn.w1.weight",
     "decoder.layers.0.mlp.gate_proj.weight", "acestep.transformer_blocks.0.ffn.w1.weight",
     "blocks.0.mlp.mlp.0.weight", "blocks.0.ffn.0.weight", "video_blocks.0.mlp.fc1.weight",
     "slat_flow.blocks.0.mlp.fc1.weight", "high_noise.blocks.0.ffn.w1.weight",
@@ -663,6 +690,7 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
   static const char *const FC2_CANDS[] = {
     "layers.0.feed_forward.w2.weight", "double_blocks.0.img_mlp.2.weight",
     "double_blocks.0.img_mlp.fc2.weight", "double_stream_blocks.0.block.ff_i.experts.0.w2.weight",
+    "causal_blocks.0.ffn.w2.weight",
     "decoder.layers.0.mlp.down_proj.weight", "acestep.transformer_blocks.0.ffn.w2.weight",
     "blocks.0.mlp.mlp.2.weight", "blocks.0.ffn.2.weight", "video_blocks.0.mlp.fc2.weight",
     "slat_flow.blocks.0.mlp.fc2.weight", "high_noise.blocks.0.ffn.w2.weight",
@@ -675,6 +703,7 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
     "double_blocks.0.img_attn.norm.query_norm.scale", "double_blocks.0.img_attn_q_norm.weight",
     "double_stream_blocks.0.block.attn1.q_rms_norm.weight", "transformer_blocks.0.attn.norm_q.weight",
     "transformer_blocks.0.attn1.norm_q.weight", "joint_blocks.0.x_block.attn.ln_q.weight",
+    "causal_blocks.0.self_attn.norm_q.weight", "blocks.0.self_attn.norm_q.weight",
     "layers.0.attention.q_norm.weight", "blocks.0.attn.q_norm_x.weight",
     "blocks.0.attn.norm_q_vid.weight", "net.blocks.0.self_attn.q_norm.weight"
   };
@@ -682,6 +711,7 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
     "double_blocks.0.img_attn.norm.key_norm.scale", "double_blocks.0.img_attn_k_norm.weight",
     "double_stream_blocks.0.block.attn1.k_rms_norm.weight", "transformer_blocks.0.attn.norm_k.weight",
     "transformer_blocks.0.attn1.norm_k.weight", "joint_blocks.0.x_block.attn.ln_k.weight",
+    "causal_blocks.0.self_attn.norm_k.weight", "blocks.0.self_attn.norm_k.weight",
     "layers.0.attention.k_norm.weight", "blocks.0.attn.k_norm_x.weight",
     "blocks.0.attn.norm_k_vid.weight", "net.blocks.0.self_attn.k_norm.weight"
   };
@@ -709,7 +739,11 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
   };
 
   const ec_variant_spec_t *vspec = detect_variant(&st, mi->arch);
-  if (vspec) snprintf(m->variant_tag, sizeof m->variant_tag, "%s", vspec->tag);
+  if (vspec) {
+    snprintf(m->variant_tag, sizeof m->variant_tag, "%s", vspec->tag);
+    if (!strcmp(vspec->tag, "skyreels_v2_df") || !strcmp(vspec->tag, "causvid_rt"))
+      m->cfg.block_causal = 32;
+  }
 
   // Split-QKV fallback keys by arch family
   const char *kq = NULL, *kk = NULL, *kv = NULL;
@@ -725,7 +759,7 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
     kq = "transformer_blocks.0.attn.to_q.weight";
     kk = "transformer_blocks.0.attn.to_k.weight";
     kv = "transformer_blocks.0.attn.to_v.weight";
-  } else if (mi->arch == EC_ARCH_SANA_LINEAR || mi->arch == EC_ARCH_COGVIDEOX) {
+  } else if (mi->arch == EC_ARCH_SANA_LINEAR || mi->arch == EC_ARCH_COGVIDEOX || mi->arch == EC_ARCH_LTX25_AV) {
     kq = "transformer_blocks.0.attn1.to_q.weight";
     kk = "transformer_blocks.0.attn1.to_k.weight";
     kv = "transformer_blocks.0.attn1.to_v.weight";
@@ -752,8 +786,10 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
   }
 
   // Secondary expert / dual-stream / single-stream / attn2 / text-expert weights
+  const int is_ltx_dual_av = (mi->arch == EC_ARCH_LTX25_AV &&
+                              ec_st_find(&st, "audio_blocks.0.self_attn.to_qkv.weight") != NULL);
   const int need_sec = (mi->arch == EC_ARCH_WAN22_MOE && mi->has_moe_split) ||
-                       mi->arch == EC_ARCH_LTX25_AV || mi->arch == EC_ARCH_FLUX1_MMDIT ||
+                       is_ltx_dual_av || mi->arch == EC_ARCH_FLUX1_MMDIT ||
                        mi->arch == EC_ARCH_FLUX2_MMDIT || mi->arch == EC_ARCH_HUNYUAN_VIDEO ||
                        mi->arch == EC_ARCH_SD35_MMDITX || mi->arch == EC_ARCH_COGVIDEOX;
   if (need_sec) {
@@ -801,10 +837,20 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
     }
   }
 
-  // Activate GPU-resident W8A8 INT8 linear path for FP8 checkpoints or EC_DIT_W8A8=1
+  // Activate GPU-resident W4A8 (EC_DIT_W4A8=1) or W8A8 INT8 linear path for FP8 / EC_DIT_W8A8=1
+  const char *env_w4a8 = getenv("EC_DIT_W4A8");
   const char *env_w8a8 = getenv("EC_DIT_W8A8");
-  const int want_w8a8 = (mi->weight_dtype == EC_DTYPE_FP8_E4M3) || (env_w8a8 && atoi(env_w8a8) != 0);
-  if (want_w8a8 && (E & 3) == 0 && (F & 3) == 0) {
+  const int want_w4a8 = (env_w4a8 && atoi(env_w4a8) != 0);
+  const int want_w8a8 = (!want_w4a8) && ((mi->weight_dtype == EC_DTYPE_FP8_E4M3) || (env_w8a8 && atoi(env_w8a8) != 0));
+  if (want_w4a8 && (E & 63) == 0 && (F & 63) == 0) {
+    m->cfg.quant_mode = EC_DIT_QUANT_W4A8;
+    if (ec_dit_quantize_block_w4a8(&m->cfg, &m->blk_primary, m->stream) != 0) {
+      m->cfg.quant_mode = EC_DIT_QUANT_F16;
+    } else if (m->has_secondary && ec_dit_quantize_block_w4a8(&m->cfg, &m->blk_secondary, m->stream) != 0) {
+      ec_dit_free_block_w4a8(&m->blk_primary);
+      m->cfg.quant_mode = EC_DIT_QUANT_F16;
+    }
+  } else if (want_w8a8 && (E & 3) == 0 && (F & 3) == 0) {
     m->cfg.quant_mode = (mi->weight_dtype == EC_DTYPE_FP8_E4M3) ? EC_DIT_QUANT_FP8_W8A8 : EC_DIT_QUANT_W8A8;
     if (ec_dit_quantize_block_w8a8(&m->cfg, &m->blk_primary, m->stream) != 0) {
       m->cfg.quant_mode = EC_DIT_QUANT_F16;
@@ -908,7 +954,7 @@ extern "C" int ec_model_forward_probe(
       snprintf(out_route, route_cap, "%s", t_val >= 0.5f ? "wan2.2:high_noise_expert" : "wan2.2:low_noise_expert");
     }
     ec_dit_block_forward(&m->cfg, exp_blk, &m->ws, m->x_d, m->coords_d, tier, m->stream);
-  } else if (m->info.arch == EC_ARCH_LTX25_AV) {
+  } else if (m->info.arch == EC_ARCH_LTX25_AV && m->has_secondary && m->xa_d) {
     if (out_route) snprintf(out_route, route_cap, "ltx2.5:dual_stream_video+audio+bidir_av_cross_attn");
     ec_dit_block_forward(&m->cfg, &m->blk_primary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
     ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws_audio, m->xa_d, m->coords_d, tier, m->stream);
@@ -1146,6 +1192,104 @@ static const ec_fix_t FIX_SEEDVR2[] = {
   { "upsampler_3d.conv_causal.weight", FK_BF_PROJ }
 };
 
+// Wave 5 Frontier Realtime Models (21..28):
+//   Sana-Sprint, CausVid-1.3B RT, FramePack 60s, LTX-Video-0.9.8-Distilled,
+//   SkyReels-V2 DF, Step-Video-T2V, Wan 2.2 TI2V-5B, FLUX.1-Kontext-Dev
+static const ec_fix_t FIX_SANA_SPRINT[] = {
+  { "caption_projection.linear_1.weight", FK_BF_PROJ },
+  { "scm_logvar_linear.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_q.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_k.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_v.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_out.0.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.ff.conv_inverted.weight", FK_BF_FC1 },
+  { "transformer_blocks.0.ff.conv_depth.weight", FK_BF_DW },
+  { "transformer_blocks.0.ff.conv_point.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_CAUSVID_RT[] = {
+  { "kv_cache_proj.weight", FK_BF_PROJ },
+  { "causal_blocks.0.self_attn.to_qkv.weight", FK_BF_QKV },
+  { "causal_blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "causal_blocks.0.self_attn.norm_q.weight", FK_BF_QK },
+  { "causal_blocks.0.self_attn.norm_k.weight", FK_BF_QK },
+  { "causal_blocks.0.ffn.w1.weight", FK_BF_FC1 },
+  { "causal_blocks.0.ffn.w2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_FRAMEPACK[] = {
+  { "clean_x_embedder.proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_attn_qkv.weight", FK_BF_QKV },
+  { "double_blocks.0.img_attn_proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_attn_q_norm.weight", FK_BF_QK },
+  { "double_blocks.0.img_attn_k_norm.weight", FK_BF_QK },
+  { "double_blocks.0.img_mlp.fc1.weight", FK_BF_FC1 },
+  { "double_blocks.0.img_mlp.fc2.weight", FK_BF_FC2 },
+  { "double_blocks.0.txt_attn_qkv.weight", FK_BF_QKV },
+  { "double_blocks.0.txt_attn_proj.weight", FK_BF_PROJ },
+  { "single_blocks.0.linear1.weight", FK_BF_QKV },
+  { "single_blocks.0.linear2.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_LTXV_DIST[] = {
+  { "adaln_single.linear.weight", FK_BF_PROJ },
+  { "ltxv_distilled.scale_shift_table", FK_BF_QK },
+  { "transformer_blocks.0.attn1.to_q.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_k.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_v.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_out.0.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.norm_q.weight", FK_BF_QK },
+  { "transformer_blocks.0.attn1.norm_k.weight", FK_BF_QK },
+  { "transformer_blocks.0.ff.net.0.proj.weight", FK_BF_FC1 },
+  { "transformer_blocks.0.ff.net.2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_SKYREELS_V2[] = {
+  { "df_time_embed.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.q.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.k.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.v.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.o.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.norm_q.weight", FK_BF_QK },
+  { "blocks.0.self_attn.norm_k.weight", FK_BF_QK },
+  { "blocks.0.ffn.0.weight", FK_BF_FC1 },
+  { "blocks.0.ffn.2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_STEP_VIDEO[] = {
+  { "step_video.rope_3d_freqs.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.norm1.linear.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_q.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_k.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_v.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_out.0.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.norm_q.weight", FK_BF_QK },
+  { "transformer_blocks.0.attn1.norm_k.weight", FK_BF_QK },
+  { "transformer_blocks.0.ff.net.0.proj.weight", FK_BF_FC1 },
+  { "transformer_blocks.0.ff.net.2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_WAN_TI2V_5B[] = {
+  { "ti2v_patch_embed.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.q.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.k.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.v.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.o.weight", FK_BF_PROJ },
+  { "blocks.0.self_attn.norm_q.weight", FK_BF_QK },
+  { "blocks.0.self_attn.norm_k.weight", FK_BF_QK },
+  { "blocks.0.ffn.0.weight", FK_BF_FC1 },
+  { "blocks.0.ffn.2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_FLUX1_KONTEXT[] = {
+  { "img_in.weight", FK_BF_IN64 },
+  { "guidance_in.in_layer.weight", FK_BF_PROJ },
+  { "kontext_ref_embed.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_mod.lin.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_attn.qkv.weight", FK_BF_QKV },
+  { "double_blocks.0.img_attn.proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_mlp.0.weight", FK_BF_FC1 },
+  { "double_blocks.0.img_mlp.2.weight", FK_BF_FC2 },
+  { "double_blocks.0.img_attn.norm.query_norm.scale", FK_BF_QK },
+  { "double_blocks.0.img_attn.norm.key_norm.scale", FK_BF_QK },
+  { "single_blocks.0.modulation.lin.weight", FK_BF_PROJ },
+  { "single_blocks.0.linear1.weight", FK_BF_QKV },
+  { "single_blocks.0.linear2.weight", FK_BF_PROJ }
+};
+
 #define FIX_ENTRY(fn, arr) { (fn), (arr), (int)(sizeof(arr) / sizeof((arr)[0])) }
 static const ec_fix_model_t EC_FIXTURE_MODELS[] = {
   FIX_ENTRY("z_image_turbo_bf16.safetensors",      FIX_ZIMAGE),
@@ -1168,6 +1312,14 @@ static const ec_fix_model_t EC_FIXTURE_MODELS[] = {
   FIX_ENTRY("cosmos_predict2_video_bf16.safetensors", FIX_COSMOS_P2),
   FIX_ENTRY("chroma_flux_krea_bf16.safetensors",   FIX_CHROMA_KREA),
   FIX_ENTRY("seedvr2_video_sr_bf16.safetensors",   FIX_SEEDVR2),
+  FIX_ENTRY("sana_sprint_1600m_bf16.safetensors",  FIX_SANA_SPRINT),
+  FIX_ENTRY("causvid_1.3b_rt_bf16.safetensors",    FIX_CAUSVID_RT),
+  FIX_ENTRY("framepack_i2v_60s_bf16.safetensors",  FIX_FRAMEPACK),
+  FIX_ENTRY("ltx_video_098_distilled_bf16.safetensors", FIX_LTXV_DIST),
+  FIX_ENTRY("skyreels_v2_df_bf16.safetensors",     FIX_SKYREELS_V2),
+  FIX_ENTRY("step_video_t2v_30b_bf16.safetensors", FIX_STEP_VIDEO),
+  FIX_ENTRY("wan2.2_ti2v_5b_bf16.safetensors",     FIX_WAN_TI2V_5B),
+  FIX_ENTRY("flux1_kontext_dev_bf16.safetensors",  FIX_FLUX1_KONTEXT),
 };
 #undef FIX_ENTRY
 

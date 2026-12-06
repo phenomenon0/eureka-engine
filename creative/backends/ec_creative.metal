@@ -1050,6 +1050,36 @@ struct EcRfSamplerStepArgs {
   float c_0, c_1, c_2;
 };
 
+struct EcQuantW4G64Args {
+  uint rows, cols;
+};
+
+struct EcGemmW4A8Args {
+  uint M, N, K, epilogue, has_bias, has_res, write_f32, write_f16;
+};
+
+struct EcTaylorSeerArgs {
+  uint  n_elems, has_f1, has_f2;
+  float w0, w1, w2;
+};
+
+struct EcSpargeMaskArgs {
+  uint  n_q, n_kv, n_q_pad, n_kv_pad, H, D, block_causal_size;
+  float scale, keep_ratio;
+};
+
+struct EcCausVidAppendArgs {
+  uint H, cap_tokens, chunk_tokens, chunk_pad, D, write_pos;
+};
+
+struct EcConv3dTcF16Args {
+  uint Cin, Cout, T, H, W, Kt, has_bias, apply_silu, write_f32, write_f16;
+};
+
+struct EcTaePreviewArgs {
+  uint T, C_lat, H_lat, W_lat, up_scale, is_3d;
+};
+
 // 1. Sana O(N * D^2) Pass 1: 16x16 tiled ReLU(K)^T @ V + Z (zero float atomics!)
 kernel void k_metal_sana_kv_accum(
     device const half      *K    [[buffer(0)]],
@@ -1584,4 +1614,300 @@ kernel void k_metal_rf_sampler_step_f32(
   if (args.flags & 16u) prev_x[i]  = x_corr;
   if (args.flags & 64u) prev_h1[i] = h0;
   if (args.flags & 32u) prev_h0[i] = x0;
+}
+
+// ===========================================================================
+// WAVE 5: 5x-12x Realtime W4A8, TaylorSeer, SpargeAttn, CausVid, TC Conv3D, TAE
+// ===========================================================================
+kernel void k_metal_quant_w4_g64(
+    device const half          *src_f16 [[buffer(0)]],
+    device uchar               *dst_w4  [[buffer(1)]],
+    device float               *dst_sc  [[buffer(2)]],
+    constant EcQuantW4G64Args  &args    [[buffer(3)]],
+    uint gid                            [[threadgroup_position_in_grid]],
+    uint lid                            [[thread_index_in_threadgroup]]) {
+  const uint ng = args.cols >> 6u;
+  if (gid >= args.rows * ng) return;
+  const uint r = gid / ng, g = gid - r * ng;
+  threadgroup float vals[64];
+  threadgroup float smax[64];
+  threadgroup uchar nib[64];
+
+  float v = float(src_f16[(ulong)r * args.cols + (g << 6u) + lid]);
+  vals[lid] = v;
+  smax[lid] = abs(v);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (lid < s) smax[lid] = max(smax[lid], smax[lid + s]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  float amax = smax[0];
+  float sc  = (amax > 1e-30f) ? (amax / 7.0f) : 1e-30f;
+  float inv = (amax > 1e-30f) ? (7.0f / amax) : 0.0f;
+  if (lid == 0u) dst_sc[(ulong)g * args.rows + r] = sc;
+
+  int qi = clamp(int(rint(vals[lid] * inv)), -7, 7);
+  nib[lid] = uchar(qi & 0xF);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (lid < 32u) {
+    uint sub = lid >> 4u, j = lid & 15u;
+    uint base = sub * 32u;
+    dst_w4[(ulong)r * (args.cols >> 1u) + (g << 5u) + lid] =
+        uchar(nib[base + j] | (nib[base + 16u + j] << 4u));
+  }
+}
+
+kernel void k_metal_gemm_w4a8(
+    device const char       *X_i8  [[buffer(0)]],
+    device const float      *x_sc  [[buffer(1)]],
+    device const uchar      *W_i4  [[buffer(2)]],
+    device const float      *w_sc  [[buffer(3)]],
+    device const float      *bias  [[buffer(4)]],
+    device const float      *res   [[buffer(5)]],
+    device float            *Y_f32 [[buffer(6)]],
+    device half             *Y_f16 [[buffer(7)]],
+    constant EcGemmW4A8Args &args  [[buffer(8)]],
+    uint2 gid                      [[thread_position_in_grid]]) {
+  uint col = gid.x, row = gid.y;
+  if (row >= args.M || col >= args.N) return;
+  uint ng = args.K >> 6u;
+  float acc = 0.0f;
+  device const char  *xr = X_i8 + (ulong)row * args.K;
+  device const uchar *wr = W_i4 + (ulong)col * (args.K >> 1u);
+  for (uint g = 0u; g < ng; g++) {
+    int gsum = 0;
+    for (uint sub = 0u; sub < 2u; sub++) {
+      uint xoff = (g << 6u) + (sub << 5u);
+      uint woff = (g << 5u) + (sub << 4u);
+      for (uint j = 0u; j < 16u; j++) {
+        uchar pk = wr[woff + j];
+        int w_lo = int(char(pk << 4u)) >> 4;
+        int w_hi = int(char(pk)) >> 4;
+        gsum += int(xr[xoff + j]) * w_lo + int(xr[xoff + 16u + j]) * w_hi;
+      }
+    }
+    acc = fma(float(gsum), w_sc[(ulong)g * args.N + col], acc);
+  }
+  float v = acc * x_sc[row];
+  ulong off = (ulong)row * args.N + col;
+  if (args.has_bias && args.epilogue >= 1u) v += bias[col];
+  if (args.epilogue == 2u) v = ec_silu(v);
+  else if (args.epilogue == 3u) v = ec_gelu(v);
+  else if (args.epilogue == 4u && args.has_res) v += res[off];
+  if (args.write_f32) Y_f32[off] = v;
+  if (args.write_f16) Y_f16[off] = f32_to_f16_safe(v);
+}
+
+kernel void k_metal_taylorseer_predict(
+    device const float       *f0   [[buffer(0)]],
+    device const float       *f1   [[buffer(1)]],
+    device const float       *f2   [[buffer(2)]],
+    device float             *out  [[buffer(3)]],
+    constant EcTaylorSeerArgs &args[[buffer(4)]],
+    uint i                         [[thread_position_in_grid]]) {
+  if (i >= args.n_elems) return;
+  float v = args.w0 * f0[i];
+  if (args.has_f1) v = fma(args.w1, f1[i], v);
+  if (args.has_f2) v = fma(args.w2, f2[i], v);
+  out[i] = v;
+}
+
+kernel void k_metal_sparge_mask_f16(
+    device const half        *Q_h      [[buffer(0)]],
+    device const half        *K_h      [[buffer(1)]],
+    device uchar             *mask_out [[buffer(2)]],
+    constant EcSpargeMaskArgs &args    [[buffer(3)]],
+    uint2 tg_id                        [[threadgroup_position_in_grid]],
+    uint lid                           [[thread_index_in_threadgroup]]) {
+  uint n_qb = (args.n_q + 15u) >> 4u;
+  uint n_kb = (args.n_kv + 15u) >> 4u;
+  uint qb = tg_id.x, hh = tg_id.y;
+  if (qb >= n_qb || hh >= args.H) return;
+
+  threadgroup float s_q[128];
+  threadgroup float s_sc[512];
+  threadgroup float s_red[128];
+
+  uint q0 = qb << 4u;
+  uint q_cnt = min(16u, args.n_q - q0);
+  float inv_q = (q_cnt > 0u) ? (1.0f / float(q_cnt)) : 0.0f;
+  if (lid < args.D) {
+    float sum = 0.0f;
+    device const half *qp = Q_h + ((ulong)hh * args.n_q_pad + q0) * args.D + lid;
+    for (uint t = 0u; t < q_cnt; t++) sum += float(qp[(ulong)t * args.D]);
+    s_q[lid] = sum * inv_q;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  uint max_kb = n_kb;
+  if (args.block_causal_size > 0u) {
+    uint max_k_tok = min(args.n_kv, ((min(q0 + 15u, args.n_q - 1u) / args.block_causal_size) + 1u) * args.block_causal_size);
+    max_kb = (max_k_tok + 15u) >> 4u;
+  }
+
+  float lmx = -1e30f, lmn = 1e30f;
+  for (uint kb = lid; kb < n_kb; kb += 128u) {
+    float sc = -1e30f;
+    if (kb < max_kb) {
+      uint k0 = kb << 4u;
+      uint k_cnt = min(16u, args.n_kv - k0);
+      float inv_k = (k_cnt > 0u) ? (1.0f / float(k_cnt)) : 0.0f;
+      device const half *kp = K_h + ((ulong)hh * args.n_kv_pad + k0) * args.D;
+      float dot = 0.0f;
+      for (uint d = 0u; d < args.D; d++) {
+        float ks = 0.0f;
+        for (uint t = 0u; t < k_cnt; t++) ks += float(kp[(ulong)t * args.D + d]);
+        dot = fma(s_q[d], ks * inv_k, dot);
+      }
+      sc = dot * args.scale;
+      lmx = max(lmx, sc);
+      lmn = min(lmn, sc);
+    }
+    if (kb < 512u) s_sc[kb] = sc;
+  }
+  s_red[lid] = lmx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = 64u; s > 0u; s >>= 1u) {
+    if (lid < s) s_red[lid] = max(s_red[lid], s_red[lid + s]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  float gmx = s_red[0];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  s_red[lid] = lmn;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = 64u; s > 0u; s >>= 1u) {
+    if (lid < s) s_red[lid] = min(s_red[lid], s_red[lid + s]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  float gmn = s_red[0];
+  float thresh = max(gmx - (gmx - gmn) * args.keep_ratio, gmx - 5.5f);
+  device uchar *mrow = mask_out + ((ulong)hh * n_qb + qb) * n_kb;
+  for (uint kb = lid; kb < n_kb; kb += 128u) {
+    uchar keep = 0u;
+    if (kb < max_kb) {
+      if (kb == 0u || kb == qb || kb + 1u == qb || qb + 1u == kb) keep = 1u;
+      else if (kb < 512u) keep = (s_sc[kb] >= thresh) ? 1u : 0u;
+      else keep = 1u;
+    }
+    mrow[kb] = keep;
+  }
+}
+
+kernel void k_metal_causvid_kv_append(
+    device half                  *k_ring  [[buffer(0)]],
+    device half                  *v_ring  [[buffer(1)]],
+    device const half            *chunk_k [[buffer(2)]],
+    device const half            *chunk_v [[buffer(3)]],
+    constant EcCausVidAppendArgs &args    [[buffer(4)]],
+    uint idx                              [[thread_position_in_grid]]) {
+  ulong tot = (ulong)args.H * args.chunk_tokens * args.D;
+  if ((ulong)idx >= tot) return;
+  uint d = idx % args.D;
+  uint rem = idx / args.D;
+  uint t = rem % args.chunk_tokens;
+  uint h = rem / args.chunk_tokens;
+  uint dst_t = (args.write_pos + t) % args.cap_tokens;
+  ulong soff = ((ulong)h * args.chunk_pad + t) * args.D + d;
+  ulong doff = ((ulong)h * args.cap_tokens + dst_t) * args.D + d;
+  k_ring[doff] = chunk_k[soff];
+  v_ring[doff] = chunk_v[soff];
+}
+
+kernel void k_metal_conv3d_causal_tc_f16(
+    device const half        *x_f16 [[buffer(0)]],
+    device const half        *w_f16 [[buffer(1)]],
+    device const float       *bias  [[buffer(2)]],
+    device float             *y_f32 [[buffer(3)]],
+    device half              *y_f16 [[buffer(4)]],
+    constant EcConv3dTcF16Args &args[[buffer(5)]],
+    uint2 gid                       [[thread_position_in_grid]]) {
+  uint M = args.T * args.H * args.W;
+  uint gm = gid.x, oc = gid.y;
+  if (gm >= M || oc >= args.Cout) return;
+  uint hw = args.H * args.W;
+  uint ot = gm / hw, rem = gm - ot * hw;
+  int oy = int(rem / args.W), ox = int(rem % args.W);
+  uint n_taps = args.Kt * 9u;
+  float acc = args.has_bias ? bias[oc] : 0.0f;
+  for (uint tap = 0u; tap < n_taps; tap++) {
+    uint kt = tap / 9u, r9 = tap - kt * 9u;
+    int it = int(ot) - int(args.Kt - 1u - kt);
+    int iy = oy + int(r9 / 3u) - 1, ix = ox + int(r9 % 3u) - 1;
+    if (it < 0 || iy < 0 || iy >= int(args.H) || ix < 0 || ix >= int(args.W)) continue;
+    ulong xr = (ulong(it) * hw + ulong(iy) * args.W + ulong(ix)) * args.Cin;
+    ulong wr = ((ulong)oc * n_taps + tap) * args.Cin;
+    for (uint c = 0u; c < args.Cin; c++) acc = fma(float(x_f16[xr + c]), float(w_f16[wr + c]), acc);
+  }
+  if (args.apply_silu) acc = ec_silu(clamp(acc, -40.0f, 40.0f));
+  ulong ooff = (ulong)gm * args.Cout + oc;
+  if (args.write_f32) y_f32[ooff] = acc;
+  if (args.write_f16) y_f16[ooff] = f32_to_f16_safe(acc);
+}
+
+kernel void k_metal_tae_stage1_conv(
+    device const float       *lat  [[buffer(0)]],
+    device const half        *wenc [[buffer(1)]],
+    device float             *mid  [[buffer(2)]],
+    constant EcTaePreviewArgs &args[[buffer(3)]],
+    uint2 gid                      [[thread_position_in_grid]]) {
+  uint n_sp = args.T * args.H_lat * args.W_lat;
+  uint idx = gid.x, oc = gid.y;
+  if (idx >= n_sp || oc >= 32u) return;
+  uint hw = args.H_lat * args.W_lat;
+  uint t = idx / hw, rem = idx - t * hw;
+  int y = int(rem / args.W_lat), x = int(rem % args.W_lat);
+  uint n_k = args.is_3d ? 2u : 1u;
+  float acc = 0.0f;
+  for (uint kt = 0u; kt < n_k; kt++) {
+    int it = int(t) - int(kt);
+    if (it < 0) continue;
+    for (int ky = -1; ky <= 1; ky++) {
+      int iy = clamp(y + ky, 0, int(args.H_lat) - 1);
+      for (int kx = -1; kx <= 1; kx++) {
+        int ix = clamp(x + kx, 0, int(args.W_lat) - 1);
+        ulong lo = (ulong(it) * hw + ulong(iy) * args.W_lat + ulong(ix)) * args.C_lat;
+        ulong wo = (((ulong)oc * n_k + kt) * 9ul + ulong((ky + 1) * 3 + (kx + 1))) * args.C_lat;
+        for (uint c = 0u; c < args.C_lat; c++) acc = fma(lat[lo + c], float(wenc[wo + c]), acc);
+      }
+    }
+  }
+  mid[(ulong)idx * 32ul + oc] = ec_silu(clamp(acc, -40.0f, 40.0f));
+}
+
+kernel void k_metal_tae_stage2_rgb8(
+    device const float       *mid  [[buffer(0)]],
+    device const half        *wdec [[buffer(1)]],
+    device uchar             *rgb8 [[buffer(2)]],
+    constant EcTaePreviewArgs &args[[buffer(3)]],
+    uint pid                       [[thread_position_in_grid]]) {
+  uint H_out = args.H_lat * args.up_scale, W_out = args.W_lat * args.up_scale;
+  ulong tot = (ulong)args.T * H_out * W_out;
+  if ((ulong)pid >= tot) return;
+  uint ox = pid % W_out, rem = pid / W_out;
+  uint oy = rem % H_out, t = rem / H_out;
+  float fy = (float(oy) + 0.5f) / float(args.up_scale) - 0.5f;
+  float fx = (float(ox) + 0.5f) / float(args.up_scale) - 0.5f;
+  int y0 = clamp(int(floor(fy)), 0, int(args.H_lat) - 1);
+  int x0 = clamp(int(floor(fx)), 0, int(args.W_lat) - 1);
+  int y1 = min(y0 + 1, int(args.H_lat) - 1);
+  int x1 = min(x0 + 1, int(args.W_lat) - 1);
+  float wy = clamp(fy - float(y0), 0.0f, 1.0f);
+  float wx = clamp(fx - float(x0), 0.0f, 1.0f);
+  float w00 = (1.0f - wy) * (1.0f - wx), w01 = (1.0f - wy) * wx;
+  float w10 = wy * (1.0f - wx),          w11 = wy * wx;
+  ulong hw = (ulong)args.H_lat * args.W_lat;
+  ulong b00 = ((ulong)t * hw + (ulong)y0 * args.W_lat + (ulong)x0) * 32ul;
+  ulong b01 = ((ulong)t * hw + (ulong)y0 * args.W_lat + (ulong)x1) * 32ul;
+  ulong b10 = ((ulong)t * hw + (ulong)y1 * args.W_lat + (ulong)x0) * 32ul;
+  ulong b11 = ((ulong)t * hw + (ulong)y1 * args.W_lat + (ulong)x1) * 32ul;
+  float r = 0.0f, g = 0.0f, b = 0.0f;
+  for (uint c = 0u; c < 32u; c++) {
+    float fc = w00 * mid[b00 + c] + w01 * mid[b01 + c] + w10 * mid[b10 + c] + w11 * mid[b11 + c];
+    r = fma(fc, float(wdec[c]), r);
+    g = fma(fc, float(wdec[32u + c]), g);
+    b = fma(fc, float(wdec[64u + c]), b);
+  }
+  rgb8[(ulong)pid * 3ul + 0ul] = uchar(clamp(r * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f);
+  rgb8[(ulong)pid * 3ul + 1ul] = uchar(clamp(g * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f);
+  rgb8[(ulong)pid * 3ul + 2ul] = uchar(clamp(b * 0.5f + 0.5f, 0.0f, 1.0f) * 255.0f + 0.5f);
 }

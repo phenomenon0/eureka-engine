@@ -203,6 +203,49 @@ int ec_launch_cross_attn(
 
 void ec_rf_shifted_schedule(int n_steps, float shift, float *out_ts);
 
+// ---------------------------------------------------------------------------
+// 10. Wave 5: 5x-12x Realtime Primitives (W4A8 IMMA, SageAttn-2 + SpargeAttn,
+//     TC-Accelerated 3D Causal Video VAE Conv, & TAEF1/TAEHV Realtime Preview)
+// ---------------------------------------------------------------------------
+int ec_launch_quant_w4_g64(
+    const __half *src_f16, uint8_t *dst_i4, float *dst_sc,
+    int rows, int cols, cudaStream_t stream);
+
+int ec_launch_gemm_w4a8(
+    const int8_t *X_i8, const float *x_sc,
+    const uint8_t *W_i4, const float *w_sc,
+    const float *bias, const float *res,
+    float *Y_f32, __half *Y_f16,
+    int M, int N, int K, int epilogue, cudaStream_t stream);
+
+int ec_launch_sparge_mask_f16(
+    const __half *Q_h, const __half *K_h, uint8_t *mask_out,
+    __half *pool_scratch_opt,
+    int n_q, int n_kv, int n_q_pad, int n_kv_pad,
+    int n_heads, int head_dim, float scale, float keep_ratio, int block_causal_size,
+    cudaStream_t stream);
+
+int ec_launch_sage_attn2_dit(
+    const __half *Q_h, const __half *K_h, const __half *V_h,
+    int8_t *q_i8, int8_t *k_i8, float *q_sc, float *k_sc, float *sage2_buf,
+    const uint8_t *sparge_mask16,
+    float *O_f32, __half *O_f16,
+    int n_q, int n_kv, int n_q_pad, int n_kv_pad,
+    int n_heads, int head_dim, float scale, int block_causal_size,
+    cudaStream_t stream);
+
+int ec_launch_conv3d_causal_tc_f16(
+    const __half *x_f16, const __half *w_f16, const float *bias,
+    float *y_f32, __half *y_f16,
+    int Cin, int Cout, int T, int H, int W, int Kt, int apply_silu,
+    cudaStream_t stream);
+
+int ec_launch_tae_preview_rgb8(
+    const float *latent_f32, const __half *w_enc_f16, const __half *w_dec_f16,
+    float *mid_scratch, uint8_t *rgb8_out,
+    int T, int C_lat, int H_lat, int W_lat, int up_scale, int is_video_3d,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

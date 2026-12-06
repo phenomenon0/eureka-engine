@@ -80,6 +80,75 @@ int ec_backend_rf_sampler_step_f32(
     float *x, const float *v, float *prev_x, float *prev_h0, float *prev_h1,
     size_t n_elems, const ec_rf_step_coeffs_t *c, cudaStream_t stream);
 
+// 11. Wave 5: W4A8 Packed INT4 Weight Quantization (per-group-64 scales, half VRAM/BW of W8A8!)
+//     Pack layout: for each 32-weight sub-block k=32*b..32*b+31, 16 bytes j=0..15 store:
+//       low nibble [3:0]  = 4-bit two's complement of q[32*b + j]      in [-7..+7]
+//       high nibble [7:4] = 4-bit two's complement of q[32*b + 16 + j] in [-7..+7]
+//     dst_i4: [rows, cols/2] uint8_t, dst_sc: [cols/64, rows] float (group-major coalesced!).
+int ec_backend_quant_w4_g64(
+    const __half *src_f16, uint8_t *dst_i4, float *dst_sc,
+    int rows, int cols, cudaStream_t stream);
+
+// 12. Wave 5: W4A8 Packed INT4-Weight x INT8-Act TensorCore GEMM + Fused Epilogue
+//     X_i8[M, K], x_sc[M], W_i4[N, K/2], w_sc[K/64, N], optional bias[N], optional res[M, N]
+//     epilogue: 0=none, 1=bias, 2=bias+SiLU, 3=bias+GELU, 4=bias+residual(res)
+int ec_backend_gemm_w4a8(
+    const int8_t *X_i8, const float *x_sc,
+    const uint8_t *W_i4, const float *w_sc,
+    const float *bias, const float *res,
+    float *Y_f32, __half *Y_f16,
+    int M, int N, int K, int epilogue, cudaStream_t stream);
+
+// 13. Wave 5: TaylorSeer 2nd-Order Polynomial Feature Forecast
+//     out[i] = w0 * f0[i] + w1 * f1[i] + w2 * f2[i]  (zero host sync!)
+int ec_backend_taylorseer_predict_f32(
+    const float *f0, const float *f1, const float *f2, float *out,
+    float w0, float w1, float w2, size_t n_elems, cudaStream_t stream);
+
+// 14. Wave 5: SpargeAttn 16x16 Pooled Block-Importance Mask Generator
+//     Emits mask_out[H * n_qb * n_kb] (uint8_t: 1=active, 0=skip) where
+//     n_qb = (n_q + 15) / 16, n_kb = (n_kv + 15) / 16.
+int ec_backend_sparge_mask_f16(
+    const __half *Q_h, const __half *K_h, uint8_t *mask_out,
+    int n_q, int n_kv, int n_q_pad, int n_kv_pad,
+    int H, int D, float scale, float keep_ratio, int block_causal_size,
+    cudaStream_t stream);
+
+// 15. Wave 5: SageAttention-2 (Smooth-Q/K + INT8 IMMA Q*K^T + FP16 HMMA P*V) + Optional SpargeAttn
+//     100% CUDA-Graph capture safe via caller scratch buffers (q_i8, k_i8, q_sc, k_sc, k_mean_buf).
+//     k_mean_buf size: >= H * (2 * D + n_kv_pad) floats (holds k_mean[H,D], q_mean[H,D], k_bias[H,n_kv_pad]).
+int ec_backend_sage_sparge_attn_f16(
+    const __half *Q_h, const __half *K_h, const __half *V_h,
+    int8_t *q_i8, int8_t *k_i8, float *q_sc, float *k_sc, float *k_mean_buf,
+    const uint8_t *sparge_mask16,
+    float *O_f32, __half *O_f16,
+    int n_q, int n_kv, int n_q_pad, int n_kv_pad,
+    int H, int D, float scale, int block_causal_size, cudaStream_t stream);
+
+// 16. Wave 5: GPU-Resident CausVid Rolling KV-Cache Ring Append ([H, chunk_pad, D] -> [H, cap, D])
+int ec_backend_causvid_kv_append_f16(
+    __half *k_ring, __half *v_ring,
+    const __half *chunk_k, const __half *chunk_v,
+    int H, int cap_tokens, int chunk_tokens, int chunk_pad, int D, int write_pos,
+    cudaStream_t stream);
+
+// 17. Wave 5: TC-Accelerated 3D Causal Video VAE Conv (FP16 HMMA Implicit-GEMM on CUDA)
+//     x_f16[T*H*W, Cin], w_f16[Cout, Kt*9*Cin], optional bias[Cout] -> y_f32[T*H*W, Cout] (+ opt y_f16)
+int ec_backend_conv3d_causal_tc_f16(
+    const __half *x_f16, const __half *w_f16, const float *bias,
+    float *y_f32, __half *y_f16,
+    int Cin, int Cout, int T, int H, int W, int Kt, int apply_silu,
+    cudaStream_t stream);
+
+// 18. Wave 5: Fast Realtime Latent Preview (TAEF1 2D & TAEHV 3D Tiny-AE -> RGB8)
+//     latent_f32[T, C_lat, H_lat, W_lat] -> rgb8_out[T, H_lat*up_scale, W_lat*up_scale, 3]
+//     w_enc_f16[32, C_lat * 9] (3x3 spatial latent encoder), w_dec_f16[3, 32] (RGB projection + upsample)
+int ec_backend_tae_preview_rgb8(
+    const float *latent_f32, const __half *w_enc_f16, const __half *w_dec_f16,
+    float *mid_scratch, uint8_t *rgb8_out,
+    int T, int C_lat, int H_lat, int W_lat, int up_scale, int is_video_3d,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

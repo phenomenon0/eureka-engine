@@ -720,3 +720,415 @@ void main() {
   b_out0[u.o4 + i] = x_next;
 }
 #endif
+
+// =========================================================================
+// 13. OP_QUANT_W4_G64: Pack F16 [rows, cols] -> INT4 [rows, cols/2] + group-major scales [cols/64, rows]
+//     b_in0=src_f16 (u32 pairs), b_out0=dst_sc (f32), b_out1=dst_w4 (u32, 8 weights/u32)
+//     p0=rows, p1=cols (multiple of 64) | Grid: (rows * (cols/64), 1, 1), local_size_x=64
+// =========================================================================
+#ifdef OP_QUANT_W4_G64
+layout(local_size_x = 64) in;
+shared float sq64[64];
+shared float smax64[64];
+shared uint  snib64[64];
+void main() {
+  uint rows = u.p0, cols = u.p1;
+  uint ng = cols >> 6u;
+  uint gid = u.pad0 + gl_WorkGroupID.x;
+  if (gid >= rows * ng) return;
+  uint r = gid / ng;
+  uint g = gid - r * ng;
+  uint lid = gl_LocalInvocationID.x; // 0..63
+
+  uint f16_idx = (r * cols + (g << 6u) + lid);
+  vec2 h2 = unpackHalf2x16(b_in0[u.o0 + (f16_idx >> 1u)]);
+  float v = ((lid & 1u) == 0u) ? h2.x : h2.y;
+  sq64[lid] = v;
+  smax64[lid] = abs(v);
+  barrier();
+  for (uint s = 32u; s > 0u; s >>= 1u) {
+    if (lid < s) smax64[lid] = max(smax64[lid], smax64[lid + s]);
+    barrier();
+  }
+  float amax = smax64[0];
+  float sc   = (amax > 1e-30) ? (amax / 7.0) : 1e-30;
+  float inv  = (amax > 1e-30) ? (7.0 / amax) : 0.0;
+  if (lid == 0u) b_out0[u.o4 + g * rows + r] = sc;
+
+  int qi = clamp(int(round(sq64[lid] * inv)), -7, 7);
+  snib64[lid] = uint(qi) & 0xFu;
+  barrier();
+
+  // Pack 64 nibbles -> 8 u32 words (2 sub-blocks of 32 weights = 4 u32 words each):
+  // byte[j] = (q[16+j] << 4) | q[j] for j=0..15 in each sub-block!
+  if (lid < 8u) {
+    uint sub = lid >> 2u;       // 0 or 1
+    uint w_in_sub = lid & 3u;   // 0..3
+    uint base = sub * 32u + w_in_sub * 4u;
+    uint b0 = snib64[base + 0u] | (snib64[base + 16u] << 4u);
+    uint b1 = snib64[base + 1u] | (snib64[base + 17u] << 4u);
+    uint b2 = snib64[base + 2u] | (snib64[base + 18u] << 4u);
+    uint b3 = snib64[base + 3u] | (snib64[base + 19u] << 4u);
+    uint packed = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+    uint out_w_row = r * (cols >> 3u); // cols/2 bytes = cols/8 u32
+    b_out1[u.o5 + out_w_row + (g << 3u) + lid] = packed;
+  }
+}
+#endif
+
+// =========================================================================
+// 14. OP_GEMM_W4A8: Portable SPIR-V 1.3 Fallback Packed INT4 x INT8 GEMM
+//     b_in0=X_i8 (u32), b_in1=W_i4 (u32), b_in2=x_sc, b_in3=w_sc,
+//     b_out0=Y_f32, b_out1=bias (readonly f32 via u32)
+//     p0=M, p1=N, p2=K (mult of 64), p3=epilogue, p4=has_bias
+//     Grid: (ceil(N/16), ceil(M/16), 1), local_size_x=16, local_size_y=16
+// =========================================================================
+#ifdef OP_GEMM_W4A8
+layout(local_size_x = 16, local_size_y = 16) in;
+float gelu_t(float x) {
+  return 0.5 * x * (1.0 + tanh(0.7978845608 * (x + 0.044715 * x * x * x)));
+}
+int s8_byte(uint w, uint b) { return bitfieldExtract(int(w), int(b * 8u), 8); }
+int s4_nib(uint w, uint n)  { return bitfieldExtract(int(w), int(n * 4u), 4); }
+void main() {
+  uint M = u.p0, N = u.p1, K = u.p2, epilogue = u.p3, has_bias = u.p4;
+  uint col = (u.pad0 + gl_WorkGroupID.x) * 16u + gl_LocalInvocationID.x;
+  uint row = (u.pad1 + gl_WorkGroupID.y) * 16u + gl_LocalInvocationID.y;
+  if (row >= M || col >= N) return;
+
+  uint ng = K >> 6u;
+  uint K_u32 = K >> 2u;
+  uint W_u32 = K >> 3u;
+  uint x_row = row * K_u32;
+  uint w_row = col * W_u32;
+  float acc = 0.0;
+
+  for (uint g = 0u; g < ng; g++) {
+    int gsum = 0;
+    for (uint sub = 0u; sub < 2u; sub++) {
+      uint xb = x_row + (g << 4u) + (sub << 3u);
+      uint wb = w_row + (g << 3u) + (sub << 2u);
+      for (uint j = 0u; j < 4u; j++) {
+        uint xlo = b_in0[u.o0 + xb + j];
+        uint xhi = b_in0[u.o0 + xb + 4u + j];
+        uint wp  = b_in1[u.o1 + wb + j];
+        gsum += s8_byte(xlo, 0u) * s4_nib(wp, 0u) + s8_byte(xhi, 0u) * s4_nib(wp, 1u);
+        gsum += s8_byte(xlo, 1u) * s4_nib(wp, 2u) + s8_byte(xhi, 1u) * s4_nib(wp, 3u);
+        gsum += s8_byte(xlo, 2u) * s4_nib(wp, 4u) + s8_byte(xhi, 2u) * s4_nib(wp, 5u);
+        gsum += s8_byte(xlo, 3u) * s4_nib(wp, 6u) + s8_byte(xhi, 3u) * s4_nib(wp, 7u);
+      }
+    }
+    acc = fma(float(gsum), b_in3[u.o3 + g * N + col], acc);
+  }
+  float v = acc * b_in2[u.o2 + row];
+  if (has_bias != 0u) v += uintBitsToFloat(b_out1[u.o5 + col]);
+  if (epilogue == 2u) v = silu_f(v);
+  else if (epilogue == 3u) v = gelu_t(v);
+  b_out0[u.o4 + row * N + col] = v;
+}
+#endif
+
+// =========================================================================
+// 15. OP_TAYLORSEER_PREDICT: 2nd-Order Taylor Feature Extrapolation
+//     out[i] = w0*f0[i] + w1*f1[i] + w2*f2[i]
+//     b_in0=f0 (f32 via u32), b_in2=f1 (f32), b_in3=f2 (f32), b_out0=out (f32)
+//     p0=n_elems, p1=(has_f1)|(has_f2<<1), f0=w0, f1=w1, f2=w2
+// =========================================================================
+#ifdef OP_TAYLORSEER_PREDICT
+layout(local_size_x = 256) in;
+void main() {
+  uint n = u.p0, fl = u.p1;
+  uint i = (u.pad0 + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+  if (i >= n) return;
+  float v = u.f0 * uintBitsToFloat(b_in0[u.o0 + i]);
+  if ((fl & 1u) != 0u) v = fma(u.f1, b_in2[u.o2 + i], v);
+  if ((fl & 2u) != 0u) v = fma(u.f2, b_in3[u.o3 + i], v);
+  b_out0[u.o4 + i] = v;
+}
+#endif
+
+// =========================================================================
+// 16A. OP_SPARGE_POOL16: Pool Q/K [H, n_pad, D] F16 -> 16-token centroids [H, n_b16, D] F32
+//      b_in0=src_h (u32 F16x2), b_out0=dst16 (f32)
+//      p0=n_tok, p1=n_pad, p2=H, p3=D | Grid: (n_b16, H, 1), local_size_x=128
+// =========================================================================
+#ifdef OP_SPARGE_POOL16
+layout(local_size_x = 128) in;
+void main() {
+  uint n_tok = u.p0, n_pad = u.p1, H = u.p2, D = u.p3;
+  uint n_b = (n_tok + 15u) >> 4u;
+  uint b  = u.pad0 + gl_WorkGroupID.x;
+  uint hh = u.pad1 + gl_WorkGroupID.y;
+  uint d  = gl_LocalInvocationID.x;
+  if (b >= n_b || hh >= H || d >= D) return;
+  uint half_d = D >> 1u;
+  uint t0 = b << 4u;
+  uint cnt = min(16u, n_tok - t0);
+  float inv = (cnt > 0u) ? (1.0 / float(cnt)) : 0.0;
+  uint hb = hh * n_pad * half_d;
+  uint dp = d >> 1u, odd = d & 1u;
+  float sum = 0.0;
+  for (uint t = 0u; t < cnt; t++) {
+    vec2 h2 = unpackHalf2x16(b_in0[u.o0 + hb + (t0 + t) * half_d + dp]);
+    sum += (odd == 0u) ? h2.x : h2.y;
+  }
+  b_out0[u.o4 + (hh * n_b + b) * D + d] = sum * inv;
+}
+#endif
+
+// =========================================================================
+// 16B. OP_SPARGE_MASK_F16: Fast 2-Pass 16x16 Block-Importance Mask (reads pre-pooled Q16/K16!)
+//      b_in2=Q16 (f32), b_in3=K16 (f32), b_out1=mask_u8 (u32 atomicOr, pre-zeroed!)
+//      p0=n_q, p1=n_kv, p2=n_qb, p3=n_kb, p4=H, p5=D, p6=block_causal_size
+//      f0=scale, f1=keep_ratio | Grid: (n_qb, H, 1), local_size_x=128
+// =========================================================================
+#ifdef OP_SPARGE_MASK_F16
+layout(local_size_x = 128) in;
+shared float sp_q[128];
+shared float sp_sc[512];
+shared float sp_red[128];
+void main() {
+  uint n_q = u.p0, n_kv = u.p1, n_qb = u.p2, n_kb = u.p3;
+  uint H = u.p4, D = u.p5, bcs = u.p6;
+  uint qb = u.pad0 + gl_WorkGroupID.x;
+  uint hh = u.pad1 + gl_WorkGroupID.y;
+  if (qb >= n_qb || hh >= H) return;
+
+  uint lid = gl_LocalInvocationID.x;
+  if (lid < D) sp_q[lid] = b_in2[u.o2 + (hh * n_qb + qb) * D + lid];
+  barrier();
+
+  uint q0 = qb << 4u;
+  uint max_kb = n_kb;
+  if (bcs > 0u) {
+    uint max_k_tok = min(n_kv, (((min(q0 + 15u, n_q - 1u)) / bcs) + 1u) * bcs);
+    max_kb = (max_k_tok + 15u) >> 4u;
+  }
+
+  float local_mx = -1e30, local_mn = 1e30;
+  uint k_hbase = hh * n_kb * D;
+  for (uint kb = lid; kb < n_kb; kb += 128u) {
+    float sc = -1e30;
+    if (kb < max_kb) {
+      uint k_off = k_hbase + kb * D;
+      float dot = 0.0;
+      for (uint d = 0u; d < D; d++) dot = fma(sp_q[d], b_in3[u.o3 + k_off + d], dot);
+      sc = dot * u.f0;
+      local_mx = max(local_mx, sc);
+      local_mn = min(local_mn, sc);
+    }
+    if (kb < 512u) sp_sc[kb] = sc;
+  }
+
+  sp_red[lid] = local_mx;
+  barrier();
+  for (uint s = 64u; s > 0u; s >>= 1u) {
+    if (lid < s) sp_red[lid] = max(sp_red[lid], sp_red[lid + s]);
+    barrier();
+  }
+  float g_mx = sp_red[0];
+  barrier();
+  sp_red[lid] = local_mn;
+  barrier();
+  for (uint s = 64u; s > 0u; s >>= 1u) {
+    if (lid < s) sp_red[lid] = min(sp_red[lid], sp_red[lid + s]);
+    barrier();
+  }
+  float g_mn = sp_red[0];
+  float thresh = max(g_mx - (g_mx - g_mn) * u.f1, g_mx - 5.5);
+  uint row_byte_base = (hh * n_qb + qb) * n_kb;
+
+  for (uint kb = lid; kb < n_kb; kb += 128u) {
+    bool keep = false;
+    if (kb < max_kb) {
+      if (kb == 0u || kb == qb || (kb + 1u == qb) || (qb + 1u == kb)) keep = true;
+      else if (kb < 512u) keep = (sp_sc[kb] >= thresh);
+      else keep = true;
+    }
+    if (keep) {
+      uint bidx = row_byte_base + kb;
+      atomicOr(b_out1[u.o5 + (bidx >> 2u)], 1u << ((bidx & 3u) * 8u));
+    }
+  }
+}
+#endif
+
+// =========================================================================
+// 17. OP_CAUSVID_KV_APPEND: Append chunk [H, chunk_pad, D] F16 -> ring [H, cap_tokens, D] F16
+//     b_in0=chunk_src (u32 F16x2), b_out1=ring_dst (u32 F16x2)
+//     p0=H, p1=cap_tokens, p2=chunk_tokens, p3=chunk_pad, p4=D, p5=write_pos
+// =========================================================================
+#ifdef OP_CAUSVID_KV_APPEND
+layout(local_size_x = 256) in;
+void main() {
+  uint H = u.p0, cap = u.p1, ch_tok = u.p2, ch_pad = u.p3, D = u.p4, wpos = u.p5;
+  uint half_d = D >> 1u;
+  uint tot = H * ch_tok * half_d;
+  uint idx = (u.pad0 + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+  if (idx >= tot) return;
+  uint dp = idx % half_d;
+  uint rem = idx / half_d;
+  uint t = rem % ch_tok;
+  uint h = rem / ch_tok;
+  uint dst_t = (wpos + t) % cap;
+  uint src_u32 = (h * ch_pad + t) * half_d + dp;
+  uint dst_u32 = (h * cap + dst_t) * half_d + dp;
+  b_out1[u.o5 + dst_u32] = b_in0[u.o0 + src_u32];
+}
+#endif
+
+// =========================================================================
+// 18. OP_CONV3D_CAUSAL_TC_F16: 3D Causal Video VAE Conv (F16 Packed Implicit-GEMM)
+//     x_f16[T*H*W, Cin] (u32 F16x2), w_f16[Cout, Kt*9*Cin] (u32 F16x2), bias[Cout]
+//     -> y_f32[T*H*W, Cout] (+ optional y_f16)
+//     p0=Cin, p1=Cout, p2=T, p3=H, p4=W, p5=Kt, p6=flags (1=bias, 2=silu)
+//     Grid: (ceil(T*H*W/128), Cout, 1), local_size_x=128
+// =========================================================================
+#ifdef OP_CONV3D_CAUSAL_TC_F16
+layout(local_size_x = 128) in;
+void main() {
+  uint Cin = u.p0, Cout = u.p1, T = u.p2, H = u.p3, W = u.p4, Kt = u.p5, fl = u.p6;
+  uint M = T * H * W;
+  uint gm = (u.pad0 + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+  uint oc = u.pad1 + gl_WorkGroupID.y;
+  if (gm >= M || oc >= Cout) return;
+
+  uint hw = H * W;
+  uint ot = gm / hw;
+  uint rem = gm - ot * hw;
+  int oy = int(rem / W);
+  int ox = int(rem % W);
+  uint half_cin = Cin >> 1u;
+  uint n_taps = Kt * 9u;
+  uint w_oc = oc * n_taps * half_cin;
+
+  float acc = ((fl & 1u) != 0u) ? b_in2[u.o2 + oc] : 0.0;
+  for (uint tap = 0u; tap < n_taps; tap++) {
+    uint kt = tap / 9u;
+    uint r9 = tap - kt * 9u;
+    int it = int(ot) - int(Kt - 1u - kt);
+    int iy = oy + int(r9 / 3u) - 1;
+    int ix = ox + int(r9 % 3u) - 1;
+    if (it < 0 || iy < 0 || iy >= int(H) || ix < 0 || ix >= int(W)) continue;
+    uint x_row = (uint(it) * hw + uint(iy) * W + uint(ix)) * half_cin;
+    uint w_row = w_oc + tap * half_cin;
+    for (uint cp = 0u; cp < half_cin; cp++) {
+      vec2 xv = unpackHalf2x16(b_in0[u.o0 + x_row + cp]);
+      vec2 wv = unpackHalf2x16(b_in1[u.o1 + w_row + cp]);
+      acc = fma(xv.x, wv.x, fma(xv.y, wv.y, acc));
+    }
+  }
+  if ((fl & 2u) != 0u) acc = silu_f(acc);
+  b_out0[u.o4 + gm * Cout + oc] = acc;
+}
+#endif
+
+// =========================================================================
+// 19. OP_TAE_STAGE1_CONV & 20. OP_TAE_STAGE2_RGB8: Realtime TAEF1/TAEHV Preview -> RGB8
+//     Stage 1: b_in0=lat(f32 via u32), b_in1=w_enc(F16x2 u32), b_out0=mid[T*H*W, 32]
+//              p0=T, p1=C_lat, p2=H_lat, p3=W_lat, p4=is_3d | Grid: (ceil(T*H*W/128), 32, 1)
+//     Stage 2: b_in2=mid(f32), b_in1=w_dec(F16x2 u32), b_out1=rgb8(u32 packed 4px -> 3 u32!)
+//              p0=T, p1=H_lat, p2=W_lat, p3=up_scale | Grid: (ceil(T*H_out*(W_out/4)/128), 1, 1)
+// =========================================================================
+#ifdef OP_TAE_STAGE1_CONV
+layout(local_size_x = 128) in;
+void main() {
+  uint T = u.p0, C_lat = u.p1, H = u.p2, W = u.p3, is_3d = u.p4;
+  uint n_sp = T * H * W;
+  uint idx = (u.pad0 + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+  uint oc  = u.pad1 + gl_WorkGroupID.y;
+  if (idx >= n_sp || oc >= 32u) return;
+
+  uint hw = H * W;
+  uint t = idx / hw;
+  uint rem = idx - t * hw;
+  int y = int(rem / W), x = int(rem % W);
+  uint n_k = (is_3d != 0u) ? 2u : 1u;
+  uint half_c = C_lat >> 1u;
+  float acc = 0.0;
+  for (uint kt = 0u; kt < n_k; kt++) {
+    int it = int(t) - int(kt);
+    if (it < 0) continue;
+    for (int ky = -1; ky <= 1; ky++) {
+      int iy = clamp(y + ky, 0, int(H) - 1);
+      for (int kx = -1; kx <= 1; kx++) {
+        int ix = clamp(x + kx, 0, int(W) - 1);
+        uint l_off = (uint(it) * hw + uint(iy) * W + uint(ix)) * C_lat;
+        uint w_off = (((oc * n_k + kt) * 9u + uint((ky + 1) * 3 + (kx + 1))) * half_c);
+        for (uint cp = 0u; cp < half_c; cp++) {
+          vec2 wv = unpackHalf2x16(b_in1[u.o1 + w_off + cp]);
+          float x0 = uintBitsToFloat(b_in0[u.o0 + l_off + cp * 2u]);
+          float x1 = uintBitsToFloat(b_in0[u.o0 + l_off + cp * 2u + 1u]);
+          acc = fma(x0, wv.x, fma(x1, wv.y, acc));
+        }
+      }
+    }
+  }
+  b_out0[u.o4 + idx * 32u + oc] = silu_f(acc);
+}
+#endif
+
+#ifdef OP_TAE_STAGE2_RGB8
+layout(local_size_x = 128) in;
+uvec3 eval_rgb_px(uint t, uint oy, uint ox, uint H_lat, uint W_lat, uint up) {
+  float fy = (float(oy) + 0.5) / float(up) - 0.5;
+  float fx = (float(ox) + 0.5) / float(up) - 0.5;
+  int y0 = clamp(int(floor(fy)), 0, int(H_lat) - 1);
+  int x0 = clamp(int(floor(fx)), 0, int(W_lat) - 1);
+  int y1 = min(y0 + 1, int(H_lat) - 1);
+  int x1 = min(x0 + 1, int(W_lat) - 1);
+  float wy = clamp(fy - float(y0), 0.0, 1.0);
+  float wx = clamp(fx - float(x0), 0.0, 1.0);
+  float w00 = (1.0 - wy) * (1.0 - wx), w01 = (1.0 - wy) * wx;
+  float w10 = wy * (1.0 - wx),         w11 = wy * wx;
+
+  uint hw = H_lat * W_lat;
+  uint b00 = (t * hw + uint(y0) * W_lat + uint(x0)) * 32u;
+  uint b01 = (t * hw + uint(y0) * W_lat + uint(x1)) * 32u;
+  uint b10 = (t * hw + uint(y1) * W_lat + uint(x0)) * 32u;
+  uint b11 = (t * hw + uint(y1) * W_lat + uint(x1)) * 32u;
+
+  float r = 0.0, g = 0.0, b = 0.0;
+  for (uint cp = 0u; cp < 16u; cp++) {
+    uint c0 = cp * 2u, c1 = c0 + 1u;
+    float f0 = w00 * b_in2[u.o2 + b00 + c0] + w01 * b_in2[u.o2 + b01 + c0]
+             + w10 * b_in2[u.o2 + b10 + c0] + w11 * b_in2[u.o2 + b11 + c0];
+    float f1 = w00 * b_in2[u.o2 + b00 + c1] + w01 * b_in2[u.o2 + b01 + c1]
+             + w10 * b_in2[u.o2 + b10 + c1] + w11 * b_in2[u.o2 + b11 + c1];
+    vec2 wr = unpackHalf2x16(b_in1[u.o1 + 0u  + cp]);
+    vec2 wg = unpackHalf2x16(b_in1[u.o1 + 16u + cp]);
+    vec2 wb = unpackHalf2x16(b_in1[u.o1 + 32u + cp]);
+    r = fma(f0, wr.x, fma(f1, wr.y, r));
+    g = fma(f0, wg.x, fma(f1, wg.y, g));
+    b = fma(f0, wb.x, fma(f1, wb.y, b));
+  }
+  uint ur = uint(clamp(r * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+  uint ug = uint(clamp(g * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+  uint ub = uint(clamp(b * 0.5 + 0.5, 0.0, 1.0) * 255.0 + 0.5);
+  return uvec3(ur, ug, ub);
+}
+void main() {
+  uint T = u.p0, H_lat = u.p1, W_lat = u.p2, up = u.p3;
+  uint H_out = H_lat * up, W_out = W_lat * up;
+  uint q_per_row = W_out >> 2u; // 4 pixels -> 12 bytes = 3 u32
+  uint tot_q = T * H_out * q_per_row;
+  uint qid = (u.pad0 + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+  if (qid >= tot_q) return;
+
+  uint qx = qid % q_per_row;
+  uint rem = qid / q_per_row;
+  uint oy = rem % H_out;
+  uint t  = rem / H_out;
+  uint ox = qx << 2u;
+
+  uvec3 p0 = eval_rgb_px(t, oy, ox + 0u, H_lat, W_lat, up);
+  uvec3 p1 = eval_rgb_px(t, oy, ox + 1u, H_lat, W_lat, up);
+  uvec3 p2 = eval_rgb_px(t, oy, ox + 2u, H_lat, W_lat, up);
+  uvec3 p3 = eval_rgb_px(t, oy, ox + 3u, H_lat, W_lat, up);
+
+  uint base_u32 = qid * 3u;
+  b_out1[u.o5 + base_u32 + 0u] = p0.x | (p0.y << 8u) | (p0.z << 16u) | (p1.x << 24u);
+  b_out1[u.o5 + base_u32 + 1u] = p1.y | (p1.z << 8u) | (p2.x << 16u) | (p2.y << 24u);
+  b_out1[u.o5 + base_u32 + 2u] = p2.z | (p3.x << 8u) | (p3.y << 16u) | (p3.z << 24u);
+}
+#endif

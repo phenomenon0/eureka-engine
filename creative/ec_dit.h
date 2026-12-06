@@ -15,8 +15,9 @@ extern "C" {
 #endif
 
 typedef enum {
-  EC_DIT_ATTN_STANDARD    = 0, // Exact FA2 (FP16) or Fast SageAttn-I8
-  EC_DIT_ATTN_LINEAR_RELU = 1, // Sana O(N * D^2) ReLU Linear Attention
+  EC_DIT_ATTN_STANDARD     = 0, // Exact FA2 (FP16) or Fast SageAttn-I8
+  EC_DIT_ATTN_LINEAR_RELU  = 1, // Sana O(N * D^2) ReLU Linear Attention
+  EC_DIT_ATTN_SAGE2_SPARGE = 2, // SageAttention-2 (Smooth-Q/K INT8 IMMA) + optional SpargeAttn mask
 } ec_dit_attn_mode_t;
 
 typedef enum {
@@ -28,6 +29,7 @@ typedef enum {
   EC_DIT_QUANT_F16      = 0, // Standard FP16 TensorCore / CoopMat GEMM
   EC_DIT_QUANT_W8A8     = 1, // Dynamic per-row INT8 activations x per-row INT8 weights
   EC_DIT_QUANT_FP8_W8A8 = 2, // FP8_E4M3 checkpoint resident in W8A8 INT8 linear path
+  EC_DIT_QUANT_W4A8     = 3, // Packed INT4 weights (g64 scales, half VRAM/BW) x INT8 IMMA
 } ec_dit_quant_mode_t;
 
 typedef struct {
@@ -79,6 +81,15 @@ typedef struct {
   float  *s_fc1_w;     // [ffn_dim]
   int8_t *w_fc2_i8;    // [E, ffn_dim]
   float  *s_fc2_w;     // [E]
+  // Optional W4A8 packed INT4 weights [rows, cols/2] + group-64 scales [cols/64, rows]
+  uint8_t *w_qkv_i4;   // [3 * E, E/2]
+  float   *s_qkv_w4;   // [E/64, 3 * E]
+  uint8_t *w_proj_i4;  // [E, E/2]
+  float   *s_proj_w4;  // [E/64, E]
+  uint8_t *w_fc1_i4;   // [ffn_dim, E/2]
+  float   *s_fc1_w4;   // [E/64, ffn_dim]
+  uint8_t *w_fc2_i4;   // [E, ffn_dim/2]
+  float   *s_fc2_w4;   // [ffn_dim/64, E]
 } ec_dit_block_w_t;
 
 // Reusable device workspace for zero-malloc step execution & CUDA Graph capture
@@ -109,19 +120,29 @@ typedef struct {
   float  *mag_stats;  // [2] GPU L1 stats
   float  *lin_kv_d;   // [H, D, D] Sana O(N*D^2) linear attention KV accumulator
   float  *lin_z_d;    // [H, D]    Sana linear attention normalizer
-  int8_t *act_i8;     // [N, max(E, ffn_dim)] dynamic per-row W8A8 activations
-  float  *act_sc;     // [N] per-row W8A8 activation scales
+  int8_t *act_i8;     // [N, max(E, ffn_dim)] dynamic per-row W8A8/W4A8 activations
+  float  *act_sc;     // [N] per-row W8A8/W4A8 activation scales
+  // Wave 5: Graph-safe SageAttention-2 Smooth-Q/K + SpargeAttn 16x16 mask scratch
+  float   *sage2_buf;      // [H * (2 * D + n_pad)] Smooth-K/Q means + k_bias
+  uint8_t *sparge_mask_d;  // [H * n_qb16 * n_kb16] 16x16 block-importance mask
+  __half  *sparge_pool_d;  // [2 * H * n_b16 * D] 16-token pooled Q/K scratch (zero-malloc graph safe!)
+  float    sparge_keep;    // 0.0 or >=1.0 -> dense Sage2; (0,1) -> SpargeAttn target density
 
   // Captured CUDA Graph for replay (plus portable replay bindings when stream capture is unsupported)
-  cudaGraph_t        graph;
-  cudaGraphExec_t    graph_exec;
-  int                graph_valid;
-  ec_dit_cfg_t       cap_cfg;
-  ec_dit_block_w_t  *cap_blocks;
-  int32_t            cap_n_blocks;
-  float             *cap_x_d;
-  const int32_t     *cap_coords_d;
-  ec_tier_t          cap_tier;
+  cudaGraph_t          graph;
+  cudaGraphExec_t      graph_exec;
+  int                  graph_valid;
+  ec_dit_cfg_t         cap_cfg;
+  ec_dit_block_w_t    *cap_blocks;
+  int32_t              cap_n_blocks;
+  float               *cap_x_d;
+  const int32_t       *cap_coords_d;
+  ec_tier_t            cap_tier;
+  // Whole-Step Zero-Sync CUDA Graph (DiT blocks + vel_blend + indirect ODE sampler step!)
+  ec_rf_step_coeffs_t *step_coeffs_d;
+  cudaGraph_t          step_graph;
+  cudaGraphExec_t      step_graph_exec;
+  int                  step_graph_valid;
 } ec_dit_ws_t;
 
 int  ec_dit_ws_alloc(ec_dit_ws_t *ws, const ec_dit_cfg_t *cfg, int32_t n_tokens, int32_t max_lora_rank);
@@ -179,6 +200,72 @@ int ec_dit_sample_video_loop(
     const ec_dit_cfg_t *cfg, const ec_dit_block_w_t *blocks, int32_t n_blocks,
     ec_dit_ws_t *ws, float *x_d, const int32_t *coords_d,
     const ec_dit_video_loop_cfg_t *lcfg, ec_dit_video_loop_stats_t *out_stats,
+    cudaStream_t stream);
+
+// Wave 5: W4A8 Block Quantization (half VRAM/BW of W8A8 -> 12B-14B DiTs 100% resident in 24GB!)
+int  ec_dit_quantize_block_w4a8(const ec_dit_cfg_t *cfg, ec_dit_block_w_t *w, cudaStream_t stream);
+void ec_dit_free_block_w4a8(ec_dit_block_w_t *w);
+
+// Wave 5: Whole-Step Zero-Sync CUDA Graph Capture (DiT forward + velocity blend + sampler step)
+int ec_dit_capture_step_graph(
+    const ec_dit_cfg_t *cfg, const ec_dit_block_w_t *blocks, int32_t n_blocks,
+    ec_dit_ws_t *ws, float *x_d, float *h_d, float *v_d,
+    float *prev_x_d, float *prev_h0_d, float *prev_h1_d,
+    const int32_t *coords_d, float vel_scale, ec_tier_t tier, cudaStream_t stream);
+int ec_dit_replay_step_graph(
+    ec_dit_ws_t *ws, const ec_rf_step_coeffs_t *coeffs, cudaStream_t stream);
+
+// Wave 5: Realtime Multi-Step Denoising Loop with TaylorSeer 2nd-Order Cache + Whole-Step CUDA Graph
+typedef struct {
+  int32_t              n_steps;
+  ec_rf_sampler_kind_t sampler;
+  ec_rf_sched_kind_t   schedule;
+  float                shift_or_mu;
+  float                logit_std;
+  int32_t              enable_taylorseer;
+  int32_t              taylor_order;      // 0=TeaCache, 1=linear, 2=2nd-order TaylorSeer
+  int32_t              taylor_warmup;     // default 3
+  int32_t              taylor_cooldown;   // default 1
+  int32_t              taylor_interval;   // compute every N steps (e.g. 3 or 4)
+  int32_t              use_cuda_graph;    // 1 = capture whole DiT+sampler step into 1 CUDA Graph
+  ec_tier_t            tier;
+} ec_dit_realtime_loop_cfg_t;
+
+int ec_dit_sample_realtime_loop(
+    const ec_dit_cfg_t *cfg, const ec_dit_block_w_t *blocks, int32_t n_blocks,
+    ec_dit_ws_t *ws, float *x_d, const int32_t *coords_d,
+    const ec_dit_realtime_loop_cfg_t *lcfg, ec_dit_video_loop_stats_t *out_stats,
+    cudaStream_t stream);
+
+// Wave 5: CausVid / Self-Forcing 4-Step Block-Causal Streaming Video Engine
+typedef struct {
+  int32_t              n_chunks;          // e.g. 4 chunks -> 16 frames
+  int32_t              frames_per_chunk;  // e.g. 4 frames/chunk
+  int32_t              tokens_per_chunk;  // e.g. 256 tokens/chunk
+  int32_t              steps_per_chunk;   // e.g. 4 distilled steps
+  int32_t              kv_ring_cap;       // rolling KV-cache capacity in tokens
+  ec_rf_sampler_kind_t sampler;
+  ec_rf_sched_kind_t   schedule;
+  float                shift_or_mu;
+  int32_t              use_cuda_graph;
+  ec_tier_t            tier;
+} ec_dit_causvid_cfg_t;
+
+typedef struct {
+  int32_t chunks_emitted;
+  int32_t frames_emitted;
+  int32_t total_dit_steps;
+  double  first_chunk_ms;
+  double  total_ms;
+  double  fps;
+} ec_dit_causvid_stats_t;
+
+// Runs block-causal streaming video generation chunk-by-chunk with persistent KV ring cache.
+// x_chunks_d holds [n_chunks * tokens_per_chunk, dim] latents (denoised in-place chunk by chunk).
+int ec_dit_causvid_stream_video(
+    const ec_dit_cfg_t *cfg, const ec_dit_block_w_t *blocks, int32_t n_blocks,
+    ec_dit_ws_t *ws, float *x_chunks_d, const int32_t *chunk_coords_d,
+    const ec_dit_causvid_cfg_t *ccfg, ec_dit_causvid_stats_t *out_stats,
     cudaStream_t stream);
 
 #ifdef __cplusplus

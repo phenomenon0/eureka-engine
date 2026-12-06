@@ -175,6 +175,37 @@ void ec_rf_sampler_advance(ec_rf_sampler_t *s, float sigma_cur);
 int ec_rf_sampler_step_cpu(
     ec_rf_sampler_t *s, float *x_inout, const float *v_pred, float sigma_cur, float sigma_next);
 
+// ===========================================================================
+// Wave 5: TaylorSeer 2nd-Order Feature Extrapolation Cache Planner
+//   Forecasts DiT velocity across skipped steps via 2nd-order Lagrange/Taylor
+//   divided differences on the last 3 computed anchors (F0, F1, F2).
+// ===========================================================================
+typedef struct {
+  int   enabled;
+  int   order;            // 0 = TeaCache reuse, 1 = linear, 2 = 2nd-order TaylorSeer
+  int   n_steps;
+  int   warmup_steps;     // exact compute first N steps (default 3 for order=2)
+  int   cooldown_steps;   // exact compute final N steps (default 1)
+  int   interval;         // compute every `interval` steps (e.g. 3 or 4)
+  int   steps_since_eval;
+  int   n_anchors;        // 0..3 valid anchors recorded
+  float anchor_tau[3];    // [0]=most recent, [1]=prev, [2]=prev2
+  int   computed_count;
+  int   skipped_count;
+} ec_taylorseer_t;
+
+void ec_taylorseer_init(
+    ec_taylorseer_t *ts, int enabled, int order, int n_steps,
+    int warmup_steps, int cooldown_steps, int interval);
+
+// Returns 1 if `step` should skip DiT eval and forecast v = w0*F0 + w1*F1 + w2*F2,
+// or 0 if `step` must run full DiT eval (then call ec_taylorseer_record(ts, tau_cur)).
+int ec_taylorseer_plan(
+    ec_taylorseer_t *ts, int step, float tau_cur,
+    float *out_w0, float *out_w1, float *out_w2);
+
+void ec_taylorseer_record(ec_taylorseer_t *ts, float tau_cur);
+
 #ifdef __cplusplus
 }
 #endif

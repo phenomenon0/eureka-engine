@@ -12,7 +12,7 @@
 extern "C" {
 #endif
 
-#define EC_MAX_RECIPES 64
+#define EC_MAX_RECIPES 96
 
 typedef struct {
   char id[64];

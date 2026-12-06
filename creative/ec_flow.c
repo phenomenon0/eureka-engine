@@ -794,3 +794,99 @@ int ec_rf_sampler_step_cpu(
   ec_rf_sampler_advance(s, sigma_cur);
   return 0;
 }
+
+// ===========================================================================
+// Wave 5: TaylorSeer 2nd-Order Feature Extrapolation Cache Planner
+// ===========================================================================
+void ec_taylorseer_init(
+    ec_taylorseer_t *ts, int enabled, int order, int n_steps,
+    int warmup_steps, int cooldown_steps, int interval) {
+  if (!ts) return;
+  memset(ts, 0, sizeof *ts);
+  ts->enabled = enabled ? 1 : 0;
+  ts->order = (order < 0) ? 0 : (order > 2 ? 2 : order);
+  ts->n_steps = n_steps > 0 ? n_steps : 1;
+  ts->warmup_steps = warmup_steps > 0 ? warmup_steps : (ts->order + 1);
+  ts->cooldown_steps = cooldown_steps >= 0 ? cooldown_steps : 1;
+  ts->interval = interval >= 2 ? interval : 3;
+}
+
+int ec_taylorseer_plan(
+    ec_taylorseer_t *ts, int step, float tau_cur,
+    float *out_w0, float *out_w1, float *out_w2) {
+  if (out_w0) *out_w0 = 1.0f;
+  if (out_w1) *out_w1 = 0.0f;
+  if (out_w2) *out_w2 = 0.0f;
+  if (!ts || !ts->enabled) return 0;
+
+  // Always compute warmup, final cooldown, or when interval budget is reached
+  if (step < ts->warmup_steps ||
+      step >= ts->n_steps - ts->cooldown_steps ||
+      ts->n_anchors <= 0 ||
+      (ts->steps_since_eval + 1) >= ts->interval) {
+    return 0;
+  }
+
+  double w0 = 1.0, w1 = 0.0, w2 = 0.0;
+  const int eff_order = (ts->order < ts->n_anchors - 1) ? ts->order : (ts->n_anchors - 1);
+  const double tau = (double)tau_cur;
+  const double t0 = (double)ts->anchor_tau[0];
+
+  if (eff_order == 1) {
+    const double t1 = (double)ts->anchor_tau[1];
+    const double d = t1 - t0;
+    if (fabs(d) > 1e-7) {
+      w1 = (tau - t0) / d;
+      if (w1 > 3.0) w1 = 3.0;
+      if (w1 < -3.0) w1 = -3.0;
+      w0 = 1.0 - w1;
+    }
+  } else if (eff_order >= 2) {
+    const double t1 = (double)ts->anchor_tau[1];
+    const double t2 = (double)ts->anchor_tau[2];
+    const double d0 = (t0 - t1) * (t0 - t2);
+    const double d1 = (t1 - t0) * (t1 - t2);
+    const double d2 = (t2 - t0) * (t2 - t1);
+    if (fabs(d0) > 1e-10 && fabs(d1) > 1e-10 && fabs(d2) > 1e-10) {
+      double q0 = ((tau - t1) * (tau - t2)) / d0;
+      double q1 = ((tau - t0) * (tau - t2)) / d1;
+      double q2 = ((tau - t0) * (tau - t1)) / d2;
+      // Smoothly damp extreme 2nd-order curvature overshoot on steep shifted schedules
+      if (fabs(q2) > 2.5) {
+        double alpha = 2.5 / fabs(q2);
+        double l1 = (fabs(t1 - t0) > 1e-7) ? ((tau - t0) / (t1 - t0)) : 0.0;
+        if (l1 > 3.0) l1 = 3.0;
+        if (l1 < -3.0) l1 = -3.0;
+        double l0 = 1.0 - l1;
+        q0 = (1.0 - alpha) * l0 + alpha * q0;
+        q1 = (1.0 - alpha) * l1 + alpha * q1;
+        q2 = alpha * q2;
+      }
+      w0 = q0;
+      w1 = q1;
+      w2 = q2;
+    } else if (fabs(t1 - t0) > 1e-7) {
+      w1 = (tau - t0) / (t1 - t0);
+      if (w1 > 3.0) w1 = 3.0;
+      if (w1 < -3.0) w1 = -3.0;
+      w0 = 1.0 - w1;
+    }
+  }
+
+  if (out_w0) *out_w0 = (float)w0;
+  if (out_w1) *out_w1 = (float)w1;
+  if (out_w2) *out_w2 = (float)w2;
+  ts->steps_since_eval++;
+  ts->skipped_count++;
+  return 1;
+}
+
+void ec_taylorseer_record(ec_taylorseer_t *ts, float tau_cur) {
+  if (!ts) return;
+  ts->anchor_tau[2] = ts->anchor_tau[1];
+  ts->anchor_tau[1] = ts->anchor_tau[0];
+  ts->anchor_tau[0] = tau_cur;
+  if (ts->n_anchors < 3) ts->n_anchors++;
+  ts->steps_since_eval = 0;
+  ts->computed_count++;
+}
