@@ -20,6 +20,7 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <unistd.h>
 #endif
 
 #if defined(__AVX2__)
@@ -173,6 +174,153 @@ static inline float ink_cpu_dot_f32(const float* a, const float* b, int n) {
   for (; i < n; i++) sum += (double)a[i] * b[i];
   return (float)sum;
 #endif
+}
+
+// Fast SIMD Q8_ROW (int8 x fp32) and BF16 (u16 x fp32) dot products (AVX2+FMA / ARM NEON / C11)
+static inline float ink_cpu_dot_q8_f32(const int8_t* w, const float* x, int n) {
+#if defined(__AVX2__)
+  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m128i b0 = _mm_loadl_epi64((const __m128i*)(w + i));
+    __m128i b1 = _mm_loadl_epi64((const __m128i*)(w + i + 8));
+    __m256 f0 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b0));
+    __m256 f1 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(b1));
+    __m256 x0 = _mm256_loadu_ps(x + i);
+    __m256 x1 = _mm256_loadu_ps(x + i + 8);
+#if defined(__FMA__)
+    acc0 = _mm256_fmadd_ps(f0, x0, acc0);
+    acc1 = _mm256_fmadd_ps(f1, x1, acc1);
+#else
+    acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(f0, x0));
+    acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(f1, x1));
+#endif
+  }
+  __m256 sum8 = _mm256_add_ps(acc0, acc1);
+  __m128 hi = _mm256_extractf128_ps(sum8, 1);
+  __m128 lo = _mm256_castps256_ps128(sum8);
+  __m128 s4 = _mm_add_ps(lo, hi);
+  s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+  s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+  float s = _mm_cvtss_f32(s4);
+  for (; i < n; i++) s += (float)w[i] * x[i];
+  return s;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+  float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    int16x8_t q16 = vmovl_s8(vld1_s8(w + i));
+    float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)));
+    float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16)));
+    a0 = vmlaq_f32(a0, f0, vld1q_f32(x + i));
+    a1 = vmlaq_f32(a1, f1, vld1q_f32(x + i + 4));
+  }
+  float32x4_t s4 = vaddq_f32(a0, a1);
+  float s = vgetq_lane_f32(s4, 0) + vgetq_lane_f32(s4, 1) + vgetq_lane_f32(s4, 2) + vgetq_lane_f32(s4, 3);
+  for (; i < n; i++) s += (float)w[i] * x[i];
+  return s;
+#else
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+  int i = 0;
+  for (; i + 4 <= n; i += 4) {
+    s0 += (double)w[i] * x[i]; s1 += (double)w[i + 1] * x[i + 1];
+    s2 += (double)w[i + 2] * x[i + 2]; s3 += (double)w[i + 3] * x[i + 3];
+  }
+  double s = (s0 + s1) + (s2 + s3);
+  for (; i < n; i++) s += (double)w[i] * x[i];
+  return (float)s;
+#endif
+}
+
+static inline float ink_cpu_dot_bf16_f32(const uint16_t* w, const float* x, int n) {
+#if defined(__AVX2__)
+  __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+  int i = 0;
+  for (; i + 16 <= n; i += 16) {
+    __m128i u0 = _mm_loadu_si128((const __m128i*)(w + i));
+    __m128i u1 = _mm_loadu_si128((const __m128i*)(w + i + 8));
+    __m256 f0 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u0), 16));
+    __m256 f1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(u1), 16));
+    __m256 x0 = _mm256_loadu_ps(x + i);
+    __m256 x1 = _mm256_loadu_ps(x + i + 8);
+#if defined(__FMA__)
+    acc0 = _mm256_fmadd_ps(f0, x0, acc0);
+    acc1 = _mm256_fmadd_ps(f1, x1, acc1);
+#else
+    acc0 = _mm256_add_ps(acc0, _mm256_mul_ps(f0, x0));
+    acc1 = _mm256_add_ps(acc1, _mm256_mul_ps(f1, x1));
+#endif
+  }
+  __m256 sum8 = _mm256_add_ps(acc0, acc1);
+  __m128 hi = _mm256_extractf128_ps(sum8, 1);
+  __m128 lo = _mm256_castps256_ps128(sum8);
+  __m128 s4 = _mm_add_ps(lo, hi);
+  s4 = _mm_add_ps(s4, _mm_movehl_ps(s4, s4));
+  s4 = _mm_add_ss(s4, _mm_shuffle_ps(s4, s4, 1));
+  float s = _mm_cvtss_f32(s4);
+  for (; i < n; i++) s += ink_cpu_bf16(w[i]) * x[i];
+  return s;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+  float32x4_t a0 = vdupq_n_f32(0.0f), a1 = vdupq_n_f32(0.0f);
+  int i = 0;
+  for (; i + 8 <= n; i += 8) {
+    uint16x8_t u16 = vld1q_u16(w + i);
+    float32x4_t f0 = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(u16), 16));
+    float32x4_t f1 = vreinterpretq_f32_u32(vshll_n_u16(vget_high_u16(u16), 16));
+    a0 = vmlaq_f32(a0, f0, vld1q_f32(x + i));
+    a1 = vmlaq_f32(a1, f1, vld1q_f32(x + i + 4));
+  }
+  float32x4_t s4 = vaddq_f32(a0, a1);
+  float s = vgetq_lane_f32(s4, 0) + vgetq_lane_f32(s4, 1) + vgetq_lane_f32(s4, 2) + vgetq_lane_f32(s4, 3);
+  for (; i < n; i++) s += ink_cpu_bf16(w[i]) * x[i];
+  return s;
+#else
+  double s = 0.0;
+  for (int i = 0; i < n; i++) s += (double)ink_cpu_bf16(w[i]) * x[i];
+  return (float)s;
+#endif
+}
+
+// Fast block-level S_K row dot (unpacks per-superblock directly into SIMD dot -> 5-8x faster than scalar!)
+static inline float ink_cpu_dot_sk_row(const uint8_t* rptr, int fmt, const float* x, int K) {
+  int sb = ink_cpu_sk_sb(fmt), n_sb = K >> 8;
+  float acc = 0.0f;
+  float buf[64];
+  for (int s = 0; s < n_sb; s++) {
+    const uint8_t* blk = rptr + (size_t)s * sb;
+    uint16_t dh = (uint16_t)(blk[0] | ((uint16_t)blk[1] << 8));
+    float d = ink_cpu_f16(dh);
+    const uint8_t* pl = blk + 6;
+    for (int g = 0; g < 4; g++) {
+      float eff = d * ((float)blk[2 + g] * (1.0f / 255.0f));
+      const float* xg = x + s * 256 + g * 64;
+      if (fmt == INK_F_S8) {
+        acc += eff * ink_cpu_dot_q8_f32((const int8_t*)(pl + g * 64), xg, 64);
+      } else if (fmt == INK_F_S5) {
+        const uint8_t* lo = pl + g * 32;
+        const uint8_t* hi = pl + 128 + g * 8;
+        for (int i = 0; i < 64; i++) {
+          int lv = (i & 1) ? (lo[i >> 1] >> 4) : (lo[i >> 1] & 15);
+          int hv = (hi[i >> 3] >> (i & 7)) & 1;
+          buf[i] = (float)(lv | (hv << 4)) - 15.5f;
+        }
+        acc += eff * ink_cpu_dot_f32(buf, xg, 64);
+      } else if (fmt == INK_F_S6) {
+        const uint8_t* lo = pl + g * 32;
+        const uint8_t* hi = pl + 128 + g * 16;
+        for (int i = 0; i < 64; i++) {
+          int lv = (i & 1) ? (lo[i >> 1] >> 4) : (lo[i >> 1] & 15);
+          int hv = (hi[i >> 2] >> ((i & 3) * 2)) & 3;
+          buf[i] = (float)(lv | (hv << 4)) - 31.5f;
+        }
+        acc += eff * ink_cpu_dot_f32(buf, xg, 64);
+      } else {
+        for (int i = 0; i < 64; i++) buf[i] = ink_cpu_sk_elem(blk, fmt, g * 64 + i);
+        acc += ink_cpu_dot_f32(buf, xg, 64);
+      }
+    }
+  }
+  return acc;
 }
 
 // GGUF Q8_0 / Q4_K / Q5_K / Q6_K exact FP32 dot product for CPU reference & inference
@@ -613,6 +761,365 @@ static inline int32_t ink_cpu_softcap_argmax(const float* lg, int V, float cap, 
   }
   if (out_val) *out_val = bv;
   return bi;
+}
+
+// ============================================================================
+// Portable Zero-Dependency Multi-Threaded SIMD CPU Pool (POSIX pthreads / Win32)
+// Parallelizes Inkling linear GEMV/GEMM, MoE router, SiTU MoE experts, and GQA!
+// ============================================================================
+#define INK_CPU_MAX_THREADS 64
+
+typedef void (*ink_cpu_task_fn)(int tid, int beg, int end, void* ctx);
+
+typedef struct InkCpuPool InkCpuPool;
+typedef struct {
+  InkCpuPool* pool;
+  int         tid;
+} InkCpuWorkerArg;
+
+struct InkCpuPool {
+  int             n_threads;
+  int             n_workers;
+  int             stop;
+  uint64_t        gen;
+  int             done_workers;
+  int             total_items;
+  ink_cpu_task_fn fn;
+  void*           ctx;
+  InkCpuWorkerArg args[INK_CPU_MAX_THREADS];
+#ifdef _WIN32
+  HANDLE             threads[INK_CPU_MAX_THREADS];
+  CRITICAL_SECTION   mu;
+  CONDITION_VARIABLE cv_work;
+  CONDITION_VARIABLE cv_done;
+#else
+  pthread_t          threads[INK_CPU_MAX_THREADS];
+  pthread_mutex_t    mu;
+  pthread_cond_t     cv_work;
+  pthread_cond_t     cv_done;
+#endif
+};
+
+static inline int ink_cpu_num_cores(void) {
+#ifdef _WIN32
+  SYSTEM_INFO si;
+  GetSystemInfo(&si);
+  int n = (int)si.dwNumberOfProcessors;
+#elif defined(_SC_NPROCESSORS_ONLN)
+  int n = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#else
+  int n = 4;
+#endif
+  if (n < 1) n = 1;
+  if (n > INK_CPU_MAX_THREADS) n = INK_CPU_MAX_THREADS;
+  return n;
+}
+
+#ifdef _WIN32
+static DWORD WINAPI ink_cpu_worker_main(LPVOID arg)
+#else
+static void* ink_cpu_worker_main(void* arg)
+#endif
+{
+  InkCpuWorkerArg* wa = (InkCpuWorkerArg*)arg;
+  InkCpuPool* p = wa->pool;
+  int tid = wa->tid;
+  uint64_t seen = 0;
+  for (;;) {
+#ifdef _WIN32
+    EnterCriticalSection(&p->mu);
+    while (!p->stop && p->gen == seen) SleepConditionVariableCS(&p->cv_work, &p->mu, INFINITE);
+    if (p->stop) { LeaveCriticalSection(&p->mu); break; }
+    seen = p->gen;
+    ink_cpu_task_fn fn = p->fn; void* ctx = p->ctx; int total = p->total_items; int nt = p->n_threads;
+    LeaveCriticalSection(&p->mu);
+#else
+    pthread_mutex_lock(&p->mu);
+    while (!p->stop && p->gen == seen) pthread_cond_wait(&p->cv_work, &p->mu);
+    if (p->stop) { pthread_mutex_unlock(&p->mu); break; }
+    seen = p->gen;
+    ink_cpu_task_fn fn = p->fn; void* ctx = p->ctx; int total = p->total_items; int nt = p->n_threads;
+    pthread_mutex_unlock(&p->mu);
+#endif
+    int beg = (total * tid) / nt;
+    int end = (total * (tid + 1)) / nt;
+    if (beg < end && fn) fn(tid, beg, end, ctx);
+#ifdef _WIN32
+    EnterCriticalSection(&p->mu);
+    if (++p->done_workers == p->n_workers) WakeConditionVariable(&p->cv_done);
+    LeaveCriticalSection(&p->mu);
+#else
+    pthread_mutex_lock(&p->mu);
+    if (++p->done_workers == p->n_workers) pthread_cond_signal(&p->cv_done);
+    pthread_mutex_unlock(&p->mu);
+#endif
+  }
+#ifdef _WIN32
+  return 0;
+#else
+  return NULL;
+#endif
+}
+
+static inline int ink_cpu_pool_init(InkCpuPool* p, int n_threads) {
+  if (!p) return -1;
+  memset(p, 0, sizeof *p);
+  if (n_threads <= 0) n_threads = ink_cpu_num_cores();
+  if (n_threads > INK_CPU_MAX_THREADS) n_threads = INK_CPU_MAX_THREADS;
+  p->n_threads = n_threads;
+  p->n_workers = n_threads - 1;
+  if (p->n_workers <= 0) return 0;
+#ifdef _WIN32
+  InitializeCriticalSection(&p->mu);
+  InitializeConditionVariable(&p->cv_work);
+  InitializeConditionVariable(&p->cv_done);
+  for (int i = 0; i < p->n_workers; i++) {
+    p->args[i].pool = p; p->args[i].tid = i + 1;
+    p->threads[i] = CreateThread(NULL, 0, ink_cpu_worker_main, &p->args[i], 0, NULL);
+    if (!p->threads[i]) { p->n_workers = i; p->n_threads = i + 1; break; }
+  }
+#else
+  pthread_mutex_init(&p->mu, NULL);
+  pthread_cond_init(&p->cv_work, NULL);
+  pthread_cond_init(&p->cv_done, NULL);
+  for (int i = 0; i < p->n_workers; i++) {
+    p->args[i].pool = p; p->args[i].tid = i + 1;
+    if (pthread_create(&p->threads[i], NULL, ink_cpu_worker_main, &p->args[i]) != 0) {
+      p->n_workers = i; p->n_threads = i + 1; break;
+    }
+  }
+#endif
+  return 0;
+}
+
+static inline void ink_cpu_pool_run(InkCpuPool* p, int total_items, ink_cpu_task_fn fn, void* ctx) {
+  if (total_items <= 0 || !fn) return;
+  if (!p || p->n_workers <= 0 || total_items < 2) {
+    fn(0, 0, total_items, ctx);
+    return;
+  }
+#ifdef _WIN32
+  EnterCriticalSection(&p->mu);
+  p->fn = fn; p->ctx = ctx; p->total_items = total_items; p->done_workers = 0; p->gen++;
+  WakeAllConditionVariable(&p->cv_work);
+  LeaveCriticalSection(&p->mu);
+#else
+  pthread_mutex_lock(&p->mu);
+  p->fn = fn; p->ctx = ctx; p->total_items = total_items; p->done_workers = 0; p->gen++;
+  pthread_cond_broadcast(&p->cv_work);
+  pthread_mutex_unlock(&p->mu);
+#endif
+  int end0 = total_items / p->n_threads;
+  if (end0 > 0) fn(0, 0, end0, ctx);
+#ifdef _WIN32
+  EnterCriticalSection(&p->mu);
+  while (p->done_workers < p->n_workers) SleepConditionVariableCS(&p->cv_done, &p->mu, INFINITE);
+  LeaveCriticalSection(&p->mu);
+#else
+  pthread_mutex_lock(&p->mu);
+  while (p->done_workers < p->n_workers) pthread_cond_wait(&p->cv_done, &p->mu);
+  pthread_mutex_unlock(&p->mu);
+#endif
+}
+
+static inline void ink_cpu_pool_destroy(InkCpuPool* p) {
+  if (!p || p->n_workers <= 0) return;
+#ifdef _WIN32
+  EnterCriticalSection(&p->mu);
+  p->stop = 1;
+  WakeAllConditionVariable(&p->cv_work);
+  LeaveCriticalSection(&p->mu);
+  for (int i = 0; i < p->n_workers; i++) {
+    WaitForSingleObject(p->threads[i], INFINITE);
+    CloseHandle(p->threads[i]);
+  }
+  DeleteCriticalSection(&p->mu);
+#else
+  pthread_mutex_lock(&p->mu);
+  p->stop = 1;
+  pthread_cond_broadcast(&p->cv_work);
+  pthread_mutex_unlock(&p->mu);
+  for (int i = 0; i < p->n_workers; i++) pthread_join(p->threads[i], NULL);
+  pthread_cond_destroy(&p->cv_work);
+  pthread_cond_destroy(&p->cv_done);
+  pthread_mutex_destroy(&p->mu);
+#endif
+  p->n_workers = 0;
+  p->n_threads = 1;
+}
+
+// Parallel SIMD Linear (BF16 / F32 / Q8_ROW / S2..S8_K / GGUF Q4_K..Q8_0)
+typedef struct {
+  const uint8_t* W; int fmt, N_total, N, K, M;
+  const float* X; float* Y;
+} InkCpuLinTask;
+
+static inline void ink_cpu_lin_worker(int tid, int r0, int r1, void* vctx) {
+  (void)tid;
+  InkCpuLinTask* t = (InkCpuLinTask*)vctx;
+  const uint8_t* W = t->W; int fmt = t->fmt, N_total = t->N_total, N = t->N, K = t->K, M = t->M;
+  for (int row = r0; row < r1; row++) {
+    if (fmt == INK_F_BF16) {
+      const uint16_t* wr = (const uint16_t*)(const void*)W + (size_t)row * K;
+      for (int m = 0; m < M; m++) t->Y[(size_t)m * N + row] = ink_cpu_dot_bf16_f32(wr, t->X + (size_t)m * K, K);
+    } else if (fmt == INK_F_F32) {
+      const float* wr = (const float*)(const void*)W + (size_t)row * K;
+      for (int m = 0; m < M; m++) t->Y[(size_t)m * N + row] = ink_cpu_dot_f32(wr, t->X + (size_t)m * K, K);
+    } else if (fmt == INK_F_Q8ROW) {
+      float sc; memcpy(&sc, W + (size_t)row * 4, 4);
+      const int8_t* wr = (const int8_t*)(W + (size_t)N_total * 4) + (size_t)row * K;
+      for (int m = 0; m < M; m++) t->Y[(size_t)m * N + row] = ink_cpu_dot_q8_f32(wr, t->X + (size_t)m * K, K) * sc;
+    } else if (fmt == INK_F_Q8_0 || fmt == INK_F_Q4K || fmt == INK_F_Q5K || fmt == INK_F_Q6K) {
+      int sb_b = fmt == INK_F_Q8_0 ? 34 : fmt == INK_F_Q4K ? 144 : fmt == INK_F_Q5K ? 176 : 210;
+      int nb = (fmt == INK_F_Q8_0) ? (K >> 5) : (K >> 8);
+      const uint8_t* wr = W + (size_t)row * nb * sb_b;
+      for (int m = 0; m < M; m++) t->Y[(size_t)m * N + row] = ink_cpu_dot_gguf_row(wr, fmt, t->X + (size_t)m * K, K);
+    } else {
+      const uint8_t* wr = W + (size_t)row * (K >> 8) * ink_cpu_sk_sb(fmt);
+      for (int m = 0; m < M; m++) t->Y[(size_t)m * N + row] = ink_cpu_dot_sk_row(wr, fmt, t->X + (size_t)m * K, K);
+    }
+  }
+}
+
+static inline void ink_cpu_linear_m_mt(
+    InkCpuPool* pool, const uint8_t* W, int fmt, int N_total, int N, int K,
+    const float* X, float* Y, int M) {
+  InkCpuLinTask task = { W, fmt, N_total, N, K, M, X, Y };
+  ink_cpu_pool_run(pool, N, ink_cpu_lin_worker, &task);
+}
+
+// Parallel SIMD Top-8 / 128 MoE Router
+typedef struct {
+  const float* xm; const float* w; const float* b; float* sig; float* sc; int D;
+} InkCpuRouteTask;
+
+static inline void ink_cpu_route_worker(int tid, int e0, int e1, void* vctx) {
+  (void)tid;
+  InkCpuRouteTask* t = (InkCpuRouteTask*)vctx;
+  for (int e = e0; e < e1; e++) {
+    float dot = ink_cpu_dot_f32(t->xm, t->w + (size_t)e * t->D, t->D);
+    float s = 1.0f / (1.0f + expf(-dot));
+    t->sig[e] = s; t->sc[e] = s + t->b[e];
+  }
+}
+
+static inline void ink_cpu_moe_route_topk8_mt(
+    InkCpuPool* pool, const float* x, const float* w, const float* b,
+    int32_t* top_idx, float* top_w, float route_scale, int M, int D) {
+  for (int m = 0; m < M; m++) {
+    float sig[128], sc[128];
+    InkCpuRouteTask task = { x + (size_t)m * D, w, b, sig, sc, D };
+    ink_cpu_pool_run(pool, 128, ink_cpu_route_worker, &task);
+    float sum = 0.0f;
+    for (int k = 0; k < 8; k++) {
+      int bi = 0; float bv = -1e30f;
+      for (int e = 0; e < 128; e++) if (sc[e] > bv) { bv = sc[e]; bi = e; }
+      top_idx[(size_t)m * 8 + k] = bi;
+      top_w[(size_t)m * 8 + k] = sig[bi];
+      sum += sig[bi];
+      sc[bi] = -2e30f;
+    }
+    float inv = route_scale / (sum + 1e-20f);
+    for (int k = 0; k < 8; k++) top_w[(size_t)m * 8 + k] *= inv;
+  }
+}
+
+// Fast SIMD SF4/MX8/S_K expert dot helper for multi-threaded MoE
+static inline float ink_cpu_exp_dot_row_fast(
+    const uint8_t* body, uint8_t code, int row, const float* x, int K, int N_rows, const uint8_t* hdr_base) {
+  if (code == INK_F_SF4) {
+    float hdr[4]; memcpy(hdr, hdr_base, 16);
+    float outer = (N_rows == 2304 && K == 2304) ? (hdr[0] / hdr[1]) : (hdr[2] / hdr[3]);
+    const uint8_t* pbase = body + ((N_rows == 2304 && K == 2304) ? 16 : 0);
+    const uint8_t* pr = pbase + (size_t)row * (K >> 1);
+    const uint8_t* sr = pbase + (size_t)N_rows * (K >> 1) + (size_t)row * (K >> 4);
+    float acc = 0.0f, tmp[16];
+    for (int g = 0; g < (K >> 4); g++) {
+      float sc = ink_cpu_e4m3(sr[g]) * outer;
+      const uint8_t* pg = pr + g * 8;
+      for (int i = 0; i < 8; i++) {
+        uint8_t b = pg[i];
+        tmp[2 * i] = ink_cpu_e2m1[b & 15]; tmp[2 * i + 1] = ink_cpu_e2m1[b >> 4];
+      }
+      acc += sc * ink_cpu_dot_f32(tmp, x + g * 16, 16);
+    }
+    return acc;
+  }
+  if (code == INK_F_MX8) {
+    const uint8_t* wr = body + (size_t)row * K;
+    const uint8_t* sr = body + (size_t)N_rows * K + (size_t)row * (K >> 5);
+    float acc = 0.0f, tmp[32];
+    for (int g = 0; g < (K >> 5); g++) {
+      float sc = ink_cpu_ue8m0(sr[g]);
+      const uint8_t* wg = wr + g * 32;
+      for (int i = 0; i < 32; i++) tmp[i] = ink_cpu_e4m3(wg[i]);
+      acc += sc * ink_cpu_dot_f32(tmp, x + g * 32, 32);
+    }
+    return acc;
+  }
+  if (code >= INK_F_S2 && code <= INK_F_S8 && K == 2304) {
+    return ink_cpu_dot_sk_row(body + (size_t)row * 9 * ink_cpu_sk_sb(code), code, x, 2304);
+  }
+  return ink_cpu_exp_dot_row(body, code, row, x, K, N_rows, hdr_base);
+}
+
+// Parallel SIMD Top-8/128 SiTU MoE (parallelizes Gate+Up across M*8*1152 work items & Down across M*2304 rows!)
+typedef struct {
+  const InkCpuExp* exps; const int32_t* top_idx; const float* top_w;
+  const float* x; float* act; float* out; int M;
+} InkCpuMoeTask;
+
+static inline void ink_cpu_moe_gu_worker(int tid, int beg, int end, void* vctx) {
+  (void)tid;
+  InkCpuMoeTask* t = (InkCpuMoeTask*)vctx;
+  int total_slots = t->M * 8;
+  // Parallelize over (slot, j) flattened or by j across all slots
+  for (int idx = beg; idx < end; idx++) {
+    int slot = idx / 1152, j = idx - slot * 1152;
+    if (slot >= total_slots) break;
+    int m = slot >> 3;
+    InkCpuExp ed = t->exps[t->top_idx[slot]];
+    const uint8_t* body = ed.ptr;
+    const uint8_t* gu_base = (ed.gu_code == INK_F_SF4 || ed.gu_code == INK_F_MX8) ? body : (body + 1152 * 2);
+    const float* xm = t->x + (size_t)m * 2304;
+    float gv = ink_cpu_exp_dot_row_fast(gu_base, ed.gu_code, 2 * j, xm, 2304, 2304, body);
+    float uv = ink_cpu_exp_dot_row_fast(gu_base, ed.gu_code, 2 * j + 1, xm, 2304, 2304, body);
+    float v = ink_cpu_situ(gv, uv);
+    if (ed.dn_code != INK_F_SF4 && ed.dn_code != INK_F_MX8) {
+      uint16_t sq; memcpy(&sq, body + (size_t)j * 2, 2);
+      v /= ink_cpu_f16(sq);
+    }
+    t->act[(size_t)slot * 1152 + j] = v;
+  }
+}
+
+static inline void ink_cpu_moe_dn_worker(int tid, int d0, int d1, void* vctx) {
+  (void)tid;
+  InkCpuMoeTask* t = (InkCpuMoeTask*)vctx;
+  for (int m = 0; m < t->M; m++) {
+    for (int d = d0; d < d1; d++) {
+      float sum = 0.0f;
+      for (int k = 0; k < 8; k++) {
+        int slot = m * 8 + k;
+        InkCpuExp ed = t->exps[t->top_idx[slot]];
+        const uint8_t* dn_ptr = ed.ptr + ed.dn_off;
+        float yv = ink_cpu_exp_dot_row_fast(dn_ptr, ed.dn_code, d, t->act + (size_t)slot * 1152, 1152, 2304, ed.ptr);
+        sum += t->top_w[slot] * yv;
+      }
+      t->out[(size_t)m * 2304 + d] = sum;
+    }
+  }
+}
+
+static inline void ink_cpu_moe_exec_mt(
+    InkCpuPool* pool, const InkCpuExp* exps, const int32_t* top_idx, const float* top_w,
+    const float* x, float* out, int M) {
+  float* act = (float*)malloc((size_t)M * 8 * 1152 * 4);
+  if (!act) return;
+  InkCpuMoeTask task = { exps, top_idx, top_w, x, act, out, M };
+  ink_cpu_pool_run(pool, M * 8 * 1152, ink_cpu_moe_gu_worker, &task);
+  ink_cpu_pool_run(pool, 2304, ink_cpu_moe_dn_worker, &task);
+  free(act);
 }
 
 // ---- Native CPU CLI / SYS1 Entry Point (engine_cpu --inkling ...) ----

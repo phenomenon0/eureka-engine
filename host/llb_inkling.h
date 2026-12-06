@@ -62,6 +62,8 @@ typedef struct {
   CUfunction fn_linear_m;
   CUfunction fn_linear_q8_m;
   CUfunction fn_qkvrg_s_fused;
+  CUfunction fn_linear_fast_m;
+  CUfunction fn_qkvrg_s_fast;
   CUfunction fn_post_qkv_fused;
   CUfunction fn_rel_table;
   CUfunction fn_flash_gqa;
@@ -74,6 +76,8 @@ typedef struct {
   CUfunction fn_moe_route_select;
   CUfunction fn_moe_gu_situ;
   CUfunction fn_moe_dn_reduce;
+  CUfunction fn_moe_gu_situ_fast;
+  CUfunction fn_moe_dn_reduce_fast;
   CUfunction fn_moe_bucket_m;
   CUfunction fn_moe_gu_situ_batched;
   CUfunction fn_moe_dn_batched;
@@ -85,6 +89,7 @@ typedef struct {
   CUfunction fn_scr_pass1_i8;
   CUfunction fn_scr_pass2_bf16_part;
   CUfunction fn_unembed_argmax_part;
+  CUfunction fn_unembed_argmax_sk;
   CUfunction fn_argmax_merge;
   CUfunction fn_graph_step_prep;
   CUfunction fn_inc_pos;
@@ -288,6 +293,8 @@ load_fns:
       { &ic->fn_linear_m,            "ink_linear_m" },
       { &ic->fn_linear_q8_m,         "ink_linear_q8_m" },
       { &ic->fn_qkvrg_s_fused,       "ink_qkvrg_s_fused" },
+      { &ic->fn_linear_fast_m,       "ink_linear_fast_m" },
+      { &ic->fn_qkvrg_s_fast,        "ink_qkvrg_s_fast" },
       { &ic->fn_post_qkv_fused,      "ink_post_qkv_fused" },
       { &ic->fn_rel_table,           "ink_rel_table" },
       { &ic->fn_flash_gqa,           "ink_flash_gqa" },
@@ -300,6 +307,8 @@ load_fns:
       { &ic->fn_moe_route_select,    "ink_moe_route_select" },
       { &ic->fn_moe_gu_situ,         "ink_moe_gu_situ" },
       { &ic->fn_moe_dn_reduce,       "ink_moe_dn_reduce" },
+      { &ic->fn_moe_gu_situ_fast,    "ink_moe_gu_situ_fast" },
+      { &ic->fn_moe_dn_reduce_fast,  "ink_moe_dn_reduce_fast" },
       { &ic->fn_moe_bucket_m,        "ink_moe_bucket_m" },
       { &ic->fn_moe_gu_situ_batched, "ink_moe_gu_situ_batched" },
       { &ic->fn_moe_dn_batched,      "ink_moe_dn_batched" },
@@ -311,6 +320,7 @@ load_fns:
       { &ic->fn_scr_pass1_i8,        "ink_scr_pass1_i8" },
       { &ic->fn_scr_pass2_bf16_part, "ink_scr_pass2_bf16_part" },
       { &ic->fn_unembed_argmax_part, "ink_unembed_argmax_part" },
+      { &ic->fn_unembed_argmax_sk,   "ink_unembed_argmax_sk" },
       { &ic->fn_argmax_merge,        "ink_argmax_merge" },
       { &ic->fn_graph_step_prep,     "ink_graph_step_prep" },
       { &ic->fn_inc_pos,             "ink_inc_pos" },
@@ -549,9 +559,9 @@ static int ink_gpu_selfcheck(void) {
     void* afg[] = { &dq, &drelt, &dsink, &dgate, &dkvk, &dkvv, &kv_cap, &is_swa, &pos0, &dout, &m_a };
     void* ask[] = { &dq, &drelt, &dsink, &dkvk, &dkvv, &kv_cap, &is_swa, &pos0, &nul, &dpo, &dpm, &dpl, &nsp, &m_a };
     void* are[] = { &dpo, &dpm, &dpl, &dgate, &dout_sk, &nul, &nsp, &m_a };
-    cuLaunchKernel(ic.fn_post_qkv_fused, 64, 1, 1, 128, 1, 1, 0, ic.stream, apq, NULL);
+    cuLaunchKernel(ic.fn_post_qkv_fused, 112, 1, 1, 128, 1, 1, 0, ic.stream, apq, NULL);
     cuLaunchKernel(ic.fn_flash_gqa, 24, (unsigned)M, 1, 32, 1, 1, 0, ic.stream, afg, NULL);
-    cuLaunchKernel(ic.fn_flash_gqa_splitk, (unsigned)(8 * nsp), (unsigned)M, 1, 64, 1, 1, 0, ic.stream, ask, NULL);
+    cuLaunchKernel(ic.fn_flash_gqa_splitk, (unsigned)(8 * nsp), (unsigned)M, 1, 128, 1, 1, 0, ic.stream, ask, NULL);
     cuLaunchKernel(ic.fn_flash_gqa_reduce, 24, (unsigned)M, 1, 32, 1, 1, 0, ic.stream, are, NULL);
     cuStreamSynchronize(ic.stream);
     cuMemcpyDtoH(out_g, dout, (size_t)M * 24 * 128 * 4);
@@ -607,7 +617,7 @@ static int ink_gpu_selfcheck(void) {
     int m_a = M, d_a = D;
     void* arp[] = { &dx, &drw, &drb, &drsc_buf, &m_a, &d_a };
     void* ars[] = { &drsc_buf, &didx, &dwt, &rsc, &m_a };
-    cuLaunchKernel(ic.fn_moe_route_part, 128, (unsigned)M, 1, 32, 1, 1, 0, ic.stream, arp, NULL);
+    cuLaunchKernel(ic.fn_moe_route_part, 64, (unsigned)M, 1, 64, 1, 1, 0, ic.stream, arp, NULL);
     cuLaunchKernel(ic.fn_moe_route_select, (unsigned)M, 1, 1, 32, 1, 1, 0, ic.stream, ars, NULL);
     cuStreamSynchronize(ic.stream);
     cuMemcpyDtoH(idx_g, didx, sizeof idx_g); cuMemcpyDtoH(wt_g, dwt, sizeof wt_g);
@@ -656,14 +666,14 @@ static int ink_gpu_selfcheck(void) {
     cuMemcpyHtoD(dexps, dexps_h, sizeof dexps_h);
     void* agu[] = { &dexps, &didx, &dx, &nul, &dact, &m_a };
     void* adn[] = { &dexps, &didx, &dwt, &dact, &nul, &dout, &m_a, &nul, &nul, &nul };
-    cuLaunchKernel(ic.fn_moe_gu_situ, 1152 / 4, (unsigned)(M * 8), 1, 128, 1, 1, 0, ic.stream, agu, NULL);
+    cuLaunchKernel(ic.fn_moe_gu_situ, 1152 / 8, (unsigned)(M * 8), 1, 128, 1, 1, 0, ic.stream, agu, NULL);
     cuLaunchKernel(ic.fn_moe_dn_reduce, 2304 / 4, (unsigned)M, 1, 128, 1, 1, 0, ic.stream, adn, NULL);
     // Also verify pure-ALU PRMT+LOP3+DP4A SF4 path (with x_q8 & act_q8)!
     int inter_a = 1152, m8 = M * 8;
     void* aqx[] = { &dx, &dxq, &m_a, &d_a };
     cuLaunchKernel(ic.fn_quantize_q8_1, (unsigned)((M * 72 + 7) / 8), 1, 1, 256, 1, 1, 0, ic.stream, aqx, NULL);
     void* agu_dp[] = { &dexps, &didx, &dx, &dxq, &dact, &m_a };
-    cuLaunchKernel(ic.fn_moe_gu_situ, 1152 / 4, (unsigned)m8, 1, 128, 1, 1, 0, ic.stream, agu_dp, NULL);
+    cuLaunchKernel(ic.fn_moe_gu_situ, 1152 / 8, (unsigned)m8, 1, 128, 1, 1, 0, ic.stream, agu_dp, NULL);
     void* aqa[] = { &dact, &dactq, &m8, &inter_a };
     cuLaunchKernel(ic.fn_quantize_q8_1, (unsigned)((m8 * 36 + 7) / 8), 1, 1, 256, 1, 1, 0, ic.stream, aqa, NULL);
     void* adn_dp[] = { &dexps, &didx, &dwt, &dact, &dactq, &dout_dp, &m_a, &nul, &nul, &nul };
@@ -838,7 +848,7 @@ static int ink_gpu_selfcheck(void) {
     }
     p6.total_rows = tot;
     void* af6[] = { &p6, &fmt, &K, &dx, &dxq, &one };
-    cuLaunchKernel(ic.fn_qkvrg_s_fused, (unsigned)((tot + 3) / 4), 1, 1, 128, 1, 1, 0, ic.stream, af6, NULL);
+    cuLaunchKernel(ic.fn_qkvrg_s_fast, (unsigned)((tot + 3) / 4), 1, 1, 128, 1, 1, 0, ic.stream, af6, NULL);
     cuStreamSynchronize(ic.stream);
     float min_cos = 1.0f;
     for (int i = 0; i < 6; i++) {
@@ -955,24 +965,23 @@ static int ink_gpu_selfcheck(void) {
     CUdeviceptr dout0 = ink_dalloc((size_t)Mb * D * 4);
     void* agu0[] = { &dexps, &didx, &dx, &nul, &dact, &Mb };
     void* adn0[] = { &dexps, &didx, &dwt, &dact, &nul, &dout0, &Mb, &nul, &nul, &nul };
-    cuLaunchKernel(ic.fn_moe_gu_situ, 1152 / 4, (unsigned)m8, 1, 128, 1, 1, 0, ic.stream, agu0, NULL);
+    cuLaunchKernel(ic.fn_moe_gu_situ, 1152 / 8, (unsigned)m8, 1, 128, 1, 1, 0, ic.stream, agu0, NULL);
     cuLaunchKernel(ic.fn_moe_dn_reduce, 2304 / 4, (unsigned)Mb, 1, 128, 1, 1, 0, ic.stream, adn0, NULL);
-    // Direct DP4A decode path
+    // Direct DP4A decode path (exercising lean high-occupancy ink_moe_*_fast!)
     void* agu[] = { &dexps, &didx, &dx, &dxq, &dact, &Mb };
-    cuLaunchKernel(ic.fn_moe_gu_situ, 1152 / 4, (unsigned)m8, 1, 128, 1, 1, 0, ic.stream, agu, NULL);
+    cuLaunchKernel(ic.fn_moe_gu_situ_fast, 1152 / 8, (unsigned)m8, 1, 128, 1, 1, 0, ic.stream, agu, NULL);
     void* aqa[] = { &dact, &dactq, &m8, &inter_a };
     cuLaunchKernel(ic.fn_quantize_q8_1, (unsigned)((m8 * 36 + 7) / 8), 1, 1, 256, 1, 1, 0, ic.stream, aqa, NULL);
     void* adn[] = { &dexps, &didx, &dwt, &dact, &dactq, &dout1, &Mb, &nul, &nul, &nul };
-    cuLaunchKernel(ic.fn_moe_dn_reduce, 2304 / 4, (unsigned)Mb, 1, 128, 1, 1, 0, ic.stream, adn, NULL);
-    // Grouped Batched Prefill path
+    cuLaunchKernel(ic.fn_moe_dn_reduce_fast, 2304 / 4, (unsigned)Mb, 1, 128, 1, 1, 0, ic.stream, adn, NULL);
+    // Grouped Batched Prefill path (Ampere BF16 HMMA TensorCore 16-token tiles!)
     void* abk[] = { &didx, &deoff, &dsl, &dte, &dtb, &dtc, &dnt, &Mb };
     cuLaunchKernel(ic.fn_moe_bucket_m, 1, 1, 1, 256, 1, 1, 0, ic.stream, abk, NULL);
-    int max_tiles = Mb * 8;
+    int max_tiles = (m8 < 128 + (m8 >> 4)) ? m8 : (128 + (m8 >> 4));
     void* agub[] = { &dexps, &dsl, &dte, &dtb, &dtc, &dnt, &dx, &dxq, &dact };
-    cuLaunchKernel(ic.fn_moe_gu_situ_batched, 1152 / 4, (unsigned)max_tiles, 1, 128, 1, 1, 0, ic.stream, agub, NULL);
-    cuLaunchKernel(ic.fn_quantize_q8_1, (unsigned)((m8 * 36 + 7) / 8), 1, 1, 256, 1, 1, 0, ic.stream, aqa, NULL);
-    void* adnb[] = { &dexps, &dsl, &dte, &dtb, &dtc, &dnt, &dwt, &dact, &dactq, &dout2 };
-    cuLaunchKernel(ic.fn_moe_dn_batched, 2304 / 8, (unsigned)max_tiles, 1, 128, 1, 1, 0, ic.stream, adnb, NULL);
+    cuLaunchKernel(ic.fn_moe_gu_situ_batched, 1152 / 32, (unsigned)max_tiles, 1, 128, 1, 1, 0, ic.stream, agub, NULL);
+    void* adnb[] = { &dexps, &dsl, &dte, &dtb, &dtc, &dnt, &dwt, &dact, &nul, &dout2 };
+    cuLaunchKernel(ic.fn_moe_dn_batched, 2304 / 64, (unsigned)max_tiles, 1, 128, 1, 1, 0, ic.stream, adnb, NULL);
     cuStreamSynchronize(ic.stream);
     float* yg_ex = (float*)malloc((size_t)Mb * D * 4);
     cuMemcpyDtoH(yg_ex, dout0, (size_t)Mb * D * 4);
@@ -982,8 +991,8 @@ static int ink_gpu_selfcheck(void) {
     float c1 = ink_cosine_sim(yc, yg_dec, (size_t)Mb * D);
     float c2 = ink_cosine_sim(yc, yg_bat, (size_t)Mb * D);
     float c12 = ink_cosine_sim(yg_dec, yg_bat, (size_t)Mb * D);
-    int ok = (c0 > 0.99999f && c1 > 0.998f && c2 > 0.998f && c12 > 0.99999f);
-    fprintf(stderr, "  [13/15] ink_moe paired2 S6_K (M=%d): exact=%.6f dp4a_dec=%.6f dp4a_bat=%.6f dec==bat=%.6f %s\n", Mb, c0, c1, c2, c12, ok ? "PASS" : "FAIL");
+    int ok = (c0 > 0.99999f && c1 > 0.998f && c2 > 0.9995f && c12 > 0.998f);
+    fprintf(stderr, "  [13/15] ink_moe paired2 S6_K (M=%d): exact=%.6f dp4a_dec=%.6f tc_hmma_bat=%.6f dec~bat=%.6f %s\n", Mb, c0, c1, c2, c12, ok ? "PASS" : "FAIL");
     if (!ok) fails++;
     free(yg_ex); cuMemFree(dout0);
     free(h_sk); free(xb); free(yc); free(yg_dec); free(yg_bat);
@@ -1146,6 +1155,7 @@ typedef struct {
   InkLayerPtrs  layers[INK_N_PHYS];
   const InkDevTensor *t_emb, *t_enw, *t_fn, *t_lm;
   CUdeviceptr   d_exp_tab[INK_N_PHYS];
+  uint8_t       exp_fast_ok[INK_N_PHYS];
   void**        host_exp_ptrs;
   int           n_host_exp_alloc;
   uint64_t      vram_exp_bytes;
@@ -1371,6 +1381,13 @@ static int ink_rt_load(InkGpuRuntime* rt, const char* path, int ctx_cap, char* e
   for (int l = 0; l < n_phys; l++) {
     rt->d_exp_tab[l] = ink_dalloc((size_t)n_exp * sizeof(InkExpDevHost));
     cuMemcpyHtoD(rt->d_exp_tab[l], host_tab + (size_t)l * n_exp, (size_t)n_exp * sizeof(InkExpDevHost));
+    uint8_t c0 = host_tab[(size_t)l * n_exp].dn_code;
+    int ok_fast = (c0 == INK_F_SF4 || c0 == INK_F_MX8 || (c0 >= INK_F_S2 && c0 <= INK_F_S8));
+    for (int e = 0; ok_fast && e < n_exp; e++) {
+      const InkExpDevHost* eh = &host_tab[(size_t)l * n_exp + e];
+      if (eh->dn_code != c0 || !(eh->gu_code == INK_F_SF4 || eh->gu_code == INK_F_MX8 || (eh->gu_code >= INK_F_S2 && eh->gu_code <= INK_F_S8))) ok_fast = 0;
+    }
+    rt->exp_fast_ok[l] = (uint8_t)ok_fast;
   }
   free(host_tab);
 
@@ -1483,8 +1500,9 @@ static inline void ink_launch_lin_fast(
     }
   }
   CUdeviceptr xq_use = ink_fmt_uses_q8(fmt) ? xq : 0;
+  int use_fast = (fmt == INK_F_BF16 || ((fmt == INK_F_Q8ROW || fmt == INK_F_S5 || fmt == INK_F_S6) && xq_use));
   void* args[] = { (void*)&w->ptr, &fmt, &N, &N, &K, &x, &xq_use, &y, &M, &swp, &hist, &res_dst };
-  cuLaunchKernel(rt->ic.fn_linear_q8_m, (unsigned)((N + 3) / 4), (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, args, NULL);
+  cuLaunchKernel(use_fast ? rt->ic.fn_linear_fast_m : rt->ic.fn_linear_q8_m, (unsigned)((N + 3) / 4), (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, args, NULL);
 }
 
 // Emit all 48 visits + unembed + argmax into rt->ic.stream (works BOTH inside CUDA Graph capture & eager!)
@@ -1538,8 +1556,9 @@ static int ink_rt_emit_forward(InkGpuRuntime* rt, int M, int pos0, int use_dpos)
       }
       p6.total_rows = off;
       int fmt = L->wq->fmt;
+      int use_fast = (fmt == INK_F_BF16 || ((fmt == INK_F_Q8ROW || fmt == INK_F_S5 || fmt == INK_F_S6) && xq_dst));
       void* af6[] = { &p6, &fmt, &D, &rt->d_x_norm, &xq_dst, &M };
-      cuLaunchKernel(rt->ic.fn_qkvrg_s_fused, (unsigned)((off + 3) / 4), (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, af6, NULL);
+      cuLaunchKernel(use_fast ? rt->ic.fn_qkvrg_s_fast : rt->ic.fn_qkvrg_s_fused, (unsigned)((off + 3) / 4), (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, af6, NULL);
     } else {
       ink_launch_lin_fast(rt, L->wq, rt->d_x_norm, xq_dst, rt->d_q, M, 0, 0, 0);
       ink_launch_lin_fast(rt, L->wk, rt->d_x_norm, xq_dst, rt->d_k, M, 0, 0, 0);
@@ -1558,7 +1577,7 @@ static int ink_rt_emit_forward(InkGpuRuntime* rt, int M, int pos0, int use_dpos)
       void* apq[] = { &rt->d_q, &qsc_p, &qsc_n, &rt->d_k, &rt->d_v, (void*)&L->swk->ptr, (void*)&L->swv->ptr,
         &nul, &nul, &rt->conv_k[v], &rt->conv_v[v], &rt->d_r, &rsc_p, &rsc_n,
         &rt->kv_k[v], &rt->kv_v[v], &kv_cap, &is_swa, &pos0, &M, &dpos_ptr, &rp_in, &rt_in };
-      cuLaunchKernel(rt->ic.fn_post_qkv_fused, 64, 1, 1, 128, 1, 1, 0, rt->ic.stream, apq, NULL);
+      cuLaunchKernel(rt->ic.fn_post_qkv_fused, 112, 1, 1, 128, 1, 1, 0, rt->ic.stream, apq, NULL);
       int wo_q8_red = (M < 16 && L->wo && ink_fmt_uses_q8(L->wo->fmt));
       if (M >= 16) {
         void* art[] = { &rt->d_r, (void*)&L->relp->ptr, &rt->d_rel_tbl, &M };
@@ -1567,12 +1586,12 @@ static int ink_rt_emit_forward(InkGpuRuntime* rt, int M, int pos0, int use_dpos)
           &kv_cap, &is_swa, &pos0, &rt->d_attn_out, &M };
         cuLaunchKernel(rt->ic.fn_flash_gqa_prefill, 24, (unsigned)((M + 15) / 16), 1, 128, 1, 1, 0, rt->ic.stream, afp, NULL);
       } else {
-        int nsp = is_swa ? 10 : 12;
+        int nsp = 10;
         CUdeviceptr aq_red = wo_q8_red ? rt->d_x_q8 : 0;
         void* ask[] = { &rt->d_q, &rt->d_rel_tbl, &rt->d_sinks, &rt->kv_k[v], &rt->kv_v[v],
           &kv_cap, &is_swa, &pos0, &dpos_ptr, &rt->d_part_o, &rt->d_part_m, &rt->d_part_l, &nsp, &M };
         void* are[] = { &rt->d_part_o, &rt->d_part_m, &rt->d_part_l, &rt->d_gate, &rt->d_attn_out, &aq_red, &nsp, &M };
-        cuLaunchKernel(rt->ic.fn_flash_gqa_splitk, (unsigned)(8 * nsp), (unsigned)M, 1, 64, 1, 1, 0, rt->ic.stream, ask, NULL);
+        cuLaunchKernel(rt->ic.fn_flash_gqa_splitk, (unsigned)(8 * nsp), (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, ask, NULL);
         cuLaunchKernel(rt->ic.fn_flash_gqa_reduce, 24, (unsigned)M, 1, 32, 1, 1, 0, rt->ic.stream, are, NULL);
       }
     }
@@ -1605,7 +1624,7 @@ static int ink_rt_emit_forward(InkGpuRuntime* rt, int M, int pos0, int use_dpos)
       if (M <= 8) {
         void* arp[] = { &rt->d_x_norm, (void*)&L->rw->ptr, (void*)&L->rb->ptr, &rt->d_route_scores, &M, &D };
         void* ars[] = { &rt->d_route_scores, &rt->d_top_idx, &rt->d_top_w, &rsc_f, &M };
-        cuLaunchKernel(rt->ic.fn_moe_route_part, 128, (unsigned)M, 1, 32, 1, 1, 0, rt->ic.stream, arp, NULL);
+        cuLaunchKernel(rt->ic.fn_moe_route_part, 64, (unsigned)M, 1, 64, 1, 1, 0, rt->ic.stream, arp, NULL);
         cuLaunchKernel(rt->ic.fn_moe_route_select, (unsigned)M, 1, 1, 32, 1, 1, 0, rt->ic.stream, ars, NULL);
       } else {
         void* ar[] = { &rt->d_x_norm, (void*)&L->rw->ptr, (void*)&L->rb->ptr, &rt->d_top_idx, &rt->d_top_w, &rsc_f, &M, &D };
@@ -1615,29 +1634,29 @@ static int ink_rt_emit_forward(InkGpuRuntime* rt, int M, int pos0, int use_dpos)
       if (M >= 16) {
         void* abk[] = { &rt->d_top_idx, &rt->d_exp_off, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &M };
         cuLaunchKernel(rt->ic.fn_moe_bucket_m, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, abk, NULL);
-        int max_tiles = (m8 < 128 + (m8 >> 3)) ? m8 : (128 + (m8 >> 3));
+        int max_tiles = (m8 < 128 + (m8 >> 4)) ? m8 : (128 + (m8 >> 4));
         void* agub[] = { &rt->d_exp_tab[ip], &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &rt->d_x_norm, &rt->d_x_q8, &rt->d_moe_act };
-        cuLaunchKernel(rt->ic.fn_moe_gu_situ_batched, 1152 / 4, (unsigned)max_tiles, 1, 128, 1, 1, 0, rt->ic.stream, agub, NULL);
-        void* aqa[] = { &rt->d_moe_act, &rt->d_moe_act_q8, &m8, &inter_a };
-        cuLaunchKernel(rt->ic.fn_quantize_q8_1, (unsigned)((m8 * 36 + 7) / 8), 1, 1, 256, 1, 1, 0, rt->ic.stream, aqa, NULL);
+        cuLaunchKernel(rt->ic.fn_moe_gu_situ_batched, 1152 / 32, (unsigned)max_tiles, 1, 128, 1, 1, 0, rt->ic.stream, agub, NULL);
         cuMemsetD8Async(rt->d_moe_out, 0, (size_t)M * D * 4, rt->ic.stream);
-        void* adnb[] = { &rt->d_exp_tab[ip], &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &rt->d_top_w, &rt->d_moe_act, &rt->d_moe_act_q8, &rt->d_moe_out };
-        cuLaunchKernel(rt->ic.fn_moe_dn_batched, 2304 / 8, (unsigned)max_tiles, 1, 128, 1, 1, 0, rt->ic.stream, adnb, NULL);
+        void* adnb[] = { &rt->d_exp_tab[ip], &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &rt->d_top_w, &rt->d_moe_act, &nul, &rt->d_moe_out };
+        cuLaunchKernel(rt->ic.fn_moe_dn_batched, 2304 / 64, (unsigned)max_tiles, 1, 128, 1, 1, 0, rt->ic.stream, adnb, NULL);
         if (L->pmc) {
           int add1 = 1;
           void* asc2[] = { &rt->d_moe_out, (void*)&L->pmc->ptr, &rt->conv_m[v], &rt->d_x, &M, &D, &add1 };
           cuLaunchKernel(rt->ic.fn_sconv4_seq, (unsigned)((D + 255) / 256), 1, 1, 256, 1, 1, 0, rt->ic.stream, asc2, NULL);
         }
       } else {
+        CUfunction fn_gu = rt->exp_fast_ok[ip] ? rt->ic.fn_moe_gu_situ_fast : rt->ic.fn_moe_gu_situ;
+        CUfunction fn_dn = rt->exp_fast_ok[ip] ? rt->ic.fn_moe_dn_reduce_fast : rt->ic.fn_moe_dn_reduce;
         void* agu[] = { &rt->d_exp_tab[ip], &rt->d_top_idx, &rt->d_x_norm, &rt->d_x_q8, &rt->d_moe_act, &M };
-        cuLaunchKernel(rt->ic.fn_moe_gu_situ, 1152 / 4, (unsigned)m8, 1, 128, 1, 1, 0, rt->ic.stream, agu, NULL);
+        cuLaunchKernel(fn_gu, 1152 / 8, (unsigned)m8, 1, 128, 1, 1, 0, rt->ic.stream, agu, NULL);
         void* aqa[] = { &rt->d_moe_act, &rt->d_moe_act_q8, &m8, &inter_a };
         cuLaunchKernel(rt->ic.fn_quantize_q8_1, (unsigned)((m8 * 36 + 7) / 8), 1, 1, 256, 1, 1, 0, rt->ic.stream, aqa, NULL);
         CUdeviceptr pmc_p = (M == 1 && L->pmc) ? L->pmc->ptr : 0;
         CUdeviceptr cm_p  = (M == 1 && L->pmc) ? rt->conv_m[v] : 0;
         CUdeviceptr rx_p  = (M == 1 && L->pmc) ? rt->d_x : 0;
         void* adn[] = { &rt->d_exp_tab[ip], &rt->d_top_idx, &rt->d_top_w, &rt->d_moe_act, &rt->d_moe_act_q8, &rt->d_moe_out, &M, &pmc_p, &cm_p, &rx_p };
-        cuLaunchKernel(rt->ic.fn_moe_dn_reduce, 2304 / 4, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, adn, NULL);
+        cuLaunchKernel(fn_dn, 2304 / 4, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, adn, NULL);
         if (M > 1 && L->pmc) {
           int add1 = 1;
           void* asc2[] = { &rt->d_moe_out, (void*)&L->pmc->ptr, &rt->conv_m[v], &rt->d_x, &M, &D, &add1 };
@@ -1674,9 +1693,14 @@ static int ink_rt_emit_forward(InkGpuRuntime* rt, int M, int pos0, int use_dpos)
     cuLaunchKernel(rt->ic.fn_argmax_merge, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, amg, NULL);
   } else if (M == 1 && rt->t_lm) {
     // Fused Unembed + Softcap(30) Partial Argmax + Merge (zero d_logits global write/read!)
-    int nparts = 256, roff = 0, ntot = (int)rt->t_lm->rows, lfmt = rt->t_lm->fmt;
-    void* au[] = { (void*)&rt->t_lm->ptr, &lfmt, &ntot, &V, &D, &rt->d_x_norm, &lmq_dst, &cap, &rt->d_part_v, &rt->d_part_i, &roff };
-    cuLaunchKernel(rt->ic.fn_unembed_argmax_part, (unsigned)nparts, 1, 1, 128, 1, 1, 0, rt->ic.stream, au, NULL);
+    int nparts = 246, roff = 0, ntot = (int)rt->t_lm->rows, lfmt = rt->t_lm->fmt;
+    if (lfmt >= INK_F_S2 && lfmt <= INK_F_S8 && lmq_dst) {
+      void* au[] = { (void*)&rt->t_lm->ptr, &lfmt, &V, &D, &lmq_dst, &cap, &rt->d_part_v, &rt->d_part_i, &roff };
+      cuLaunchKernel(rt->ic.fn_unembed_argmax_sk, (unsigned)nparts, 1, 1, 128, 1, 1, 0, rt->ic.stream, au, NULL);
+    } else {
+      void* au[] = { (void*)&rt->t_lm->ptr, &lfmt, &ntot, &V, &D, &rt->d_x_norm, &lmq_dst, &cap, &rt->d_part_v, &rt->d_part_i, &roff };
+      cuLaunchKernel(rt->ic.fn_unembed_argmax_part, (unsigned)nparts, 1, 1, 128, 1, 1, 0, rt->ic.stream, au, NULL);
+    }
     void* amg[] = { &rt->d_part_v, &rt->d_part_i, &nparts, &rt->d_argmax_id, &rt->d_argmax_val };
     cuLaunchKernel(rt->ic.fn_argmax_merge, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, amg, NULL);
   } else if (rt->t_lm) {
@@ -1744,7 +1768,7 @@ static void ink_json_escape_print(FILE* f, const char* s) {
 }
 
 // Entry point called from `engine_gpu`'s `main()` whenever `--inkling` or a `.strata` model is passed!
-static int llb_inkling_main(int argc, char** argv) {
+static inline int llb_inkling_main(int argc, char** argv) {
   const char* model_path = NULL;
   int do_selfcheck = 0, do_info = 0, do_bench = 0, ctx_cap = 8192, steps = 64;
   for (int i = 1; i < argc; i++) {
