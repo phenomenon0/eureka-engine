@@ -1318,7 +1318,7 @@ fn serve_mock_creative(stream: &mut TcpStream, req: &HttpRequest) {
                     ("height", JsonValue::from(64u64)),
                     ("min_depth", JsonValue::Number(1.45)),
                     ("max_depth", JsonValue::Number(1.62)),
-                    ("metric", JsonValue::from(is_pro)),
+                    ("is_metric", JsonValue::from(is_pro)),
                     ("focal_px", JsonValue::Number(focal)),
                     ("fov_deg", JsonValue::Number(53.1)),
                     ("has_confidence", JsonValue::from(true)),
@@ -1436,7 +1436,7 @@ mod vision_route_tests {
         let (st_dp, j_dp) = call_mock("POST", "/v1/vision/depth", r#"{"model":"depth_pro","focal_px":800.0}"#);
         assert_eq!(st_dp, 200);
         assert_eq!(j_dp.get_str("arch"), Some("Depth-Pro"));
-        assert_eq!(j_dp.get_bool("metric"), Some(true));
+        assert_eq!(j_dp.get_bool("is_metric"), Some(true));
         assert_eq!(j_dp.get("focal_px").and_then(|v| v.as_f64()), Some(800.0));
     }
 }

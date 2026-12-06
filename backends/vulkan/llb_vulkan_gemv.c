@@ -1899,7 +1899,19 @@ int llb_inkling_vulkan_main(int argc, char **argv) {
       return 0;
     } else if (!strcmp(a, "--backend") && i + 1 < argc) {
       const char *be = argv[++i];
-      if (!strcmp(be, "cpu")) return llb_inkling_cpu_main(argc, argv);
+      if (!strcmp(be, "cpu")) {
+        char **cargv = (char **)malloc((size_t)(argc + 1) * sizeof(char *));
+        if (!cargv) return 1;
+        int cargc = 0;
+        for (int j = 0; j < argc; j++) {
+          if (j > 0 && !strcmp(argv[j], "--backend") && j + 1 < argc) { j++; continue; }
+          cargv[cargc++] = argv[j];
+        }
+        cargv[cargc] = NULL;
+        int crc = llb_inkling_cpu_main(cargc, cargv);
+        free(cargv);
+        return crc;
+      }
     } else if (!strcmp(a, "--selfcheck")) {
       do_selfcheck = 1;
     } else if (!strcmp(a, "--bench")) {

@@ -98,6 +98,20 @@ static void print_usage(FILE *fp) {
     EUQ_CLI_VERSION);
 }
 
+static int euq_copy_cstr_bounded(char *dst, size_t dst_cap, const char *src, size_t src_cap) {
+  if (!dst || dst_cap == 0u) return 0;
+  if (!src || src_cap == 0u) {
+    dst[0] = '\0';
+    return 1;
+  }
+  const void *nul = memchr(src, '\0', src_cap);
+  size_t n = nul ? (size_t)((const char *)nul - src) : src_cap;
+  if (n >= dst_cap) n = dst_cap - 1u;
+  if (n > 0u) memcpy(dst, src, n);
+  dst[n] = '\0';
+  return nul != NULL;
+}
+
 static void emit_error(int json_out, const char *cmd, const char *path, const char *msg) {
   if (json_out) {
     fputs("{\"ok\":false,\"command\":", stdout);
@@ -169,6 +183,16 @@ static int cmd_inspect(int argc, char **argv) {
   }
 
   const euq_header_t *h = &f.hdr;
+  char arch_safe[sizeof(h->arch) + 1u];
+  char prof_safe[sizeof(h->profile) + 1u];
+  int arch_ok = euq_copy_cstr_bounded(arch_safe, sizeof arch_safe, h->arch, sizeof h->arch);
+  int prof_ok = euq_copy_cstr_bounded(prof_safe, sizeof prof_safe, h->profile, sizeof h->profile);
+  if ((!arch_ok || !prof_ok) && !allow_degraded) {
+    euq_close(&f);
+    emit_error(json_out, "inspect", path, "eukc header arch/profile string is not NUL-terminated");
+    return 1;
+  }
+
   const euq_cartridge_quality_t *q = &h->quality;
   double ratio = (q->compression_ratio > 0.0f)
       ? (double)q->compression_ratio
@@ -187,9 +211,9 @@ static int cmd_inspect(int argc, char **argv) {
             h->header_bytes, h->header_crc32c, h->toc_crc32c);
     json_str(stdout, euq_domain_name(h->domain));
     fputs(",\"arch\":", stdout);
-    json_str(stdout, h->arch);
+    json_str(stdout, arch_safe);
     fputs(",\"profile\":", stdout);
-    json_str(stdout, h->profile);
+    json_str(stdout, prof_safe);
     fprintf(stdout,
             ",\"abi_mask\":%u,\"flags\":%u,\"n_tensors\":%u,"
             "\"n_bridge_tensors\":%u,\"n_hadamard_tensors\":%u,\"n_swizzled_tensors\":%u,"
@@ -244,7 +268,7 @@ static int cmd_inspect(int argc, char **argv) {
   } else {
     printf("EUKC v%u.%u Cartridge: %s\n", (unsigned)h->version_major, (unsigned)h->version_minor, path);
     printf("  Domain / Arch   : %s / %s (profile=%s)\n",
-           euq_domain_name(h->domain), h->arch[0] ? h->arch : "-", h->profile[0] ? h->profile : "-");
+           euq_domain_name(h->domain), arch_safe[0] ? arch_safe : "-", prof_safe[0] ? prof_safe : "-");
     printf("  Integrity       : header_crc32c=0x%08x toc_crc32c=0x%08x (16 KiB arena @ %llu)\n",
            h->header_crc32c, h->toc_crc32c, (unsigned long long)h->arena_offset);
     printf("  Size / Ratio    : %.2f MiB (source %.2f MiB, %.2fx compression, %.2f avg bpw)\n",
@@ -316,6 +340,12 @@ static int cmd_verify(int argc, char **argv) {
   char err[256] = {0};
   if (euq_open(&f, path, open_flags, err, sizeof err) != 0) {
     emit_error(json_out, "verify", path, err);
+    return 1;
+  }
+  if (!memchr(f.hdr.arch, '\0', sizeof f.hdr.arch) ||
+      !memchr(f.hdr.profile, '\0', sizeof f.hdr.profile)) {
+    euq_close(&f);
+    emit_error(json_out, "verify", path, "eukc header arch/profile string is not NUL-terminated");
     return 1;
   }
 

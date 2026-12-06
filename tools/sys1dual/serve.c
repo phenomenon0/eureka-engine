@@ -1610,8 +1610,8 @@ typedef struct {
     char id[48];
     time_t created;
     int nchunks, stopped, ncalls, n_eog, sig_sent, ink_state;
-    int gemma4_ch, gemma4_hdr_n;
-    char gemma4_hdr[32];
+    int gemma4_ch, gemma4_hdr_n, gemma4_tag_n;
+    char gemma4_hdr[32], gemma4_tag[16];
     double t_eog;
     sb text, hold, content, reasoning, calls;
     LlbTcParser *tp;
@@ -1864,22 +1864,84 @@ static void gen_free(Gen *g) {
     if (g->tp) llb_tcp_free(g->tp);
 }
 
-// Gemma-4 channel parser: splits `<|channel>thought\n...<channel|>` cleanly into reasoning_content vs content.
+static size_t gemma4_tail_prefix_len(const char *p, size_t plen, const char *tag, size_t tlen) {
+    size_t maxk = (tlen - 1u < plen) ? (tlen - 1u) : plen;
+    for (size_t k = maxk; k > 0u; k--) {
+        if (!memcmp(p + plen - k, tag, k)) return k;
+    }
+    return 0u;
+}
+
+static void gemma4_emit_reasoning(Gen *g, const char *p, size_t n) {
+    if (!p || !n) return;
+    sb_addn(&g->reasoning, p, n);
+    if (g->r->stream && !g->c->cancelled) {
+        char *seg = strndup(p, n);
+        if (seg) {
+            stream_reasoning_piece(g, seg);
+            free(seg);
+        }
+    }
+}
+
+static void gemma4_flush_tag(Slot *s, Gen *g) {
+    if (g->gemma4_tag_n <= 0) return;
+    g->gemma4_tag[g->gemma4_tag_n] = 0;
+    if (g->gemma4_ch == 2) gemma4_emit_reasoning(g, g->gemma4_tag, (size_t)g->gemma4_tag_n);
+    else feed_with_stops(s, g, g->gemma4_tag);
+    g->gemma4_tag_n = 0;
+    g->gemma4_tag[0] = 0;
+}
+
+static void gemma4_flush(Slot *s, Gen *g) {
+    gemma4_flush_tag(s, g);
+    if (g->gemma4_ch == 1 && g->gemma4_hdr_n > 0) {
+        g->gemma4_hdr[g->gemma4_hdr_n] = 0;
+        feed_with_stops(s, g, g->gemma4_hdr);
+        g->gemma4_hdr_n = 0;
+        g->gemma4_hdr[0] = 0;
+        g->gemma4_ch = 0;
+    }
+}
+
+// Gemma-4 streaming-safe channel parser: splits `<|channel>thought\n...<channel|>` across arbitrary token boundaries.
 static void gemma4_feed_token(Slot *s, Gen *g, int id, const char *piece) {
     if (id == 100) { // <|channel>
+        gemma4_flush_tag(s, g);
         g->gemma4_ch = 1;
         g->gemma4_hdr_n = 0;
         g->gemma4_hdr[0] = 0;
         return;
     }
     if (id == 101) { // <channel|>
+        gemma4_flush_tag(s, g);
         g->gemma4_ch = 0;
         g->gemma4_hdr_n = 0;
         g->gemma4_hdr[0] = 0;
         return;
     }
     if (id == 105) return; // <|turn>
-    const char *p = piece ? piece : "";
+    const char *in = piece ? piece : "";
+    size_t in_len = strlen(in);
+    if (in_len == 0u && g->gemma4_tag_n == 0) return;
+
+    char *work = NULL;
+    const char *p = in;
+    if (g->gemma4_tag_n > 0) {
+        size_t tlen = (size_t)g->gemma4_tag_n;
+        work = malloc(tlen + in_len + 1u);
+        if (!work) {
+            gemma4_flush_tag(s, g);
+        } else {
+            memcpy(work, g->gemma4_tag, tlen);
+            if (in_len > 0u) memcpy(work + tlen, in, in_len);
+            work[tlen + in_len] = 0;
+            g->gemma4_tag_n = 0;
+            g->gemma4_tag[0] = 0;
+            p = work;
+        }
+    }
+
     while (*p && !g->stopped) {
         if (g->gemma4_ch == 0) {
             const char *m = strstr(p, "<|channel>");
@@ -1893,67 +1955,91 @@ static void gemma4_feed_token(Slot *s, Gen *g, int id, const char *piece) {
                 g->gemma4_hdr[0] = 0;
                 p = m + 10;
             } else {
-                feed_with_stops(s, g, p);
+                size_t plen = strlen(p);
+                size_t keep = gemma4_tail_prefix_len(p, plen, "<|channel>", 10u);
+                if (plen > keep) {
+                    char *seg = strndup(p, plen - keep);
+                    if (seg) { feed_with_stops(s, g, seg); free(seg); }
+                }
+                if (keep > 0u && keep < sizeof g->gemma4_tag) {
+                    memcpy(g->gemma4_tag, p + (plen - keep), keep);
+                    g->gemma4_tag_n = (int)keep;
+                    g->gemma4_tag[keep] = 0;
+                }
                 break;
             }
         } else if (g->gemma4_ch == 1) {
             const char *nl = strchr(p, '\n');
-            const char *ec = strstr(p, "<channel|>");
-            if (ec && (!nl || ec < nl)) {
-                g->gemma4_ch = 0;
-                g->gemma4_hdr_n = 0;
-                g->gemma4_hdr[0] = 0;
-                p = ec + 10;
-            } else if (nl) {
+            if (nl) {
                 size_t seg_n = (size_t)(nl - p);
                 size_t avail = (sizeof g->gemma4_hdr - 1u) - (size_t)g->gemma4_hdr_n;
                 if (seg_n > avail) seg_n = avail;
-                if (seg_n > 0) {
+                if (seg_n > 0u) {
                     memcpy(g->gemma4_hdr + g->gemma4_hdr_n, p, seg_n);
                     g->gemma4_hdr_n += (int)seg_n;
                     g->gemma4_hdr[g->gemma4_hdr_n] = 0;
                 }
-                g->gemma4_ch = !strcmp(g->gemma4_hdr, "thought") ? 2 : 0;
-                g->gemma4_hdr_n = 0;
-                g->gemma4_hdr[0] = 0;
-                p = nl + 1;
+                const char *ec = strstr(g->gemma4_hdr, "<channel|>");
+                if (ec) {
+                    const char *after_ec = ec + 10;
+                    g->gemma4_ch = 0;
+                    if (*after_ec) feed_with_stops(s, g, after_ec);
+                    g->gemma4_hdr_n = 0;
+                    g->gemma4_hdr[0] = 0;
+                    p = nl; // keep '\n' as normal content after abrupt <channel|>
+                } else {
+                    g->gemma4_ch = !strcmp(g->gemma4_hdr, "thought") ? 2 : 0;
+                    g->gemma4_hdr_n = 0;
+                    g->gemma4_hdr[0] = 0;
+                    p = nl + 1;
+                }
             } else {
                 size_t plen = strlen(p);
                 size_t avail = (sizeof g->gemma4_hdr - 1u) - (size_t)g->gemma4_hdr_n;
                 if (plen > avail) {
-                    // Malformed channel tag: flush as normal text
                     if (g->gemma4_hdr_n > 0) feed_with_stops(s, g, g->gemma4_hdr);
                     g->gemma4_ch = 0;
                     g->gemma4_hdr_n = 0;
                     g->gemma4_hdr[0] = 0;
-                    feed_with_stops(s, g, p);
-                } else {
-                    memcpy(g->gemma4_hdr + g->gemma4_hdr_n, p, plen);
-                    g->gemma4_hdr_n += (int)plen;
-                    g->gemma4_hdr[g->gemma4_hdr_n] = 0;
+                    // Re-process p in content state so any embedded <|channel> is still parsed
+                    continue;
+                }
+                memcpy(g->gemma4_hdr + g->gemma4_hdr_n, p, plen);
+                g->gemma4_hdr_n += (int)plen;
+                g->gemma4_hdr[g->gemma4_hdr_n] = 0;
+                const char *ec = strstr(g->gemma4_hdr, "<channel|>");
+                if (ec) {
+                    char tail[32];
+                    snprintf(tail, sizeof tail, "%s", ec + 10);
+                    g->gemma4_ch = 0;
+                    g->gemma4_hdr_n = 0;
+                    g->gemma4_hdr[0] = 0;
+                    if (tail[0]) {
+                        gemma4_feed_token(s, g, -1, tail);
+                    }
                 }
                 break;
             }
         } else {
             const char *ec = strstr(p, "<channel|>");
             if (ec) {
-                if (ec > p) {
-                    char *seg = strndup(p, (size_t)(ec - p));
-                    if (seg) {
-                        sb_add(&g->reasoning, seg);
-                        if (g->r->stream && !g->c->cancelled) stream_reasoning_piece(g, seg);
-                        free(seg);
-                    }
-                }
+                if (ec > p) gemma4_emit_reasoning(g, p, (size_t)(ec - p));
                 g->gemma4_ch = 0;
                 p = ec + 10;
             } else {
-                sb_add(&g->reasoning, p);
-                if (g->r->stream && !g->c->cancelled) stream_reasoning_piece(g, p);
+                size_t plen = strlen(p);
+                size_t keep = gemma4_tail_prefix_len(p, plen, "<channel|>", 10u);
+                if (plen > keep) gemma4_emit_reasoning(g, p, plen - keep);
+                if (keep > 0u && keep < sizeof g->gemma4_tag) {
+                    memcpy(g->gemma4_tag, p + (plen - keep), keep);
+                    g->gemma4_tag_n = (int)keep;
+                    g->gemma4_tag[keep] = 0;
+                }
                 break;
             }
         }
     }
+    free(work);
 }
 
 static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *r) {
@@ -1998,6 +2084,7 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
                            : gemma4_mode  ? (id == 106 || id == 1)
                                           : (id == ST_EOG_A || id == ST_EOG_B);
                 if (is_eog) {
+                    if (gemma4_mode && r->chat) gemma4_flush(s, &g);
                     g.stopped = 1, g.t_eog = now(), g.n_eog = r->st.on ? c->gen_n : c->gen_n - 1;
 #if defined(__linux__)
                     if (s->has_sigusr1 && s->pid > 0 && !g.sig_sent) kill(s->pid, SIGUSR1), g.sig_sent = 1;
@@ -2045,6 +2132,7 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
             return;
         }
     }
+    if (gemma4_mode && r->chat && !g.stopped) gemma4_flush(s, &g);
     if (r->st.on) {
         st_finish(&g, fin, t0, t1, g.stopped ? g.t_eog : t2);
         gen_free(&g), json_free(fin);
@@ -3111,15 +3199,32 @@ static int wait_in(int fd, int ms, int idle, int fresh) {
     }
 }
 
-static int header_val(char *head, const char *name, char *out, size_t cap) {
+static int count_header(const char *head, const char *name) {
+    size_t n = strlen(name);
+    int count = 0;
+    for (const char *l = strstr(head, "\r\n"); l; l = strstr(l + 2, "\r\n")) {
+        if (!strncasecmp(l + 2, name, n) && l[2 + n] == ':') count++;
+    }
+    return count;
+}
+
+static int header_val_checked(char *head, const char *name, char *out, size_t cap, int *truncated) {
     char *v = find_header(head, name);
     size_t n = 0;
+    if (truncated) *truncated = 0;
     if (v) while (v[n] && v[n] != '\r' && v[n] != '\n') n++;
     while (n && (v[n - 1] == ' ' || v[n - 1] == '\t')) n--;
-    if (n >= cap) n = cap - 1;
+    if (n >= cap) {
+        if (truncated) *truncated = 1;
+        n = cap - 1;
+    }
     if (n) memcpy(out, v, n);
     out[n] = 0;
     return v != NULL;
+}
+
+static int header_val(char *head, const char *name, char *out, size_t cap) {
+    return header_val_checked(head, name, out, cap, NULL);
 }
 
 static int origin_ok(const char *o) {
@@ -3198,11 +3303,16 @@ static void *conn_main(void *arg) {
         if (clr == 1) { err_reply(c, 400, "invalid_request_error", "invalid Content-Length (duplicate, non-numeric, or trailing garbage)"); goto done; }
         if (clr == 2) { err_reply(c, 413, "invalid_request_error", "body too large"); goto done; }
         if (!cors || strcmp(cors, "none")) {
-            if (header_val(buf, "Origin", v, sizeof v)) {
-                if (!origin_ok(v)) forbid = 1;
+            int n_orig = count_header(buf, "Origin");
+            if (n_orig > 1) {
+                forbid = 1;
+            } else if (n_orig == 1) {
+                int orig_trunc = 0;
+                header_val_checked(buf, "Origin", v, sizeof v, &orig_trunc);
+                if (orig_trunc || !origin_ok(v)) forbid = 1;
                 else if (!cors || !strcmp(cors, "*")) snprintf(c->cors, sizeof c->cors, "Access-Control-Allow-Origin: *\r\n");
                 else snprintf(c->cors, sizeof c->cors, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", v);
-            } else {
+            } else if (!cors || !strcmp(cors, "*")) {
                 snprintf(c->cors, sizeof c->cors, "Access-Control-Allow-Origin: *\r\n");
             }
             header_val(buf, "Access-Control-Request-Headers", c->acrh, sizeof c->acrh);
@@ -3471,9 +3581,11 @@ int main(int argc, char **argv) {
     if (!qwen4_mode && !inkling_mode && gg_is_qwen4exp(getenv("LLB_GGUF"))) qwen4_mode = 1;
     if (!gemma4_mode && !qwen4_mode && !inkling_mode && gg_is_gemma4(getenv("LLB_GGUF"))) gemma4_mode = 1;
 
-    if (strstr(engine, "vulkan")) backend_kind = "vulkan";
-    else if (strstr(engine, "metal") || strstr(engine, "sys1mac")) backend_kind = "metal";
-    else if (strstr(engine, "gpu") || strstr(engine, "cuda") || strstr(engine, "llb-engine")) backend_kind = "cuda";
+    const char *ebase = strrchr(engine, '/');
+    ebase = ebase ? ebase + 1 : engine;
+    if (strstr(ebase, "vulkan")) backend_kind = "vulkan";
+    else if (strstr(ebase, "metal") || strstr(ebase, "sys1mac")) backend_kind = "metal";
+    else if (strstr(ebase, "gpu") || strstr(ebase, "cuda") || strstr(ebase, "llb-engine")) backend_kind = "cuda";
     else backend_kind = "cpu";
 
     int is_vk_or_cpu = (!strcmp(backend_kind, "vulkan") || !strcmp(backend_kind, "cpu"));

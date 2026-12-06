@@ -41,7 +41,7 @@ pub fn print_vision_help() {
            --point <X,Y[,LABEL]>            SAM 3 point prompt (label: 1=fg, 0=bg)\n\
            --box <X1,Y1,X2,Y2>              SAM 3 box prompt\n\
            --focal-px <FLOAT>               Optional camera focal length in pixels (Depth-Pro metric depth)\n\
-           --tracker <sam3|bytetrack-sam3>  Video tracker backend (default: sam3; bytetrack-sam3 for hybrid Re-ID)\n\
+           --tracker <sam3|bytetrack+sam3>  Video tracker backend (default: sam3; bytetrack+sam3 for hybrid Re-ID)\n\
            --session <ID>                   Video tracker session ID (for `track step|close`)\n\
            --occluded                       Mark synthetic test frame as occluded\n\
            --out <PATH>                     Output PNG path (for `--local` mode)\n\
@@ -54,7 +54,7 @@ pub fn normalize_vision_model(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
         "yoloworld" | "yolo-world" | "yolo_world" => "yolo_world".into(),
         "depthpro" | "depth-pro" | "depth_pro" => "depth_pro".into(),
-        "bytetrack+sam3" | "bytetrack-sam3" | "bytetrack_sam3" | "bytetrack" => "bytetrack_sam3".into(),
+        "bytetrack+sam3" | "bytetrack-sam3" | "bytetrack_sam3" | "bytetrack" => "bytetrack+sam3".into(),
         "yolo11-obb" | "yolo11_obb" | "obb" => "yolo11_obb".into(),
         "yolo11-pose" | "yolo11_pose" | "pose" => "yolo11_pose".into(),
         "deim" => "deim".into(),
@@ -620,6 +620,8 @@ mod tests {
         assert_eq!(dpb.get("focal_px").and_then(|v| v.as_f64()), Some(720.5));
 
         let bt = build_vision_request(&svec(&["track", "start", "frame0.png", "--tracker", "ByteTrack+SAM3"]), 8090).unwrap();
-        assert_eq!(bt.body.unwrap().get_str("model"), Some("bytetrack_sam3"));
+        assert_eq!(bt.body.unwrap().get_str("model"), Some("bytetrack+sam3"));
+        let bt2 = build_vision_request(&svec(&["track", "start", "frame0.png", "--tracker", "bytetrack-sam3"]), 8090).unwrap();
+        assert_eq!(bt2.body.unwrap().get_str("model"), Some("bytetrack+sam3"));
     }
 }
