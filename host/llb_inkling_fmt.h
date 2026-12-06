@@ -6,6 +6,7 @@
 #define LLB_INKLING_FMT_H
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -38,6 +39,8 @@
 #define INK_GATE_RANK    64
 #define INK_MAX_TRUNK_T  1024
 #define INK_MAX_DSPARK_T 128
+#define INK_DSPARK_MAX_L 8
+#define INK_DSPARK_MAX_TAPS 8
 
 enum InkFmt {
   INK_F_S1_25    = 0,
@@ -91,7 +94,57 @@ typedef struct {
   int64_t  cols;
   uint64_t off;
   uint64_t bytes;
+  int      ndim;
+  int64_t  shape[4];
 } InkTensor;
+
+typedef struct {
+  int dflare_norm;
+  int in_ln;
+  int pa_ln;
+  int q_proj;
+  int k_proj;
+  int v_proj;
+  int o_proj;
+  int k_proj_ctx;
+  int v_proj_ctx;
+  int q_norm;
+  int k_norm;
+  int k_norm_ctx;
+  int gate_proj;
+  int up_proj;
+  int down_proj;
+} InkDsparkLayerIdx;
+
+typedef struct {
+  int               n_layers;
+  int               hidden;
+  int               inter;
+  int               n_head;
+  int               n_kv;
+  int               head_dim;
+  int               block_size;
+  int               markov_rank;
+  int               sliding_window_size;
+  int               swa_win;
+  float             rms_eps;
+  float             rope_theta;
+  uint8_t           is_swa[INK_DSPARK_MAX_L];
+  int               n_taps;
+  int               taps[INK_DSPARK_MAX_TAPS];
+  char              markov_head_type[32];
+  int               idx_fuse_weight;
+  int               idx_mask_embed;
+  int               idx_norm;
+  int               idx_markov_dflare_norm;
+  int               idx_markov_w1;
+  int               idx_markov_rnn_proj_w;
+  int               idx_markov_rnn_proj_b;
+  int               idx_markov_hidden_out_w;
+  int               idx_markov_hidden_out_b;
+  InkDsparkLayerIdx layer[INK_DSPARK_MAX_L];
+  int               complete;
+} InkDsparkMeta;
 
 typedef struct {
   int   n_phys;
@@ -167,6 +220,7 @@ typedef struct {
   char               build[64];
   int                has_dspark;
   int                dspark_rank;
+  InkDsparkMeta      dspark_cfg;
   InkTensor          trunk[INK_MAX_TRUNK_T];
   int                n_trunk;
   InkTensor          dspark[INK_MAX_DSPARK_T];
@@ -214,10 +268,13 @@ static inline char* ink_strdup_safe(const char* s) {
 
 static inline int ink_fseek64(FILE* fp, uint64_t off) {
 #ifdef _WIN32
+  if (off > (uint64_t)INT64_MAX) return -1;
   return _fseeki64(fp, (int64_t)off, SEEK_SET);
 #elif defined(__APPLE__) || defined(__USE_LARGEFILE) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L && !defined(__GLIBC__))
+  if (off > (uint64_t)INT64_MAX) return -1;
   return fseeko(fp, (off_t)off, SEEK_SET);
 #else
+  if (off > (uint64_t)LONG_MAX) return -1;
   return fseek(fp, (long)off, SEEK_SET);
 #endif
 }
@@ -232,8 +289,8 @@ static inline int ink_fmt_from_str(const char* s) {
   if (!strcmp(s, "Q4_K") || !strcmp(s, "Q4_K_M")) return INK_F_Q4K;
   if (!strcmp(s, "Q5_K") || !strcmp(s, "Q5_K_M")) return INK_F_Q5K;
   if (!strcmp(s, "Q6_K")) return INK_F_Q6K;
-  if (!strcmp(s, "S1_25")) return INK_F_S1_25;
-  if (!strcmp(s, "S1_5")) return INK_F_S1_5;
+  if (!strcmp(s, "S1.25") || !strcmp(s, "S1_25")) return INK_F_S1_25;
+  if (!strcmp(s, "S1.5") || !strcmp(s, "S1_5")) return INK_F_S1_5;
   if (!strcmp(s, "S2_K")) return INK_F_S2;
   if (!strcmp(s, "S3_K")) return INK_F_S3;
   if (!strcmp(s, "S4_K")) return INK_F_S4;
@@ -362,34 +419,242 @@ static inline int ink_json_num_i64(const jv* v, int64_t* out) {
   return 1;
 }
 
-static inline int ink_parse_tensor_map(const jv* obj, InkTensor* dst, int max_n) {
-  if (!obj || obj->type != J_OBJ) return 0;
-  int n = 0;
-  for (size_t i = 0; i < obj->n && n < max_n; i++) {
-    const jv* v = obj->items[i];
-    if (!v || v->type != J_OBJ || !obj->keys[i]) continue;
-    InkTensor* t = &dst[n++];
-    memset(t, 0, sizeof *t);
-    snprintf(t->name, sizeof t->name, "%s", obj->keys[i]);
-    const jv* fm = json_get(v, "fmt");
-    if (!fm) fm = json_get(v, "format");
-    t->fmt = (fm && fm->type == J_STR) ? ink_fmt_from_str(fm->str) : INK_F_F32;
-    const jv* of = json_get(v, "off");
-    if (!of) of = json_get(v, "offset");
-    (void)ink_json_num_u64(of, &t->off);
-    const jv* by = json_get(v, "bytes");
-    (void)ink_json_num_u64(by, &t->bytes);
-    const jv* sh = json_get(v, "shape");
-    if (sh && sh->type == J_ARR && sh->n > 0) {
-      int64_t d0 = 0, d1 = 0;
-      if (sh->n == 1 && ink_json_num_i64(sh->items[0], &d0) && d0 >= 0) {
-        t->rows = 1; t->cols = d0;
-      } else if (sh->n >= 2 && ink_json_num_i64(sh->items[0], &d0) && ink_json_num_i64(sh->items[sh->n - 1], &d1) && d0 >= 0 && d1 >= 0) {
-        t->rows = d0; t->cols = d1;
+static inline void ink_dspark_meta_defaults(InkDsparkMeta* d) {
+  memset(d, 0, sizeof *d);
+  d->n_layers = 3;
+  d->hidden = INK_HIDDEN;
+  d->inter = 9216;
+  d->n_head = INK_N_HEAD;
+  d->n_kv = INK_N_KV;
+  d->head_dim = INK_HEAD_DIM;
+  d->block_size = 8;
+  d->markov_rank = 256;
+  d->sliding_window_size = 1024;
+  d->swa_win = 1025;
+  d->rms_eps = 1e-6f;
+  d->rope_theta = 1000000.0f;
+  d->is_swa[0] = 1; d->is_swa[1] = 0; d->is_swa[2] = 1;
+  d->n_taps = 4;
+  d->taps[0] = 5; d->taps[1] = 23; d->taps[2] = 41; d->taps[3] = 48;
+  snprintf(d->markov_head_type, sizeof d->markov_head_type, "%s", "rnn_hidden");
+  d->idx_fuse_weight = -1;
+  d->idx_mask_embed = -1;
+  d->idx_norm = -1;
+  d->idx_markov_dflare_norm = -1;
+  d->idx_markov_w1 = -1;
+  d->idx_markov_rnn_proj_w = -1;
+  d->idx_markov_rnn_proj_b = -1;
+  d->idx_markov_hidden_out_w = -1;
+  d->idx_markov_hidden_out_b = -1;
+  for (int i = 0; i < INK_DSPARK_MAX_L; i++) {
+    d->layer[i].dflare_norm = -1;
+    d->layer[i].in_ln = -1;
+    d->layer[i].pa_ln = -1;
+    d->layer[i].q_proj = -1;
+    d->layer[i].k_proj = -1;
+    d->layer[i].v_proj = -1;
+    d->layer[i].o_proj = -1;
+    d->layer[i].k_proj_ctx = -1;
+    d->layer[i].v_proj_ctx = -1;
+    d->layer[i].q_norm = -1;
+    d->layer[i].k_norm = -1;
+    d->layer[i].k_norm_ctx = -1;
+    d->layer[i].gate_proj = -1;
+    d->layer[i].up_proj = -1;
+    d->layer[i].down_proj = -1;
+  }
+}
+
+static inline int ink_parse_tensor_entry(const char* name, const jv* v, uint64_t sec1_len, InkTensor* t) {
+  if (!name || !*name || !v || v->type != J_OBJ || !t) return 0;
+  memset(t, 0, sizeof *t);
+  snprintf(t->name, sizeof t->name, "%s", name);
+  const jv* fm = json_get(v, "fmt");
+  if (!fm) fm = json_get(v, "format");
+  if (fm && fm->type == J_STR) {
+    t->fmt = ink_fmt_from_str(fm->str);
+    if (t->fmt < 0) return 0;
+  } else {
+    t->fmt = INK_F_F32;
+  }
+  const jv* of = json_get(v, "off");
+  if (!of) of = json_get(v, "offset");
+  if (of && !ink_json_num_u64(of, &t->off)) return 0;
+  const jv* by = json_get(v, "bytes");
+  if (by && !ink_json_num_u64(by, &t->bytes)) return 0;
+  if (sec1_len > 0 && (t->off > sec1_len || t->bytes > sec1_len - t->off)) return 0;
+  const jv* sh = json_get(v, "shape");
+  if (sh && sh->type == J_ARR && sh->n > 0) {
+    size_t nd = sh->n <= 4 ? sh->n : 4;
+    t->ndim = (int)nd;
+    for (size_t k = 0; k < nd; k++) {
+      int64_t dk = -1;
+      if (!ink_json_num_i64(sh->items[k], &dk) || dk < 0) return 0;
+      t->shape[k] = dk;
+    }
+    if (sh->n == 1) {
+      t->rows = 1;
+      t->cols = t->shape[0];
+    } else {
+      int64_t r = 1;
+      for (size_t k = 0; k + 1 < sh->n; k++) {
+        int64_t dk = -1;
+        if (!ink_json_num_i64(sh->items[k], &dk) || dk < 0) return 0;
+        if (dk > 0 && r > INT64_MAX / dk) return 0;
+        r *= dk;
       }
+      int64_t cl = -1;
+      if (!ink_json_num_i64(sh->items[sh->n - 1], &cl) || cl < 0) return 0;
+      t->rows = r;
+      t->cols = cl;
+    }
+  }
+  return 1;
+}
+
+static inline int ink_parse_tensor_list_bounded(const jv* node, uint64_t sec1_len, InkTensor* dst, int max_n) {
+  if (!node || !dst || max_n <= 0) return 0;
+  int n = 0;
+  if (node->type == J_ARR) {
+    for (size_t i = 0; i < node->n && n < max_n; i++) {
+      const jv* v = node->items[i];
+      if (!v || v->type != J_OBJ) continue;
+      const jv* nm = json_get(v, "name");
+      if (!nm || nm->type != J_STR || !nm->str[0]) continue;
+      if (ink_parse_tensor_entry(nm->str, v, sec1_len, &dst[n])) n++;
+    }
+  } else if (node->type == J_OBJ) {
+    for (size_t i = 0; i < node->n && n < max_n; i++) {
+      const jv* v = node->items[i];
+      if (!v || v->type != J_OBJ || !node->keys[i]) continue;
+      if (ink_parse_tensor_entry(node->keys[i], v, sec1_len, &dst[n])) n++;
     }
   }
   return n;
+}
+
+static inline int ink_parse_tensor_map(const jv* obj, InkTensor* dst, int max_n) {
+  return ink_parse_tensor_list_bounded(obj, 0, dst, max_n);
+}
+
+static inline int ink_find_tensor_idx(const InkTensor* list, int n, const char* name) {
+  if (!list || !name || n <= 0) return -1;
+  for (int i = 0; i < n; i++) {
+    if (strcmp(list[i].name, name) == 0) return i;
+  }
+  return -1;
+}
+
+static inline const InkTensor* ink_find_trunk_tensor(const InkModelMeta* m, const char* name) {
+  if (!m) return NULL;
+  int idx = ink_find_tensor_idx(m->trunk, m->n_trunk, name);
+  return idx >= 0 ? &m->trunk[idx] : NULL;
+}
+
+static inline const InkTensor* ink_find_dspark_tensor(const InkModelMeta* m, const char* name) {
+  if (!m) return NULL;
+  int idx = ink_find_tensor_idx(m->dspark, m->n_dspark, name);
+  return idx >= 0 ? &m->dspark[idx] : NULL;
+}
+
+static inline const InkTensor* ink_find_tensor(const InkModelMeta* m, const char* name) {
+  const InkTensor* t = ink_find_trunk_tensor(m, name);
+  return t ? t : ink_find_dspark_tensor(m, name);
+}
+
+static inline int ink_dspark_check_shape(const InkModelMeta* m, int idx, int64_t exp_rows, int64_t exp_cols) {
+  if (!m || idx < 0 || idx >= m->n_dspark) return 0;
+  const InkTensor* t = &m->dspark[idx];
+  return (t->rows == exp_rows && t->cols == exp_cols && t->bytes > 0);
+}
+
+static inline void ink_dspark_resolve(InkModelMeta* m) {
+  if (!m) return;
+  InkDsparkMeta* d = &m->dspark_cfg;
+  d->complete = 0;
+  if (m->n_dspark <= 0 || d->n_layers <= 0 || d->n_layers > INK_DSPARK_MAX_L) return;
+
+  d->idx_fuse_weight         = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.fuse_weight");
+  d->idx_mask_embed          = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.mask_embed");
+  d->idx_norm                = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.norm.weight");
+  d->idx_markov_dflare_norm  = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.markov_head.dflare_norm.weight");
+  d->idx_markov_w1           = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.markov_head.markov_w1.weight");
+  d->idx_markov_rnn_proj_w   = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.markov_head.rnn_proj.weight");
+  d->idx_markov_rnn_proj_b   = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.markov_head.rnn_proj.bias");
+  d->idx_markov_hidden_out_w = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.markov_head.hidden_out.weight");
+  d->idx_markov_hidden_out_b = ink_find_tensor_idx(m->dspark, m->n_dspark, "dspark.markov_head.hidden_out.bias");
+
+  int64_t H = d->hidden;
+  int64_t I = d->inter;
+  int64_t Q = (int64_t)d->n_head * d->head_dim;
+  int64_t KV = (int64_t)d->n_kv * d->head_dim;
+  int64_t HD = d->head_dim;
+  int64_t R = d->markov_rank;
+  int64_t J = 2 * R + 2 * H;
+
+  int ok = 1;
+  ok &= ink_dspark_check_shape(m, d->idx_fuse_weight, d->n_layers + 1, d->n_taps);
+  ok &= ink_dspark_check_shape(m, d->idx_mask_embed, 1, H);
+  ok &= ink_dspark_check_shape(m, d->idx_norm, 1, H);
+  ok &= ink_dspark_check_shape(m, d->idx_markov_dflare_norm, 1, H);
+  ok &= (d->idx_markov_w1 >= 0 && m->dspark[d->idx_markov_w1].cols == R
+      && m->dspark[d->idx_markov_w1].rows >= m->cfg.vocab_unpadded && m->dspark[d->idx_markov_w1].bytes > 0);
+  ok &= ink_dspark_check_shape(m, d->idx_markov_rnn_proj_w, 3 * R, J);
+  ok &= ink_dspark_check_shape(m, d->idx_markov_rnn_proj_b, 1, 3 * R);
+  ok &= ink_dspark_check_shape(m, d->idx_markov_hidden_out_w, H, R);
+  ok &= ink_dspark_check_shape(m, d->idx_markov_hidden_out_b, 1, H);
+
+  for (int il = 0; il < d->n_layers; il++) {
+    char buf[128];
+    InkDsparkLayerIdx* L = &d->layer[il];
+    snprintf(buf, sizeof buf, "dspark.layers.%d.dflare_norm.weight", il);
+    L->dflare_norm = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.input_layernorm.weight", il);
+    L->in_ln = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.post_attention_layernorm.weight", il);
+    L->pa_ln = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.q_proj.weight", il);
+    L->q_proj = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.k_proj.weight", il);
+    L->k_proj = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.v_proj.weight", il);
+    L->v_proj = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.o_proj.weight", il);
+    L->o_proj = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.k_proj_ctx.weight", il);
+    L->k_proj_ctx = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.v_proj_ctx.weight", il);
+    L->v_proj_ctx = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.q_norm.weight", il);
+    L->q_norm = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.k_norm.weight", il);
+    L->k_norm = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.self_attn.k_norm_ctx.weight", il);
+    L->k_norm_ctx = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.mlp.gate_proj.weight", il);
+    L->gate_proj = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.mlp.up_proj.weight", il);
+    L->up_proj = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+    snprintf(buf, sizeof buf, "dspark.layers.%d.mlp.down_proj.weight", il);
+    L->down_proj = ink_find_tensor_idx(m->dspark, m->n_dspark, buf);
+
+    ok &= ink_dspark_check_shape(m, L->dflare_norm, 1, H);
+    ok &= ink_dspark_check_shape(m, L->in_ln, 1, H);
+    ok &= ink_dspark_check_shape(m, L->pa_ln, 1, H);
+    ok &= ink_dspark_check_shape(m, L->q_proj, Q, H);
+    ok &= ink_dspark_check_shape(m, L->k_proj, KV, H);
+    ok &= ink_dspark_check_shape(m, L->v_proj, KV, H);
+    ok &= ink_dspark_check_shape(m, L->o_proj, H, Q);
+    ok &= ink_dspark_check_shape(m, L->k_proj_ctx, KV, H);
+    ok &= ink_dspark_check_shape(m, L->v_proj_ctx, KV, H);
+    ok &= ink_dspark_check_shape(m, L->q_norm, 1, HD);
+    ok &= ink_dspark_check_shape(m, L->k_norm, 1, HD);
+    ok &= ink_dspark_check_shape(m, L->k_norm_ctx, 1, HD);
+    ok &= ink_dspark_check_shape(m, L->gate_proj, I, H);
+    ok &= ink_dspark_check_shape(m, L->up_proj, I, H);
+    ok &= ink_dspark_check_shape(m, L->down_proj, H, I);
+  }
+  d->complete = ok;
 }
 
 // ---- Clean C11 ByteLevel HF BPE tokenizer (o200k / Inkling 2 Mini) ----
@@ -402,7 +667,7 @@ static inline uint32_t ink_fnv1a(const char* s, size_t n) {
 static inline void ink_bpe_init_tables(InkBpe* b) {
   int seen[256] = {0};
   for (int c = 0; c < 256; c++) {
-    if ((c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174 && c <= 255)) {
+    if ((c >= 33 && c <= 126) || (c >= 161 && c <= 172) || (c >= 174)) {
       b->b2u_cp[c] = c; seen[c] = 1;
     }
   }
@@ -417,15 +682,19 @@ static inline void ink_bpe_init_tables(InkBpe* b) {
   }
 }
 
-static inline void ink_ht_put(InkTokKv* ht, uint32_t mask, char* key, int32_t id) {
-  if (!ht || !key) return;
+// Returns 0 if inserted (table owns key), 1 if duplicate updated (caller keeps/frees key)
+static inline int ink_ht_put(InkTokKv* ht, uint32_t mask, char* key, int32_t id) {
+  if (!ht || !key) return 1;
   uint32_t h = ink_fnv1a(key, strlen(key)) & mask;
+  uint32_t start = h;
   while (ht[h].str != NULL) {
-    if (!strcmp(ht[h].str, key)) { ht[h].id = id; return; }
+    if (!strcmp(ht[h].str, key)) { ht[h].id = id; return 1; }
     h = (h + 1) & mask;
+    if (h == start) return 1;
   }
   ht[h].str = key;
   ht[h].id = id;
+  return 0;
 }
 
 static inline int32_t ink_ht_get(const InkTokKv* ht, uint32_t mask, const char* key, size_t len) {
@@ -478,15 +747,17 @@ static inline int ink_bpe_load_json(InkBpe* b, const char* json_str) {
     for (size_t i = 0; i < vocab->n; i++) {
       int64_t id64 = -1;
       if (!ink_json_num_i64(vocab->items[i], &id64)) continue;
-      int32_t id = (int32_t)id64;
-      if (id >= 0 && id < b->vocab_cap && vocab->keys[i]) {
+      if (id64 >= 0 && id64 < b->vocab_cap && vocab->keys[i]) {
+        int32_t id = (int32_t)id64;
         char* s = ink_strdup_safe(vocab->keys[i]);
         if (!s) continue;
         free(b->id_to_tok[id]);
         b->id_to_tok[id] = s;
-        ink_ht_put(b->vocab_ht, b->vocab_hmask, s, id);
         if (id + 1 > b->vocab_n) b->vocab_n = id + 1;
       }
+    }
+    for (int i = 0; i < b->vocab_n; i++) {
+      if (b->id_to_tok[i]) (void)ink_ht_put(b->vocab_ht, b->vocab_hmask, b->id_to_tok[i], (int32_t)i);
     }
   }
   if (added && added->type == J_ARR && added->n > 0) {
@@ -499,15 +770,15 @@ static inline int ink_bpe_load_json(InkBpe* b, const char* json_str) {
         const jv* idv = json_get(a, "id");
         int64_t id64 = -1;
         if (c && c->type == J_STR && ink_json_num_i64(idv, &id64)) {
-          int32_t id = (int32_t)id64;
-          if (id >= 0 && id < b->vocab_cap) {
+          if (id64 >= 0 && id64 < b->vocab_cap) {
+            int32_t id = (int32_t)id64;
             char* s = b->id_to_tok[id];
             if (!s) {
               s = ink_strdup_safe(c->str);
               if (!s) continue;
               b->id_to_tok[id] = s;
             }
-            ink_ht_put(b->vocab_ht, b->vocab_hmask, s, id);
+            (void)ink_ht_put(b->vocab_ht, b->vocab_hmask, s, id);
             b->specials[b->n_specials] = s;
             b->special_ids[b->n_specials] = id;
             b->n_specials++;
@@ -536,13 +807,13 @@ static inline int ink_bpe_load_json(InkBpe* b, const char* json_str) {
         const jv* m = merges->items[i];
         if (m && m->type == J_STR) {
           char* k = ink_strdup_safe(m->str);
-          if (k) ink_ht_put(b->merge_ht, b->merge_hmask, k, (int32_t)i);
+          if (k && ink_ht_put(b->merge_ht, b->merge_hmask, k, (int32_t)i) != 0) free(k);
         } else if (m && m->type == J_ARR && m->n == 2 && m->items[0]->type == J_STR && m->items[1]->type == J_STR) {
           size_t l0 = strlen(m->items[0]->str), l1 = strlen(m->items[1]->str);
           char* k = (char*)malloc(l0 + l1 + 2);
           if (k) {
             memcpy(k, m->items[0]->str, l0); k[l0] = ' '; memcpy(k + l0 + 1, m->items[1]->str, l1 + 1);
-            ink_ht_put(b->merge_ht, b->merge_hmask, k, (int32_t)i);
+            if (ink_ht_put(b->merge_ht, b->merge_hmask, k, (int32_t)i) != 0) free(k);
           }
         }
       }
@@ -550,6 +821,24 @@ static inline int ink_bpe_load_json(InkBpe* b, const char* json_str) {
   }
   json_free(root);
   return 0;
+}
+
+static inline int ink_bpe_load_file(InkBpe* b, const char* path) {
+  if (!b || !path || !*path) return -1;
+  FILE* fp = fopen(path, "rb");
+  if (!fp) return -1;
+  if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return -1; }
+  long sz = ftell(fp);
+  if (sz <= 0 || sz > (64L << 20) || fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return -1; }
+  char* buf = (char*)malloc((size_t)sz + 1);
+  if (!buf) { fclose(fp); return -1; }
+  size_t got = fread(buf, 1, (size_t)sz, fp);
+  fclose(fp);
+  if (got != (size_t)sz) { free(buf); return -1; }
+  buf[got] = 0;
+  int rc = ink_bpe_load_json(b, buf);
+  free(buf);
+  return rc;
 }
 
 static inline int ink_bpe_encode_chunk(const InkBpe* b, const char* s, size_t n, int32_t* out, int cap) {
@@ -695,6 +984,7 @@ static inline void ink_meta_free(InkModelMeta* m) {
 static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, size_t err_cap) {
   memset(m, 0, sizeof *m);
   ink_cfg_defaults(&m->cfg);
+  ink_dspark_meta_defaults(&m->dspark_cfg);
   m->fp = fopen(path, "rb");
   if (!m->fp) { snprintf(err, err_cap, "cannot open %s", path); return -1; }
   uint8_t frame[4096];
@@ -744,7 +1034,12 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
     const jv* bld = json_get(root, "build");
     if (bld && bld->type == J_STR) snprintf(m->build, sizeof m->build, "%s", bld->str);
     const jv* cfg = json_get(root, "config");
-    const jv* tc = cfg ? json_get(cfg, "text_config") : NULL;
+    if (cfg && cfg->type == J_OBJ) {
+      const jv* ve = json_get(cfg, "eos_token_id");
+      if (ve && ve->type == J_NUM) m->cfg.eos_token_id = (int)ve->num;
+    }
+    const jv* tc = (cfg && cfg->type == J_OBJ) ? json_get(cfg, "text_config") : NULL;
+    if (!tc && cfg && cfg->type == J_OBJ) tc = cfg;
     if (tc && tc->type == J_OBJ) {
       const jv* v;
       if ((v = json_get(tc, "num_hidden_layers")) && v->type == J_NUM) m->cfg.n_phys = (int)v->num;
@@ -753,17 +1048,39 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
       if ((v = json_get(tc, "num_attention_heads")) && v->type == J_NUM) m->cfg.n_head = (int)v->num;
       if ((v = json_get(tc, "num_key_value_heads")) && v->type == J_NUM) m->cfg.n_kv = (int)v->num;
       if ((v = json_get(tc, "head_dim")) && v->type == J_NUM) m->cfg.head_dim = (int)v->num;
+      if ((v = json_get(tc, "d_rel")) && v->type == J_NUM) m->cfg.d_rel = (int)v->num;
+      if ((v = json_get(tc, "rel_extent")) && v->type == J_NUM) m->cfg.rel_extent = (int)v->num;
+      if ((v = json_get(tc, "sliding_window_size")) && v->type == J_NUM) m->cfg.swa_win = (int)v->num;
+      if ((v = json_get(tc, "n_layers_per_attn_res_block")) && v->type == J_NUM) m->cfg.block_size = (int)v->num;
       if ((v = json_get(tc, "n_routed_experts")) && v->type == J_NUM) m->cfg.n_experts = (int)v->num;
       if ((v = json_get(tc, "num_experts_per_tok")) && v->type == J_NUM) m->cfg.top_k = (int)v->num;
       if ((v = json_get(tc, "vocab_size")) && v->type == J_NUM) m->cfg.vocab_padded = (int)v->num;
       if ((v = json_get(tc, "unpadded_vocab_size")) && v->type == J_NUM) m->cfg.vocab_unpadded = (int)v->num;
       if ((v = json_get(tc, "eos_token_id")) && v->type == J_NUM) m->cfg.eos_token_id = (int)v->num;
+      if ((v = json_get(tc, "rms_norm_eps")) && v->type == J_NUM) m->cfg.rms_eps = (float)v->num;
+      if ((v = json_get(tc, "qk_l2_clip_threshold")) && v->type == J_NUM) m->cfg.qk_l2_clip = (float)v->num;
+      if ((v = json_get(tc, "rel_l2_clip_threshold")) && v->type == J_NUM) m->cfg.rel_l2_clip = (float)v->num;
+      if ((v = json_get(tc, "log_scaling_n_floor")) && v->type == J_NUM) m->cfg.log_scale_floor = (int)v->num;
+      if ((v = json_get(tc, "log_scaling_alpha")) && v->type == J_NUM) m->cfg.log_scale_alpha = (float)v->num;
+      if ((v = json_get(tc, "mlp_gate_softcap")) && v->type == J_NUM) m->cfg.situ_beta = (float)v->num;
+      if ((v = json_get(tc, "mlp_up_softcap")) && v->type == J_NUM) m->cfg.situ_lb = (float)v->num;
       if ((v = json_get(tc, "route_scale")) && v->type == J_NUM) m->cfg.route_scale = (float)v->num;
       if ((v = json_get(tc, "final_logit_softcapping")) && v->type == J_NUM) m->cfg.logit_softcap = (float)v->num;
-      const jv* lt = json_get(tc, "layer_types");
-      if (lt && lt->type == J_ARR) {
-        for (size_t i = 0; i < lt->n && i < INK_N_PHYS; i++) {
-          m->cfg.is_swa[i] = (lt->items[i] && lt->items[i]->type == J_STR && strstr(lt->items[i]->str, "sliding") != NULL) ? 1 : 0;
+      const jv* lli = json_get(tc, "local_layer_ids");
+      if (lli && lli->type == J_ARR) {
+        memset(m->cfg.is_swa, 0, sizeof m->cfg.is_swa);
+        for (size_t i = 0; i < lli->n; i++) {
+          int64_t id64 = -1;
+          if (ink_json_num_i64(lli->items[i], &id64) && id64 >= 0 && id64 < INK_N_PHYS) {
+            m->cfg.is_swa[id64] = 1;
+          }
+        }
+      } else {
+        const jv* lt = json_get(tc, "layer_types");
+        if (lt && lt->type == J_ARR) {
+          for (size_t i = 0; i < lt->n && i < INK_N_PHYS; i++) {
+            m->cfg.is_swa[i] = (lt->items[i] && lt->items[i]->type == J_STR && strstr(lt->items[i]->str, "sliding") != NULL) ? 1 : 0;
+          }
         }
       }
       const jv* lp = json_get(tc, "loop_config");
@@ -774,13 +1091,62 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
         if ((v = json_get(lp, "gate_rank")) && v->type == J_NUM) m->cfg.gate_rank = (int)v->num;
       }
     }
+    const jv* mc = (cfg && cfg->type == J_OBJ) ? json_get(cfg, "mtp_config") : NULL;
+    if (mc && mc->type == J_OBJ) {
+      InkDsparkMeta* d = &m->dspark_cfg;
+      const jv* v;
+      if ((v = json_get(mc, "num_hidden_layers")) && v->type == J_NUM) {
+        int nl = (int)v->num;
+        if (nl >= 1 && nl <= INK_DSPARK_MAX_L) d->n_layers = nl;
+      }
+      if ((v = json_get(mc, "hidden_size")) && v->type == J_NUM && v->num > 0) d->hidden = (int)v->num;
+      if ((v = json_get(mc, "intermediate_size")) && v->type == J_NUM && v->num > 0) d->inter = (int)v->num;
+      if ((v = json_get(mc, "num_attention_heads")) && v->type == J_NUM && v->num > 0) d->n_head = (int)v->num;
+      if ((v = json_get(mc, "num_key_value_heads")) && v->type == J_NUM && v->num > 0) d->n_kv = (int)v->num;
+      if ((v = json_get(mc, "head_dim")) && v->type == J_NUM && v->num > 0) d->head_dim = (int)v->num;
+      if ((v = json_get(mc, "block_size")) && v->type == J_NUM && v->num >= 2 && v->num <= 32) d->block_size = (int)v->num;
+      if ((v = json_get(mc, "markov_rank")) && v->type == J_NUM && v->num > 0) d->markov_rank = (int)v->num;
+      if ((v = json_get(mc, "sliding_window_size")) && v->type == J_NUM && v->num > 0) {
+        d->sliding_window_size = (int)v->num;
+        d->swa_win = d->sliding_window_size + 1;
+      }
+      if ((v = json_get(mc, "rms_norm_eps")) && v->type == J_NUM && v->num > 0) d->rms_eps = (float)v->num;
+      if ((v = json_get(mc, "rope_theta")) && v->type == J_NUM && v->num > 0) d->rope_theta = (float)v->num;
+      if ((v = json_get(mc, "markov_head_type")) && v->type == J_STR) {
+        snprintf(d->markov_head_type, sizeof d->markov_head_type, "%s", v->str);
+      }
+      const jv* dlli = json_get(mc, "local_layer_ids");
+      if (dlli && dlli->type == J_ARR) {
+        memset(d->is_swa, 0, sizeof d->is_swa);
+        for (size_t i = 0; i < dlli->n; i++) {
+          int64_t id64 = -1;
+          if (ink_json_num_i64(dlli->items[i], &id64) && id64 >= 0 && id64 < INK_DSPARK_MAX_L) {
+            d->is_swa[id64] = 1;
+          }
+        }
+      }
+      const jv* tids = json_get(mc, "target_layer_ids");
+      if (tids && tids->type == J_ARR && tids->n > 0) {
+        d->n_taps = 0;
+        for (size_t i = 0; i < tids->n && d->n_taps < INK_DSPARK_MAX_TAPS; i++) {
+          int64_t tid64 = -1;
+          if (ink_json_num_i64(tids->items[i], &tid64) && tid64 >= 0) {
+            d->taps[d->n_taps++] = (int)tid64;
+          }
+        }
+      }
+    }
     ink_cfg_build_visits(&m->cfg);
-    m->n_trunk = ink_parse_tensor_map(json_get(root, "trunk_tensors"), m->trunk, INK_MAX_TRUNK_T);
+    uint64_t sec1_len = m->sections[1].byte_length;
+    m->n_trunk = ink_parse_tensor_list_bounded(json_get(root, "trunk_tensors"), sec1_len, m->trunk, INK_MAX_TRUNK_T);
     const jv* ds = json_get(root, "dspark_tensors");
-    if (ds && ds->type == J_OBJ && ds->n > 0) {
-      m->n_dspark = ink_parse_tensor_map(ds, m->dspark, INK_MAX_DSPARK_T);
-      m->has_dspark = 1;
-      m->dspark_rank = 256;
+    if (ds && (ds->type == J_ARR || ds->type == J_OBJ) && ds->n > 0) {
+      m->n_dspark = ink_parse_tensor_list_bounded(ds, sec1_len, m->dspark, INK_MAX_DSPARK_T);
+      if (m->n_dspark > 0) {
+        m->has_dspark = 1;
+        m->dspark_rank = m->dspark_cfg.markov_rank;
+        ink_dspark_resolve(m);
+      }
     }
     const jv* tj = json_get(root, "tokenizer_json");
     if (tj && tj->type == J_STR) m->tokenizer_json = ink_strdup_safe(tj->str);
@@ -802,8 +1168,9 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
     }
     int has_vo = (m->sections[3].flags & 1u) != 0;
     size_t stride = sizeof(InkExpertDirEntry) + (has_vo ? 2 : 0);
-    int n = (int)(s3b / stride);
-    if (n > 0) {
+    size_t n_sz = s3b / stride;
+    if (n_sz > 0 && n_sz <= 65535) {
+      int n = (int)n_sz;
       m->experts = (InkExpertDirEntry*)malloc((size_t)n * sizeof(InkExpertDirEntry));
       m->vram_order = (uint16_t*)malloc((size_t)n * sizeof(uint16_t));
       if (!m->experts || !m->vram_order) {
@@ -814,10 +1181,35 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
       memcpy(m->experts, s3, (size_t)n * sizeof(InkExpertDirEntry));
       if (has_vo) memcpy(m->vram_order, s3 + (size_t)n * sizeof(InkExpertDirEntry), (size_t)n * 2);
       else for (int i = 0; i < n; i++) m->vram_order[i] = (uint16_t)i;
+      uint64_t sec4_len = m->sections[4].byte_length;
+      if (sec4_len > 0) {
+        for (int i = 0; i < n; i++) {
+          const InkExpertDirEntry* e = &m->experts[i];
+          if (e->body_offset > sec4_len || (uint64_t)e->body_bytes > sec4_len - e->body_offset
+              || e->dn_offset > e->body_bytes) {
+            free(s3); snprintf(err, err_cap, "expert %d out of section 4 bounds", i);
+            ink_meta_free(m); return -1;
+          }
+        }
+      }
     }
     free(s3);
   }
-  if (m->tokenizer_json) ink_bpe_load_json(&m->bpe, m->tokenizer_json);
+  if (m->tokenizer_json) {
+    (void)ink_bpe_load_json(&m->bpe, m->tokenizer_json);
+  } else {
+    // Optional sibling tokenizer.json beside the .strata file
+    const char* sl = strrchr(path, '/');
+    const char* bs = strrchr(path, '\\');
+    if (bs && (!sl || bs > sl)) sl = bs;
+    if (sl && (size_t)(sl - path) < 3900) {
+      char tok_path[4096];
+      size_t dlen = (size_t)(sl - path + 1);
+      memcpy(tok_path, path, dlen);
+      snprintf(tok_path + dlen, sizeof(tok_path) - dlen, "tokenizer.json");
+      (void)ink_bpe_load_file(&m->bpe, tok_path);
+    }
+  }
   return 0;
 }
 
