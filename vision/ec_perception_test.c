@@ -18,6 +18,35 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(_WIN32)
+#  include <direct.h>
+#  define EC_MKDIR(p) _mkdir(p)
+#else
+#  include <errno.h>
+#  include <sys/stat.h>
+#  define EC_MKDIR(p) mkdir((p), 0755)
+#endif
+
+static int ensure_dir(const char *path) {
+  if (!path || !path[0]) return -1;
+  char buf[512];
+  size_t len = strlen(path);
+  if (len >= sizeof buf) return -1;
+  memcpy(buf, path, len + 1u);
+  for (size_t i = 1; i < len; i++) {
+    if (buf[i] == '/') {
+      buf[i] = '\0';
+      (void)EC_MKDIR(buf);
+      buf[i] = '/';
+    }
+  }
+  if (EC_MKDIR(buf) != 0) {
+#if !defined(_WIN32)
+    if (errno != EEXIST) return -1;
+#endif
+  }
+  return 0;
+}
 
 static int g_pass = 0, g_fail = 0;
 
@@ -432,26 +461,30 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
     // Frame 2: full occlusion (all zeros)
     make_scene(frames[3], 64, 64, 1, 40.0f, 30.0f, 12.0f); // Frame 3: reappears!
 
-    ec_sam3_tracker_t tr_c, tr_g;
-    ec_sam3_tracker_init(&tr_c, m_cpu, 0.35f);
-    if (m_gpu) ec_sam3_tracker_init(&tr_g, m_gpu, 0.35f);
+    ec_sam3_tracker_t tr_c = {0}, tr_g = {0};
+    int init_c = (m_cpu && ec_sam3_tracker_init(&tr_c, m_cpu, 0.35f) == 0);
+    int init_g = (m_gpu && ec_sam3_tracker_init(&tr_g, m_gpu, 0.35f) == 0);
 
     int tid_c = -1, tid_g = -1;
     ec_sam3_result_t r0c = {0}, r1c = {0}, r2c = {0}, r3c = {0};
-    ec_sam3_tracker_add_prompt(&tr_c, frames[0], 64, 64, &pr_pos, &tid_c, &r0c);
-    ec_sam3_tracker_step(&tr_c, frames[1], 64, 64, &r1c);
-    ec_sam3_tracker_step(&tr_c, frames[2], 64, 64, &r2c);
-    int mem_during_occ = tr_c.slots[0].n_mem;
-    ec_sam3_tracker_step(&tr_c, frames[3], 64, 64, &r3c);
+    if (init_c) {
+      ec_sam3_tracker_add_prompt(&tr_c, frames[0], 64, 64, &pr_pos, &tid_c, &r0c);
+      ec_sam3_tracker_step(&tr_c, frames[1], 64, 64, &r1c);
+      ec_sam3_tracker_step(&tr_c, frames[2], 64, 64, &r2c);
+      int mem_during_occ = tr_c.slots[0].n_mem;
+      ec_sam3_tracker_step(&tr_c, frames[3], 64, 64, &r3c);
 
-    CHECK(tid_c == 1 && r0c.n_dets >= 1 && r0c.dets[0].track_id == tid_c &&
-          r1c.n_dets == 1 && r1c.dets[0].track_id == tid_c &&
-          r2c.n_dets == 0 && mem_during_occ == 2 &&
-          r3c.n_dets == 1 && r3c.dets[0].track_id == tid_c && tr_c.slots[0].n_mem == 3,
-          "SAM 3 4-frame video tracker: ID=%d persisted across motion + occlusion + reappearance (mem=%d->%d->%d)",
-          tid_c, 1, mem_during_occ, tr_c.slots[0].n_mem);
+      CHECK(tid_c == 1 && r0c.n_dets >= 1 && r0c.dets[0].track_id == tid_c &&
+            r1c.n_dets == 1 && r1c.dets[0].track_id == tid_c &&
+            r2c.n_dets == 0 && mem_during_occ == 2 &&
+            r3c.n_dets == 1 && r3c.dets[0].track_id == tid_c && tr_c.slots[0].n_mem == 3,
+            "SAM 3 4-frame video tracker: ID=%d persisted across motion + occlusion + reappearance (mem=%d->%d->%d)",
+            tid_c, 1, mem_during_occ, tr_c.slots[0].n_mem);
+    } else {
+      CHECK(0, "SAM 3 4-frame video tracker init failed");
+    }
 
-    if (m_gpu) {
+    if (init_c && init_g) {
       ec_sam3_result_t r0g = {0}, r1g = {0}, r2g = {0}, r3g = {0};
       ec_sam3_tracker_add_prompt(&tr_g, frames[0], 64, 64, &pr_pos, &tid_g, &r0g);
       ec_sam3_tracker_step(&tr_g, frames[1], 64, 64, &r1g);
@@ -464,9 +497,8 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
       CHECK(tid_g == tid_c && r2g.n_dets == 0 && r3g.n_dets == 1 && terr <= 1e-5f,
             "SAM 3 4-frame video tracker CPU vs CUDA parity (frame 3 mask_err=%.2e <= 1e-5)", terr);
       ec_sam3_result_free(&r0g); ec_sam3_result_free(&r1g); ec_sam3_result_free(&r2g); ec_sam3_result_free(&r3g);
-      ec_sam3_tracker_free(&tr_g);
     }
-
+    ec_sam3_tracker_free(&tr_g);
     ec_sam3_result_free(&r0c); ec_sam3_result_free(&r1c); ec_sam3_result_free(&r2c); ec_sam3_result_free(&r3c);
     ec_sam3_tracker_free(&tr_c);
     for (int f = 0; f < 4; f++) free(frames[f]);
@@ -555,7 +587,7 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
       ec_detect_load(gpu, path, &mg, err, sizeof err);
       ec_depth_result_t dg = {0};
       ec_depth_run(mg, scene, 64, 64, &dg);
-      float err_d = max_abs_diff(dc.depth, dg.depth, 64u * 64u);
+      float err_d = (dc.depth && dg.depth) ? max_abs_diff(dc.depth, dg.depth, 64u * 64u) : 1.0f;
       float err_c = (dc.confidence && dg.confidence) ? max_abs_diff(dc.confidence, dg.confidence, 64u * 64u) : 0.0f;
       CHECK(err_d <= 1e-5f && err_c <= 1e-5f,
             "%s CPU vs CUDA parity: depth_err=%.2e conf_err=%.2e (<= 1e-5)", ec_p_arch_name(a), err_d, err_c);
@@ -683,7 +715,11 @@ static void run_benchmarks(ec_p_ctx_t *gpu, const char *tmp_dir) {
 }
 
 int main(int argc, char **argv) {
-  const char *tmp_dir = "/var/tmp/eureka-swarm-build/vision-sam3-det/fixtures";
+  const char *env_tmp = getenv("TMPDIR");
+  char default_dir[256];
+  snprintf(default_dir, sizeof default_dir, "%s/ec-perception-fixtures",
+           (env_tmp && env_tmp[0]) ? env_tmp : "/var/tmp");
+  const char *tmp_dir = default_dir;
   int do_bench = 0;
   int cpu_only = 0;
   for (int i = 1; i < argc; i++) {
@@ -691,6 +727,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--cpu-only")) cpu_only = 1;
     else if (!strcmp(argv[i], "--dir") && i + 1 < argc) tmp_dir = argv[++i];
   }
+  (void)ensure_dir(tmp_dir);
 
   ec_p_ctx_t cpu, gpu;
   if (ec_p_ctx_init(&cpu, EC_P_DEV_CPU) != 0) {

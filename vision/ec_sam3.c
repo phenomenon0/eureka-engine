@@ -1129,8 +1129,8 @@ int ec_sam3_segment_image(
     const float *image_chw, int img_H, int img_W,
     const ec_sam3_prompt_t *prompt,
     ec_sam3_result_t *out_res) {
+  if (out_res) memset(out_res, 0, sizeof *out_res);
   if (!m || !image_chw || !out_res || img_H <= 0 || img_W <= 0) return -1;
-  memset(out_res, 0, sizeof *out_res);
   double t0 = ec_p_now_ms();
 
   sam3_pyr_t pyr = {0};
@@ -1199,8 +1199,9 @@ void ec_sam3_result_free(ec_sam3_result_t *res) {
 // ---------------------------------------------------------------------------
 
 int ec_sam3_tracker_init(ec_sam3_tracker_t *tr, ec_sam3_model_t *m, float occlusion_thresh) {
-  if (!tr || !m) return -1;
+  if (!tr) return -1;
   memset(tr, 0, sizeof *tr);
+  if (!m) return -1;
   tr->model = m;
   tr->next_track_id = 1;
   tr->occlusion_thresh = (occlusion_thresh > 0.0f) ? occlusion_thresh : 0.35f;
@@ -1271,8 +1272,8 @@ int ec_sam3_tracker_add_prompt(
     const float *frame_chw, int img_H, int img_W,
     const ec_sam3_prompt_t *prompt,
     int *out_track_id, ec_sam3_result_t *out_res) {
+  if (out_res) memset(out_res, 0, sizeof *out_res);
   if (!tr || !tr->model || !frame_chw || !out_res) return -1;
-  memset(out_res, 0, sizeof *out_res);
 
   int slot_idx = -1;
   for (int i = 0; i < EC_SAM3_MAX_TRACKS; i++) {
@@ -1335,8 +1336,8 @@ int ec_sam3_tracker_step(
     ec_sam3_tracker_t *tr,
     const float *frame_chw, int img_H, int img_W,
     ec_sam3_result_t *out_res) {
+  if (out_res) memset(out_res, 0, sizeof *out_res);
   if (!tr || !tr->model || !frame_chw || !out_res) return -1;
-  memset(out_res, 0, sizeof *out_res);
   tr->frame_index++;
 
   ec_sam3_model_t *m = tr->model;

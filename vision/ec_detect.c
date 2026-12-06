@@ -1162,8 +1162,8 @@ int ec_detect_run(
     const char *text_prompts,
     float score_thresh, float iou_thresh, int max_dets,
     ec_detect_result_t *out_res) {
+  if (out_res) memset(out_res, 0, sizeof *out_res);
   if (!m || !image_chw || !out_res || img_H <= 0 || img_W <= 0) return -1;
-  memset(out_res, 0, sizeof *out_res);
   out_res->out_H = img_H;
   out_res->out_W = img_W;
   double t0 = ec_p_now_ms();
@@ -1202,9 +1202,9 @@ int ec_depth_run(
     ec_detect_model_t *m,
     const float *image_chw, int img_H, int img_W,
     ec_depth_result_t *out_res) {
+  if (out_res) memset(out_res, 0, sizeof *out_res);
   if (!m || !image_chw || !out_res || img_H <= 0 || img_W <= 0) return -1;
   if (m->cfg.arch != EC_P_ARCH_DEPTH_ANYTHING_V2 && m->cfg.arch != EC_P_ARCH_DEPTH_ANYTHING_V3) return -1;
-  memset(out_res, 0, sizeof *out_res);
   out_res->out_H = img_H;
   out_res->out_W = img_W;
   double t0 = ec_p_now_ms();
