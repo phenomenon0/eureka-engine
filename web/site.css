@@ -143,6 +143,11 @@ code, pre, .mono {
   font-variant-numeric: tabular-nums;
 }
 
+:not(pre) > code {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
 ::selection {
   background: var(--ink);
   color: var(--bg);
@@ -779,6 +784,8 @@ pre.code-block {
   background: var(--surface-2);
   border: 1px solid var(--rule);
   color: var(--ink);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* Side-Peek Floating Drawer (ONLY floating shadow layer per Rule #7) */
@@ -957,6 +964,8 @@ pre.code-block {
   color: var(--code-ink);
   overflow-x: auto;
   white-space: nowrap;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 
 /* Inline Verified Fact Row (Flat 1px top-ruled — zero card wall) */
@@ -1224,7 +1233,7 @@ pre.code-block {
 .spine-item {
   position: relative;
   padding: 24px 24px 24px 26px;
-  border-left: 1px dashed var(--dark-rule-strong);
+  border-left: 1px dashed rgba(242, 241, 236, 0.24);
 }
 
 .spine-item::before {
@@ -1431,6 +1440,8 @@ pre.code-block {
   border-radius: var(--r);
   font-size: 0.87em;
   color: var(--ink);
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 /* ==========================================================================

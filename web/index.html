@@ -92,8 +92,7 @@
 
             <div class="hero-actions">
               <a class="btn btn-primary btn-lg" href="#install">Install Eureka</a>
-              <a class="btn btn-lg" href="./vision.html">Open SAM 3 Workbench →</a>
-              <a class="text-link" href="./models.html">Browse 45 Recipes &amp; Models →</a>
+              <a class="text-link" href="./vision.html">Open SAM 3 Workbench →</a>
             </div>
 
             <div class="install-strip" aria-label="One-line installer">
@@ -145,130 +144,130 @@
 
           <!-- Typed SVG Slot: arch-5backend-svg (5:4 | light/dark adaptive | inline-svg) -->
           <figure class="fiducial-frame arch-plate" style="margin:0;">
-            <svg viewBox="0 0 540 426" role="img" aria-label="Eureka Engine v2 5-backend execution topology diagram connecting open weights and APIs through four native pillars to CUDA, Vulkan 1.3, Metal 4, WebGPU, and SIMD CPU">
-              <!-- Outer subtle grid ticks -->
-              <g stroke="var(--rule)" stroke-width="1" fill="none">
-                <line x1="20" y1="84" x2="520" y2="84" stroke-dasharray="3 3" />
-                <line x1="20" y1="226" x2="520" y2="226" stroke-dasharray="3 3" />
-                <line x1="20" y1="274" x2="520" y2="274" />
-              </g>
-
-              <!-- Layer 1: Ingress Formats & HTTP Surface -->
-              <text x="20" y="20" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)" letter-spacing="1">01 · WEIGHTS &amp; LOCAL API SURFACE (:9932 / :8080)</text>
+            <svg viewBox="0 0 540 462" role="img" aria-label="Eureka Engine v2 5-backend execution topology diagram connecting open weights and APIs through four native pillars to CUDA, Vulkan 1.3, Metal 4, WebGPU, and SIMD CPU">
+              <!-- Tier 01: Weights & Local API Surface -->
+              <rect x="16" y="10" width="508" height="68" rx="2" fill="none" stroke="var(--rule)" stroke-dasharray="3 3" />
+              <text x="26" y="26" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)" letter-spacing="0.8">01 · WEIGHTS &amp; LOCAL API SURFACE (:9932 / :8080)</text>
               <g font-family="var(--font-mono)" font-size="11">
-                <rect x="20" y="30" width="118" height="36" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
-                <text x="79" y="52" text-anchor="middle" fill="var(--ink)">GGUF v3</text>
+                <rect x="26" y="34" width="114" height="34" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
+                <text x="83" y="55" text-anchor="middle" fill="var(--ink)">GGUF v3</text>
 
-                <rect x="148" y="30" width="134" height="36" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
-                <text x="215" y="52" text-anchor="middle" fill="var(--ink)">HF Safetensors</text>
+                <rect x="150" y="34" width="132" height="34" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
+                <text x="216" y="55" text-anchor="middle" fill="var(--ink)">HF Safetensors</text>
 
-                <rect x="292" y="30" width="96" height="36" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
-                <text x="340" y="52" text-anchor="middle" fill="var(--ink)">.strata</text>
+                <rect x="292" y="34" width="96" height="34" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
+                <text x="340" y="55" text-anchor="middle" fill="var(--ink)">.strata</text>
 
-                <rect x="398" y="30" width="122" height="36" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
-                <text x="459" y="52" text-anchor="middle" fill="var(--ink)">HTTP / CLI</text>
+                <rect x="398" y="34" width="116" height="34" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
+                <text x="456" y="55" text-anchor="middle" fill="var(--ink)">HTTP / CLI</text>
               </g>
 
-              <!-- Vertical connectors down to 4 Pillars -->
+              <!-- Dedicated Inter-Tier Channel 1 (y=78..102 — zero text) -->
               <g stroke="var(--rule-strong)" stroke-width="1">
-                <line x1="79" y1="66" x2="79" y2="108" />
-                <line x1="215" y1="66" x2="215" y2="108" />
-                <line x1="340" y1="66" x2="340" y2="108" />
-                <line x1="459" y1="66" x2="459" y2="108" />
+                <line x1="83" y1="78" x2="83" y2="102" />
+                <line x1="216" y1="78" x2="216" y2="102" />
+                <line x1="340" y1="78" x2="340" y2="102" />
+                <line x1="456" y1="78" x2="456" y2="102" />
               </g>
               <g fill="var(--accent)">
-                <rect x="76.5" y="105.5" width="5" height="5" />
-                <rect x="212.5" y="105.5" width="5" height="5" />
-                <rect x="337.5" y="105.5" width="5" height="5" />
-                <rect x="456.5" y="105.5" width="5" height="5" />
+                <rect x="80.5" y="99.5" width="5" height="5" />
+                <rect x="213.5" y="99.5" width="5" height="5" />
+                <rect x="337.5" y="99.5" width="5" height="5" />
+                <rect x="453.5" y="99.5" width="5" height="5" />
               </g>
 
-              <!-- Layer 2: 4 Native Runtime Pillars -->
-              <text x="20" y="100" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)" letter-spacing="1">02 · FOUR UNIFIED NATIVE PILLARS (ZERO PYTHON)</text>
+              <!-- Tier 02: Four Unified Native Pillars -->
+              <rect x="16" y="102" width="508" height="122" rx="2" fill="none" stroke="var(--rule)" stroke-dasharray="3 3" />
+              <text x="26" y="119" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)" letter-spacing="0.8">02 · FOUR UNIFIED NATIVE PILLARS (ZERO PYTHON)</text>
 
               <g>
-                <rect x="20" y="108" width="118" height="100" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
-                <text x="30" y="128" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">LLM &amp; MOE</text>
-                <text x="30" y="148" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">Qwen4 35B</text>
-                <text x="30" y="166" font-family="var(--font-sans)" font-size="12" fill="var(--ink-muted)">Inkling 2 Mini</text>
-                <text x="30" y="196" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">MTP · Graphs</text>
+                <rect x="26" y="128" width="114" height="86" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
+                <text x="35" y="146" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">LLM &amp; MOE</text>
+                <text x="35" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">Qwen4 35B</text>
+                <text x="35" y="182" font-family="var(--font-sans)" font-size="11.5" fill="var(--ink-muted)">Inkling 2 Mini</text>
+                <text x="35" y="204" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">MTP · Graphs</text>
 
-                <rect x="148" y="108" width="118" height="100" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
-                <text x="158" y="128" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">CREATIVE</text>
-                <text x="158" y="148" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">20 Archs</text>
-                <text x="158" y="166" font-family="var(--font-sans)" font-size="12" fill="var(--ink-muted)">45 Recipes</text>
-                <text x="158" y="196" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Img · Vid · Aud</text>
+                <rect x="150" y="128" width="114" height="86" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
+                <text x="159" y="146" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">CREATIVE</text>
+                <text x="159" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">20 Archs</text>
+                <text x="159" y="182" font-family="var(--font-sans)" font-size="11.5" fill="var(--ink-muted)">45 Recipes</text>
+                <text x="159" y="204" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">Img · Vid · Aud</text>
 
-                <rect x="276" y="108" width="118" height="100" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
-                <text x="286" y="128" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">PERCEPTION</text>
-                <text x="286" y="148" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">SAM 3 + 13</text>
-                <text x="286" y="166" font-family="var(--font-sans)" font-size="12" fill="var(--ink-muted)">Pose · OBB</text>
-                <text x="286" y="196" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Presence Gate</text>
+                <rect x="274" y="128" width="116" height="86" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
+                <text x="283" y="146" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">PERCEPTION</text>
+                <text x="283" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">SAM 3 (13 Arch)</text>
+                <text x="283" y="182" font-family="var(--font-sans)" font-size="11.5" fill="var(--ink-muted)">Pose · OBB</text>
+                <text x="283" y="204" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">Presence Gate</text>
 
-                <rect x="404" y="108" width="116" height="100" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
-                <text x="414" y="128" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">CONTROL</text>
-                <text x="414" y="148" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">Decision</text>
-                <text x="414" y="166" font-family="var(--font-sans)" font-size="12" fill="var(--ink-muted)">VRAM Broker</text>
-                <text x="414" y="196" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">0 GB Idle</text>
+                <rect x="400" y="128" width="114" height="86" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
+                <text x="409" y="146" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">CONTROL</text>
+                <text x="409" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">Decision</text>
+                <text x="409" y="182" font-family="var(--font-sans)" font-size="11.5" fill="var(--ink-muted)">VRAM Broker</text>
+                <text x="409" y="204" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">0 GB Idle</text>
               </g>
 
-              <!-- Dispatch Bus into 5 Hardware Backends -->
-              <rect x="20" y="236" width="500" height="30" rx="2" fill="var(--accent-soft)" stroke="var(--accent)" />
-              <text x="270" y="255" text-anchor="middle" font-family="var(--font-mono)" font-size="11" font-weight="500" fill="var(--accent)">ZERO-UPDATE GRAPH DISPATCH · 0 B KERNEL SPILLS · BIT-EXACT ORACLE (--exact)</text>
-
+              <!-- Dedicated Inter-Tier Channel 2 (y=224..242 — zero text) -->
               <g stroke="var(--rule-strong)" stroke-width="1">
-                <line x1="79" y1="208" x2="79" y2="236" />
-                <line x1="207" y1="208" x2="207" y2="236" />
-                <line x1="335" y1="208" x2="335" y2="236" />
-                <line x1="462" y1="208" x2="462" y2="236" />
+                <line x1="83" y1="224" x2="83" y2="242" />
+                <line x1="207" y1="224" x2="207" y2="242" />
+                <line x1="332" y1="224" x2="332" y2="242" />
+                <line x1="457" y1="224" x2="457" y2="242" />
+              </g>
 
-                <line x1="66" y1="266" x2="66" y2="306" />
-                <line x1="168" y1="266" x2="168" y2="306" />
-                <line x1="270" y1="266" x2="270" y2="306" />
-                <line x1="372" y1="266" x2="372" y2="306" />
-                <line x1="474" y1="266" x2="474" y2="306" />
+              <!-- Dispatch Bus -->
+              <rect x="16" y="242" width="508" height="28" rx="2" fill="var(--accent-soft)" stroke="var(--accent)" />
+              <text x="270" y="260" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">ZERO-UPDATE GRAPH DISPATCH · 0 B KERNEL SPILLS · BIT-EXACT ORACLE (--exact)</text>
+
+              <!-- Dedicated Inter-Tier Channel 3 (y=270..294 — zero text) -->
+              <g stroke="var(--rule-strong)" stroke-width="1">
+                <line x1="71" y1="270" x2="71" y2="294" />
+                <line x1="170" y1="270" x2="170" y2="294" />
+                <line x1="270" y1="270" x2="270" y2="294" />
+                <line x1="370" y1="270" x2="370" y2="294" />
+                <line x1="469" y1="270" x2="469" y2="294" />
               </g>
               <g fill="var(--accent)">
-                <rect x="63.5" y="303.5" width="5" height="5" />
-                <rect x="165.5" y="303.5" width="5" height="5" />
-                <rect x="267.5" y="303.5" width="5" height="5" />
-                <rect x="369.5" y="303.5" width="5" height="5" />
-                <rect x="471.5" y="303.5" width="5" height="5" />
+                <rect x="68.5" y="291.5" width="5" height="5" />
+                <rect x="167.5" y="291.5" width="5" height="5" />
+                <rect x="267.5" y="291.5" width="5" height="5" />
+                <rect x="367.5" y="291.5" width="5" height="5" />
+                <rect x="466.5" y="291.5" width="5" height="5" />
               </g>
 
-              <!-- Layer 3: 5 Native Hardware Backends -->
-              <text x="20" y="294" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)" letter-spacing="1">03 · FIVE NATIVE HARDWARE BACKENDS</text>
+              <!-- Tier 03: Five Native Hardware Backends -->
+              <rect x="16" y="294" width="508" height="156" rx="2" fill="none" stroke="var(--rule)" stroke-dasharray="3 3" />
+              <text x="26" y="312" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)" letter-spacing="0.8">03 · FIVE NATIVE HARDWARE BACKENDS</text>
 
               <g>
-                <rect x="20" y="306" width="92" height="102" rx="2" fill="var(--surface-2)" stroke="var(--accent)" />
-                <text x="29" y="327" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">CUDA</text>
-                <text x="29" y="346" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">sm_75..120</text>
-                <text x="29" y="362" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">HMMA/IMMA</text>
-                <text x="29" y="394" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">490 FPS</text>
+                <rect x="26" y="322" width="90" height="116" rx="2" fill="var(--surface-2)" stroke="var(--accent)" />
+                <text x="35" y="343" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">CUDA</text>
+                <text x="35" y="363" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">sm_75..120</text>
+                <text x="35" y="379" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">HMMA/IMMA</text>
+                <text x="35" y="424" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">490 FPS</text>
 
-                <rect x="122" y="306" width="92" height="102" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
-                <text x="131" y="327" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">Vulkan</text>
-                <text x="131" y="346" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">1.3 SPIR-V</text>
-                <text x="131" y="362" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">CoopMat/BDA</text>
-                <text x="131" y="394" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">366 FPS</text>
+                <rect x="125" y="322" width="90" height="116" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
+                <text x="134" y="343" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">Vulkan</text>
+                <text x="134" y="363" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">1.3 SPIR-V</text>
+                <text x="134" y="379" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">CoopMat/BDA</text>
+                <text x="134" y="424" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">366 FPS</text>
 
-                <rect x="224" y="306" width="92" height="102" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
-                <text x="233" y="327" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">Metal 4</text>
-                <text x="233" y="346" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Apple M-ser</text>
-                <text x="233" y="362" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">SIMD MSL</text>
-                <text x="233" y="394" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Unified Mem</text>
+                <rect x="225" y="322" width="90" height="116" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
+                <text x="234" y="343" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">Metal 4</text>
+                <text x="234" y="363" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">Apple M-ser</text>
+                <text x="234" y="379" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">SIMD MSL</text>
+                <text x="234" y="424" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Unified Mem</text>
 
-                <rect x="326" y="306" width="92" height="102" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
-                <text x="335" y="327" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">WebGPU</text>
-                <text x="335" y="346" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">WGSL + WASM</text>
-                <text x="335" y="362" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Dawn/Tint</text>
-                <text x="335" y="394" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">0 B Server</text>
+                <rect x="325" y="322" width="90" height="116" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
+                <text x="334" y="343" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">WebGPU</text>
+                <text x="334" y="363" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">WGSL + WASM</text>
+                <text x="334" y="379" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">Dawn/Tint</text>
+                <text x="334" y="424" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">0 B Server</text>
 
-                <rect x="428" y="306" width="92" height="102" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
-                <text x="437" y="327" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">CPU</text>
-                <text x="437" y="346" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">AVX2 / FMA</text>
-                <text x="437" y="362" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">ARM NEON</text>
-                <text x="437" y="394" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">cos 1.0000</text>
+                <rect x="424" y="322" width="90" height="116" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" />
+                <text x="433" y="343" font-family="var(--font-mono)" font-size="11.5" font-weight="500" fill="var(--ink)">CPU</text>
+                <text x="433" y="363" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">AVX2 / FMA</text>
+                <text x="433" y="379" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">ARM NEON</text>
+                <text x="433" y="424" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">cos 1.0000</text>
               </g>
             </svg>
             <figcaption class="plate-caption">
@@ -310,7 +309,7 @@
                 <span class="tab-idx">03</span><span>Creative A/V (20 Arch)</span>
               </button>
               <button class="tab-btn" role="tab" type="button" id="tab-vision" aria-controls="pane-vision" aria-selected="false" data-tab-btn="vision">
-                <span class="tab-idx">04</span><span>SAM 3 &amp; 13 Vision</span>
+                <span class="tab-idx">04</span><span>SAM 3 &amp; Perception (13)</span>
               </button>
             </div>
             <div class="bench-hw-tag">1× RTX 3090 (sm_86 · 24 GiB · CUDA 13.1 · Vulkan 1.3 CoopMat)</div>
@@ -716,8 +715,8 @@ ledger:   receipts/v2-frontier-swarm/LEDGER.md</pre>
                 <td class="nowrap"><a class="text-link" href="./models.html#recipes">45 Recipes →</a></td>
               </tr>
               <tr>
-                <td class="nowrap"><strong>03 · SAM 3 &amp; Perception</strong></td>
-                <td>From-scratch SAM 3 (Presence Head + multi-object video tracker), RT-DETR, RF-DETR, D-FINE, Grounding-DINO, OWL-v2, YOLOv11/12/Pose/OBB, Depth V2/V3</td>
+                <td class="nowrap"><strong>03 · Perception (13 Arch)</strong></td>
+                <td>From-scratch SAM 3 (Presence Head + multi-object video tracker) plus 12 unified detectors &amp; depth models: RT-DETR, RF-DETR, D-FINE, Grounding-DINO, OWL-v2, YOLOv11/12/Pose/OBB, Depth V2/V3</td>
                 <td class="num">490.2 FPS ViT-B CUDA<br /><span class="ink-muted">365.9 FPS Vulkan CoopMat</span></td>
                 <td class="nowrap"><span class="mono">CUDA · Vk · Metal · WGSL · CPU</span></td>
                 <td class="nowrap"><a class="text-link" href="./vision.html">Vision Workbench →</a></td>
@@ -788,19 +787,21 @@ ledger:   receipts/v2-frontier-swarm/LEDGER.md</pre>
             <svg viewBox="0 0 360 180" role="img" aria-label="CUDA SM75 through SM120 register spill verification chart showing zero stack and local memory spills across 252 kernel builds">
               <rect x="0.5" y="0.5" width="359" height="179" fill="#101211" stroke="#282D2A" />
               <g font-family="var(--font-mono)" font-size="10" fill="#A0A39D">
-                <text x="14" y="24">TARGET</text>
-                <text x="98" y="24">KERNELS</text>
-                <text x="180" y="24">STL / LDL</text>
-                <text x="292" y="24">STATUS</text>
+                <text x="14" y="23">TARGET</text>
+                <text x="96" y="23">KERNELS</text>
+                <text x="176" y="23">SPILL (0 B)</text>
+                <text x="292" y="23">STATUS</text>
               </g>
-              <line x1="12" y1="32" x2="348" y2="32" stroke="#282D2A" />
+              <line x1="12" y1="31" x2="348" y2="31" stroke="#282D2A" />
+              <!-- Crisp 0 B vertical origin baseline -->
+              <line x1="180" y1="38" x2="180" y2="168" stroke="#39C6A4" stroke-width="1.5" />
               <g font-family="var(--font-mono)" font-size="10.5">
-                <text x="14" y="52" fill="#F2F1EC">sm_75</text><text x="98" y="52" fill="#A0A39D">42 / 42</text><rect x="180" y="45" width="84" height="6" fill="#1F2321" /><rect x="180" y="45" width="3" height="6" fill="#39C6A4" /><text x="292" y="52" fill="#39C6A4">0 B PASS</text>
-                <text x="14" y="74" fill="#F2F1EC">sm_80</text><text x="98" y="74" fill="#A0A39D">42 / 42</text><rect x="180" y="67" width="84" height="6" fill="#1F2321" /><rect x="180" y="67" width="3" height="6" fill="#39C6A4" /><text x="292" y="74" fill="#39C6A4">0 B PASS</text>
-                <text x="14" y="96" fill="#F2F1EC">sm_86</text><text x="98" y="96" fill="#A0A39D">42 + 131</text><rect x="180" y="89" width="84" height="6" fill="#1F2321" /><rect x="180" y="89" width="3" height="6" fill="#39C6A4" /><text x="292" y="96" fill="#39C6A4">0 B PASS</text>
-                <text x="14" y="118" fill="#F2F1EC">sm_89</text><text x="98" y="118" fill="#A0A39D">42 / 42</text><rect x="180" y="111" width="84" height="6" fill="#1F2321" /><rect x="180" y="111" width="3" height="6" fill="#39C6A4" /><text x="292" y="118" fill="#39C6A4">0 B PASS</text>
-                <text x="14" y="140" fill="#F2F1EC">sm_90</text><text x="98" y="140" fill="#A0A39D">42 / 42</text><rect x="180" y="133" width="84" height="6" fill="#1F2321" /><rect x="180" y="133" width="3" height="6" fill="#39C6A4" /><text x="292" y="140" fill="#39C6A4">0 B PASS</text>
-                <text x="14" y="162" fill="#F2F1EC">sm_120</text><text x="98" y="162" fill="#A0A39D">42 / 42</text><rect x="180" y="155" width="84" height="6" fill="#1F2321" /><rect x="180" y="155" width="3" height="6" fill="#39C6A4" /><text x="292" y="162" fill="#39C6A4">0 B PASS</text>
+                <text x="14" y="52" fill="#F2F1EC">sm_75</text><text x="96" y="52" fill="#A0A39D">42 / 42</text><rect x="180" y="45" width="84" height="6" fill="#151817" stroke="#282D2A" /><text x="292" y="52" fill="#39C6A4">0 B PASS</text>
+                <text x="14" y="74" fill="#F2F1EC">sm_80</text><text x="96" y="74" fill="#A0A39D">42 / 42</text><rect x="180" y="67" width="84" height="6" fill="#151817" stroke="#282D2A" /><text x="292" y="74" fill="#39C6A4">0 B PASS</text>
+                <text x="14" y="96" fill="#F2F1EC">sm_86</text><text x="96" y="96" fill="#A0A39D">42 + 131</text><rect x="180" y="89" width="84" height="6" fill="#151817" stroke="#282D2A" /><text x="292" y="96" fill="#39C6A4">0 B PASS</text>
+                <text x="14" y="118" fill="#F2F1EC">sm_89</text><text x="96" y="118" fill="#A0A39D">42 / 42</text><rect x="180" y="111" width="84" height="6" fill="#151817" stroke="#282D2A" /><text x="292" y="118" fill="#39C6A4">0 B PASS</text>
+                <text x="14" y="140" fill="#F2F1EC">sm_90</text><text x="96" y="140" fill="#A0A39D">42 / 42</text><rect x="180" y="133" width="84" height="6" fill="#151817" stroke="#282D2A" /><text x="292" y="140" fill="#39C6A4">0 B PASS</text>
+                <text x="14" y="162" fill="#F2F1EC">sm_120</text><text x="96" y="162" fill="#A0A39D">42 / 42</text><rect x="180" y="155" width="84" height="6" fill="#151817" stroke="#282D2A" /><text x="292" y="162" fill="#39C6A4">0 B PASS</text>
               </g>
             </svg>
             <p>Every hot kernel fits inside on-chip registers from Turing through Blackwell without local-memory spill traffic.</p>
@@ -815,22 +816,22 @@ ledger:   receipts/v2-frontier-swarm/LEDGER.md</pre>
             <svg viewBox="0 0 360 180" role="img" aria-label="Paired binary size comparison showing ELF shrinking from 18.61 to 16.77 MiB and CUDA fatbin shrinking from 15.86 to 13.46 MiB across 15 feature commits">
               <rect x="0.5" y="0.5" width="359" height="179" fill="#101211" stroke="#282D2A" />
               <g font-family="var(--font-mono)" font-size="10">
-                <text x="14" y="24" fill="#A0A39D">eureka-creative-serve ELF</text>
-                <text x="346" y="24" text-anchor="end" fill="#39C6A4">-1.75 MiB</text>
-                <rect x="14" y="32" width="318" height="12" fill="#282D2A" />
-                <text x="20" y="41.5" fill="#A0A39D" font-size="9">base 18.61 MiB</text>
-                <rect x="14" y="47" width="286" height="12" fill="#39C6A4" />
-                <text x="20" y="56.5" fill="#101211" font-size="9">v2   16.77 MiB</text>
+                <text x="14" y="24" fill="#F2F1EC">creative-serve ELF</text>
+                <text x="346" y="24" text-anchor="end" fill="#39C6A4">18.61 → 16.77 MiB (-1.75)</text>
+                <text x="14" y="42" fill="#A0A39D">base</text>
+                <rect x="52" y="34" width="294" height="8" fill="#343A37" />
+                <text x="14" y="56" fill="#39C6A4">v2</text>
+                <rect x="52" y="48" width="265" height="8" fill="#39C6A4" />
 
-                <text x="14" y="84" fill="#A0A39D">eureka-creative-serve .nv_fatbin</text>
-                <text x="346" y="84" text-anchor="end" fill="#39C6A4">-2.29 MiB</text>
-                <rect x="14" y="92" width="272" height="12" fill="#282D2A" />
-                <text x="20" y="101.5" fill="#A0A39D" font-size="9">base 15.86 MiB</text>
-                <rect x="14" y="107" width="231" height="12" fill="#39C6A4" />
-                <text x="20" y="116.5" fill="#101211" font-size="9">v2   13.46 MiB</text>
+                <text x="14" y="86" fill="#F2F1EC">creative-serve .nv_fatbin</text>
+                <text x="346" y="86" text-anchor="end" fill="#39C6A4">15.86 → 13.46 MiB (-2.29)</text>
+                <text x="14" y="104" fill="#A0A39D">base</text>
+                <rect x="52" y="96" width="250" height="8" fill="#343A37" />
+                <text x="14" y="118" fill="#39C6A4">v2</text>
+                <rect x="52" y="110" width="212" height="8" fill="#39C6A4" />
 
                 <line x1="14" y1="136" x2="346" y2="136" stroke="#282D2A" stroke-dasharray="3 3" />
-                <text x="14" y="154" fill="#A0A39D">ec-bench ELF: -1.60 MiB · fatbin: -1.76 MiB</text>
+                <text x="14" y="153" fill="#A0A39D">ec-bench ELF: -1.60 MiB · fatbin: -1.76 MiB</text>
                 <text x="14" y="169" fill="#F2F1EC">50 duplicate CUDA kernels deleted</text>
               </g>
             </svg>
