@@ -298,11 +298,19 @@ static inline uint64_t g4_gguf_read_u64(G4Rd* r, uint32_t t) {
     case 3:  return (uint64_t)(int64_t)(int16_t)g4_u16(r);
     case 4:  return g4_u32(r);
     case 5:  return (uint64_t)(int64_t)(int32_t)g4_u32(r);
-    case 6:  return (uint64_t)g4_f32(r);
+    case 6: {
+      double v = (double)g4_f32(r);
+      if (!isfinite(v) || v < 0.0 || v >= 18446744073709551616.0) { r->bad = 1; return 0; }
+      return (uint64_t)v;
+    }
     case 7:  return g4_u8(r) ? 1ull : 0ull;
     case 10: return g4_u64(r);
     case 11: return g4_u64(r);
-    case 12: return (uint64_t)g4_f64(r);
+    case 12: {
+      double v = g4_f64(r);
+      if (!isfinite(v) || v < 0.0 || v >= 18446744073709551616.0) { r->bad = 1; return 0; }
+      return (uint64_t)v;
+    }
     default: r->bad = 1; return 0;
   }
 }
@@ -956,12 +964,14 @@ static inline int g4_encode_chat_turn(const G4Tokenizer* tok, const char* sys_ms
                                       int enable_thinking, int32_t* out, int cap) {
   int n = 0;
   if (tok->add_bos && tok->bos >= 0 && n < cap) out[n++] = tok->bos;
-  if (sys_msg && *sys_msg) {
+  if ((sys_msg && *sys_msg) || enable_thinking) {
     n += g4_tok_encode_ex(tok, "<|turn>system\n", 0, 1, out + n, cap - n);
     if (enable_thinking) {
-      n += g4_tok_encode_ex(tok, "<|think|>", 0, 1, out + n, cap - n);
+      n += g4_tok_encode_ex(tok, "<|think|>\n", 0, 1, out + n, cap - n);
     }
-    n += g4_tok_encode_ex(tok, sys_msg, 0, 0, out + n, cap - n);
+    if (sys_msg && *sys_msg) {
+      n += g4_tok_encode_ex(tok, sys_msg, 0, 0, out + n, cap - n);
+    }
     n += g4_tok_encode_ex(tok, "<turn|>\n", 0, 1, out + n, cap - n);
   }
   n += g4_tok_encode_ex(tok, "<|turn>user\n", 0, 1, out + n, cap - n);
@@ -1265,7 +1275,7 @@ static inline int g4_parse_gguf_file(G4ModelMeta* m, const char* path, int load_
     snprintf(err, err_cap, "%s: corrupt/truncated GGUF header", path);
     return -1;
   }
-  if (!align || (align & (align - 1))) align = 32;
+  if (!align || align > (1ull << 24) || (align & (align - 1))) align = 32;
   data_off = (data_off + align - 1ull) & ~(align - 1ull);
   uint64_t fsz = (uint64_t)st.st_size;
   for (size_t i = old_n; i < m->n_tensors; i++) {

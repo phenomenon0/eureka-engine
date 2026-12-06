@@ -1145,7 +1145,7 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
     }
 
     // 2h. Shared Dense MLP (`ffn_gate`, `ffn_up`, GeGLU, `ffn_down`)
-    if (M == 1 && !exact) {
+    if (M == 1 && !exact && L->ffn_gate.ty == L->ffn_up.ty) {
       int ty_gu = (int)L->ffn_gate.ty;
       void* gargs[] = { (void*)&L->ffn_gate.ptr, (void*)&L->ffn_up.ptr, &ty_gu,
                         &rt->d_mlp_q8, &rt->d_sh_gate, &H, &FF };
@@ -2161,9 +2161,9 @@ static inline int llb_gemma4_main(int argc, char** argv) {
 
   // ---- Benchmark Mode (--bench) ---------------------------------------------
   if (do_bench) {
-    if (bench_pp < 1) bench_pp = 1;
-    if (bench_pp + bench_tg > rt->ctx_cap) {
-      fprintf(stderr, "gemma4: --pp %d + --tg %d exceeds --ctx %d\n", bench_pp, bench_tg, rt->ctx_cap);
+    if (bench_pp < 1 || bench_pp > 131072 || bench_tg < 1 || bench_tg > 65535 ||
+        (int64_t)bench_pp + (int64_t)bench_tg > (int64_t)rt->ctx_cap) {
+      fprintf(stderr, "gemma4: invalid --pp %d / --tg %d for --ctx %d\n", bench_pp, bench_tg, rt->ctx_cap);
       g4_rt_free(rt); free(rt); return 1;
     }
     int32_t* pids = (int32_t*)malloc((size_t)bench_pp * sizeof(int32_t));
@@ -2337,9 +2337,16 @@ static inline int llb_gemma4_main(int argc, char** argv) {
       const jv* pp_j = json_get(req, "pp");
       const jv* tg_j = json_get(req, "tg");
       const jv* tier_b = json_get(req, "tier");
-      int bpp = (pp_j && pp_j->type == J_NUM && pp_j->num > 0) ? (int)pp_j->num : 512;
-      int btg = (tg_j && tg_j->type == J_NUM && tg_j->num > 0) ? (int)tg_j->num : 128;
-      if (bpp + btg > rt->ctx_cap) {
+      int bpp = 512, btg = 128, bad_b = 0;
+      if (pp_j) {
+        if (pp_j->type != J_NUM || !isfinite(pp_j->num) || pp_j->num < 1.0 || pp_j->num > 131072.0) bad_b = 1;
+        else bpp = (int)pp_j->num;
+      }
+      if (tg_j) {
+        if (tg_j->type != J_NUM || !isfinite(tg_j->num) || tg_j->num < 1.0 || tg_j->num > 65535.0) bad_b = 1;
+        else btg = (int)tg_j->num;
+      }
+      if (bad_b || (int64_t)bpp + (int64_t)btg > (int64_t)rt->ctx_cap) {
         fputs("{\"error\":\"bench exceeds ctx\"}\n", stdout); fflush(stdout);
         json_free(req); continue;
       }
@@ -2394,8 +2401,10 @@ static inline int llb_gemma4_main(int argc, char** argv) {
     const jv* tier_j = json_get(req, "tier");
     const jv* sp_j = json_get(req, "special");
     const jv* nv = json_get(req, "n");
-    int max_n = (nv && nv->type == J_NUM && nv->num > 0) ? (int)nv->num : 256;
-    if (max_n > 65535) max_n = 65535;
+    int max_n = 256;
+    if (nv && nv->type == J_NUM && isfinite(nv->num) && nv->num >= 1.0) {
+      max_n = (nv->num >= 65535.0) ? 65535 : (int)nv->num;
+    }
     int parse_special = (sp_j && sp_j->type == J_BOOL) ? (sp_j->b ? 1 : 0) : 1;
 
     int pn = 0;
@@ -2407,7 +2416,7 @@ static inline int llb_gemma4_main(int argc, char** argv) {
         for (size_t i = 0; i < pids_j->n; i++) {
           if (!pids_j->items[i] || pids_j->items[i]->type != J_NUM) { bad_tok = 1; break; }
           double v = pids_j->items[i]->num;
-          if (!(v >= 0.0) || v >= (double)rt->meta.hp.n_vocab || (double)(int32_t)v != v) { bad_tok = 1; break; }
+          if (!isfinite(v) || v < 0.0 || v >= (double)rt->meta.hp.n_vocab || (double)(int32_t)v != v) { bad_tok = 1; break; }
           pids[pn++] = (int32_t)v;
         }
       }

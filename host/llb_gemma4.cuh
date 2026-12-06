@@ -1391,8 +1391,8 @@ static __device__ __forceinline__ void g4_impl_flash_prefill_tc(
       for (int o = 8; o > 0; o >>= 1) rmax = fmaxf(rmax, __shfl_xor_sync(0xffffffffu, rmax, o));
       float om = s_m[rr];
       float nm = fmaxf(om, rmax);
-      float al = (om > -3.0e38f) ? expf(om - nm) : 0.0f;
-      float pv = valid ? expf(sc - nm) : 0.0f;
+      float al = (om > -3.0e38f) ? __expf(om - nm) : 0.0f;
+      float pv = valid ? __expf(sc - nm) : 0.0f;
       float rsum = pv;
       #pragma unroll
       for (int o = 8; o > 0; o >>= 1) rsum += __shfl_xor_sync(0xffffffffu, rsum, o);
@@ -1437,8 +1437,8 @@ static __device__ __forceinline__ void g4_impl_flash_prefill_tc(
     __syncthreads();
   }
 
-  float il0 = (s_l[gid] > 0.0f) ? (1.0f / s_l[gid]) : 0.0f;
-  float il1 = (s_l[gid + 8] > 0.0f) ? (1.0f / s_l[gid + 8]) : 0.0f;
+  float il0 = (s_l[gid] > 0.0f) ? __fdividef(1.0f, s_l[gid]) : 0.0f;
+  float il1 = (s_l[gid + 8] > 0.0f) ? __fdividef(1.0f, s_l[gid + 8]) : 0.0f;
   #pragma unroll
   for (int nt = 0; nt < 8; nt++) {
     int c0 = k_off_w + nt * 8 + 2 * tig;
@@ -1457,7 +1457,7 @@ static __device__ __forceinline__ void g4_impl_flash_prefill_tc(
 #endif
 }
 
-extern "C" __global__ void __launch_bounds__(128) g4_flash_prefill_tc_256(
+extern "C" __global__ void __launch_bounds__(128, 2) g4_flash_prefill_tc_256(
     const float* __restrict__ q, const u16* __restrict__ kv_k, const u16* __restrict__ kv_v,
     float* __restrict__ out, int pos0, int M, int n_head, int n_kv, int swa_win, int kv_cap_mask) {
   g4_impl_flash_prefill_tc<256, 4>(q, kv_k, kv_v, out, pos0, M, n_head, n_kv, swa_win, kv_cap_mask);
