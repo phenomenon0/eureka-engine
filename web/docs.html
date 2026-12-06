@@ -763,13 +763,13 @@ eureka repack verify  gemma4_mm4.eukc --json</pre>
 
         <h3>2. Creative Discovery &amp; Generation — <code>/v1/creative/{architectures,recipes}</code> &amp; <code>/v1/images/generations</code></h3>
         <div class="doc-code">
-          <div class="doc-code-bar"><span>http · Query architectures &amp; 45 recipes, then generate</span><button type="button" class="btn btn-sm" data-copy="curl -s http://127.0.0.1:8080/v1/creative/architectures&#10;curl -s http://127.0.0.1:8080/v1/creative/recipes&#10;&#10;curl -s http://127.0.0.1:8080/v1/images/generations \&#10;  -H 'Content-Type: application/json' \&#10;  -d '{&quot;prompt&quot;:&quot;brutalist concrete pavilion over Norwegian fjord at dawn, 24mm tilt-shift&quot;,&quot;checkpoint&quot;:&quot;z_image_turbo_bf16&quot;,&quot;width&quot;:1152,&quot;height&quot;:896,&quot;steps&quot;:8,&quot;seed&quot;:2026,&quot;tier&quot;:&quot;fast&quot;}'">Copy</button></div>
-          <pre># List 13 engine architecture families (covering all 20 HF models) + all 45 builtin recipes
-curl -s http://127.0.0.1:8080/v1/creative/architectures
-curl -s http://127.0.0.1:8080/v1/creative/recipes
+          <div class="doc-code-bar"><span>http · Query architectures &amp; 55 recipes, then generate</span><button type="button" class="btn btn-sm" data-copy="curl -s http://127.0.0.1:8099/v1/creative/architectures&#10;curl -s http://127.0.0.1:8099/v1/creative/recipes&#10;&#10;curl -s http://127.0.0.1:8099/v1/images/generations \&#10;  -H 'Content-Type: application/json' \&#10;  -d '{&quot;prompt&quot;:&quot;brutalist concrete pavilion over Norwegian fjord at dawn, 24mm tilt-shift&quot;,&quot;checkpoint&quot;:&quot;z_image_turbo_bf16&quot;,&quot;width&quot;:1152,&quot;height&quot;:896,&quot;steps&quot;:8,&quot;seed&quot;:2026,&quot;tier&quot;:&quot;fast&quot;}'">Copy</button></div>
+          <pre># List all 28 HF creative models + all 55 builtin recipes
+curl -s http://127.0.0.1:8099/v1/creative/architectures
+curl -s http://127.0.0.1:8099/v1/creative/recipes
 
 # Generate image (same pattern for /v1/videos/generations, /v1/audio/music, /v1/3d/generations)
-curl -s http://127.0.0.1:8080/v1/images/generations \
+curl -s http://127.0.0.1:8099/v1/images/generations \
   -H 'Content-Type: application/json' \
   -d '{
     "prompt": "brutalist concrete pavilion over Norwegian fjord at dawn, 24mm tilt-shift",
