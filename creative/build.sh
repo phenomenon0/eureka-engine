@@ -67,7 +67,7 @@ C_OBJS=(
   "$OUT/obj/ec_recipes.o"
 )
 
-PORTABLE_CUS=(ec_dit ec_vram_pool ec_models ec_lora ec_flux2 ec_acestep ec_trellis2 ec_wan22)
+PORTABLE_CUS=(ec_av_turbo ec_dit ec_vram_pool ec_models ec_lora ec_flux2 ec_acestep ec_trellis2 ec_wan22)
 CUDA_FRONTIER_CUS=(ec_zimage ec_idol ec_ltx2)
 
 if [ "$EC_BACKEND" = "cuda" ]; then
@@ -85,7 +85,7 @@ if [ "$EC_BACKEND" = "cuda" ]; then
   wait_jobs
 
   GPU_OBJS=(
-    "$OUT/obj/ec_kernels.o" "$OUT/obj/ec_ops.o"
+    "$OUT/obj/ec_kernels.o" "$OUT/obj/ec_ops.o" "$OUT/obj/ec_av_turbo.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
     "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_zimage.o" "$OUT/obj/ec_acestep.o"
     "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_idol.o" "$OUT/obj/ec_wan22.o" "$OUT/obj/ec_ltx2.o"
@@ -113,6 +113,7 @@ elif [ "$EC_BACKEND" = "vulkan" ]; then
   GPU_OBJS=(
     "$OUT/obj/ec_backend_vulkan.o"
     "$OUT/obj/ec_frontier_stubs.o"
+    "$OUT/obj/ec_av_turbo.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
     "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
   )
@@ -170,6 +171,7 @@ elif [ "$EC_BACKEND" = "metal" ]; then
   GPU_OBJS=(
     "$OUT/obj/ec_backend_metal.o"
     "$OUT/obj/ec_frontier_stubs.o"
+    "$OUT/obj/ec_av_turbo.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
     "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
   )

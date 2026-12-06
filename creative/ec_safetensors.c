@@ -276,6 +276,10 @@ int ec_st_write_simple(
     off = end;
   }
   if (st_hdr_appendf(&hdr, &pos, &cap, "}") != 0) { free(hdr); return -1; }
+  // Space-pad JSON header to 8-byte alignment so mmap'd F32/BF16/F64 payloads are 8-byte aligned
+  while ((pos & 7u) != 0) {
+    if (st_hdr_appendf(&hdr, &pos, &cap, " ") != 0) { free(hdr); return -1; }
+  }
 
   FILE *f = fopen(path, "wb");
   if (!f) { free(hdr); return -1; }

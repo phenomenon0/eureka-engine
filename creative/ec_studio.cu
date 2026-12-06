@@ -424,6 +424,67 @@ static int resolve_lora_stack(
   return st_resolve_lora_stack(&st->vault, in, n_in, out);
 }
 
+static const char k_studio_3d_hero_fmt[] =
+    "Single isolated 3D turntable product cutout of %s, three-quarter front-elevated view, "
+    "100mm telephoto lens with zero distortion, full object floating cleanly centered with 18%% "
+    "empty margin on all four sides, even shadowless neutral softbox lighting, flat solid uniform "
+    "neutral medium-gray #888888 void background with zero gradient and zero cast shadows, crisp "
+    "true material albedo, no studio wall, no table, no floor, no horizon, no props, no text";
+
+static int studio_gen_hero_ref_rgb(
+    ec_studio_t *st, const char *prompt, uint32_t seed, int w, int h,
+    int upscale_zimage_1mp, int flux_fallback_on_fail,
+    const char *ref_png_or_null, ec_progress_cb_t cb, void *cb_ctx,
+    uint8_t **out_rgb, int *out_w, int *out_h, double *out_ms) {
+  int z_ready = (st->zimage && ec_zimage_is_ready(st->zimage));
+  int f_ready = (st->flux2 && ec_flux2_is_ready(st->flux2));
+  if (!z_ready && !f_ready) return -1;
+  fx_cb_bridge_t bridge = { cb, cb_ctx };
+  int rc = -1;
+  if (z_ready) {
+    int zw = w, zh = h;
+    if (upscale_zimage_1mp && zw < 1024 && zh < 1024) {
+      if (zw >= zh) { zh = ((h * 1024 / w + 15) & ~15); zw = 1024; }
+      else          { zw = ((w * 1024 / h + 15) & ~15); zh = 1024; }
+      if (zw < 512) zw = 512;
+      if (zh < 512) zh = 512;
+    }
+    ec_zimage_req_t zreq = {};
+    zreq.prompt = prompt; zreq.seed = seed; zreq.width = zw; zreq.height = zh; zreq.steps = 8; zreq.shift = 3.0f;
+    ec_zimage_res_t zres = {};
+    pthread_mutex_lock(&st->gpu_mu);
+    studio_evict_other_engines_locked(st, 5);
+    rc = ec_zimage_generate_rgb(st->zimage, &zreq, out_rgb, ref_png_or_null,
+                                cb ? tr_ref_progress_bridge : NULL, &bridge, &zres);
+    ec_zimage_unload_vram(st->zimage);
+    pthread_mutex_unlock(&st->gpu_mu);
+    if (rc == 0 && *out_rgb) {
+      if (out_w) *out_w = zres.width;
+      if (out_h) *out_h = zres.height;
+      if (out_ms) *out_ms = zres.total_ms;
+      return 0;
+    }
+  }
+  if ((rc != 0 || !*out_rgb) && rc != -2 && f_ready && (!z_ready || flux_fallback_on_fail)) {
+    ec_flux2_req_t freq = {};
+    freq.prompt = prompt; freq.seed = seed; freq.width = w; freq.height = h; freq.steps = 4; freq.tier = EC_TIER_EXACT;
+    ec_flux2_res_t fres = {};
+    pthread_mutex_lock(&st->gpu_mu);
+    studio_evict_other_engines_locked(st, 1);
+    rc = ec_flux2_generate_rgb(st->flux2, &freq, out_rgb, ref_png_or_null,
+                               cb ? tr_ref_progress_bridge : NULL, &bridge, &fres);
+    ec_flux2_unload_vram(st->flux2);
+    pthread_mutex_unlock(&st->gpu_mu);
+    if (rc == 0 && *out_rgb) {
+      if (out_w) *out_w = fres.width;
+      if (out_h) *out_h = fres.height;
+      if (out_ms) *out_ms = fres.total_ms;
+      return 0;
+    }
+  }
+  return rc;
+}
+
 extern "C" int ec_studio_gen_image_v8(
     ec_studio_t *st, const ec_studio_image_v8_t *req,
     ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
@@ -634,35 +695,11 @@ extern "C" int ec_studio_gen_3d_v8(
     double ref_ms = 0.0;
     if (!in_rgb && ((st->zimage && ec_zimage_is_ready(st->zimage)) || (st->flux2 && ec_flux2_is_ready(st->flux2)))) {
       char hero_prompt[1536], ref_png[256];
-      snprintf(hero_prompt, sizeof hero_prompt,
-          "Single isolated 3D turntable product cutout of %s, three-quarter front-elevated view, 100mm telephoto lens with zero distortion, full object floating cleanly centered with 18%% empty margin on all four sides, even shadowless neutral softbox lighting, flat solid uniform neutral medium-gray #888888 void background with zero gradient and zero cast shadows, crisp true material albedo, no studio wall, no table, no floor, no horizon, no props, no text",
-          (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
+      snprintf(hero_prompt, sizeof hero_prompt, k_studio_3d_hero_fmt,
+               (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
       st_artifact_path(ref_png, sizeof ref_png, st->artifact_dir, "idol_%u_%08x_ref.png", req->seed, tag32);
-      int rc_ref = -1;
-      if (st->zimage && ec_zimage_is_ready(st->zimage)) {
-        ec_zimage_req_t zreq = {};
-        zreq.prompt = hero_prompt; zreq.seed = req->seed; zreq.width = 1024; zreq.height = 1024; zreq.steps = 8; zreq.shift = 3.0f;
-        ec_zimage_res_t zres = {};
-        pthread_mutex_lock(&st->gpu_mu);
-        studio_evict_other_engines_locked(st, 5);
-        rc_ref = ec_zimage_generate_rgb(st->zimage, &zreq, &in_rgb, ref_png,
-                                        cb ? tr_ref_progress_bridge : NULL, &bridge, &zres);
-        ec_zimage_unload_vram(st->zimage);
-        pthread_mutex_unlock(&st->gpu_mu);
-        if (rc_ref == 0 && in_rgb) { in_w = zres.width; in_h = zres.height; ref_ms = zres.total_ms; }
-      }
-      if ((rc_ref != 0 || !in_rgb) && rc_ref != -2 && st->flux2 && ec_flux2_is_ready(st->flux2)) {
-        ec_flux2_req_t freq = {};
-        freq.prompt = hero_prompt; freq.seed = req->seed; freq.width = 1024; freq.height = 1024; freq.steps = 4; freq.tier = EC_TIER_EXACT;
-        ec_flux2_res_t fres = {};
-        pthread_mutex_lock(&st->gpu_mu);
-        studio_evict_other_engines_locked(st, 1);
-        rc_ref = ec_flux2_generate_rgb(st->flux2, &freq, &in_rgb, ref_png,
-                                       cb ? tr_ref_progress_bridge : NULL, &bridge, &fres);
-        ec_flux2_unload_vram(st->flux2);
-        pthread_mutex_unlock(&st->gpu_mu);
-        if (rc_ref == 0 && in_rgb) { in_w = fres.width; in_h = fres.height; ref_ms = fres.total_ms; }
-      }
+      int rc_ref = studio_gen_hero_ref_rgb(st, hero_prompt, req->seed, 1024, 1024, 0, 1, ref_png, cb, cb_ctx,
+                                           &in_rgb, &in_w, &in_h, &ref_ms);
       if (rc_ref != 0 || !in_rgb) {
         free(in_rgb); free(in_alpha);
         if (rc_ref == -2) { res->cancelled = 1; return 0; }
@@ -731,35 +768,12 @@ extern "C" int ec_studio_gen_3d_v8(
     double ref_ms = 0.0;
     if (n_loaded == 0 && ((st->zimage && ec_zimage_is_ready(st->zimage)) || (st->flux2 && ec_flux2_is_ready(st->flux2)))) {
       char hero_prompt[1536], ref_png[256];
-      // v16 Studio 3D Reference Standard: 1024x1024 Telephoto 3/4 Softbox floating cutout on flat shadowless neutral gray!
-      snprintf(hero_prompt, sizeof hero_prompt,
-          "Single isolated 3D turntable product cutout of %s, three-quarter front-elevated view, 100mm telephoto lens with zero distortion, full object floating cleanly centered with 18%% empty margin on all four sides, even shadowless neutral softbox lighting, flat solid uniform neutral medium-gray #888888 void background with zero gradient and zero cast shadows, crisp true material albedo, no studio wall, no table, no floor, no horizon, no props, no text",
-          (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
+      snprintf(hero_prompt, sizeof hero_prompt, k_studio_3d_hero_fmt,
+               (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
       st_artifact_path(ref_png, sizeof ref_png, st->artifact_dir, "trellis2_%u_%08x_ref.png", req->seed, tag32);
-      int rc_ref = -1;
-      if (st->zimage && ec_zimage_is_ready(st->zimage)) {
-        ec_zimage_req_t zreq = {};
-        zreq.prompt = hero_prompt; zreq.seed = req->seed; zreq.width = 1024; zreq.height = 1024; zreq.steps = 8; zreq.shift = 3.0f;
-        ec_zimage_res_t zres = {};
-        pthread_mutex_lock(&st->gpu_mu);
-        studio_evict_other_engines_locked(st, 5);
-        rc_ref = ec_zimage_generate_rgb(st->zimage, &zreq, &views[0], ref_png,
-                                        cb ? tr_ref_progress_bridge : NULL, &bridge, &zres);
-        ec_zimage_unload_vram(st->zimage);
-        pthread_mutex_unlock(&st->gpu_mu);
-        if (rc_ref == 0 && views[0]) { vw[0] = zres.width; vh[0] = zres.height; n_loaded = 1; ref_ms = zres.total_ms; }
-      } else {
-        ec_flux2_req_t freq = {};
-        freq.prompt = hero_prompt; freq.seed = req->seed; freq.width = 1024; freq.height = 1024; freq.steps = 4; freq.tier = EC_TIER_EXACT;
-        ec_flux2_res_t fres = {};
-        pthread_mutex_lock(&st->gpu_mu);
-        studio_evict_other_engines_locked(st, 1);
-        rc_ref = ec_flux2_generate_rgb(st->flux2, &freq, &views[0], ref_png,
-                                       cb ? tr_ref_progress_bridge : NULL, &bridge, &fres);
-        ec_flux2_unload_vram(st->flux2);
-        pthread_mutex_unlock(&st->gpu_mu);
-        if (rc_ref == 0 && views[0]) { vw[0] = fres.width; vh[0] = fres.height; n_loaded = 1; ref_ms = fres.total_ms; }
-      }
+      int rc_ref = studio_gen_hero_ref_rgb(st, hero_prompt, req->seed, 1024, 1024, 0, 0, ref_png, cb, cb_ctx,
+                                           &views[0], &vw[0], &vh[0], &ref_ms);
+      if (rc_ref == 0 && views[0]) n_loaded = 1;
       if (rc_ref != 0 || !views[0]) {
         free(views[0]);
         if (rc_ref == -2) { res->cancelled = 1; return 0; }
@@ -1014,36 +1028,9 @@ extern "C" int ec_studio_gen_video_v8(
     if (want_hero && ((st->zimage && ec_zimage_is_ready(st->zimage)) || (st->flux2 && ec_flux2_is_ready(st->flux2)))) {
       if (cb && cb(0, asteps + 4, 0, "hero_keyframe_gen", cb_ctx) != 0) { res->cancelled = 1; return 0; }
       const char *hp = (req->prompt && req->prompt[0]) ? req->prompt : "35mm cinema still frame, natural lighting";
-      int rc_h = -1;
-      if (st->zimage && ec_zimage_is_ready(st->zimage)) {
-        ec_zimage_req_t zreq = {};
-        // Z-Image S3-DiT is trained at ~1 MP (e.g. 1280x720 or 1024x576); generate hero keyframe at >=1024 long edge
-        // matching the target video aspect ratio, then Lanczos-3 downsample crisply into Wan 2.2 I2V!
-        int zw = W, zh = H;
-        if (zw < 1024 && zh < 1024) {
-          if (zw >= zh) { zh = ((H * 1024 / W + 15) & ~15); zw = 1024; }
-          else          { zw = ((W * 1024 / H + 15) & ~15); zh = 1024; }
-        }
-        if (zw < 512) zw = 512;
-        if (zh < 512) zh = 512;
-        zreq.prompt = hp; zreq.seed = req->seed; zreq.width = zw; zreq.height = zh; zreq.steps = 8; zreq.shift = 3.0f;
-        ec_zimage_res_t zres = {};
-        pthread_mutex_lock(&st->gpu_mu);
-        studio_evict_other_engines_locked(st, 5);
-        rc_h = ec_zimage_generate_rgb(st->zimage, &zreq, &start_rgb, NULL, NULL, NULL, &zres);
-        ec_zimage_unload_vram(st->zimage);
-        pthread_mutex_unlock(&st->gpu_mu);
-        if (rc_h == 0 && start_rgb) { sw = zres.width; sh = zres.height; hero_ms = zres.total_ms; used_hero_i2v = 1; }
-      } else {
-        ec_flux2_req_t freq = {};
-        freq.prompt = hp; freq.seed = req->seed; freq.width = W; freq.height = H; freq.steps = 4; freq.tier = EC_TIER_EXACT;
-        ec_flux2_res_t fres = {};
-        pthread_mutex_lock(&st->gpu_mu);
-        studio_evict_other_engines_locked(st, 1);
-        rc_h = ec_flux2_generate_rgb(st->flux2, &freq, &start_rgb, NULL, NULL, NULL, &fres);
-        ec_flux2_unload_vram(st->flux2);
-        pthread_mutex_unlock(&st->gpu_mu);
-        if (rc_h == 0 && start_rgb) { sw = fres.width; sh = fres.height; hero_ms = fres.total_ms; used_hero_i2v = 1; }
+      if (studio_gen_hero_ref_rgb(st, hp, req->seed, W, H, 1, 0, NULL, NULL, NULL,
+                                  &start_rgb, &sw, &sh, &hero_ms) == 0 && start_rgb) {
+        used_hero_i2v = 1;
       }
     }
     ec_lora_spec_t lstack[EC_LORA_MAX_STACK];
@@ -2001,6 +1988,78 @@ static int studio_dag_cb(
   uint32_t seed = val->seed ? val->seed : (uint32_t)(tag & 0xFFFFu);
   ec_studio_result_t sub = {};
 
+  auto run_dag_music = [&](int def_bpm, float min_dur, float def_dur, int max_steps, int stem_mode, int full_model) -> int {
+    ec_studio_music_v8_t mq = {};
+    mq.prompt = prompt; mq.lyrics = val->lyrics; mq.seed = seed;
+    mq.bpm = (val->bpm >= 40 && val->bpm <= 240) ? val->bpm : def_bpm;
+    mq.duration_sec = (val->duration_sec >= min_dur && val->duration_sec <= 120.0f) ? val->duration_sec : def_dur;
+    mq.steps = (val->steps >= 1 && val->steps <= max_steps) ? val->steps : 8;
+    mq.cfg_scale = val->cfg;
+    mq.checkpoint_query = val->checkpoint[0] ? val->checkpoint : NULL;
+    mq.stem_mode = stem_mode;
+    mq.key_scale = val->key_scale[0] ? val->key_scale : NULL;
+    mq.vocal_mode = val->vocal_mode[0] ? val->vocal_mode : NULL;
+    mq.audio_mode = val->audio_mode[0] ? val->audio_mode : NULL;
+    mq.source_audio_path = val->audio_path[0] ? val->audio_path : NULL;
+    mq.denoise = val->denoise; mq.repaint_start_sec = val->repaint_start; mq.repaint_end_sec = val->repaint_end;
+    mq.loras = val->n_loras > 0 ? val->loras : NULL; mq.n_loras = val->n_loras;
+    mq.tier = EC_TIER_FAST; mq.full_model = full_model;
+    int rc = ec_studio_gen_music_v8(fc->st, &mq, flow_sub_progress_cb, fc, &sub);
+    if (sub.cancelled) return -2;
+    if (rc != 0) return -1;
+    snprintf(val->audio_path, sizeof val->audio_path, "%s", sub.file_main);
+    for (int i = 0; i < sub.n_stems && i < 8; i++) snprintf(val->stem_paths[i], sizeof val->stem_paths[i], "%s", sub.stem_files[i]);
+    snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
+    val->gpu_ms = sub.gpu_ms;
+    snprintf(fc->res->stem_files[0], sizeof fc->res->stem_files[0], "%s", sub.file_main);
+    fc->res->gpu_ms += sub.gpu_ms;
+    return 0;
+  };
+  auto run_dag_video = [&](int def_w, int def_h, int def_f, int def_steps, float def_cfg, int full_model) -> int {
+    ec_studio_video_v8_t vq = {};
+    vq.prompt = prompt; vq.neg_prompt = val->neg_prompt[0] ? val->neg_prompt : NULL; vq.seed = seed;
+    vq.width = val->width >= 320 ? val->width : def_w;
+    vq.height = val->height >= 180 ? val->height : def_h;
+    vq.n_frames = (val->frames >= 5 && val->frames <= 81) ? val->frames : def_f;
+    vq.steps = (val->steps >= 4 && val->steps <= 40) ? val->steps : def_steps;
+    vq.cfg_scale = val->cfg > 0.0f ? val->cfg : def_cfg;
+    vq.full_model = full_model; vq.fps = full_model ? 16 : 24; vq.tier = EC_TIER_FAST;
+    vq.with_audio = ec_flow_get_input(nd, "with_audio") ? (int)ec_flow_get_input(nd, "with_audio")->num_val : 1;
+    vq.start_frame_path = val->image_path[0] ? val->image_path : NULL;
+    vq.end_frame_path = val->end_image_path[0] ? val->end_image_path : NULL;
+    vq.camera_motion = val->camera_motion[0] ? val->camera_motion : NULL;
+    vq.loras = val->n_loras > 0 ? val->loras : NULL; vq.n_loras = val->n_loras;
+    int rc = ec_studio_gen_video_v8(fc->st, &vq, flow_sub_progress_cb, fc, &sub);
+    if (sub.cancelled) return -2;
+    if (rc != 0) return -1;
+    snprintf(val->video_path, sizeof val->video_path, "%s", sub.file_mp4);
+    snprintf(val->image_path, sizeof val->image_path, "%s", sub.file_aux);
+    snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
+    val->gpu_ms = sub.gpu_ms;
+    snprintf(fc->res->file_mp4, sizeof fc->res->file_mp4, "%s", sub.file_mp4);
+    fc->res->gpu_ms += sub.gpu_ms;
+    return 0;
+  };
+  auto run_dag_3d = [&](int def_steps, float def_cfg, int isolate_fg, int full_model) -> int {
+    ec_studio_3d_v8_t tq = {};
+    tq.prompt = prompt; tq.seed = seed; tq.grid_res = full_model ? 64 : 18;
+    tq.steps = val->steps > 0 ? val->steps : def_steps;
+    tq.cfg_scale = val->cfg > 0.0f ? val->cfg : def_cfg;
+    tq.tier = EC_TIER_FAST; tq.full_model = full_model; tq.isolate_fg = isolate_fg;
+    if (val->image_path[0]) { tq.input_images[0] = val->image_path; tq.n_input_images = 1; }
+    int rc = ec_studio_gen_3d_v8(fc->st, &tq, flow_sub_progress_cb, fc, &sub);
+    if (sub.cancelled) return -2;
+    if (rc != 0) return -1;
+    snprintf(val->glb_path, sizeof val->glb_path, "%s", sub.file_main);
+    snprintf(val->ply_path, sizeof val->ply_path, "%s", sub.file_aux);
+    snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
+    val->gpu_ms = sub.gpu_ms;
+    snprintf(fc->res->file_aux, sizeof fc->res->file_aux, "%s", sub.file_main);
+    fc->res->n_verts = sub.n_verts; fc->res->n_tris = sub.n_tris; fc->res->n_splats = sub.n_splats;
+    fc->res->gpu_ms += sub.gpu_ms;
+    return 0;
+  };
+
   if (!strcmp(ct, "KSampler") || !strcmp(ct, "KSamplerAdvanced") || !strcmp(ct, "SamplerCustomAdvanced")) {
     const char *mod = val->modality[0] ? val->modality : "image";
     const ec_flow_input_t *in_dn = ec_flow_get_input(nd, "denoise");
@@ -2008,75 +2067,15 @@ static int studio_dag_cb(
     const ec_flow_input_t *in_tu = ec_flow_get_input(nd, "tile_upscale");
     if (in_tu && in_tu->kind == EC_VAL_NUMBER) val->tile_upscale = (int)in_tu->num_val;
     if (!strcmp(mod, "music")) {
-      ec_studio_music_v8_t mq = {};
-      mq.prompt = prompt; mq.lyrics = val->lyrics; mq.seed = seed;
-      mq.bpm = (val->bpm >= 40 && val->bpm <= 240) ? val->bpm : 124;
-      mq.duration_sec = (val->duration_sec >= 2.0f && val->duration_sec <= 120.0f) ? val->duration_sec : 20.0f;
-      mq.steps = (val->steps >= 1 && val->steps <= 64) ? val->steps : 8;
-      mq.cfg_scale = val->cfg;
-      mq.checkpoint_query = val->checkpoint[0] ? val->checkpoint : NULL;
-      mq.stem_mode = val->stem_mode_set ? val->stem_mode : 4;
-      mq.key_scale = val->key_scale[0] ? val->key_scale : NULL;
-      mq.vocal_mode = val->vocal_mode[0] ? val->vocal_mode : NULL;
-      mq.audio_mode = val->audio_mode[0] ? val->audio_mode : NULL;
-      mq.source_audio_path = val->audio_path[0] ? val->audio_path : NULL;
-      mq.denoise = val->denoise; mq.repaint_start_sec = val->repaint_start; mq.repaint_end_sec = val->repaint_end;
-      mq.loras = val->n_loras > 0 ? val->loras : NULL; mq.n_loras = val->n_loras;
-      mq.tier = EC_TIER_FAST;
-      mq.full_model = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : (fc->st->acestep ? 1 : 0);
-      int rc = ec_studio_gen_music_v8(fc->st, &mq, flow_sub_progress_cb, fc, &sub);
-      if (sub.cancelled) return -2;
-      if (rc != 0) return -1;
-      snprintf(val->audio_path, sizeof val->audio_path, "%s", sub.file_main);
-      for (int i = 0; i < sub.n_stems && i < 8; i++) snprintf(val->stem_paths[i], sizeof val->stem_paths[i], "%s", sub.stem_files[i]);
-      snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
-      val->gpu_ms = sub.gpu_ms;
-      snprintf(fc->res->stem_files[0], sizeof fc->res->stem_files[0], "%s", sub.file_main);
-      fc->res->gpu_ms += sub.gpu_ms;
-      return 0;
+      int fm = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : (fc->st->acestep ? 1 : 0);
+      return run_dag_music(124, 2.0f, 20.0f, 64, val->stem_mode_set ? val->stem_mode : 4, fm);
     } else if (!strcmp(mod, "video")) {
-      ec_studio_video_v8_t vq = {};
-      vq.prompt = prompt; vq.neg_prompt = val->neg_prompt[0] ? val->neg_prompt : NULL; vq.seed = seed;
-      vq.width = val->width >= 320 ? val->width : 832;
-      vq.height = val->height >= 180 ? val->height : 480;
-      vq.n_frames = (val->frames >= 5 && val->frames <= 81) ? val->frames : 17;
-      vq.steps = (val->steps >= 4 && val->steps <= 40) ? val->steps : 20;
-      vq.cfg_scale = val->cfg > 0.0f ? val->cfg : 5.0f;
-      vq.full_model = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((vq.width >= 320 && fc->st->wan22) ? 1 : 0);
-      vq.fps = vq.full_model ? 16 : 24;
-      vq.with_audio = ec_flow_get_input(nd, "with_audio") ? (int)ec_flow_get_input(nd, "with_audio")->num_val : 1;
-      vq.start_frame_path = val->image_path[0] ? val->image_path : NULL;
-      vq.end_frame_path = val->end_image_path[0] ? val->end_image_path : NULL;
-      vq.camera_motion = val->camera_motion[0] ? val->camera_motion : NULL;
-      vq.loras = val->n_loras > 0 ? val->loras : NULL; vq.n_loras = val->n_loras;
-      vq.tier = EC_TIER_FAST;
-      int rc = ec_studio_gen_video_v8(fc->st, &vq, flow_sub_progress_cb, fc, &sub);
-      if (sub.cancelled) return -2;
-      if (rc != 0) return -1;
-      snprintf(val->video_path, sizeof val->video_path, "%s", sub.file_mp4);
-      snprintf(val->image_path, sizeof val->image_path, "%s", sub.file_aux);
-      snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
-      val->gpu_ms = sub.gpu_ms;
-      snprintf(fc->res->file_mp4, sizeof fc->res->file_mp4, "%s", sub.file_mp4);
-      fc->res->gpu_ms += sub.gpu_ms;
-      return 0;
+      int w0 = val->width >= 320 ? val->width : 832;
+      int fm = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((w0 >= 320 && fc->st->wan22) ? 1 : 0);
+      return run_dag_video(832, 480, 17, 20, 5.0f, fm);
     } else if (!strcmp(mod, "3d")) {
-      ec_studio_3d_v8_t tq = {};
-      tq.prompt = prompt; tq.seed = seed; tq.tier = EC_TIER_FAST;
-      tq.full_model = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : (fc->st->trellis2 ? 1 : 0);
-      tq.grid_res = tq.full_model ? 64 : 18;
-      if (val->image_path[0]) { tq.input_images[0] = val->image_path; tq.n_input_images = 1; }
-      int rc = ec_studio_gen_3d_v8(fc->st, &tq, flow_sub_progress_cb, fc, &sub);
-      if (sub.cancelled) return -2;
-      if (rc != 0) return -1;
-      snprintf(val->glb_path, sizeof val->glb_path, "%s", sub.file_main);
-      snprintf(val->ply_path, sizeof val->ply_path, "%s", sub.file_aux);
-      snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
-      val->gpu_ms = sub.gpu_ms;
-      snprintf(fc->res->file_aux, sizeof fc->res->file_aux, "%s", sub.file_main);
-      fc->res->n_verts = sub.n_verts; fc->res->n_tris = sub.n_tris; fc->res->n_splats = sub.n_splats;
-      fc->res->gpu_ms += sub.gpu_ms;
-      return 0;
+      int fm = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : (fc->st->trellis2 ? 1 : 0);
+      return run_dag_3d(0, 0.0f, 0, fm);
     } else {
       ec_studio_image_v8_t iq = {};
       iq.prompt = prompt; iq.neg_prompt = val->neg_prompt[0] ? val->neg_prompt : NULL; iq.seed = seed;
@@ -2107,7 +2106,6 @@ static int studio_dag_cb(
   // --- 4. DECODERS & DIRECT MULTI-MODAL EUREKA NODES ---
   if (!strcmp(ct, "VAEDecode") || !strcmp(ct, "EurekaImageGen")) {
     if (val->image_path[0] && !strcmp(ct, "VAEDecode")) {
-      // Upstream KSampler already decoded image cleanly! Pass through in 0 ms.
       snprintf(fc->res->file_main, sizeof fc->res->file_main, "%s", val->image_path);
       return 0;
     }
@@ -2134,13 +2132,6 @@ static int studio_dag_cb(
       snprintf(fc->res->stem_files[0], sizeof fc->res->stem_files[0], "%s", val->audio_path);
       return 0;
     }
-    ec_studio_music_v8_t mq = {};
-    mq.prompt = prompt;
-    mq.lyrics = val->lyrics;
-    mq.seed = seed;
-    mq.bpm = (val->bpm >= 40 && val->bpm <= 240) ? val->bpm : 120;
-    mq.duration_sec = (val->duration_sec >= 1.0f && val->duration_sec <= 120.0f) ? val->duration_sec : 10.0f;
-    mq.steps = (val->steps >= 1 && val->steps <= 8) ? val->steps : 8;
     const ec_flow_input_t *in_sm = ec_flow_get_input(nd, "stem_mode");
     int sm = val->stem_mode > 0 ? val->stem_mode : 4;
     if (in_sm && in_sm->kind == EC_VAL_NUMBER) sm = (int)in_sm->num_val;
@@ -2150,74 +2141,18 @@ static int studio_dag_cb(
       else if (!strcmp(in_sm->str_val, "2stem") || !strcmp(in_sm->str_val, "2")) sm = 2;
       else if (!strcmp(in_sm->str_val, "full_mix") || !strcmp(in_sm->str_val, "0")) sm = 0;
     }
-    mq.stem_mode = sm;
-    mq.key_scale = val->key_scale[0] ? val->key_scale : NULL;
-    mq.vocal_mode = val->vocal_mode[0] ? val->vocal_mode : NULL;
-    mq.audio_mode = val->audio_mode[0] ? val->audio_mode : NULL;
-    mq.source_audio_path = val->audio_path[0] ? val->audio_path : NULL;
-    mq.denoise = val->denoise;
-    mq.repaint_start_sec = val->repaint_start;
-    mq.repaint_end_sec = val->repaint_end;
-    mq.loras = val->n_loras > 0 ? val->loras : NULL;
-    mq.n_loras = val->n_loras;
-    mq.tier = EC_TIER_FAST;
-    mq.full_model = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((mq.duration_sec >= 4.0f && fc->st->acestep) ? 1 : 0);
-    int rc = ec_studio_gen_music_v8(fc->st, &mq, flow_sub_progress_cb, fc, &sub);
-    if (sub.cancelled) return -2;
-    if (rc != 0) return -1;
-    snprintf(val->audio_path, sizeof val->audio_path, "%s", sub.file_main);
-    for (int i = 0; i < sub.n_stems && i < 8; i++) snprintf(val->stem_paths[i], sizeof val->stem_paths[i], "%s", sub.stem_files[i]);
-    snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
-    val->gpu_ms = sub.gpu_ms;
-    snprintf(fc->res->stem_files[0], sizeof fc->res->stem_files[0], "%s", sub.file_main);
-    fc->res->gpu_ms += sub.gpu_ms;
-    return 0;
+    float dur = (val->duration_sec >= 1.0f && val->duration_sec <= 120.0f) ? val->duration_sec : 10.0f;
+    int fm = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((dur >= 4.0f && fc->st->acestep) ? 1 : 0);
+    return run_dag_music(120, 1.0f, 10.0f, 8, sm, fm);
   }
   if (!strcmp(ct, "Eureka3DGen") || !strcmp(ct, "TRELLIS3D") || !strcmp(ct, "TRELLIS2ImageTo3D") || !strcmp(ct, "TrellisImageTo3D")) {
     int fm = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : (((!strcmp(ct, "TRELLIS2ImageTo3D") || !strcmp(ct, "TrellisImageTo3D")) && fc->st->trellis2) ? 1 : 0);
-    ec_studio_3d_v8_t tq = {};
-    tq.prompt = prompt; tq.seed = seed; tq.grid_res = fm ? 64 : 18;
-    tq.steps = val->steps > 0 ? val->steps : 12;
-    tq.cfg_scale = val->cfg > 0.0f ? val->cfg : 7.5f;
-    tq.tier = EC_TIER_FAST; tq.full_model = fm;
-    tq.isolate_fg = ec_flow_get_input(nd, "isolate_fg") ? (int)ec_flow_get_input(nd, "isolate_fg")->num_val : 1;
-    if (val->image_path[0]) { tq.input_images[0] = val->image_path; tq.n_input_images = 1; }
-    int rc = ec_studio_gen_3d_v8(fc->st, &tq, flow_sub_progress_cb, fc, &sub);
-    if (sub.cancelled) return -2;
-    if (rc != 0) return -1;
-    snprintf(val->glb_path, sizeof val->glb_path, "%s", sub.file_main);
-    snprintf(val->ply_path, sizeof val->ply_path, "%s", sub.file_aux);
-    snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
-    val->gpu_ms = sub.gpu_ms;
-    snprintf(fc->res->file_aux, sizeof fc->res->file_aux, "%s", sub.file_main);
-    fc->res->n_verts = sub.n_verts; fc->res->n_tris = sub.n_tris; fc->res->n_splats = sub.n_splats;
-    fc->res->gpu_ms += sub.gpu_ms;
-    return 0;
+    int iso = ec_flow_get_input(nd, "isolate_fg") ? (int)ec_flow_get_input(nd, "isolate_fg")->num_val : 1;
+    return run_dag_3d(12, 7.5f, iso, fm);
   }
   if (!strcmp(ct, "EurekaVideoGen") || !strcmp(ct, "LTXVideoAV") || !strcmp(ct, "Wan22VideoGen")) {
     int fm = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((!strcmp(ct, "Wan22VideoGen") && fc->st->wan22) ? 1 : 0);
-    ec_studio_video_v8_t vq = {};
-    vq.prompt = prompt; vq.neg_prompt = val->neg_prompt[0] ? val->neg_prompt : NULL; vq.seed = seed;
-    vq.width = val->width >= 320 ? val->width : (fm ? 832 : 320);
-    vq.height = val->height >= 180 ? val->height : (fm ? 480 : 180);
-    vq.n_frames = val->frames >= 5 ? val->frames : (fm ? 17 : 16);
-    vq.steps = val->steps >= 4 ? val->steps : (fm ? 20 : 4);
-    vq.fps = fm ? 16 : 24; vq.full_model = fm; vq.tier = EC_TIER_FAST;
-    vq.with_audio = ec_flow_get_input(nd, "with_audio") ? (int)ec_flow_get_input(nd, "with_audio")->num_val : 1;
-    vq.start_frame_path = val->image_path[0] ? val->image_path : NULL;
-    vq.end_frame_path = val->end_image_path[0] ? val->end_image_path : NULL;
-    vq.camera_motion = val->camera_motion[0] ? val->camera_motion : NULL;
-    vq.loras = val->n_loras > 0 ? val->loras : NULL; vq.n_loras = val->n_loras;
-    int rc = ec_studio_gen_video_v8(fc->st, &vq, flow_sub_progress_cb, fc, &sub);
-    if (sub.cancelled) return -2;
-    if (rc != 0) return -1;
-    snprintf(val->video_path, sizeof val->video_path, "%s", sub.file_mp4);
-    snprintf(val->image_path, sizeof val->image_path, "%s", sub.file_aux);
-    snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
-    val->gpu_ms = sub.gpu_ms;
-    snprintf(fc->res->file_mp4, sizeof fc->res->file_mp4, "%s", sub.file_mp4);
-    fc->res->gpu_ms += sub.gpu_ms;
-    return 0;
+    return run_dag_video(fm ? 832 : 320, fm ? 480 : 180, fm ? 17 : 16, fm ? 20 : 4, 0.0f, fm);
   }
 
   // --- 5. REAL NATIVE PIXEL POST-FX NODES (Proves Merkle Cache Hits on Downstream Tweaks!) ---

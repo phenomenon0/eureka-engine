@@ -37,17 +37,8 @@ static float g_fp8_lut[256];
 static int   g_fp8_lut_ready = 0;
 static void wn_init_fp8_lut(void) {
   if (g_fp8_lut_ready) return;
-  for (int i = 0; i < 256; i++) {
-    int sign = (i >> 7) & 1, exp = (i >> 3) & 0xF, mant = i & 0x7;
-    float v = (exp == 15 && mant == 7) ? 0.0f : (exp == 0 ? ldexpf((float)mant, -9) : ldexpf(1.0f + (float)mant / 8.0f, exp - 7));
-    g_fp8_lut[i] = sign ? -v : v;
-  }
+  ec_av_build_fp8_lut(g_fp8_lut);
   g_fp8_lut_ready = 1;
-}
-
-static __device__ __forceinline__ float wn_gelu_tanh(float x) {
-  float c = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-  return 0.5f * x * (1.0f + tanhf(c));
 }
 // ===========================================================================
 // 1. Unified High-Throughput BF16 TensorCore GEMM (via shared ec_ops.cu)
@@ -59,118 +50,14 @@ static void wn_gemm(
 }
 
 // ===========================================================================
-// 2. General Norm, Elementwise, T5, DiT & VAE Kernels
+// 2. Wan-Specific FP8 Dequant Kernel (common norm/elementwise via ec_ops/ec_av_turbo)
 // ===========================================================================
-__global__ void k_wn_f32_to_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = wn_f32_to_bf16(src[i]);
-}
-__global__ void k_wn_add_inplace(float *dst, const float *src, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] += src[i];
-}
-__global__ void k_wn_add_scaled(float *dst, const float *src, const float *gate, int rows, int dim) {
-  long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  long tot = (long)rows * dim;
-  if (idx >= tot) return;
-  dst[idx] += src[idx] * gate[idx % dim];
-}
-__global__ void k_wn_add_vec(const float *a, const float *b, float *out, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = a[i] + b[i];
-}
-__global__ void k_wn_add_head_mod(const float *mod2, const float *e, float *out2, int dim) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < 2 * dim) out2[i] = mod2[i] + e[i % dim];
-}
-__global__ void k_wn_gelu_tanh_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = wn_f32_to_bf16(wn_gelu_tanh(src[i]));
-}
-__global__ void k_wn_t5_geglu_bf16(const float *wi0, const float *wi1, uint16_t *out, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = wn_f32_to_bf16(wn_gelu_tanh(wi0[i]) * wi1[i]);
-}
 __global__ void k_wn_fp8_to_bf16_scaled(
     const uint8_t *__restrict__ src, const float *__restrict__ lut,
     float scale, uint16_t *__restrict__ dst, long n) {
   long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = wn_f32_to_bf16(lut[src[i]] * scale);
 }
-
-// RMSNorm: y = x * rsqrt(mean(x^2) + eps) * w  (optionally + SiLU for VAE!)
-#ifdef __CUDACC__
-__global__ void k_wn_rmsnorm(
-    const float *__restrict__ x, const float *__restrict__ w,
-    float *__restrict__ y_f32, uint16_t *__restrict__ y_bf16,
-    int rows, int dim, float eps, int apply_silu) {
-  int r = blockIdx.x;
-  if (r >= rows) return;
-  const float *xr = x + (long)r * dim;
-  float ss = 0.0f;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x) { float v = xr[c]; ss += v * v; }
-  __shared__ float sm[32];
-  ss = wn_warp_sum(ss);
-  if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = ss;
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    float t = (threadIdx.x < (blockDim.x >> 5)) ? sm[threadIdx.x] : 0.0f;
-    t = wn_warp_sum(t);
-    if (threadIdx.x == 0) sm[0] = rsqrtf(t / (float)dim + eps);
-  }
-  __syncthreads();
-  float inv = sm[0];
-  float *yf = y_f32 ? (y_f32 + (long)r * dim) : NULL;
-  uint16_t *yb = y_bf16 ? (y_bf16 + (long)r * dim) : NULL;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-    float v = xr[c] * inv * (w ? w[c] : 1.0f);
-    if (apply_silu) v = wn_silu(v);
-    if (yf) yf[c] = v;
-    if (yb) yb[c] = wn_f32_to_bf16(v);
-  }
-}
-#endif
-
-// LayerNorm (optional affine w/b, optional AdaLN scale/shift) -> BF16
-#ifdef __CUDACC__
-__global__ void k_wn_layernorm(
-    const float *__restrict__ x,
-    const float *__restrict__ w, const float *__restrict__ b,
-    const float *__restrict__ adaln_scale, const float *__restrict__ adaln_shift,
-    uint16_t *__restrict__ y_bf16, int rows, int dim, float eps) {
-  int r = blockIdx.x;
-  if (r >= rows) return;
-  const float *xr = x + (long)r * dim;
-  float s1 = 0.0f, s2 = 0.0f;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x) { float v = xr[c]; s1 += v; s2 += v * v; }
-  __shared__ float sm1[32], sm2[32];
-  s1 = wn_warp_sum(s1); s2 = wn_warp_sum(s2);
-  if ((threadIdx.x & 31) == 0) { sm1[threadIdx.x >> 5] = s1; sm2[threadIdx.x >> 5] = s2; }
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    int nw = blockDim.x >> 5;
-    float a = (threadIdx.x < nw) ? sm1[threadIdx.x] : 0.0f;
-    float bb = (threadIdx.x < nw) ? sm2[threadIdx.x] : 0.0f;
-    a = wn_warp_sum(a); bb = wn_warp_sum(bb);
-    if (threadIdx.x == 0) {
-      float mean = a / (float)dim;
-      float var = bb / (float)dim - mean * mean;
-      if (var < 0.0f) var = 0.0f;
-      sm1[0] = mean;
-      sm2[0] = rsqrtf(var + eps);
-    }
-  }
-  __syncthreads();
-  float mean = sm1[0], inv = sm2[0];
-  uint16_t *yb = y_bf16 + (long)r * dim;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-    float v = (xr[c] - mean) * inv;
-    if (w) v = v * w[c] + b[c];
-    if (adaln_scale) v = v * (1.0f + adaln_scale[c]) + adaln_shift[c];
-    yb[c] = wn_f32_to_bf16(v);
-  }
-}
-#endif
 
 // ===========================================================================
 // 3. UMT5-XXL Attention Kernel (H=64, D=64, NO 1/sqrt(D) scaling, Per-Block Relative Bias!)
@@ -270,84 +157,7 @@ __global__ void k_wn_unpatchify(
   z_out[(((long)f * Hl + (hp * 2 + dh)) * Wl + (wp * 2 + dw)) * 48 + c] = head_out[idx];
 }
 
-// Fused Self-Attention QKV WanRMSNorm(3072) + 3D RoPE ([22,21,21]) + Transpose [N, 3*3072] -> [24, N, 128] BF16
-// Replaces 2 separate RMSNorms + 3 separate transposes with 1 single bandwidth-fused kernel!
-#ifdef __CUDACC__
-__global__ void k_wn_sa_qkv_norm_rope_bf16(
-    const float *__restrict__ qkv,   // [N, 3 * DIM] where DIM = 3072 = 24 * 128
-    const float *__restrict__ nq_w,  // [DIM]
-    const float *__restrict__ nk_w,  // [DIM]
-    uint16_t *__restrict__ qr_b,     // [H, N, 128] BF16
-    uint16_t *__restrict__ kr_b,     // [H, N, 128] BF16
-    uint16_t *__restrict__ vr_b,     // [H, N, 128] BF16
-    int N, int F, int Hp, int Wp) {
-  const int tok = blockIdx.x;
-  if (tok >= N) return;
-  constexpr int DIM = 3072;
-  const float *qs = qkv + (long)tok * (3 * DIM);
-  const float *ks = qs + DIM;
-  const float *vs = qs + 2 * DIM;
-
-  // 1. Block-wide WanRMSNorm(3072) on Q and K simultaneously
-  float sq = 0.0f, sk = 0.0f;
-  for (int c = threadIdx.x; c < DIM; c += blockDim.x) {
-    float qv = qs[c], kv = ks[c];
-    sq += qv * qv;
-    sk += kv * kv;
-  }
-  __shared__ float smq[32], smk[32];
-  sq = wn_warp_sum(sq); sk = wn_warp_sum(sk);
-  if ((threadIdx.x & 31) == 0) { smq[threadIdx.x >> 5] = sq; smk[threadIdx.x >> 5] = sk; }
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    int nw = blockDim.x >> 5;
-    float aq = (threadIdx.x < nw) ? smq[threadIdx.x] : 0.0f;
-    float ak = (threadIdx.x < nw) ? smk[threadIdx.x] : 0.0f;
-    aq = wn_warp_sum(aq); ak = wn_warp_sum(ak);
-    if (threadIdx.x == 0) {
-      smq[0] = rsqrtf(aq / (float)DIM + 1e-6f);
-      smk[0] = rsqrtf(ak / (float)DIM + 1e-6f);
-    }
-  }
-  __syncthreads();
-  const float inv_q = smq[0], inv_k = smk[0];
-
-  // 2. Apply 3D RoPE ([22,21,21]) & transpose directly into BF16 [24, N, 128]
-  const int f  = tok / (Hp * Wp);
-  const int hp = (tok / Wp) % Hp;
-  const int wp = tok % Wp;
-
-  for (int gp = threadIdx.x; gp < 1536; gp += blockDim.x) {
-    const int h  = gp >> 6;  // 0..23
-    const int p  = gp & 63;  // 0..63 complex pairs
-    const int d0 = 2 * p, d1 = d0 + 1;
-    const int c0 = h * 128 + d0, c1 = c0 + 1;
-
-    const float q0 = qs[c0] * inv_q * nq_w[c0];
-    const float q1 = qs[c1] * inv_q * nq_w[c1];
-    const float k0 = ks[c0] * inv_k * nk_w[c0];
-    const float k1 = ks[c1] * inv_k * nk_w[c1];
-
-    double coord, denom;
-    int fi;
-    if (p < 22)      { coord = (double)f;  fi = p;      denom = 44.0; }
-    else if (p < 43) { coord = (double)hp; fi = p - 22; denom = 42.0; }
-    else             { coord = (double)wp; fi = p - 43; denom = 42.0; }
-    double ang = coord / pow(10000.0, (double)(2 * fi) / denom);
-    float cs = (float)cos(ang), sn = (float)sin(ang);
-
-    const long out_off = ((long)h * N + tok) * 128;
-    qr_b[out_off + d0] = wn_f32_to_bf16(q0 * cs - q1 * sn);
-    qr_b[out_off + d1] = wn_f32_to_bf16(q0 * sn + q1 * cs);
-    kr_b[out_off + d0] = wn_f32_to_bf16(k0 * cs - k1 * sn);
-    kr_b[out_off + d1] = wn_f32_to_bf16(k0 * sn + k1 * cs);
-    vr_b[out_off + d0] = wn_f32_to_bf16(vs[c0]);
-    vr_b[out_off + d1] = wn_f32_to_bf16(vs[c1]);
-  }
-}
-#endif
-
-// Transpose [L, H, 128] F32 -> [H, L, 128] BF16 (for cross-attention Q and cached K/V!)
+// Transpose [L, H, 128] F32 -> [H, L, 128] BF16 (for cached cross-attention V)
 __global__ void k_wn_transpose_bf16(
     const float *__restrict__ in, uint16_t *__restrict__ out, int L, int H) {
   int idx = (int)(((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5);
@@ -949,15 +759,6 @@ static void free_vae_enc_res(wn_vae_enc_res_t *e) {
   memset(e, 0, sizeof *e);
 }
 
-static void build_wan_lora_sig(const ec_lora_spec_t *loras, int n_loras, char *out, size_t cap) {
-  out[0] = '\0';
-  size_t pos = 0;
-  for (int i = 0; i < n_loras && pos + 8 < cap; i++) {
-    if (!loras[i].path[0]) continue;
-    pos += (size_t)snprintf(out + pos, cap - pos, "%s%.3f|", loras[i].path, loras[i].strength);
-  }
-}
-
 static void apply_wan_lora_stack_to_resident(
     wn_dit_res_t *d, const ec_lora_spec_t *stack, int n_stack,
     ec_lora_apply_stats_t *stats, cudaStream_t s) {
@@ -981,7 +782,7 @@ static void apply_wan_lora_stack_to_resident(
 static int ensure_dit_loaded(ec_wan22_t *w, const ec_lora_spec_t *loras, int n_loras) {
   int clamped_n = (loras && n_loras > 0) ? (n_loras > EC_LORA_MAX_STACK ? EC_LORA_MAX_STACK : n_loras) : 0;
   char lsig[1024];
-  build_wan_lora_sig(loras, clamped_n, lsig, sizeof lsig);
+  ec_av_build_lora_sig(loras, clamped_n, NULL, lsig, sizeof lsig);
   if (w->dit.loaded && strcmp(w->dit.lora_sig, lsig) == 0) return 0;
 
   // Zero-Reload <10ms GPU BF16 LoRA/QLoRA Delta Unfusing on resident 10GB Wan 2.2 DiT!
@@ -1261,14 +1062,14 @@ static int run_umt5_xxl(
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.0.SelfAttention.o.scale_weight", l);
     uint16_t *wo = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
 
-    EC_DISPATCH_PORT(k_wn_rmsnorm, L, 256, 0, w->stream, x_d, ln0, NULL, xn_bf16, L, DIM, 1e-6f, 0);
+    ec_ops_rmsnorm_adaln(x_d, ln0, NULL, NULL, NULL, xn_bf16, L, DIM, 1e-6f, w->stream);
     wn_gemm(xn_bf16, wq, NULL, q_d, NULL, L, DIM, DIM, w->stream);
     wn_gemm(xn_bf16, wk, NULL, k_d, NULL, L, DIM, DIM, w->stream);
     wn_gemm(xn_bf16, wv, NULL, v_d, NULL, L, DIM, DIM, w->stream);
     int nw = L * H; (void)nw;
     EC_DISPATCH_PORT(k_wn_t5_attn_d64, (nw + 7) / 8, 256, 0, w->stream, q_d, k_d, v_d, rb, ao_bf16, L, H);
     wn_gemm(ao_bf16, wo, NULL, tmp_d, NULL, L, DIM, DIM, w->stream);
-    EC_LAUNCH_1D(k_wn_add_inplace, ((long)L * DIM + 255) / 256, 256, w->stream, x_d, tmp_d, (long)L * DIM);
+    ec_ops_add_inplace(x_d, tmp_d, (long)L * DIM, w->stream);
     cudaStreamSynchronize(w->stream);
     cudaFree(ln0); cudaFree(rb); cudaFree(wq); cudaFree(wk); cudaFree(wv); cudaFree(wo);
 
@@ -1284,19 +1085,19 @@ static int run_umt5_xxl(
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.1.DenseReluDense.wo.scale_weight", l);
     uint16_t *wd = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
 
-    EC_DISPATCH_PORT(k_wn_rmsnorm, L, 256, 0, w->stream, x_d, ln1, NULL, xn_bf16, L, DIM, 1e-6f, 0);
+    ec_ops_rmsnorm_adaln(x_d, ln1, NULL, NULL, NULL, xn_bf16, L, DIM, 1e-6f, w->stream);
     wn_gemm(xn_bf16, w0, NULL, w0_d, NULL, L, FFN, DIM, w->stream);
     wn_gemm(xn_bf16, w1, NULL, w1_d, NULL, L, FFN, DIM, w->stream);
-    EC_LAUNCH_1D(k_wn_t5_geglu_bf16, ((long)L * FFN + 255) / 256, 256, w->stream, w0_d, w1_d, mlp_bf16, (long)L * FFN);
+    ec_av_geglu_pair_bf16(w0_d, w1_d, mlp_bf16, (size_t)L * FFN, w->stream);
     wn_gemm(mlp_bf16, wd, NULL, tmp_d, NULL, L, DIM, FFN, w->stream);
-    EC_LAUNCH_1D(k_wn_add_inplace, ((long)L * DIM + 255) / 256, 256, w->stream, x_d, tmp_d, (long)L * DIM);
+    ec_ops_add_inplace(x_d, tmp_d, (long)L * DIM, w->stream);
     cudaStreamSynchronize(w->stream);
     cudaFree(ln1); cudaFree(w0); cudaFree(w1); cudaFree(wd);
   }
 
   float *fnorm = wn_upload_f32(st, "encoder.final_layer_norm.weight");
   cudaMemsetAsync(out_512_bf16_d, 0, 512L * DIM * 2, w->stream);
-  EC_DISPATCH_PORT(k_wn_rmsnorm, L, 256, 0, w->stream, x_d, fnorm, NULL, out_512_bf16_d, L, DIM, 1e-6f, 0);
+  ec_ops_rmsnorm_adaln(x_d, fnorm, NULL, NULL, NULL, out_512_bf16_d, L, DIM, 1e-6f, w->stream);
   cudaStreamSynchronize(w->stream);
 
   // Store host copy in 4-slot UMT5-XXL prompt cache + persist Cowrie SHA-NI StatePage across restarts!
@@ -1343,12 +1144,7 @@ typedef struct {
 static void compute_wan_time(ec_wan22_t *w, float t_val, wn_dit_work_t *W, float *out_e_d, float *out_e0_d) {
   const wn_dit_res_t *d = &w->dit;
   uint16_t fb_h[256];
-  double tv = (double)t_val;
-  for (int i = 0; i < 128; i++) {
-    double a = tv * pow(10000.0, -(double)i / 128.0);
-    fb_h[i]       = wn_f32_to_bf16_h((float)cos(a));
-    fb_h[128 + i] = wn_f32_to_bf16_h((float)sin(a));
-  }
+  ec_sinusoidal_t_emb_bf16((double)t_val, 10000.0, 256, fb_h);
   cudaMemcpyAsync(W->t_f_d, fb_h, 256 * 2, cudaMemcpyHostToDevice, w->stream);
   wn_gemm(W->t_f_d, d->t0_w, d->t0_b, W->t_hf_d, NULL, 1, 3072, 256, w->stream);
   ec_ops_silu_f32_to_bf16(W->t_hf_d, W->t_hb_d, 3072, w->stream);
@@ -1394,44 +1190,44 @@ static void wan_dit_forward(
 
     auto run_adaln_ln = [&](const float *sc_main, const float *sh_main, const float *sc_zero, const float *sh_zero) {
       if (!has_pin) {
-        EC_DISPATCH_PORT(k_wn_layernorm, N, 256, 0, w->stream, W->x_d, NULL, NULL, sc_main, sh_main, W->xn_bf16, N, DIM, 1e-6f);
+        ec_ops_layernorm_adaln(W->x_d, NULL, NULL, sc_main, sh_main, NULL, W->xn_bf16, N, DIM, 1e-6f, w->stream);
       } else {
         if (pin_first) {
-          EC_DISPATCH_PORT(k_wn_layernorm, n_tok_f, 256, 0, w->stream, W->x_d, NULL, NULL, sc_zero, sh_zero, W->xn_bf16, n_tok_f, DIM, 1e-6f);
+          ec_ops_layernorm_adaln(W->x_d, NULL, NULL, sc_zero, sh_zero, NULL, W->xn_bf16, n_tok_f, DIM, 1e-6f, w->stream);
         }
         if (mid_rows > 0) {
-          EC_DISPATCH_PORT(k_wn_layernorm, mid_rows, 256, 0, w->stream, W->x_d + (long)mid_start * DIM, NULL, NULL, sc_main, sh_main,
-              W->xn_bf16 + (long)mid_start * DIM, mid_rows, DIM, 1e-6f);
+          ec_ops_layernorm_adaln(W->x_d + (long)mid_start * DIM, NULL, NULL, sc_main, sh_main, NULL,
+              W->xn_bf16 + (long)mid_start * DIM, mid_rows, DIM, 1e-6f, w->stream);
         }
         if (pin_last) {
-          EC_DISPATCH_PORT(k_wn_layernorm, n_tok_f, 256, 0, w->stream, W->x_d + (long)(N - n_tok_f) * DIM, NULL, NULL, sc_zero, sh_zero,
-              W->xn_bf16 + (long)(N - n_tok_f) * DIM, n_tok_f, DIM, 1e-6f);
+          ec_ops_layernorm_adaln(W->x_d + (long)(N - n_tok_f) * DIM, NULL, NULL, sc_zero, sh_zero, NULL,
+              W->xn_bf16 + (long)(N - n_tok_f) * DIM, n_tok_f, DIM, 1e-6f, w->stream);
         }
       }
     };
 
     auto run_gated_add = [&](const float *g_main, const float *g_zero) {
       if (!has_pin) {
-        EC_LAUNCH_1D(k_wn_add_scaled, ((long)N * DIM + 255) / 256, 256, w->stream, W->x_d, W->tmp_d, g_main, N, DIM);
+        ec_ops_add_scaled_vec(W->x_d, W->tmp_d, g_main, N, DIM, w->stream);
       } else {
         if (pin_first) {
-          EC_LAUNCH_1D(k_wn_add_scaled, ((long)n_tok_f * DIM + 255) / 256, 256, w->stream, W->x_d, W->tmp_d, g_zero, n_tok_f, DIM);
+          ec_ops_add_scaled_vec(W->x_d, W->tmp_d, g_zero, n_tok_f, DIM, w->stream);
         }
         if (mid_rows > 0) {
-          EC_LAUNCH_1D(k_wn_add_scaled, ((long)mid_rows * DIM + 255) / 256, 256, w->stream, W->x_d + (long)mid_start * DIM, W->tmp_d + (long)mid_start * DIM, g_main, mid_rows, DIM);
+          ec_ops_add_scaled_vec(W->x_d + (long)mid_start * DIM, W->tmp_d + (long)mid_start * DIM, g_main, mid_rows, DIM, w->stream);
         }
         if (pin_last) {
           long off = (long)(N - n_tok_f) * DIM;
-          EC_LAUNCH_1D(k_wn_add_scaled, ((long)n_tok_f * DIM + 255) / 256, 256, w->stream, W->x_d + off, W->tmp_d + off, g_zero, n_tok_f, DIM);
+          ec_ops_add_scaled_vec(W->x_d + off, W->tmp_d + off, g_zero, n_tok_f, DIM, w->stream);
         }
       }
     };
 
     for (int l = 0; l < 30; l++) {
       const wn_dit_blk_t *B = &d->blocks[l];
-      EC_LAUNCH_1D(k_wn_add_vec, (18432 + 255) / 256, 256, w->stream, B->mod, W->e0_d, W->mod_d, 18432);
+      ec_ops_add_vec(B->mod, W->e0_d, W->mod_d, 18432, w->stream);
       if (has_pin) {
-        EC_LAUNCH_1D(k_wn_add_vec, (18432 + 255) / 256, 256, w->stream, B->mod, W->e0_z_d, W->mod_z_d, 18432);
+        ec_ops_add_vec(B->mod, W->e0_z_d, W->mod_z_d, 18432, w->stream);
       }
       const float *m0 = W->mod_d + 0 * DIM, *m1 = W->mod_d + 1 * DIM, *m2 = W->mod_d + 2 * DIM;
       const float *m3 = W->mod_d + 3 * DIM, *m4 = W->mod_d + 4 * DIM, *m5 = W->mod_d + 5 * DIM;
@@ -1441,11 +1237,7 @@ static void wan_dit_forward(
       // 1. Self-Attention: LN + AdaLN -> QKV GEMM -> Precomputed-3D-RoPE Fused Norm+Pack (0 FP64 trig!) -> SageAttn-I8 / FA2
       run_adaln_ln(m1, m0, z1, z0);
       wn_gemm(W->xn_bf16, B->sa_qkv_w, B->sa_qkv_b, W->qkv_d, NULL, N, 3 * DIM, DIM, w->stream);
-      if (W->rope_cos && W->rope_sin) {
-        ec_av_launch_wan_sa_qkv_rope(W->qkv_d, B->sa_nq, B->sa_nk, W->rope_cos, W->rope_sin, W->qr_b, W->kr_b, W->vr_b, N, w->stream);
-      } else {
-        EC_DISPATCH_PORT(k_wn_sa_qkv_norm_rope_bf16, N, 256, 0, w->stream, W->qkv_d, B->sa_nq, B->sa_nk, W->qr_b, W->kr_b, W->vr_b, N, F, Hp, Wp);
-      }
+      ec_av_launch_wan_sa_qkv_rope(W->qkv_d, B->sa_nq, B->sa_nk, W->rope_cos, W->rope_sin, W->qr_b, W->kr_b, W->vr_b, N, w->stream);
       if (!fa2_exact && N >= 128)
         ec_ops_sage_attn_bf16(W->qr_b, W->kr_b, W->vr_b,
             has_sage_ws ? W->sage_q_i8 : NULL, has_sage_ws ? W->sage_k_i8 : NULL,
@@ -1458,7 +1250,7 @@ static void wan_dit_forward(
       run_gated_add(m2, z2);
 
       // 2. Cross-Attention: affine norm3 -> q -> Fused RMSNorm+Pack (1 launch!) -> SageAttn-I8 / FA2 -> residual
-      EC_DISPATCH_PORT(k_wn_layernorm, N, 256, 0, w->stream, W->x_d, B->norm3_w, B->norm3_b, NULL, NULL, W->xn_bf16, N, DIM, 1e-6f);
+      ec_ops_layernorm_adaln(W->x_d, B->norm3_w, B->norm3_b, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-6f, w->stream);
       wn_gemm(W->xn_bf16, B->ca_q_w, B->ca_q_b, W->qkv_d, NULL, N, DIM, DIM, w->stream);
       ec_av_launch_wan_ca_q_norm_pack(W->qkv_d, B->ca_nq, W->qr_b, N, H, 128, 1e-6f, w->stream);
       if (!fa2_exact && N >= 128 && Lctx >= 128)
@@ -1470,20 +1262,20 @@ static void wan_dit_forward(
       else
         ec_ops_fa2_bf16(W->qr_b, ck_cache[l], cv_cache[l], NULL, W->ao_bf16, N, Lctx, N, Lctx, H, H, 128, scale, 0, w->stream);
       wn_gemm(W->ao_bf16, B->ca_o_w, B->ca_o_b, W->tmp_d, NULL, N, DIM, DIM, w->stream);
-      EC_LAUNCH_1D(k_wn_add_inplace, ((long)N * DIM + 255) / 256, 256, w->stream, W->x_d, W->tmp_d, (long)N * DIM);
+      ec_ops_add_inplace(W->x_d, W->tmp_d, (long)N * DIM, w->stream);
 
       // 3. FFN: LN(no affine) + AdaLN -> 3072->14336 GELU(tanh) -> 14336->3072 -> gated residual
       run_adaln_ln(m4, m3, z4, z3);
       wn_gemm(W->xn_bf16, B->ffn0_w, B->ffn0_b, W->ffn_d, NULL, N, FFN, DIM, w->stream);
-      EC_LAUNCH_1D(k_wn_gelu_tanh_bf16, ((long)N * FFN + 255) / 256, 256, w->stream, W->ffn_d, W->ffn_bf16, (long)N * FFN);
+      ec_ops_gelu_tanh_bf16(W->ffn_d, W->ffn_bf16, (long)N * FFN, w->stream);
       wn_gemm(W->ffn_bf16, B->ffn2_w, B->ffn2_b, W->tmp_d, NULL, N, DIM, FFN, w->stream);
       run_gated_add(m5, z5);
     }
 
     // Head + Unpatchify
-    EC_LAUNCH_1D(k_wn_add_head_mod, (2 * DIM + 255) / 256, 256, w->stream, d->head_mod, W->e_d, W->hmod_d, DIM);
+    ec_av_add_mod2(d->head_mod, W->e_d, W->hmod_d, DIM, w->stream);
     if (has_pin) {
-      EC_LAUNCH_1D(k_wn_add_head_mod, (2 * DIM + 255) / 256, 256, w->stream, d->head_mod, W->e_z_d, W->hmod_z_d, DIM);
+      ec_av_add_mod2(d->head_mod, W->e_z_d, W->hmod_z_d, DIM, w->stream);
     }
     run_adaln_ln(W->hmod_d + DIM, W->hmod_d, W->hmod_z_d + DIM, W->hmod_z_d);
     wn_gemm(W->xn_bf16, d->head_w, d->head_b, W->head_d, NULL, N, 192, DIM, w->stream);
@@ -1512,11 +1304,11 @@ static int run_wan_dit(
   cudaMalloc(&ctx_neg_b, (size_t)Lctx * DIM * 2);
 
   wn_gemm(t5_pos_bf16, d->txt0_w, d->txt0_b, t_mid, NULL, Lctx, DIM, 4096, w->stream);
-  EC_LAUNCH_1D(k_wn_gelu_tanh_bf16, ((long)Lctx * DIM + 255) / 256, 256, w->stream, t_mid, t_mid_b, (long)Lctx * DIM);
+  ec_ops_gelu_tanh_bf16(t_mid, t_mid_b, (long)Lctx * DIM, w->stream);
   wn_gemm(t_mid_b, d->txt2_w, d->txt2_b, NULL, ctx_pos_b, Lctx, DIM, DIM, w->stream);
 
   wn_gemm(t5_neg_bf16, d->txt0_w, d->txt0_b, t_mid, NULL, Lctx, DIM, 4096, w->stream);
-  EC_LAUNCH_1D(k_wn_gelu_tanh_bf16, ((long)Lctx * DIM + 255) / 256, 256, w->stream, t_mid, t_mid_b, (long)Lctx * DIM);
+  ec_ops_gelu_tanh_bf16(t_mid, t_mid_b, (long)Lctx * DIM, w->stream);
   wn_gemm(t_mid_b, d->txt2_w, d->txt2_b, NULL, ctx_neg_b, Lctx, DIM, DIM, w->stream);
   cudaFree(t_mid); cudaFree(t_mid_b);
 
@@ -1533,14 +1325,12 @@ static int run_wan_dit(
     cudaMalloc(&cv_neg[l], (size_t)Lctx * DIM * 2);
 
     wn_gemm(ctx_pos_b, B->ca_k_w, B->ca_k_b, kv_tmp, NULL, Lctx, DIM, DIM, w->stream);
-    EC_DISPATCH_PORT(k_wn_rmsnorm, Lctx, 256, 0, w->stream, kv_tmp, B->ca_nk, kv_tmp, NULL, Lctx, DIM, 1e-6f, 0);
-    EC_LAUNCH_1D(k_wn_transpose_bf16, (nw_c + 7) / 8, 256, w->stream, kv_tmp, ck_pos[l], Lctx, H);
+    ec_av_launch_wan_ca_q_norm_pack(kv_tmp, B->ca_nk, ck_pos[l], Lctx, H, 128, 1e-6f, w->stream);
     wn_gemm(ctx_pos_b, B->ca_v_w, B->ca_v_b, kv_tmp, NULL, Lctx, DIM, DIM, w->stream);
     EC_LAUNCH_1D(k_wn_transpose_bf16, (nw_c + 7) / 8, 256, w->stream, kv_tmp, cv_pos[l], Lctx, H);
 
     wn_gemm(ctx_neg_b, B->ca_k_w, B->ca_k_b, kv_tmp, NULL, Lctx, DIM, DIM, w->stream);
-    EC_DISPATCH_PORT(k_wn_rmsnorm, Lctx, 256, 0, w->stream, kv_tmp, B->ca_nk, kv_tmp, NULL, Lctx, DIM, 1e-6f, 0);
-    EC_LAUNCH_1D(k_wn_transpose_bf16, (nw_c + 7) / 8, 256, w->stream, kv_tmp, ck_neg[l], Lctx, H);
+    ec_av_launch_wan_ca_q_norm_pack(kv_tmp, B->ca_nk, ck_neg[l], Lctx, H, 128, 1e-6f, w->stream);
     wn_gemm(ctx_neg_b, B->ca_v_w, B->ca_v_b, kv_tmp, NULL, Lctx, DIM, DIM, w->stream);
     EC_LAUNCH_1D(k_wn_transpose_bf16, (nw_c + 7) / 8, 256, w->stream, kv_tmp, cv_neg[l], Lctx, H);
   }
@@ -1549,6 +1339,20 @@ static int run_wan_dit(
   // Working buffers (100% GPU-resident, zero per-step cudaMalloc/sync, CUDA-Graph safe!)
   wn_dit_work_t W;
   memset(&W, 0, sizeof W);
+  auto free_dit_ws = [&]() {
+    for (int l = 0; l < 30; l++) {
+      cudaFree(ck_pos[l]); cudaFree(cv_pos[l]); cudaFree(ck_neg[l]); cudaFree(cv_neg[l]);
+    }
+    cudaFree(W.patch_bf16); cudaFree(W.x_d); cudaFree(W.xn_bf16); cudaFree(W.qkv_d);
+    cudaFree(W.qr_b); cudaFree(W.kr_b); cudaFree(W.vr_b);
+    cudaFree(W.ao_bf16); cudaFree(W.tmp_d); cudaFree(W.ffn_d); cudaFree(W.ffn_bf16);
+    cudaFree(W.head_d); cudaFree(W.e_d); cudaFree(W.e0_d); cudaFree(W.mod_d); cudaFree(W.hmod_d);
+    cudaFree(W.e_z_d); cudaFree(W.e0_z_d); cudaFree(W.mod_z_d); cudaFree(W.hmod_z_d);
+    cudaFree(W.t_f_d); cudaFree(W.t_hf_d); cudaFree(W.t_hb_d);
+    cudaFree(W.rope_cos); cudaFree(W.rope_sin);
+    cudaFree(W.sage_q_i8); cudaFree(W.sage_k_i8);
+    cudaFree(W.sage_q_sc); cudaFree(W.sage_k_sc); cudaFree(W.sage_k_mean);
+  };
   cudaMalloc(&W.patch_bf16, (size_t)Z_ELEMS * 2);
   cudaMalloc(&W.x_d,        (size_t)N * DIM * 4);
   cudaMalloc(&W.xn_bf16,    (size_t)N * DIM * 2);
@@ -1573,7 +1377,7 @@ static int run_wan_dit(
   cudaMalloc(&W.t_hf_d,      3072 * 4);
   cudaMalloc(&W.t_hb_d,      3072 * 2);
   // Precompute 3D RoPE table once for the whole trajectory + allocate caller-owned SageAttn-I8 scratch!
-  ec_av_build_wan_rope3d_table(F, Hp, Wp, &W.rope_cos, &W.rope_sin, w->stream);
+  int rope_rc = ec_av_build_wan_rope3d_table(F, Hp, Wp, &W.rope_cos, &W.rope_sin, w->stream);
   {
     int max_kv = (N > Lctx) ? N : Lctx;
     cudaMalloc(&W.sage_q_i8,   (size_t)H * (size_t)N * 128u);
@@ -1584,20 +1388,9 @@ static int run_wan_dit(
   }
 
   // Initial noise xt -> upload ONCE to GPU!
-  float *xt_h = (float *)malloc((size_t)Z_ELEMS * 4);
+  float *xt_h = (rope_rc == 0) ? (float *)malloc((size_t)Z_ELEMS * 4) : NULL;
   if (!xt_h) {
-    for (int l = 0; l < 30; l++) {
-      cudaFree(ck_pos[l]); cudaFree(cv_pos[l]); cudaFree(ck_neg[l]); cudaFree(cv_neg[l]);
-    }
-    cudaFree(W.patch_bf16); cudaFree(W.x_d); cudaFree(W.xn_bf16); cudaFree(W.qkv_d);
-    cudaFree(W.qr_b); cudaFree(W.kr_b); cudaFree(W.vr_b);
-    cudaFree(W.ao_bf16); cudaFree(W.tmp_d); cudaFree(W.ffn_d); cudaFree(W.ffn_bf16);
-    cudaFree(W.head_d); cudaFree(W.e_d); cudaFree(W.e0_d); cudaFree(W.mod_d); cudaFree(W.hmod_d);
-    cudaFree(W.e_z_d); cudaFree(W.e0_z_d); cudaFree(W.mod_z_d); cudaFree(W.hmod_z_d);
-    cudaFree(W.t_f_d); cudaFree(W.t_hf_d); cudaFree(W.t_hb_d);
-    cudaFree(W.rope_cos); cudaFree(W.rope_sin);
-    cudaFree(W.sage_q_i8); cudaFree(W.sage_k_i8);
-    cudaFree(W.sage_q_sc); cudaFree(W.sage_k_sc); cudaFree(W.sage_k_mean);
+    free_dit_ws();
     return -1;
   }
   uint64_t rng = (uint64_t)seed * 6364136223846793005ULL + 0xfeedfacecafebeefULL;
@@ -1712,18 +1505,7 @@ static int run_wan_dit(
   ec_graph_slot_reset(&graph_neg);
   ec_teacache_free(&tc);
 
-  for (int l = 0; l < 30; l++) {
-    cudaFree(ck_pos[l]); cudaFree(cv_pos[l]); cudaFree(ck_neg[l]); cudaFree(cv_neg[l]);
-  }
-  cudaFree(W.patch_bf16); cudaFree(W.x_d); cudaFree(W.xn_bf16); cudaFree(W.qkv_d);
-  cudaFree(W.qr_b); cudaFree(W.kr_b); cudaFree(W.vr_b);
-  cudaFree(W.ao_bf16); cudaFree(W.tmp_d); cudaFree(W.ffn_d); cudaFree(W.ffn_bf16);
-  cudaFree(W.head_d); cudaFree(W.e_d); cudaFree(W.e0_d); cudaFree(W.mod_d); cudaFree(W.hmod_d);
-  cudaFree(W.e_z_d); cudaFree(W.e0_z_d); cudaFree(W.mod_z_d); cudaFree(W.hmod_z_d);
-  cudaFree(W.t_f_d); cudaFree(W.t_hf_d); cudaFree(W.t_hb_d);
-  cudaFree(W.rope_cos); cudaFree(W.rope_sin);
-  cudaFree(W.sage_q_i8); cudaFree(W.sage_k_i8);
-  cudaFree(W.sage_q_sc); cudaFree(W.sage_k_sc); cudaFree(W.sage_k_mean);
+  free_dit_ws();
   cudaFree(xt_d); cudaFree(vp_d); cudaFree(vn_d); cudaFree(delta_d); cudaFree(prev_xt_d);
 
   if (out_ms) *out_ms = wn_now_ms() - t0;
@@ -1830,7 +1612,7 @@ static void vae_conv1x1(
   if (max_ch < 256) max_ch = 256;
   for (long p0 = 0; p0 < total_p; p0 += max_ch) {
     int ch = (total_p - p0 < max_ch) ? (int)(total_p - p0) : max_ch;
-    EC_LAUNCH_1D(k_wn_f32_to_bf16, ((long)ch * Cin + 255) / 256, 256, w->stream, x_d + p0 * Cin, col_scratch, (long)ch * Cin);
+    ec_ops_f32_to_bf16(x_d + p0 * Cin, col_scratch, (long)ch * Cin, w->stream);
     wn_gemm(col_scratch, w_bf16, b_f32, y_d + p0 * Cout, NULL, ch, Cout, Cin, w->stream);
   }
 }
@@ -1865,13 +1647,13 @@ static float *vae_run_resblk(
     h_d = x_d;
   }
 
-  EC_DISPATCH_PORT(k_wn_rmsnorm, total_p, 256, 0, w->stream, x_d, R->g0, a_d, NULL, (int)total_p, R->in_c, 1e-12f, 1);
+  ec_av_rmsnorm_silu(x_d, R->g0, a_d, NULL, (int)total_p, R->in_c, 1e-12f, 1, w->stream);
   vae_causal_conv3d(w, a_d, b_d, R->w2, R->b2, T, H, W, R->in_c, R->out_c, &caches[(*cidx)++], col_scratch, col_cap);
   cudaFree(a_d);
   cudaMalloc(&a_d, (size_t)total_p * R->out_c * 4);
-  EC_DISPATCH_PORT(k_wn_rmsnorm, total_p, 256, 0, w->stream, b_d, R->g3, a_d, NULL, (int)total_p, R->out_c, 1e-12f, 1);
+  ec_av_rmsnorm_silu(b_d, R->g3, a_d, NULL, (int)total_p, R->out_c, 1e-12f, 1, w->stream);
   vae_causal_conv3d(w, a_d, b_d, R->w6, R->b6, T, H, W, R->out_c, R->out_c, &caches[(*cidx)++], col_scratch, col_cap);
-  EC_LAUNCH_1D(k_wn_add_inplace, (total_p * R->out_c + 255) / 256, 256, w->stream, h_d, b_d, total_p * R->out_c);
+  ec_ops_add_inplace(h_d, b_d, total_p * R->out_c, w->stream);
   cudaFree(a_d); cudaFree(b_d);
   if (R->has_sc) cudaFree(x_d);
   return h_d;
@@ -1932,12 +1714,12 @@ static int run_wan_vae_decode(
       cudaMalloc(&qkv_d,  (size_t)HW * 3072 * 4);
       cudaMalloc(&ao_b,   (size_t)HW * 1024 * 2);
       cudaMalloc(&pr_d,   (size_t)HW * 1024 * 4);
-      EC_DISPATCH_PORT(k_wn_rmsnorm, HW, 256, 0, w->stream, cur, v->attn_g, norm_d, NULL, HW, 1024, 1e-12f, 0);
+      ec_ops_rmsnorm_adaln(cur, v->attn_g, NULL, NULL, norm_d, NULL, HW, 1024, 1e-12f, w->stream);
       vae_conv1x1(w, norm_d, qkv_d, v->attn_qkv_w, v->attn_qkv_b, HW, 1024, 3072, col, COL_CAP);
       size_t smem_bytes = (size_t)(HW + 32) * 4; (void)smem_bytes;
       EC_DISPATCH_PORT(k_wn_vae_attn_1h, HW, 256, smem_bytes, w->stream, qkv_d, ao_b, HW, 1024);
       wn_gemm(ao_b, v->attn_pr_w, v->attn_pr_b, pr_d, NULL, HW, 1024, 1024, w->stream);
-      EC_LAUNCH_1D(k_wn_add_inplace, ((long)HW * 1024 + 255) / 256, 256, w->stream, cur, pr_d, (long)HW * 1024);
+      ec_ops_add_inplace(cur, pr_d, (long)HW * 1024, w->stream);
       cudaFree(norm_d); cudaFree(qkv_d); cudaFree(ao_b); cudaFree(pr_d);
     }
 
@@ -2030,7 +1812,7 @@ static int run_wan_vae_decode(
         cudaMalloc(&sc_up, (size_t)T * H * W * C * 4);
         EC_LAUNCH_1D(k_wn_dupup3d, ((long)T * H * W * C + 255) / 256, 256, w->stream, x_in_copy, sc_up, T_in, H_in, W_in, U->in_c, C, U->t_up_flag ? 2 : 1, first_chunk);
         cudaFree(x_in_copy);
-        EC_LAUNCH_1D(k_wn_add_inplace, ((long)T * H * W * C + 255) / 256, 256, w->stream, sp_out, sc_up, (long)T * H * W * C);
+        ec_ops_add_inplace(sp_out, sc_up, (long)T * H * W * C, w->stream);
         cudaFree(sc_up);
         cur = sp_out;
       }
@@ -2041,7 +1823,7 @@ static int run_wan_vae_decode(
     float *hnorm = NULL, *out12 = NULL;
     cudaMalloc(&hnorm, (size_t)tot_p * 256 * 4);
     cudaMalloc(&out12, (size_t)tot_p * 12 * 4);
-    EC_DISPATCH_PORT(k_wn_rmsnorm, tot_p, 256, 0, w->stream, cur, v->head_g, hnorm, NULL, (int)tot_p, 256, 1e-12f, 1);
+    ec_av_rmsnorm_silu(cur, v->head_g, hnorm, NULL, (int)tot_p, 256, 1e-12f, 1, w->stream);
     cudaFree(cur);
     vae_causal_conv3d(w, hnorm, out12, v->head_w, v->head_b, T, H, W, 256, 12, &caches[cidx++], col, COL_CAP);
     cudaFree(hnorm);
@@ -2165,12 +1947,12 @@ static float *vae_enc_run_resblk(
   cudaMalloc(&b_d, (size_t)total_p * Cout * 4);
   // Conv1 (Cin -> Cout): NHWC implicit-GEMM TensorCore Conv2D when aligned & fits col, else 9-tap im2col
   if ((Cin & 31) == 0 && (Cout & 63) == 0 && (size_t)total_p * (size_t)Cin <= col_cap) {
-    EC_DISPATCH_PORT(k_wn_rmsnorm, total_p, 256, 0, w->stream, x_d, R->g0, NULL, col, (int)total_p, Cin, 1e-12f, 1);
+    ec_av_rmsnorm_silu(x_d, R->g0, NULL, col, (int)total_p, Cin, 1e-12f, 1, w->stream);
     ec_ops_conv2d_3x3_nhwc_bf16(col, R->w2, R->b2, NULL, b_d, NULL, H, W, Cin, Cout, w->stream);
   } else {
     float *a_d = NULL;
     cudaMalloc(&a_d, (size_t)total_p * Cin * 4);
-    EC_DISPATCH_PORT(k_wn_rmsnorm, total_p, 256, 0, w->stream, x_d, R->g0, a_d, NULL, (int)total_p, Cin, 1e-12f, 1);
+    ec_av_rmsnorm_silu(x_d, R->g0, a_d, NULL, (int)total_p, Cin, 1e-12f, 1, w->stream);
     vae_enc_conv3x3_t1_f32(w, a_d, b_d, R->w2, R->b2, H, W, Cin, Cout, col, col_cap);
     cudaFree(a_d);
   }
@@ -2178,14 +1960,14 @@ static float *vae_enc_run_resblk(
 
   // Conv2 (Cout -> Cout) + residual add into h_d (fused when NHWC implicit-GEMM applies!)
   if ((Cout & 63) == 0 && (size_t)total_p * (size_t)Cout <= col_cap) {
-    EC_DISPATCH_PORT(k_wn_rmsnorm, total_p, 256, 0, w->stream, b_d, R->g3, NULL, col, (int)total_p, Cout, 1e-12f, 1);
+    ec_av_rmsnorm_silu(b_d, R->g3, NULL, col, (int)total_p, Cout, 1e-12f, 1, w->stream);
     ec_ops_conv2d_3x3_nhwc_bf16(col, R->w6, R->b6, h_d, h_d, NULL, H, W, Cout, Cout, w->stream);
   } else {
     float *a_d = NULL;
     cudaMalloc(&a_d, (size_t)total_p * Cout * 4);
-    EC_DISPATCH_PORT(k_wn_rmsnorm, total_p, 256, 0, w->stream, b_d, R->g3, a_d, NULL, (int)total_p, Cout, 1e-12f, 1);
+    ec_av_rmsnorm_silu(b_d, R->g3, a_d, NULL, (int)total_p, Cout, 1e-12f, 1, w->stream);
     vae_enc_conv3x3_t1_f32(w, a_d, b_d, R->w6, R->b6, H, W, Cout, Cout, col, col_cap);
-    EC_LAUNCH_1D(k_wn_add_inplace, (total_p * Cout + 255) / 256, 256, w->stream, h_d, b_d, total_p * Cout);
+    ec_ops_add_inplace(h_d, b_d, total_p * Cout, w->stream);
     cudaFree(a_d);
   }
   cudaFree(b_d);
@@ -2252,7 +2034,7 @@ static int run_wan_vae_encode_frame(
       cudaMalloc(&sc_dn, (size_t)nH * nW * Cout * 4);
       EC_LAUNCH_1D(k_wn_avgdown2d, ((long)nH * nW * Cout + 255) / 256, 256, w->stream, x_in_copy, sc_dn, H_in, W_in, Cin, Cout, FAC_T[b]);
       cudaFree(x_in_copy);
-      EC_LAUNCH_1D(k_wn_add_inplace, ((long)nH * nW * Cout + 255) / 256, 256, w->stream, dn_out, sc_dn, (long)nH * nW * Cout);
+      ec_ops_add_inplace(dn_out, sc_dn, (long)nH * nW * Cout, w->stream);
       cudaFree(sc_dn);
       cur = dn_out; H = nH; W = nW;
     }
@@ -2266,11 +2048,11 @@ static int run_wan_vae_encode_frame(
     cudaMalloc(&qkv_d, (size_t)HW * 1920 * 4);
     cudaMalloc(&ao_b,  (size_t)HW * 640 * 2);
     cudaMalloc(&pr_d,  (size_t)HW * 640 * 4);
-    EC_DISPATCH_PORT(k_wn_rmsnorm, HW, 256, 0, w->stream, cur, e->attn_g, NULL, col, HW, 640, 1e-12f, 0);
+    ec_ops_rmsnorm_adaln(cur, e->attn_g, NULL, NULL, NULL, col, HW, 640, 1e-12f, w->stream);
     wn_gemm(col, e->attn_qkv_w, e->attn_qkv_b, qkv_d, NULL, HW, 1920, 640, w->stream);
     EC_DISPATCH_PORT(k_wn_vae_attn_1h, HW, 256, (size_t)(HW + 32) * 4, w->stream, qkv_d, ao_b, HW, 640);
     wn_gemm(ao_b, e->attn_pr_w, e->attn_pr_b, pr_d, NULL, HW, 640, 640, w->stream);
-    EC_LAUNCH_1D(k_wn_add_inplace, ((long)HW * 640 + 255) / 256, 256, w->stream, cur, pr_d, (long)HW * 640);
+    ec_ops_add_inplace(cur, pr_d, (long)HW * 640, w->stream);
     cudaFree(qkv_d); cudaFree(ao_b); cudaFree(pr_d);
   }
   cur = vae_enc_run_resblk(w, cur, H, W, &e->mid2, col, COL_CAP);
@@ -2282,7 +2064,7 @@ static int run_wan_vae_encode_frame(
     cudaMalloc(&hnorm, (size_t)HW * 640 * 4);
     cudaMalloc(&z96,   (size_t)HW * 96 * 4);
     cudaMalloc(&q96,   (size_t)HW * 96 * 4);
-    EC_DISPATCH_PORT(k_wn_rmsnorm, HW, 256, 0, w->stream, cur, e->head_g, hnorm, NULL, (int)HW, 640, 1e-12f, 1);
+    ec_av_rmsnorm_silu(cur, e->head_g, hnorm, NULL, (int)HW, 640, 1e-12f, 1, w->stream);
     cudaFree(cur);
     vae_enc_conv3x3_t1_f32(w, hnorm, z96, e->head_w, e->head_b, H, W, 640, 96, col, COL_CAP);
     vae_conv1x1(w, z96, q96, e->quant_w, e->quant_b, HW, 96, 96, col, COL_CAP);

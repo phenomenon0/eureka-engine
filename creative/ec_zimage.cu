@@ -13,6 +13,8 @@
 #include "ec_ops.h"
 #include "ec_safetensors.h"
 #include "ec_dit_common.cuh"
+#include "ec_dit_blocks.cuh"
+#include "ec_av_turbo.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -24,71 +26,8 @@
 #define zi_warp_sum ec_warp_sum_d
 
 // ===========================================================================
-// 1. CUDA Kernels (Qwen3-4B, Z-Image S3-DiT NextDiT, & FLUX.1 16ch NHWC VAE)
+// 1. CUDA Kernels (Z-Image S3-DiT NextDiT & FLUX.1 16ch NHWC VAE)
 // ===========================================================================
-__global__ void k_zi_f32_to_bf16(const float *__restrict__ x, uint16_t *__restrict__ y, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) y[i] = zi_f32_to_bf16_d(x[i]);
-}
-
-__global__ void k_zi_bf16_to_f32(const uint16_t *__restrict__ x, float *__restrict__ y, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) y[i] = zi_bf16_to_f32_d(x[i]);
-}
-
-__global__ void k_zi_add_inplace(float *__restrict__ a, const float *__restrict__ b, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) a[i] += b[i];
-}
-
-__global__ void k_zi_silu_f32_to_bf16(const float *__restrict__ x, uint16_t *__restrict__ y, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) { float v = x[i]; y[i] = zi_f32_to_bf16_d(v / (1.0f + expf(-v))); }
-}
-
-__global__ void k_zi_swiglu_pair_bf16(const float *__restrict__ w1, const float *__restrict__ w3, uint16_t *__restrict__ out, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    float a = w1[i];
-    out[i] = zi_f32_to_bf16_d((a / (1.0f + expf(-a))) * w3[i]);
-  }
-}
-
-__global__ void __launch_bounds__(256) k_zi_rmsnorm(
-    const float *__restrict__ x, const float *__restrict__ w,
-    const float *__restrict__ scale_mod,
-    float *__restrict__ out_f32, uint16_t *__restrict__ out_bf16,
-    int N, int D, float eps) {
-  __shared__ float sm[8];
-  const int row = blockIdx.x;
-  if (row >= N) return;
-  const float *xr = x + (long)row * D;
-  const int d4 = D >> 2;
-  float ss = 0.0f;
-  for (int i = threadIdx.x; i < d4; i += 256) {
-    const float4 v = *(const float4 *)(xr + (i << 2));
-    ss = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, ss))));
-  }
-  ss = zi_warp_sum(ss);
-  if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = ss;
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    float s = (threadIdx.x < 8) ? sm[threadIdx.x] : 0.0f;
-    s = zi_warp_sum(s);
-    if (threadIdx.x == 0) sm[0] = rsqrtf(s / (float)D + eps);
-  }
-  __syncthreads();
-  const float inv = sm[0];
-  float *of = out_f32 ? (out_f32 + (long)row * D) : NULL;
-  uint16_t *ob = out_bf16 ? (out_bf16 + (long)row * D) : NULL;
-  for (int c = threadIdx.x; c < D; c += 256) {
-    float v = xr[c] * inv * (w ? w[c] : 1.0f);
-    if (scale_mod) v *= (1.0f + scale_mod[c]);
-    if (of) of[c] = v;
-    if (ob) ob[c] = zi_f32_to_bf16_d(v);
-  }
-}
-
 // Vectorized single-global-read post-RMSNorm2 + optional tanh(gate) residual add (DIM <= 4096 in registers!)
 __global__ void __launch_bounds__(256) k_zi_post_rmsnorm_res(
     float *__restrict__ x, const float *__restrict__ sub_out,
@@ -140,115 +79,6 @@ __global__ void __launch_bounds__(256) k_zi_post_rmsnorm_res(
     }
     *(float4 *)(xr + c) = make_float4(xv.x + o0, xv.y + o1, xv.z + o2, xv.w + o3);
   }
-}
-
-__global__ void __launch_bounds__(256) k_zi_final_ln_mod(
-    const float *__restrict__ x, const float *__restrict__ scale,
-    uint16_t *__restrict__ out_bf16, int N, int D) {
-  __shared__ float sm_m[8], sm_v[8];
-  const int row = blockIdx.x;
-  if (row >= N) return;
-  const float *xr = x + (long)row * D;
-  const int d4 = D >> 2;
-  float s1 = 0.0f, s2 = 0.0f;
-  for (int i = threadIdx.x; i < d4; i += 256) {
-    const float4 v = *(const float4 *)(xr + (i << 2));
-    s1 += v.x + v.y + v.z + v.w;
-    s2 = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, s2))));
-  }
-  s1 = zi_warp_sum(s1); s2 = zi_warp_sum(s2);
-  if ((threadIdx.x & 31) == 0) { sm_m[threadIdx.x >> 5] = s1; sm_v[threadIdx.x >> 5] = s2; }
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    float m = (threadIdx.x < 8) ? sm_m[threadIdx.x] : 0.0f;
-    float v = (threadIdx.x < 8) ? sm_v[threadIdx.x] : 0.0f;
-    m = zi_warp_sum(m); v = zi_warp_sum(v);
-    if (threadIdx.x == 0) {
-      float mean = m / (float)D;
-      float var  = v / (float)D - mean * mean;
-      sm_m[0] = mean;
-      sm_v[0] = rsqrtf(fmaxf(var, 0.0f) + 1e-6f);
-    }
-  }
-  __syncthreads();
-  const float mean = sm_m[0], inv = sm_v[0];
-  uint16_t *ob = out_bf16 + (long)row * D;
-  for (int c = threadIdx.x; c < D; c += 256) {
-    ob[c] = zi_f32_to_bf16_d((xr[c] - mean) * inv * (1.0f + scale[c]));
-  }
-}
-
-__global__ void k_zi_qwen_qk_rope(
-    const float *src, const float *w_norm, float *dst,
-    int L, int H, int D, float eps, float theta, int apply_rope) {
-  int pair = ((int)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-  int lane = threadIdx.x & 31;
-  if (pair >= L * H) return;
-  int pos = pair / H, h = pair % H;
-  const float *s = src + ((long)pos * H + h) * D;
-  float *o = dst + ((long)h * L + pos) * D;
-  float vals[4];
-  float ss = 0.0f;
-  #pragma unroll
-  for (int i = 0; i < 4; i++) {
-    int c = lane + i * 32;
-    float v = s[c]; vals[i] = v; ss += v * v;
-  }
-  if (w_norm) {
-    ss = zi_warp_sum(ss);
-    float inv = rsqrtf(ss / (float)D + eps);
-    #pragma unroll
-    for (int i = 0; i < 4; i++) vals[i] *= inv * w_norm[lane + i * 32];
-  }
-  if (apply_rope) {
-    int half = D >> 1;
-    #pragma unroll
-    for (int i = 0; i < 2; i++) {
-      int c = lane + i * 32;
-      double freq = 1.0 / pow((double)theta, (double)(2 * c) / (double)D);
-      double ang = (double)pos * freq;
-      float cs = (float)cos(ang), sn = (float)sin(ang);
-      float x0 = vals[i], x1 = vals[i + 2];
-      o[c]        = x0 * cs - x1 * sn;
-      o[c + half] = x1 * cs + x0 * sn;
-    }
-  } else {
-    #pragma unroll
-    for (int i = 0; i < 4; i++) o[lane + i * 32] = vals[i];
-  }
-}
-
-__global__ void k_zi_qwen_gqa_causal(
-    const float *Q, const float *K, const float *V, uint16_t *O_bf16,
-    int L, int Hq, int Hkv, int D, float scale) {
-  int pair = ((int)blockIdx.x * blockDim.x + threadIdx.x) >> 5;
-  int lane = threadIdx.x & 31;
-  if (pair >= L * Hq) return;
-  int qpos = pair / Hq, hq = pair % Hq, hkv = hq / (Hq / Hkv);
-  const float *qv = Q + ((long)hq * L + qpos) * D;
-  const float *kb = K + (long)hkv * L * D;
-  const float *vb = V + (long)hkv * L * D;
-  float qr[4];
-  #pragma unroll
-  for (int i = 0; i < 4; i++) qr[i] = qv[lane + i * 32];
-  float m_max = -1e30f, l_sum = 0.0f, acc[4] = {0, 0, 0, 0};
-  for (int kpos = 0; kpos <= qpos; kpos++) {
-    const float *kv = kb + (long)kpos * D;
-    float dot = 0.0f;
-    #pragma unroll
-    for (int i = 0; i < 4; i++) dot += qr[i] * kv[lane + i * 32];
-    dot = zi_warp_sum(dot) * scale;
-    float nm = fmaxf(m_max, dot);
-    float al = expf(m_max - nm), p = expf(dot - nm);
-    l_sum = l_sum * al + p; m_max = nm;
-    const float *vv = vb + (long)kpos * D;
-    #pragma unroll
-    for (int i = 0; i < 4; i++) acc[i] = acc[i] * al + p * vv[lane + i * 32];
-  }
-  float inv = 1.0f / fmaxf(l_sum, 1e-20f);
-  uint16_t *o = O_bf16 + ((long)qpos * Hq + hq) * D;
-  #pragma unroll
-  for (int i = 0; i < 4; i++) o[lane + i * 32] = zi_f32_to_bf16_d(acc[i] * inv);
 }
 
 __global__ void k_zi_precompute_rope_3d(
@@ -355,34 +185,12 @@ static float *zi_upload_f32(const ec_safetensors_t *st, const char *name) {
   return ec_st_upload_f32_ex(st, name, "zimage");
 }
 
-static int zi_stream_bf16_into(const ec_safetensors_t *st, const char *name, uint16_t *dst_d, size_t expected_n, cudaStream_t s) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e || e->dtype != EC_DTYPE_BF16 || e->nbytes != expected_n * 2) return -1;
-  cudaMemcpyAsync(dst_d, ec_st_ptr(st, e), expected_n * 2, cudaMemcpyHostToDevice, s);
-  return 0;
-}
+#define zi_stream_bf16_into ec_av_stream_bf16_into
+#define zi_stream_f32_into  ec_av_stream_f32_into
 
-static int zi_stream_f32_into(const ec_safetensors_t *st, const char *name, float *dst_d, uint16_t *tmp_bf, size_t expected_n, cudaStream_t s) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e) return -1;
-  if (e->dtype == EC_DTYPE_BF16 && e->nbytes == expected_n * 2) {
-    cudaMemcpyAsync(tmp_bf, ec_st_ptr(st, e), expected_n * 2, cudaMemcpyHostToDevice, s);
-    k_zi_bf16_to_f32<<<(int)((expected_n + 255) / 256), 256, 0, s>>>(tmp_bf, dst_d, (long)expected_n);
-    return 0;
-  }
-  if (e->dtype == EC_DTYPE_F32 && e->nbytes == expected_n * 4) {
-    cudaMemcpyAsync(dst_d, ec_st_ptr(st, e), expected_n * 4, cudaMemcpyHostToDevice, s);
-    return 0;
-  }
-  return -1;
-}
-
-typedef struct {
-  int8_t   *q8;
-  float    *sc;
-  uint16_t *bf16;
-  int       is_row_sc; // 1 = W8A8 225-TOPS, 0 = Q8_G64 135-TOPS
-} zi_mat_t;
+typedef ec_av_qmat_t zi_mat_t;
+#define free_zi_mat ec_av_free_qmat
+#define load_zi_mat ec_av_load_qmat
 
 typedef struct {
   int has_mod;
@@ -416,18 +224,8 @@ typedef struct {
   float    *fin_lin_b;
 } zi_dit_res_t;
 
-typedef struct {
-  char  name[112];
-  void *ptr;
-  int   kind; // 0 = 1x1 bf16, 1 = f32, 2 = 3x3 OHWI bf16, 3 = 3x3 OHWI pad32 bf16
-} zi_vae_tensor_t;
-
-typedef struct {
-  zi_vae_tensor_t tensors[256];
-  int             n_tensors;
-  uint8_t        *dec_arena;
-  size_t          dec_arena_cap;
-} zi_vae_cache_t;
+typedef ec_av_vae_cache_t zi_vae_cache_t;
+#define free_zi_vae_cache ec_av_vae_cache_free
 
 #define ZI_PROMPT_CACHE_SLOTS 8
 typedef struct {
@@ -458,22 +256,14 @@ struct ec_zimage {
   uint64_t          prompt_lru_clock;
   uint8_t          *dit_arena;
   size_t            dit_arena_cap;
-  cudaGraphExec_t   dit_graph;
-  int               dit_graph_hlat, dit_graph_wlat, dit_graph_lcap_pad;
-  int               dit_graph_exact, dit_graph_sage;
-  uint64_t          dit_graph_gen, dit_graph_captured_gen;
+  ec_graph_slot_t   dit_graph;
+  uint64_t          dit_graph_gen;
 };
 
 static void invalidate_zi_graph(ec_zimage_t *zi) {
   if (!zi) return;
-  if (zi->dit_graph) { cudaGraphExecDestroy(zi->dit_graph); zi->dit_graph = NULL; }
+  ec_graph_slot_reset(&zi->dit_graph);
   zi->dit_graph_gen++;
-}
-
-static void free_zi_mat(zi_mat_t *m) {
-  if (!m) return;
-  cudaFree(m->q8); cudaFree(m->sc); cudaFree(m->bf16);
-  memset(m, 0, sizeof *m);
 }
 
 static void free_zi_block(zi_block_t *b) {
@@ -496,13 +286,6 @@ static void free_zi_dit(zi_dit_res_t *d) {
   memset(d, 0, sizeof *d);
 }
 
-static void free_zi_vae_cache(zi_vae_cache_t *vc) {
-  if (!vc) return;
-  for (int i = 0; i < vc->n_tensors; i++) cudaFree(vc->tensors[i].ptr);
-  if (vc->dec_arena) { cudaFree(vc->dec_arena); vc->dec_arena = NULL; vc->dec_arena_cap = 0; }
-  memset(vc, 0, sizeof *vc);
-}
-
 static void free_zi_qwen_res(zi_qwen3_q8_res_t *q) {
   if (!q || !q->loaded) return;
   for (int l = 0; l < 35; l++) {
@@ -511,44 +294,6 @@ static void free_zi_qwen_res(zi_qwen3_q8_res_t *q) {
     free_zi_mat(&q->wg[l]); free_zi_mat(&q->wu[l]); free_zi_mat(&q->wd[l]);
   }
   memset(q, 0, sizeof *q);
-}
-
-static int load_zi_mat(
-    const ec_safetensors_t *st, const char *name, zi_mat_t *m,
-    int out_d, int in_d,
-    const ec_lora_spec_t *loras, int n_loras, ec_lora_apply_stats_t *lstats,
-    uint16_t *stage_bf16, int exact_mode, int want_row_sc, cudaStream_t s) {
-  memset(m, 0, sizeof *m);
-  if (exact_mode) {
-    m->bf16 = zi_upload_bf16(st, name);
-    if (!m->bf16) return -1;
-    if (n_loras > 0) ec_lora_fuse_onto_bf16(m->bf16, out_d, in_d, name, loras, n_loras, lstats, s);
-    return 0;
-  }
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e) return -1;
-  const size_t n = (size_t)out_d * (size_t)in_d;
-  if (e->dtype == EC_DTYPE_BF16 && e->nbytes == n * 2) {
-    cudaMemcpyAsync(stage_bf16, ec_st_ptr(st, e), n * 2, cudaMemcpyHostToDevice, s);
-  } else {
-    uint16_t *tmp = zi_upload_bf16(st, name);
-    if (!tmp) return -1;
-    cudaMemcpyAsync(stage_bf16, tmp, n * 2, cudaMemcpyDeviceToDevice, s);
-    cudaStreamSynchronize(s);
-    cudaFree(tmp);
-  }
-  if (n_loras > 0) ec_lora_fuse_onto_bf16(stage_bf16, out_d, in_d, name, loras, n_loras, lstats, s);
-  size_t sc_cnt = want_row_sc ? (size_t)out_d : ((size_t)out_d * (size_t)(in_d >> 6));
-  if (cudaMalloc(&m->q8, n) != cudaSuccess ||
-      cudaMalloc(&m->sc, sc_cnt * sizeof(float)) != cudaSuccess) {
-    free_zi_mat(m);
-    return -1;
-  }
-  m->is_row_sc = want_row_sc ? 1 : 0;
-  int rc = want_row_sc ? ec_ops_quantize_bf16_i8_row(stage_bf16, m->q8, m->sc, out_d, in_d, s)
-                       : ec_ops_quantize_bf16_q8g64(stage_bf16, m->q8, m->sc, out_d, in_d, s);
-  if (rc != 0) { free_zi_mat(m); return -1; }
-  return 0;
 }
 
 static int load_zi_block(
@@ -589,10 +334,7 @@ static int load_zi_block(
 
 static int ensure_zi_dit_loaded(ec_zimage_t *zi, const ec_lora_spec_t *loras, int n_loras, int want_exact) {
   char sig[1024] = {0};
-  size_t pos = 0;
-  for (int i = 0; i < n_loras && pos + 8 < sizeof sig; i++) {
-    if (loras[i].path[0]) pos += (size_t)snprintf(sig + pos, sizeof sig - pos, "%s%.3f|", loras[i].path, loras[i].strength);
-  }
+  ec_av_build_lora_sig(loras, n_loras, NULL, sig, sizeof sig);
   if (zi->dit.loaded && zi->dit.exact_mode == want_exact && strcmp(zi->dit.lora_sig, sig) == 0)
     return zi->dit.lora_hits;
 
@@ -714,7 +456,7 @@ static int zi_upload_cached_cap(ec_zimage_t *zi, const uint16_t *bf_h, int L, fl
     cudaFree(d); cudaFree(tmp_bf); return -1;
   }
   cudaMemcpyAsync(tmp_bf, bf_h, elems * 2, cudaMemcpyHostToDevice, zi->stream);
-  k_zi_bf16_to_f32<<<(int)((elems + 255) / 256), 256, 0, zi->stream>>>(tmp_bf, d, (long)elems);
+  ec_ops_bf16_to_f32(tmp_bf, d, (long)elems, zi->stream);
   cudaStreamSynchronize(zi->stream);
   cudaFree(tmp_bf);
   *out_cap_f32_d = d;
@@ -862,7 +604,7 @@ static int run_zimage_qwen3_encode(
     if (use_res) {
       const zi_qwen3_q8_res_t *qr = &zi->qwen_res;
       if (qr->wq[l].bf16) {
-        k_zi_rmsnorm<<<L, 256, 0, s>>>(x_d, qr->ln1[l], NULL, NULL, h_bf, L, E, 1e-6f);
+        ec_ops_rmsnorm_adaln(x_d, qr->ln1[l], NULL, NULL, NULL, h_bf, L, E, 1e-6f, s);
         ec_ops_gemm_bf16(h_bf, qr->wq[l].bf16, NULL, q_d, NULL, L, Hq * D,  E, s);
         ec_ops_gemm_bf16(h_bf, qr->wk[l].bf16, NULL, k_d, NULL, L, Hkv * D, E, s);
         ec_ops_gemm_bf16(h_bf, qr->wv[l].bf16, NULL, v_d, NULL, L, Hkv * D, E, s);
@@ -872,20 +614,18 @@ static int run_zimage_qwen3_encode(
         ec_ops_gemm_q8g64(act_q8, act_sc, qr->wk[l].q8, qr->wk[l].sc, NULL, k_d, NULL, L, Hkv * D, E, s);
         ec_ops_gemm_q8g64(act_q8, act_sc, qr->wv[l].q8, qr->wv[l].sc, NULL, v_d, NULL, L, Hkv * D, E, s);
       }
-      k_zi_qwen_qk_rope<<<(L * Hq + 7) / 8, 256, 0, s>>>(q_d, qr->qn[l], qh_d, L, Hq, D, 1e-6f, 1e6f, 1);
-      k_zi_qwen_qk_rope<<<(L * Hkv + 7) / 8, 256, 0, s>>>(k_d, qr->kn[l], kh_d, L, Hkv, D, 1e-6f, 1e6f, 1);
-      k_zi_qwen_qk_rope<<<(L * Hkv + 7) / 8, 256, 0, s>>>(v_d, NULL, vh_d, L, Hkv, D, 1e-6f, 1e6f, 0);
-      k_zi_qwen_gqa_causal<<<(L * Hq + 7) / 8, 256, 0, s>>>(qh_d, kh_d, vh_d, ao_bf, L, Hq, Hkv, D, attn_sc);
+      ec_av_qwen_qk_rope_f32(q_d, k_d, v_d, qr->qn[l], qr->kn[l], qh_d, kh_d, vh_d, L, L, Hq, Hkv, D, 1e6f, 1e-6f, 1, s);
+      ec_av_qwen_gqa_attn_bf16(qh_d, kh_d, vh_d, NULL, ao_bf, L, L, Hq, Hkv, D, attn_sc, 0, 0, s);
       if (qr->wo[l].bf16) {
         ec_ops_gemm_bf16(ao_bf, qr->wo[l].bf16, NULL, o_d, NULL, L, E, Hq * D, s);
       } else {
         ec_ops_quantize_bf16_q8g64(ao_bf, act_q8, act_sc, L, Hq * D, s);
         ec_ops_gemm_q8g64(act_q8, act_sc, qr->wo[l].q8, qr->wo[l].sc, NULL, o_d, NULL, L, E, Hq * D, s);
       }
-      k_zi_add_inplace<<<((long)L * E + 255) / 256, 256, 0, s>>>(x_d, o_d, (long)L * E);
+      ec_ops_add_inplace(x_d, o_d, (long)L * E, s);
 
       if (qr->wg[l].bf16) {
-        k_zi_rmsnorm<<<L, 256, 0, s>>>(x_d, qr->ln2[l], NULL, NULL, h_bf, L, E, 1e-6f);
+        ec_ops_rmsnorm_adaln(x_d, qr->ln2[l], NULL, NULL, NULL, h_bf, L, E, 1e-6f, s);
         ec_ops_gemm_bf16(h_bf, qr->wg[l].bf16, NULL, g_d, NULL, L, F, E, s);
         ec_ops_gemm_bf16(h_bf, qr->wu[l].bf16, NULL, u_d, NULL, L, F, E, s);
       } else {
@@ -894,13 +634,13 @@ static int run_zimage_qwen3_encode(
         ec_ops_gemm_q8g64(act_q8, act_sc, qr->wu[l].q8, qr->wu[l].sc, NULL, u_d, NULL, L, F, E, s);
       }
       if (qr->wd[l].bf16) {
-        k_zi_swiglu_pair_bf16<<<((long)L * F + 255) / 256, 256, 0, s>>>(g_d, u_d, mlp_bf, (long)L * F);
+        ec_ops_silu_mul_bf16(g_d, u_d, mlp_bf, (long)L * F, s);
         ec_ops_gemm_bf16(mlp_bf, qr->wd[l].bf16, NULL, o_d, NULL, L, E, F, s);
       } else {
         ec_ops_swiglu_q8g64(g_d, u_d, act_q8, act_sc, L, F, 0, s);
         ec_ops_gemm_q8g64(act_q8, act_sc, qr->wd[l].q8, qr->wd[l].sc, NULL, o_d, NULL, L, E, F, s);
       }
-      k_zi_add_inplace<<<((long)L * E + 255) / 256, 256, 0, s>>>(x_d, o_d, (long)L * E);
+      ec_ops_add_inplace(x_d, o_d, (long)L * E, s);
     } else {
       snprintf(key, sizeof key, "model.layers.%d.input_layernorm.weight", l);          zi_stream_f32_into(&zi->te_st, key, ln1, tmp_w_bf, E, s);
       snprintf(key, sizeof key, "model.layers.%d.self_attn.q_proj.weight", l);         zi_stream_bf16_into(&zi->te_st, key, wq, (size_t)(Hq * D) * E, s);
@@ -914,30 +654,24 @@ static int run_zimage_qwen3_encode(
       snprintf(key, sizeof key, "model.layers.%d.mlp.up_proj.weight", l);              zi_stream_bf16_into(&zi->te_st, key, wu, (size_t)F * E, s);
       snprintf(key, sizeof key, "model.layers.%d.mlp.down_proj.weight", l);            zi_stream_bf16_into(&zi->te_st, key, wd, (size_t)E * F, s);
 
-      k_zi_rmsnorm<<<L, 256, 0, s>>>(x_d, ln1, NULL, NULL, h_bf, L, E, 1e-6f);
+      ec_ops_rmsnorm_adaln(x_d, ln1, NULL, NULL, NULL, h_bf, L, E, 1e-6f, s);
       ec_ops_gemm_bf16(h_bf, wq, NULL, q_d, NULL, L, Hq * D,  E, s);
       ec_ops_gemm_bf16(h_bf, wk, NULL, k_d, NULL, L, Hkv * D, E, s);
       ec_ops_gemm_bf16(h_bf, wv, NULL, v_d, NULL, L, Hkv * D, E, s);
-      k_zi_qwen_qk_rope<<<(L * Hq + 7) / 8, 256, 0, s>>>(q_d, qn, qh_d, L, Hq, D, 1e-6f, 1e6f, 1);
-      k_zi_qwen_qk_rope<<<(L * Hkv + 7) / 8, 256, 0, s>>>(k_d, kn, kh_d, L, Hkv, D, 1e-6f, 1e6f, 1);
-      k_zi_qwen_qk_rope<<<(L * Hkv + 7) / 8, 256, 0, s>>>(v_d, NULL, vh_d, L, Hkv, D, 1e-6f, 1e6f, 0);
-      k_zi_qwen_gqa_causal<<<(L * Hq + 7) / 8, 256, 0, s>>>(qh_d, kh_d, vh_d, ao_bf, L, Hq, Hkv, D, attn_sc);
+      ec_av_qwen_qk_rope_f32(q_d, k_d, v_d, qn, kn, qh_d, kh_d, vh_d, L, L, Hq, Hkv, D, 1e6f, 1e-6f, 1, s);
+      ec_av_qwen_gqa_attn_bf16(qh_d, kh_d, vh_d, NULL, ao_bf, L, L, Hq, Hkv, D, attn_sc, 0, 0, s);
       ec_ops_gemm_bf16(ao_bf, wo, NULL, o_d, NULL, L, E, Hq * D, s);
-      k_zi_add_inplace<<<((long)L * E + 255) / 256, 256, 0, s>>>(x_d, o_d, (long)L * E);
+      ec_ops_add_inplace(x_d, o_d, (long)L * E, s);
 
-      k_zi_rmsnorm<<<L, 256, 0, s>>>(x_d, ln2, NULL, NULL, h_bf, L, E, 1e-6f);
-      ec_ops_gemm_bf16(h_bf, wg, NULL, g_d, NULL, L, F, E, s);
-      ec_ops_gemm_bf16(h_bf, wu, NULL, u_d, NULL, L, F, E, s);
-      k_zi_swiglu_pair_bf16<<<((long)L * F + 255) / 256, 256, 0, s>>>(g_d, u_d, mlp_bf, (long)L * F);
-      ec_ops_gemm_bf16(mlp_bf, wd, NULL, o_d, NULL, L, E, F, s);
-      k_zi_add_inplace<<<((long)L * E + 255) / 256, 256, 0, s>>>(x_d, o_d, (long)L * E);
+      ec_dit_mlp_swiglu_bf16(x_d, ln2, NULL, 1, NULL, NULL, NULL,
+          wg, NULL, wu, NULL, wd, NULL, h_bf, g_d, u_d, mlp_bf, o_d, L, E, F, 1e-6f, s);
     }
   }
   cudaStreamSynchronize(s);
 
   // Save to 8-slot LRU RAM cache + Cowrie StatePage
   if (prompt) {
-    k_zi_f32_to_bf16<<<((long)L * E + 255) / 256, 256, 0, s>>>(x_d, h_bf, (long)L * E);
+    ec_ops_f32_to_bf16(x_d, h_bf, (long)L * E, s);
     uint16_t *bf = (uint16_t *)malloc((size_t)L * E * 2);
     if (bf && cudaMemcpy(bf, h_bf, (size_t)L * E * 2, cudaMemcpyDeviceToHost) == cudaSuccess) {
       zi_prompt_cache_store(zi, templ, L, bf, (size_t)L * E);
@@ -963,21 +697,8 @@ static int run_zimage_qwen3_encode(
 // ===========================================================================
 // 5. Stage B: Z-Image-Turbo 6.15B S3-DiT (Hybrid W8A8/Q8_G64 + SageAttn + CUDA Graphs + MagCache)
 // ===========================================================================
-static uint64_t zi_sm64(uint64_t *s) {
-  uint64_t z = (*s += 0x9E3779B97F4A7C15ULL);
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31);
-}
 static void zi_fill_gaussian(float *dst, size_t n, uint32_t seed) {
-  uint64_t st = ((uint64_t)seed * 0x9E3779B97F4A7C15ULL) ^ 0x21A6E002026ULL;
-  for (size_t i = 0; i < n; i += 2) {
-    double u1 = ((double)(zi_sm64(&st) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-    double u2 = ((double)(zi_sm64(&st) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-    double r = sqrt(-2.0 * log(u1)), ang = 6.28318530717958647692 * u2;
-    dst[i] = (float)(r * cos(ang));
-    if (i + 1 < n) dst[i + 1] = (float)(r * sin(ang));
-  }
+  ec_av_fill_gaussian(dst, n, ((uint64_t)seed * 0x9E3779B97F4A7C15ULL) ^ 0x21A6E002026ULL);
 }
 
 static int run_zimage_dit(
@@ -1124,7 +845,7 @@ static int run_zimage_dit(
         ec_ops_gemm_q8g64(act_q8, act_sc, B->qkv.q8, B->qkv.sc, NULL, qkv_d, NULL, N, 3 * DIM, DIM, s);
       }
     } else {
-      k_zi_rmsnorm<<<N, 256, 0, s>>>(x_buf, B->anorm1_w, s_msa, NULL, xn_bf, N, DIM, 1e-5f);
+      ec_ops_rmsnorm_adaln(x_buf, B->anorm1_w, s_msa, NULL, NULL, xn_bf, N, DIM, 1e-5f, s);
       ec_ops_gemm_bf16(xn_bf, B->qkv.bf16, NULL, qkv_d, NULL, N, 3 * DIM, DIM, s);
     }
 
@@ -1173,7 +894,7 @@ static int run_zimage_dit(
         ec_ops_gemm_q8g64(act_q8, act_sc, B->w3.q8, B->w3.sc, NULL, w3_d, NULL, N, FFN, DIM, s);
       }
     } else {
-      k_zi_rmsnorm<<<N, 256, 0, s>>>(x_buf, B->fnorm1_w, s_mlp, NULL, xn_bf, N, DIM, 1e-5f);
+      ec_ops_rmsnorm_adaln(x_buf, B->fnorm1_w, s_mlp, NULL, NULL, xn_bf, N, DIM, 1e-5f, s);
       ec_ops_gemm_bf16(xn_bf, B->w1.bf16, NULL, w1_d, NULL, N, FFN, DIM, s);
       ec_ops_gemm_bf16(xn_bf, B->w3.bf16, NULL, w3_d, NULL, N, FFN, DIM, s);
     }
@@ -1182,14 +903,14 @@ static int run_zimage_dit(
       ec_ops_swiglu_q8g64(w1_d, w3_d, act_q8, act_sc, N, FFN, 0, s);
       ec_ops_gemm_q8g64(act_q8, act_sc, B->w2.q8, B->w2.sc, NULL, sub_d, NULL, N, DIM, FFN, s);
     } else {
-      k_zi_swiglu_pair_bf16<<<((long)N * FFN + 255) / 256, 256, 0, s>>>(w1_d, w3_d, mlp_bf, (long)N * FFN);
+      ec_ops_silu_mul_bf16(w1_d, w3_d, mlp_bf, (long)N * FFN, s);
       ec_ops_gemm_bf16(mlp_bf, B->w2.bf16, NULL, sub_d, NULL, N, DIM, FFN, s);
     }
     k_zi_post_rmsnorm_res<<<N, 256, 0, s>>>(x_buf, sub_d, B->fnorm2_w, g_mlp, N, DIM, 1e-5f);
   };
 
   // 2. Embed & refine caption ONCE across all steps!
-  k_zi_rmsnorm<<<L_cap, 256, 0, s>>>(cap_2560_d, d->cap_norm_w, NULL, NULL, cap_in_bf, L_cap, 2560, 1e-5f);
+  ec_ops_rmsnorm_adaln(cap_2560_d, d->cap_norm_w, NULL, NULL, NULL, cap_in_bf, L_cap, 2560, 1e-5f, s);
   ec_ops_gemm_bf16(cap_in_bf, d->cap_lin_w, d->cap_lin_b, cap_ref_d, NULL, L_cap, DIM, 2560, s);
   if (L_cap_pad > L_cap) {
     k_zi_fill_pad_rows<<<((long)(L_cap_pad - L_cap) * DIM + 255) / 256, 256, 0, s>>>(
@@ -1220,9 +941,9 @@ static int run_zimage_dit(
   sigmas[steps] = 0.0f;
 
   auto eval_s3dit_step = [&]() {
-    k_zi_f32_to_bf16<<<1, 256, 0, s>>>(t_256, t_256_bf, 256);
+    ec_ops_f32_to_bf16(t_256, t_256_bf, 256, s);
     ec_ops_gemm_bf16(t_256_bf, d->t_mlp0_w, d->t_mlp0_b, t_1024, NULL, 1, 1024, 256, s);
-    k_zi_silu_f32_to_bf16<<<4, 256, 0, s>>>(t_1024, t_1024_bf, 1024);
+    ec_ops_silu_f32_to_bf16(t_1024, t_1024_bf, 1024, s);
     ec_ops_gemm_bf16(t_1024_bf, d->t_mlp2_w, d->t_mlp2_b, adaln_256, adaln_bf, 1, 256, 1024, s);
 
     k_zi_patchify_bf16<<<((long)N_img * 64 + 255) / 256, 256, 0, s>>>(x_lat_d, x_in_bf, Hp, Wp);
@@ -1238,46 +959,20 @@ static int run_zimage_dit(
     cudaMemcpyAsync(h_cat + (size_t)L_cap_pad * DIM, x_tok_d, (size_t)N_img_pad * DIM * 4, cudaMemcpyDeviceToDevice, s);
     for (int l = 0; l < 30; l++) run_block(&d->layers[l], h_cat, N_tot, 0);
 
-    k_zi_silu_f32_to_bf16<<<1, 256, 0, s>>>(adaln_256, t_256_bf, 256);
+    ec_ops_silu_f32_to_bf16(adaln_256, t_256_bf, 256, s);
     ec_ops_gemm_bf16(t_256_bf, d->fin_mod_w, d->fin_mod_b, fin_scale, NULL, 1, DIM, 256, s);
-    k_zi_final_ln_mod<<<N_img, 256, 0, s>>>(h_cat + (size_t)L_cap_pad * DIM, fin_scale, xn_bf, N_img, DIM);
+    ec_ops_layernorm_adaln(h_cat + (size_t)L_cap_pad * DIM, NULL, NULL, fin_scale, NULL, NULL, xn_bf, N_img, DIM, 1e-6f, s);
     ec_ops_gemm_bf16(xn_bf, d->fin_lin_w, d->fin_lin_b, fin_out64, NULL, N_img, 64, DIM, s);
     k_zi_unpatchify_neg<<<((long)N_img * 64 + 255) / 256, 256, 0, s>>>(fin_out64, v_chw, Hp, Wp);
   };
 
   // Live CUDA Graph Capture & Replay for S3-DiT step (eliminates ~550 kernel launches per step!)
-  static int s_zi_ops_warmed = 0;
   int enable_graph = !(getenv("EC_NO_GRAPH") && atoi(getenv("EC_NO_GRAPH")) != 0);
-  if (enable_graph &&
-      (zi->dit_graph_hlat != H_lat || zi->dit_graph_wlat != W_lat ||
-       zi->dit_graph_lcap_pad != L_cap_pad || zi->dit_graph_exact != d->exact_mode ||
-       zi->dit_graph_sage != use_sage || zi->dit_graph_captured_gen != zi->dit_graph_gen)) {
-    if (zi->dit_graph) { cudaGraphExecDestroy(zi->dit_graph); zi->dit_graph = NULL; }
-    zi->dit_graph_hlat = H_lat; zi->dit_graph_wlat = W_lat;
-    zi->dit_graph_lcap_pad = L_cap_pad; zi->dit_graph_exact = d->exact_mode;
-    zi->dit_graph_sage = use_sage; zi->dit_graph_captured_gen = zi->dit_graph_gen;
-  }
+  uint64_t gsig = ((uint64_t)(uint32_t)H_lat << 40) ^ ((uint64_t)(uint32_t)W_lat << 24) ^
+                  ((uint64_t)(uint32_t)L_cap_pad << 12) ^ ((uint64_t)(uint32_t)d->exact_mode << 4) ^
+                  ((uint64_t)(uint32_t)use_sage) ^ (zi->dit_graph_gen * 0x9e3779b97f4a7c15ULL);
   auto run_s3dit_step = [&]() {
-    if (enable_graph && zi->dit_graph) {
-      cudaGraphLaunch(zi->dit_graph, s);
-      return;
-    }
-    if (enable_graph && s_zi_ops_warmed) {
-      cudaGraph_t gr = NULL;
-      if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
-        eval_s3dit_step();
-        if (cudaStreamEndCapture(s, &gr) == cudaSuccess && gr) {
-          if (cudaGraphInstantiate(&zi->dit_graph, gr, NULL, NULL, 0) == cudaSuccess) {
-            cudaGraphDestroy(gr);
-            cudaGraphLaunch(zi->dit_graph, s);
-            return;
-          }
-          cudaGraphDestroy(gr);
-        }
-      }
-    }
-    eval_s3dit_step();
-    s_zi_ops_warmed = 1;
+    ec_graph_slot_run(&zi->dit_graph, gsig, enable_graph, s, eval_s3dit_step);
   };
 
   // 4. S3-DiT Sampling Loop (RES-Multistep + Tolerance-Gated Clean-Euler MagCache on Fast Tier!)
@@ -1354,59 +1049,13 @@ static int run_zimage_dit(
 // 6. Stage C: Persistent-Cache NHWC Implicit-GEMM + Split-D FA2 FLUX.1 16ch VAE
 // ===========================================================================
 static float *zi_vae_get_f32(ec_zimage_t *zi, const char *name) {
-  zi_vae_cache_t *vc = &zi->vae_cache;
-  for (int i = 0; i < vc->n_tensors; i++)
-    if (vc->tensors[i].kind == 1 && strcmp(vc->tensors[i].name, name) == 0) return (float *)vc->tensors[i].ptr;
-  float *d = zi_upload_f32(&zi->vae_st, name);
-  if (d && vc->n_tensors < 256) {
-    snprintf(vc->tensors[vc->n_tensors].name, sizeof vc->tensors[0].name, "%s", name);
-    vc->tensors[vc->n_tensors].ptr = d; vc->tensors[vc->n_tensors].kind = 1; vc->n_tensors++;
-  }
-  return d;
+  return ec_av_vae_get_f32(&zi->vae_cache, &zi->vae_st, name, zi->stream);
 }
-
 static uint16_t *zi_vae_get_conv1x1_bf16(ec_zimage_t *zi, const char *name) {
-  zi_vae_cache_t *vc = &zi->vae_cache;
-  for (int i = 0; i < vc->n_tensors; i++)
-    if (vc->tensors[i].kind == 0 && strcmp(vc->tensors[i].name, name) == 0) return (uint16_t *)vc->tensors[i].ptr;
-  uint16_t *d = zi_upload_bf16(&zi->vae_st, name);
-  if (d && vc->n_tensors < 256) {
-    snprintf(vc->tensors[vc->n_tensors].name, sizeof vc->tensors[0].name, "%s", name);
-    vc->tensors[vc->n_tensors].ptr = d; vc->tensors[vc->n_tensors].kind = 0; vc->n_tensors++;
-  }
-  return d;
+  return ec_av_vae_get_bf16(&zi->vae_cache, &zi->vae_st, name, 0, zi->stream);
 }
-
 static uint16_t *zi_vae_get_ohwi_3x3_bf16(ec_zimage_t *zi, const char *name, int Cout, int Cin, int pad_cin_to) {
-  zi_vae_cache_t *vc = &zi->vae_cache;
-  int kind = (pad_cin_to > Cin) ? 3 : 2;
-  for (int i = 0; i < vc->n_tensors; i++)
-    if (vc->tensors[i].kind == kind && strcmp(vc->tensors[i].name, name) == 0) return (uint16_t *)vc->tensors[i].ptr;
-  const ec_st_entry_t *t = ec_st_find(&zi->vae_st, name);
-  if (!t) return NULL;
-  int eff_cin = (pad_cin_to > Cin) ? pad_cin_to : Cin;
-  size_t nelem = (size_t)Cout * 9u * (size_t)eff_cin;
-  uint16_t *h = (uint16_t *)calloc(nelem, sizeof(uint16_t));
-  if (!h) return NULL;
-  const float *fsrc = (t->dtype == EC_DTYPE_F32) ? (const float *)ec_st_ptr(&zi->vae_st, t) : NULL;
-  const uint16_t *bsrc = (t->dtype == EC_DTYPE_BF16) ? (const uint16_t *)ec_st_ptr(&zi->vae_st, t) : NULL;
-  for (int oc = 0; oc < Cout; oc++)
-    for (int tap = 0; tap < 9; tap++)
-      for (int ic = 0; ic < Cin; ic++) {
-        size_t si = ((size_t)oc * Cin + ic) * 9u + (size_t)tap;
-        size_t di = ((size_t)oc * 9u + (size_t)tap) * eff_cin + ic;
-        h[di] = fsrc ? zi_f32_to_bf16_h(fsrc[si]) : bsrc[si];
-      }
-  uint16_t *d = NULL;
-  if (cudaMalloc(&d, nelem * 2) != cudaSuccess) { free(h); return NULL; }
-  cudaMemcpyAsync(d, h, nelem * 2, cudaMemcpyHostToDevice, zi->stream);
-  cudaStreamSynchronize(zi->stream);
-  free(h);
-  if (vc->n_tensors < 256) {
-    snprintf(vc->tensors[vc->n_tensors].name, sizeof vc->tensors[0].name, "%s", name);
-    vc->tensors[vc->n_tensors].ptr = d; vc->tensors[vc->n_tensors].kind = kind; vc->n_tensors++;
-  }
-  return d;
+  return ec_av_vae_get_ohwi_3x3_bf16(&zi->vae_cache, &zi->vae_st, name, Cout, Cin, pad_cin_to, zi->stream);
 }
 
 static int zi_vae_gn_silu_nhwc(
@@ -1442,7 +1091,7 @@ static int zi_vae_resnet_nhwc(
   const int HW = H * W;
   if (Cin != Cout) {
     // 1. Compute nin_shortcut directly into nxt (size HW*Cout <= 512 MB)
-    k_zi_f32_to_bf16<<<((long)HW * Cin + 255) / 256, 256, 0, s>>>(cur, tmp_bf, (long)HW * Cin);
+    ec_ops_f32_to_bf16(cur, tmp_bf, (long)HW * Cin, s);
     snprintf(k, sizeof k, "%s.nin_shortcut.weight", pfx); uint16_t *ws = zi_vae_get_conv1x1_bf16(zi, k);
     snprintf(k, sizeof k, "%s.nin_shortcut.bias", pfx);   float    *bs = zi_vae_get_f32(zi, k);
     if (!ws || !bs) return -1;
@@ -1533,7 +1182,7 @@ static int run_flux1_vae_decode(
     ec_ops_gemm_bf16(tmp_bf, wv, bv, NULL, v_bf, HW, 512, 512, s);
     ec_ops_split_d_attn_bf16(q_bf, k_bf, v_bf, ao_bf, HW, 512, rsqrtf(512.0f), s);
     ec_ops_gemm_bf16(ao_bf, wp, bp, nxt, NULL, HW, 512, 512, s);
-    k_zi_add_inplace<<<((long)HW * 512 + 255) / 256, 256, 0, s>>>(cur, nxt, (long)HW * 512);
+    ec_ops_add_inplace(cur, nxt, (long)HW * 512, s);
   }
   if (zi_vae_resnet_nhwc(zi, "decoder.mid.block_2", cur, nxt, tmp_bf, stats64, 512, 512, H, W, s) != 0) return -1;
   SWAP_NHWC();
