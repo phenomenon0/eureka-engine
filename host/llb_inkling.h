@@ -1017,8 +1017,18 @@ static int ink_gpu_selfcheck(void) {
     cuStreamSynchronize(ic.stream);
     cuMemcpyDtoH(out_g, dout, (size_t)Mp * 24 * 128 * 4);
     float diff = ink_max_abs_diff(out_c, out_g, (size_t)Mp * 24 * 128);
-    fprintf(stderr, "  [12/20] ink_flash_gqa_prefill (tiled M=%d): max_abs_err=%.2e %s\n", Mp, diff, diff < 1e-5f ? "PASS" : "FAIL");
-    if (diff >= 1e-5f) fails++;
+    // Regression check for non-multiple-of-16 M=14 (P0-1: M in 9..15 prefill path!)
+    int Mp14 = 14;
+    void* art14[] = { &dr, &drelp, &drelt, &Mp14 };
+    void* afp14[] = { &dq, &drelt, &dsink, &dgate, &dkvk, &dkvv, &kv_cap, &is_swa, &pos0, &dout, &Mp14 };
+    cuLaunchKernel(ic.fn_rel_table, 24, (unsigned)Mp14, 1, 256, 1, 1, 0, ic.stream, art14, NULL);
+    cuLaunchKernel(ic.fn_flash_gqa_prefill, 24, (unsigned)((Mp14 + 15) / 16), 1, 128, 1, 1, 0, ic.stream, afp14, NULL);
+    cuStreamSynchronize(ic.stream);
+    cuMemcpyDtoH(out_g, dout, (size_t)Mp14 * 24 * 128 * 4);
+    float diff14 = ink_max_abs_diff(out_c, out_g, (size_t)Mp14 * 24 * 128);
+    int ok12 = (diff < 1e-5f && diff14 < 1e-5f);
+    fprintf(stderr, "  [12/20] ink_flash_gqa_prefill (tiled M=%d & M=%d): err32=%.2e err14=%.2e %s\n", Mp, Mp14, diff, diff14, ok12 ? "PASS" : "FAIL");
+    if (!ok12) fails++;
     free(qp); free(kr); free(vr); free(swk); free(swv); free(hkc); free(hvc); free(rp); free(relp);
     free(sinks); free(gate); free(kvk); free(kvv); free(out_c); free(out_g);
     cuMemFree(dq); cuMemFree(dr); cuMemFree(drelp); cuMemFree(drelt); cuMemFree(dsink); cuMemFree(dgate);
@@ -2354,13 +2364,14 @@ static inline void ink_launch_lin_fast(
     CUdeviceptr swp, CUdeviceptr hist, CUdeviceptr res_dst, int add_res) {
   if (!w) return;
   int N = (int)w->rows, K = (int)w->cols, fmt = w->fmt;
-  if (M == 1 && ink_fmt_mega_ok(fmt) && (fmt != INK_F_Q8ROW || xq)) {
+  if (rt->exact_mode) xq = 0;
+  if (M == 1 && !rt->exact_mode && ink_fmt_mega_ok(fmt) && (fmt != INK_F_Q8ROW || xq)) {
     CUdeviceptr xq_use = (fmt == INK_F_Q8ROW) ? xq : 0;
     void* args[] = { (void*)&w->ptr, &fmt, &N, &N, &K, &x, &xq_use, &y, &swp, &hist, &res_dst, &add_res };
     cuLaunchKernel(rt->ic.fn_linear_wo_m1, (unsigned)((N + 3) / 4), 1, 1, 128, 1, 1, 0, rt->ic.stream, args, NULL);
     return;
   }
-  if (M >= 16 && rt->ic.sm_maj >= 8 && !swp) {
+  if (M >= 16 && rt->ic.sm_maj >= 8 && !swp && !rt->exact_mode) {
     if (fmt == INK_F_BF16) {
       void* a[] = { (void*)&w->ptr, &x, &y, &M, &N, &K };
       cuLaunchKernel(rt->ic.fn_gemm_bf16_hmma, (unsigned)((N + 63) / 64), (unsigned)((M + 63) / 64), 1, 128, 1, 1, 0, rt->ic.stream, a, NULL);
@@ -2484,7 +2495,7 @@ static void ink_rt_emit_visit(
   //    M == 1: ALL 6..8 projections (mixed Q8_ROW / BF16 / F32 & mixed Q/K/V inputs) in ONE SINGLE 16-lane launch!
   CUdeviceptr k_dyn_p = (!is_swa && L->kd_proj) ? rt->d_k_dyn : 0;
   CUdeviceptr v_dyn_p = (!is_swa && L->vd_proj) ? rt->d_v_dyn : 0;
-  if (M == 1 && L->mega_proj_ok) {
+  if (M == 1 && L->mega_proj_ok && !rt->exact_mode) {
     InkProj8Host p8; memset(&p8, 0, sizeof p8);
     int np = 0, off = 0;
     const InkDevTensor* ws[8] = { L->wq, L->wk, L->wv, L->wr, L->wg, L->ws, (!is_swa ? L->kd_proj : NULL), (!is_swa ? L->vd_proj : NULL) };
@@ -2536,7 +2547,7 @@ static void ink_rt_emit_visit(
     ink_prof_mark(rt, 2);
 
     int wo_q8 = (L->wo && ink_fmt_uses_q8(L->wo->fmt));
-    if (M >= 16) {
+    if (M >= 9) {
       void* art[] = { &rt->d_r, (void*)&L->relp->ptr, &rt->d_rel_tbl, &M };
       cuLaunchKernel(rt->ic.fn_rel_table, 24, (unsigned)M, 1, 256, 1, 1, 0, rt->ic.stream, art, NULL);
       void* afp[] = { &rt->d_q, &rt->d_rel_tbl, &rt->d_sinks, &rt->d_gate, &rt->kv_k[v], &rt->kv_v[v],
@@ -2561,7 +2572,7 @@ static void ink_rt_emit_visit(
 
   // ---- 4. O-proj + Fused Post-Attn ShortConv4 + Block Boundary (`ip % block_size == 0` -> add_res = 0!) ----
   int wo_q8 = (L->wo && ink_fmt_uses_q8(L->wo->fmt));
-  if (wo_q8 && M >= 16) {
+  if (wo_q8 && M >= 9 && !rt->exact_mode) {
     int k_ao = 3072;
     void* aqo[] = { &rt->d_attn_out, &rt->d_xq0, &M, &k_ao };
     cuLaunchKernel(rt->ic.fn_quantize_q8_1, (unsigned)((M * 96 + 7) / 8), 1, 1, 256, 1, 1, 0, rt->ic.stream, aqo, NULL);
@@ -2639,7 +2650,7 @@ static void ink_rt_emit_visit(
     ink_prof_mark(rt, 5);
 
     int m8 = M * 8, inter_a = INK_INTER;
-    if (M >= 16) {
+    if (M >= 64 && !rt->exact_mode) {
       void* abk[] = { &rt->d_top_idx, &rt->d_exp_off, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &M };
       cuLaunchKernel(rt->ic.fn_moe_bucket_m, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, abk, NULL);
       int max_tiles = (m8 < 128 + (m8 >> 4)) ? m8 : (128 + (m8 >> 4));
@@ -2660,7 +2671,15 @@ static void ink_rt_emit_visit(
       CUdeviceptr cm_p  = (M == 1 && L->d_pmc) ? rt->conv_m[v] : 0;
       CUdeviceptr rx_p  = (M == 1 && L->d_pmc) ? rt->d_x : 0;
       uint8_t tier = rt->exp_tier[ip];
-      if (tier == INK_MOE_TIER_S23_SF4) {
+      if (rt->exact_mode) {
+        // 100% Exact Deterministic FP32 MoE (zero atomicAdd, zero Q8_1 quantization)
+        void* agu[] = { &rt->d_exp_tab[ip], &rt->d_top_idx, &rt->d_moe_in, &nul, &rt->d_moe_act, &M };
+        cuLaunchKernel(rt->ic.fn_moe_gu_situ, 1152 / 8, (unsigned)m8, 1, 128, 1, 1, 0, rt->ic.stream, agu, NULL);
+        ink_prof_mark(rt, 6);
+        void* adn[] = { &rt->d_exp_tab[ip], &rt->d_top_idx, &rt->d_top_w, &rt->d_moe_act, &nul, &rt->d_moe_out, &M, &pmc_p, &cm_p, &rx_p };
+        cuLaunchKernel(rt->ic.fn_moe_dn_reduce, 2304 / 4, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, adn, NULL);
+        ink_prof_mark(rt, 7);
+      } else if (tier == INK_MOE_TIER_S23_SF4) {
         // SQ-10 Roofline: 8-lane/feature 2,304-warp dp64 Gate+Up+SiTU+Fused-Q8_1 -> 8-warp 1-warp/exp Down+SConv4+Res!
         void* agu[] = { &rt->d_exp_tab[ip], &rt->d_top_idx, &rt->d_xq0, &nul, &rt->d_moe_act_q8, &M };
         cuLaunchKernel(rt->ic.fn_moe_gu_s23_sf4, 36, (unsigned)m8, 1, 256, 1, 1, 0, rt->ic.stream, agu, NULL);
@@ -2792,9 +2811,9 @@ static int ink_rt_emit_forward(
   // 4. Final Output AttnRes Depth Mix + Output RMSNorm + Q8_1 + Exact (||h||_2, ||h - h_hat||_2) + Tap 48!
   CUdeviceptr nul = 0;
   CUdeviceptr fn_p = rt->t_fn ? rt->t_fn->ptr : 0;
-  int use_scr_m1 = (M == 1 && !want_full_logits && rt->screen_mode != INK_SCR_OFF && rt->t_lm != NULL);
-  int lm_need_q8 = (rt->t_lm && ink_fmt_uses_q8(rt->t_lm->fmt))
-                || (use_scr_m1 && (rt->screen_mode == INK_SCR_I4_DP4A || rt->screen_mode == INK_SCR_I8_DP4A));
+  int use_scr_m1 = (M == 1 && !want_full_logits && !rt->exact_mode && rt->screen_mode != INK_SCR_OFF && rt->t_lm != NULL);
+  int lm_need_q8 = !rt->exact_mode && ((rt->t_lm && ink_fmt_uses_q8(rt->t_lm->fmt))
+                || (use_scr_m1 && (rt->screen_mode == INK_SCR_I4_DP4A || rt->screen_mode == INK_SCR_I8_DP4A)));
   CUdeviceptr lmq_dst = lm_need_q8 ? rt->d_xq0 : 0;
   CUdeviceptr hn_dst  = use_scr_m1 ? rt->d_hnorm : 0;
   CUdeviceptr he_dst  = (use_scr_m1 && (rt->screen_mode == INK_SCR_I4_DP4A || rt->screen_mode == INK_SCR_I8_DP4A)) ? rt->d_herr : 0;
@@ -2927,7 +2946,7 @@ static int ink_rt_emit_forward(
 static int ink_gpu_forward_batch(
     InkGpuRuntime* rt, const int32_t* tokens, int M, int pos0,
     int want_taps, float* out_logits, int32_t* out_ids) {
-  if (!rt || !tokens || M <= 0 || M > rt->max_batch) return -1;
+  if (!rt || !tokens || M <= 0 || M > rt->max_batch || pos0 < 0 || pos0 + M > rt->kv_global_cap) return -1;
   int want_full_logits = (out_logits != NULL && M <= 16);
   cuMemcpyHtoDAsync(rt->d_ids, tokens, (size_t)M * 4, rt->ic.stream);
   int gidx = want_taps ? 1 : 0;
@@ -2977,7 +2996,7 @@ static void ink_gpu_sigusr1(int s) { (void)s; ink_gpu_cancelled = 1; }
 static inline int ink_gpu_generate_stream(
     InkGpuRuntime* rt, const int32_t* prompt_ids, int pn, int max_n,
     int want_taps, InkStreamCb cb, void* user, int32_t* out_ids, int* out_n) {
-  if (!rt || !prompt_ids || pn <= 0 || max_n <= 0) return -1;
+  if (!rt || !prompt_ids || pn <= 0 || pn > rt->kv_global_cap || max_n <= 0) return -1;
   ink_rt_reset(rt);
   int32_t next_tok = 0, out_tmp[128];
   for (int p = 0; p < pn; p += rt->max_batch) {
@@ -2996,6 +3015,7 @@ static inline int ink_gpu_generate_stream(
     if (cb && cb(next_tok, piece, s, user) != 0) break;
     if (next_tok == rt->meta.cfg.eos_token_id || next_tok == rt->meta.cfg.eot_token_id) break;
     if (s + 1 < max_n) {
+      if (pn + s >= rt->kv_global_cap) break;
       if (ink_gpu_forward_batch(rt, &next_tok, 1, pn + s, want_taps, NULL, &next_tok) != 0) return -1;
     }
   }
@@ -3057,9 +3077,10 @@ static inline int llb_inkling_main(int argc, char** argv) {
       if (max_tokens > 0) steps = max_tokens;
     } else if (!strcmp(argv[i], "--steps") && i + 1 < argc) {
       steps = atoi(argv[++i]);
-      if (steps > ctx_cap) ctx_cap = steps;
+      if (steps + 2 > ctx_cap) ctx_cap = steps + 2;
     } else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) {
       ctx_cap = atoi(argv[++i]);
+      if (ctx_cap < 1) ctx_cap = 1;
     } else if (!strcmp(argv[i], "--threads") || !strcmp(argv[i], "--gpu")) {
       if (i + 1 < argc) i++;
     } else if (!strcmp(argv[i], "--dspark") || !strcmp(argv[i], "--no-dspark") || !strcmp(argv[i], "--dspark-tree") || !strcmp(argv[i], "--")) {
@@ -3104,8 +3125,10 @@ static inline int llb_inkling_main(int argc, char** argv) {
     rt.prof_enable = 1;
     memset(rt.prof_ms, 0, sizeof rt.prof_ms);
     int n_prof = (steps > 0 && steps <= 64) ? steps : 16;
+    if (n_prof + 1 > rt.kv_global_cap) n_prof = rt.kv_global_cap - 1;
+    if (n_prof < 1) { ink_rt_free(&rt); return 1; }
     for (int s = 0; s < n_prof; s++) {
-      ink_rt_forward(&rt, &tok, 1, s + 1, &nxt);
+      if (ink_rt_forward(&rt, &tok, 1, s + 1, &nxt) != 0) break;
       tok = nxt;
     }
     double inv = 1.0 / (double)n_prof;
@@ -3127,8 +3150,10 @@ static inline int llb_inkling_main(int argc, char** argv) {
     ink_rt_forward(&rt, &nxt, 1, 1, &tok); // 2nd warmup (graph replay)
     double t0 = ink_now_ms();
     int n_run = steps > 512 ? 128 : (steps > 0 ? steps : 64);
+    if (n_run + 2 > rt.kv_global_cap) n_run = rt.kv_global_cap - 2;
+    if (n_run < 1) { ink_rt_free(&rt); return 1; }
     for (int s = 0; s < n_run; s++) {
-      ink_rt_forward(&rt, &tok, 1, s + 2, &nxt);
+      if (ink_rt_forward(&rt, &tok, 1, s + 2, &nxt) != 0) break;
       tok = nxt;
     }
     double ms = ink_now_ms() - t0;
@@ -3150,12 +3175,19 @@ static inline int llb_inkling_main(int argc, char** argv) {
       fprintf(stderr, "engine_gpu --inkling: empty prompt (vocab_n=%d)\n", rt.meta.bpe.vocab_n);
       free(pids); free(gids); ink_rt_free(&rt); return 1;
     }
+    if (pn > rt.kv_global_cap) {
+      fprintf(stderr, "engine_gpu --inkling: prompt length %d exceeds ctx %d\n", pn, rt.kv_global_cap);
+      free(pids); free(gids); ink_rt_free(&rt); return 1;
+    }
     ink_rt_reset(&rt);
     double tp0 = ink_now_ms();
     int32_t next_tok = 0, out_tmp[128];
     for (int p = 0; p < pn; p += rt.max_batch) {
       int ch = (pn - p > rt.max_batch) ? rt.max_batch : (pn - p);
-      ink_rt_forward(&rt, pids + p, ch, p, out_tmp);
+      if (ink_rt_forward(&rt, pids + p, ch, p, out_tmp) != 0) {
+        fprintf(stderr, "engine_gpu --inkling: prefill failed at pos %d\n", p);
+        free(pids); free(gids); ink_rt_free(&rt); return 1;
+      }
       next_tok = out_tmp[ch - 1];
     }
     double tp_ms = ink_now_ms() - tp0;
@@ -3164,7 +3196,10 @@ static inline int llb_inkling_main(int argc, char** argv) {
     for (int s = 0; s < max_tokens; s++) {
       gids[gn++] = next_tok;
       if (next_tok == rt.meta.cfg.eos_token_id || next_tok == rt.meta.cfg.eot_token_id) break;
-      if (s + 1 < max_tokens) ink_rt_forward(&rt, &next_tok, 1, pn + s, &next_tok);
+      if (s + 1 < max_tokens) {
+        if (pn + s >= rt.kv_global_cap) break;
+        if (ink_rt_forward(&rt, &next_tok, 1, pn + s, &next_tok) != 0) break;
+      }
     }
     double td_ms = ink_now_ms() - td0;
     printf("prompt_n=%d prefill=%.2fms (%.1f tok/s) | gen_n=%d decode=%.2fms (%.2f tok/s, %.3f ms/tok, graph=%d)\n",
@@ -3220,12 +3255,25 @@ static inline int llb_inkling_main(int argc, char** argv) {
       json_free(req);
       continue;
     }
+    if (pn > rt.kv_global_cap) {
+      fputs("{\"error\":\"prompt exceeds context capacity\"}\n", stdout);
+      fflush(stdout);
+      json_free(req);
+      continue;
+    }
     ink_rt_reset(&rt);
     int32_t next_tok = 0, out_tmp[128];
+    int pf_ok = 1;
     for (int p = 0; p < pn; p += rt.max_batch) {
       int ch = (pn - p > rt.max_batch) ? rt.max_batch : (pn - p);
-      ink_rt_forward(&rt, pids + p, ch, p, out_tmp);
+      if (ink_rt_forward(&rt, pids + p, ch, p, out_tmp) != 0) { pf_ok = 0; break; }
       next_tok = out_tmp[ch - 1];
+    }
+    if (!pf_ok) {
+      fputs("{\"error\":\"prefill failed\"}\n", stdout);
+      fflush(stdout);
+      json_free(req);
+      continue;
     }
     int gn = 0;
     const char* finish = "length";
@@ -3256,7 +3304,8 @@ static inline int llb_inkling_main(int argc, char** argv) {
       fputs("}\n", stdout);
       fflush(stdout);
       if (s + 1 < max_n) {
-        ink_rt_forward(&rt, &next_tok, 1, pn + s, &next_tok);
+        if (pn + s >= rt.kv_global_cap) { finish = "length"; break; }
+        if (ink_rt_forward(&rt, &next_tok, 1, pn + s, &next_tok) != 0) { finish = "length"; break; }
       }
     }
     fputs("{\"prompt_ids\":[", stdout);

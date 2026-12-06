@@ -95,16 +95,6 @@ static __device__ __forceinline__ uint2 ink_ld_ef64(const void* p) {
   asm volatile("ld.global.cs.v2.u32 {%0,%1}, [%2];" : "=r"(r.x), "=r"(r.y) : "l"(p));
   return r;
 }
-static __device__ __forceinline__ u32 ink_ld_ef32(const void* p) {
-  u32 r;
-  asm volatile("ld.global.cs.u32 %0, [%1];" : "=r"(r) : "l"(p));
-  return r;
-}
-static __device__ __forceinline__ u16 ink_ld_ef16(const void* p) {
-  u16 r;
-  asm volatile("ld.global.cs.u16 %0, [%1];" : "=h"(r) : "l"(p));
-  return r;
-}
 static __device__ __forceinline__ float ink_ld_cg_f32(const float* p) {
   float r;
   asm volatile("ld.global.cg.f32 %0, [%1];" : "=f"(r) : "l"(p));
@@ -791,28 +781,6 @@ static __device__ __forceinline__ void ink_dot_q8row_q8_2rows(
   }
   y0 = ink_wsum(a0) * sc0;
   y1 = ink_wsum(a1) * sc1;
-}
-
-static __device__ __forceinline__ void ink_dot_bf16_f32_2rows(
-    const u16* __restrict__ w0, const u16* __restrict__ w1,
-    const float* __restrict__ x, int K, float& y0, float& y1) {
-  int l = threadIdx.x & 31;
-  float a0 = 0.0f, a1 = 0.0f;
-  for (int k = l * 8; k < K; k += 256) {
-    float4 x0 = *(const float4*)(x + k), x1 = *(const float4*)(x + k + 4);
-    uint4 u0 = ink_ld_ef128(w0 + k);
-    uint4 u1 = ink_ld_ef128(w1 + k);
-    a0 = fmaf(ink_bf16((u16)(u0.x & 0xffffu)), x0.x, fmaf(ink_bf16((u16)(u0.x >> 16)), x0.y,
-         fmaf(ink_bf16((u16)(u0.y & 0xffffu)), x0.z, fmaf(ink_bf16((u16)(u0.y >> 16)), x0.w,
-         fmaf(ink_bf16((u16)(u0.z & 0xffffu)), x1.x, fmaf(ink_bf16((u16)(u0.z >> 16)), x1.y,
-         fmaf(ink_bf16((u16)(u0.w & 0xffffu)), x1.z, fmaf(ink_bf16((u16)(u0.w >> 16)), x1.w, a0))))))));
-    a1 = fmaf(ink_bf16((u16)(u1.x & 0xffffu)), x0.x, fmaf(ink_bf16((u16)(u1.x >> 16)), x0.y,
-         fmaf(ink_bf16((u16)(u1.y & 0xffffu)), x0.z, fmaf(ink_bf16((u16)(u1.y >> 16)), x0.w,
-         fmaf(ink_bf16((u16)(u1.z & 0xffffu)), x1.x, fmaf(ink_bf16((u16)(u1.z >> 16)), x1.y,
-         fmaf(ink_bf16((u16)(u1.w & 0xffffu)), x1.z, fmaf(ink_bf16((u16)(u1.w >> 16)), x1.w, a1))))))));
-  }
-  y0 = ink_wsum(a0);
-  y1 = ink_wsum(a1);
 }
 
 // ============================================================================
@@ -2391,8 +2359,10 @@ extern "C" __global__ void __launch_bounds__(128) ink_post_qkv_fused(
       else val *= rsqrtf(ss * (1.0f / 128.0f) + 1e-6f);
       int pos = base_pos + m;
       int pidx = is_swa ? (pos % kv_cap) : pos;
-      u64 base = ((u64)pidx * 8 + kh) * 128 + tid;
-      (is_k ? kv_k : kv_v)[base] = ink_f2h(val);
+      if (pidx >= 0 && (is_swa || pidx < kv_cap)) {
+        u64 base = ((u64)pidx * 8 + kh) * 128 + tid;
+        (is_k ? kv_k : kv_v)[base] = ink_f2h(val);
+      }
     }
     hist[c] = h0; hist[1024 + c] = h1; hist[2048 + c] = h2;
   } else {
@@ -2466,6 +2436,7 @@ extern "C" __global__ void __launch_bounds__(128, 4) ink_flash_gqa_splitk(
   int q_pos = base_pos + m;
   int k_beg = is_swa ? max(0, q_pos - 1023) : 0;
   int k_end = q_pos + 1;
+  if (!is_swa && k_end > kv_cap) k_end = kv_cap;
   int total = k_end - k_beg;
   int tot_w = n_splits * 4;
   int w_id = sp * 4 + w;
@@ -2618,6 +2589,7 @@ extern "C" __global__ void __launch_bounds__(256) ink_flash_gqa_m1_fast(
   int q_pos = d_pos ? *d_pos : pos0;
   int k_beg = is_swa ? max(0, q_pos - 1023) : 0;
   int k_end = q_pos + 1;
+  if (!is_swa && k_end > kv_cap) k_end = kv_cap;
   const float scale = 0.08838834764831845f;
   float4 qv = *(const float4*)(q + (u64)h * 128 + l * 4);
   qv.x *= scale; qv.y *= scale; qv.z *= scale; qv.w *= scale;
@@ -2709,6 +2681,7 @@ extern "C" __global__ void __launch_bounds__(32) ink_flash_gqa(
   int q_pos = pos0 + m;
   int k_beg = is_swa ? max(0, q_pos - 1023) : 0;
   int k_end = q_pos + 1;
+  if (!is_swa && k_end > kv_cap) k_end = kv_cap;
   const float scale = 0.08838834764831845f;
   float4 qv = *(const float4*)(q + ((u64)m * 24 + h) * 128 + l * 4);
   qv.x *= scale; qv.y *= scale; qv.z *= scale; qv.w *= scale;
@@ -2782,6 +2755,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) ink_flash_gqa_prefill(
   int q_max_pos = pos0 + min(M - 1, q_blk + 15);
   int k_beg = is_swa ? max(0, q_min_pos - 1023) : 0;
   int k_end = q_max_pos + 1;
+  if (!is_swa && k_end > kv_cap) k_end = kv_cap;
 
   __shared__ u16 sK[16][128];
   __shared__ u16 sV[16][128];
