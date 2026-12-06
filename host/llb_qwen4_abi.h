@@ -33,6 +33,7 @@ enum Q4GgmlType {
   Q4_TY_Q8_SPLIT = 108,// 34 B / 32   (16B-aligned split-plane Q8_0: K i8 + (K/32) f16 scales)
   Q4_TY_IQ4_XS_SPLIT = 109, // 136 B / 256 (16B-aligned split-plane IQ4_XS: nsb*128 qs + nsb*8 hdr, 0B extra VRAM!)
   Q4_TY_Q6_K_SPLIT   = 110, // 210..224 B / 256 (16B-aligned split-plane Q6_K: ql + qh + sc + align16(d))
+  Q4_TY_Q6_K_BP3     = 111, // Exact 3+3-bit split bit-plane Q6_K (K=2048: 912B Plane H + 768B Plane L, -27MB VRAM!)
 };
 
 // Device-side Q8_1 quantized activation block (40 bytes per 32 floats, 8-byte aligned for int4/dp4a!)

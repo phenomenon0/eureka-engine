@@ -20,6 +20,7 @@
 #include <fcntl.h>
 #include <math.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -573,16 +574,18 @@ static inline void em4c_convert_mat2d(const uint8_t* src, uint32_t src_ty,
           dst + L.plane1_off + (size_t)n * (size_t)(K / 4),
           (uint16_t*)(dst + L.plane2_off + (size_t)n * (size_t)(K / 64) * 4));
         break;
-      case EM4C_Q4_HROW:
-        em4c_quant_row_q4_hrow(tmp_row, K,
-          dst + (size_t)n * (size_t)(K / 2),
-          (float*)(dst + L.plane1_off) + n);
+      case EM4C_Q4_HROW: {
+        float sw = 0.0f;
+        em4c_quant_row_q4_hrow(tmp_row, K, dst + (size_t)n * (size_t)(K / 2), &sw);
+        memcpy(dst + L.plane1_off + (size_t)n * 4, &sw, 4);
         break;
-      case EM4C_Q8_HROW:
-        em4c_quant_row_q8_hrow(tmp_row, K,
-          (int8_t*)(dst + (size_t)n * (size_t)K),
-          (float*)(dst + L.plane1_off) + n);
+      }
+      case EM4C_Q8_HROW: {
+        float sw = 0.0f;
+        em4c_quant_row_q8_hrow(tmp_row, K, (int8_t*)(dst + (size_t)n * (size_t)K), &sw);
+        memcpy(dst + L.plane1_off + (size_t)n * 4, &sw, 4);
         break;
+      }
     }
   }
 }
@@ -701,6 +704,7 @@ static inline uint8_t* em4c_pack_tokenizer(const Q4Tokenizer* t, size_t* out_len
     + (size_t)buf_sz + (size_t)t->n_vocab * (4 + 2 + 1)
     + (size_t)mbuf_sz + (size_t)t->n_merges * (4 + 2 + 4 + 2);
   uint8_t* out = (uint8_t*)malloc(total);
+  if (!out) { if (out_len) *out_len = 0; return NULL; }
   uint8_t* p = out;
   uint64_t hdr[6] = {
     (uint64_t)(uint32_t)t->n_vocab, (uint64_t)(uint32_t)t->n_merges,
@@ -875,7 +879,7 @@ static void* em4c_repack_worker(void* arg) {
     // Read source tensor directly via pread into temporary buffer (or per-expert for 3D MoE to keep RAM tiny!)
     if (E == 1) {
       uint8_t* raw = (uint8_t*)malloc((size_t)st->bytes);
-      if (q4_read_tensor(J->m, st, raw) == 0) {
+      if (raw && q4_read_tensor(J->m, st, raw) == 0) {
         if (td->dtype == st->ty) {
           memcpy(dst, raw, (size_t)st->bytes);
         } else {
@@ -886,9 +890,11 @@ static void* em4c_repack_worker(void* arg) {
     } else {
       uint8_t* raw_e = (uint8_t*)malloc((size_t)src_mat_bytes);
       int fd = J->m->fds[st->file_idx];
-      for (uint64_t e = 0; e < E; e++) {
-        q4_pread_exact(fd, raw_e, (size_t)src_mat_bytes, st->abs_off + e * src_mat_bytes);
-        em4c_convert_mat2d(raw_e, st->ty, dst + e * L.total_bytes, td->dtype, (int)N, (int)K, tmp_row);
+      if (raw_e) {
+        for (uint64_t e = 0; e < E; e++) {
+          q4_pread_exact(fd, raw_e, (size_t)src_mat_bytes, st->abs_off + e * src_mat_bytes);
+          em4c_convert_mat2d(raw_e, st->ty, dst + e * L.total_bytes, td->dtype, (int)N, (int)K, tmp_row);
+        }
       }
       free(raw_e);
     }
@@ -954,8 +960,10 @@ static inline int em4c_repack_gguf(const char* gguf_path, const char* mtp_path,
   const Q4GgufTensor* out_w = q4_find_tensor(&m, "output.weight");
   if (m.hp.n_layer_nextn > 0 && out_w && (int)out_w->ne[1] >= draft_n) {
     draft_ids = (uint32_t*)malloc((size_t)draft_n * 4);
-    for (int i = 0; i < draft_n; i++) draft_ids[i] = (uint32_t)i;
-    draft_ids_bytes = (size_t)draft_n * 4;
+    if (draft_ids) {
+      for (int i = 0; i < draft_n; i++) draft_ids[i] = (uint32_t)i;
+      draft_ids_bytes = (size_t)draft_n * 4;
+    }
   }
 
   size_t tok_bytes = 0;
@@ -1016,9 +1024,11 @@ static inline int em4c_repack_gguf(const char* gguf_path, const char* mtp_path,
   if (n_threads <= 0) n_threads = 16;
   if (n_threads > 32) n_threads = 32;
   pthread_t* ths = (pthread_t*)malloc((size_t)n_threads * sizeof(pthread_t));
-  for (int i = 0; i < n_threads; i++) pthread_create(&ths[i], NULL, em4c_repack_worker, &job);
-  for (int i = 0; i < n_threads; i++) pthread_join(ths[i], NULL);
-  free(ths);
+  if (ths) {
+    for (int i = 0; i < n_threads; i++) pthread_create(&ths[i], NULL, em4c_repack_worker, &job);
+    for (int i = 0; i < n_threads; i++) pthread_join(ths[i], NULL);
+    free(ths);
+  }
   pthread_mutex_destroy(&job.mu);
 
   // Write metadata + TOC + CRC32C-sealed header

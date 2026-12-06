@@ -1,8 +1,10 @@
-// backends/vulkan/shaders/q4_router_argmax.comp — MoE Router TopK8 + 2-Stage Parallel Argmax
+// backends/vulkan/shaders/q4_router_argmax.comp — Parallel 257-WG MoE Router + Shared-Expert Gate + TopK8 + 2-Stage Argmax
 // Local: (256, 1, 1), subgroup-size-agnostic!
-//   op=0: moe_router_topk8 (grid: (M, 1, 1))
-//   op=1: argmax_part      (grid: (64, M, 1))
-//   op=2: argmax_merge     (grid: (M, 1, 1))
+//   op=0: moe_router_topk8_legacy (grid: (M, 1, 1))
+//   op=1: argmax_part             (grid: (64, M, 1))
+//   op=2: argmax_merge            (grid: (M, 1, 1))
+//   op=3: router_dot_vec4         (grid: (n_expert + (p3!=0?1:0), M, 1)) — 257-WG parallel vec4 dot + shexp sigmoid gate!
+//   op=4: router_softmax_topk8    (grid: (M, 1, 1)) — L2-hot softmax + TopK8 selection (~2 us!)
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
@@ -10,6 +12,7 @@ layout(push_constant) uniform PC {
   uint64_t p1;
   uint64_t p2;
   uint64_t p3;
+  uint64_t p4;
   uint op;
   uint a0;
   uint a1;
@@ -26,47 +29,103 @@ shared float s_top_sum;
 void main() {
   uint tid = gl_LocalInvocationID.x;
 
-  if (pc.op == 0u) {
-    // moe_router_topk8: p0=x, p1=router_w (F32 [n_expert, D]), p2=top_ids, p3=top_w
-    //                   a0=M, a1=D, a2=n_expert (<=512), a3=k_used, f0=w_scale
+  if (pc.op == 3u) {
+    // router_dot_vec4: p0=x, p1=router_w, p2=router_logits, p3=shexp_gate_inp(opt), p4=sh_gate_out(opt)
+    //                  a0=M, a1=D, a2=n_expert
+    uint e = gl_WorkGroupID.x;
+    uint m = gl_WorkGroupID.y;
+    if (m >= pc.a0) return;
+    bool is_sh = (e >= pc.a2);
+    if (is_sh && (e > pc.a2 || pc.p3 == 0ul || pc.p4 == 0ul)) return;
+
+    uint64_t x_row = pc.p0 + uint64_t(m) * uint64_t(pc.a1) * 4ul;
+    uint64_t w_row = is_sh ? pc.p3 : (pc.p1 + uint64_t(e) * uint64_t(pc.a1) * 4ul);
+    float acc = 0.0;
+    if ((pc.a1 & 3u) == 0u) {
+      uint n4 = pc.a1 >> 2u;
+      for (uint i = tid; i < n4; i += 256u) {
+        acc += dot(Vec4Buf(w_row).d[i], Vec4Buf(x_row).d[i]);
+      }
+    } else {
+      for (uint d = tid; d < pc.a1; d += 256u) {
+        acc = fma(F32Buf(w_row).d[d], F32Buf(x_row).d[d], acc);
+      }
+    }
+    acc = subgroupAdd(acc);
+    if (gl_NumSubgroups > 1u) {
+      if (subgroupElect()) sh_v[gl_SubgroupID] = acc;
+      barrier();
+      if (tid == 0u) {
+        float sum = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) sum += sh_v[i];
+        acc = sum;
+      }
+    }
+    if (tid == 0u) {
+      if (is_sh) F32WBuf(pc.p4).d[m] = q4_sigmoid(acc);
+      else       F32WBuf(pc.p2).d[m * pc.a2 + e] = acc;
+    }
+    return;
+  }
+
+  if (pc.op == 0u || pc.op == 4u) {
+    // op=0: legacy single-WG dot + softmax + TopK8
+    // op=4: L2-hot softmax + TopK8 reading precomputed p0=router_logits[M, n_expert]
+    //       p2=top_ids, p3=top_w, a0=M, a1=D, a2=n_expert (<=512), a3=k_used, f0=w_scale
     uint m = gl_WorkGroupID.x;
     if (m >= pc.a0) return;
-    uint64_t xm = pc.p0 + uint64_t(m) * uint64_t(pc.a1) * 4ul;
 
-    // Each thread computes 1 (or 2 if n_expert > 256) full expert dot products — zero sync overhead!
-    for (uint e = tid; e < pc.a2; e += 256u) {
-      uint64_t we = pc.p1 + uint64_t(e) * uint64_t(pc.a1) * 4ul;
-      float acc = 0.0;
-      for (uint d = 0u; d < pc.a1; d++) acc = fma(F32Buf(we).d[d], F32Buf(xm).d[d], acc);
-      s_logits[e] = acc;
+    if (pc.op == 0u) {
+      uint64_t xm = pc.p0 + uint64_t(m) * uint64_t(pc.a1) * 4ul;
+      for (uint e = tid; e < pc.a2; e += 256u) {
+        uint64_t we = pc.p1 + uint64_t(e) * uint64_t(pc.a1) * 4ul;
+        float acc = 0.0;
+        for (uint d = 0u; d < pc.a1; d++) acc = fma(F32Buf(we).d[d], F32Buf(xm).d[d], acc);
+        s_logits[e] = acc;
+      }
+    } else {
+      uint64_t lm = pc.p0 + uint64_t(m) * uint64_t(pc.a2) * 4ul;
+      for (uint e = tid; e < pc.a2; e += 256u) s_logits[e] = F32Buf(lm).d[e];
     }
     barrier();
 
     // Softmax max
     float mx = -3.4e38;
     for (uint e = tid; e < pc.a2; e += 256u) mx = max(mx, s_logits[e]);
-    sh_v[tid] = mx;
-    barrier();
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-      if (tid < off) sh_v[tid] = max(sh_v[tid], sh_v[tid + off]);
+    mx = subgroupMax(mx);
+    if (gl_NumSubgroups > 1u) {
+      if (subgroupElect()) sh_v[gl_SubgroupID] = mx;
+      barrier();
+      if (tid == 0u) {
+        float fm = sh_v[0];
+        for (uint i = 1u; i < gl_NumSubgroups; i++) fm = max(fm, sh_v[i]);
+        sh_v[0] = fm;
+      }
+      barrier();
+      mx = sh_v[0];
       barrier();
     }
-    mx = sh_v[0];
 
     float sm = 0.0;
     for (uint e = tid; e < pc.a2; e += 256u) { float p = exp(s_logits[e] - mx); s_logits[e] = p; sm += p; }
-    sh_v[tid] = sm;
-    barrier();
-    for (uint off = 128u; off > 0u; off >>= 1u) {
-      if (tid < off) sh_v[tid] += sh_v[tid + off];
+    sm = subgroupAdd(sm);
+    if (gl_NumSubgroups > 1u) {
+      if (subgroupElect()) sh_v[gl_SubgroupID] = sm;
+      barrier();
+      if (tid == 0u) {
+        float fs = 0.0;
+        for (uint i = 0u; i < gl_NumSubgroups; i++) fs += sh_v[i];
+        sh_v[0] = fs;
+      }
+      barrier();
+      sm = sh_v[0];
       barrier();
     }
-    float inv_sm = 1.0 / sh_v[0];
+    float inv_sm = 1.0 / sm;
     for (uint e = tid; e < pc.a2; e += 256u) s_logits[e] *= inv_sm;
-    barrier();
-
     if (tid == 0u) s_top_sum = 0.0;
     barrier();
+
     uint64_t oid = pc.p2 + uint64_t(m) * uint64_t(pc.a3) * 4ul;
     uint64_t ow  = pc.p3 + uint64_t(m) * uint64_t(pc.a3) * 4ul;
 
@@ -133,8 +192,12 @@ void main() {
     // argmax_merge: p0=part_val[M, 64], p1=part_idx[M, 64], p2=out_id[M], p3=out_val[M](optional), a0=M
     uint m = gl_WorkGroupID.x;
     if (m >= pc.a0) return;
-    float bv = (tid < 64u) ? F32Buf(pc.p0).d[m * 64u + tid] : -3.4e38;
-    int   bi = (tid < 64u) ? I32Buf(pc.p1).d[m * 64u + tid] : 2147483647;
+    float bv = -3.4e38;
+    int   bi = 2147483647;
+    if (tid < 64u) {
+      bv = F32Buf(pc.p0).d[m * 64u + tid];
+      bi = I32Buf(pc.p1).d[m * 64u + tid];
+    }
     sh_v[tid] = bv; sh_i[tid] = bi;
     barrier();
     for (uint off = 32u; off > 0u; off >>= 1u) {

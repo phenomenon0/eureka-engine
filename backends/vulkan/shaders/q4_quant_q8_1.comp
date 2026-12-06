@@ -1,5 +1,5 @@
-// backends/vulkan/shaders/q4_quant_q8_1.comp — Quantize FP32 [M, K] -> Q4BlockQ8_1 [M, K/32]
-// Grid: ((K/32 + 3)/4, M, 1), Local: (128, 1, 1) (4 blocks of 32 elems per workgroup, subgroup-size-agnostic!)
+// backends/vulkan/shaders/q4_quant_q8_1.comp — Zero-Barrier Subgroup Q8_1 Quantizer (FP32 [M, K] -> Q4BlockQ8_1 [M, K/32])
+// Grid: ((K/32 + 3)/4, M, 1), Local: (128, 1, 1) (4 logical 32-lane warps = 4 blocks/WG!)
 layout(local_size_x = 128) in;
 
 layout(push_constant) uniform PC {
@@ -9,8 +9,7 @@ layout(push_constant) uniform PC {
   uint K;
 } pc;
 
-shared float sh_max[4][32];
-shared int   sh_q[4][32];
+shared float sh_val[4][32];
 
 void main() {
   uint tid = gl_LocalInvocationID.x;
@@ -22,28 +21,40 @@ void main() {
   bool valid = (m < pc.M && blk < nblk);
 
   float v = valid ? ld_f32_64(pc.x_ptr, uint64_t(m) * uint64_t(pc.K) + uint64_t(blk * 32u + l)) : 0.0;
-  sh_max[w][l] = abs(v);
-  barrier();
-  for (uint off = 16u; off > 0u; off >>= 1u) {
-    if (l < off) sh_max[w][l] = max(sh_max[w][l], sh_max[w][l + off]);
-    barrier();
-  }
-  float amax = sh_max[w][0];
-  float d = amax * (1.0 / 127.0);
-  int q = (amax > 0.0) ? clamp(int(roundEven(v / d)), -127, 127) : 0;
-  sh_q[w][l] = q;
-  barrier();
+  uint64_t dst_addr = pc.xq_ptr + (uint64_t(m) * uint64_t(nblk) + uint64_t(blk)) * 40ul;
 
-  if (valid && (l & 3u) == 0u) {
-    uint packed = pack_i8x4(sh_q[w][l], sh_q[w][l + 1u], sh_q[w][l + 2u], sh_q[w][l + 3u]);
-    Q8_1WBuf dst = Q8_1WBuf(pc.xq_ptr + (uint64_t(m) * uint64_t(nblk) + uint64_t(blk)) * 40ul);
-    dst.qs[l >> 2u] = packed;
-  }
-  if (valid && l == 0u) {
-    int sq = 0;
-    for (uint i = 0u; i < 32u; i++) sq += sh_q[w][i];
-    Q8_1WBuf dst = Q8_1WBuf(pc.xq_ptr + (uint64_t(m) * uint64_t(nblk) + uint64_t(blk)) * 40ul);
-    dst.d = d;
-    dst.s = d * float(sq);
+  if (gl_SubgroupSize == 32u) {
+    float amax = subgroupMax(abs(v));
+    float d = amax * (1.0 / 127.0);
+    int q = (amax > 0.0) ? clamp(int(roundEven(v / d)), -127, 127) : 0;
+    int sq = subgroupAdd(q);
+    int q1 = subgroupShuffleXor(q, 1u);
+    int q2 = subgroupShuffleXor(q, 2u);
+    int q3 = subgroupShuffleXor(q, 3u);
+    if (valid && (l & 3u) == 0u) {
+      Q8_1WBuf dst = Q8_1WBuf(dst_addr);
+      dst.qs[l >> 2u] = pack_i8x4(q, q1, q2, q3);
+      if (l == 0u) { dst.d = d; dst.s = d * float(sq); }
+    }
+  } else {
+    sh_val[w][l] = v;
+    barrier();
+    if (valid && l == 0u) {
+      float amax = 0.0;
+      for (uint i = 0u; i < 32u; i++) amax = max(amax, abs(sh_val[w][i]));
+      float d = amax * (1.0 / 127.0);
+      int sq = 0;
+      Q8_1WBuf dst = Q8_1WBuf(dst_addr);
+      for (uint i = 0u; i < 8u; i++) {
+        int q0 = (amax > 0.0) ? clamp(int(roundEven(sh_val[w][4u * i + 0u] / d)), -127, 127) : 0;
+        int q1 = (amax > 0.0) ? clamp(int(roundEven(sh_val[w][4u * i + 1u] / d)), -127, 127) : 0;
+        int q2 = (amax > 0.0) ? clamp(int(roundEven(sh_val[w][4u * i + 2u] / d)), -127, 127) : 0;
+        int q3 = (amax > 0.0) ? clamp(int(roundEven(sh_val[w][4u * i + 3u] / d)), -127, 127) : 0;
+        dst.qs[i] = pack_i8x4(q0, q1, q2, q3);
+        sq += q0 + q1 + q2 + q3;
+      }
+      dst.d = d;
+      dst.s = d * float(sq);
+    }
   }
 }

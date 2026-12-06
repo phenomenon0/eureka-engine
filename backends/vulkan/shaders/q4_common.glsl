@@ -1,6 +1,6 @@
 // backends/vulkan/shaders/q4_common.glsl
-// Shared GLSL 4.60 / Vulkan 1.3 BDA + DP4A + All-19-Quant primitives for Qwen4-35B-A3B (`qwen4exp`)
-// Subgroup-size-agnostic: works identically on NVIDIA wave32, AMD RDNA wave64/32, Intel Xe, and llvmpipe wave8!
+// Shared GLSL 4.60 / Vulkan 1.3 BDA + DP4A + All-19-Quant + Repacked-Split primitives for Qwen4-35B-A3B (`qwen4exp`)
+// Subgroup-size-agnostic: zero-barrier subgroup fast path on wave32 (NVIDIA/RDNA3) + barrier-uniform fallback on wave64/wave8!
 #version 460
 #extension GL_EXT_buffer_reference : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
@@ -9,54 +9,74 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_ballot : require
 #extension GL_EXT_integer_dot_product : require
 
-// Exact GGML type codes matching host/llb_qwen4_abi.h
-const uint Q4_TY_F32     = 0u;
-const uint Q4_TY_F16     = 1u;
-const uint Q4_TY_Q4_0    = 2u;
-const uint Q4_TY_Q4_1    = 3u;
-const uint Q4_TY_Q5_0    = 6u;
-const uint Q4_TY_Q5_1    = 7u;
-const uint Q4_TY_Q8_0    = 8u;
-const uint Q4_TY_Q2_K    = 10u;
-const uint Q4_TY_Q3_K    = 11u;
-const uint Q4_TY_Q4_K    = 12u;
-const uint Q4_TY_Q5_K    = 13u;
-const uint Q4_TY_Q6_K    = 14u;
-const uint Q4_TY_IQ3_XXS = 18u;
-const uint Q4_TY_IQ4_NL  = 20u;
-const uint Q4_TY_IQ3_S   = 21u;
-const uint Q4_TY_IQ2_S   = 22u;
-const uint Q4_TY_IQ4_XS  = 23u;
-const uint Q4_TY_BF16    = 30u;
+// Exact GGML + split-repack type codes matching host/llb_qwen4_abi.h
+const uint Q4_TY_F32          = 0u;
+const uint Q4_TY_F16          = 1u;
+const uint Q4_TY_Q4_0         = 2u;
+const uint Q4_TY_Q4_1         = 3u;
+const uint Q4_TY_Q5_0         = 6u;
+const uint Q4_TY_Q5_1         = 7u;
+const uint Q4_TY_Q8_0         = 8u;
+const uint Q4_TY_Q2_K         = 10u;
+const uint Q4_TY_Q3_K         = 11u;
+const uint Q4_TY_Q4_K         = 12u;
+const uint Q4_TY_Q5_K         = 13u;
+const uint Q4_TY_Q6_K         = 14u;
+const uint Q4_TY_IQ3_XXS      = 18u;
+const uint Q4_TY_IQ4_NL       = 20u;
+const uint Q4_TY_IQ3_S        = 21u;
+const uint Q4_TY_IQ2_S        = 22u;
+const uint Q4_TY_IQ4_XS       = 23u;
+const uint Q4_TY_BF16         = 30u;
+const uint Q4_TY_Q8_SPLIT     = 108u; // 16B-aligned split-plane Q8_0: K i8 + (K/32) f16 (0B extra!)
+const uint Q4_TY_IQ4_XS_SPLIT = 109u; // 16B-aligned split-plane IQ4_XS: nsb*128 qs + nsb*8 hdr (0B extra!)
+const uint Q4_TY_Q6_K_SPLIT   = 110u; // 16B-aligned Q6_K: 224 B/SB (ql[128]+qh[64]+sc[16]+d[2]+pad[14])
+const uint Q4_TY_Q6_K_BP3     = 111u; // Exact 3+3-bit split bit-plane Q6_K (K=2048: 912B Plane H + 768B Plane L)
 
 // Buffer Device Address (BDA) pointer types — zero descriptor sets!
-layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf  { uint8_t  d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 1) buffer          U8WBuf { uint8_t  d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf { uint16_t d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 2) buffer          U16WBuf{ uint16_t d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf { uint     d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer          U32WBuf{ uint     d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf { float    d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer          F32WBuf{ float    d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf { int      d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer          I32WBuf{ int      d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer U64Buf { uint64_t d[]; };
-layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Q8_1Buf {
+layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer U8Buf    { uint8_t  d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1)  buffer          U8WBuf   { uint8_t  d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer U16Buf   { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  buffer          U16WBuf  { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf   { uint     d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          U32WBuf  { uint     d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32Buf   { float    d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          F32WBuf  { float    d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer I32Buf   { int      d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          I32WBuf  { int      d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer U64Buf   { uint64_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  readonly buffer Uvec2Buf { uvec2    d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8)  buffer          Uvec2WBuf{ uvec2    d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4    d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer          Uvec4WBuf{ uvec4    d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Vec4Buf  { vec4     d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer          Vec4WBuf { vec4     d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer Q8_1Buf {
   float d;
   float s;
   uint  qs[8]; // 32 signed int8 bytes packed as 8 u32 (40 bytes total)
 };
-layout(buffer_reference, std430, buffer_reference_align = 4) buffer Q8_1WBuf {
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer Q8_1WBuf {
   float d;
   float s;
   uint  qs[8];
 };
 
-const int kIQ4NL[16] = int[16](
-  -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-);
+// Zero-array register IQ4_NL LUT (4 uint32 constants -> 3 ALU ops, ZERO SPIR-V stack/local-memory spills!)
+// Exact values: {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113}
+uint q4_iq4_u8(uint n) {
+  uint w = ((n & 8u) == 0u)
+    ? (((n & 4u) == 0u) ? 0xbfad9881u : 0xf6eaddcfu)
+    : (((n & 4u) == 0u) ? 0x26190d01u : 0x71594535u);
+  return (w >> ((n & 3u) << 3u)) & 0xffu;
+}
+int q4_iq4_i8(uint n) {
+  return int(q4_iq4_u8(n) << 24u) >> 24;
+}
 
 // LUT GPU buffer offsets (uploaded once: 11 KiB total):
 //   +0     : kIQ3XXSGrid[256] (u32, 1024 bytes)
@@ -95,24 +115,28 @@ uint  ld_u16_64(uint64_t base, uint64_t elem) { return uint(U16Buf(base + elem *
 void  st_u16_64(uint64_t base, uint64_t elem, uint16_t v) { U16WBuf(base + elem * 2ul).d[0] = v; }
 
 uint64_t q4_row_bytes(uint ty, uint K) {
-  if (ty == Q4_TY_F32)     return uint64_t(K) * 4ul;
-  if (ty == Q4_TY_F16)     return uint64_t(K) * 2ul;
-  if (ty == Q4_TY_BF16)    return uint64_t(K) * 2ul;
-  if (ty == Q4_TY_Q4_0)    return uint64_t(K >> 5u) * 18ul;
-  if (ty == Q4_TY_Q4_1)    return uint64_t(K >> 5u) * 20ul;
-  if (ty == Q4_TY_Q5_0)    return uint64_t(K >> 5u) * 22ul;
-  if (ty == Q4_TY_Q5_1)    return uint64_t(K >> 5u) * 24ul;
-  if (ty == Q4_TY_Q8_0)    return uint64_t(K >> 5u) * 34ul;
-  if (ty == Q4_TY_Q2_K)    return uint64_t(K >> 8u) * 84ul;
-  if (ty == Q4_TY_Q3_K)    return uint64_t(K >> 8u) * 110ul;
-  if (ty == Q4_TY_Q4_K)    return uint64_t(K >> 8u) * 144ul;
-  if (ty == Q4_TY_Q5_K)    return uint64_t(K >> 8u) * 176ul;
-  if (ty == Q4_TY_Q6_K)    return uint64_t(K >> 8u) * 210ul;
-  if (ty == Q4_TY_IQ3_XXS) return uint64_t(K >> 8u) * 98ul;
-  if (ty == Q4_TY_IQ4_NL)  return uint64_t(K >> 5u) * 18ul;
-  if (ty == Q4_TY_IQ3_S)   return uint64_t(K >> 8u) * 110ul;
-  if (ty == Q4_TY_IQ2_S)   return uint64_t(K >> 8u) * 82ul;
-  if (ty == Q4_TY_IQ4_XS)  return uint64_t(K >> 8u) * 136ul;
+  if (ty == Q4_TY_F32)          return uint64_t(K) * 4ul;
+  if (ty == Q4_TY_F16)          return uint64_t(K) * 2ul;
+  if (ty == Q4_TY_BF16)         return uint64_t(K) * 2ul;
+  if (ty == Q4_TY_Q4_0)         return uint64_t(K >> 5u) * 18ul;
+  if (ty == Q4_TY_Q4_1)         return uint64_t(K >> 5u) * 20ul;
+  if (ty == Q4_TY_Q5_0)         return uint64_t(K >> 5u) * 22ul;
+  if (ty == Q4_TY_Q5_1)         return uint64_t(K >> 5u) * 24ul;
+  if (ty == Q4_TY_Q8_0)         return uint64_t(K >> 5u) * 34ul;
+  if (ty == Q4_TY_Q8_SPLIT)     return uint64_t(K) + uint64_t(K >> 5u) * 2ul;
+  if (ty == Q4_TY_Q2_K)         return uint64_t(K >> 8u) * 84ul;
+  if (ty == Q4_TY_Q3_K)         return uint64_t(K >> 8u) * 110ul;
+  if (ty == Q4_TY_Q4_K)         return uint64_t(K >> 8u) * 144ul;
+  if (ty == Q4_TY_Q5_K)         return uint64_t(K >> 8u) * 176ul;
+  if (ty == Q4_TY_Q6_K)         return uint64_t(K >> 8u) * 210ul;
+  if (ty == Q4_TY_Q6_K_SPLIT)   return uint64_t(K >> 8u) * 224ul;
+  if (ty == Q4_TY_Q6_K_BP3)     return 912ul;
+  if (ty == Q4_TY_IQ3_XXS)      return uint64_t(K >> 8u) * 98ul;
+  if (ty == Q4_TY_IQ4_NL)       return uint64_t(K >> 5u) * 18ul;
+  if (ty == Q4_TY_IQ3_S)        return uint64_t(K >> 8u) * 110ul;
+  if (ty == Q4_TY_IQ2_S)        return uint64_t(K >> 8u) * 82ul;
+  if (ty == Q4_TY_IQ4_XS)       return uint64_t(K >> 8u) * 136ul;
+  if (ty == Q4_TY_IQ4_XS_SPLIT) return uint64_t(K >> 8u) * 136ul;
   return uint64_t(K) * 4ul;
 }
 
@@ -126,12 +150,27 @@ void q4_scmin_k4(uint64_t sc_p, uint j, out uint s, out uint m) {
   }
 }
 
+void q4_scmin_k4_hdr(uvec4 hdr, uint g, out uint sc0, out uint m0, out uint sc1, out uint m1) {
+  uint s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+  if (g == 0u)      { sc0 = s0 & 63u;          m0 = s1 & 63u;          sc1 = (s0 >> 8u) & 63u;  m1 = (s1 >> 8u) & 63u; }
+  else if (g == 1u) { sc0 = (s0 >> 16u) & 63u; m0 = (s1 >> 16u) & 63u; sc1 = (s0 >> 24u) & 63u; m1 = (s1 >> 24u) & 63u; }
+  else if (g == 2u) { sc0 = (s2 & 15u)|((s0>>2u)&0x30u); m0 = ((s2>>4u)&15u)|((s1>>2u)&0x30u); sc1 = ((s2>>8u)&15u)|((s0>>10u)&0x30u); m1 = ((s2>>12u)&15u)|((s1>>10u)&0x30u); }
+  else              { sc0 = ((s2>>16u)&15u)|((s0>>18u)&0x30u); m0 = ((s2>>20u)&15u)|((s1>>18u)&0x30u); sc1 = ((s2>>24u)&15u)|((s0>>26u)&0x30u); m1 = ((s2>>28u)&15u)|((s1>>26u)&0x30u); }
+}
+
 uint pack_i8x4(int a, int b, int c, int d) {
   return (uint(a) & 0xffu) | ((uint(b) & 0xffu) << 8u) |
          ((uint(c) & 0xffu) << 16u) | ((uint(d) & 0xffu) << 24u);
 }
 
-// Single-element GGML dequantizer across ALL 19 formats (exact parity with host/llb_qwen4.cuh)
+int q4_iq4_lut4(uint q) {
+  return int( q4_iq4_u8(q & 15u)
+           | (q4_iq4_u8((q >> 8u) & 15u) << 8u)
+           | (q4_iq4_u8((q >> 16u) & 15u) << 16u)
+           | (q4_iq4_u8((q >> 24u) & 15u) << 24u));
+}
+
+// Single-element GGML dequantizer across ALL 19 formats + split repacks
 float q4_dequant_elem(uint64_t row, uint ty, uint d, uint64_t lut_ptr) {
   if (ty == Q4_TY_F32)  return F32Buf(row).d[d];
   if (ty == Q4_TY_BF16) return q4_bf16(uint(U16Buf(row).d[d]));
@@ -168,7 +207,7 @@ float q4_dequant_elem(uint64_t row, uint ty, uint d, uint64_t lut_ptr) {
     uint64_t B = row + uint64_t(d >> 5u) * 18ul;
     uint i = d & 31u; uint b = ld_u8(B + uint64_t(2u + (i & 15u)));
     uint q = (i < 16u) ? (b & 15u) : (b >> 4u);
-    return q4_f16(ld_u16_al2(B)) * float(kIQ4NL[q]);
+    return q4_f16(ld_u16_al2(B)) * float(q4_iq4_i8(q));
   }
   if (ty == Q4_TY_Q2_K) {
     uint64_t B = row + uint64_t(d >> 8u) * 84ul;
@@ -262,154 +301,152 @@ float q4_dequant_elem(uint64_t row, uint ty, uint d, uint64_t lut_ptr) {
     int ls = int(sl | (((sh >> (2u * ib)) & 3u) << 4u)) - 32;
     uint b = ld_u8(B + uint64_t(8u + 16u * ib + (l & 15u)));
     uint q = (l < 16u) ? (b & 15u) : (b >> 4u);
-    return q4_f16(ld_u16_al2(B)) * float(ls) * float(kIQ4NL[q]);
+    return q4_f16(ld_u16_al2(B)) * float(ls) * float(q4_iq4_i8(q));
   }
   return 0.0;
 }
 
 // ============================================================================
-// Fast DP4A (dotPacked4x8EXT) partial-dot primitives for 64-thread workgroups!
-// Each function accumulates thread `tid` (0..63)'s partial dot product of ONE
-// quantized row `row` against ONE Q8_1 vector `xq_ptr` (40 B / 32 elems).
+// Fast Vectorized 32-Lane Logical-Warp DP4A Primitives (`l32` in 0..31)
+// Used by 4-row/WG (Local=128) & 8-warp/WG (Local=256) zero-barrier shaders!
 // ============================================================================
-float q4_dp4a_q8_0(uint64_t row, uint64_t xq_ptr, uint K, uint tid) {
-  uint nb = K >> 5u;
-  uint b0 = tid >> 2u;   // 16 blocks in parallel across 64 threads!
-  uint k4 = tid & 3u;    // 8 elements (2 x u32) per thread!
+float q4_w32_q8_split(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
+  uint n16 = K >> 4u;
   float acc = 0.0;
-  for (uint b = b0; b < nb; b += 16u) {
-    uint64_t B = row + uint64_t(b) * 34ul;
+  for (uint i = l32; i < n16; i += 32u) {
+    uvec4 wv = Uvec4Buf(row + uint64_t(i) * 16ul).d[0];
+    uint b = i >> 1u;
+    uint qb = (i & 1u) * 4u;
+    float wd = q4_f16(ld_u16_al2(row + uint64_t(K) + uint64_t(b) * 2ul));
     Q8_1Buf xb = Q8_1Buf(xq_ptr + uint64_t(b) * 40ul);
-    uint w0 = ld_u32_al2(B + uint64_t(2u + 8u * k4));
-    uint w1 = ld_u32_al2(B + uint64_t(6u + 8u * k4));
-    int s = dotPacked4x8EXT(int(w0), int(xb.qs[2u * k4]))
-          + dotPacked4x8EXT(int(w1), int(xb.qs[2u * k4 + 1u]));
-    acc = fma(q4_f16(ld_u16_al2(B)) * xb.d, float(s), acc);
+    int s = dotPacked4x8EXT(int(wv.x), int(xb.qs[qb]))
+          + dotPacked4x8EXT(int(wv.y), int(xb.qs[qb + 1u]))
+          + dotPacked4x8EXT(int(wv.z), int(xb.qs[qb + 2u]))
+          + dotPacked4x8EXT(int(wv.w), int(xb.qs[qb + 3u]));
+    acc = fma(wd * xb.d, float(s), acc);
   }
   return acc;
 }
 
-float q4_dp4a_iq4_nl(uint64_t row, uint64_t xq_ptr, uint K, uint tid) {
-  uint nb = K >> 5u;
-  uint b0 = tid >> 2u;
-  uint k4 = tid & 3u; // k4 in 0..3: handles 4 low nibbles + 4 high nibbles (8 elems!)
-  float acc = 0.0;
-  for (uint b = b0; b < nb; b += 16u) {
-    uint64_t B = row + uint64_t(b) * 18ul;
-    Q8_1Buf xb = Q8_1Buf(xq_ptr + uint64_t(b) * 40ul);
-    uint qv = ld_u32_al2(B + uint64_t(2u + 4u * k4));
-    uint wl = pack_i8x4(kIQ4NL[qv & 15u], kIQ4NL[(qv >> 8u) & 15u],
-                        kIQ4NL[(qv >> 16u) & 15u], kIQ4NL[(qv >> 24u) & 15u]);
-    uint wh = pack_i8x4(kIQ4NL[(qv >> 4u) & 15u], kIQ4NL[(qv >> 12u) & 15u],
-                        kIQ4NL[(qv >> 20u) & 15u], kIQ4NL[(qv >> 28u) & 15u]);
-    int s = dotPacked4x8EXT(int(wl), int(xb.qs[k4]))
-          + dotPacked4x8EXT(int(wh), int(xb.qs[k4 + 4u]));
-    acc = fma(q4_f16(ld_u16_al2(B)) * xb.d, float(s), acc);
-  }
-  return acc;
-}
-
-float q4_dp4a_iq4_xs(uint64_t row, uint64_t xq_ptr, uint K, uint tid) {
-  // 256 elems/SB -> 32 threads/SB (8 elems/thread = 4 low + 4 high nibbles in same 32-elem subblock!)
+float q4_w32_iq4_xs_split(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
   uint nsb = K >> 8u;
-  uint sb0 = tid >> 5u;         // 2 superblocks in parallel across 64 threads!
-  uint l32 = tid & 31u;
-  uint ib  = l32 >> 2u;         // 0..7 subblock of 32 elems
-  uint k4  = l32 & 3u;          // 0..3 -> 4 bytes = 4 low (0..15) + 4 high (16..31)
+  uint sbo = l32 >> 3u; // 4 superblocks in parallel across 32 lanes!
+  uint ib  = l32 & 7u;  // 1 32-elem subblock (16B uvec4!) per lane!
   float acc = 0.0;
-  for (uint sb = sb0; sb < nsb; sb += 2u) {
-    uint64_t B = row + uint64_t(sb) * 136ul;
-    uint hdr0 = ld_u32_al4(B);        // d (lo16) | scales_h (hi16)
-    uint hdr1 = ld_u32_al4(B + 4ul);  // scales_l[4]
-    float d = q4_f16(hdr0 & 0xffffu);
-    uint sh = hdr0 >> 16u;
-    uint sl = (hdr1 >> (4u * ib)) & 15u;
-    int ls = int(sl | (((sh >> (2u * ib)) & 3u) << 4u)) - 32;
-    uint qv = ld_u32_al4(B + uint64_t(8u + 16u * ib + 4u * k4));
-    uint wl = pack_i8x4(kIQ4NL[qv & 15u], kIQ4NL[(qv >> 8u) & 15u],
-                        kIQ4NL[(qv >> 16u) & 15u], kIQ4NL[(qv >> 24u) & 15u]);
-    uint wh = pack_i8x4(kIQ4NL[(qv >> 4u) & 15u], kIQ4NL[(qv >> 12u) & 15u],
-                        kIQ4NL[(qv >> 20u) & 15u], kIQ4NL[(qv >> 28u) & 15u]);
+  for (uint sb = sbo; sb < nsb; sb += 4u) {
+    uvec4 qv = Uvec4Buf(row + uint64_t(sb) * 128ul + uint64_t(ib) * 16ul).d[0];
+    uvec2 hd = Uvec2Buf(row + uint64_t(nsb) * 128ul + uint64_t(sb) * 8ul).d[0];
+    float d = q4_f16(hd.x & 0xffffu);
+    int ls = int(((hd.y >> (4u * ib)) & 15u) | ((((hd.x >> 16u) >> (2u * ib)) & 3u) << 4u)) - 32;
     Q8_1Buf xb = Q8_1Buf(xq_ptr + uint64_t(8u * sb + ib) * 40ul);
-    int s = dotPacked4x8EXT(int(wl), int(xb.qs[k4]))
-          + dotPacked4x8EXT(int(wh), int(xb.qs[k4 + 4u]));
+    int s = dotPacked4x8EXT(q4_iq4_lut4(qv.x & 0x0f0f0f0fu), int(xb.qs[0]))
+          + dotPacked4x8EXT(q4_iq4_lut4(qv.y & 0x0f0f0f0fu), int(xb.qs[1]))
+          + dotPacked4x8EXT(q4_iq4_lut4(qv.z & 0x0f0f0f0fu), int(xb.qs[2]))
+          + dotPacked4x8EXT(q4_iq4_lut4(qv.w & 0x0f0f0f0fu), int(xb.qs[3]))
+          + dotPacked4x8EXT(q4_iq4_lut4((qv.x >> 4u) & 0x0f0f0f0fu), int(xb.qs[4]))
+          + dotPacked4x8EXT(q4_iq4_lut4((qv.y >> 4u) & 0x0f0f0f0fu), int(xb.qs[5]))
+          + dotPacked4x8EXT(q4_iq4_lut4((qv.z >> 4u) & 0x0f0f0f0fu), int(xb.qs[6]))
+          + dotPacked4x8EXT(q4_iq4_lut4((qv.w >> 4u) & 0x0f0f0f0fu), int(xb.qs[7]));
     acc = fma(d * float(ls) * xb.d, float(s), acc);
   }
   return acc;
 }
 
-float q4_dp4a_q4_k(uint64_t row, uint64_t xq_ptr, uint K, uint tid) {
-  // 256 elems/SB -> 32 threads/SB: g=0..3 (pair of 32-elem subblocks), k8=0..7 (4 bytes = 4 lo in b0 + 4 hi in b1)
+float q4_w32_q4_k(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
+  // 2 superblocks in parallel across 32 lanes (16B hdr + 8B uvec2 qs = 100% coalesced!)
   uint nsb = K >> 8u;
-  uint sb0 = tid >> 5u;
-  uint l32 = tid & 31u;
-  uint g   = l32 >> 3u; // 0..3
-  uint k8  = l32 & 7u;  // 0..7
+  uint sbo = l32 >> 4u;
+  uint l16 = l32 & 15u;
+  uint g   = l16 >> 2u; // 0..3
+  uint k4  = l16 & 3u;  // 0..3 -> 8 bytes = 8 lo + 8 hi nibbles!
   float acc = 0.0;
-  for (uint sb = sb0; sb < nsb; sb += 2u) {
+  for (uint sb = sbo; sb < nsb; sb += 2u) {
     uint64_t B = row + uint64_t(sb) * 144ul;
-    uint dm = ld_u32_al4(B);
-    float d = q4_f16(dm & 0xffffu), dmin = q4_f16(dm >> 16u);
-    uint s0 = ld_u32_al4(B + 4ul), s1 = ld_u32_al4(B + 8ul), s2 = ld_u32_al4(B + 12ul);
+    uvec4 hdr = Uvec4Buf(B).d[0];
+    float d = q4_f16(hdr.x & 0xffffu), dmin = q4_f16(hdr.x >> 16u);
     uint sc0, m0, sc1, m1;
-    if (g == 0u)      { sc0 = s0 & 63u;         m0 = s1 & 63u;         sc1 = (s0 >> 8u) & 63u;  m1 = (s1 >> 8u) & 63u; }
-    else if (g == 1u) { sc0 = (s0 >> 16u) & 63u; m0 = (s1 >> 16u) & 63u; sc1 = (s0 >> 24u) & 63u; m1 = (s1 >> 24u) & 63u; }
-    else if (g == 2u) { sc0 = (s2 & 15u)|((s0>>2u)&0x30u); m0 = ((s2>>4u)&15u)|((s1>>2u)&0x30u); sc1 = ((s2>>8u)&15u)|((s0>>10u)&0x30u); m1 = ((s2>>12u)&15u)|((s1>>10u)&0x30u); }
-    else              { sc0 = ((s2>>16u)&15u)|((s0>>18u)&0x30u); m0 = ((s2>>20u)&15u)|((s1>>18u)&0x30u); sc1 = ((s2>>24u)&15u)|((s0>>26u)&0x30u); m1 = ((s2>>28u)&15u)|((s1>>26u)&0x30u); }
-    uint qv = ld_u32_al4(B + uint64_t(16u + 32u * g + 4u * k8));
+    q4_scmin_k4_hdr(hdr, g, sc0, m0, sc1, m1);
+    uvec2 qv = Uvec2Buf(B + uint64_t(16u + 32u * g + 8u * k4)).d[0];
     Q8_1Buf b0 = Q8_1Buf(xq_ptr + uint64_t(8u * sb + 2u * g) * 40ul);
     Q8_1Buf b1 = Q8_1Buf(xq_ptr + uint64_t(8u * sb + 2u * g + 1u) * 40ul);
-    int a0 = dotPacked4x8EXT(int(qv & 0x0f0f0f0fu), int(b0.qs[k8]));
-    int a1 = dotPacked4x8EXT(int((qv >> 4u) & 0x0f0f0f0fu), int(b1.qs[k8]));
+    int a0 = dotPacked4x8EXT(int(qv.x & 0x0f0f0f0fu), int(b0.qs[2u * k4]))
+           + dotPacked4x8EXT(int(qv.y & 0x0f0f0f0fu), int(b0.qs[2u * k4 + 1u]));
+    int a1 = dotPacked4x8EXT(int((qv.x >> 4u) & 0x0f0f0f0fu), int(b1.qs[2u * k4]))
+           + dotPacked4x8EXT(int((qv.y >> 4u) & 0x0f0f0f0fu), int(b1.qs[2u * k4 + 1u]));
     float res = d * (float(sc0) * b0.d * float(a0) + float(sc1) * b1.d * float(a1));
-    if (k8 == 0u) res = fma(-dmin, float(m0) * b0.s + float(m1) * b1.s, res);
+    if (k4 == 0u) res = fma(-dmin, float(m0) * b0.s + float(m1) * b1.s, res);
     acc += res;
   }
   return acc;
 }
 
-float q4_dp4a_q5_k(uint64_t row, uint64_t xq_ptr, uint K, uint tid) {
+float q4_w32_q5_k(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
   uint nsb = K >> 8u;
-  uint sb0 = tid >> 5u;
-  uint l32 = tid & 31u;
-  uint g   = l32 >> 3u; // 0..3
-  uint k8  = l32 & 7u;  // 0..7
+  uint sbo = l32 >> 4u;
+  uint l16 = l32 & 15u;
+  uint g   = l16 >> 2u;
+  uint k4  = l16 & 3u;
   float acc = 0.0;
-  for (uint sb = sb0; sb < nsb; sb += 2u) {
+  for (uint sb = sbo; sb < nsb; sb += 2u) {
     uint64_t B = row + uint64_t(sb) * 176ul;
-    uint dm = ld_u32_al4(B);
-    float d = q4_f16(dm & 0xffffu), dmin = q4_f16(dm >> 16u);
-    uint s0 = ld_u32_al4(B + 4ul), s1 = ld_u32_al4(B + 8ul), s2 = ld_u32_al4(B + 12ul);
+    uvec4 hdr = Uvec4Buf(B).d[0];
+    float d = q4_f16(hdr.x & 0xffffu), dmin = q4_f16(hdr.x >> 16u);
     uint sc0, m0, sc1, m1;
-    if (g == 0u)      { sc0 = s0 & 63u;         m0 = s1 & 63u;         sc1 = (s0 >> 8u) & 63u;  m1 = (s1 >> 8u) & 63u; }
-    else if (g == 1u) { sc0 = (s0 >> 16u) & 63u; m0 = (s1 >> 16u) & 63u; sc1 = (s0 >> 24u) & 63u; m1 = (s1 >> 24u) & 63u; }
-    else if (g == 2u) { sc0 = (s2 & 15u)|((s0>>2u)&0x30u); m0 = ((s2>>4u)&15u)|((s1>>2u)&0x30u); sc1 = ((s2>>8u)&15u)|((s0>>10u)&0x30u); m1 = ((s2>>12u)&15u)|((s1>>10u)&0x30u); }
-    else              { sc0 = ((s2>>16u)&15u)|((s0>>18u)&0x30u); m0 = ((s2>>20u)&15u)|((s1>>18u)&0x30u); sc1 = ((s2>>24u)&15u)|((s0>>26u)&0x30u); m1 = ((s2>>28u)&15u)|((s1>>26u)&0x30u); }
-    uint qh = ld_u32_al4(B + uint64_t(16u + 4u * k8));
-    uint qv = ld_u32_al4(B + uint64_t(48u + 32u * g + 4u * k8));
-    uint h0 = ((qh >> (2u * g)) & 0x01010101u) << 4u;
-    uint h1 = ((qh >> (2u * g + 1u)) & 0x01010101u) << 4u;
+    q4_scmin_k4_hdr(hdr, g, sc0, m0, sc1, m1);
+    uvec2 qh = Uvec2Buf(B + uint64_t(16u + 8u * k4)).d[0];
+    uvec2 qv = Uvec2Buf(B + uint64_t(48u + 32u * g + 8u * k4)).d[0];
     Q8_1Buf b0 = Q8_1Buf(xq_ptr + uint64_t(8u * sb + 2u * g) * 40ul);
     Q8_1Buf b1 = Q8_1Buf(xq_ptr + uint64_t(8u * sb + 2u * g + 1u) * 40ul);
-    int a0 = dotPacked4x8EXT(int((qv & 0x0f0f0f0fu) | h0), int(b0.qs[k8]));
-    int a1 = dotPacked4x8EXT(int(((qv >> 4u) & 0x0f0f0f0fu) | h1), int(b1.qs[k8]));
+    uint h0x = ((qh.x >> (2u * g)) & 0x01010101u) << 4u;
+    uint h0y = ((qh.y >> (2u * g)) & 0x01010101u) << 4u;
+    uint h1x = ((qh.x >> (2u * g + 1u)) & 0x01010101u) << 4u;
+    uint h1y = ((qh.y >> (2u * g + 1u)) & 0x01010101u) << 4u;
+    int a0 = dotPacked4x8EXT(int((qv.x & 0x0f0f0f0fu) | h0x), int(b0.qs[2u * k4]))
+           + dotPacked4x8EXT(int((qv.y & 0x0f0f0f0fu) | h0y), int(b0.qs[2u * k4 + 1u]));
+    int a1 = dotPacked4x8EXT(int(((qv.x >> 4u) & 0x0f0f0f0fu) | h1x), int(b1.qs[2u * k4]))
+           + dotPacked4x8EXT(int(((qv.y >> 4u) & 0x0f0f0f0fu) | h1y), int(b1.qs[2u * k4 + 1u]));
     float res = d * (float(sc0) * b0.d * float(a0) + float(sc1) * b1.d * float(a1));
-    if (k8 == 0u) res = fma(-dmin, float(m0) * b0.s + float(m1) * b1.s, res);
+    if (k4 == 0u) res = fma(-dmin, float(m0) * b0.s + float(m1) * b1.s, res);
     acc += res;
   }
   return acc;
 }
 
-float q4_dp4a_q6_k(uint64_t row, uint64_t xq_ptr, uint K, uint tid) {
-  // 256 elems/SB -> 32 threads/SB: n=0..1 (128-elem half), quad=0..1 (pair of 32-elem blocks: q0=quad, q1=quad+2), k8=0..7
+float q4_w32_q6_k_split(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
   uint nsb = K >> 8u;
-  uint sb0 = tid >> 5u;
-  uint l32 = tid & 31u;
-  uint n   = l32 >> 4u;        // 0..1
-  uint qlo = (l32 >> 3u) & 1u; // 0..1 -> handles quad=qlo (low nib) AND quad=qlo+2 (high nib)!
-  uint k8  = l32 & 7u;         // 0..7 (4 elems per quad -> 8 elems total!)
+  uint n   = l32 >> 4u;
+  uint qlo = (l32 >> 3u) & 1u;
+  uint k8  = l32 & 7u;
   float acc = 0.0;
-  for (uint sb = sb0; sb < nsb; sb += 2u) {
+  for (uint sb = 0u; sb < nsb; sb++) {
+    uint64_t B = row + uint64_t(sb) * 224ul;
+    float d = q4_f16(ld_u16_al2(B + 208ul));
+    uint ql = ld_u32_al4(B + uint64_t(64u * n + 32u * qlo + 4u * k8));
+    uint qh = ld_u32_al4(B + uint64_t(128u + 32u * n + 4u * k8));
+    uint qa = (ql & 0x0f0f0f0fu) | (((qh >> (2u * qlo)) & 0x03030303u) << 4u);
+    uint qb = ((ql >> 4u) & 0x0f0f0f0fu) | (((qh >> (2u * (qlo + 2u))) & 0x03030303u) << 4u);
+    uint sc_lo = ld_u32_al4(B + uint64_t(192u + 8u * n));
+    uint sc_hi = ld_u32_al4(B + uint64_t(192u + 8u * n + 4u));
+    uint sh_sc = (2u * qlo + (k8 >> 2u)) * 8u;
+    int sca = int((sc_lo >> sh_sc) << 24u) >> 24;
+    int scb = int((sc_hi >> sh_sc) << 24u) >> 24;
+    Q8_1Buf ba = Q8_1Buf(xq_ptr + uint64_t(8u * sb + 4u * n + qlo) * 40ul);
+    Q8_1Buf bb = Q8_1Buf(xq_ptr + uint64_t(8u * sb + 4u * n + qlo + 2u) * 40ul);
+    int xa = int(ba.qs[k8]), xb = int(bb.qs[k8]);
+    int da = dotPacked4x8EXT(int(qa), xa) - 32 * dotPacked4x8EXT(0x01010101, xa);
+    int db = dotPacked4x8EXT(int(qb), xb) - 32 * dotPacked4x8EXT(0x01010101, xb);
+    acc = fma(d, float(sca) * ba.d * float(da) + float(scb) * bb.d * float(db), acc);
+  }
+  return acc;
+}
+
+float q4_w32_q6_k(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
+  uint nsb = K >> 8u;
+  uint n   = l32 >> 4u;
+  uint qlo = (l32 >> 3u) & 1u;
+  uint k8  = l32 & 7u;
+  float acc = 0.0;
+  for (uint sb = 0u; sb < nsb; sb++) {
     uint64_t B = row + uint64_t(sb) * 210ul;
     float d = q4_f16(ld_u16_al2(B + 208ul));
     uint ql = ld_u32_al2(B + uint64_t(64u * n + 32u * qlo + 4u * k8));
@@ -428,14 +465,65 @@ float q4_dp4a_q6_k(uint64_t row, uint64_t xq_ptr, uint K, uint tid) {
   return acc;
 }
 
-float q4_dp4a_iq2_s(uint64_t row, uint64_t xq_ptr, uint K, uint tid, uint64_t lut_ptr) {
-  uint nsb = K >> 8u;
-  uint sb0 = tid >> 5u;
-  uint l32 = tid & 31u;
-  uint ib32 = l32 >> 2u; // 0..7
-  uint l    = l32 & 3u;  // 0..3 -> 8 elements!
+float q4_w32_q8_0(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
+  uint nb = K >> 5u;
+  uint b0 = l32 >> 2u;
+  uint k4 = l32 & 3u;
   float acc = 0.0;
-  for (uint sb = sb0; sb < nsb; sb += 2u) {
+  for (uint b = b0; b < nb; b += 8u) {
+    uint64_t B = row + uint64_t(b) * 34ul;
+    Q8_1Buf xb = Q8_1Buf(xq_ptr + uint64_t(b) * 40ul);
+    uint w0 = ld_u32_al2(B + uint64_t(2u + 8u * k4));
+    uint w1 = ld_u32_al2(B + uint64_t(6u + 8u * k4));
+    int s = dotPacked4x8EXT(int(w0), int(xb.qs[2u * k4]))
+          + dotPacked4x8EXT(int(w1), int(xb.qs[2u * k4 + 1u]));
+    acc = fma(q4_f16(ld_u16_al2(B)) * xb.d, float(s), acc);
+  }
+  return acc;
+}
+
+float q4_w32_iq4_nl(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
+  uint nb = K >> 5u;
+  uint b0 = l32 >> 2u;
+  uint k4 = l32 & 3u;
+  float acc = 0.0;
+  for (uint b = b0; b < nb; b += 8u) {
+    uint64_t B = row + uint64_t(b) * 18ul;
+    Q8_1Buf xb = Q8_1Buf(xq_ptr + uint64_t(b) * 40ul);
+    uint qv = ld_u32_al2(B + uint64_t(2u + 4u * k4));
+    int s = dotPacked4x8EXT(q4_iq4_lut4(qv & 0x0f0f0f0fu), int(xb.qs[k4]))
+          + dotPacked4x8EXT(q4_iq4_lut4((qv >> 4u) & 0x0f0f0f0fu), int(xb.qs[k4 + 4u]));
+    acc = fma(q4_f16(ld_u16_al2(B)) * xb.d, float(s), acc);
+  }
+  return acc;
+}
+
+float q4_w32_iq4_xs(uint64_t row, uint64_t xq_ptr, uint K, uint l32) {
+  uint nsb = K >> 8u;
+  uint ib  = l32 >> 2u;
+  uint k4  = l32 & 3u;
+  float acc = 0.0;
+  for (uint sb = 0u; sb < nsb; sb++) {
+    uint64_t B = row + uint64_t(sb) * 136ul;
+    uint hdr0 = ld_u32_al4(B);
+    uint hdr1 = ld_u32_al4(B + 4ul);
+    float d = q4_f16(hdr0 & 0xffffu);
+    int ls = int(((hdr1 >> (4u * ib)) & 15u) | ((((hdr0 >> 16u) >> (2u * ib)) & 3u) << 4u)) - 32;
+    uint qv = ld_u32_al4(B + uint64_t(8u + 16u * ib + 4u * k4));
+    Q8_1Buf xb = Q8_1Buf(xq_ptr + uint64_t(8u * sb + ib) * 40ul);
+    int s = dotPacked4x8EXT(q4_iq4_lut4(qv & 0x0f0f0f0fu), int(xb.qs[k4]))
+          + dotPacked4x8EXT(q4_iq4_lut4((qv >> 4u) & 0x0f0f0f0fu), int(xb.qs[k4 + 4u]));
+    acc = fma(d * float(ls) * xb.d, float(s), acc);
+  }
+  return acc;
+}
+
+float q4_w32_iq2_s(uint64_t row, uint64_t xq_ptr, uint K, uint l32, uint64_t lut_ptr) {
+  uint nsb = K >> 8u;
+  uint ib32 = l32 >> 2u;
+  uint l    = l32 & 3u;
+  float acc = 0.0;
+  for (uint sb = 0u; sb < nsb; sb++) {
     uint64_t B = row + uint64_t(sb) * 82ul;
     float d = q4_f16(ld_u16_al2(B));
     uint scb = ld_u8(B + uint64_t(74u + ib32));
@@ -461,18 +549,19 @@ float q4_dp4a_iq2_s(uint64_t row, uint64_t xq_ptr, uint K, uint tid, uint64_t lu
   return acc;
 }
 
-// Generic DP4A / FP32 fallback over Q8_1 for any remaining quant format (IQ3_S, IQ3_XXS, Q2_K, Q3_K, Q4_0, Q5_0, BF16, F16, F32)
-float q4_dp4a_generic(uint64_t row, uint ty, uint64_t xq_ptr, uint K, uint tid, uint64_t lut_ptr) {
-  if (ty == Q4_TY_Q8_0)   return q4_dp4a_q8_0(row, xq_ptr, K, tid);
-  if (ty == Q4_TY_Q4_K)   return q4_dp4a_q4_k(row, xq_ptr, K, tid);
-  if (ty == Q4_TY_Q5_K)   return q4_dp4a_q5_k(row, xq_ptr, K, tid);
-  if (ty == Q4_TY_Q6_K)   return q4_dp4a_q6_k(row, xq_ptr, K, tid);
-  if (ty == Q4_TY_IQ4_XS) return q4_dp4a_iq4_xs(row, xq_ptr, K, tid);
-  if (ty == Q4_TY_IQ4_NL) return q4_dp4a_iq4_nl(row, xq_ptr, K, tid);
-  if (ty == Q4_TY_IQ2_S)  return q4_dp4a_iq2_s(row, xq_ptr, K, tid, lut_ptr);
-  // Dequantize against Q8_1 blocks (works identically for IQ3_S, IQ3_XXS, Q2_K, Q3_K, Q4_0, Q5_0, BF16, F16, F32!)
+float q4_w32_generic(uint64_t row, uint ty, uint64_t xq_ptr, uint K, uint l32, uint64_t lut_ptr) {
+  if (ty == Q4_TY_Q8_SPLIT)     return q4_w32_q8_split(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_IQ4_XS_SPLIT) return q4_w32_iq4_xs_split(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_Q8_0)         return q4_w32_q8_0(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_Q4_K)         return q4_w32_q4_k(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_Q5_K)         return q4_w32_q5_k(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_Q6_K_SPLIT)   return q4_w32_q6_k_split(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_Q6_K)         return q4_w32_q6_k(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_IQ4_XS)       return q4_w32_iq4_xs(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_IQ4_NL)       return q4_w32_iq4_nl(row, xq_ptr, K, l32);
+  if (ty == Q4_TY_IQ2_S)        return q4_w32_iq2_s(row, xq_ptr, K, l32, lut_ptr);
   float acc = 0.0;
-  for (uint k = tid; k < K; k += 64u) {
+  for (uint k = l32; k < K; k += 32u) {
     uint b = k >> 5u, l = k & 31u;
     Q8_1Buf xb = Q8_1Buf(xq_ptr + uint64_t(b) * 40ul);
     uint qword = xb.qs[l >> 2u];

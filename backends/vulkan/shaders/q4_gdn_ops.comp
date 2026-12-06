@@ -1,12 +1,10 @@
-// backends/vulkan/shaders/q4_gdn_ops.comp — Gated DeltaNet Ops (conv1d+SiLU, beta/decay, L2 norm, recurrence, gated RMSNorm)
-// Subgroup-size-agnostic: works cleanly on NVIDIA wave32, AMD RDNA wave64/32, Intel Xe, and llvmpipe!
-//   op=0: gdn_conv_silu       (local=128, grid: ((conv_dim+127)/128, 1, 1))
-//   op=1: gdn_prep_beta_decay (local=128, grid: (M, 1, 1))
-//   op=2: gdn_l2_norm_qk      (local=128, grid: (2*n_k_heads, M, 1))
-//   op=3: gdn_recurrence      (local=64,  grid: (n_v_heads, head_dim, 1) — wait: unified local_size_x=128!)
-//         With local_size_x=128, grid=(n_v_heads, head_dim, 1): 1 thread per i in 0..127 -> 1 float S[h_v, j, i] in register!
-//         ZERO spills, 100% coalesced 128-float rows, loops all M tokens in registers!
-//   op=4: gdn_gated_rmsnorm   (local=128, grid: (n_v_heads, M, 1))
+// backends/vulkan/shaders/q4_gdn_ops.comp — Zero-Barrier Vec4 Gated DeltaNet Ops + GPU d_pos + Inline Q8_1 Quantize!
+// Local: (128, 1, 1) (4 logical 32-lane warps), subgroup-size-agnostic!
+//   op=0: gdn_conv_silu       (grid: ((conv_dim+127)/128, 1, 1), p4=optional d_pos_ptr!)
+//   op=1: gdn_prep_beta_decay (grid: (M, 1, 1))
+//   op=2: gdn_l2_norm_qk      (grid: (2*n_k_heads, M, 1))
+//   op=3: gdn_recurrence      (grid: (n_v_heads, head_dim/4, 1) — 4 j-rows/WG, vec4 S[h_v,j,4*l..4*l+3] in regs, ZERO barriers on wave32!)
+//   op=4: gdn_gated_rmsnorm   (grid: (n_v_heads, M, 1), p4=optional xq_out for inline Q8_1 quantization!)
 layout(local_size_x = 128) in;
 
 layout(push_constant) uniform PC {
@@ -26,6 +24,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float sh[16];
+shared float s_red[4][32];
 
 float bsum128(float v) {
   v = subgroupAdd(v);
@@ -43,25 +42,72 @@ float bsum128(float v) {
   return r;
 }
 
+float reduce32_all(float v, uint w, uint l) {
+  if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+  s_red[w][l] = v;
+  barrier();
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    if (l < off) s_red[w][l] += s_red[w][l + off];
+    barrier();
+  }
+  float r = s_red[w][0];
+  barrier();
+  return r;
+}
+
+void store_q8_1_w32(uint64_t xq_ptr, uint64_t blk_idx, float val, uint w, uint l) {
+  Q8_1WBuf dst = Q8_1WBuf(xq_ptr + blk_idx * 40ul);
+  if (gl_SubgroupSize == 32u) {
+    float amax = subgroupMax(abs(val));
+    float d = amax * (1.0 / 127.0);
+    int q = (amax > 0.0) ? clamp(int(roundEven(val / d)), -127, 127) : 0;
+    int sq = subgroupAdd(q);
+    int q1 = subgroupShuffleXor(q, 1u);
+    int q2 = subgroupShuffleXor(q, 2u);
+    int q3 = subgroupShuffleXor(q, 3u);
+    if ((l & 3u) == 0u) dst.qs[l >> 2u] = pack_i8x4(q, q1, q2, q3);
+    if (l == 0u) { dst.d = d; dst.s = d * float(sq); }
+  } else {
+    s_red[w][l] = val;
+    barrier();
+    if (l == 0u) {
+      float amax = 0.0;
+      for (uint i = 0u; i < 32u; i++) amax = max(amax, abs(s_red[w][i]));
+      float d = amax * (1.0 / 127.0);
+      int sq = 0;
+      for (uint i = 0u; i < 8u; i++) {
+        int q0 = (amax > 0.0) ? clamp(int(roundEven(s_red[w][4u * i + 0u] / d)), -127, 127) : 0;
+        int q1 = (amax > 0.0) ? clamp(int(roundEven(s_red[w][4u * i + 1u] / d)), -127, 127) : 0;
+        int q2 = (amax > 0.0) ? clamp(int(roundEven(s_red[w][4u * i + 2u] / d)), -127, 127) : 0;
+        int q3 = (amax > 0.0) ? clamp(int(roundEven(s_red[w][4u * i + 3u] / d)), -127, 127) : 0;
+        dst.qs[i] = pack_i8x4(q0, q1, q2, q3);
+        sq += q0 + q1 + q2 + q3;
+      }
+      dst.d = d;
+      dst.s = d * float(sq);
+    }
+    barrier();
+  }
+}
+
 void main() {
   uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u;
+  uint l = tid & 31u;
 
   if (pc.op == 0u) {
-    // gdn_conv_silu: p0=qkv_in, p1=conv_w, p2=conv_hist, p3=conv_out
+    // gdn_conv_silu: p0=qkv_in, p1=conv_w, p2=conv_hist, p3=conv_out, p4=d_pos_ptr(opt)
     //                a0=qkv_stride, a1=hist_pos, a2=M, a3=conv_dim
     uint c = gl_WorkGroupID.x * 128u + tid;
     if (c >= pc.a3) return;
-    float w0 = F32Buf(pc.p1).d[4u * c + 0u];
-    float w1 = F32Buf(pc.p1).d[4u * c + 1u];
-    float w2 = F32Buf(pc.p1).d[4u * c + 2u];
-    float w3 = F32Buf(pc.p1).d[4u * c + 3u];
-    int hp = int(pc.a1);
+    vec4 wv = Vec4Buf(pc.p1).d[c];
+    int hp = int(U32Buf(pc.p4).d[0]);
     float h0 = (hp >= 3) ? ld_f32_64(pc.p2, uint64_t((hp - 3) & 3) * uint64_t(pc.a3) + uint64_t(c)) : 0.0;
     float h1 = (hp >= 2) ? ld_f32_64(pc.p2, uint64_t((hp - 2) & 3) * uint64_t(pc.a3) + uint64_t(c)) : 0.0;
     float h2 = (hp >= 1) ? ld_f32_64(pc.p2, uint64_t((hp - 1) & 3) * uint64_t(pc.a3) + uint64_t(c)) : 0.0;
     for (uint t = 0u; t < pc.a2; t++) {
       float x = ld_f32_64(pc.p0, uint64_t(t) * uint64_t(pc.a0) + uint64_t(c));
-      float u = fma(h0, w0, fma(h1, w1, fma(h2, w2, x * w3)));
+      float u = fma(h0, wv.x, fma(h1, wv.y, fma(h2, wv.z, x * wv.w)));
       st_f32_64(pc.p3, uint64_t(t) * uint64_t(pc.a3) + uint64_t(c), q4_silu(u));
       st_f32_64(pc.p2, uint64_t((hp + int(t)) & 3) * uint64_t(pc.a3) + uint64_t(c), x);
       h0 = h1; h1 = h2; h2 = x;
@@ -75,9 +121,12 @@ void main() {
     uint m = gl_WorkGroupID.x;
     if (m >= pc.a1 || tid >= pc.a2) return;
     float b_raw = ld_f32_64(pc.p0, uint64_t(m) * uint64_t(pc.a0) + uint64_t(tid));
-    float a_raw = (pc.p1 != 0ul)
-      ? ld_f32_64(pc.p1, uint64_t(m) * uint64_t(pc.a2) + uint64_t(tid))
-      : ld_f32_64(pc.p0, uint64_t(m) * uint64_t(pc.a0) + uint64_t(pc.a2 + tid));
+    float a_raw;
+    if (pc.a3 != 0u) {
+      a_raw = ld_f32_64(pc.p1, uint64_t(m) * uint64_t(pc.a2) + uint64_t(tid));
+    } else {
+      a_raw = ld_f32_64(pc.p0, uint64_t(m) * uint64_t(pc.a0) + uint64_t(pc.a2 + tid));
+    }
     st_f32_64(pc.p4, uint64_t(m) * uint64_t(pc.a2) + uint64_t(tid), q4_sigmoid(b_raw));
     st_f32_64(pc.p5, uint64_t(m) * uint64_t(pc.a2) + uint64_t(tid),
       exp(q4_softplus(a_raw + F32Buf(pc.p2).d[tid]) * F32Buf(pc.p3).d[tid]));
@@ -92,63 +141,72 @@ void main() {
     uint h = is_k ? (blk - pc.a1) : blk;
     uint64_t row = pc.p0 + (uint64_t(m) * uint64_t(pc.a0)
                  + uint64_t((is_k ? pc.a1 : 0u) + h) * uint64_t(pc.a2)) * 4ul;
-    float ss = 0.0;
-    for (uint d = tid; d < pc.a2; d += 128u) { float v = F32WBuf(row).d[d]; ss = fma(v, v, ss); }
-    float inv = inversesqrt(bsum128(ss) + pc.f0);
-    for (uint d = tid; d < pc.a2; d += 128u) F32WBuf(row).d[d] *= inv;
+    float v = 0.0;
+    if (tid < pc.a2) v = F32WBuf(row).d[tid];
+    float inv = inversesqrt(bsum128(v * v) + pc.f0);
+    if (tid < pc.a2) F32WBuf(row).d[tid] = v * inv;
     return;
   }
 
   if (pc.op == 3u) {
-    // gdn_recurrence: p0=S[n_v_heads, hd, hd], p1=conv_out, p2=decay, p3=beta, p4=out
-    //                 a0=conv_dim, a1=M, a2=n_k_heads, a3=n_v_heads, a4=head_dim (==128)
-    // Grid: (n_v_heads, head_dim, 1), Local: (128, 1, 1) -> thread `tid` owns S[h_v, j, tid] in ONE register!
+    // gdn_recurrence (4 j-rows/WG, 1 logical warp/j, vec4 S[h_v, j, 4*l..4*l+3] -> ZERO barriers on wave32!):
+    //   p0=S[n_v_heads, hd, hd], p1=conv_out, p2=decay, p3=beta, p4=out
+    //   a0=conv_dim, a1=M, a2=n_k_heads, a3=n_v_heads, a4=head_dim (==128)
+    //   Grid: (n_v_heads, head_dim / 4, 1), Local: (128, 1, 1)
     uint h_v = gl_WorkGroupID.x;
-    uint j   = gl_WorkGroupID.y;
-    if (h_v >= pc.a3 || j >= pc.a4) return;
-    uint h_k = h_v % pc.a2; // MODULO head broadcast!
+    uint j   = gl_WorkGroupID.y * 4u + w;
+    if (h_v >= pc.a3 || gl_WorkGroupID.y * 4u >= pc.a4) return; // workgroup-uniform!
+    bool ok = (j < pc.a4);
+    uint h_k = h_v % pc.a2;
     uint q_off = h_k * pc.a4;
     uint k_off = pc.a2 * pc.a4 + h_k * pc.a4;
     uint v_off = 2u * pc.a2 * pc.a4 + h_v * pc.a4;
     float q_scale = inversesqrt(float(pc.a4));
 
-    uint64_t s_row = pc.p0 + (uint64_t(h_v) * uint64_t(pc.a4) + uint64_t(j)) * uint64_t(pc.a4) * 4ul;
-    float s = (tid < pc.a4) ? F32WBuf(s_row).d[tid] : 0.0;
+    uint64_t s_row = pc.p0 + (uint64_t(h_v) * uint64_t(pc.a4) + uint64_t(ok ? j : 0u)) * uint64_t(pc.a4) * 4ul;
+    vec4 s = vec4(0.0);
+    if (ok) s = Vec4WBuf(s_row).d[l];
 
     for (uint t = 0u; t < pc.a1; t++) {
       uint64_t base = uint64_t(t) * uint64_t(pc.a0);
-      float kc = (tid < pc.a4) ? ld_f32_64(pc.p1, base + uint64_t(k_off + tid)) : 0.0;
-      float qc = (tid < pc.a4) ? ld_f32_64(pc.p1, base + uint64_t(q_off + tid)) : 0.0;
-      float vc = ld_f32_64(pc.p1, base + uint64_t(v_off + j));
+      vec4 kc = Vec4Buf(pc.p1 + (base + uint64_t(k_off)) * 4ul).d[l];
+      vec4 qc = Vec4Buf(pc.p1 + (base + uint64_t(q_off)) * 4ul).d[l];
+      float vc = ok ? ld_f32_64(pc.p1, base + uint64_t(v_off + j)) : 0.0;
       float dec = ld_f32_64(pc.p2, uint64_t(t) * uint64_t(pc.a3) + uint64_t(h_v));
       float bet = ld_f32_64(pc.p3, uint64_t(t) * uint64_t(pc.a3) + uint64_t(h_v));
 
       s *= dec;
-      float sk = bsum128(s * kc);
+      float sk = reduce32_all(dot(s, kc), w, l);
       float delta = (vc - sk) * bet;
-      s = fma(delta, kc, s);
-      float out_v = bsum128(s * qc);
-      if (tid == 0u) {
+      s = fma(vec4(delta), kc, s);
+      float out_v = reduce32_all(dot(s, qc), w, l);
+      if (ok && l == 0u) {
         st_f32_64(pc.p4, (uint64_t(t) * uint64_t(pc.a3) + uint64_t(h_v)) * uint64_t(pc.a4) + uint64_t(j), out_v * q_scale);
       }
     }
-    if (tid < pc.a4) F32WBuf(s_row).d[tid] = s;
+    if (ok) Vec4WBuf(s_row).d[l] = s;
     return;
   }
 
   if (pc.op == 4u) {
-    // gdn_gated_rmsnorm (SIGMOID(z)!): p0=x, p1=w, p2=z, p3=y
-    //                                  a0=z_stride, a1=M, a2=n_v_heads, a3=head_dim, f0=eps
+    // gdn_gated_rmsnorm (SIGMOID(z)!) + optional inline Q8_1 quantization (p4 != 0)!
+    //   p0=x, p1=w, p2=z, p3=y, p4=xq_out(opt), a0=z_stride, a1=M, a2=n_v_heads, a3=head_dim(==128), f0=eps
     uint h = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
     if (h >= pc.a2 || m >= pc.a1) return;
     uint64_t xr = pc.p0 + (uint64_t(m) * uint64_t(pc.a2) + uint64_t(h)) * uint64_t(pc.a3) * 4ul;
     uint64_t zr = pc.p2 + (uint64_t(m) * uint64_t(pc.a0) + uint64_t(h) * uint64_t(pc.a3)) * 4ul;
     uint64_t yr = pc.p3 + (uint64_t(m) * uint64_t(pc.a2) + uint64_t(h)) * uint64_t(pc.a3) * 4ul;
-    float ss = 0.0;
-    for (uint d = tid; d < pc.a3; d += 128u) { float v = F32Buf(xr).d[d]; ss = fma(v, v, ss); }
-    float inv = inversesqrt(bsum128(ss) / float(pc.a3) + pc.f0);
-    for (uint d = tid; d < pc.a3; d += 128u) {
-      F32WBuf(yr).d[d] = F32Buf(xr).d[d] * inv * F32Buf(pc.p1).d[d] * q4_sigmoid(F32Buf(zr).d[d]);
+    float xv = 0.0;
+    if (tid < pc.a3) xv = F32Buf(xr).d[tid];
+    float inv = inversesqrt(bsum128(xv * xv) / float(pc.a3) + pc.f0);
+    float yv = 0.0;
+    if (tid < pc.a3) {
+      yv = xv * inv * F32Buf(pc.p1).d[tid] * q4_sigmoid(F32Buf(zr).d[tid]);
+      F32WBuf(yr).d[tid] = yv;
+    }
+    if (pc.p4 != 0ul && pc.a3 == 128u) {
+      uint64_t blk_idx = (uint64_t(m) * uint64_t(pc.a2) + uint64_t(h)) * 4ul + uint64_t(w);
+      store_q8_1_w32(pc.p4, blk_idx, yv, w, l);
     }
     return;
   }

@@ -90,6 +90,7 @@ static inline const char* q4_ggml_type_name(uint32_t ty) {
     case Q4_TY_Q8_SPLIT: return "Q8_SPLIT";
     case Q4_TY_IQ4_XS_SPLIT: return "IQ4_XS_SPLIT";
     case Q4_TY_Q6_K_SPLIT: return "Q6_K_SPLIT";
+    case Q4_TY_Q6_K_BP3: return "Q6_K_BP3";
     default: return "UNK";
   }
 }
@@ -585,7 +586,8 @@ static inline void q4_tok_finalize(Q4Tokenizer* t) {
   for (int i = 0; i < n_sp; i++) {
     for (int j = i + 1; j < n_sp; j++) {
       int a = t->special[i], b = t->special[j];
-      if (t->len[b] > t->len[a] || (t->len[b] == t->len[a] && b < a)) {
+      if (b < 0 || a < 0) continue;
+      if (t->len[b] > t->len[a] || (b < a && t->len[b] == t->len[a])) {
         t->special[i] = b; t->special[j] = a;
       }
     }
@@ -645,6 +647,7 @@ static inline Q4Bigram q4_heap_pop(Q4BHeap* h) {
 static inline void q4_bpe_word(const Q4Tokenizer* t, const char* w, int wn, Q4IVec* out) {
   int ns = 0, cap = wn + 2;
   Q4Sym* sy = (Q4Sym*)malloc((size_t)cap * sizeof(Q4Sym));
+  if (!sy) return;
   int off = 0;
   while (off < wn) {
     int cl = q4_utf8_len((unsigned char)w[off]);
@@ -695,11 +698,14 @@ static inline void q4_bpe_word(const Q4Tokenizer* t, const char* w, int wn, Q4IV
 static inline void q4_bpe_fragment(const Q4Tokenizer* t, const char* s, int n, Q4IVec* out) {
   if (n <= 0) return;
   uint32_t* cpts = (uint32_t*)malloc((size_t)(n + 1) * 4);
+  if (!cpts) return;
   int ncp = q4_cpts_from_utf8(s, n, cpts);
   int* lens = (int*)malloc((size_t)(ncp + 1) * 4);
+  if (!lens) { free(cpts); return; }
   int nw = q4_split_pretok(cpts, ncp, lens);
   char* raw = (char*)malloc((size_t)n * 4 + 8);
   char* enc = (char*)malloc((size_t)n * 8 + 16);
+  if (!raw || !enc) { free(enc); free(raw); free(lens); free(cpts); return; }
   int cp0 = 0;
   for (int wi = 0; wi < nw; wi++) {
     int cnt = lens[wi], rn = 0;
@@ -871,8 +877,11 @@ static inline void q4_ple_dequant_row(const uint8_t* raw, uint32_t ty, int dim, 
     const uint16_t* p = (const uint16_t*)raw;
     for (int j = 0; j < dim; j++) dst[j] = q4_fp16_to_f32(p[j]) * scale;
   } else if (ty == Q4_TY_F32) {
-    const float* p = (const float*)raw;
-    for (int j = 0; j < dim; j++) dst[j] = p[j] * scale;
+    for (int j = 0; j < dim; j++) {
+      float v = 0.0f;
+      memcpy(&v, raw + (size_t)j * 4, 4);
+      dst[j] = v * scale;
+    }
   } else {
     memset(dst, 0, (size_t)dim * sizeof(float));
   }

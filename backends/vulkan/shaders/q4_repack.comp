@@ -1,0 +1,160 @@
+// backends/vulkan/shaders/q4_repack.comp — One-time GPU Weight Repacking at Load (0 extra VRAM!)
+// Local: (128, 1, 1) (4 logical 32-lane warps = 4 rows/WG), subgroup-size-agnostic!
+//   op=0: Q8_0   -> Q8_SPLIT     (Grid: ((N+3)/4, 1, 1))
+//   op=1: IQ4_XS -> IQ4_XS_SPLIT (Grid: ((N+3)/4, 1, 1))
+//   op=2: Q6_K   -> Q6_K_BP3     (Grid: ((N+3)/4, 1, 1), K==2048)
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+  uint64_t src_ptr;
+  uint64_t dst0_ptr; // dst (op 0/1) or dst_hi (op 2)
+  uint64_t dst1_ptr; // dst_lo (op 2)
+  uint64_t dst2_ptr; // dst_erow (op 2)
+  uint op;
+  uint N;
+  uint K;
+  uint dst_row_off;  // starting row index in dst buffers (for chunked streaming from stage_buf!)
+} pc;
+
+shared float s_red[4][32];
+
+float reduce32_l0(float v, uint w, uint l) {
+  if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+  s_red[w][l] = v;
+  barrier();
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    if (l < off) s_red[w][l] += s_red[w][l + off];
+    barrier();
+  }
+  float r = s_red[w][0];
+  barrier();
+  return r;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u;
+  uint l = tid & 31u;
+  uint r_loc = gl_WorkGroupID.x * 4u + w;
+  bool valid = (r_loc < pc.N);
+  uint r_dst = pc.dst_row_off + r_loc;
+
+  if (pc.op == 0u) {
+    // Q8_0 (34 B/32) -> Q8_SPLIT (K bytes i8 + K/32 f16 scales)
+    if (!valid) return;
+    uint nb = pc.K >> 5u;
+    uint64_t srow = pc.src_ptr  + uint64_t(r_loc) * uint64_t(nb) * 34ul;
+    uint64_t drow = pc.dst0_ptr + uint64_t(r_dst) * (uint64_t(pc.K) + uint64_t(nb) * 2ul);
+    uint bo = l >> 3u; // 0..3
+    uint k8 = l & 7u;  // 0..7 (4 bytes each = 32 bytes/block)
+    for (uint b = bo; b < nb; b += 4u) {
+      uint64_t B = srow + uint64_t(b) * 34ul;
+      U32WBuf(drow + uint64_t(b) * 32ul + uint64_t(k8) * 4ul).d[0] = ld_u32_al2(B + uint64_t(2u + 4u * k8));
+      if (k8 == 0u) {
+        U16WBuf(drow + uint64_t(pc.K) + uint64_t(b) * 2ul).d[0] = U16Buf(B).d[0];
+      }
+    }
+    return;
+  }
+
+  if (pc.op == 1u) {
+    // IQ4_XS (136 B/256) -> IQ4_XS_SPLIT (nsb*128 bytes qs + nsb*8 bytes hdr)
+    if (!valid) return;
+    uint nsb = pc.K >> 8u;
+    uint64_t srow = pc.src_ptr  + uint64_t(r_loc) * uint64_t(nsb) * 136ul;
+    uint64_t drow = pc.dst0_ptr + uint64_t(r_dst) * uint64_t(nsb) * 136ul;
+    uint sbo = l >> 3u; // 0..3
+    uint ib  = l & 7u;  // 0..7 (16 bytes per subblock!)
+    for (uint sb = sbo; sb < nsb; sb += 4u) {
+      uint64_t B = srow + uint64_t(sb) * 136ul;
+      uint64_t sq = B + uint64_t(8u + 16u * ib);
+      uvec4 qv = uvec4(ld_u32_al4(sq), ld_u32_al4(sq + 4ul), ld_u32_al4(sq + 8ul), ld_u32_al4(sq + 12ul));
+      Uvec4WBuf(drow + uint64_t(sb) * 128ul + uint64_t(ib) * 16ul).d[0] = qv;
+      if (ib == 0u) {
+        Uvec2WBuf(drow + uint64_t(nsb) * 128ul + uint64_t(sb) * 8ul).d[0] = uvec2(ld_u32_al4(B), ld_u32_al4(B + 4ul));
+      }
+    }
+    return;
+  }
+
+  if (pc.op == 2u) {
+    // Q6_K (K=2048, 1680 B/row) -> Exact 3+3 Bit-Plane Q6_K_BP3 (912B Plane H + 768B Plane L + 4B e_row)
+    // Barrier-uniform across all 4 warps even on tail workgroups!
+    float e2 = 0.0;
+    if (valid) {
+      uint64_t srow = pc.src_ptr  + uint64_t(r_loc) * 1680ul;
+      uint64_t rh   = pc.dst0_ptr + uint64_t(r_dst) * 912ul;
+      uint64_t rl   = pc.dst1_ptr + uint64_t(r_dst) * 768ul;
+      uint sc_pack = 0u;
+      for (uint bi = 0u; bi < 2u; bi++) {
+        uint b = 2u * l + bi;
+        uint sb = b >> 3u;
+        uint b_in = b & 7u;
+        uint n = b_in >> 2u;
+        uint qg = b_in & 3u;
+        uint64_t B = srow + uint64_t(sb) * 210ul;
+        uint64_t qln = B + uint64_t(64u * n + ((qg & 1u) != 0u ? 32u : 0u));
+        uint64_t qhn = B + uint64_t(128u + 32u * n);
+        uint ql_sh = (qg >= 2u) ? 4u : 0u;
+        uint qh_sh = qg * 2u;
+        uint dh = ld_u16_al2(B + 208ul);
+        float d = q4_f16(dh);
+        int sc0 = ld_i8(B + uint64_t(192u + 2u * b_in + 0u));
+        int sc1 = ld_i8(B + uint64_t(192u + 2u * b_in + 1u));
+        sc_pack |= ((uint(sc0) & 0xffu) << (16u * bi)) | ((uint(sc1) & 0xffu) << (16u * bi + 8u));
+        float ds0 = d * float(sc0), ds1 = d * float(sc1);
+        uint ha = 0u, hb = 0u, hc = 0u, la = 0u, lb = 0u, lc = 0u;
+        for (uint j = 0u; j < 4u; j++) {
+          uint ha_b = 0u, hb_b = 0u, hc_b = 0u, la_b = 0u, lb_b = 0u, lc_b = 0u;
+          for (uint k = 0u; k < 8u; k++) {
+            uint idx = 4u * k + j;
+            uint u = ((ld_u8(qln + uint64_t(idx)) >> ql_sh) & 15u)
+                   | (((ld_u8(qhn + uint64_t(idx)) >> qh_sh) & 3u) << 4u);
+            uint uh = u >> 3u, ul = u & 7u;
+            if (k < 4u) {
+              ha_b |= (uh & 3u) << (2u * k);
+              la_b |= (ul & 3u) << (2u * k);
+            } else {
+              hb_b |= (uh & 3u) << (2u * (k - 4u));
+              lb_b |= (ul & 3u) << (2u * (k - 4u));
+            }
+            hc_b |= ((uh >> 2u) & 1u) << k;
+            lc_b |= ((ul >> 2u) & 1u) << k;
+            float ef = (float(ul) - 3.5) * ((k < 4u) ? ds0 : ds1);
+            e2 = fma(ef, ef, e2);
+          }
+          ha |= ha_b << (8u * j); hb |= hb_b << (8u * j); hc |= hc_b << (8u * j);
+          la |= la_b << (8u * j); lb |= lb_b << (8u * j); lc |= lc_b << (8u * j);
+        }
+        U32WBuf(rh +   0ul).d[b] = ha; U32WBuf(rh + 256ul).d[b] = hb; U32WBuf(rh + 512ul).d[b] = hc;
+        U32WBuf(rl +   0ul).d[b] = la; U32WBuf(rl + 256ul).d[b] = lb; U32WBuf(rl + 512ul).d[b] = lc;
+      }
+      U32WBuf(rh + 768ul).d[l] = sc_pack;
+      if (l < 8u) {
+        uint64_t B = srow + uint64_t(l) * 210ul;
+        U16WBuf(rh + 896ul).d[l] = uint16_t(ld_u16_al2(B + 208ul));
+      }
+    }
+    float tot = reduce32_l0(e2, w, l);
+    if (valid && l == 0u) F32WBuf(pc.dst2_ptr).d[r_dst] = sqrt(tot);
+    return;
+  }
+
+  if (pc.op == 3u) {
+    // Q6_K (210 B/SB) -> 16B-aligned Q6_K_SPLIT (224 B/SB: ql[128]+qh[64]+sc[16]+d[2]+pad[14])
+    if (!valid) return;
+    uint nsb = pc.K >> 8u;
+    uint64_t srow = pc.src_ptr  + uint64_t(r_loc) * uint64_t(nsb) * 210ul;
+    uint64_t drow = pc.dst0_ptr + uint64_t(r_dst) * uint64_t(nsb) * 224ul;
+    for (uint sb = 0u; sb < nsb; sb++) {
+      uint64_t S = srow + uint64_t(sb) * 210ul;
+      uint64_t D = drow + uint64_t(sb) * 224ul;
+      // 32 lanes copy 128 B ql (4 B/lane), 64 B qh (lanes 0..15), 16 B sc (lanes 0..3), 2 B d (lane 0)
+      U32WBuf(D + uint64_t(l) * 4ul).d[0] = ld_u32_al2(S + uint64_t(l) * 4ul);
+      if (l < 16u) U32WBuf(D + 128ul + uint64_t(l) * 4ul).d[0] = ld_u32_al2(S + 128ul + uint64_t(l) * 4ul);
+      if (l < 4u)  U32WBuf(D + 192ul + uint64_t(l) * 4ul).d[0] = ld_u32_al2(S + 192ul + uint64_t(l) * 4ul);
+      if (l == 0u) U16WBuf(D + 208ul).d[0] = U16Buf(S + 208ul).d[0];
+    }
+    return;
+  }
+}

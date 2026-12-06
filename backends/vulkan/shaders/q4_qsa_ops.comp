@@ -1,11 +1,11 @@
-// backends/vulkan/shaders/q4_qsa_ops.comp — Sparse Query-Selective Attention (QSA) + Indexer + FlashAttention
-// Local: (256, 1, 1), subgroup-size-agnostic! Push constants = 120 bytes (<= 128B Vulkan spec guaranteed).
-//   op=0: qsa_qkg_norm_rope_kv (grid: (n_head + n_kv, M, 1))
-//   op=1: idx_store_raw        (grid: (M, 1, 1))
-//   op=2: idx_pool_blocks      (grid: (n_blocks, 1, 1))
-//   op=3: idx_q_norm_rope      (grid: (n_idx_heads, M, 1))
-//   op=4: idx_score_topk       (grid: (M, 1, 1))
-//   op=5: qsa_flash_attn       (grid: (n_head, M, 1))
+// backends/vulkan/shaders/q4_qsa_ops.comp — Sparse Query-Selective Attention (QSA) + Indexer + FlashAttn + GPU d_pos + Inline Q8_1
+// Local: (256, 1, 1) (8 logical 32-lane warps), subgroup-size-agnostic! Push constants = 124 bytes (<= 128B Vulkan spec guaranteed).
+//   op=0: qsa_qkg_norm_rope_kv (grid: (n_head + n_kv, M, 1), p9=optional d_pos_ptr)
+//   op=1: idx_store_raw        (grid: (M, 1, 1), p9=optional d_pos_ptr)
+//   op=2: idx_pool_blocks      (grid: (n_blocks, 1, 1) or (1,1,1) when p9!=0)
+//   op=3: idx_q_norm_rope      (grid: (n_idx_heads, M, 1), p9=optional d_pos_ptr)
+//   op=4: idx_score_topk       (grid: (M, 1, 1), p9=optional d_pos_ptr)
+//   op=5: qsa_flash_attn       (grid: (n_head, M, 1), p6=optional xq_out, p9=optional d_pos_ptr)
 layout(local_size_x = 256) in;
 
 layout(push_constant) uniform PC {
@@ -18,6 +18,7 @@ layout(push_constant) uniform PC {
   uint64_t p6;
   uint64_t p7;
   uint64_t p8;
+  uint64_t p9; // optional d_pos_ptr (when != 0, reads dynamic pos0 from GPU memory for static VkCommandBuffer replay!)
   uint op;
   uint a0;
   uint a1;
@@ -56,6 +57,9 @@ const float kQ4RopeInvFreq64Lo[32] = float[32](
 shared float sh[32];
 shared float sbuf[256];
 shared float sq_idx[1024];
+shared float s_fa_acc[8][256];
+shared float s_fa_m[8];
+shared float s_fa_l[8];
 shared uint  s_hist[256];
 shared uint  s_prefix;
 shared uint  s_rem;
@@ -75,6 +79,41 @@ float bsum256(float v) {
   float r = sh[0];
   barrier();
   return r;
+}
+
+void store_q8_1_w32(uint64_t xq_ptr, uint64_t blk_idx, float val, uint w, uint l) {
+  Q8_1WBuf dst = Q8_1WBuf(xq_ptr + blk_idx * 40ul);
+  if (gl_SubgroupSize == 32u) {
+    float amax = subgroupMax(abs(val));
+    float d = amax * (1.0 / 127.0);
+    int q = (amax > 0.0) ? clamp(int(roundEven(val / d)), -127, 127) : 0;
+    int sq = subgroupAdd(q);
+    int q1 = subgroupShuffleXor(q, 1u);
+    int q2 = subgroupShuffleXor(q, 2u);
+    int q3 = subgroupShuffleXor(q, 3u);
+    if ((l & 3u) == 0u) dst.qs[l >> 2u] = pack_i8x4(q, q1, q2, q3);
+    if (l == 0u) { dst.d = d; dst.s = d * float(sq); }
+  } else {
+    sbuf[w * 32u + l] = val;
+    barrier();
+    if (l == 0u) {
+      float amax = 0.0;
+      for (uint i = 0u; i < 32u; i++) amax = max(amax, abs(sbuf[w * 32u + i]));
+      float d = amax * (1.0 / 127.0);
+      int sq = 0;
+      for (uint i = 0u; i < 8u; i++) {
+        int q0 = (amax > 0.0) ? clamp(int(roundEven(sbuf[w * 32u + 4u * i + 0u] / d)), -127, 127) : 0;
+        int q1 = (amax > 0.0) ? clamp(int(roundEven(sbuf[w * 32u + 4u * i + 1u] / d)), -127, 127) : 0;
+        int q2 = (amax > 0.0) ? clamp(int(roundEven(sbuf[w * 32u + 4u * i + 2u] / d)), -127, 127) : 0;
+        int q3 = (amax > 0.0) ? clamp(int(roundEven(sbuf[w * 32u + 4u * i + 3u] / d)), -127, 127) : 0;
+        dst.qs[i] = pack_i8x4(q0, q1, q2, q3);
+        sq += q0 + q1 + q2 + q3;
+      }
+      dst.d = d;
+      dst.s = d * float(sq);
+    }
+    barrier();
+  }
 }
 
 void q4_rope_neox_pair(float x0, float x1, uint p, uint rope_dim, uint pos, float rope_theta, out float o0, out float o1) {
@@ -110,11 +149,12 @@ void main() {
 
   if (pc.op == 0u) {
     // qsa_qkg_norm_rope_kv:
-    //   p0=q_full, p1=k_raw, p2=v_raw, p3=q_norm_w, p4=k_norm_w, p5=q_out, p6=gate_out, p7=kv_k, p8=kv_v
+    //   p0=q_full, p1=k_raw, p2=v_raw, p3=q_norm_w, p4=k_norm_w, p5=q_out, p6=gate_out, p7=kv_k, p8=kv_v, p9=d_pos(opt)
     //   a0=kv_ty, a1=pos0, a2=M, a3=n_head, a4=n_kv, a5=head_dim, a6=rope_dim, f0=rope_theta, f1=eps
     uint blk = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
     if (m >= pc.a2) return;
-    uint pos = pc.a1 + m, rh = pc.a6 >> 1u;
+    uint pos0 = U32Buf(pc.p9).d[0];
+    uint pos = pos0 + m, rh = pc.a6 >> 1u;
 
     if (blk < pc.a3) {
       uint h = blk;
@@ -170,22 +210,31 @@ void main() {
   }
 
   if (pc.op == 1u) {
-    // idx_store_raw: p0=k_raw, p1=idx_raw_cache, a0=pos0, a1=M, a2=idx_dim
+    // idx_store_raw: p0=k_raw, p1=idx_raw_cache, p9=d_pos(opt), a0=pos0, a1=M, a2=idx_dim
     uint m = gl_WorkGroupID.x;
     if (m >= pc.a1) return;
+    uint pos0 = U32Buf(pc.p9).d[0];
     for (uint d = tid; d < pc.a2; d += 256u) {
-      st_f32_64(pc.p1, uint64_t(pc.a0 + m) * uint64_t(pc.a2) + uint64_t(d),
+      st_f32_64(pc.p1, uint64_t(pos0 + m) * uint64_t(pc.a2) + uint64_t(d),
         ld_f32_64(pc.p0, uint64_t(m) * uint64_t(pc.a2) + uint64_t(d)));
     }
     return;
   }
 
   if (pc.op == 2u) {
-    // idx_pool_blocks: p0=idx_raw_cache, p1=idx_pool_cache, p2=k_norm_w
+    // idx_pool_blocks: p0=idx_raw_cache, p1=idx_pool_cache, p2=k_norm_w, p9=d_pos(opt, M=1 graph replay!)
     //                  a0=b_start, a1=n_blocks, a2=idx_dim, a3=rope_dim, a4=kpool, f0=rope_theta, f1=eps
-    uint bi = gl_WorkGroupID.x;
-    if (bi >= pc.a1) return;
-    uint b = pc.a0 + bi, p0_pos = b * pc.a4, rh = pc.a3 >> 1u;
+    uint b;
+    if (pc.a5 != 0u) {
+      uint pos = U32Buf(pc.p9).d[0];
+      if (((pos + 1u) % pc.a4) != 0u) return; // workgroup-uniform!
+      b = pos / pc.a4;
+    } else {
+      uint bi = gl_WorkGroupID.x;
+      if (bi >= pc.a1) return;
+      b = pc.a0 + bi;
+    }
+    uint p0_pos = b * pc.a4, rh = pc.a3 >> 1u;
     float inv_kp = 1.0 / float(pc.a4), ss = 0.0;
     if (tid < pc.a2) {
       float acc = 0.0;
@@ -207,10 +256,11 @@ void main() {
   }
 
   if (pc.op == 3u) {
-    // idx_q_norm_rope: p0=idx_q, p1=q_norm_w, a0=pos0, a1=M, a2=n_idx_heads, a3=idx_dim, a4=rope_dim, f0=rope_theta, f1=eps
+    // idx_q_norm_rope: p0=idx_q, p1=q_norm_w, p9=d_pos(opt), a0=pos0, a1=M, a2=n_idx_heads, a3=idx_dim, a4=rope_dim, f0=rope_theta, f1=eps
     uint h = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
     if (h >= pc.a2 || m >= pc.a1) return;
-    uint pos = pc.a0 + m, rh = pc.a4 >> 1u;
+    uint pos0 = U32Buf(pc.p9).d[0];
+    uint pos = pos0 + m, rh = pc.a4 >> 1u;
     uint64_t row = pc.p0 + (uint64_t(m) * uint64_t(pc.a2) + uint64_t(h)) * uint64_t(pc.a3) * 4ul;
     float ss = 0.0;
     if (tid < pc.a3) { float v = F32WBuf(row).d[tid]; sbuf[tid] = v; ss = v * v; }
@@ -228,11 +278,12 @@ void main() {
   }
 
   if (pc.op == 4u) {
-    // idx_score_topk: p0=idx_q, p1=idx_pool_cache, p2=scores_scratch, p3=top_blocks
+    // idx_score_topk: p0=idx_q, p1=idx_pool_cache, p2=scores_scratch, p3=top_blocks, p9=d_pos(opt)
     //                 a0=pos0, a1=M, a2=n_idx_heads, a3=idx_dim, a4=kpool, a5=top_k_blocks, a6=max_blocks_stride
     uint m = gl_WorkGroupID.x;
     if (m >= pc.a1) return;
-    uint pos = pc.a0 + m;
+    uint pos0 = U32Buf(pc.p9).d[0];
+    uint pos = pos0 + m;
     uint n_blocks = (pos + 1u) / pc.a4;
     uint64_t out_tb = pc.p3 + uint64_t(m) * uint64_t(pc.a5) * 4ul;
     if (n_blocks <= pc.a5) {
@@ -301,12 +352,13 @@ void main() {
   }
 
   if (pc.op == 5u) {
-    // qsa_flash_attn: p0=q, p1=gate, p2=kv_k, p3=kv_v, p4=top_blocks(0=dense), p5=out
+    // qsa_flash_attn: p0=q, p1=gate, p2=kv_k, p3=kv_v, p4=top_blocks(0=dense), p5=out, p6=xq_out(opt), p9=d_pos(opt)
     //                 a0=kv_ty, a1=top_k_blocks, a2=kpool, a3=pos0, a4=M, a5=n_head, a6=n_kv, a7=head_dim, f0=kq_scale
     uint h = gl_WorkGroupID.x, m = gl_WorkGroupID.y;
     if (h >= pc.a5 || m >= pc.a4) return;
     uint kh = h / (pc.a5 / pc.a6);
-    uint pos = pc.a3 + m;
+    uint pos0 = U32Buf(pc.p9).d[0];
+    uint pos = pos0 + m;
     uint n_blocks = (pc.a2 > 0u) ? ((pos + 1u) / pc.a2) : 0u;
     bool dense = (pc.p4 == 0ul || pc.a2 == 0u || n_blocks <= pc.a1);
     uint tail_start = n_blocks * pc.a2;
@@ -315,32 +367,103 @@ void main() {
     uint64_t q_base = (uint64_t(m) * uint64_t(pc.a5) + uint64_t(h)) * uint64_t(pc.a7);
     uint64_t tb = dense ? 0ul : (pc.p4 + uint64_t(m) * uint64_t(pc.a1) * 4ul);
 
-    float qv = (tid < pc.a7) ? (ld_f32_64(pc.p0, q_base + uint64_t(tid)) * pc.f0) : 0.0;
-    float mx = -3.4e38, lsum = 0.0, acc = 0.0;
-    for (uint step = 0u; step < n_steps; step++) {
-      uint kpos;
-      if (dense) {
-        kpos = step;
-      } else if (step < pc.a1 * pc.a2) {
-        int b = I32Buf(tb).d[step / pc.a2];
-        if (b < 0) continue;
-        kpos = uint(b) * pc.a2 + (step % pc.a2);
-      } else {
-        kpos = tail_start + (step - pc.a1 * pc.a2);
+    float ov = 0.0;
+    if (gl_SubgroupSize == 32u && pc.a7 == 256u) {
+      // Zero-Barrier 8-Warp Split-K FlashAttention (16B Uvec4Buf F16 KV loads, 0 WG barriers inside loop!)
+      uint w = tid >> 5u;
+      uint l = tid & 31u;
+      uint d0 = l * 8u;
+      uint64_t qp = pc.p0 + (q_base + uint64_t(d0)) * 4ul;
+      vec4 q0 = Vec4Buf(qp).d[0] * pc.f0;
+      vec4 q1 = Vec4Buf(qp + 16ul).d[0] * pc.f0;
+      float mx = -3.4e38, lsum = 0.0;
+      vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+      for (uint step = w; step < n_steps; step += 8u) {
+        uint kpos;
+        if (dense) {
+          kpos = step;
+        } else if (step < pc.a1 * pc.a2) {
+          int b = I32Buf(tb).d[step / pc.a2];
+          if (b < 0) continue;
+          kpos = uint(b) * pc.a2 + (step % pc.a2);
+        } else {
+          kpos = tail_start + (step - pc.a1 * pc.a2);
+        }
+        uint64_t slot_head = uint64_t(kpos) * uint64_t(pc.a6) + uint64_t(kh);
+        vec4 k0, k1, v0, v1;
+        if (pc.a0 == Q4_TY_F16) {
+          uint64_t off_b = (slot_head * 256ul + uint64_t(d0)) * 2ul;
+          uvec4 hk = Uvec4Buf(pc.p2 + off_b).d[0];
+          uvec4 hv = Uvec4Buf(pc.p3 + off_b).d[0];
+          k0 = vec4(unpackHalf2x16(hk.x), unpackHalf2x16(hk.y));
+          k1 = vec4(unpackHalf2x16(hk.z), unpackHalf2x16(hk.w));
+          v0 = vec4(unpackHalf2x16(hv.x), unpackHalf2x16(hv.y));
+          v1 = vec4(unpackHalf2x16(hv.z), unpackHalf2x16(hv.w));
+        } else {
+          uint64_t off_b = (slot_head * 256ul + uint64_t(d0)) * 4ul;
+          k0 = Vec4Buf(pc.p2 + off_b).d[0]; k1 = Vec4Buf(pc.p2 + off_b + 16ul).d[0];
+          v0 = Vec4Buf(pc.p3 + off_b).d[0]; v1 = Vec4Buf(pc.p3 + off_b + 16ul).d[0];
+        }
+        float dp = subgroupAdd(dot(q0, k0) + dot(q1, k1));
+        float nm = max(mx, dp);
+        float al = exp(mx - nm), pv = exp(dp - nm);
+        acc0 = fma(acc0, vec4(al), pv * v0);
+        acc1 = fma(acc1, vec4(al), pv * v1);
+        lsum = fma(lsum, al, pv);
+        mx = nm;
       }
-      uint64_t slot_head = uint64_t(kpos) * uint64_t(pc.a6) + uint64_t(kh);
-      float kv = (tid < pc.a7) ? kv_load1(pc.p2, pc.a0, slot_head, pc.a7, tid) : 0.0;
-      float vv = (tid < pc.a7) ? kv_load1(pc.p3, pc.a0, slot_head, pc.a7, tid) : 0.0;
-      float dp = bsum256(qv * kv);
-      float nm = max(mx, dp);
-      float al = exp(mx - nm), pv = exp(dp - nm);
-      acc = fma(acc, al, pv * vv);
-      lsum = fma(lsum, al, pv);
-      mx = nm;
+      if (l == 0u) { s_fa_m[w] = mx; s_fa_l[w] = lsum; }
+      s_fa_acc[w][d0 + 0u] = acc0.x; s_fa_acc[w][d0 + 1u] = acc0.y;
+      s_fa_acc[w][d0 + 2u] = acc0.z; s_fa_acc[w][d0 + 3u] = acc0.w;
+      s_fa_acc[w][d0 + 4u] = acc1.x; s_fa_acc[w][d0 + 5u] = acc1.y;
+      s_fa_acc[w][d0 + 6u] = acc1.z; s_fa_acc[w][d0 + 7u] = acc1.w;
+      barrier();
+
+      float gmx = s_fa_m[0];
+      for (uint k = 1u; k < 8u; k++) gmx = max(gmx, s_fa_m[k]);
+      float gl = 0.0, gacc = 0.0;
+      for (uint k = 0u; k < 8u; k++) {
+        float sc = (s_fa_l[k] > 0.0) ? exp(s_fa_m[k] - gmx) : 0.0;
+        gl = fma(s_fa_l[k], sc, gl);
+        gacc = fma(s_fa_acc[k][tid], sc, gacc);
+      }
+      float inv_l = (gl > 0.0) ? (1.0 / gl) : 0.0;
+      ov = (gacc * inv_l) * q4_sigmoid(ld_f32_64(pc.p1, q_base + uint64_t(tid)));
+      st_f32_64(pc.p5, q_base + uint64_t(tid), ov);
+    } else {
+      float qv = (tid < pc.a7) ? (ld_f32_64(pc.p0, q_base + uint64_t(tid)) * pc.f0) : 0.0;
+      float mx = -3.4e38, lsum = 0.0, acc = 0.0;
+      for (uint step = 0u; step < n_steps; step++) {
+        uint kpos;
+        if (dense) {
+          kpos = step;
+        } else if (step < pc.a1 * pc.a2) {
+          int b = I32Buf(tb).d[step / pc.a2];
+          if (b < 0) continue;
+          kpos = uint(b) * pc.a2 + (step % pc.a2);
+        } else {
+          kpos = tail_start + (step - pc.a1 * pc.a2);
+        }
+        uint64_t slot_head = uint64_t(kpos) * uint64_t(pc.a6) + uint64_t(kh);
+        float kv = (tid < pc.a7) ? kv_load1(pc.p2, pc.a0, slot_head, pc.a7, tid) : 0.0;
+        float vv = (tid < pc.a7) ? kv_load1(pc.p3, pc.a0, slot_head, pc.a7, tid) : 0.0;
+        float dp = bsum256(qv * kv);
+        float nm = max(mx, dp);
+        float al = exp(mx - nm), pv = exp(dp - nm);
+        acc = fma(acc, al, pv * vv);
+        lsum = fma(lsum, al, pv);
+        mx = nm;
+      }
+      if (tid < pc.a7) {
+        float inv_l = (lsum > 0.0) ? (1.0 / lsum) : 0.0;
+        ov = (acc * inv_l) * q4_sigmoid(ld_f32_64(pc.p1, q_base + uint64_t(tid)));
+        st_f32_64(pc.p5, q_base + uint64_t(tid), ov);
+      }
     }
-    if (tid < pc.a7) {
-      float inv_l = (lsum > 0.0) ? (1.0 / lsum) : 0.0;
-      st_f32_64(pc.p5, q_base + uint64_t(tid), (acc * inv_l) * q4_sigmoid(ld_f32_64(pc.p1, q_base + uint64_t(tid))));
+    if (pc.p6 != 0ul && pc.a7 == 256u) {
+      uint w = tid >> 5u, l = tid & 31u;
+      uint64_t blk_idx = (uint64_t(m) * uint64_t(pc.a5) + uint64_t(h)) * 8ul + uint64_t(w);
+      store_q8_1_w32(pc.p6, blk_idx, ov, w, l);
     }
     return;
   }

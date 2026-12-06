@@ -12,31 +12,46 @@ import compile_spv
 SHADERS_DIR = os.path.join(HERE, "shaders")
 OUT_PATH = os.path.join(HERE, "generated", "llb_qwen4_vk_spv.h")
 
+# (name, filename, defines, standalone)
 SPECS = [
-    ("quant_q8_1",     "q4_quant_q8_1.comp",    {}),
-    ("lin_q8_gen",     "q4_linear_q8.comp",     {"FMT": "0"}),
-    ("lin_q8_q8_0",    "q4_linear_q8.comp",     {"FMT": "8"}),
-    ("lin_q8_q4_k",    "q4_linear_q8.comp",     {"FMT": "12"}),
-    ("lin_q8_q5_k",    "q4_linear_q8.comp",     {"FMT": "13"}),
-    ("lin_q8_q6_k",    "q4_linear_q8.comp",     {"FMT": "14"}),
-    ("lin_q8_iq4_nl",  "q4_linear_q8.comp",     {"FMT": "20"}),
-    ("lin_q8_iq2_s",   "q4_linear_q8.comp",     {"FMT": "22"}),
-    ("lin_q8_iq4_xs",  "q4_linear_q8.comp",     {"FMT": "23"}),
-    ("lin_f32",        "q4_linear_f32.comp",    {}),
-    ("moe_gu_gen",     "q4_moe_gu_silu.comp",   {"FMT": "0"}),
-    ("moe_gu_iq4_xs",  "q4_moe_gu_silu.comp",   {"FMT": "23"}),
-    ("moe_gu_q4_k",    "q4_moe_gu_silu.comp",   {"FMT": "12"}),
-    ("moe_gu_iq2_s",   "q4_moe_gu_silu.comp",   {"FMT": "22"}),
-    ("moe_dn_gen",     "q4_moe_dn_reduce.comp", {"FMT": "0"}),
-    ("moe_dn_iq4_xs",  "q4_moe_dn_reduce.comp", {"FMT": "23"}),
-    ("moe_dn_q4_k",    "q4_moe_dn_reduce.comp", {"FMT": "12"}),
-    ("moe_dn_q5_k",    "q4_moe_dn_reduce.comp", {"FMT": "13"}),
-    ("moe_dn_q6_k",    "q4_moe_dn_reduce.comp", {"FMT": "14"}),
-    ("moe_dn_iq2_s",   "q4_moe_dn_reduce.comp", {"FMT": "22"}),
-    ("hc_ops",         "q4_hc_ops.comp",        {}),
-    ("gdn_ops",        "q4_gdn_ops.comp",       {}),
-    ("qsa_ops",        "q4_qsa_ops.comp",       {}),
-    ("router_argmax",  "q4_router_argmax.comp", {}),
+    ("quant_q8_1",        "q4_quant_q8_1.comp",     {},               False),
+    ("repack",            "q4_repack.comp",         {},               False),
+    ("lm_bp3",            "q4_lm_bp3.comp",         {},               False),
+    ("lin_q8_gen",        "q4_linear_q8.comp",      {"FMT": "0"},     False),
+    ("lin_q8_q8_0",       "q4_linear_q8.comp",      {"FMT": "8"},     False),
+    ("lin_q8_q8_split",   "q4_linear_q8.comp",      {"FMT": "108"},   False),
+    ("lin_q8_q4_k",       "q4_linear_q8.comp",      {"FMT": "12"},    False),
+    ("lin_q8_q5_k",       "q4_linear_q8.comp",      {"FMT": "13"},    False),
+    ("lin_q8_q6_k",       "q4_linear_q8.comp",      {"FMT": "14"},    False),
+    ("lin_q8_q6_k_sp",    "q4_linear_q8.comp",      {"FMT": "110"},   False),
+    ("lin_q8_iq4_nl",     "q4_linear_q8.comp",      {"FMT": "20"},    False),
+    ("lin_q8_iq2_s",      "q4_linear_q8.comp",      {"FMT": "22"},    False),
+    ("lin_q8_iq4_xs",     "q4_linear_q8.comp",      {"FMT": "23"},    False),
+    ("lin_q8_iq4_xs_sp",  "q4_linear_q8.comp",      {"FMT": "109"},   False),
+    ("lin_f32",           "q4_linear_f32.comp",     {},               False),
+    ("moe_gu_gen",        "q4_moe_gu_silu.comp",    {"FMT": "0"},     False),
+    ("moe_gu_iq4_xs",     "q4_moe_gu_silu.comp",    {"FMT": "23"},    False),
+    ("moe_gu_iq4_xs_sp",  "q4_moe_gu_silu.comp",    {"FMT": "109"},   False),
+    ("moe_gu_q4_k",       "q4_moe_gu_silu.comp",    {"FMT": "12"},    False),
+    ("moe_gu_iq2_s",      "q4_moe_gu_silu.comp",    {"FMT": "22"},    False),
+    ("moe_dn_gen",        "q4_moe_dn_reduce.comp",  {"FMT": "0"},     False),
+    ("moe_dn_iq4_xs",     "q4_moe_dn_reduce.comp",  {"FMT": "23"},    False),
+    ("moe_dn_iq4_xs_sp",  "q4_moe_dn_reduce.comp",  {"FMT": "109"},   False),
+    ("moe_dn_q4_k",       "q4_moe_dn_reduce.comp",  {"FMT": "12"},    False),
+    ("moe_dn_q5_k",       "q4_moe_dn_reduce.comp",  {"FMT": "13"},    False),
+    ("moe_dn_q6_k",       "q4_moe_dn_reduce.comp",  {"FMT": "14"},    False),
+    ("moe_dn_iq2_s",      "q4_moe_dn_reduce.comp",  {"FMT": "22"},    False),
+    ("hc_ops",            "q4_hc_ops.comp",         {},               False),
+    ("gdn_ops",           "q4_gdn_ops.comp",        {},               False),
+    ("qsa_ops",           "q4_qsa_ops.comp",        {},               False),
+    ("router_argmax",     "q4_router_argmax.comp",  {},               False),
+    # Optional VK_KHR_cooperative_matrix FP16->FP32 16x16x16 prefill GEMMs (instantiated only if GPU supports it!)
+    ("cm_q8_split",       "q4_gemm_coopmat.comp",   {"FMT": "108"},   True),
+    ("cm_iq4_xs_sp",      "q4_gemm_coopmat.comp",   {"FMT": "109"},   True),
+    ("cm_q4_k",           "q4_gemm_coopmat.comp",   {"FMT": "12"},    True),
+    ("cm_q5_k",           "q4_gemm_coopmat.comp",   {"FMT": "13"},    True),
+    ("cm_q6_k",           "q4_gemm_coopmat.comp",   {"FMT": "14"},    True),
+    ("cm_q6_k_sp",        "q4_gemm_coopmat.comp",   {"FMT": "110"},   True),
 ]
 
 def main():
@@ -52,10 +67,10 @@ def main():
             "",
         ]
         total_bytes = 0
-        for name, fname, defs in SPECS:
+        for name, fname, defs, standalone in SPECS:
             with open(os.path.join(SHADERS_DIR, fname), "rb") as f:
                 body = f.read()
-            src = common + b"\n" + body
+            src = body if standalone else (common + b"\n" + body)
             words = compile_spv.compile_glsl(
                 lib, comp, src, fname,
                 compile_spv.SHADERC_ENV_VULKAN_1_3,
@@ -65,7 +80,7 @@ def main():
             out_parts.append(compile_spv.format_c_array(f"q4_vk_spv_{name}", words))
             out_parts.append("")
             total_bytes += len(words) * 4
-            print(f"  [q4-spv] q4_vk_spv_{name:16s}: {len(words) * 4:6d} bytes ({len(words)} words)")
+            print(f"  [q4-spv] q4_vk_spv_{name:18s}: {len(words) * 4:6d} bytes ({len(words)} words)")
         os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
         with open(OUT_PATH, "w") as f:
             f.write("\n".join(out_parts))
