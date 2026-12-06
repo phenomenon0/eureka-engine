@@ -358,6 +358,16 @@ impl EngineSupervisor {
         }
 
         if arch == "qwen4exp" || arch == "qwen4" {
+            // Default lossless Top-8 Native MTP K=4 in fast mode when speculative is enabled;
+            // explicit LLB_Q4_MTP_K in the caller's environment always overrides.
+            if std::env::var_os("LLB_Q4_MTP_K").is_none() {
+                let mtp_k = if self.cfg.default_tier == "exact" || !self.cfg.speculative {
+                    "0"
+                } else {
+                    "4"
+                };
+                cmd.env("LLB_Q4_MTP_K", mtp_k);
+            }
             cmd.arg("--qwen4")
                 .arg("--")
                 .arg("--qwen4")

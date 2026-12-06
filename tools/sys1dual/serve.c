@@ -2954,6 +2954,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--cowrie-lib")) setenv("COWRIE_LIB", argv[++i], 1);
         else if (!strcmp(a, "--mtp")) setenv("LLB_Q4_MTP", argv[++i], 1);
         else if (!strcmp(a, "--mtp-k")) setenv("LLB_Q4_MTP_K", argv[++i], 1);
+        else if (!strcmp(a, "--mtp-margin")) setenv("LLB_Q4_MTP_MARGIN", argv[++i], 1);
+        else if (!strcmp(a, "--moe-k")) setenv("LLB_Q4_MOE_K", argv[++i], 1);
         else if (!strcmp(a, "--ple")) setenv("LLB_Q4_PLE", argv[++i], 1);
 #ifdef LLB_HAS_SPEAK_ROUTE
         else if (!strcmp(a, "--speak-cmd")) speak_cmd = argv[++i];
@@ -3005,7 +3007,15 @@ int main(int argc, char **argv) {
     else unsetenv("LLB_BATCH");
     if (!getenv("LLB_GGUF")) fprintf(stderr, "serve: LLB_GGUF is unset (the engine will refuse)\n"), exit(2);
     if (!qwen4_mode && gg_is_qwen4exp(getenv("LLB_GGUF"))) qwen4_mode = 1;
-    if (qwen4_mode && exact_forced) setenv("LLB_EXACT", "1", 1);
+    if (qwen4_mode) {
+        if (exact_forced) {
+            setenv("LLB_EXACT", "1", 1);
+            setenv("LLB_Q4_MTP_K", "0", 0);
+        } else {
+            // Default lossless Top-8 Native MTP K=4 in fast mode (overrideable via --mtp-k 0 or LLB_Q4_MTP_K=0).
+            setenv("LLB_Q4_MTP_K", "4", 0);
+        }
+    }
 
     const char *mpe = getenv("LLB_METRICS_PORT");
     if (mpe && *mpe && n_slots > 1) {
