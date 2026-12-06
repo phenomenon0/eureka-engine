@@ -53,7 +53,7 @@ static int upload_f32_as_f16(const float *h_src, size_t n, __half **d_dst) {
   if (!h_tmp) return -1;
   for (size_t i = 0; i < n; i++) {
     __half_raw hr;
-    hr.x = euq_f32_to_f16(h_src[i]);
+    hr.x = euq_dit_f32_to_f16(h_src[i]);
     h_tmp[i] = __half(hr);
   }
   if (cudaMalloc(d_dst, n * sizeof(__half)) != cudaSuccess) { free(h_tmp); return -1; }
@@ -111,7 +111,7 @@ static void gen_dit_activations(
   for (int m = 0; m < M; m++) {
     float *xr = X + (size_t)m * K;
     for (int k = 0; k < K; k++) {
-      float v = euq_randn_f32(&rng);
+      float v = euq_dit_randn_f32(&rng);
       if (is_hot && is_hot[k]) {
         /* Massive diffusion adaLN channel spike (50x..200x) with coherent sign bias */
         v = (v * 0.4f + ((k & 1) ? 1.0f : -1.0f)) * outlier_scale;
@@ -148,8 +148,8 @@ static int run_verify_one_shape(int M, int N, int K) {
   float *h_Y_gpu = (float *)malloc((size_t)M * N * sizeof(float));
   if (!h_X || !h_W || !h_b || !h_act_max || !h_Y_cpu || !h_Y_gpu) return 1;
 
-  for (int i = 0; i < N * K; i++) h_W[i] = euq_randn_f32(&rng) * 0.05f;
-  for (int i = 0; i < N; i++) h_b[i] = euq_randn_f32(&rng) * 0.02f;
+  for (int i = 0; i < N * K; i++) h_W[i] = euq_dit_randn_f32(&rng) * 0.05f;
+  for (int i = 0; i < N; i++) h_b[i] = euq_dit_randn_f32(&rng) * 0.02f;
   gen_dit_activations(h_X, h_act_max, M, K, 80.0f, 6, rng ^ 0x55AAULL);
 
   __half *d_X = nullptr;
@@ -198,7 +198,7 @@ static int run_verify_one_shape(int M, int N, int K) {
     CUDA_OK(cudaMemcpy(h_Y_gpu, d_Y, (size_t)M * N * sizeof(float), cudaMemcpyDeviceToHost));
 
     EuqQualityMetrics qm;
-    euq_compute_quality_metrics(h_Y_cpu, h_Y_gpu, M * N, N, &qm);
+    euq_dit_compute_quality_metrics(h_Y_cpu, h_Y_gpu, M * N, N, &qm);
     printf("    %-24s GPU-vs-CPU: cos=%.6f sqnr=%.2f dB rel_l2=%.2e max_err=%.2e\n",
            cases[ci].name, qm.cosine, qm.sqnr_db, qm.rel_l2, qm.max_abs_err);
     euq_svd4_gpu_free_scratch(&gsc);
@@ -212,36 +212,41 @@ static int run_verify_one_shape(int M, int N, int K) {
     }
   }
 
-  /* Also verify FP16 HMMA & W8A8 IMMA baselines + im2col + Snake GPU kernels under sanitizer! */
-  __half *d_W_f16 = nullptr;
-  int8_t *d_W_i8 = nullptr, *d_X_i8 = nullptr;
-  float *d_w_sc = nullptr, *d_x_sc = nullptr;
-  if (upload_f32_as_f16(h_W, (size_t)N * K, &d_W_f16) != 0) return 1;
-  if (upload_w8_per_row(h_W, N, K, &d_W_i8, &d_w_sc) != 0) return 1;
-  CUDA_OK(cudaMalloc(&d_X_i8, (size_t)M * K));
-  CUDA_OK(cudaMalloc(&d_x_sc, (size_t)M * sizeof(float)));
+  /* Also verify FP16 HMMA & W8A8 IMMA baselines when K is 64-aligned + im2col + Snake GPU kernels! */
+  if ((K & 63) == 0) {
+    __half *d_W_f16 = nullptr;
+    int8_t *d_W_i8 = nullptr, *d_X_i8 = nullptr;
+    float *d_w_sc = nullptr, *d_x_sc = nullptr;
+    if (upload_f32_as_f16(h_W, (size_t)N * K, &d_W_f16) != 0) return 1;
+    if (upload_w8_per_row(h_W, N, K, &d_W_i8, &d_w_sc) != 0) return 1;
+    CUDA_OK(cudaMalloc(&d_X_i8, (size_t)M * K));
+    CUDA_OK(cudaMalloc(&d_x_sc, (size_t)M * sizeof(float)));
 
-  dim3 grd((N + 127) / 128, (M + 127) / 128);
-  k_euq_ref_gemm_f16_128<<<grd, 256>>>(d_X, d_W_f16, d_b, d_Y, M, N, K);
-  CUDA_OK(cudaDeviceSynchronize());
-  CUDA_OK(cudaMemcpy(h_Y_gpu, d_Y, (size_t)M * N * sizeof(float), cudaMemcpyDeviceToHost));
-  euq_ref_forward_fp16(h_X, h_W, h_b, M, N, K, h_Y_cpu);
-  EuqQualityMetrics qf16;
-  euq_compute_quality_metrics(h_Y_cpu, h_Y_gpu, M * N, N, &qf16);
-  printf("    %-24s GPU-vs-CPU: cos=%.6f sqnr=%.2f dB rel_l2=%.2e\n",
-         "FP16-HMMA-128", qf16.cosine, qf16.sqnr_db, qf16.rel_l2);
-  if (qf16.rel_l2 > 1e-4) { fprintf(stderr, "FAIL FP16 parity\n"); return 1; }
+    dim3 grd((N + 127) / 128, (M + 127) / 128);
+    k_euq_ref_gemm_f16_128<<<grd, 256>>>(d_X, d_W_f16, d_b, d_Y, M, N, K);
+    CUDA_OK(cudaDeviceSynchronize());
+    CUDA_OK(cudaMemcpy(h_Y_gpu, d_Y, (size_t)M * N * sizeof(float), cudaMemcpyDeviceToHost));
+    euq_dit_ref_forward_fp16(h_X, h_W, h_b, M, N, K, h_Y_cpu);
+    EuqQualityMetrics qf16;
+    euq_dit_compute_quality_metrics(h_Y_cpu, h_Y_gpu, M * N, N, &qf16);
+    printf("    %-24s GPU-vs-CPU: cos=%.6f sqnr=%.2f dB rel_l2=%.2e\n",
+           "FP16-HMMA-128", qf16.cosine, qf16.sqnr_db, qf16.rel_l2);
+    if (qf16.rel_l2 > 1e-4) { fprintf(stderr, "FAIL FP16 parity\n"); return 1; }
 
-  k_euq_act_quant_i8_row<<<M, 256>>>(d_X, nullptr, d_X_i8, d_x_sc, M, K, K, 0, 0);
-  k_euq_ref_gemm_w8a8_128<<<grd, 256>>>(d_X_i8, d_x_sc, d_W_i8, d_w_sc, d_b, d_Y, M, N, K);
-  CUDA_OK(cudaDeviceSynchronize());
-  CUDA_OK(cudaMemcpy(h_Y_gpu, d_Y, (size_t)M * N * sizeof(float), cudaMemcpyDeviceToHost));
-  euq_ref_forward_w8a8(h_X, h_W, h_b, M, N, K, h_Y_cpu);
-  EuqQualityMetrics qw8;
-  euq_compute_quality_metrics(h_Y_cpu, h_Y_gpu, M * N, N, &qw8);
-  printf("    %-24s GPU-vs-CPU: cos=%.6f sqnr=%.2f dB rel_l2=%.2e\n",
-         "W8A8-IMMA-128", qw8.cosine, qw8.sqnr_db, qw8.rel_l2);
-  if (qw8.rel_l2 > 5e-3) { fprintf(stderr, "FAIL W8A8 parity\n"); return 1; }
+    k_euq_act_quant_i8_row<<<M, 256>>>(d_X, nullptr, d_X_i8, d_x_sc, M, K, K, 0, 0);
+    k_euq_ref_gemm_w8a8_128<<<grd, 256>>>(d_X_i8, d_x_sc, d_W_i8, d_w_sc, d_b, d_Y, M, N, K);
+    CUDA_OK(cudaDeviceSynchronize());
+    CUDA_OK(cudaMemcpy(h_Y_gpu, d_Y, (size_t)M * N * sizeof(float), cudaMemcpyDeviceToHost));
+    euq_dit_ref_forward_w8a8(h_X, h_W, h_b, M, N, K, h_Y_cpu);
+    EuqQualityMetrics qw8;
+    euq_dit_compute_quality_metrics(h_Y_cpu, h_Y_gpu, M * N, N, &qw8);
+    printf("    %-24s GPU-vs-CPU: cos=%.6f sqnr=%.2f dB rel_l2=%.2e\n",
+           "W8A8-IMMA-128", qw8.cosine, qw8.sqnr_db, qw8.rel_l2);
+    if (qw8.rel_l2 > 5e-3) { fprintf(stderr, "FAIL W8A8 parity\n"); return 1; }
+
+    cudaFree(d_W_f16); cudaFree(d_W_i8); cudaFree(d_X_i8);
+    cudaFree(d_w_sc); cudaFree(d_x_sc);
+  }
 
   /* Verify GPU k_euq_vae3d_im2col_f16 + k_euq_snake_inplace */
   float *d_alpha = nullptr;
@@ -258,15 +263,29 @@ static int run_verify_one_shape(int M, int N, int K) {
   k_euq_vae3d_im2col_f16<<<((size_t)64 * 8 * 27 + 255) / 256, 256>>>(d_v3d, d_vcol, 4, 4, 4, 8, 3, 3, 3);
   CUDA_OK(cudaDeviceSynchronize());
 
+  /* Verify P1-3 GPU scratch bounds guards (K_pad & rank mismatch cleanly return -1) */
+  {
+    EuqSvd4GpuWeights bad_w; memset(&bad_w, 0, sizeof(bad_w));
+    EuqSvd4GpuScratch small_sc; memset(&small_sc, 0, sizeof(small_sc));
+    bad_w.K_pad = 256; bad_w.rank = 32;
+    small_sc.max_M = M; small_sc.K_pad = 128; small_sc.rank = 16;
+    if (euq_svd4_gpu_forward_w4a4(d_X, &bad_w, nullptr, &small_sc, d_Y, M, 0) != -1 ||
+        euq_stepmix_gpu_forward_w6a8(d_X, &bad_w, nullptr, &small_sc, d_Y, M, 0, 0) != -1) {
+      fprintf(stderr, "FAIL scratch bounds guard check\n");
+      return 1;
+    }
+  }
+
   cudaFree(d_v3d); cudaFree(d_vcol); cudaFree(d_alpha);
-  cudaFree(d_X); cudaFree(d_W_f16); cudaFree(d_W_i8); cudaFree(d_X_i8);
-  cudaFree(d_w_sc); cudaFree(d_x_sc); cudaFree(d_b); cudaFree(d_Y);
+  cudaFree(d_X); cudaFree(d_b); cudaFree(d_Y);
   free(h_X); free(h_W); free(h_b); free(h_act_max); free(h_Y_cpu); free(h_Y_gpu);
   return 0;
 }
 
 static int run_verify(void) {
   printf("=== SECTION 1: RTX 3090 GPU-vs-CPU Verification ===\n");
+  if (run_verify_one_shape(32, 48, 100) != 0) return 1;  /* non-mult-of-8 K repro */
+  if (run_verify_one_shape(48, 33, 27)  != 0) return 1;  /* odd N & odd K (3x3x3 conv) */
   if (run_verify_one_shape(144, 144, 256) != 0) return 1;
   if (run_verify_one_shape(256, 256, 512) != 0) return 1;
   printf("ALL GPU VERIFICATION GATES PASSED!\n");
@@ -304,9 +323,9 @@ static int run_bench_gemm(FILE *jf) {
   for (int si = 0; si < n_shapes; si++) {
     int M = shapes[si].M, N = shapes[si].N, K = shapes[si].K;
     double ops = 2.0 * (double)M * (double)N * (double)K;
-    int M_pad = euq_align_up_i(M, 16);
-    int N_pad = euq_align_up_i(N, 16);
-    int K_pad = euq_align_up_i(K, 128);
+    int M_pad = euq_dit_align_up_i(M, 16);
+    int N_pad = euq_dit_align_up_i(N, 16);
+    int K_pad = euq_dit_align_up_i(K, 128);
     int n_k_tiles = K_pad / 128;
 
     /* Allocate device buffers directly (zero-init / synthetic pattern for pure timing!) */
@@ -545,7 +564,7 @@ static int eval_single_dit_matrix_gpu(
   auto report_scheme = [&](const char *sname, double bpw, int last_s) {
     CUDA_OK(cudaMemcpy(h_Y_cand, d_Y32, (size_t)M * N * sizeof(float), cudaMemcpyDeviceToHost));
     EuqQualityMetrics qm;
-    euq_compute_quality_metrics(h_Y_ref, h_Y_cand, M * N, N, &qm);
+    euq_dit_compute_quality_metrics(h_Y_ref, h_Y_cand, M * N, N, &qm);
     printf("  %-24s bpw=%5.2f | PSNR=%6.2f dB | SSIM=%.5f | Cos=%.6f | SQNR=%6.2f dB | RelL2=%.4f\n",
            sname, bpw, qm.psnr_db, qm.ssim, qm.cosine, qm.sqnr_db, qm.rel_l2);
     if (jf) {
@@ -679,22 +698,22 @@ static int run_eval_dit(FILE *jf) {
 
   for (int i = 0; i < n_t; i++) {
     EuqSafetensors st;
-    if (euq_st_open(targets[i].path, &st) != 0) {
+    if (euq_dit_st_open(targets[i].path, &st) != 0) {
       fprintf(stderr, "WARN: cannot open %s, skipping\n", targets[i].path);
       continue;
     }
-    const EuqStTensorInfo *ti = euq_st_find(&st, targets[i].tensor);
+    const EuqStTensorInfo *ti = euq_dit_st_find(&st, targets[i].tensor);
     if (!ti || ti->ndim != 2) {
       fprintf(stderr, "WARN: missing 2D tensor %s\n", targets[i].tensor);
-      euq_st_close(&st);
+      euq_dit_st_close(&st);
       continue;
     }
     int N = (int)ti->shape[0], K = (int)ti->shape[1];
     float *h_W = (float *)malloc((size_t)N * K * sizeof(float));
-    if (!h_W || euq_st_read_f32(&st, ti, h_W, (size_t)N * K) != 0) {
-      free(h_W); euq_st_close(&st); return 1;
+    if (!h_W || euq_dit_st_read_f32(&st, ti, h_W, (size_t)N * K) != 0) {
+      free(h_W); euq_dit_st_close(&st); return 1;
     }
-    euq_st_close(&st);
+    euq_dit_st_close(&st);
 
     int rc = eval_single_dit_matrix_gpu(targets[i].tag, h_W, N, K, 512, targets[i].outlier_x, targets[i].n_hot, jf, (i + 1 == n_t));
     free(h_W);
@@ -766,17 +785,17 @@ static int run_eval_stepmix(FILE *jf) {
 
   EuqSafetensors st;
   const char *p_ltx = "/mnt/storage/creative-models/ltx-2.3-22b-distilled-fp8.safetensors";
-  if (euq_st_open(p_ltx, &st) != 0) { fprintf(stderr, "Cannot open LTX-2.3\n"); return 1; }
-  const EuqStTensorInfo *ti1 = euq_st_find(&st, "model.diffusion_model.transformer_blocks.0.attn1.to_q.weight");
-  const EuqStTensorInfo *ti2 = euq_st_find(&st, "model.diffusion_model.transformer_blocks.0.attn1.to_out.0.weight");
-  if (!ti1 || !ti2) { euq_st_close(&st); return 1; }
+  if (euq_dit_st_open(p_ltx, &st) != 0) { fprintf(stderr, "Cannot open LTX-2.3\n"); return 1; }
+  const EuqStTensorInfo *ti1 = euq_dit_st_find(&st, "model.diffusion_model.transformer_blocks.0.attn1.to_q.weight");
+  const EuqStTensorInfo *ti2 = euq_dit_st_find(&st, "model.diffusion_model.transformer_blocks.0.attn1.to_out.0.weight");
+  if (!ti1 || !ti2) { euq_dit_st_close(&st); return 1; }
 
   float *h_W1 = (float *)malloc((size_t)N * K * sizeof(float));
   float *h_W2 = (float *)malloc((size_t)N * K * sizeof(float));
-  if (!h_W1 || !h_W2) { free(h_W1); free(h_W2); euq_st_close(&st); return 1; }
-  euq_st_read_f32(&st, ti1, h_W1, (size_t)N * K);
-  euq_st_read_f32(&st, ti2, h_W2, (size_t)N * K);
-  euq_st_close(&st);
+  if (!h_W1 || !h_W2) { free(h_W1); free(h_W2); euq_dit_st_close(&st); return 1; }
+  euq_dit_st_read_f32(&st, ti1, h_W1, (size_t)N * K);
+  euq_dit_st_read_f32(&st, ti2, h_W2, (size_t)N * K);
+  euq_dit_st_close(&st);
 
   /* Build realistic channel outlier profile (16 channels at 120x) + initial latent x_0 */
   float *h_x0 = (float *)malloc((size_t)M * K * sizeof(float));
@@ -790,7 +809,7 @@ static int run_eval_stepmix(FILE *jf) {
     h_spike[k] = ((k % 256) == 13) ? 120.0f : 1.0f;
     h_act_max[k] = 3.5f * h_spike[k];
   }
-  for (size_t i = 0; i < (size_t)M * K; i++) h_x0[i] = euq_randn_f32(&rng) * 0.8f;
+  for (size_t i = 0; i < (size_t)M * K; i++) h_x0[i] = euq_dit_randn_f32(&rng) * 0.8f;
 
   /* Pack BOTH real layers into: (a) EUQ-StepMix-ROW (r=32, gs=0, +2b), (b) EUQ-StepMix-G128 (r=32, gs=128, +2b), (c) Naive W4A4 */
   EuqSvd4Config cfg_g128 = euq_svd4_default_config(32, 128, 1);
@@ -949,7 +968,7 @@ static int run_eval_stepmix(FILE *jf) {
     run_traj(pols[i].pid, h_final_cand, &ms); /* warm */
     run_traj(pols[i].pid, h_final_cand, &ms); /* timed */
     EuqQualityMetrics qm;
-    euq_compute_quality_metrics(h_final_ref, h_final_cand, M * N, 64, &qm);
+    euq_dit_compute_quality_metrics(h_final_ref, h_final_cand, M * N, 64, &qm);
     printf("  %-32s | %6.2f ms (%4.2fx) | PSNR=%6.2f dB | SSIM=%.5f | Cos=%.6f | SQNR=%6.2f dB\n",
            pols[i].name, ms, ms_fp16 / ms, qm.psnr_db, qm.ssim, qm.cosine, qm.sqnr_db);
     if (jf) {
@@ -997,7 +1016,7 @@ static double compute_kurtosis(const float *w, size_t n) {
 static int eval_conv_mat_gpu(
     const float *h_X_col, const float *h_W, int M, int N, int K,
     int mode_id, int svd_rank, float *h_Y_out) {
-  int K_pad = euq_align_up_i(K, 128);
+  int K_pad = euq_dit_align_up_i(K, 128);
   float *h_Xp = (float *)calloc((size_t)M * K_pad, sizeof(float));
   float *h_Wp = (float *)calloc((size_t)N * K_pad, sizeof(float));
   float *h_act_max = (float *)calloc((size_t)K_pad, sizeof(float));
@@ -1097,7 +1116,7 @@ static int run_eval_vae3d(FILE *jf) {
   /* 5A. Real 3D Causal Video VAE: qwen_image_vae.safetensors */
   const char *p_qvae = "/mnt/storage/ai-models/comfyui/models/vae/qwen_image_vae.safetensors";
   EuqSafetensors st;
-  if (euq_st_open(p_qvae, &st) == 0) {
+  if (euq_dit_st_open(p_qvae, &st) == 0) {
     /* First compute full decoder param share: interior 3D vs boundary/time_conv! */
     uint64_t params_total = 0, params_interior = 0, params_boundary = 0, params_temporal = 0;
     for (int i = 0; i < st.n_tensors; i++) {
@@ -1126,14 +1145,14 @@ static int run_eval_vae3d(FILE *jf) {
       {"decoder.head.2.weight",                 17, 6, 6},
     };
     for (int li = 0; li < 5; li++) {
-      const EuqStTensorInfo *ti = euq_st_find(&st, vlayers[li].tname);
+      const EuqStTensorInfo *ti = euq_dit_st_find(&st, vlayers[li].tname);
       if (!ti || ti->ndim != 5) continue;
       int Cout = (int)ti->shape[0], Cin = (int)ti->shape[1];
       int kt = (int)ti->shape[2], kh = (int)ti->shape[3], kw = (int)ti->shape[4];
       size_t w_elems = (size_t)Cout * Cin * kt * kh * kw;
       float *W = (float *)malloc(w_elems * sizeof(float));
-      if (!W) { euq_st_close(&st); return 1; }
-      euq_st_read_f32(&st, ti, W, w_elems);
+      if (!W) { euq_dit_st_close(&st); return 1; }
+      euq_dit_st_read_f32(&st, ti, W, w_elems);
       double kurt = compute_kurtosis(W, w_elems);
       EuqVaeLayerKind kind = euq_vae3d_classify_layer(vlayers[li].tname, Cout, Cin, kt, kh, kw, kurt);
 
@@ -1144,7 +1163,7 @@ static int run_eval_vae3d(FILE *jf) {
       float *Y_ref = (float *)malloc((size_t)M * Cout * sizeof(float));
       float *Y_cand = (float *)malloc((size_t)M * Cout * sizeof(float));
       if (!X || !X_col || !Y_ref || !Y_cand) {
-        free(W); free(X); free(X_col); free(Y_ref); free(Y_cand); euq_st_close(&st); return 1;
+        free(W); free(X); free(X_col); free(Y_ref); free(Y_cand); euq_dit_st_close(&st); return 1;
       }
 
       uint64_t rng = 0x7AE3D001ULL + (uint64_t)li;
@@ -1155,7 +1174,7 @@ static int run_eval_vae3d(FILE *jf) {
             for (int c = 0; c < Cin; c++) {
               float ch_gain = ((c % 32) == 3) ? 6.0f : 1.0f;
               float sig = sinf(0.7f * fx + 0.3f * (float)c) * cosf(0.6f * fy - 0.2f * (float)t);
-              X[(((size_t)t * H + y) * Wd + x) * Cin + c] = ch_gain * (sig + 0.15f * euq_randn_f32(&rng));
+              X[(((size_t)t * H + y) * Wd + x) * Cin + c] = ch_gain * (sig + 0.15f * euq_dit_randn_f32(&rng));
             }
           }
       /* Causal 3D im2col */
@@ -1187,7 +1206,7 @@ static int run_eval_vae3d(FILE *jf) {
         int eff_rank = (Cout >= 32 && K >= 128) ? modes[mi].rank : 0;
         eval_conv_mat_gpu(X_col, W, M, Cout, K, modes[mi].mode, eff_rank, Y_cand);
         EuqTemporalMetrics tm;
-        euq_compute_temporal_metrics(Y_ref, Y_cand, T, H, Wd, Cout, &tm);
+        euq_dit_compute_temporal_metrics(Y_ref, Y_cand, T, H, Wd, Cout, &tm);
         printf("  %-18s | Spatial PSNR=%6.2f dB SSIM=%.5f Cos=%.6f | dt-L1=%.5f dt-PSNR=%6.2f dB Flicker=%.4f\n",
                modes[mi].mname, tm.spatial.psnr_db, tm.spatial.ssim, tm.spatial.cosine,
                tm.dt_l1_mean, tm.dt_psnr_db, tm.flicker_ratio);
@@ -1203,25 +1222,25 @@ static int run_eval_vae3d(FILE *jf) {
       }
       free(W); free(X); free(X_col); free(Y_ref); free(Y_cand);
     }
-    euq_st_close(&st);
+    euq_dit_st_close(&st);
   }
 
   /* 5B. Real FLUX.2 2D Image VAE: flux2_vae.safetensors */
   const char *p_fvae = "/mnt/storage/maestro-ckpts/flux2_vae.safetensors";
-  if (euq_st_open(p_fvae, &st) == 0) {
+  if (euq_dit_st_open(p_fvae, &st) == 0) {
     struct { const char *tname; int H, Wd; } ilayers[] = {
       {"decoder.conv_in.weight",          16, 16},
       {"decoder.mid.block_1.conv1.weight",16, 16},
       {"decoder.conv_out.weight",         16, 16},
     };
     for (int li = 0; li < 3; li++) {
-      const EuqStTensorInfo *ti = euq_st_find(&st, ilayers[li].tname);
+      const EuqStTensorInfo *ti = euq_dit_st_find(&st, ilayers[li].tname);
       if (!ti || ti->ndim != 4) continue;
       int Cout = (int)ti->shape[0], Cin = (int)ti->shape[1], kh = (int)ti->shape[2], kw = (int)ti->shape[3];
       size_t w_elems = (size_t)Cout * Cin * kh * kw;
       float *W = (float *)malloc(w_elems * sizeof(float));
-      if (!W) { euq_st_close(&st); return 1; }
-      euq_st_read_f32(&st, ti, W, w_elems);
+      if (!W) { euq_dit_st_close(&st); return 1; }
+      euq_dit_st_read_f32(&st, ti, W, w_elems);
       double kurt = compute_kurtosis(W, w_elems);
 
       int H = ilayers[li].H, Wd = ilayers[li].Wd, M = H * Wd, K = Cin * kh * kw;
@@ -1230,11 +1249,11 @@ static int run_eval_vae3d(FILE *jf) {
       float *Y_ref = (float *)malloc((size_t)M * Cout * sizeof(float));
       float *Y_cand = (float *)malloc((size_t)M * Cout * sizeof(float));
       if (!X || !X_col || !Y_ref || !Y_cand) {
-        free(W); free(X); free(X_col); free(Y_ref); free(Y_cand); euq_st_close(&st); return 1;
+        free(W); free(X); free(X_col); free(Y_ref); free(Y_cand); euq_dit_st_close(&st); return 1;
       }
 
       uint64_t rng = 0xF102001ULL + (uint64_t)li;
-      for (int i = 0; i < M * Cin; i++) X[i] = sinf(0.13f * (float)i) + 0.3f * euq_randn_f32(&rng);
+      for (int i = 0; i < M * Cin; i++) X[i] = sinf(0.13f * (float)i) + 0.3f * euq_dit_randn_f32(&rng);
       int ph = kh / 2, pw = kw / 2;
       for (int y = 0; y < H; y++)
         for (int x = 0; x < Wd; x++) {
@@ -1256,7 +1275,7 @@ static int run_eval_vae3d(FILE *jf) {
         int eff_rank = (Cout >= 32 && K >= 128) ? modes[mi].rank : 0;
         eval_conv_mat_gpu(X_col, W, M, Cout, K, modes[mi].mode, eff_rank, Y_cand);
         EuqQualityMetrics qm;
-        euq_compute_quality_metrics(Y_ref, Y_cand, M * Cout, 64, &qm);
+        euq_dit_compute_quality_metrics(Y_ref, Y_cand, M * Cout, 64, &qm);
         printf("  %-18s | Spatial PSNR=%6.2f dB SSIM=%.5f Cos=%.6f SQNR=%6.2f dB\n",
                modes[mi].mname, qm.psnr_db, qm.ssim, qm.cosine, qm.sqnr_db);
         if (jf) {
@@ -1269,33 +1288,33 @@ static int run_eval_vae3d(FILE *jf) {
       }
       free(W); free(X); free(X_col); free(Y_ref); free(Y_cand);
     }
-    euq_st_close(&st);
+    euq_dit_st_close(&st);
   }
 
   /* 5C. Real Audio Vocoder (Conv1D + Snake): minimax_h3_audio_vae_fp32.safetensors */
   const char *p_avae = "/mnt/storage/maestro-ckpts/minimax_h3/vae/minimax_h3_audio_vae_fp32.safetensors";
-  if (euq_st_open(p_avae, &st) == 0) {
+  if (euq_dit_st_open(p_avae, &st) == 0) {
     struct { const char *wname; const char *aname; int T_len; } alayers[] = {
       {"decoder.conv_pre.weight",            nullptr, 128},
       {"decoder.resblocks.0.convs1.0.weight","decoder.resblocks.0.activations.0.act.alpha", 256},
       {"decoder.conv_post.weight",           "decoder.activation_post.act.alpha", 512},
     };
     for (int li = 0; li < 3; li++) {
-      const EuqStTensorInfo *ti = euq_st_find(&st, alayers[li].wname);
+      const EuqStTensorInfo *ti = euq_dit_st_find(&st, alayers[li].wname);
       if (!ti || ti->ndim != 3) continue;
       int Cout = (int)ti->shape[0], Cin = (int)ti->shape[1], ks = (int)ti->shape[2];
       size_t w_elems = (size_t)Cout * Cin * ks;
       float *W = (float *)malloc(w_elems * sizeof(float));
-      if (!W) { euq_st_close(&st); return 1; }
-      euq_st_read_f32(&st, ti, W, w_elems);
+      if (!W) { euq_dit_st_close(&st); return 1; }
+      euq_dit_st_read_f32(&st, ti, W, w_elems);
       double kurt = compute_kurtosis(W, w_elems);
 
       float *alpha = nullptr;
       if (alayers[li].aname) {
-        const EuqStTensorInfo *ai = euq_st_find(&st, alayers[li].aname);
+        const EuqStTensorInfo *ai = euq_dit_st_find(&st, alayers[li].aname);
         if (ai && ai->shape[0] == Cout) {
           alpha = (float *)malloc((size_t)Cout * sizeof(float));
-          if (alpha) euq_st_read_f32(&st, ai, alpha, (size_t)Cout);
+          if (alpha) euq_dit_st_read_f32(&st, ai, alpha, (size_t)Cout);
         }
       }
 
@@ -1305,7 +1324,7 @@ static int run_eval_vae3d(FILE *jf) {
       float *Y_ref = (float *)malloc((size_t)T_len * Cout * sizeof(float));
       float *Y_cand = (float *)malloc((size_t)T_len * Cout * sizeof(float));
       if (!X || !X_col || !Y_ref || !Y_cand) {
-        free(W); free(alpha); free(X); free(X_col); free(Y_ref); free(Y_cand); euq_st_close(&st); return 1;
+        free(W); free(alpha); free(X); free(X_col); free(Y_ref); free(Y_cand); euq_dit_st_close(&st); return 1;
       }
 
       uint64_t rng = 0xA0D10001ULL + (uint64_t)li;
@@ -1313,7 +1332,7 @@ static int run_eval_vae3d(FILE *jf) {
         for (int c = 0; c < Cin; c++) {
           float gain = ((c % 64) == 5) ? 8.0f : 1.0f;
           X[(size_t)t * Cin + c] = gain * (sinf(0.11f * (float)t + 0.2f * (float)c) +
-                                           0.5f * cosf(0.37f * (float)t) + 0.1f * euq_randn_f32(&rng));
+                                           0.5f * cosf(0.37f * (float)t) + 0.1f * euq_dit_randn_f32(&rng));
         }
       for (int t = 0; t < T_len; t++) {
         int col = 0;
@@ -1343,7 +1362,7 @@ static int run_eval_vae3d(FILE *jf) {
         eval_conv_mat_gpu(X_col, W, T_len, Cout, K, modes[mi].mode, eff_rank, Y_cand);
         apply_snake(Y_cand);
         EuqTemporalMetrics am;
-        euq_compute_audio_metrics(Y_ref, Y_cand, T_len * Cout, &am);
+        euq_dit_compute_audio_metrics(Y_ref, Y_cand, T_len * Cout, &am);
         printf("  %-18s | Wave PSNR=%6.2f dB Cos=%.6f SQNR=%6.2f dB | SI-SDR=%6.2f dB | LSD=%.4f dB\n",
                modes[mi].mname, am.spatial.psnr_db, am.spatial.cosine, am.spatial.sqnr_db,
                am.audio_si_sdr_db, am.audio_lsd_db);
@@ -1359,7 +1378,7 @@ static int run_eval_vae3d(FILE *jf) {
       }
       free(W); free(alpha); free(X); free(X_col); free(Y_ref); free(Y_cand);
     }
-    euq_st_close(&st);
+    euq_dit_st_close(&st);
   }
 
   if (jf) fprintf(jf, "]");

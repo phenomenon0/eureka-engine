@@ -123,7 +123,7 @@ typedef struct {
   uint64_t svd_v_off;         /* plane 3b: [R, K_pad] FP16 (V_eff = V * diag(1/s)) */
   uint64_t step_r2_off;       /* plane 4 (optional): [N_pad/16, K_pad/128, 16, 32B] */
   uint64_t total_bytes;       /* 256B-aligned total payload bytes */
-  uint32_t payload_crc32;     /* IEEE CRC32 over serialized split-plane payload */
+  uint32_t payload_crc32;     /* Castagnoli CRC32C over serialized split-plane payload */
   float    bpw_base;          /* effective bits/weight for W4A4 base path */
   float    bpw_stepmix;       /* effective bits/weight including +2 bpw refinement */
   float    sqnr_db;           /* measured telemetry */
@@ -145,7 +145,7 @@ typedef struct {
   float    smooth_alpha;
   float    t_step_threshold;
 
-  /* 128B-aligned split-plane buffers */
+  /* 256B-aligned split-plane buffers */
   uint8_t  *q4_tiles;         /* [N_pad/16, K_pad/128, 16, 64] swizzled signed s4 */
   uint16_t *w_scales_f16;     /* [K_pad/128, N_pad] FP16 (when group_size == 128) */
   float    *w_scales_f32;     /* [N_pad] FP32 (when group_size == 0) */
@@ -180,47 +180,47 @@ typedef struct {
 /* 3. Numeric, Alignment, Swizzle & Integrity Helpers                        */
 /* ========================================================================= */
 
-static inline int euq_align_up_i(int v, int a) {
+static inline int euq_dit_align_up_i(int v, int a) {
   return (v + a - 1) / a * a;
 }
 
-static inline size_t euq_align_up_z(size_t v, size_t a) {
+static inline size_t euq_dit_align_up_z(size_t v, size_t a) {
   return (v + a - 1u) / a * a;
 }
 
 /* Exact 64-byte row XOR swizzle matching Ampere ldmatrix.x4 & cp.async.16 */
-static inline int euq_swiz64_b_host(int r, int c16) {
+static inline int euq_dit_swiz64_b_host(int r, int c16) {
   return (r << 6) | ((c16 ^ ((r >> 1) & 3)) << 4);
 }
 
-uint16_t euq_f32_to_f16(float f);
-float    euq_f16_to_f32(uint16_t h);
-float    euq_bf16_to_f32(uint16_t b);
-float    euq_fp8_e4m3_to_f32(uint8_t b);
-uint32_t euq_crc32(const void *data, size_t len);
-uint64_t euq_splitmix64(uint64_t *state);
-float    euq_randn_f32(uint64_t *state);
+uint16_t euq_dit_f32_to_f16(float f);
+float    euq_dit_f16_to_f32(uint16_t h);
+float    euq_dit_bf16_to_f32(uint16_t b);
+float    euq_dit_fp8_e4m3_to_f32(uint8_t b);
+uint32_t euq_dit_crc32c(const void *data, size_t len);
+uint64_t euq_dit_splitmix64(uint64_t *state);
+float    euq_dit_randn_f32(uint64_t *state);
 
 /* ========================================================================= */
 /* 4. Core Transform & Factorization Primitives                              */
 /* ========================================================================= */
 
 /* Deterministic Rademacher sign (+1.0f or -1.0f) for index k and seed. */
-float euq_rht_sign(uint32_t seed, int k);
+float euq_dit_rht_sign(uint32_t seed, int k);
 
 /* Orthonormal 64-point Fast Walsh-Hadamard Transform (in-place, scaled by 1/8). */
-void euq_fwht64_inplace(float v[64]);
+void euq_dit_fwht64_inplace(float v[64]);
 
 /* Apply Rademacher signs + block-64 FWHT along rows [0..rows-1] of length K (K%64==0). */
-void euq_rht64_rows(float *mat, int rows, int K, uint32_t seed);
+void euq_dit_rht64_rows(float *mat, int rows, int K, uint32_t seed);
 
 /* Compute SmoothQuant migration factors s[K] and s_inv[K] from activation & weight peaks. */
-void euq_compute_smooth_scales(
+void euq_dit_compute_smooth_scales(
     const float *act_col_absmax, const float *W, int N, int K,
     float alpha, float *s_out, float *s_inv_out);
 
 /* Randomized truncated SVD: W[N, K] ~= U[N, rank] @ V[rank, K] (factors absorb sqrt(sigma)). */
-int euq_randomized_svd(
+int euq_dit_randomized_svd(
     const float *W, int N, int K, int rank, int power_iters, uint64_t seed,
     float *U_out, float *V_out);
 
@@ -245,7 +245,7 @@ int euq_svd4_build_cartridge_desc(
     const EuqSvd4Tensor *t, EuqDitCartridgeDesc *desc_out,
     uint8_t *blob_out, size_t blob_cap);
 
-/* Validate serialized split-plane blob integrity (alignment, bounds, CRC32). */
+/* Validate serialized split-plane blob integrity (alignment, bounds, CRC32C). */
 int euq_svd4_verify_cartridge_blob(
     const EuqDitCartridgeDesc *desc, const uint8_t *blob, size_t blob_len);
 
@@ -259,25 +259,25 @@ int euq_svd4_ref_forward_w6a8(
     int M, float *Y_out);
 
 /* Baseline reference forward passes for paired quality comparisons. */
-int euq_ref_forward_fp32(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y);
-int euq_ref_forward_fp16(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y);
-int euq_ref_forward_w8a8(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y);
-int euq_ref_forward_w4a8(const float *X, const float *W, const float *bias, int M, int N, int K, int group_size, float *Y);
-int euq_ref_forward_naive_w4a4(const float *X, const float *W, const float *bias, int M, int N, int K, int group_size, float *Y);
+int euq_dit_ref_forward_fp32(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y);
+int euq_dit_ref_forward_fp16(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y);
+int euq_dit_ref_forward_w8a8(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y);
+int euq_dit_ref_forward_w4a8(const float *X, const float *W, const float *bias, int M, int N, int K, int group_size, float *Y);
+int euq_dit_ref_forward_naive_w4a4(const float *X, const float *W, const float *bias, int M, int N, int K, int group_size, float *Y);
 
 /* ========================================================================= */
 /* 6. Quality Metrics & EUQ-VAE3D (3D Causal Video VAE & Conv1D+Snake)       */
 /* ========================================================================= */
 
-void euq_compute_quality_metrics(
+void euq_dit_compute_quality_metrics(
     const float *ref, const float *cand, int n_elems, int width_hint,
     EuqQualityMetrics *out);
 
-void euq_compute_temporal_metrics(
+void euq_dit_compute_temporal_metrics(
     const float *ref, const float *cand, int T, int H, int W, int C,
     EuqTemporalMetrics *out);
 
-void euq_compute_audio_metrics(
+void euq_dit_compute_audio_metrics(
     const float *ref, const float *cand, int n_samples,
     EuqTemporalMetrics *out);
 
@@ -323,10 +323,10 @@ typedef struct {
   int              n_tensors;
 } EuqSafetensors;
 
-int  euq_st_open(const char *path, EuqSafetensors *out);
-void euq_st_close(EuqSafetensors *st);
-const EuqStTensorInfo *euq_st_find(const EuqSafetensors *st, const char *name);
-int  euq_st_read_f32(const EuqSafetensors *st, const EuqStTensorInfo *info, float *dst, size_t max_elems);
+int  euq_dit_st_open(const char *path, EuqSafetensors *out);
+void euq_dit_st_close(EuqSafetensors *st);
+const EuqStTensorInfo *euq_dit_st_find(const EuqSafetensors *st, const char *name);
+int  euq_dit_st_read_f32(const EuqSafetensors *st, const EuqStTensorInfo *info, float *dst, size_t max_elems);
 
 #ifdef __cplusplus
 }

@@ -26,7 +26,7 @@ static void *euq_alloc_aligned(size_t align, size_t bytes) {
   return ptr;
 }
 
-uint16_t euq_f32_to_f16(float f) {
+uint16_t euq_dit_f32_to_f16(float f) {
   uint32_t u = 0;
   memcpy(&u, &f, 4);
   uint32_t sign = (u >> 16) & 0x8000u;
@@ -59,7 +59,7 @@ uint16_t euq_f32_to_f16(float f) {
   return (uint16_t)(sign | ((uint32_t)new_exp << 10) | (rounded >> 13));
 }
 
-float euq_f16_to_f32(uint16_t h) {
+float euq_dit_f16_to_f32(uint16_t h) {
   uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
   uint32_t exp  = (h >> 10) & 0x1Fu;
   uint32_t mant = h & 0x03FFu;
@@ -86,14 +86,14 @@ float euq_f16_to_f32(uint16_t h) {
   return f;
 }
 
-float euq_bf16_to_f32(uint16_t b) {
+float euq_dit_bf16_to_f32(uint16_t b) {
   uint32_t u = ((uint32_t)b) << 16;
   float f = 0.0f;
   memcpy(&f, &u, 4);
   return f;
 }
 
-float euq_fp8_e4m3_to_f32(uint8_t b) {
+float euq_dit_fp8_e4m3_to_f32(uint8_t b) {
   uint32_t sign = (b >> 7) & 1u;
   uint32_t exp  = (b >> 3) & 0x0Fu;
   uint32_t mant = b & 0x07u;
@@ -104,7 +104,7 @@ float euq_fp8_e4m3_to_f32(uint8_t b) {
   return sign ? -v : v;
 }
 
-uint32_t euq_crc32(const void *data, size_t len) {
+uint32_t euq_dit_crc32c(const void *data, size_t len) {
   /* Castagnoli CRC32C (0x82F63B78u) matching quant/euq_cartridge.h `.eukc` v1 */
   const uint8_t *p = (const uint8_t *)data;
   uint32_t crc = 0xFFFFFFFFu;
@@ -118,16 +118,16 @@ uint32_t euq_crc32(const void *data, size_t len) {
   return ~crc;
 }
 
-uint64_t euq_splitmix64(uint64_t *state) {
+uint64_t euq_dit_splitmix64(uint64_t *state) {
   uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
   return z ^ (z >> 31);
 }
 
-float euq_randn_f32(uint64_t *state) {
-  double u1 = ((double)(euq_splitmix64(state) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-  double u2 = ((double)(euq_splitmix64(state) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+float euq_dit_randn_f32(uint64_t *state) {
+  double u1 = ((double)(euq_dit_splitmix64(state) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+  double u2 = ((double)(euq_dit_splitmix64(state) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
   return (float)(sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2));
 }
 
@@ -135,7 +135,7 @@ float euq_randn_f32(uint64_t *state) {
 /* 2. Rademacher Block-64 FWHT & SmoothQuant Migration                       */
 /* ========================================================================= */
 
-float euq_rht_sign(uint32_t seed, int k) {
+float euq_dit_rht_sign(uint32_t seed, int k) {
   uint32_t h = seed ^ ((uint32_t)k * 0x9E3779B1u);
   h ^= h >> 16;
   h *= 0x85EBCA6Bu;
@@ -145,7 +145,7 @@ float euq_rht_sign(uint32_t seed, int k) {
   return (h & 1u) ? -1.0f : 1.0f;
 }
 
-void euq_fwht64_inplace(float v[64]) {
+void euq_dit_fwht64_inplace(float v[64]) {
   for (int len = 1; len < 64; len <<= 1) {
     int step = len << 1;
     for (int i = 0; i < 64; i += step) {
@@ -160,20 +160,20 @@ void euq_fwht64_inplace(float v[64]) {
   for (int i = 0; i < 64; i++) v[i] *= 0.125f;
 }
 
-void euq_rht64_rows(float *mat, int rows, int K, uint32_t seed) {
+void euq_dit_rht64_rows(float *mat, int rows, int K, uint32_t seed) {
   if (!mat || rows <= 0 || K <= 0 || (K & 63) != 0) return;
   float signs[64];
   for (int blk = 0; blk < K; blk += 64) {
-    for (int j = 0; j < 64; j++) signs[j] = euq_rht_sign(seed, blk + j);
+    for (int j = 0; j < 64; j++) signs[j] = euq_dit_rht_sign(seed, blk + j);
     for (int r = 0; r < rows; r++) {
       float *row = mat + (size_t)r * (size_t)K + (size_t)blk;
       for (int j = 0; j < 64; j++) row[j] *= signs[j];
-      euq_fwht64_inplace(row);
+      euq_dit_fwht64_inplace(row);
     }
   }
 }
 
-void euq_compute_smooth_scales(
+void euq_dit_compute_smooth_scales(
     const float *act_col_absmax, const float *W, int N, int K,
     float alpha, float *s_out, float *s_inv_out) {
   if (!W || !s_out || !s_inv_out || N <= 0 || K <= 0) return;
@@ -320,7 +320,7 @@ static void euq_matmul_t_knl(const float *W, const float *Q, float *Z, int N, in
   }
 }
 
-int euq_randomized_svd(
+int euq_dit_randomized_svd(
     const float *W, int N, int K, int rank, int power_iters, uint64_t seed,
     float *U_out, float *V_out) {
   if (!W || !U_out || !V_out || N <= 0 || K <= 0 || rank <= 0) return -1;
@@ -346,7 +346,7 @@ int euq_randomized_svd(
   }
 
   uint64_t rng = seed ? seed : 0x51A7F00DCAFEBABEULL;
-  for (size_t i = 0; i < (size_t)K * (size_t)l; i++) Omega[i] = euq_randn_f32(&rng);
+  for (size_t i = 0; i < (size_t)K * (size_t)l; i++) Omega[i] = euq_dit_randn_f32(&rng);
 
   /* Range finder with q power iterations */
   euq_matmul_nkl(W, Omega, Y, N, K, l);
@@ -464,8 +464,8 @@ int euq_svd4_pack(
   if (cfg->group_size != 0 && cfg->group_size != 128) return -1;
 
   memset(out, 0, sizeof(*out));
-  int N_pad = euq_align_up_i(N, (int)EUQ_DIT_TILE_N);
-  int K_pad = euq_align_up_i(K, (int)EUQ_DIT_TILE_K);
+  int N_pad = euq_dit_align_up_i(N, (int)EUQ_DIT_TILE_N);
+  int K_pad = euq_dit_align_up_i(K, (int)EUQ_DIT_TILE_K);
   int R = (cfg->flags & EUQ_DIT_FLAG_HAS_SVD) ? cfg->rank : 0;
   int gs = (cfg->flags & EUQ_DIT_FLAG_G128) ? 128 : 0;
   int has_r2 = (cfg->flags & EUQ_DIT_FLAG_HAS_STEP_R2) ? 1 : 0;
@@ -522,7 +522,7 @@ int euq_svd4_pack(
     out->smooth_s_inv[k] = 1.0f;
   }
   if ((cfg->flags & EUQ_DIT_FLAG_HAS_SMOOTH) && act_col_absmax) {
-    euq_compute_smooth_scales(act_col_absmax, W, N, K, cfg->smooth_alpha, s_vec, out->smooth_s_inv);
+    euq_dit_compute_smooth_scales(act_col_absmax, W, N, K, cfg->smooth_alpha, s_vec, out->smooth_s_inv);
   }
 
   for (int n = 0; n < N; n++) {
@@ -545,7 +545,7 @@ int euq_svd4_pack(
     for (int n = 0; n < N; n++) {
       memcpy(W_sm_tight + (size_t)n * (size_t)K, W_res + (size_t)n * (size_t)K_pad, (size_t)K * sizeof(float));
     }
-    int rc = euq_randomized_svd(
+    int rc = euq_dit_randomized_svd(
         W_sm_tight, N, K, R, cfg->svd_power_iters,
         (uint64_t)out->rht_seed ^ 0xA5A55A5A12345678ULL, U_f32, V_f32);
     free(W_sm_tight);
@@ -560,27 +560,27 @@ int euq_svd4_pack(
     for (int n = 0; n < N; n++) {
       for (int r = 0; r < R; r++) {
         out->svd_u_f16[(size_t)n * (size_t)R + (size_t)r] =
-            euq_f32_to_f16(U_f32[(size_t)n * (size_t)R + (size_t)r]);
+            euq_dit_f32_to_f16(U_f32[(size_t)n * (size_t)R + (size_t)r]);
       }
     }
     for (int r = 0; r < R; r++) {
       for (int k = 0; k < K; k++) {
         float ve = V_f32[(size_t)r * (size_t)K + (size_t)k] * out->smooth_s_inv[k];
-        out->svd_v_f16[(size_t)r * (size_t)K_pad + (size_t)k] = euq_f32_to_f16(ve);
+        out->svd_v_f16[(size_t)r * (size_t)K_pad + (size_t)k] = euq_dit_f32_to_f16(ve);
       }
     }
     /* Decode back for residual subtraction so Q4 absorbs FP16 rounding error */
     for (int n = 0; n < N; n++) {
       float u_row[32];
       for (int r = 0; r < R; r++) {
-        u_row[r] = euq_f16_to_f32(out->svd_u_f16[(size_t)n * (size_t)R + (size_t)r]);
+        u_row[r] = euq_dit_f16_to_f32(out->svd_u_f16[(size_t)n * (size_t)R + (size_t)r]);
       }
       float *wr = W_res + (size_t)n * (size_t)K_pad;
       for (int k = 0; k < K; k++) {
         float lr_val = 0.0f;
         float sk = s_vec[k];
         for (int r = 0; r < R; r++) {
-          float vq = euq_f16_to_f32(out->svd_v_f16[(size_t)r * (size_t)K_pad + (size_t)k]) * sk;
+          float vq = euq_dit_f16_to_f32(out->svd_v_f16[(size_t)r * (size_t)K_pad + (size_t)k]) * sk;
           lr_val += u_row[r] * vq;
         }
         wr[k] -= lr_val;
@@ -592,7 +592,7 @@ int euq_svd4_pack(
 
   /* 3. Block-64 Rademacher FWHT rotation on residual */
   if (cfg->flags & EUQ_DIT_FLAG_HAS_FWHT64) {
-    euq_rht64_rows(W_res, N, K_pad, out->rht_seed);
+    euq_dit_rht64_rows(W_res, N, K_pad, out->rht_seed);
   }
 
   /* 4. Quantize residual & pack 128B warp-swizzled m16n8k64.s4 + optional StepMix +2b */
@@ -638,9 +638,9 @@ int euq_svd4_pack(
             if (mse < best_mse) { best_mse = mse; best_d4 = cand; }
           }
         }
-        uint16_t h_sc = euq_f32_to_f16(best_d4);
+        uint16_t h_sc = euq_dit_f32_to_f16(best_d4);
         out->w_scales_f16[(size_t)kg * (size_t)N_pad + (size_t)n] = h_sc;
-        d4 = euq_f16_to_f32(h_sc);
+        d4 = euq_dit_f16_to_f32(h_sc);
       }
 
       uint8_t *q4_tile = out->q4_tiles + ((size_t)nt * (size_t)n_k_tiles + (size_t)kg) * 1024u;
@@ -667,7 +667,7 @@ int euq_svd4_pack(
         }
         int c16_log = j >> 5;
         int in_c16  = j & 31;
-        int q4_off  = euq_swiz64_b_host(rr, c16_log) + (in_c16 >> 1);
+        int q4_off  = euq_dit_swiz64_b_host(rr, c16_log) + (in_c16 >> 1);
         uint8_t nib = (uint8_t)(q4 & 0x0F);
         if ((in_c16 & 1) == 0) {
           q4_tile[q4_off] = (uint8_t)((q4_tile[q4_off] & 0xF0u) | nib);
@@ -742,16 +742,16 @@ int euq_svd4_build_cartridge_desc(
   size_t r2_sz = t->step_r2_tiles ? (((size_t)t->N_pad * (size_t)t->K_pad) / 4u) : 0u;
 
   size_t cur = 0;
-  desc_out->q4_off = cur; cur = euq_align_up_z(cur + q4_sz, EUQ_DIT_PLANE_ALIGN);
-  desc_out->scales_off = cur; cur = euq_align_up_z(cur + sc_sz, EUQ_DIT_PLANE_ALIGN);
-  desc_out->smooth_off = cur; cur = euq_align_up_z(cur + sm_sz, EUQ_DIT_PLANE_ALIGN);
+  desc_out->q4_off = cur; cur = euq_dit_align_up_z(cur + q4_sz, EUQ_DIT_PLANE_ALIGN);
+  desc_out->scales_off = cur; cur = euq_dit_align_up_z(cur + sc_sz, EUQ_DIT_PLANE_ALIGN);
+  desc_out->smooth_off = cur; cur = euq_dit_align_up_z(cur + sm_sz, EUQ_DIT_PLANE_ALIGN);
   desc_out->svd_u_off = (u_sz > 0) ? cur : 0u;
-  if (u_sz > 0) cur = euq_align_up_z(cur + u_sz, EUQ_DIT_PLANE_ALIGN);
+  if (u_sz > 0) cur = euq_dit_align_up_z(cur + u_sz, EUQ_DIT_PLANE_ALIGN);
   desc_out->svd_v_off = (v_sz > 0) ? cur : 0u;
-  if (v_sz > 0) cur = euq_align_up_z(cur + v_sz, EUQ_DIT_PLANE_ALIGN);
+  if (v_sz > 0) cur = euq_dit_align_up_z(cur + v_sz, EUQ_DIT_PLANE_ALIGN);
   desc_out->step_r2_off = (r2_sz > 0) ? cur : 0u;
-  if (r2_sz > 0) cur = euq_align_up_z(cur + r2_sz, EUQ_DIT_PLANE_ALIGN);
-  desc_out->total_bytes = euq_align_up_z(cur, EUQ_DIT_TENSOR_ALIGN);
+  if (r2_sz > 0) cur = euq_dit_align_up_z(cur + r2_sz, EUQ_DIT_PLANE_ALIGN);
+  desc_out->total_bytes = euq_dit_align_up_z(cur, EUQ_DIT_TENSOR_ALIGN);
 
   desc_out->fmt_id = t->step_r2_tiles ? EUQ_FMT_STEPMIX_S4_R2_ID : EUQ_FMT_SVD4_S4_ID;
   desc_out->flags = t->flags;
@@ -780,7 +780,7 @@ int euq_svd4_build_cartridge_desc(
     if (u_sz > 0) memcpy(blob_out + desc_out->svd_u_off, t->svd_u_f16, u_sz);
     if (v_sz > 0) memcpy(blob_out + desc_out->svd_v_off, t->svd_v_f16, v_sz);
     if (r2_sz > 0) memcpy(blob_out + desc_out->step_r2_off, t->step_r2_tiles, r2_sz);
-    desc_out->payload_crc32 = euq_crc32(blob_out, desc_out->total_bytes);
+    desc_out->payload_crc32 = euq_dit_crc32c(blob_out, desc_out->total_bytes);
   }
   return 0;
 }
@@ -795,16 +795,39 @@ int euq_svd4_verify_cartridge_blob(
   if (desc->rank_r != 0 && desc->rank_r != 16 && desc->rank_r != 32) return -1;
   if (desc->group_size != 0 && desc->group_size != 128) return -1;
   if (desc->total_bytes == 0 || blob_len < desc->total_bytes) return -1;
-  if ((desc->q4_off & 255u) != 0 || (desc->scales_off & 255u) != 0 || (desc->smooth_off & 255u) != 0) return -1;
 
-  size_t q4_sz = ((size_t)desc->n_pad * (size_t)desc->k_pad) / 2u;
-  if (desc->q4_off > desc->total_bytes || q4_sz > desc->total_bytes - desc->q4_off) return -1;
+  const uint64_t n_pad = (uint64_t)desc->n_pad;
+  const uint64_t k_pad = (uint64_t)desc->k_pad;
+  if (n_pad > (UINT64_MAX / k_pad)) return -1;
+  const uint64_t elems = n_pad * k_pad;
+  const uint64_t q4_sz = elems / 2u;
+  const uint64_t sc_sz = (desc->group_size == 128)
+      ? ((k_pad / 128u) * n_pad * (uint64_t)sizeof(uint16_t))
+      : (n_pad * (uint64_t)sizeof(float));
+  const uint64_t sm_sz = k_pad * (uint64_t)sizeof(float);
+
+  if ((desc->q4_off & 255u) != 0 || desc->q4_off > desc->total_bytes ||
+      q4_sz > desc->total_bytes - desc->q4_off) return -1;
+  if ((desc->scales_off & 255u) != 0 || desc->scales_off > desc->total_bytes ||
+      sc_sz > desc->total_bytes - desc->scales_off) return -1;
+  if ((desc->smooth_off & 255u) != 0 || desc->smooth_off > desc->total_bytes ||
+      sm_sz > desc->total_bytes - desc->smooth_off) return -1;
+
+  if (desc->rank_r > 0) {
+    const uint64_t u_sz = n_pad * (uint64_t)desc->rank_r * (uint64_t)sizeof(uint16_t);
+    const uint64_t v_sz = (uint64_t)desc->rank_r * k_pad * (uint64_t)sizeof(uint16_t);
+    if (desc->svd_u_off == 0 || (desc->svd_u_off & 255u) != 0 ||
+        desc->svd_u_off > desc->total_bytes || u_sz > desc->total_bytes - desc->svd_u_off) return -1;
+    if (desc->svd_v_off == 0 || (desc->svd_v_off & 255u) != 0 ||
+        desc->svd_v_off > desc->total_bytes || v_sz > desc->total_bytes - desc->svd_v_off) return -1;
+  }
+
   if ((desc->flags & EUQ_DIT_FLAG_HAS_STEP_R2) != 0u) {
-    size_t r2_sz = ((size_t)desc->n_pad * (size_t)desc->k_pad) / 4u;
+    const uint64_t r2_sz = elems / 4u;
     if (desc->step_r2_off == 0 || (desc->step_r2_off & 255u) != 0) return -1;
     if (desc->step_r2_off > desc->total_bytes || r2_sz > desc->total_bytes - desc->step_r2_off) return -1;
   }
-  uint32_t crc = euq_crc32(blob, desc->total_bytes);
+  uint32_t crc = euq_dit_crc32c(blob, (size_t)desc->total_bytes);
   if (crc != desc->payload_crc32) return -1;
   return 0;
 }
@@ -819,7 +842,7 @@ static inline int euq_unpack_q4(const EuqSvd4Tensor *W, int n, int k) {
   int kg = k >> 7, j  = k & 127;
   int c16_log = j >> 5, in_c16 = j & 31;
   const uint8_t *tile = W->q4_tiles + ((size_t)nt * (size_t)n_k_tiles + (size_t)kg) * 1024u;
-  uint8_t byte = tile[euq_swiz64_b_host(rr, c16_log) + (in_c16 >> 1)];
+  uint8_t byte = tile[euq_dit_swiz64_b_host(rr, c16_log) + (in_c16 >> 1)];
   int nib = (in_c16 & 1) ? ((byte >> 4) & 0x0F) : (byte & 0x0F);
   return (nib >= 8) ? (nib - 16) : nib;
 }
@@ -865,10 +888,10 @@ static int euq_svd4_ref_forward_impl(
         const uint16_t *vr = W->svd_v_f16 + (size_t)r * (size_t)K_pad;
         float acc = 0.0f;
         for (int k = 0; k < K; k++) {
-          float xf = euq_f16_to_f32(euq_f32_to_f16(xr[k]));
-          acc += xf * euq_f16_to_f32(vr[k]);
+          float xf = euq_dit_f16_to_f32(euq_dit_f32_to_f16(xr[k]));
+          acc += xf * euq_dit_f16_to_f32(vr[k]);
         }
-        hr[r] = euq_f16_to_f32(euq_f32_to_f16(acc));
+        hr[r] = euq_dit_f16_to_f32(euq_dit_f32_to_f16(acc));
       }
     }
   }
@@ -878,12 +901,12 @@ static int euq_svd4_ref_forward_impl(
     const float *src = X + (size_t)m * (size_t)K;
     float *dst = X_rot + (size_t)m * (size_t)K_pad;
     for (int k = 0; k < K; k++) {
-      float xf = euq_f16_to_f32(euq_f32_to_f16(src[k]));
+      float xf = euq_dit_f16_to_f32(euq_dit_f32_to_f16(src[k]));
       dst[k] = xf * W->smooth_s_inv[k];
     }
   }
   if (W->flags & EUQ_DIT_FLAG_HAS_FWHT64) {
-    euq_rht64_rows(X_rot, M, K_pad, W->rht_seed);
+    euq_dit_rht64_rows(X_rot, M, K_pad, W->rht_seed);
   }
 
   float qmax = use_w6a8 ? 127.0f : 7.0f;
@@ -899,8 +922,8 @@ static int euq_svd4_ref_forward_impl(
           float av = fabsf(xr[kg * 128 + j]);
           if (av > amax) amax = av;
         }
-        uint16_t hs = euq_f32_to_f16((amax > 0.0f) ? (amax / qmax) : 0.0f);
-        float sc = euq_f16_to_f32(hs);
+        uint16_t hs = euq_dit_f32_to_f16((amax > 0.0f) ? (amax / qmax) : 0.0f);
+        float sc = euq_dit_f16_to_f32(hs);
         x_sc[(size_t)m * (size_t)n_k_tiles + (size_t)kg] = sc;
         float inv = (sc > 0.0f) ? (1.0f / sc) : 0.0f;
         for (int j = 0; j < 128; j++) {
@@ -937,7 +960,7 @@ static int euq_svd4_ref_forward_impl(
             dot += (int32_t)xq[k] * wq;
           }
           float sx = x_sc[(size_t)m * (size_t)n_k_tiles + (size_t)kg];
-          float sw = euq_f16_to_f32(W->w_scales_f16[(size_t)kg * (size_t)W->N_pad + (size_t)n]) * w_sc_mult;
+          float sw = euq_dit_f16_to_f32(W->w_scales_f16[(size_t)kg * (size_t)W->N_pad + (size_t)n]) * w_sc_mult;
           acc += (float)dot * (sx * sw);
         }
       } else {
@@ -951,7 +974,7 @@ static int euq_svd4_ref_forward_impl(
       if (R > 0) {
         const float *hr = H_low + (size_t)m * (size_t)R;
         const uint16_t *ur = W->svd_u_f16 + (size_t)n * (size_t)R;
-        for (int r = 0; r < R; r++) acc += hr[r] * euq_f16_to_f32(ur[r]);
+        for (int r = 0; r < R; r++) acc += hr[r] * euq_dit_f16_to_f32(ur[r]);
       }
       if (bias) acc += bias[n];
       Y_out[(size_t)m * (size_t)N + (size_t)n] = acc;
@@ -972,7 +995,7 @@ int euq_svd4_ref_forward_w6a8(
   return euq_svd4_ref_forward_impl(X, W, bias, M, 1, Y_out);
 }
 
-int euq_ref_forward_fp32(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y) {
+int euq_dit_ref_forward_fp32(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y) {
   if (!X || !W || !Y || M <= 0 || N <= 0 || K <= 0) return -1;
   for (int m = 0; m < M; m++) {
     const float *xr = X + (size_t)m * (size_t)K;
@@ -987,14 +1010,14 @@ int euq_ref_forward_fp32(const float *X, const float *W, const float *bias, int 
   return 0;
 }
 
-int euq_ref_forward_fp16(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y) {
+int euq_dit_ref_forward_fp16(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y) {
   if (!X || !W || !Y || M <= 0 || N <= 0 || K <= 0) return -1;
   float *Xh = (float *)malloc((size_t)M * (size_t)K * sizeof(float));
   float *Wh = (float *)malloc((size_t)N * (size_t)K * sizeof(float));
   if (!Xh || !Wh) { free(Xh); free(Wh); return -1; }
-  for (size_t i = 0; i < (size_t)M * (size_t)K; i++) Xh[i] = euq_f16_to_f32(euq_f32_to_f16(X[i]));
-  for (size_t i = 0; i < (size_t)N * (size_t)K; i++) Wh[i] = euq_f16_to_f32(euq_f32_to_f16(W[i]));
-  int rc = euq_ref_forward_fp32(Xh, Wh, bias, M, N, K, Y);
+  for (size_t i = 0; i < (size_t)M * (size_t)K; i++) Xh[i] = euq_dit_f16_to_f32(euq_dit_f32_to_f16(X[i]));
+  for (size_t i = 0; i < (size_t)N * (size_t)K; i++) Wh[i] = euq_dit_f16_to_f32(euq_dit_f32_to_f16(W[i]));
+  int rc = euq_dit_ref_forward_fp32(Xh, Wh, bias, M, N, K, Y);
   free(Xh); free(Wh);
   return rc;
 }
@@ -1061,15 +1084,15 @@ static int euq_ref_forward_q_generic(
   return 0;
 }
 
-int euq_ref_forward_w8a8(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y) {
+int euq_dit_ref_forward_w8a8(const float *X, const float *W, const float *bias, int M, int N, int K, float *Y) {
   return euq_ref_forward_q_generic(X, W, bias, M, N, K, 127, 127, 0, Y);
 }
 
-int euq_ref_forward_w4a8(const float *X, const float *W, const float *bias, int M, int N, int K, int group_size, float *Y) {
+int euq_dit_ref_forward_w4a8(const float *X, const float *W, const float *bias, int M, int N, int K, int group_size, float *Y) {
   return euq_ref_forward_q_generic(X, W, bias, M, N, K, 127, 7, group_size, Y);
 }
 
-int euq_ref_forward_naive_w4a4(const float *X, const float *W, const float *bias, int M, int N, int K, int group_size, float *Y) {
+int euq_dit_ref_forward_naive_w4a4(const float *X, const float *W, const float *bias, int M, int N, int K, int group_size, float *Y) {
   return euq_ref_forward_q_generic(X, W, bias, M, N, K, 7, 7, group_size, Y);
 }
 
@@ -1077,7 +1100,7 @@ int euq_ref_forward_naive_w4a4(const float *X, const float *W, const float *bias
 /* 6. Spatial, Inter-Frame Temporal Flicker & Audio Vocoder Quality Metrics  */
 /* ========================================================================= */
 
-void euq_compute_quality_metrics(
+void euq_dit_compute_quality_metrics(
     const float *ref, const float *cand, int n_elems, int width_hint,
     EuqQualityMetrics *out) {
   if (!out) return;
@@ -1147,7 +1170,7 @@ void euq_compute_quality_metrics(
   out->ssim = (n_win > 0) ? (ssim_sum / (double)n_win) : 1.0;
 }
 
-void euq_compute_temporal_metrics(
+void euq_dit_compute_temporal_metrics(
     const float *ref, const float *cand, int T, int H, int W, int C,
     EuqTemporalMetrics *out) {
   if (!out) return;
@@ -1156,7 +1179,7 @@ void euq_compute_temporal_metrics(
 
   int frame_elems = H * W * C;
   int total = T * frame_elems;
-  euq_compute_quality_metrics(ref, cand, total, (W * C >= 8 && W * C <= 128) ? W * C : 64, &out->spatial);
+  euq_dit_compute_quality_metrics(ref, cand, total, (W * C >= 8 && W * C <= 128) ? W * C : 64, &out->spatial);
 
   if (T < 2) {
     out->dt_psnr_db = out->spatial.psnr_db;
@@ -1195,14 +1218,14 @@ void euq_compute_temporal_metrics(
   out->flicker_ratio = (sum_dref2 > 1e-18) ? sqrt(sum_err2 / sum_dref2) : 0.0;
 }
 
-void euq_compute_audio_metrics(
+void euq_dit_compute_audio_metrics(
     const float *ref, const float *cand, int n_samples,
     EuqTemporalMetrics *out) {
   if (!out) return;
   memset(out, 0, sizeof(*out));
   if (!ref || !cand || n_samples <= 0) return;
 
-  euq_compute_quality_metrics(ref, cand, n_samples, 64, &out->spatial);
+  euq_dit_compute_quality_metrics(ref, cand, n_samples, 64, &out->spatial);
 
   /* Scale-Invariant SDR (SI-SDR) */
   double dot = 0.0, ref2 = 0.0;
@@ -1284,16 +1307,16 @@ static int euq_dispatch_gemm_mode(
     const float *X, const float *W, const float *bias,
     int M, int N, int K, EuqDitMode mode, int svd_rank, float *Y_out) {
   if (mode == EUQ_DIT_MODE_FP16) {
-    return euq_ref_forward_fp16(X, W, bias, M, N, K, Y_out);
+    return euq_dit_ref_forward_fp16(X, W, bias, M, N, K, Y_out);
   }
   if (mode == EUQ_DIT_MODE_W8A8) {
-    return euq_ref_forward_w8a8(X, W, bias, M, N, K, Y_out);
+    return euq_dit_ref_forward_w8a8(X, W, bias, M, N, K, Y_out);
   }
   if (mode == EUQ_DIT_MODE_W4A8) {
-    return euq_ref_forward_w4a8(X, W, bias, M, N, K, 128, Y_out);
+    return euq_dit_ref_forward_w4a8(X, W, bias, M, N, K, 128, Y_out);
   }
   if (mode == EUQ_DIT_MODE_NAIVE_W4A4) {
-    return euq_ref_forward_naive_w4a4(X, W, bias, M, N, K, 0, Y_out);
+    return euq_dit_ref_forward_naive_w4a4(X, W, bias, M, N, K, 0, Y_out);
   }
 
   float *act_max = (float *)calloc((size_t)K, sizeof(float));
@@ -1370,13 +1393,13 @@ int euq_vae3d_eval_conv3d(
 
   int rc = 0;
   if ((int)mode < 0) {
-    rc = euq_ref_forward_fp32(X_col, W_mat, bias, M, Cout, K, Y_out);
+    rc = euq_dit_ref_forward_fp32(X_col, W_mat, bias, M, Cout, K, Y_out);
   } else {
     rc = euq_dispatch_gemm_mode(X_col, W_mat, bias, M, Cout, K, mode, svd_rank, Y_out);
   }
 
   if (rc == 0 && metrics_vs_ref && Y_ref) {
-    euq_compute_temporal_metrics(Y_ref, Y_out, T, H, W_dim, Cout, metrics_vs_ref);
+    euq_dit_compute_temporal_metrics(Y_ref, Y_out, T, H, W_dim, Cout, metrics_vs_ref);
   }
 
   free(X_col);
@@ -1415,7 +1438,7 @@ int euq_audio_eval_conv1d_snake(
 
   int rc = 0;
   if ((int)mode < 0) {
-    rc = euq_ref_forward_fp32(X_col, W_co_ci_k, bias, M, Cout, K, Y_out);
+    rc = euq_dit_ref_forward_fp32(X_col, W_co_ci_k, bias, M, Cout, K, Y_out);
   } else {
     rc = euq_dispatch_gemm_mode(X_col, W_co_ci_k, bias, M, Cout, K, mode, svd_rank, Y_out);
   }
@@ -1436,7 +1459,7 @@ int euq_audio_eval_conv1d_snake(
   }
 
   if (rc == 0 && metrics_vs_ref && Y_ref) {
-    euq_compute_audio_metrics(Y_ref, Y_out, T_len * Cout, metrics_vs_ref);
+    euq_dit_compute_audio_metrics(Y_ref, Y_out, T_len * Cout, metrics_vs_ref);
   }
 
   free(X_col);
@@ -1526,7 +1549,7 @@ static int euq_skip_jval(const char *s, size_t n, size_t *pos) {
   return 0;
 }
 
-int euq_st_open(const char *path, EuqSafetensors *out) {
+int euq_dit_st_open(const char *path, EuqSafetensors *out) {
   if (!path || !out) return -1;
   memset(out, 0, sizeof(*out));
   out->fd = -1;
@@ -1562,27 +1585,27 @@ int euq_st_open(const char *path, EuqSafetensors *out) {
   size_t jn = (size_t)hdr_len;
   size_t pos = 0;
   euq_skip_ws(js, jn, &pos);
-  if (pos >= jn || js[pos] != '{') { euq_st_close(out); return -1; }
+  if (pos >= jn || js[pos] != '{') { euq_dit_st_close(out); return -1; }
   pos++;
 
   int cap = 256;
   out->tensors = (EuqStTensorInfo *)calloc((size_t)cap, sizeof(EuqStTensorInfo));
-  if (!out->tensors) { euq_st_close(out); return -1; }
+  if (!out->tensors) { euq_dit_st_close(out); return -1; }
 
   while (pos < jn) {
     euq_skip_ws(js, jn, &pos);
     if (pos < jn && js[pos] == '}') break;
     char key[256];
-    if (euq_parse_jstr(js, jn, &pos, key, sizeof(key)) != 0) { euq_st_close(out); return -1; }
+    if (euq_parse_jstr(js, jn, &pos, key, sizeof(key)) != 0) { euq_dit_st_close(out); return -1; }
     euq_skip_ws(js, jn, &pos);
-    if (pos >= jn || js[pos] != ':') { euq_st_close(out); return -1; }
+    if (pos >= jn || js[pos] != ':') { euq_dit_st_close(out); return -1; }
     pos++;
 
     if (strcmp(key, "__metadata__") == 0) {
-      if (euq_skip_jval(js, jn, &pos) != 0) { euq_st_close(out); return -1; }
+      if (euq_skip_jval(js, jn, &pos) != 0) { euq_dit_st_close(out); return -1; }
     } else {
       euq_skip_ws(js, jn, &pos);
-      if (pos >= jn || js[pos] != '{') { euq_st_close(out); return -1; }
+      if (pos >= jn || js[pos] != '{') { euq_dit_st_close(out); return -1; }
       pos++;
       EuqStTensorInfo info;
       memset(&info, 0, sizeof(info));
@@ -1596,45 +1619,45 @@ int euq_st_open(const char *path, EuqSafetensors *out) {
         euq_skip_ws(js, jn, &pos);
         if (pos < jn && js[pos] == '}') { pos++; break; }
         char fk[64];
-        if (euq_parse_jstr(js, jn, &pos, fk, sizeof(fk)) != 0) { euq_st_close(out); return -1; }
+        if (euq_parse_jstr(js, jn, &pos, fk, sizeof(fk)) != 0) { euq_dit_st_close(out); return -1; }
         euq_skip_ws(js, jn, &pos);
-        if (pos >= jn || js[pos] != ':') { euq_st_close(out); return -1; }
+        if (pos >= jn || js[pos] != ':') { euq_dit_st_close(out); return -1; }
         pos++;
         if (strcmp(fk, "dtype") == 0) {
           char dt[32];
-          if (euq_parse_jstr(js, jn, &pos, dt, sizeof(dt)) != 0) { euq_st_close(out); return -1; }
+          if (euq_parse_jstr(js, jn, &pos, dt, sizeof(dt)) != 0) { euq_dit_st_close(out); return -1; }
           if (strcmp(dt, "F32") == 0) info.dtype = 0;
           else if (strcmp(dt, "F16") == 0) info.dtype = 1;
           else if (strcmp(dt, "BF16") == 0) info.dtype = 2;
           else if (strcmp(dt, "F8_E4M3") == 0) info.dtype = 3;
         } else if (strcmp(fk, "shape") == 0) {
           euq_skip_ws(js, jn, &pos);
-          if (pos >= jn || js[pos] != '[') { euq_st_close(out); return -1; }
+          if (pos >= jn || js[pos] != '[') { euq_dit_st_close(out); return -1; }
           pos++;
           while (pos < jn) {
             euq_skip_ws(js, jn, &pos);
             if (pos < jn && js[pos] == ']') { pos++; break; }
             uint64_t dim = 0;
-            if (euq_parse_ju64(js, jn, &pos, &dim) != 0) { euq_st_close(out); return -1; }
+            if (euq_parse_ju64(js, jn, &pos, &dim) != 0) { euq_dit_st_close(out); return -1; }
             if (info.ndim < 6) info.shape[info.ndim++] = (int64_t)dim;
             euq_skip_ws(js, jn, &pos);
             if (pos < jn && js[pos] == ',') pos++;
           }
         } else if (strcmp(fk, "data_offsets") == 0) {
           euq_skip_ws(js, jn, &pos);
-          if (pos >= jn || js[pos] != '[') { euq_st_close(out); return -1; }
+          if (pos >= jn || js[pos] != '[') { euq_dit_st_close(out); return -1; }
           pos++;
-          if (euq_parse_ju64(js, jn, &pos, &off0) != 0) { euq_st_close(out); return -1; }
+          if (euq_parse_ju64(js, jn, &pos, &off0) != 0) { euq_dit_st_close(out); return -1; }
           euq_skip_ws(js, jn, &pos);
-          if (pos >= jn || js[pos] != ',') { euq_st_close(out); return -1; }
+          if (pos >= jn || js[pos] != ',') { euq_dit_st_close(out); return -1; }
           pos++;
-          if (euq_parse_ju64(js, jn, &pos, &off1) != 0) { euq_st_close(out); return -1; }
+          if (euq_parse_ju64(js, jn, &pos, &off1) != 0) { euq_dit_st_close(out); return -1; }
           euq_skip_ws(js, jn, &pos);
-          if (pos >= jn || js[pos] != ']') { euq_st_close(out); return -1; }
+          if (pos >= jn || js[pos] != ']') { euq_dit_st_close(out); return -1; }
           pos++;
           have_off = 1;
         } else {
-          if (euq_skip_jval(js, jn, &pos) != 0) { euq_st_close(out); return -1; }
+          if (euq_skip_jval(js, jn, &pos) != 0) { euq_dit_st_close(out); return -1; }
         }
         euq_skip_ws(js, jn, &pos);
         if (pos < jn && js[pos] == ',') pos++;
@@ -1646,7 +1669,7 @@ int euq_st_open(const char *path, EuqSafetensors *out) {
         if (out->n_tensors >= cap) {
           int ncap = cap * 2;
           EuqStTensorInfo *np = (EuqStTensorInfo *)realloc(out->tensors, (size_t)ncap * sizeof(EuqStTensorInfo));
-          if (!np) { euq_st_close(out); return -1; }
+          if (!np) { euq_dit_st_close(out); return -1; }
           out->tensors = np;
           cap = ncap;
         }
@@ -1659,7 +1682,7 @@ int euq_st_open(const char *path, EuqSafetensors *out) {
   return 0;
 }
 
-void euq_st_close(EuqSafetensors *st) {
+void euq_dit_st_close(EuqSafetensors *st) {
   if (!st) return;
   if (st->mapped && st->file_size > 0) munmap(st->mapped, st->file_size);
   if (st->fd >= 0) close(st->fd);
@@ -1668,7 +1691,7 @@ void euq_st_close(EuqSafetensors *st) {
   st->fd = -1;
 }
 
-const EuqStTensorInfo *euq_st_find(const EuqSafetensors *st, const char *name) {
+const EuqStTensorInfo *euq_dit_st_find(const EuqSafetensors *st, const char *name) {
   if (!st || !name) return NULL;
   for (int i = 0; i < st->n_tensors; i++) {
     if (strcmp(st->tensors[i].name, name) == 0) return &st->tensors[i];
@@ -1676,16 +1699,18 @@ const EuqStTensorInfo *euq_st_find(const EuqSafetensors *st, const char *name) {
   return NULL;
 }
 
-int euq_st_read_f32(const EuqSafetensors *st, const EuqStTensorInfo *info, float *dst, size_t max_elems) {
+int euq_dit_st_read_f32(const EuqSafetensors *st, const EuqStTensorInfo *info, float *dst, size_t max_elems) {
   if (!st || !st->mapped || !info || !dst) return -1;
   size_t elems = 1;
   for (int i = 0; i < info->ndim; i++) {
     if (info->shape[i] <= 0) return -1;
-    elems *= (size_t)info->shape[i];
+    size_t dim = (size_t)info->shape[i];
+    if (dim > SIZE_MAX / elems) return -1;
+    elems *= dim;
   }
   if (elems > max_elems) return -1;
   size_t bpe = (info->dtype == 0) ? 4u : ((info->dtype == 1 || info->dtype == 2) ? 2u : ((info->dtype == 3) ? 1u : 0u));
-  if (bpe == 0u || elems * bpe > info->data_bytes) return -1;
+  if (bpe == 0u || elems > SIZE_MAX / bpe || elems * bpe > info->data_bytes) return -1;
   if (info->data_off > st->file_size || info->data_bytes > st->file_size - info->data_off) return -1;
 
   const uint8_t *src = st->mapped + info->data_off;
@@ -1695,17 +1720,17 @@ int euq_st_read_f32(const EuqSafetensors *st, const EuqStTensorInfo *info, float
     for (size_t i = 0; i < elems; i++) {
       uint16_t h = 0;
       memcpy(&h, src + i * 2u, 2);
-      dst[i] = euq_f16_to_f32(h);
+      dst[i] = euq_dit_f16_to_f32(h);
     }
   } else if (info->dtype == 2) {
     for (size_t i = 0; i < elems; i++) {
       uint16_t b = 0;
       memcpy(&b, src + i * 2u, 2);
-      dst[i] = euq_bf16_to_f32(b);
+      dst[i] = euq_dit_bf16_to_f32(b);
     }
   } else if (info->dtype == 3) {
     for (size_t i = 0; i < elems; i++) {
-      dst[i] = euq_fp8_e4m3_to_f32(src[i]);
+      dst[i] = euq_dit_fp8_e4m3_to_f32(src[i]);
     }
   } else {
     return -1;

@@ -20,27 +20,27 @@ static int test_fp16_and_fwht(void) {
   /* 1. FP16 round-trip sanity */
   const float vals[] = {0.0f, -0.0f, 1.0f, -1.0f, 0.125f, 3.140625f, -42.5f, 65504.0f, 1e-5f};
   for (size_t i = 0; i < sizeof(vals) / sizeof(vals[0]); i++) {
-    uint16_t h = euq_f32_to_f16(vals[i]);
-    float f = euq_f16_to_f32(h);
+    uint16_t h = euq_dit_f32_to_f16(vals[i]);
+    float f = euq_dit_f16_to_f32(h);
     CHECK(fabsf(f - vals[i]) <= fabsf(vals[i]) * 2e-3f + 2e-5f, "FP16 round-trip error");
   }
-  CHECK(euq_f16_to_f32(euq_f32_to_f16(NAN)) == 0.0f, "FP16 NaN sanitize");
+  CHECK(euq_dit_f16_to_f32(euq_dit_f32_to_f16(NAN)) == 0.0f, "FP16 NaN sanitize");
 
   /* 2. Block-64 FWHT orthogonality & involution */
   uint64_t rng = 0x123456789ABCDEF0ULL;
   float orig[64], v[64];
   double n0 = 0.0;
   for (int i = 0; i < 64; i++) {
-    orig[i] = euq_randn_f32(&rng);
+    orig[i] = euq_dit_randn_f32(&rng);
     v[i] = orig[i];
     n0 += (double)orig[i] * (double)orig[i];
   }
-  euq_fwht64_inplace(v);
+  euq_dit_fwht64_inplace(v);
   double n1 = 0.0;
   for (int i = 0; i < 64; i++) n1 += (double)v[i] * (double)v[i];
   CHECK(fabs(n1 - n0) < 1e-4 * n0, "FWHT64 norm preservation");
 
-  euq_fwht64_inplace(v); /* H_64 is symmetric orthogonal -> involution */
+  euq_dit_fwht64_inplace(v); /* H_64 is symmetric orthogonal -> involution */
   double max_err = 0.0;
   for (int i = 0; i < 64; i++) {
     double e = fabs((double)v[i] - (double)orig[i]);
@@ -65,7 +65,7 @@ static int test_randomized_svd_and_outlier_rescue(void) {
 
   for (int n = 0; n < N; n++) {
     for (int k = 0; k < K; k++) {
-      float w = euq_randn_f32(&rng) * 0.05f;
+      float w = euq_dit_randn_f32(&rng) * 0.05f;
       /* Realistic DiT: hot activation channels have smaller weights so signal is distributed */
       if (k == 7 || k == 63 || k == 131 || k == 219) w *= 0.08f;
       W[(size_t)n * (size_t)K + (size_t)k] = w;
@@ -73,7 +73,7 @@ static int test_randomized_svd_and_outlier_rescue(void) {
   }
   for (int m = 0; m < M; m++) {
     for (int k = 0; k < K; k++) {
-      float x = euq_randn_f32(&rng);
+      float x = euq_dit_randn_f32(&rng);
       /* Inject 120x diffusion activation outliers on 4 hot channels */
       if (k == 7 || k == 63 || k == 131 || k == 219) x *= 120.0f;
       X[(size_t)m * (size_t)K + (size_t)k] = x;
@@ -81,8 +81,8 @@ static int test_randomized_svd_and_outlier_rescue(void) {
     }
   }
 
-  CHECK(euq_ref_forward_fp32(X, W, NULL, M, N, K, Y_ref) == 0, "fp32 ref");
-  CHECK(euq_ref_forward_naive_w4a4(X, W, NULL, M, N, K, 0, Y_naive) == 0, "naive w4a4");
+  CHECK(euq_dit_ref_forward_fp32(X, W, NULL, M, N, K, Y_ref) == 0, "fp32 ref");
+  CHECK(euq_dit_ref_forward_naive_w4a4(X, W, NULL, M, N, K, 0, Y_naive) == 0, "naive w4a4");
 
   EuqSvd4Config cfg = euq_svd4_default_config(16, 128, 1);
   EuqSvd4Tensor packed;
@@ -91,9 +91,9 @@ static int test_randomized_svd_and_outlier_rescue(void) {
   CHECK(euq_svd4_ref_forward_w6a8(X, &packed, NULL, M, Y_step6) == 0, "stepmix w6a8 ref");
 
   EuqQualityMetrics q_naive, q_svd4, q_step6;
-  euq_compute_quality_metrics(Y_ref, Y_naive, M * N, N, &q_naive);
-  euq_compute_quality_metrics(Y_ref, Y_svd4, M * N, N, &q_svd4);
-  euq_compute_quality_metrics(Y_ref, Y_step6, M * N, N, &q_step6);
+  euq_dit_compute_quality_metrics(Y_ref, Y_naive, M * N, N, &q_naive);
+  euq_dit_compute_quality_metrics(Y_ref, Y_svd4, M * N, N, &q_svd4);
+  euq_dit_compute_quality_metrics(Y_ref, Y_step6, M * N, N, &q_step6);
 
   printf("  [CPU outlier 120x test] Naive W4A4: SQNR=%.2f dB cos=%.5f | "
          "EUQ-SVD4: SQNR=%.2f dB cos=%.5f | StepMix W6A8: SQNR=%.2f dB cos=%.5f\n",
@@ -123,13 +123,25 @@ static int test_randomized_svd_and_outlier_rescue(void) {
   /* Fuzz 2: truncation -> MUST reject */
   CHECK(euq_svd4_verify_cartridge_blob(&desc, blob, (size_t)desc.total_bytes - 1u) != 0, "reject trunc");
 
-  /* Fuzz 3: bad fmt_id, misaligned plane, OOB step_r2 -> MUST reject */
+  /* Fuzz 3: bad fmt_id, misaligned/OOB planes (scales, smooth, svd_u, svd_v, step_r2) -> MUST reject */
   EuqDitCartridgeDesc bad = desc;
   bad.fmt_id = 999u;
   CHECK(euq_svd4_verify_cartridge_blob(&bad, blob, (size_t)desc.total_bytes) != 0, "reject bad fmt");
   bad = desc;
   bad.scales_off += 1u;
-  CHECK(euq_svd4_verify_cartridge_blob(&bad, blob, (size_t)desc.total_bytes) != 0, "reject unaligned");
+  CHECK(euq_svd4_verify_cartridge_blob(&bad, blob, (size_t)desc.total_bytes) != 0, "reject unaligned scales");
+  bad = desc;
+  bad.scales_off = bad.total_bytes;
+  CHECK(euq_svd4_verify_cartridge_blob(&bad, blob, (size_t)desc.total_bytes) != 0, "reject oob scales");
+  bad = desc;
+  bad.smooth_off = bad.total_bytes;
+  CHECK(euq_svd4_verify_cartridge_blob(&bad, blob, (size_t)desc.total_bytes) != 0, "reject oob smooth");
+  bad = desc;
+  bad.svd_u_off = bad.total_bytes;
+  CHECK(euq_svd4_verify_cartridge_blob(&bad, blob, (size_t)desc.total_bytes) != 0, "reject oob svd_u");
+  bad = desc;
+  bad.svd_v_off = 128u; /* misaligned (not 256B) */
+  CHECK(euq_svd4_verify_cartridge_blob(&bad, blob, (size_t)desc.total_bytes) != 0, "reject misalign svd_v");
   bad = desc;
   bad.step_r2_off = bad.total_bytes;
   CHECK(euq_svd4_verify_cartridge_blob(&bad, blob, (size_t)desc.total_bytes) != 0, "reject oob r2");
@@ -155,12 +167,12 @@ static int test_vae3d_causality_and_audio_snake(void) {
   float *Y2 = (float *)malloc(y_sz * sizeof(float));
   CHECK(X1 && X2 && W && Y1 && Y2, "OOM");
 
-  for (size_t i = 0; i < x_sz; i++) X1[i] = euq_randn_f32(&rng);
+  for (size_t i = 0; i < x_sz; i++) X1[i] = euq_dit_randn_f32(&rng);
   memcpy(X2, X1, x_sz * sizeof(float));
   /* Perturb ONLY the last frame t = 3 */
   size_t frame_x = (size_t)H * Wd * Cin;
   for (size_t i = 0; i < frame_x; i++) X2[3 * frame_x + i] += 50.0f;
-  for (size_t i = 0; i < w_sz; i++) W[i] = euq_randn_f32(&rng) * 0.1f;
+  for (size_t i = 0; i < w_sz; i++) W[i] = euq_dit_randn_f32(&rng) * 0.1f;
 
   CHECK(euq_vae3d_eval_conv3d(X1, W, NULL, T, H, Wd, Cin, Cout, kt, kh, kw, (EuqDitMode)-1, 0, Y1, NULL, NULL) == 0, "conv3d 1");
   CHECK(euq_vae3d_eval_conv3d(X2, W, NULL, T, H, Wd, Cin, Cout, kt, kh, kw, (EuqDitMode)-1, 0, Y2, NULL, NULL) == 0, "conv3d 2");
@@ -179,7 +191,7 @@ static int test_vae3d_causality_and_audio_snake(void) {
   float *Ya_q   = (float *)malloc((size_t)Ta * Ca * sizeof(float));
   CHECK(Xa && Wa && Al && Ya_ref && Ya_q, "OOM audio");
   for (int i = 0; i < Ta * Ca; i++) Xa[i] = sinf((float)i * 0.05f);
-  for (int i = 0; i < Ca * Ca * 3; i++) Wa[i] = euq_randn_f32(&rng) * 0.1f;
+  for (int i = 0; i < Ca * Ca * 3; i++) Wa[i] = euq_dit_randn_f32(&rng) * 0.1f;
   for (int c = 0; c < Ca; c++) Al[c] = 0.25f + 0.05f * (float)c;
 
   EuqTemporalMetrics am;
@@ -194,7 +206,7 @@ static int test_vae3d_causality_and_audio_snake(void) {
 
   /* Malformed safetensors fuzz rejection */
   EuqSafetensors st;
-  CHECK(euq_st_open("/nonexistent/path.safetensors", &st) != 0, "reject missing st");
+  CHECK(euq_dit_st_open("/nonexistent/path.safetensors", &st) != 0, "reject missing st");
 
   free(X1); free(X2); free(W); free(Y1); free(Y2);
   free(Xa); free(Wa); free(Al); free(Ya_ref); free(Ya_q);

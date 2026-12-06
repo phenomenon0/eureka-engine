@@ -5,12 +5,12 @@
 - **Code Artifacts:**
   - `quant/euq_dit.h` — Public C11 API, `.eukc` v1 aligned format IDs (`EUQ_FMT_SVD4_S4=30`, `EUQ_FMT_SVD4_STEP6=31`, `EUQ_FMT_VAE3D_MIX=32`), 256B split-plane descriptors, quality & temporal-flicker metrics
   - `quant/euq_dit.c` — Zero-dependency C11 offline SmoothQuant (`α=0.80`), Randomized Truncated SVD (`q=2` power iters + Jacobi eigensolver), Block-64 Rademacher FWHT, 128B warp-swizzled `m16n8k64.s4` + nested `+2 bpw` packer, Castagnoli CRC32C verifier, 3D Causal Conv & `Conv1D+Snake` evaluators, bounds-checked safetensors reader
-  - `quant/euq_dit.cuh` — Zero-spill `sm_80..sm_120` CUDA kernels: real Ampere `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` (`EUQ-SVD4-ROW` & `EUQ-SVD4-G128`) with fused `m16n8k16.f16` Rank-16/32 HMMA epilogue, zero-reload `EUQ-StepMix W6A8` (`q6 = (q4<<2) + (u2-2)` -> `m16n8k32.s8`), single-pass warp-shuffle FWHT64 activation quant, double-buffered `cp.async` `proj_v`, paired FP16/W8A8/W4A8 baselines, GPU 3D Causal `im2col` & `Snake`
+  - `quant/euq_dit.cuh` — Zero-spill `sm_75..sm_120` CUDA kernels (Ampere `sm_80+` PTX guarded cleanly for `sm_75` compilation): real Ampere `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` (`EUQ-SVD4-ROW` & `EUQ-SVD4-G128`) with fused `m16n8k16.f16` Rank-16/32 HMMA epilogue, zero-reload `EUQ-StepMix W6A8` (`q6 = (q4<<2) + (u2-2)` -> `m16n8k32.s8`), alignment-safe single-pass warp-shuffle FWHT64 activation quant, double-buffered `cp.async` `proj_v` (odd/non-mult-of-8 `K` safe), paired FP16/W8A8/W4A8 baselines, GPU 3D Causal `im2col` & `Snake`
   - `quant/euq_dit_test.c` — C11 unit, orthogonality, causality & corrupt-blob fuzz suite
   - `quant/euq_dit_bench.cu` — RTX 3090 GPU-vs-CPU verifier, paired roofline benchmark, real checkpoint & 20-step trajectory harness
 - **Receipts & Raw Logs:**
   - Machine-readable JSON receipt: `receipts/quant-research/dit_metrics.json`
-  - Scratch logs & binaries (`/var/tmp/eureka-swarm-build/quant-research/dit/`): `gemm_roofline.txt`, `dit_real.txt`, `stepmix.txt`, `vae3d.txt`, `final_gate.log`
+  - Scratch logs & binaries (`/var/tmp/eureka-swarm-build/quant-research/dit/`): `gemm_roofline.txt`, `gemm_roofline_r2.txt`, `dit_real.txt`, `stepmix.txt`, `vae3d.txt`, `final_gate.log`, `final_gate_r2.log`, `final_gate_r2_part2.log`
 
 ---
 
@@ -31,7 +31,7 @@ Aligned with `/home/omen/agent-lib/TOLERANCE-DOCTRINE.md` and `/home/omen/agent-
 2. **`EUQ-SVD4` Gate:** Effective bitrate `<= 4.50 bpw` (rank-16/32 overhead `< 1.5%`–`3%` of FP16), paired RTX 3090 speedup `>= 2.0×` vs FP16 HMMA (`>= 300 TOPS` core on large DiT shapes), and single-layer / trajectory `Cosine >= 0.995`, `SQNR >= 23 dB`, `PSNR >= 34 dB`, `SSIM >= 0.965` on real checkpoints under `50×–200×` outliers.
 3. **`EUQ-StepMix` Gate:** Base 4-bit + optional `+2 bpw` nested plane (`ZERO` reload, `0` extra scales); 20-step nonlinear flow-matching trajectory `PSNR >= 40 dB` (target `40–46+ dB`), `SSIM >= 0.985`, `Cosine >= 0.9985`, net trajectory faster than FP16 (`>= 1.5×–2.1×`).
 4. **`EUQ-VAE3D` Gate:** Measure BOTH spatial (`PSNR`, `SSIM`, `Cosine`, `SQNR`) AND inter-frame temporal flicker (`Δt-L1`, `Δt-PSNR`, `Flicker Ratio`) on real 3D Causal Video VAE weights + Audio `Conv1D+Snake` (`SI-SDR`, `LSD`); explicitly separate safe interior convs from sensitive boundary/temporal layers.
-5. **Engineering Gate:** `ptxas -v` **0 B stack / 0 B STL / 0 B LDL** across `sm_80..sm_120`; `compute-sanitizer` `memcheck` & `initcheck` **0 errors**; Clang-21 ASan+UBSan+LSan + Valgrind **0 errors / 0 B lost**; strict `-Wall -Wextra -Werror -pedantic`, `cppcheck`, `semgrep p/c`, `make verify`, `git diff --check` **PASS**.
+5. **Engineering Gate:** `ptxas -v` **0 B stack / 0 B STL / 0 B LDL** across `sm_75..sm_120`; cross-lane 3-lane link (`euq_llm + euq_mm + euq_dit`) **0 symbol collisions**; `compute-sanitizer` `memcheck` & `initcheck` **0 errors** (including odd & non-mult-of-8 `K`); Clang-21 ASan+UBSan+LSan + Valgrind **0 errors / 0 B lost**; strict `-Wall -Wextra -Werror -pedantic`, `cppcheck`, `semgrep p/c`, `make verify`, `git diff --check` **PASS**.
 
 ### 1.3 `.eukc` v1 Cartridge ABI Alignment (`quant/euq_cartridge.h`)
 Verified via 7 compile-time `_Static_assert`s against `@quant-multimodal-quality`'s finalized `quant/euq_cartridge.h`:
@@ -186,27 +186,28 @@ On interior 3D convs, `W4A8` (`Δt-PSNR = 40.86 dB`, `Flicker = 0.141`) beats `E
 
 ---
 
-## 6. Post-Edit Engineering, Security & Sanitizer Gate Receipts (`final_gate.log`)
+## 6. Post-Edit Engineering, Security & Sanitizer Gate Receipts (`final_gate_r2.log`, `final_gate_r2_part2.log`, `gemm_roofline_r2.txt`)
 
-All 7 mandatory gates were executed **after the final source edit** (`0` waivers, `0` skips):
-1. **5-Arch `ptxas -v` Zero-Spill Gate (`sm_80, sm_86, sm_89, sm_90, sm_120`):** **`85/85` (`17 kernels × 5 archs`) = `0 B` stack frame / `0 B` spill stores / `0 B` spill loads** AND `0` `nvcc` warnings.
-2. **Strict Compilers & `.eukc` v1 ABI Check:** `clang-21` (`-std=c11 -O3 -Wall -Wextra -Werror -pedantic`), `gcc` (`-std=c11 -O3 -Wall -Wextra -Werror -pedantic`), `nvcc` (`-Xcompiler "-Wall -Wextra -Werror"`), and `7/7` `_Static_assert` checks against `quant/euq_cartridge.h` = **0 warnings / 0 errors**.
-3. **Clang-21 ASan + UBSan + LSan (`-fsanitize=address,undefined,leak -fno-sanitize-recover=all`):** `euq_dit_test` (FP16, FWHT64 orthogonality, Randomized SVD, 120× outlier rescue, `.eukc` CRC32C roundtrip + 5 corrupt-blob fuzz cases, strict 3D causal zero-future-leak test, `Conv1D+Snake`) = **0 errors, 0 leaks, ALL PASSED**.
-4. **Valgrind (`--leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --error-exitcode=1`):** `61 allocs, 61 frees`, `0 bytes in 0 blocks`, **`ERROR SUMMARY: 0 errors from 0 contexts`**.
-5. **Static Analysis:** `cppcheck --enable=warning,performance,portability --error-exitcode=1` (`euq_dit.{h,c}`, `euq_dit_test.c`) = **0 findings**; `semgrep --config p/c --error` (all 5 `quant/euq_dit*` files) = **0 findings**.
-6. **RTX 3090 `compute-sanitizer` (aligned `256×256×512` & non-128-multiple `144×144×256` across all 7 GPU paths vs CPU reference, `cos = 0.999998–1.000000`):**
-   - `--tool memcheck --error-exitcode=1`: **`ERROR SUMMARY: 0 errors`**.
-   - `--tool initcheck --error-exitcode=1`: **`ERROR SUMMARY: 0 errors`**.
-7. **Repo Hygiene (`make verify` & `git diff --check`):** **PASS** (581 files GPL-TTS check, formats check, neutral check, host/server/batch/JSON regression tests).
+All 8 mandatory gates were executed **after the final R2 source edit** (`0` waivers, `0` skips), closing every `#187` QA finding (`P0-1` `euq_dit_*` cross-lane symbol namespacing + comment hygiene, `P0-2` odd & non-mult-of-8 `K` alignment safety in `proj_v` and all 4 `act_quant` kernels, `P1-3` complete 6-plane blob verification + safetensors `SIZE_MAX` overflow guards + GPU scratch bounds checks, and `#186` `sm_75` PTX guard):
+1. **6-Arch `ptxas -v` Zero-Spill Gate (`sm_75, sm_80, sm_86, sm_89, sm_90, sm_120`):** **`102/102` (`17 kernels × 6 archs`) = `0 B` stack frame / `0 B` spill stores / `0 B` spill loads** AND `0` `nvcc` warnings (`final_gate_r2.log`).
+2. **Cross-Lane 4-Header Compile, 3-Lane Link & `.eukc` v1 ABI Check:** `clang-21` & `gcc` (`-std=c11 -O3 -Wall -Wextra -Werror -pedantic`), `nvcc` (`-Xcompiler "-Wall -Wextra -Werror"`), `8/8` `_Static_assert` checks against `quant/euq_cartridge.h`, and full 3-lane link (`merged euq_llm.c + euq_mm.c + euq_dit.c`) verified via `nm -g --defined-only` = **`0` duplicate global symbols / `0` warnings / `0` errors** (`final_gate_r2.log`, `final_gate_r2_part2.log`).
+3. **Clang-21 ASan + UBSan + LSan (`-fsanitize=address,undefined,leak -fno-sanitize-recover=all`):** `euq_dit_test` (FP16, FWHT64 orthogonality, Randomized SVD, 120× outlier rescue, `.eukc` CRC32C roundtrip + 6-plane offset/alignment/truncation/CRC corrupt-blob fuzz suite, strict 3D causal zero-future-leak test, `Conv1D+Snake`) = **0 errors, 0 leaks, ALL PASSED** (`final_gate_r2.log`).
+4. **Valgrind (`--leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=all --error-exitcode=1`):** `61 allocs, 61 frees`, `0 bytes in 0 blocks`, **`ERROR SUMMARY: 0 errors from 0 contexts`** (`final_gate_r2.log`).
+5. **Static Analysis:** `cppcheck --enable=warning,performance,portability --error-exitcode=1` (`euq_dit.{h,c}`, `euq_dit_test.c`) = **0 findings**; `semgrep --config p/c --error` (all 5 `quant/euq_dit*` files) = **0 findings** (`final_gate_r2.log`).
+6. **RTX 3090 `compute-sanitizer` (aligned `256×256×512`, non-128-multiple `144×144×256`, non-mult-of-8 `M=32,N=48,K=100`, odd `M=48,N=33,K=27`, plus scratch-bounds negative API check; `cos = 0.999988–1.000000`, `sqnr = 46.36–134.82 dB`):**
+   - `--tool memcheck --error-exitcode=1`: **`ERROR SUMMARY: 0 errors`** (`final_gate_r2.log`).
+   - `--tool initcheck --error-exitcode=1`: **`ERROR SUMMARY: 0 errors`** (`final_gate_r2.log`).
+7. **R2 Roofline Non-Regression Sanity (`gemm_roofline_r2.txt`, locked RTX 3090 @ `52°C`):** `EUQ-SVD4-ROW (r=16)` sustains **`314.9–339.4 TOPS` core** (`5.28×–5.88×` vs FP16) and **`177.3–278.1 TOPS` e2e** (`3.42×–4.65×` vs FP16) — zero throughput regression from alignment guards.
+8. **Repo Hygiene (`make verify` & `git diff --check`):** **PASS** (581 files GPL-TTS check, formats check, neutral check, host/server/multislots/batch/cont/Android JSON regression tests; `final_gate_r2_part2.log`).
 
 ---
 
 ## SUMMARY
 
-We invented, implemented in clean zero-dependency C11 + zero-spill `sm_80..sm_120` CUDA (`quant/euq_dit.{h,c,cuh}`), aligned 1:1 with `.eukc` v1 (`quant/euq_cartridge.h`), and rigorously gated on real production checkpoints (`LTX-2.3-22B-BF16`, `Z-Image-Turbo-BF16`, `ACE-Step-3.5B-BF16`, `Qwen-Image/Wan 3D Causal Video VAE`, `FLUX.2 VAE`, and `MiniMax Audio Conv1D+Snake Vocoder`) three novel multimodal quantization schemes for 1× RTX 3090:
+We invented, implemented in clean zero-dependency C11 + zero-spill `sm_75..sm_120` CUDA (`quant/euq_dit.{h,c,cuh}`), aligned 1:1 with `.eukc` v1 (`quant/euq_cartridge.h`), and rigorously gated on real production checkpoints (`LTX-2.3-22B-BF16`, `Z-Image-Turbo-BF16`, `ACE-Step-3.5B-BF16`, `Qwen-Image/Wan 3D Causal Video VAE`, `FLUX.2 VAE`, and `MiniMax Audio Conv1D+Snake Vocoder`) three novel multimodal quantization schemes for 1× RTX 3090:
 
-1. **`EUQ-SVD4` (`EUQ_FMT_SVD4_S4`, KEEP):** Unlocks Ampere's 568-TOPS `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` engine via aggressive SmoothQuant (`α=0.80`) + Randomized SVD Rank-16/32 FP16 branch fused directly into the epilogue (`m16n8k16.f16` reusing dead smem) + zero-smem warp-shuffle Block-64 FWHT. Achieves **`313–339 TOPS` core (`5.25×–5.95×` vs FP16)** and **`180–277 TOPS` full end-to-end (`3.48×–4.65×` vs FP16, `1.40×–1.74×` faster than W8A8)** at `4.10–4.35 bpw` while **outperforming `W8A8-IMMA` in quality on all 4 real DiT benchmarks (`+0.19` to `+11.28 dB` SQNR)** and rescuing `+16.7` to `+29.7 dB` over `Naive W4A4`.
+1. **`EUQ-SVD4` (`EUQ_FMT_SVD4_S4`, KEEP):** Unlocks Ampere's 568-TOPS `mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32` engine via aggressive SmoothQuant (`α=0.80`) + Randomized SVD Rank-16/32 FP16 branch fused directly into the epilogue (`m16n8k16.f16` reusing dead smem) + zero-smem warp-shuffle Block-64 FWHT. Achieves **`313–339 TOPS` core (`5.25×–5.95×` vs FP16)** and **`180–278 TOPS` full end-to-end (`3.42×–4.65×` vs FP16, `1.40×–1.74×` faster than W8A8)** at `4.10–4.35 bpw` while **outperforming `W8A8-IMMA` in quality on all 4 real DiT benchmarks (`+0.19` to `+11.28 dB` SQNR)** and rescuing `+16.7` to `+29.7 dB` over `Naive W4A4`.
 2. **`EUQ-StepMix` (`EUQ_FMT_SVD4_STEP6`, KEEP):** Exact bit-nested `4 + 2` split-plane residual cartridge (`q6 = (q4<<2) + (u2-2)`, zero weight reload, zero extra scales) running early noisy steps (`t >= 0.25`) at `W4A4` and final detail steps (`t < 0.25`) at `W6A8`. Delivers **`PSNR 43.20–47.66 dB` / `SSIM 0.9971–0.9988`** (`+4.4` to `+8.9 dB` over W8A8) across a 20-step real `LTX-2.3` nonlinear flow-matching trajectory at **`1.57×–2.15×`** faster than FP16.
 3. **`EUQ-VAE3D` (`EUQ_FMT_VAE3D_MIX`, KEEP):** Discovered that real 3D Causal VAE `time_conv` has `kurt = 917.5` (`2.4%` of params) and proved that 4-bit activation quantization injects frame-uncorrelated temporal flicker; keeping `2.6%` boundary/`time_conv` at `FP16` (and Audio `conv_post`/`Snake α` at `FP16`/`FP32`) while running the `97.3%` interior 3D convs at `EUQ-StepMix W6A8` achieves **`Δt-PSNR = 54.0–57.2 dB` (`Flicker = 0.021–0.023`, `3×–6×` less flicker than `W8A8` at 22% fewer bits)** and Audio **`SI-SDR = 40.1 dB`, `LSD = 0.195 dB`**.
 
-All 7 post-edit engineering, sanitizer, and zero-spill gates (`85/85` `sm_80..sm_120` `0 B` stack/STL/LDL, `compute-sanitizer memcheck+initcheck` `0` errors, ASan+UBSan+LSan + Valgrind `0` errors/`0 B` lost, `cppcheck`+`semgrep` `0`, `make verify` PASS) are green and verified.
+All 8 post-edit R2 engineering, cross-lane link, sanitizer, and zero-spill gates (`102/102` `sm_75..sm_120` `0 B` stack/STL/LDL, 3-lane link `0` duplicate symbols, `compute-sanitizer memcheck+initcheck` `0` errors incl. `K=100` & odd `N=33,K=27`, ASan+UBSan+LSan + Valgrind `0` errors/`0 B` lost, `cppcheck`+`semgrep` `0`, `make verify` PASS) are green and verified.
