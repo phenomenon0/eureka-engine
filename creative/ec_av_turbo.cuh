@@ -99,6 +99,8 @@ void ec_av_build_lora_sig(
 void ec_av_fill_gaussian(float *dst, size_t n, uint64_t init_state);
 
 void ec_av_build_fp8_lut(float out_lut[256]);
+void ec_av_fp8_to_bf16_scaled(
+    const uint8_t *src_fp8_d, float scale, uint16_t *dst_bf16_d, size_t n, cudaStream_t stream);
 
 int ec_av_stream_bf16_into(
     const ec_safetensors_t *st, const char *name, uint16_t *dst_d,
@@ -144,6 +146,78 @@ uint16_t *ec_av_vae_get_bf16(ec_av_vae_cache_t *vc, const ec_safetensors_t *st, 
 uint16_t *ec_av_vae_get_ohwi_3x3_bf16(
     ec_av_vae_cache_t *vc, const ec_safetensors_t *st, const char *name,
     int Cout, int Cin, int pad_cin_to, cudaStream_t stream);
+
+// Shared 2D NHWC AutoencoderKL VAE Building Blocks (FLUX.2 + Z-Image)
+int ec_av_vae_gn_silu_nhwc(
+    ec_av_vae_cache_t *vc, const ec_safetensors_t *st, const char *prefix,
+    const float *x_nhwc, uint16_t *y_bf16, float *stats64_d,
+    int M, int C, int apply_silu, cudaStream_t stream);
+
+int ec_av_vae_conv3x3_nhwc(
+    ec_av_vae_cache_t *vc, const ec_safetensors_t *st, const char *prefix,
+    const uint16_t *x_bf16, const float *res_f32, float *y_f32, uint16_t *y_bf16,
+    int H, int W, int Cin, int Cout, int pad_cin_to, cudaStream_t stream);
+
+int ec_av_vae_resnet_nhwc(
+    ec_av_vae_cache_t *vc, const ec_safetensors_t *st,
+    const char *prefix, const char *shortcut_name,
+    float *cur, float *nxt, float *h_opt, uint16_t *tmp_bf16, float *stats64_d,
+    int Cin, int Cout, int H, int W, cudaStream_t stream);
+
+int ec_av_vae_mid_attn_nhwc(
+    ec_av_vae_cache_t *vc, const ec_safetensors_t *st,
+    const char *prefix, int ldm_keys,
+    float *x_nhwc, uint16_t *qkv_bf_scratch, float *out_f32_scratch,
+    uint16_t *tmp_bf16, float *stats64_d,
+    int C, int H, int W, cudaStream_t stream);
+
+// Shared 8-Slot Host LRU Prompt Embedding Cache + Qwen3-4B Streaming Helpers (FLUX.2 + Z-Image)
+#define EC_AV_PROMPT_CACHE_SLOTS 8
+typedef struct {
+  int       valid;
+  int       L;
+  uint64_t  lru_tick;
+  char      key[4096];
+  uint16_t *emb_bf16;
+  size_t    cap_elems;
+} ec_av_prompt_slot_t;
+
+typedef struct {
+  ec_av_prompt_slot_t slots[EC_AV_PROMPT_CACHE_SLOTS];
+  uint64_t            clock;
+} ec_av_prompt_cache_t;
+
+ec_av_prompt_slot_t *ec_av_prompt_cache_find(ec_av_prompt_cache_t *pc, const char *key);
+ec_av_prompt_slot_t *ec_av_prompt_cache_alloc(
+    ec_av_prompt_cache_t *pc, const char *key, int L, size_t elems);
+void ec_av_prompt_cache_free(ec_av_prompt_cache_t *pc);
+
+int ec_av_qwen3_embed_lookup(
+    const ec_safetensors_t *st, const int32_t *ids, int L, int E, float *x_d, cudaStream_t stream);
+
+typedef struct {
+  float    *x_d, *q_d, *k_d, *v_d, *qh_d, *kh_d, *vh_d, *o_d, *g_d, *u_d;
+  uint16_t *h_bf, *ao_bf, *mlp_bf, *tmp_w_bf;
+  int8_t   *act_q8;
+  float    *act_sc;
+  float    *ln1, *ln2, *qn, *kn;
+  uint16_t *wq, *wk, *wv, *wo, *wg, *wu, *wd;
+} ec_av_qwen3_ws_t;
+
+int ec_av_qwen3_ws_alloc(
+    ec_av_qwen3_ws_t *ws, int L, int E, int Hq, int Hkv, int D, int F,
+    int alloc_stream_w, int alloc_q8);
+void ec_av_qwen3_ws_free(ec_av_qwen3_ws_t *ws, int keep_x_d);
+void ec_av_qwen3_stream_layer_weights(
+    const ec_safetensors_t *st, int layer_idx, ec_av_qwen3_ws_t *ws,
+    int E, int Hq, int Hkv, int D, int F, cudaStream_t stream);
+void ec_av_qwen3_bf16_layer_fwd(
+    ec_av_qwen3_ws_t *ws,
+    const float *ln1, const float *ln2, const float *qn, const float *kn,
+    const uint16_t *wq, const uint16_t *wk, const uint16_t *wv, const uint16_t *wo,
+    const uint16_t *wg, const uint16_t *wu, const uint16_t *wd,
+    const uint8_t *mask_d, int L, int E, int Hq, int Hkv, int D, int F,
+    float attn_scale, cudaStream_t stream);
 
 // ===========================================================================
 // 5. Adaptive TeaCache / MagCache GPU Relative-L1 Residual Controller

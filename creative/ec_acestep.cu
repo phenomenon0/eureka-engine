@@ -137,17 +137,9 @@ __global__ void k_as_slice_mu64(const float *in128, float *out64, int T) {
 
 #ifdef __CUDACC__
 // GPU Weight-Norm Fold + Transpose for Conv1d(Cout, Cin, K) -> [Cout, K * Cin] F32 or BF16!
-// 1 block per oc (256 threads): exact double-precision L2 norm + 800 GB/s transposed write.
-__global__ void k_as_wn_conv1d_fold(
-    const float *__restrict__ g,
-    const float *__restrict__ v_f32, const uint16_t *__restrict__ v_bf16,
-    float *__restrict__ out_f32, uint16_t *__restrict__ out_bf16,
-    int Cout, int Cin, int K) {
-  int oc = blockIdx.x;
-  if (oc >= Cout) return;
+static __device__ __forceinline__ double as_wn_row_scale(
+    double g_val, const float *v_f32, const uint16_t *v_bf16, long base, long row_elems) {
   int tid = threadIdx.x;
-  long row_elems = (long)Cin * K;
-  long base = (long)oc * row_elems;
   double ss = 0.0;
   for (long i = tid; i < row_elems; i += blockDim.x) {
     double val = v_f32 ? (double)v_f32[base + i] : (double)as_bf16_to_f32(v_bf16[base + i]);
@@ -156,14 +148,25 @@ __global__ void k_as_wn_conv1d_fold(
   __shared__ double sm[256];
   sm[tid] = ss;
   __syncthreads();
-  for (int s = 128; s > 0; s >>= 1) {
-    if (tid < s) sm[tid] += sm[tid + s];
+  for (int step = 128; step > 0; step >>= 1) {
+    if (tid < step) sm[tid] += sm[tid + step];
     __syncthreads();
   }
-  double scale = (double)g[oc] / (sqrt(sm[0]) + 1e-12);
-  for (long i = tid; i < row_elems; i += blockDim.x) {
-    int ic = (int)(i / K);
-    int k  = (int)(i % K);
+  return g_val / (sqrt(sm[0]) + 1e-12);
+}
+
+// 1 block per oc (256 threads): exact double-precision L2 norm + 800 GB/s transposed write.
+__global__ void k_as_wn_conv1d_fold(
+    const float *__restrict__ g,
+    const float *__restrict__ v_f32, const uint16_t *__restrict__ v_bf16,
+    float *__restrict__ out_f32, uint16_t *__restrict__ out_bf16,
+    int Cout, int Cin, int K) {
+  int oc = blockIdx.x;
+  if (oc >= Cout) return;
+  long row_elems = (long)Cin * K, base = (long)oc * row_elems;
+  double scale = as_wn_row_scale((double)g[oc], v_f32, v_bf16, base, row_elems);
+  for (long i = threadIdx.x; i < row_elems; i += blockDim.x) {
+    int ic = (int)(i / K), k = (int)(i % K);
     double val = v_f32 ? (double)v_f32[base + i] : (double)as_bf16_to_f32(v_bf16[base + i]);
     float res = (float)(val * scale);
     long dst = base + (long)k * Cin + ic;
@@ -178,27 +181,12 @@ __global__ void k_as_wn_convt1d_fold(
     float *__restrict__ out_f32, int Cin, int Cout, int s) {
   int ic = blockIdx.x;
   if (ic >= Cin) return;
-  int tid = threadIdx.x;
   int K = 2 * s;
-  long row_elems = (long)Cout * K;
-  long base = (long)ic * row_elems;
-  double ss = 0.0;
-  for (long i = tid; i < row_elems; i += blockDim.x) {
-    double val = v_f32 ? (double)v_f32[base + i] : (double)as_bf16_to_f32(v_bf16[base + i]);
-    ss += val * val;
-  }
-  __shared__ double sm[256];
-  sm[tid] = ss;
-  __syncthreads();
-  for (int step = 128; step > 0; step >>= 1) {
-    if (tid < step) sm[tid] += sm[tid + step];
-    __syncthreads();
-  }
-  float scale = (float)((double)g[ic] / (sqrt(sm[0]) + 1e-12));
+  long row_elems = (long)Cout * K, base = (long)ic * row_elems;
+  float scale = (float)as_wn_row_scale((double)g[ic], v_f32, v_bf16, base, row_elems);
   long total_ro = (long)s * Cout;
-  for (long idx = tid; idx < total_ro; idx += blockDim.x) {
-    int r  = (int)(idx / Cout);
-    int oc = (int)(idx % Cout);
+  for (long idx = threadIdx.x; idx < total_ro; idx += blockDim.x) {
+    int r = (int)(idx / Cout), oc = (int)(idx % Cout);
     long vbase = ((long)ic * Cout + oc) * K;
     float v0 = v_f32 ? v_f32[vbase + r]     : as_bf16_to_f32(v_bf16[vbase + r]);
     float v1 = v_f32 ? v_f32[vbase + r + s] : as_bf16_to_f32(v_bf16[vbase + r + s]);
@@ -485,6 +473,7 @@ static int ensure_dit_loaded(ec_acestep_t *as, const char *ckpt_override, const 
   float *w_in_h = NULL;
   if (st_read_host_f32(st, "decoder.proj_in.1.weight", &w_in_h, NULL) != 0) return -1;
   uint16_t *w_in_t = (uint16_t *)malloc((size_t)DIM * 384L * 2);
+  if (!w_in_t) { free(w_in_h); return -1; }
   for (int oc = 0; oc < DIM; oc++) {
     for (int ic = 0; ic < 192; ic++) {
       w_in_t[(long)oc * 384 + ic]       = as_f32_to_bf16_host(w_in_h[((long)oc * 192 + ic) * 2 + 0]);
@@ -504,36 +493,28 @@ static int ensure_dit_loaded(ec_acestep_t *as, const char *ckpt_override, const 
 
   for (int i = 0; i < NL; i++) {
     as_dit_layer_t *L = &d->layers[i];
-    snprintf(k, sizeof k, "decoder.layers.%d.self_attn_norm.weight", i);    L->self_norm_w  = st_upload_f32(st, k);
-    snprintf(k, sizeof k, "decoder.layers.%d.cross_attn_norm.weight", i);   L->cross_norm_w = st_upload_f32(st, k);
-    snprintf(k, sizeof k, "decoder.layers.%d.mlp_norm.weight", i);          L->mlp_norm_w   = st_upload_f32(st, k);
-    snprintf(k, sizeof k, "decoder.layers.%d.self_attn.q_norm.weight", i);  L->self_q_norm  = st_upload_f32(st, k);
-    snprintf(k, sizeof k, "decoder.layers.%d.self_attn.k_norm.weight", i);  L->self_k_norm  = st_upload_f32(st, k);
-    snprintf(k, sizeof k, "decoder.layers.%d.cross_attn.q_norm.weight", i); L->cross_q_norm = st_upload_f32(st, k);
-    snprintf(k, sizeof k, "decoder.layers.%d.cross_attn.k_norm.weight", i); L->cross_k_norm = st_upload_f32(st, k);
-    snprintf(k, sizeof k, "decoder.layers.%d.self_attn.q_proj.weight", i);  L->self_q  = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->self_q) ec_lora_fuse_onto_bf16(L->self_q, Q_OUT, DIM, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.self_attn.k_proj.weight", i);  L->self_k  = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->self_k) ec_lora_fuse_onto_bf16(L->self_k, KV_OUT, DIM, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.self_attn.v_proj.weight", i);  L->self_v  = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->self_v) ec_lora_fuse_onto_bf16(L->self_v, KV_OUT, DIM, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.self_attn.o_proj.weight", i);  L->self_o  = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->self_o) ec_lora_fuse_onto_bf16(L->self_o, DIM, Q_OUT, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.cross_attn.q_proj.weight", i); L->cross_q = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->cross_q) ec_lora_fuse_onto_bf16(L->cross_q, Q_OUT, DIM, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.cross_attn.k_proj.weight", i); L->cross_k = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->cross_k) ec_lora_fuse_onto_bf16(L->cross_k, KV_OUT, DIM, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.cross_attn.v_proj.weight", i); L->cross_v = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->cross_v) ec_lora_fuse_onto_bf16(L->cross_v, KV_OUT, DIM, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.cross_attn.o_proj.weight", i); L->cross_o = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->cross_o) ec_lora_fuse_onto_bf16(L->cross_o, DIM, Q_OUT, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.mlp.gate_proj.weight", i);     L->mlp_gate = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->mlp_gate) ec_lora_fuse_onto_bf16(L->mlp_gate, FFN, DIM, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.mlp.up_proj.weight", i);       L->mlp_up   = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->mlp_up) ec_lora_fuse_onto_bf16(L->mlp_up, FFN, DIM, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.mlp.down_proj.weight", i);     L->mlp_down = st_upload_bf16(st, k);
-    if (n_loras > 0 && L->mlp_down) ec_lora_fuse_onto_bf16(L->mlp_down, DIM, FFN, k, loras, n_loras, &lstats, as->stream);
-    snprintf(k, sizeof k, "decoder.layers.%d.scale_shift_table", i);        L->scale_shift = st_upload_f32(st, k);
+    auto up_f32 = [&](const char *sub) { snprintf(k, sizeof k, "decoder.layers.%d.%s", i, sub); return st_upload_f32(st, k); };
+    auto up_bf_lora = [&](const char *sub, int od, int id) {
+      snprintf(k, sizeof k, "decoder.layers.%d.%s", i, sub);
+      uint16_t *p = st_upload_bf16(st, k);
+      if (n_loras > 0 && p) ec_lora_fuse_onto_bf16(p, od, id, k, loras, n_loras, &lstats, as->stream);
+      return p;
+    };
+    L->self_norm_w  = up_f32("self_attn_norm.weight");  L->cross_norm_w = up_f32("cross_attn_norm.weight");
+    L->mlp_norm_w   = up_f32("mlp_norm.weight");        L->scale_shift  = up_f32("scale_shift_table");
+    L->self_q_norm  = up_f32("self_attn.q_norm.weight"); L->self_k_norm  = up_f32("self_attn.k_norm.weight");
+    L->cross_q_norm = up_f32("cross_attn.q_norm.weight"); L->cross_k_norm = up_f32("cross_attn.k_norm.weight");
+    L->self_q   = up_bf_lora("self_attn.q_proj.weight",  Q_OUT,  DIM);
+    L->self_k   = up_bf_lora("self_attn.k_proj.weight",  KV_OUT, DIM);
+    L->self_v   = up_bf_lora("self_attn.v_proj.weight",  KV_OUT, DIM);
+    L->self_o   = up_bf_lora("self_attn.o_proj.weight",  DIM,    Q_OUT);
+    L->cross_q  = up_bf_lora("cross_attn.q_proj.weight", Q_OUT,  DIM);
+    L->cross_k  = up_bf_lora("cross_attn.k_proj.weight", KV_OUT, DIM);
+    L->cross_v  = up_bf_lora("cross_attn.v_proj.weight", KV_OUT, DIM);
+    L->cross_o  = up_bf_lora("cross_attn.o_proj.weight", DIM,    Q_OUT);
+    L->mlp_gate = up_bf_lora("mlp.gate_proj.weight",     FFN,    DIM);
+    L->mlp_up   = up_bf_lora("mlp.up_proj.weight",       FFN,    DIM);
+    L->mlp_down = up_bf_lora("mlp.down_proj.weight",     DIM,    FFN);
     if (!L->self_q || !L->cross_q || !L->mlp_down || !L->scale_shift) {
       free_dit_resident(d);
       return -1;
@@ -548,6 +529,7 @@ static int ensure_dit_loaded(ec_acestep_t *as, const char *ckpt_override, const 
   if (st_read_host_f32(st, "decoder.proj_out.1.weight", &w_out_h, NULL) != 0) return -1;
   if (st_read_host_f32(st, "decoder.proj_out.1.bias", &b_out_h, NULL) != 0) { free(w_out_h); return -1; }
   uint16_t *w_out_t = (uint16_t *)malloc(128L * (size_t)DIM * 2);
+  if (!w_out_t) { free(w_out_h); free(b_out_h); return -1; }
   for (int k_i = 0; k_i < 2; k_i++) {
     for (int oc = 0; oc < 64; oc++) {
       for (int ic = 0; ic < DIM; ic++) {
@@ -589,40 +571,35 @@ static int load_snake(const ec_safetensors_t *st, const char *pfx, int C, as_sna
   return 0;
 }
 
-// Weight-norm fold Conv1d(Cout, Cin, K) -> upload FP32 transposed to [Cout, K * Cin] (exact 48 kHz waveform precision!)
-// GPU-folded on CUDA (<0.5 ms vs ~350 ms single-threaded CPU!), portable host fallback elsewhere.
-static float *load_wn_conv1d_f32(const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K, cudaStream_t stream) {
+// Unified weight-norm fold Conv1d(Cout, Cin, K) -> upload FP32 or BF16 [Cout, K * Cin]
+static void *load_wn_conv1d_any(
+    const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K, int as_bf16, cudaStream_t stream) {
   char kg[192], kv[192];
   snprintf(kg, sizeof kg, "%s.weight_g", pfx);
   snprintf(kv, sizeof kv, "%s.weight_v", pfx);
+  const size_t elem_sz = as_bf16 ? 2u : 4u;
+  const size_t out_bytes = (size_t)Cout * (size_t)K * (size_t)Cin * elem_sz;
 #ifdef __CUDACC__
   const ec_st_entry_t *tv = ec_st_find(st, kv);
   float *g_d = st_upload_f32(st, kg);
   if (!tv || !g_d) { cudaFree(g_d); return NULL; }
-  float *d = NULL;
-  if (cudaMalloc(&d, (size_t)Cout * K * Cin * 4) != cudaSuccess) { cudaFree(g_d); return NULL; }
-  if (tv->dtype == EC_DTYPE_BF16) {
-    uint16_t *v_d = NULL;
-    cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
-    k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(g_d, NULL, v_d, d, NULL, Cout, Cin, K);
-    cudaStreamSynchronize(stream);
-    cudaFree(v_d);
-  } else {
-    float *v_d = NULL;
-    cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
-    k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(g_d, v_d, NULL, d, NULL, Cout, Cin, K);
-    cudaStreamSynchronize(stream);
-    cudaFree(v_d);
+  void *d = NULL, *v_d = NULL;
+  if (cudaMalloc(&d, out_bytes) != cudaSuccess || cudaMalloc(&v_d, tv->nbytes) != cudaSuccess) {
+    cudaFree(d); cudaFree(v_d); cudaFree(g_d); return NULL;
   }
-  cudaFree(g_d);
+  cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
+  const float    *vf = (tv->dtype == EC_DTYPE_BF16) ? NULL : (const float *)v_d;
+  const uint16_t *vb = (tv->dtype == EC_DTYPE_BF16) ? (const uint16_t *)v_d : NULL;
+  k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(
+      g_d, vf, vb, as_bf16 ? NULL : (float *)d, as_bf16 ? (uint16_t *)d : NULL, Cout, Cin, K);
+  cudaStreamSynchronize(stream);
+  cudaFree(v_d); cudaFree(g_d);
   return d;
 #else
   float *g = NULL, *v = NULL;
   if (st_read_host_f32(st, kg, &g, NULL) != 0) return NULL;
   if (st_read_host_f32(st, kv, &v, NULL) != 0) { free(g); return NULL; }
-  float *w_t = (float *)malloc((size_t)Cout * K * Cin * 4);
+  void *w_t = malloc(out_bytes);
   if (!w_t) { free(g); free(v); return NULL; }
   for (int oc = 0; oc < Cout; oc++) {
     double ss = 0.0;
@@ -630,17 +607,28 @@ static float *load_wn_conv1d_f32(const ec_safetensors_t *st, const char *pfx, in
     for (int i = 0; i < Cin * K; i++) ss += (double)vo[i] * (double)vo[i];
     double scale = (double)g[oc] / (sqrt(ss) + 1e-12);
     for (int ic = 0; ic < Cin; ic++)
-      for (int k = 0; k < K; k++)
-        w_t[(long)oc * (K * Cin) + k * Cin + ic] = (float)((double)vo[(long)ic * K + k] * scale);
+      for (int k = 0; k < K; k++) {
+        float val = (float)((double)vo[(long)ic * K + k] * scale);
+        long idx = (long)oc * (K * Cin) + k * Cin + ic;
+        if (as_bf16) ((uint16_t *)w_t)[idx] = as_f32_to_bf16_host(val);
+        else         ((float *)w_t)[idx] = val;
+      }
   }
   free(g); free(v);
-  float *d = NULL;
-  cudaMalloc(&d, (size_t)Cout * K * Cin * 4);
-  cudaMemcpyAsync(d, w_t, (size_t)Cout * K * Cin * 4, cudaMemcpyHostToDevice, stream);
+  void *d = NULL;
+  if (cudaMalloc(&d, out_bytes) != cudaSuccess) { free(w_t); return NULL; }
+  cudaMemcpyAsync(d, w_t, out_bytes, cudaMemcpyHostToDevice, stream);
   cudaStreamSynchronize(stream);
   free(w_t);
   return d;
 #endif
+}
+
+static float *load_wn_conv1d_f32(const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K, cudaStream_t stream) {
+  return (float *)load_wn_conv1d_any(st, pfx, Cout, Cin, K, 0, stream);
+}
+static uint16_t *load_wn_conv1d_bf16(const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K, cudaStream_t stream) {
+  return (uint16_t *)load_wn_conv1d_any(st, pfx, Cout, Cin, K, 1, stream);
 }
 
 // Weight-norm fold ConvTranspose1d(Cin, Cout, K=2*s) -> upload FP32 [s * Cout, 2 * Cin]
@@ -652,24 +640,17 @@ static float *load_wn_convt1d_f32(const ec_safetensors_t *st, const char *pfx, i
   const ec_st_entry_t *tv = ec_st_find(st, kv);
   float *g_d = st_upload_f32(st, kg);
   if (!tv || !g_d) { cudaFree(g_d); return NULL; }
-  float *d = NULL;
-  if (cudaMalloc(&d, (size_t)(s * Cout) * (2 * Cin) * 4) != cudaSuccess) { cudaFree(g_d); return NULL; }
-  if (tv->dtype == EC_DTYPE_BF16) {
-    uint16_t *v_d = NULL;
-    cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
-    k_as_wn_convt1d_fold<<<Cin, 256, 0, stream>>>(g_d, NULL, v_d, d, Cin, Cout, s);
-    cudaStreamSynchronize(stream);
-    cudaFree(v_d);
-  } else {
-    float *v_d = NULL;
-    cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
-    k_as_wn_convt1d_fold<<<Cin, 256, 0, stream>>>(g_d, v_d, NULL, d, Cin, Cout, s);
-    cudaStreamSynchronize(stream);
-    cudaFree(v_d);
+  float *d = NULL; void *v_d = NULL;
+  if (cudaMalloc(&d, (size_t)(s * Cout) * (2 * Cin) * 4) != cudaSuccess ||
+      cudaMalloc(&v_d, tv->nbytes) != cudaSuccess) {
+    cudaFree(d); cudaFree(v_d); cudaFree(g_d); return NULL;
   }
-  cudaFree(g_d);
+  cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
+  k_as_wn_convt1d_fold<<<Cin, 256, 0, stream>>>(
+      g_d, (tv->dtype == EC_DTYPE_BF16) ? NULL : (const float *)v_d,
+      (tv->dtype == EC_DTYPE_BF16) ? (const uint16_t *)v_d : NULL, d, Cin, Cout, s);
+  cudaStreamSynchronize(stream);
+  cudaFree(v_d); cudaFree(g_d);
   return d;
 #else
   int K = 2 * s;
@@ -698,61 +679,8 @@ static float *load_wn_convt1d_f32(const ec_safetensors_t *st, const char *pfx, i
   }
   free(scale_ic); free(g); free(v);
   float *d = NULL;
-  cudaMalloc(&d, (size_t)(s * Cout) * (2 * Cin) * 4);
+  if (cudaMalloc(&d, (size_t)(s * Cout) * (2 * Cin) * 4) != cudaSuccess) { free(w_t); return NULL; }
   cudaMemcpyAsync(d, w_t, (size_t)(s * Cout) * (2 * Cin) * 4, cudaMemcpyHostToDevice, stream);
-  cudaStreamSynchronize(stream);
-  free(w_t);
-  return d;
-#endif
-}
-
-// BF16 weight-norm helper for Oobleck Encoder (GPU-folded on CUDA!)
-static uint16_t *load_wn_conv1d_bf16(const ec_safetensors_t *st, const char *pfx, int Cout, int Cin, int K, cudaStream_t stream) {
-  char kg[192], kv[192];
-  snprintf(kg, sizeof kg, "%s.weight_g", pfx);
-  snprintf(kv, sizeof kv, "%s.weight_v", pfx);
-#ifdef __CUDACC__
-  const ec_st_entry_t *tv = ec_st_find(st, kv);
-  float *g_d = st_upload_f32(st, kg);
-  if (!tv || !g_d) { cudaFree(g_d); return NULL; }
-  uint16_t *d = NULL;
-  if (cudaMalloc(&d, (size_t)Cout * K * Cin * 2) != cudaSuccess) { cudaFree(g_d); return NULL; }
-  if (tv->dtype == EC_DTYPE_BF16) {
-    uint16_t *v_d = NULL;
-    cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
-    k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(g_d, NULL, v_d, NULL, d, Cout, Cin, K);
-    cudaStreamSynchronize(stream);
-    cudaFree(v_d);
-  } else {
-    float *v_d = NULL;
-    cudaMalloc(&v_d, tv->nbytes);
-    cudaMemcpyAsync(v_d, ec_st_ptr(st, tv), tv->nbytes, cudaMemcpyHostToDevice, stream);
-    k_as_wn_conv1d_fold<<<Cout, 256, 0, stream>>>(g_d, v_d, NULL, NULL, d, Cout, Cin, K);
-    cudaStreamSynchronize(stream);
-    cudaFree(v_d);
-  }
-  cudaFree(g_d);
-  return d;
-#else
-  float *g = NULL, *v = NULL;
-  if (st_read_host_f32(st, kg, &g, NULL) != 0) return NULL;
-  if (st_read_host_f32(st, kv, &v, NULL) != 0) { free(g); return NULL; }
-  uint16_t *w_t = (uint16_t *)malloc((size_t)Cout * K * Cin * 2);
-  if (!w_t) { free(g); free(v); return NULL; }
-  for (int oc = 0; oc < Cout; oc++) {
-    double ss = 0.0;
-    const float *vo = v + (long)oc * Cin * K;
-    for (int i = 0; i < Cin * K; i++) ss += (double)vo[i] * (double)vo[i];
-    double scale = (double)g[oc] / (sqrt(ss) + 1e-12);
-    for (int ic = 0; ic < Cin; ic++)
-      for (int k = 0; k < K; k++)
-        w_t[(long)oc * (K * Cin) + k * Cin + ic] = as_f32_to_bf16_host((float)((double)vo[(long)ic * K + k] * scale));
-  }
-  free(g); free(v);
-  uint16_t *d = NULL;
-  cudaMalloc(&d, (size_t)Cout * K * Cin * 2);
-  cudaMemcpyAsync(d, w_t, (size_t)Cout * K * Cin * 2, cudaMemcpyHostToDevice, stream);
   cudaStreamSynchronize(stream);
   free(w_t);
   return d;
@@ -1005,26 +933,35 @@ static int run_qwen3_06b(
     memcpy(sp_key + 2,         text_ids,  (size_t)L_txt * sizeof(int32_t));
     memcpy(sp_key + 2 + L_txt, lyric_ids, (size_t)L_lyr * sizeof(int32_t));
   }
+  auto put_te_cache = [&](const void *host_src, const uint16_t *dev_src) -> as_te_cache_slot_t * {
+    int idx = as->te_cache_next % AS_TE_CACHE_SLOTS;
+    as_te_cache_slot_t *sl = &as->te_cache[idx];
+    free(sl->ids); free(sl->emb_bf16_h);
+    sl->ids = (int32_t *)malloc((size_t)L_txt * sizeof(int32_t));
+    sl->emb_bf16_h = (uint16_t *)malloc(txt_bytes);
+    int ok = (sl->ids && sl->emb_bf16_h);
+    if (ok) {
+      if (host_src) memcpy(sl->emb_bf16_h, host_src, txt_bytes);
+      else ok = (cudaMemcpyAsync(sl->emb_bf16_h, dev_src, txt_bytes, cudaMemcpyDeviceToHost, as->stream) == cudaSuccess &&
+                 cudaStreamSynchronize(as->stream) == cudaSuccess && cudaGetLastError() == cudaSuccess);
+    }
+    if (ok) {
+      memcpy(sl->ids, text_ids, (size_t)L_txt * sizeof(int32_t));
+      sl->hash = thash; sl->L = L_txt; sl->valid = 1;
+      as->te_cache_next = (idx + 1) % AS_TE_CACHE_SLOTS;
+      return sl;
+    }
+    free(sl->ids); free(sl->emb_bf16_h);
+    memset(sl, 0, sizeof *sl);
+    return NULL;
+  };
   if (sp_key && as->te_sha[0] && ec_cowrie_available()) {
     ec_cowrie_sp_view_t view = {};
     if (ec_cowrie_sp_mmap_open("acestep_qwen3_v1", as->te_sha, sp_key, sp_key_bytes,
                                EC_COWRIE_KV_BF16, tot_bytes, &view) == 0) {
       cudaMemcpyAsync(out_text_bf16_d,  view.data,             txt_bytes, cudaMemcpyHostToDevice, as->stream);
       cudaMemcpyAsync(out_lyric_bf16_d, view.data + txt_bytes, lyr_bytes, cudaMemcpyHostToDevice, as->stream);
-      int idx = as->te_cache_next % AS_TE_CACHE_SLOTS;
-      as_te_cache_slot_t *sl = &as->te_cache[idx];
-      free(sl->ids); free(sl->emb_bf16_h);
-      sl->ids = (int32_t *)malloc((size_t)L_txt * sizeof(int32_t));
-      sl->emb_bf16_h = (uint16_t *)malloc(txt_bytes);
-      if (sl->ids && sl->emb_bf16_h) {
-        memcpy(sl->ids, text_ids, (size_t)L_txt * sizeof(int32_t));
-        memcpy(sl->emb_bf16_h, view.data, txt_bytes);
-        sl->hash = thash; sl->L = L_txt; sl->valid = 1;
-        as->te_cache_next = (idx + 1) % AS_TE_CACHE_SLOTS;
-      } else {
-        free(sl->ids); free(sl->emb_bf16_h);
-        memset(sl, 0, sizeof *sl);
-      }
+      put_te_cache(view.data, NULL);
       cudaStreamSynchronize(as->stream);
       ec_cowrie_sp_mmap_close(&view);
       if (sp_key != sp_key_stack) free(sp_key);
@@ -1035,7 +972,9 @@ static int run_qwen3_06b(
 
   // Gather lyric embeddings directly from embed_tokens.weight (kept on host until StatePage save)
   uint16_t *lyr_h = (uint16_t *)malloc(lyr_bytes);
-  if (!lyr_h) {
+  float *txt_h = (float *)malloc((size_t)L_txt * DIM * 4);
+  if (!lyr_h || !txt_h) {
+    free(lyr_h); free(txt_h);
     if (sp_key && sp_key != sp_key_stack) free(sp_key);
     return -1;
   }
@@ -1047,7 +986,6 @@ static int run_qwen3_06b(
   cudaMemcpyAsync(out_lyric_bf16_d, lyr_h, lyr_bytes, cudaMemcpyHostToDevice, as->stream);
 
   // Gather text embeddings -> F32 on GPU
-  float *txt_h = (float *)malloc((size_t)L_txt * DIM * 4);
   for (int i = 0; i < L_txt; i++) {
     int id = text_ids[i];
     if (id < 0 || id >= vocab) id = 0;
@@ -1056,39 +994,26 @@ static int run_qwen3_06b(
   }
 
   float *x_d = NULL;
-  cudaMalloc(&x_d, (size_t)L_txt * DIM * 4);
+  if (cudaMalloc(&x_d, (size_t)L_txt * DIM * 4) != cudaSuccess) {
+    free(txt_h); free(lyr_h);
+    if (sp_key && sp_key != sp_key_stack) free(sp_key);
+    return -1;
+  }
   cudaMemcpyAsync(x_d, txt_h, (size_t)L_txt * DIM * 4, cudaMemcpyHostToDevice, as->stream);
   free(txt_h);
 
   as_run_qwen3_layers(as, st, NULL, 28, x_d, L_txt, DIM, HQ, HKV, D, FFN, 0, NULL, out_text_bf16_d);
 
   // Store into 8-slot prompt embedding cache + persistent Cowrie v1.3.1 StatePage (acestep_qwen3_v1)
-  {
-    int idx = as->te_cache_next % AS_TE_CACHE_SLOTS;
-    as_te_cache_slot_t *sl = &as->te_cache[idx];
-    free(sl->ids); free(sl->emb_bf16_h);
-    sl->ids = (int32_t *)malloc((size_t)L_txt * sizeof(int32_t));
-    sl->emb_bf16_h = (uint16_t *)malloc(txt_bytes);
-    if (sl->ids && sl->emb_bf16_h &&
-        cudaMemcpyAsync(sl->emb_bf16_h, out_text_bf16_d, txt_bytes, cudaMemcpyDeviceToHost, as->stream) == cudaSuccess &&
-        cudaStreamSynchronize(as->stream) == cudaSuccess &&
-        cudaGetLastError() == cudaSuccess) {
-      memcpy(sl->ids, text_ids, (size_t)L_txt * sizeof(int32_t));
-      sl->hash = thash; sl->L = L_txt; sl->valid = 1;
-      as->te_cache_next = (idx + 1) % AS_TE_CACHE_SLOTS;
-      if (sp_key && as->te_sha[0] && ec_cowrie_available()) {
-        uint8_t *pack_h = (uint8_t *)malloc(tot_bytes);
-        if (pack_h) {
-          memcpy(pack_h,             sl->emb_bf16_h, txt_bytes);
-          memcpy(pack_h + txt_bytes, lyr_h,          lyr_bytes);
-          ec_cowrie_sp_save("acestep_qwen3_v1", as->te_sha, sp_key, sp_key_bytes,
-                            (uint32_t)(L_txt + L_lyr), EC_COWRIE_KV_BF16, pack_h, tot_bytes);
-          free(pack_h);
-        }
-      }
-    } else {
-      free(sl->ids); free(sl->emb_bf16_h);
-      memset(sl, 0, sizeof *sl);
+  as_te_cache_slot_t *sl = put_te_cache(NULL, out_text_bf16_d);
+  if (sl && sp_key && as->te_sha[0] && ec_cowrie_available()) {
+    uint8_t *pack_h = (uint8_t *)malloc(tot_bytes);
+    if (pack_h) {
+      memcpy(pack_h,             sl->emb_bf16_h, txt_bytes);
+      memcpy(pack_h + txt_bytes, lyr_h,          lyr_bytes);
+      ec_cowrie_sp_save("acestep_qwen3_v1", as->te_sha, sp_key, sp_key_bytes,
+                        (uint32_t)(L_txt + L_lyr), EC_COWRIE_KV_BF16, pack_h, tot_bytes);
+      free(pack_h);
     }
   }
   free(lyr_h);

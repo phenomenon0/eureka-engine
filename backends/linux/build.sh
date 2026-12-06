@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Linux desktop engine build: eureka-engine -> EUREKA_LINUX_ENGINE contract dir (scratch builds only).
-#   SRC  engine clone (default: repo root of this script)
-#   OUT  build scratch (default /tmp/lp-out; never builds inside $SRC)
-#   DEST contract dir (default /tmp/eureka-linux-engine)
+#   SRC        engine clone (default: repo root of this script)
+#   OUT        build scratch (default /tmp/lp-out; never builds inside $SRC)
+#   DEST/STAGE contract dir (default /tmp/eureka-linux-engine)
 set -euo pipefail
 SRC=${SRC:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
 OUT=${OUT:-/tmp/lp-out}
-DEST=${DEST:-/tmp/eureka-linux-engine}
+DEST=${DEST:-${STAGE:-/tmp/eureka-linux-engine}}
 ARCH=$(uname -m)
 
 case "$OUT" in
@@ -106,6 +106,16 @@ nvcc -O3 -fmad=false "${GENC[@]}" -std=c++17 -DVITC_NO_CUBLAS -Xcompiler -ffp-co
   -c "$SRC/vision/vitc.cu" -o "$v/vitc.o"
 nvcc "${GENC[@]}" -cudart static "$v/cli.o" "$v/vitc.o" "$v/vpre.o" "$v/vmm.o" -lm -lpthread -ldl -lrt -o "$v/cudavis-cli"
 
+step "4b. ec-perception-cli (SAM 3 + Unified Detectors CUDA + CPU via vision/build_perception.sh)"
+if [ -f "$SRC/vision/build_perception.sh" ]; then
+  EC_BACKEND=cuda CC="$CC" NVCC="$CUDA/bin/nvcc" bash "$SRC/vision/build_perception.sh" "$OUT/perception/cuda"
+  EC_BACKEND=cpu  CC="$CC" bash "$SRC/vision/build_perception.sh" "$OUT/perception/cpu"
+  if (pkg-config --exists vulkan 2>/dev/null || [ -e /usr/include/vulkan/vulkan.h ]) && \
+     grep -q '"vulkan"' "$SRC/vision/build_perception.sh"; then
+    EC_BACKEND=vulkan CC="$CC" bash "$SRC/vision/build_perception.sh" "$OUT/perception/vulkan"
+  fi
+fi
+
 step "5. llb-serve (unified cross-platform tools/sys1dual/serve.c from SRC, zero external APP tree needed)"
 s=$OUT/serve; rm -rf "$s"; mkdir -p "$s"
 "$CC" -D_GNU_SOURCE -std=c11 -O2 -ffp-contract=off -w -I"$SRC/vision" -I"$SRC/vision/third_party" \
@@ -188,14 +198,21 @@ stage_soname "$NVRTC_MAIN" "$DEST/cuda"
 stage_soname "$NVRTC_BUILTINS" "$DEST/cuda"
 
 cp "$v/cudavis-cli" "$DEST/cuda/"
+[ -x "$OUT/perception/cuda/ec-perception-cli" ] && install -m 0755 "$OUT/perception/cuda/ec-perception-cli" "$DEST/cuda/ec-perception-cli"
 # Never ship build-host-specific *.gpu blobs into read-only /usr/lib/Eureka; linuxcuda.py caches per-GPU cubins in XDG_CACHE_HOME.
 rm -f "$DEST/cuda/"*.gpu
 
 cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$OUT/cpu/engine_cpu" "$DEST/cpu/"
+[ -x "$OUT/perception/cpu/ec-perception-cli" ] && install -m 0755 "$OUT/perception/cpu/ec-perception-cli" "$DEST/cpu/ec-perception-cli"
 if [ -x "$OUT/vulkan/engine_vulkan" ]; then
   mkdir -p "$DEST/vulkan"
   cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$OUT/vulkan/engine_vulkan" "$DEST/vulkan/"
   [ -x "$OUT/creative-vulkan/eureka-creative-serve" ] && install -m 0755 "$OUT/creative-vulkan/eureka-creative-serve" "$DEST/vulkan/eureka-creative-serve"
+  if [ -x "$OUT/perception/vulkan/ec-perception-cli" ]; then
+    install -m 0755 "$OUT/perception/vulkan/ec-perception-cli" "$DEST/vulkan/ec-perception-cli"
+  elif [ -x "$OUT/perception/cpu/ec-perception-cli" ]; then
+    install -m 0755 "$OUT/perception/cpu/ec-perception-cli" "$DEST/vulkan/ec-perception-cli"
+  fi
 fi
 
 # Stage stripped Cowrie v1.3.1 native library beside every Linux provider ($ORIGIN/libcowrie_core.so)

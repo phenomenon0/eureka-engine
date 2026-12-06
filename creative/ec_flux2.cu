@@ -225,17 +225,12 @@ __global__ void __launch_bounds__(256) k_flux2_single_cat_q8g64(
 }
 #endif
 
-// FasterCache CFG-delta save/apply + velocity copy helpers
+// FasterCache CFG-delta save helper
 __global__ void k_flux2_cfg_delta_save(
     const float *__restrict__ v_guided, const float *__restrict__ v_pos,
     float *__restrict__ cfg_delta, long n) {
   long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) cfg_delta[i] = v_guided[i] - v_pos[i];
-}
-__global__ void k_flux2_cfg_delta_reuse(
-    float *__restrict__ v_pos, const float *__restrict__ cfg_delta, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) v_pos[i] += cfg_delta[i];
 }
 
 // Inpaint / Img2Img forward-noise blend: x = mask * x + (1 - mask) * ((1 - sigma) * z0 + sigma * eps)
@@ -401,14 +396,6 @@ typedef struct {
   uint16_t *wq[27], *wk[27], *wv[27], *wo[27], *wg[27], *wu[27], *wd[27];
 } fx_qwen3_resident_t;
 
-#define FX_PROMPT_CACHE_SLOTS 8
-typedef struct {
-  char      prompt[1024];
-  uint16_t *emb_bf16;
-  uint64_t  lru_tick;
-  int       valid;
-} fx_prompt_slot_t;
-
 struct ec_flux2 {
   ec_flux2_paths_t paths;
   ec_bpe_t        *bpe;
@@ -429,9 +416,8 @@ struct ec_flux2 {
   ec_graph_slot_t     dit_graph_neg;
 
   // 8-slot LRU prompt embedding cache [512 * 7680] BF16 on host RAM + persistent Cowrie SHA-NI StatePage
-  fx_prompt_slot_t    prompt_cache[FX_PROMPT_CACHE_SLOTS];
-  uint64_t            prompt_lru_clock;
-  char                te_sha[65];
+  ec_av_prompt_cache_t prompt_cache;
+  char                 te_sha[65];
 };
 
 static void invalidate_dit_graphs(ec_flux2_t *fx) {
@@ -722,19 +708,24 @@ static void delta_swap_resident_dit(
   }
   const ec_safetensors_t *bst = has_base ? &base_st : NULL;
   char k[160];
+  auto sw = [&](fx_mat_t *m, int o, int in, const char *fmt, int idx) {
+    snprintf(k, sizeof k, fmt, idx);
+    swap_one_fx_mat(bst, m, o, in, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
+  };
   for (int i = 0; i < d->n_double; i++) {
-    snprintf(k, sizeof k, "double_blocks.%d.img_attn.qkv.weight", i);  swap_one_fx_mat(bst, &d->dbl[i].img_qkv,  9216, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
-    snprintf(k, sizeof k, "double_blocks.%d.img_attn.proj.weight", i); swap_one_fx_mat(bst, &d->dbl[i].img_proj, 3072, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
-    snprintf(k, sizeof k, "double_blocks.%d.img_mlp.0.weight", i);     swap_one_fx_mat(bst, &d->dbl[i].img_mlp0,18432, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
-    snprintf(k, sizeof k, "double_blocks.%d.img_mlp.2.weight", i);     swap_one_fx_mat(bst, &d->dbl[i].img_mlp2, 3072, 9216, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
-    snprintf(k, sizeof k, "double_blocks.%d.txt_attn.qkv.weight", i);  swap_one_fx_mat(bst, &d->dbl[i].txt_qkv,  9216, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
-    snprintf(k, sizeof k, "double_blocks.%d.txt_attn.proj.weight", i); swap_one_fx_mat(bst, &d->dbl[i].txt_proj, 3072, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
-    snprintf(k, sizeof k, "double_blocks.%d.txt_mlp.0.weight", i);     swap_one_fx_mat(bst, &d->dbl[i].txt_mlp0,18432, 3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
-    snprintf(k, sizeof k, "double_blocks.%d.txt_mlp.2.weight", i);     swap_one_fx_mat(bst, &d->dbl[i].txt_mlp2, 3072, 9216, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
+    fx_double_w_t *db = &d->dbl[i];
+    sw(&db->img_qkv,  9216, 3072, "double_blocks.%d.img_attn.qkv.weight",  i);
+    sw(&db->img_proj, 3072, 3072, "double_blocks.%d.img_attn.proj.weight", i);
+    sw(&db->img_mlp0,18432, 3072, "double_blocks.%d.img_mlp.0.weight",     i);
+    sw(&db->img_mlp2, 3072, 9216, "double_blocks.%d.img_mlp.2.weight",     i);
+    sw(&db->txt_qkv,  9216, 3072, "double_blocks.%d.txt_attn.qkv.weight",  i);
+    sw(&db->txt_proj, 3072, 3072, "double_blocks.%d.txt_attn.proj.weight", i);
+    sw(&db->txt_mlp0,18432, 3072, "double_blocks.%d.txt_mlp.0.weight",     i);
+    sw(&db->txt_mlp2, 3072, 9216, "double_blocks.%d.txt_mlp.2.weight",     i);
   }
   for (int i = 0; i < d->n_single; i++) {
-    snprintf(k, sizeof k, "single_blocks.%d.linear1.weight", i); swap_one_fx_mat(bst, &d->sng[i].lin1, 27648,  3072, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
-    snprintf(k, sizeof k, "single_blocks.%d.linear2.weight", i); swap_one_fx_mat(bst, &d->sng[i].lin2,  3072, 12288, k, undo_stack, n_undo, undo_st, new_stack, n_new, new_st, stage_bf16, d->exact_mode, s);
+    sw(&d->sng[i].lin1, 27648,  3072, "single_blocks.%d.linear1.weight", i);
+    sw(&d->sng[i].lin2,  3072, 12288, "single_blocks.%d.linear2.weight", i);
   }
   cudaStreamSynchronize(s);
   if (has_base) ec_st_close(&base_st);
@@ -903,34 +894,6 @@ static int ensure_dit_loaded(
 // ===========================================================================
 // Stage A: Streamed Qwen3-4B Text Encoder (layers 0..26 -> [512, 7680] BF16)
 // ===========================================================================
-static fx_prompt_slot_t *fx_prompt_cache_find(ec_flux2_t *fx, const char *prompt) {
-  if (!prompt) return NULL;
-  for (int i = 0; i < FX_PROMPT_CACHE_SLOTS; i++) {
-    if (fx->prompt_cache[i].valid && fx->prompt_cache[i].emb_bf16 &&
-        strcmp(fx->prompt_cache[i].prompt, prompt) == 0) {
-      fx->prompt_cache[i].lru_tick = ++fx->prompt_lru_clock;
-      return &fx->prompt_cache[i];
-    }
-  }
-  return NULL;
-}
-
-static fx_prompt_slot_t *fx_prompt_cache_alloc(ec_flux2_t *fx, const char *prompt, size_t bytes) {
-  int victim = 0;
-  uint64_t best_tick = UINT64_MAX;
-  for (int i = 0; i < FX_PROMPT_CACHE_SLOTS; i++) {
-    if (!fx->prompt_cache[i].valid) { victim = i; break; }
-    if (fx->prompt_cache[i].lru_tick < best_tick) { best_tick = fx->prompt_cache[i].lru_tick; victim = i; }
-  }
-  fx_prompt_slot_t *sl = &fx->prompt_cache[victim];
-  if (!sl->emb_bf16) sl->emb_bf16 = (uint16_t *)malloc(bytes);
-  if (!sl->emb_bf16) return NULL;
-  snprintf(sl->prompt, sizeof sl->prompt, "%s", prompt ? prompt : "");
-  sl->lru_tick = ++fx->prompt_lru_clock;
-  sl->valid = 1;
-  return sl;
-}
-
 static int run_qwen3_text_encoder(
     ec_flux2_t *fx, const char *prompt, uint16_t *out_embeds_gpu_bf16, double *out_ms) {
   double t0 = fx_now_ms();
@@ -938,7 +901,7 @@ static int run_qwen3_text_encoder(
   const size_t emb_elems = (size_t)L * 3 * E;
 
   // 1. 8-slot LRU in-RAM cache (<1ms hit for both pos & neg CFG prompts and 4-image batches!)
-  if (fx_prompt_slot_t *hit = fx_prompt_cache_find(fx, prompt)) {
+  if (ec_av_prompt_slot_t *hit = ec_av_prompt_cache_find(&fx->prompt_cache, prompt)) {
     cudaMemcpyAsync(out_embeds_gpu_bf16, hit->emb_bf16, emb_elems * 2, cudaMemcpyHostToDevice, fx->stream);
     cudaStreamSynchronize(fx->stream);
     if (out_ms) *out_ms = fx_now_ms() - t0;
@@ -951,7 +914,7 @@ static int run_qwen3_text_encoder(
     if (tmp_bf &&
         ec_cowrie_sp_load("flux2_qwen3_v2", fx->te_sha, prompt, strlen(prompt),
                           EC_COWRIE_KV_BF16, tmp_bf, emb_elems * 2) == 0) {
-      fx_prompt_slot_t *sl = fx_prompt_cache_alloc(fx, prompt, emb_elems * 2);
+      ec_av_prompt_slot_t *sl = ec_av_prompt_cache_alloc(&fx->prompt_cache, prompt, L, emb_elems);
       if (sl) memcpy(sl->emb_bf16, tmp_bf, emb_elems * 2);
       cudaMemcpyAsync(out_embeds_gpu_bf16, tmp_bf, emb_elems * 2, cudaMemcpyHostToDevice, fx->stream);
       cudaStreamSynchronize(fx->stream);
@@ -967,128 +930,47 @@ static int run_qwen3_text_encoder(
   int real_len = 0;
   if (ec_bpe_encode_flux2_qwen3(fx->bpe, prompt, ids, mask_h, L, &real_len) < 0) return -1;
 
-  // Lookup 512 rows from embed_tokens.weight [151936, 2560] BF16 straight from mmap!
-  const ec_st_entry_t *e_emb = ec_st_find(&fx->te_st, "model.embed_tokens.weight");
-  if (!e_emb || e_emb->dtype != EC_DTYPE_BF16) return -1;
-  const uint16_t *emb_tab = (const uint16_t *)ec_st_ptr(&fx->te_st, e_emb);
-  float *x0_h = (float *)malloc((size_t)L * E * 4);
-  for (int t = 0; t < L; t++) {
-    int id = ids[t];
-    if (id < 0 || id >= (int)e_emb->shape[0]) id = 0;
-    const uint16_t *row = emb_tab + (size_t)id * E;
-    for (int c = 0; c < E; c++) {
-      uint32_t u = ((uint32_t)row[c]) << 16;
-      memcpy(&x0_h[(size_t)t * E + c], &u, 4);
-    }
-  }
-
-  // Reusable GPU workspaces + 1-layer weight buffer (~260 MB total VRAM!)
-  float *x_d = NULL, *q_d = NULL, *k_d = NULL, *v_d = NULL;
-  float *qh_d = NULL, *kh_d = NULL, *vh_d = NULL, *o_d = NULL, *g_d = NULL, *u_d = NULL;
-  uint16_t *h_bf16 = NULL, *ao_bf16 = NULL, *mlp_bf16 = NULL, *tmp_w_bf16 = NULL;
-  uint8_t *mask_d = NULL;
-  cudaMalloc(&x_d, (size_t)L * E * 4);
-  cudaMalloc(&h_bf16, (size_t)L * E * 2);
-  cudaMalloc(&q_d, (size_t)L * (Hq * D) * 4);
-  cudaMalloc(&k_d, (size_t)L * (Hkv * D) * 4);
-  cudaMalloc(&v_d, (size_t)L * (Hkv * D) * 4);
-  cudaMalloc(&qh_d, (size_t)Hq * L * D * 4);
-  cudaMalloc(&kh_d, (size_t)Hkv * L * D * 4);
-  cudaMalloc(&vh_d, (size_t)Hkv * L * D * 4);
-  cudaMalloc(&ao_bf16, (size_t)L * (Hq * D) * 2);
-  cudaMalloc(&o_d, (size_t)L * E * 4);
-  cudaMalloc(&g_d, (size_t)L * F * 4);
-  cudaMalloc(&u_d, (size_t)L * F * 4);
-  cudaMalloc(&mlp_bf16, (size_t)L * F * 2);
-  cudaMalloc(&mask_d, L);
-
-  // Try keeping Qwen3-4B (layers 0..26, ~5.4 GB) resident on 20+ GB GPUs so every NEW prompt runs in <300ms
-  // even when qwen_3_4b.safetensors lives on an HDD or network drive!
   int use_resident = try_load_qwen3_resident(fx);
-
-  // Layer weight staging (only allocated when streaming on smaller GPUs)
-  float *ln1_w = NULL, *ln2_w = NULL, *qn_w = NULL, *kn_w = NULL;
-  uint16_t *wq = NULL, *wk = NULL, *wv = NULL, *wo = NULL, *wg = NULL, *wu = NULL, *wd = NULL;
-  if (!use_resident) {
-    cudaMalloc(&ln1_w, E * 4); cudaMalloc(&ln2_w, E * 4);
-    cudaMalloc(&qn_w, D * 4);  cudaMalloc(&kn_w, D * 4);
-    cudaMalloc(&tmp_w_bf16, E * 2);
-    cudaMalloc(&wq, (size_t)(Hq * D) * E * 2);
-    cudaMalloc(&wk, (size_t)(Hkv * D) * E * 2);
-    cudaMalloc(&wv, (size_t)(Hkv * D) * E * 2);
-    cudaMalloc(&wo, (size_t)E * (Hq * D) * 2);
-    cudaMalloc(&wg, (size_t)F * E * 2);
-    cudaMalloc(&wu, (size_t)F * E * 2);
-    cudaMalloc(&wd, (size_t)E * F * 2);
+  ec_av_qwen3_ws_t ws = {};
+  uint8_t *mask_d = NULL;
+  if (ec_av_qwen3_ws_alloc(&ws, L, E, Hq, Hkv, D, F, !use_resident, 0) != 0 ||
+      cudaMalloc(&mask_d, L) != cudaSuccess) {
+    cudaFree(mask_d); ec_av_qwen3_ws_free(&ws, 0);
+    return -1;
   }
-
   cudaStream_t s = fx->stream;
-  cudaMemcpyAsync(x_d, x0_h, (size_t)L * E * 4, cudaMemcpyHostToDevice, s);
+  if (ec_av_qwen3_embed_lookup(&fx->te_st, ids, L, E, ws.x_d, s) != 0) {
+    cudaFree(mask_d); ec_av_qwen3_ws_free(&ws, 0);
+    return -1;
+  }
   cudaMemcpyAsync(mask_d, mask_h, L, cudaMemcpyHostToDevice, s);
-  free(x0_h);
 
   const float attn_scale = 1.0f / sqrtf((float)D);
-  char key[128];
-
   // Run layers 0..26 only (hidden_states[9, 18, 27] = outputs after layers 8, 17, 26!)
   for (int l = 0; l <= 26; l++) {
-    float *c_ln1, *c_ln2, *c_qn, *c_kn;
-    uint16_t *c_wq, *c_wk, *c_wv, *c_wo, *c_wg, *c_wu, *c_wd;
     if (use_resident) {
-      c_ln1 = fx->qwen_res.ln1[l]; c_ln2 = fx->qwen_res.ln2[l];
-      c_qn  = fx->qwen_res.qn[l];  c_kn  = fx->qwen_res.kn[l];
-      c_wq  = fx->qwen_res.wq[l];  c_wk  = fx->qwen_res.wk[l];
-      c_wv  = fx->qwen_res.wv[l];  c_wo  = fx->qwen_res.wo[l];
-      c_wg  = fx->qwen_res.wg[l];  c_wu  = fx->qwen_res.wu[l];
-      c_wd  = fx->qwen_res.wd[l];
+      ec_av_qwen3_bf16_layer_fwd(
+          &ws, fx->qwen_res.ln1[l], fx->qwen_res.ln2[l], fx->qwen_res.qn[l], fx->qwen_res.kn[l],
+          fx->qwen_res.wq[l], fx->qwen_res.wk[l], fx->qwen_res.wv[l], fx->qwen_res.wo[l],
+          fx->qwen_res.wg[l], fx->qwen_res.wu[l], fx->qwen_res.wd[l],
+          mask_d, L, E, Hq, Hkv, D, F, attn_scale, s);
     } else {
-      snprintf(key, sizeof key, "model.layers.%d.input_layernorm.weight", l);
-      stream_f32_into(&fx->te_st, key, ln1_w, tmp_w_bf16, E, s);
-      snprintf(key, sizeof key, "model.layers.%d.self_attn.q_proj.weight", l);
-      stream_bf16_into(&fx->te_st, key, wq, (size_t)(Hq * D) * E, s);
-      snprintf(key, sizeof key, "model.layers.%d.self_attn.k_proj.weight", l);
-      stream_bf16_into(&fx->te_st, key, wk, (size_t)(Hkv * D) * E, s);
-      snprintf(key, sizeof key, "model.layers.%d.self_attn.v_proj.weight", l);
-      stream_bf16_into(&fx->te_st, key, wv, (size_t)(Hkv * D) * E, s);
-      snprintf(key, sizeof key, "model.layers.%d.self_attn.q_norm.weight", l);
-      stream_f32_into(&fx->te_st, key, qn_w, tmp_w_bf16, D, s);
-      snprintf(key, sizeof key, "model.layers.%d.self_attn.k_norm.weight", l);
-      stream_f32_into(&fx->te_st, key, kn_w, tmp_w_bf16, D, s);
-      snprintf(key, sizeof key, "model.layers.%d.self_attn.o_proj.weight", l);
-      stream_bf16_into(&fx->te_st, key, wo, (size_t)E * (Hq * D), s);
-      snprintf(key, sizeof key, "model.layers.%d.post_attention_layernorm.weight", l);
-      stream_f32_into(&fx->te_st, key, ln2_w, tmp_w_bf16, E, s);
-      snprintf(key, sizeof key, "model.layers.%d.mlp.gate_proj.weight", l);
-      stream_bf16_into(&fx->te_st, key, wg, (size_t)F * E, s);
-      snprintf(key, sizeof key, "model.layers.%d.mlp.up_proj.weight", l);
-      stream_bf16_into(&fx->te_st, key, wu, (size_t)F * E, s);
-      snprintf(key, sizeof key, "model.layers.%d.mlp.down_proj.weight", l);
-      stream_bf16_into(&fx->te_st, key, wd, (size_t)E * F, s);
-      c_ln1 = ln1_w; c_ln2 = ln2_w; c_qn = qn_w; c_kn = kn_w;
-      c_wq = wq; c_wk = wk; c_wv = wv; c_wo = wo; c_wg = wg; c_wu = wu; c_wd = wd;
+      ec_av_qwen3_stream_layer_weights(&fx->te_st, l, &ws, E, Hq, Hkv, D, F, s);
+      ec_av_qwen3_bf16_layer_fwd(
+          &ws, ws.ln1, ws.ln2, ws.qn, ws.kn,
+          ws.wq, ws.wk, ws.wv, ws.wo, ws.wg, ws.wu, ws.wd,
+          mask_d, L, E, Hq, Hkv, D, F, attn_scale, s);
     }
-
-    ec_ops_rmsnorm_adaln(x_d, c_ln1, NULL, NULL, NULL, h_bf16, L, E, 1e-6f, s);
-    gemm_bf16(h_bf16, c_wq, NULL, q_d, NULL, L, Hq * D, E, s);
-    gemm_bf16(h_bf16, c_wk, NULL, k_d, NULL, L, Hkv * D, E, s);
-    gemm_bf16(h_bf16, c_wv, NULL, v_d, NULL, L, Hkv * D, E, s);
-    ec_av_qwen_qk_rope_f32(q_d, k_d, v_d, c_qn, c_kn, qh_d, kh_d, vh_d, L, L, Hq, Hkv, D, 1000000.0f, 1e-6f, 1, s);
-    ec_av_qwen_gqa_attn_bf16(qh_d, kh_d, vh_d, mask_d, ao_bf16, L, L, Hq, Hkv, D, attn_scale, 0, 0, s);
-    gemm_bf16(ao_bf16, c_wo, NULL, o_d, NULL, L, E, Hq * D, s);
-    fx_add_inplace(x_d, o_d, (long)L * E, s);
-    ec_dit_mlp_swiglu_bf16(x_d, c_ln2, NULL, 1, NULL, NULL, NULL,
-        c_wg, NULL, c_wu, NULL, c_wd, NULL, h_bf16, g_d, u_d, mlp_bf16, o_d, L, E, F, 1e-6f, s);
-
     if (l == 8 || l == 17 || l == 26) {
       int slot = (l == 8) ? 0 : ((l == 17) ? 1 : 2);
-      EC_LAUNCH_1D(k_scatter_qwen_layer, ((long)L * E + 255) / 256, 256, s, x_d, out_embeds_gpu_bf16, L, E, slot);
+      EC_LAUNCH_1D(k_scatter_qwen_layer, ((long)L * E + 255) / 256, 256, s, ws.x_d, out_embeds_gpu_bf16, L, E, slot);
     }
   }
   cudaStreamSynchronize(s);
 
   // Cache host copy into 8-slot LRU + persist 16 KB SHA-NI Cowrie StatePage across restarts
   if (prompt) {
-    fx_prompt_slot_t *sl = fx_prompt_cache_alloc(fx, prompt, emb_elems * 2);
+    ec_av_prompt_slot_t *sl = ec_av_prompt_cache_alloc(&fx->prompt_cache, prompt, L, emb_elems);
     if (sl) {
       cudaMemcpy(sl->emb_bf16, out_embeds_gpu_bf16, emb_elems * 2, cudaMemcpyDeviceToHost);
       if (fx->te_sha[0] && ec_cowrie_available()) {
@@ -1098,11 +980,8 @@ static int run_qwen3_text_encoder(
     }
   }
 
-  cudaFree(x_d); cudaFree(h_bf16); cudaFree(q_d); cudaFree(k_d); cudaFree(v_d);
-  cudaFree(qh_d); cudaFree(kh_d); cudaFree(vh_d); cudaFree(ao_bf16); cudaFree(o_d);
-  cudaFree(g_d); cudaFree(u_d); cudaFree(mlp_bf16); cudaFree(mask_d);
-  cudaFree(ln1_w); cudaFree(ln2_w); cudaFree(qn_w); cudaFree(kn_w); cudaFree(tmp_w_bf16);
-  cudaFree(wq); cudaFree(wk); cudaFree(wv); cudaFree(wo); cudaFree(wg); cudaFree(wu); cudaFree(wd);
+  cudaFree(mask_d);
+  ec_av_qwen3_ws_free(&ws, 0);
 
   if (out_ms) *out_ms = fx_now_ms() - t0;
   return 0;
@@ -1515,7 +1394,7 @@ static int run_flux2_dit(
         // FasterCache CFG-delta reuse on alternating smooth late steps (fast tier only!)
         int reuse_cfg = (use_fast_cache && has_cfg_delta && step >= 8 && step < steps - 2 && (step & 1) == 1) ? 1 : 0;
         if (reuse_cfg) {
-          EC_LAUNCH_1D(k_flux2_cfg_delta_reuse, (int)((n_lat + 255) / 256), 256, s, v_pred, cfg_delta, n_lat);
+          ec_ops_add_inplace(v_pred, cfg_delta, n_lat, s);
         } else {
           run_neg_pass();
           if (use_fast_cache) {
@@ -1611,87 +1490,29 @@ static int vae_gn_silu_nhwc(
     ec_flux2_t *fx, const char *prefix,
     const float *x_nhwc, uint16_t *y_bf16, float *stats64_d,
     int M, int C, int apply_silu, cudaStream_t s) {
-  char kw[160], kb[160];
-  snprintf(kw, sizeof kw, "%s.weight", prefix);
-  snprintf(kb, sizeof kb, "%s.bias", prefix);
-  float *g = get_vae_f32(fx, kw);
-  float *b = get_vae_f32(fx, kb);
-  if (!g || !b) return -1;
-  return ec_ops_nhwc_gn_silu_bf16(x_nhwc, stats64_d, g, b, y_bf16, M, C, 1e-6f, apply_silu, s);
+  return ec_av_vae_gn_silu_nhwc(&fx->vae_cache, &fx->vae_st, prefix, x_nhwc, y_bf16, stats64_d, M, C, apply_silu, s);
 }
-
 static int vae_conv3x3_nhwc(
     ec_flux2_t *fx, const char *prefix,
     const uint16_t *x_bf16, const float *res_f32, float *y_f32, uint16_t *y_bf16,
     int H, int W, int Cin, int Cout, cudaStream_t s) {
-  char kw[160], kb[160];
-  snprintf(kw, sizeof kw, "%s.weight", prefix);
-  snprintf(kb, sizeof kb, "%s.bias", prefix);
-  uint16_t *w_ohwi = get_vae_ohwi_3x3_bf16(fx, kw, Cout, Cin);
-  float    *b_f32  = get_vae_f32(fx, kb);
-  if (!w_ohwi || !b_f32) return -1;
-  return ec_ops_conv2d_3x3_nhwc_bf16(x_bf16, w_ohwi, b_f32, res_f32, y_f32, y_bf16, H, W, Cin, Cout, s);
+  return ec_av_vae_conv3x3_nhwc(&fx->vae_cache, &fx->vae_st, prefix, x_bf16, res_f32, y_f32, y_bf16, H, W, Cin, Cout, 0, s);
 }
-
 static int vae_resnet_nhwc(
     ec_flux2_t *fx, const char *prefix,
     float *x_f32, float *out_f32, float *h_f32,
     uint16_t *tmp_bf16, float *stats64_d,
     int Cin, int Cout, int H, int W, cudaStream_t s) {
-  const int M = H * W;
-  char k[192];
-  snprintf(k, sizeof k, "%s.norm1", prefix);
-  if (vae_gn_silu_nhwc(fx, k, x_f32, tmp_bf16, stats64_d, M, Cin, 1, s) != 0) return -1;
-  snprintf(k, sizeof k, "%s.conv1", prefix);
-  if (vae_conv3x3_nhwc(fx, k, tmp_bf16, NULL, h_f32, NULL, H, W, Cin, Cout, s) != 0) return -1;
-
-  const float *res_ptr = x_f32;
-  if (Cin != Cout) {
-    fx_f32_to_bf16(x_f32, tmp_bf16, (long)M * Cin, s);
-    snprintf(k, sizeof k, "%s.conv_shortcut.weight", prefix); uint16_t *ws = get_vae_bf16(fx, k);
-    snprintf(k, sizeof k, "%s.conv_shortcut.bias", prefix);   float    *bs = get_vae_f32(fx, k);
-    if (!ws || !bs) return -1;
-    gemm_bf16(tmp_bf16, ws, bs, out_f32, NULL, M, Cout, Cin, s);
-    res_ptr = out_f32;
-  }
-
-  snprintf(k, sizeof k, "%s.norm2", prefix);
-  if (vae_gn_silu_nhwc(fx, k, h_f32, tmp_bf16, stats64_d, M, Cout, 1, s) != 0) return -1;
-  snprintf(k, sizeof k, "%s.conv2", prefix);
-  return vae_conv3x3_nhwc(fx, k, tmp_bf16, res_ptr, out_f32, NULL, H, W, Cout, Cout, s);
+  return ec_av_vae_resnet_nhwc(
+      &fx->vae_cache, &fx->vae_st, prefix, "conv_shortcut",
+      x_f32, out_f32, h_f32, tmp_bf16, stats64_d, Cin, Cout, H, W, s);
 }
-
-// Shared Split-D BF16 TensorCore Mid-Block Self-Attention (used by BOTH Encoder & Decoder!)
 static int vae_mid_attention_nhwc(
     ec_flux2_t *fx, const char *pfx, float *x_nhwc, float *qkv_scratch, uint16_t *tmp_bf16, float *stats64_d,
     int C, int H, int W, cudaStream_t s) {
-  const int S = H * W;
-  char tk[192];
-  snprintf(tk, sizeof tk, "%s.group_norm", pfx);
-  if (vae_gn_silu_nhwc(fx, tk, x_nhwc, tmp_bf16, stats64_d, S, C, 0, s) != 0) return -1;
-
-  snprintf(tk, sizeof tk, "%s.to_q.weight", pfx); uint16_t *wq = get_vae_bf16(fx, tk);
-  snprintf(tk, sizeof tk, "%s.to_q.bias", pfx);   float    *bq = get_vae_f32(fx,  tk);
-  snprintf(tk, sizeof tk, "%s.to_k.weight", pfx); uint16_t *wk = get_vae_bf16(fx, tk);
-  snprintf(tk, sizeof tk, "%s.to_k.bias", pfx);   float    *bk = get_vae_f32(fx,  tk);
-  snprintf(tk, sizeof tk, "%s.to_v.weight", pfx); uint16_t *wv = get_vae_bf16(fx, tk);
-  snprintf(tk, sizeof tk, "%s.to_v.bias", pfx);   float    *bv = get_vae_f32(fx,  tk);
-  snprintf(tk, sizeof tk, "%s.to_out.0.weight", pfx); uint16_t *wo = get_vae_bf16(fx, tk);
-  snprintf(tk, sizeof tk, "%s.to_out.0.bias", pfx);   float    *bo = get_vae_f32(fx,  tk);
-  if (!wq || !wk || !wv || !wo) return -1;
-
-  uint16_t *q_bf  = (uint16_t *)qkv_scratch;
-  uint16_t *k_bf  = q_bf + (size_t)S * C;
-  uint16_t *v_bf  = k_bf + (size_t)S * C;
-  uint16_t *ao_bf = v_bf + (size_t)S * C;
-  float    *out   = (float *)(ao_bf + (size_t)S * C);
-  gemm_bf16(tmp_bf16, wq, bq, NULL, q_bf, S, C, C, s);
-  gemm_bf16(tmp_bf16, wk, bk, NULL, k_bf, S, C, C, s);
-  gemm_bf16(tmp_bf16, wv, bv, NULL, v_bf, S, C, C, s);
-  if (ec_ops_split_d_attn_bf16(q_bf, k_bf, v_bf, ao_bf, S, C, 1.0f / sqrtf((float)C), s) != 0) return -1;
-  gemm_bf16(ao_bf, wo, bo, out, NULL, S, C, C, s);
-  fx_add_inplace(x_nhwc, out, (long)S * C, s);
-  return 0;
+  return ec_av_vae_mid_attn_nhwc(
+      &fx->vae_cache, &fx->vae_st, pfx, 0,
+      x_nhwc, (uint16_t *)qkv_scratch, NULL, tmp_bf16, stats64_d, C, H, W, s);
 }
 
 // Shared persistent NHWC VAE arena layout helper (used by BOTH encode and decode!)
@@ -1937,10 +1758,7 @@ extern "C" void ec_flux2_destroy(ec_flux2_t *fx) {
   if (fx->te_open) ec_st_close(&fx->te_st);
   if (fx->vae_open) ec_st_close(&fx->vae_st);
   if (fx->bpe) ec_bpe_free(fx->bpe);
-  for (int i = 0; i < FX_PROMPT_CACHE_SLOTS; i++) {
-    free(fx->prompt_cache[i].emb_bf16);
-    fx->prompt_cache[i].emb_bf16 = NULL;
-  }
+  ec_av_prompt_cache_free(&fx->prompt_cache);
   if (fx->stream) cudaStreamDestroy(fx->stream);
   free(fx);
 }

@@ -328,15 +328,17 @@ static int apply_one_pair(
       }
 
       float *Ad = NULL, *Bd = NULL, *Md = NULL;
-      cudaMalloc(&Ad, na * sizeof(float));
-      cudaMalloc(&Bd, nb * sizeof(float));
+      if (cudaMalloc(&Ad, na * sizeof(float)) != cudaSuccess ||
+          cudaMalloc(&Bd, nb * sizeof(float)) != cudaSuccess) {
+        cudaFree(Ad); cudaFree(Bd); free(Ah); free(Bh); free(Mh);
+        continue;
+      }
       cudaMemcpyAsync(Ad, Ah, na * sizeof(float), cudaMemcpyHostToDevice, stream);
       cudaMemcpyAsync(Bd, Bh, nb * sizeof(float), cudaMemcpyHostToDevice, stream);
       long total = (long)out_d * in_d;
       EC_LAUNCH_1D(k_lora_fuse_bf16, (int)((total + 255) / 256), 256, stream,
           W_bf16_d, row_off, out_d, in_d, rank, Bd, Ad, scale);
-      if (Mh) {
-        cudaMalloc(&Md, (size_t)out_d * sizeof(float));
+      if (Mh && cudaMalloc(&Md, (size_t)out_d * sizeof(float)) == cudaSuccess) {
         cudaMemcpyAsync(Md, Mh, (size_t)out_d * sizeof(float), cudaMemcpyHostToDevice, stream);
 #ifdef __CUDACC__
         k_dora_rescale_rows_bf16<<<out_d, 256, 0, stream>>>(W_bf16_d, row_off, out_d, in_d, Md);
@@ -379,25 +381,27 @@ static int apply_one_pair(
           float *h2a = entry_to_host_f32_ex(st, e2a, &n2a, NULL, 0);
           float *h2b = entry_to_host_f32_ex(st, e2b, &n2b, NULL, 0);
           if (h1a && h1b && h2a && h2b) {
-            float *d1a, *d1b, *d2a, *d2b;
-            cudaMalloc(&d1a, n1a * 4); cudaMalloc(&d1b, n1b * 4);
-            cudaMalloc(&d2a, n2a * 4); cudaMalloc(&d2b, n2b * 4);
-            cudaMemcpyAsync(d1a, h1a, n1a * 4, cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d1b, h1b, n1b * 4, cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d2a, h2a, n2a * 4, cudaMemcpyHostToDevice, stream);
-            cudaMemcpyAsync(d2b, h2b, n2b * 4, cudaMemcpyHostToDevice, stream);
-            long total = (long)expected_out * expected_in;
-            EC_LAUNCH_1D(k_loha_fuse_bf16, (int)((total + 255) / 256), 256, stream,
-                W_bf16_d, row_off, expected_out, expected_in, r1, r2, d1a, d1b, d2a, d2b, scale);
-            cudaStreamSynchronize(stream);
-            cudaFree(d1a); cudaFree(d1b); cudaFree(d2a); cudaFree(d2b);
-            free(h1a); free(h1b); free(h2a); free(h2b);
-            if (stats) {
-              stats->n_tensors_matched++;
-              if (stats->rank_first == 0) stats->rank_first = r1;
-              snprintf(stats->format_detected, sizeof stats->format_detected, "loha");
+            float *d1a = NULL, *d1b = NULL, *d2a = NULL, *d2b = NULL;
+            if (cudaMalloc(&d1a, n1a * 4) == cudaSuccess && cudaMalloc(&d1b, n1b * 4) == cudaSuccess &&
+                cudaMalloc(&d2a, n2a * 4) == cudaSuccess && cudaMalloc(&d2b, n2b * 4) == cudaSuccess) {
+              cudaMemcpyAsync(d1a, h1a, n1a * 4, cudaMemcpyHostToDevice, stream);
+              cudaMemcpyAsync(d1b, h1b, n1b * 4, cudaMemcpyHostToDevice, stream);
+              cudaMemcpyAsync(d2a, h2a, n2a * 4, cudaMemcpyHostToDevice, stream);
+              cudaMemcpyAsync(d2b, h2b, n2b * 4, cudaMemcpyHostToDevice, stream);
+              long total = (long)expected_out * expected_in;
+              EC_LAUNCH_1D(k_loha_fuse_bf16, (int)((total + 255) / 256), 256, stream,
+                  W_bf16_d, row_off, expected_out, expected_in, r1, r2, d1a, d1b, d2a, d2b, scale);
+              cudaStreamSynchronize(stream);
+              cudaFree(d1a); cudaFree(d1b); cudaFree(d2a); cudaFree(d2b);
+              free(h1a); free(h1b); free(h2a); free(h2b);
+              if (stats) {
+                stats->n_tensors_matched++;
+                if (stats->rank_first == 0) stats->rank_first = r1;
+                snprintf(stats->format_detected, sizeof stats->format_detected, "loha");
+              }
+              return 1;
             }
-            return 1;
+            cudaFree(d1a); cudaFree(d1b); cudaFree(d2a); cudaFree(d2b);
           }
           free(h1a); free(h1b); free(h2a); free(h2b);
         }
@@ -448,23 +452,25 @@ static int apply_one_pair(
           // LyCORIS / Side-Step full-matrix LoKr uses scale = 1.0 (or alpha when <= 1), NOT alpha / min(m2, n2)!
           float denom = (is_full_lokr && alpha <= 1.001f) ? 1.0f : (float)(rk > 0 ? rk : 1);
           float scale = strength * (alpha / denom);
-          float *d1, *d2;
-          cudaMalloc(&d1, (size_t)m1 * n1 * 4);
-          cudaMalloc(&d2, (size_t)m2 * n2 * 4);
-          cudaMemcpyAsync(d1, h1, (size_t)m1 * n1 * 4, cudaMemcpyHostToDevice, stream);
-          cudaMemcpyAsync(d2, h2, (size_t)m2 * n2 * 4, cudaMemcpyHostToDevice, stream);
-          long total = (long)expected_out * expected_in;
-          EC_LAUNCH_1D(k_lokr_fuse_bf16, (int)((total + 255) / 256), 256, stream,
-              W_bf16_d, row_off, expected_out, expected_in, d1, m1, n1, d2, m2, n2, scale);
-          cudaStreamSynchronize(stream);
-          cudaFree(d1); cudaFree(d2);
-          free(h1); free(h2);
-          if (stats) {
-            stats->n_tensors_matched++;
-            if (stats->rank_first == 0) stats->rank_first = rk;
-            snprintf(stats->format_detected, sizeof stats->format_detected, "lokr");
+          float *d1 = NULL, *d2 = NULL;
+          if (cudaMalloc(&d1, (size_t)m1 * n1 * 4) == cudaSuccess &&
+              cudaMalloc(&d2, (size_t)m2 * n2 * 4) == cudaSuccess) {
+            cudaMemcpyAsync(d1, h1, (size_t)m1 * n1 * 4, cudaMemcpyHostToDevice, stream);
+            cudaMemcpyAsync(d2, h2, (size_t)m2 * n2 * 4, cudaMemcpyHostToDevice, stream);
+            long total = (long)expected_out * expected_in;
+            EC_LAUNCH_1D(k_lokr_fuse_bf16, (int)((total + 255) / 256), 256, stream,
+                W_bf16_d, row_off, expected_out, expected_in, d1, m1, n1, d2, m2, n2, scale);
+            cudaStreamSynchronize(stream);
+            cudaFree(d1); cudaFree(d2);
+            free(h1); free(h2);
+            if (stats) {
+              stats->n_tensors_matched++;
+              if (stats->rank_first == 0) stats->rank_first = rk;
+              snprintf(stats->format_detected, sizeof stats->format_detected, "lokr");
+            }
+            return 1;
           }
-          return 1;
+          cudaFree(d1); cudaFree(d2);
         }
         free(h1); free(h2);
       }
@@ -499,117 +505,68 @@ extern "C" int ec_lora_fuse_onto_bf16(
     // 1. Direct stem match (works natively for BFL FLUX.2, Wan 2.2 native, ACE-Step 1.5, TRELLIS.2!)
     int hit = apply_one_pair(&st, stem, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
 
-    // 2. Architecture-specific Diffusers / ComfyUI / PEFT key remapping
+    // 2. Architecture-specific Diffusers / ComfyUI / PEFT key remapping (declarative tables)
     if (!hit) {
+      typedef struct { const char *src; const char *dst; } kv_map_t;
+      auto apply_qkv3 = [&](const char *fmt_q, const char *fmt_k, const char *fmt_v, int bi, const char *pfx) {
+        char dk[192];
+        const char *fmts[3] = { fmt_q, fmt_k, fmt_v };
+        for (int s = 0; s < 3; s++) {
+          if (pfx) snprintf(dk, sizeof dk, fmts[s], pfx, bi);
+          else     snprintf(dk, sizeof dk, fmts[s], bi);
+          hit += apply_one_pair(&st, dk, W_bf16_d, s * in_dim, in_dim, in_dim, stack[li].strength, stats, stream);
+        }
+      };
+      auto apply_tbl = [&](const char *sub_k, const kv_map_t *tbl, size_t n_tbl, const char *dst_pfx, int bi) {
+        char dk[192];
+        for (size_t i = 0; i < n_tbl; i++) {
+          if (!strcmp(sub_k, tbl[i].src)) {
+            snprintf(dk, sizeof dk, "%s.%d.%s", dst_pfx, bi, tbl[i].dst);
+            hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
+            return;
+          }
+        }
+      };
       int bi = -1;
-      char sub[128];
-      // 2a. FLUX.2 Double Blocks (Diffusers)
+      char sub[128], pfx[64] = {0};
       if (sscanf(stem, "double_blocks.%d.%127s", &bi, sub) == 2) {
-        char dk[192];
-        if (strcmp(sub, "img_attn.qkv") == 0 && out_dim == 3 * in_dim) {
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.attn.to_q", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, in_dim, in_dim, stack[li].strength, stats, stream);
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.attn.to_k", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, in_dim, in_dim, in_dim, stack[li].strength, stats, stream);
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.attn.to_v", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 2 * in_dim, in_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (strcmp(sub, "txt_attn.qkv") == 0 && out_dim == 3 * in_dim) {
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.attn.add_q_proj", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, in_dim, in_dim, stack[li].strength, stats, stream);
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.attn.add_k_proj", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, in_dim, in_dim, in_dim, stack[li].strength, stats, stream);
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.attn.add_v_proj", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 2 * in_dim, in_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (strcmp(sub, "img_attn.proj") == 0) {
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.attn.to_out.0", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (strcmp(sub, "txt_attn.proj") == 0) {
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.attn.to_add_out", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (strcmp(sub, "img_mlp.0") == 0) {
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.ff.linear_in", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (strcmp(sub, "img_mlp.2") == 0) {
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.ff.linear_out", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (strcmp(sub, "txt_mlp.0") == 0) {
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.ff_context.linear_in", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (strcmp(sub, "txt_mlp.2") == 0) {
-          snprintf(dk, sizeof dk, "transformer_blocks.%d.ff_context.linear_out", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        }
-      }
-      // 2b. FLUX.2 Single Blocks (Diffusers)
-      else if (sscanf(stem, "single_blocks.%d.%127s", &bi, sub) == 2) {
-        char dk[192];
-        if (strcmp(sub, "linear1") == 0) {
-          snprintf(dk, sizeof dk, "single_transformer_blocks.%d.attn.to_qkv_mlp_proj", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (strcmp(sub, "linear2") == 0) {
-          snprintf(dk, sizeof dk, "single_transformer_blocks.%d.attn.to_out", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        }
-      }
-      // 2c. Wan 2.2 TI2V-5B Blocks (Diffusers attn1/attn2/ffn.net + fused QKV support!)
-      else if (sscanf(stem, "blocks.%d.%127s", &bi, sub) == 2) {
-        char dk[192];
-        if (!strcmp(sub, "self_attn.q")) {
-          snprintf(dk, sizeof dk, "blocks.%d.attn1.to_q", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "self_attn.k")) {
-          snprintf(dk, sizeof dk, "blocks.%d.attn1.to_k", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "self_attn.v")) {
-          snprintf(dk, sizeof dk, "blocks.%d.attn1.to_v", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "self_attn.o")) {
-          snprintf(dk, sizeof dk, "blocks.%d.attn1.to_out.0", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "cross_attn.q")) {
-          snprintf(dk, sizeof dk, "blocks.%d.attn2.to_q", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "cross_attn.k")) {
-          snprintf(dk, sizeof dk, "blocks.%d.attn2.to_k", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "cross_attn.v")) {
-          snprintf(dk, sizeof dk, "blocks.%d.attn2.to_v", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "cross_attn.o")) {
-          snprintf(dk, sizeof dk, "blocks.%d.attn2.to_out.0", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "ffn.0")) {
-          snprintf(dk, sizeof dk, "blocks.%d.ffn.net.0.proj", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        } else if (!strcmp(sub, "ffn.2")) {
-          snprintf(dk, sizeof dk, "blocks.%d.ffn.net.2", bi);
-          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-        }
-      }
-      // 2d. ACE-Step 1.5 Turbo DiT Layers ("decoder.layers.N.*" <-> "layers.N.*")
-      else if (sscanf(stem, "decoder.layers.%d.%127s", &bi, sub) == 2) {
+        static const kv_map_t k_fl_dbl[] = {
+          {"img_attn.proj", "attn.to_out.0"}, {"txt_attn.proj", "attn.to_add_out"},
+          {"img_mlp.0", "ff.linear_in"},      {"img_mlp.2", "ff.linear_out"},
+          {"txt_mlp.0", "ff_context.linear_in"}, {"txt_mlp.2", "ff_context.linear_out"},
+        };
+        if (!strcmp(sub, "img_attn.qkv") && out_dim == 3 * in_dim)
+          apply_qkv3("transformer_blocks.%d.attn.to_q", "transformer_blocks.%d.attn.to_k", "transformer_blocks.%d.attn.to_v", bi, NULL);
+        else if (!strcmp(sub, "txt_attn.qkv") && out_dim == 3 * in_dim)
+          apply_qkv3("transformer_blocks.%d.attn.add_q_proj", "transformer_blocks.%d.attn.add_k_proj", "transformer_blocks.%d.attn.add_v_proj", bi, NULL);
+        else
+          apply_tbl(sub, k_fl_dbl, sizeof k_fl_dbl / sizeof k_fl_dbl[0], "transformer_blocks", bi);
+      } else if (sscanf(stem, "single_blocks.%d.%127s", &bi, sub) == 2) {
+        static const kv_map_t k_fl_sgl[] = {
+          {"linear1", "attn.to_qkv_mlp_proj"}, {"linear2", "attn.to_out"},
+        };
+        apply_tbl(sub, k_fl_sgl, sizeof k_fl_sgl / sizeof k_fl_sgl[0], "single_transformer_blocks", bi);
+      } else if (sscanf(stem, "blocks.%d.%127s", &bi, sub) == 2) {
+        static const kv_map_t k_wan[] = {
+          {"self_attn.q", "attn1.to_q"}, {"self_attn.k", "attn1.to_k"},
+          {"self_attn.v", "attn1.to_v"}, {"self_attn.o", "attn1.to_out.0"},
+          {"cross_attn.q", "attn2.to_q"}, {"cross_attn.k", "attn2.to_k"},
+          {"cross_attn.v", "attn2.to_v"}, {"cross_attn.o", "attn2.to_out.0"},
+          {"ffn.0", "ffn.net.0.proj"},   {"ffn.2", "ffn.net.2"},
+        };
+        apply_tbl(sub, k_wan, sizeof k_wan / sizeof k_wan[0], "blocks", bi);
+      } else if (sscanf(stem, "decoder.layers.%d.%127s", &bi, sub) == 2) {
         char dk[192];
         snprintf(dk, sizeof dk, "layers.%d.%s", bi, sub);
         hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-      }
-      // 2e. Tongyi-MAI Z-Image-Turbo S3-DiT ("layers.N.attention.qkv" <-> "layers.N.attention.to_{q,k,v}",
-      //     "layers.N.attention.out" <-> "layers.N.attention.to_out.0"; also context_refiner / noise_refiner!)
-      else {
-        char pfx[64] = {0};
-        if (sscanf(stem, "%63[^.].%d.%127s", pfx, &bi, sub) == 3 &&
-            (!strcmp(pfx, "layers") || !strcmp(pfx, "context_refiner") || !strcmp(pfx, "noise_refiner"))) {
+      } else if (sscanf(stem, "%63[^.].%d.%127s", pfx, &bi, sub) == 3 &&
+                 (!strcmp(pfx, "layers") || !strcmp(pfx, "context_refiner") || !strcmp(pfx, "noise_refiner"))) {
+        if (!strcmp(sub, "attention.qkv") && out_dim == 3 * in_dim)
+          apply_qkv3("%s.%d.attention.to_q", "%s.%d.attention.to_k", "%s.%d.attention.to_v", bi, pfx);
+        else if (!strcmp(sub, "attention.out")) {
           char dk[192];
-          if (strcmp(sub, "attention.qkv") == 0 && out_dim == 3 * in_dim) {
-            snprintf(dk, sizeof dk, "%s.%d.attention.to_q", pfx, bi);
-            hit += apply_one_pair(&st, dk, W_bf16_d, 0, in_dim, in_dim, stack[li].strength, stats, stream);
-            snprintf(dk, sizeof dk, "%s.%d.attention.to_k", pfx, bi);
-            hit += apply_one_pair(&st, dk, W_bf16_d, in_dim, in_dim, in_dim, stack[li].strength, stats, stream);
-            snprintf(dk, sizeof dk, "%s.%d.attention.to_v", pfx, bi);
-            hit += apply_one_pair(&st, dk, W_bf16_d, 2 * in_dim, in_dim, in_dim, stack[li].strength, stats, stream);
-          } else if (strcmp(sub, "attention.out") == 0) {
-            snprintf(dk, sizeof dk, "%s.%d.attention.to_out.0", pfx, bi);
-            hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
-          }
+          snprintf(dk, sizeof dk, "%s.%d.attention.to_out.0", pfx, bi);
+          hit += apply_one_pair(&st, dk, W_bf16_d, 0, out_dim, in_dim, stack[li].strength, stats, stream);
         }
       }
     }

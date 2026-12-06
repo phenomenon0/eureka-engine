@@ -2,6 +2,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "ec_nvenc.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,10 @@ struct ec_mp4_writer {
   size_t frame_bytes;
   int    frames_written;
 };
+
+static int nvenc_is_safe_path(const char *s) {
+  return (s && s[0] != '\0' && s[0] != '-') ? 1 : 0;
+}
 
 static int nvenc_is_safe_codec(const char *s) {
   if (!s || !s[0]) return 0;
@@ -217,10 +222,10 @@ static ec_mp4_writer_t *spawn_ffmpeg(
 
   close(pipefd[0]);
   ec_mp4_writer_t *wr = (ec_mp4_writer_t *)calloc(1, sizeof *wr);
-  if (!wr) { close(pipefd[1]); waitpid(pid, NULL, 0); return NULL; }
+  if (!wr) { close(pipefd[1]); while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {} return NULL; }
   wr->pid = pid;
   wr->stdin_fd = pipefd[1];
-  wr->frame_bytes = (size_t)w * h * 3u;
+  wr->frame_bytes = (size_t)w * (size_t)h * 3u;
   return wr;
 #endif
 }
@@ -229,9 +234,13 @@ ec_mp4_writer_t *ec_mp4_open(
     const char *out_mp4_path, const char *audio_wav_path,
     uint32_t width, uint32_t height, uint32_t fps, int prefer_nvenc,
     char *encoder_used, size_t enc_cap) {
-  if (!out_mp4_path || width < 16 || height < 16 || (width & 1) || (height & 1)) return NULL;
+  if (!nvenc_is_safe_path(out_mp4_path) ||
+      (audio_wav_path && audio_wav_path[0] && !nvenc_is_safe_path(audio_wav_path)) ||
+      width < 16u || height < 16u || width > 16384u || height > 16384u ||
+      (width & 1u) || (height & 1u)) return NULL;
+  uint32_t safe_fps = fps ? (fps > 240u ? 240u : fps) : 24u;
   const char *vcodec = select_video_codec(prefer_nvenc);
-  ec_mp4_writer_t *wr = spawn_ffmpeg(out_mp4_path, audio_wav_path, width, height, fps ? fps : 24, vcodec);
+  ec_mp4_writer_t *wr = spawn_ffmpeg(out_mp4_path, audio_wav_path, width, height, safe_fps, vcodec);
   if (wr && encoder_used && enc_cap > 0) snprintf(encoder_used, enc_cap, "%s", vcodec);
   return wr;
 }
@@ -245,7 +254,8 @@ int ec_mp4_write_rgb24(ec_mp4_writer_t *w, const uint8_t *rgb, size_t nbytes) {
   if (w->stdin_fd < 0) return -1;
   size_t off = 0;
   while (off < nbytes) {
-    ssize_t n = write(w->stdin_fd, rgb + off, nbytes - off);
+    ssize_t n;
+    do { n = write(w->stdin_fd, rgb + off, nbytes - off); } while (n < 0 && errno == EINTR);
     if (n <= 0) return -1;
     off += (size_t)n;
   }
@@ -262,7 +272,7 @@ int ec_mp4_close(ec_mp4_writer_t *w) {
 #else
   if (w->stdin_fd >= 0) close(w->stdin_fd);
   int status = 0;
-  waitpid(w->pid, &status, 0);
+  while (waitpid(w->pid, &status, 0) < 0 && errno == EINTR) {}
   int ok = (WIFEXITED(status) && WEXITSTATUS(status) == 0 && w->frames_written > 0) ? 0 : -1;
 #endif
   free(w);

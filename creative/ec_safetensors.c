@@ -41,6 +41,8 @@ static const char *dtype_str(ec_dtype_t dt) {
     case EC_DTYPE_U8:       return "U8";
     case EC_DTYPE_I32:      return "I32";
     case EC_DTYPE_U32:      return "U32";
+    case EC_DTYPE_I64:      return "I64";
+    case EC_DTYPE_F64:      return "F64";
     default:                return "U8";
   }
 }
@@ -61,12 +63,13 @@ static int parse_u64(const char **pp, const char *end, uint64_t *out) {
 }
 
 int ec_st_open(ec_safetensors_t *st, const char *path, char *err, size_t err_cap) {
+  if (!st || !path || !path[0]) { set_err(err, err_cap, "st: bad args"); return -1; }
   memset(st, 0, sizeof *st);
   int fd = open(path, O_RDONLY);
   if (fd < 0) { set_err(err, err_cap, "st: open failed"); return -1; }
   struct stat sb;
-  if (fstat(fd, &sb) != 0 || sb.st_size < 10) {
-    close(fd); set_err(err, err_cap, "st: file too small"); return -1;
+  if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_size < 10) {
+    close(fd); set_err(err, err_cap, "st: invalid file"); return -1;
   }
   st->file_size = (size_t)sb.st_size;
   st->map_base = mmap(NULL, st->file_size, PROT_READ, MAP_PRIVATE, fd, 0);
@@ -245,7 +248,8 @@ int ec_st_write_simple(
     const int32_t *ranks, const int64_t shapes[][5],
     const void *const *datas, const uint64_t *nbytes,
     uint32_t n_tensors) {
-  if (!path || (n_tensors > 0 && (!names || !dtypes || !ranks || !shapes || !datas || !nbytes)))
+  if (!path || !path[0] || n_tensors > EC_ST_MAX_TENSORS ||
+      (n_tensors > 0 && (!names || !dtypes || !ranks || !shapes || !datas || !nbytes)))
     return -1;
   size_t cap = 4096 + (size_t)n_tensors * 256;
   char *hdr = (char *)malloc(cap);
@@ -254,7 +258,8 @@ int ec_st_write_simple(
   if (st_hdr_appendf(&hdr, &pos, &cap, "{") != 0) { free(hdr); return -1; }
   uint64_t off = 0;
   for (uint32_t i = 0; i < n_tensors; i++) {
-    if (!names[i] || ranks[i] < 0 || ranks[i] > 5 || nbytes[i] > UINT64_MAX - off) {
+    if (!names[i] || ranks[i] < 0 || ranks[i] > 5 || nbytes[i] > UINT64_MAX - off ||
+        (nbytes[i] > 0 && !datas[i])) {
       free(hdr); return -1;
     }
     char ename[512];
@@ -264,7 +269,8 @@ int ec_st_write_simple(
       free(hdr); return -1;
     }
     for (int32_t d = 0; d < ranks[i]; d++) {
-      if (st_hdr_appendf(&hdr, &pos, &cap, "%s%lld", d ? "," : "", (long long)shapes[i][d]) != 0) {
+      if (shapes[i][d] < 0 ||
+          st_hdr_appendf(&hdr, &pos, &cap, "%s%lld", d ? "," : "", (long long)shapes[i][d]) != 0) {
         free(hdr); return -1;
       }
     }

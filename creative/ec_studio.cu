@@ -27,6 +27,7 @@
 #include "ec_studio_util.h"
 #include <math.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -99,23 +100,47 @@ extern "C" int ec_studio_unload_all_vram(ec_studio_t *st, double *out_ms, double
   return 0;
 }
 
+static const ec_storage_asset_t *st_find_asset2(
+    const ec_storage_vault_t *v, ec_asset_kind_t k1, const char *q1, ec_asset_kind_t k2, const char *q2) {
+  const ec_storage_asset_t *a = ec_storage_find(v, k1, q1);
+  return a ? a : (q2 ? ec_storage_find(v, k2, q2) : NULL);
+}
+
+static void st_appendf(char *buf, size_t cap, size_t *pos, const char *fmt, ...) {
+  if (!buf || !pos || cap == 0 || *pos >= cap - 1) return;
+  va_list ap;
+  va_start(ap, fmt);
+  int w = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+  va_end(ap);
+  if (w > 0) {
+    size_t rem = cap - 1 - *pos;
+    *pos += ((size_t)w < rem) ? (size_t)w : rem;
+  }
+}
+
+static uint64_t st_hash_mix_div_shift(uint64_t h, float diversity, float shift) {
+  float div_c = (diversity > 0.0f) ? (diversity < 1.0f ? diversity : 1.0f) : 0.0f;
+  uint32_t div_bits = 0, sh_bits = 0;
+  memcpy(&div_bits, &div_c, 4);
+  memcpy(&sh_bits, &shift, 4);
+  return h ^ ((uint64_t)div_bits * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)sh_bits * 0xBF58476D1CE4E5B9ULL);
+}
+
 static void studio_try_init_all_engines_locked(ec_studio_t *st) {
+  const ec_storage_asset_t *qwen_te  = st_find_asset2(&st->vault, EC_ASSET_TEXT_ENC, "qwen_3_4b", EC_ASSET_TEXT_ENC, "qwen3_4b");
+  const ec_storage_asset_t *qwen_tok = st_find_asset2(&st->vault, EC_ASSET_TOKENIZER, "qwen3_tokenizer", EC_ASSET_TOKENIZER, "tokenizer");
+
   // 1. Photoreal Image: FLUX.2-klein-4B
   if (!st->flux2 || !ec_flux2_is_ready(st->flux2)) {
     const ec_storage_asset_t *ckpt = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "flux2_klein_4b");
-    const ec_storage_asset_t *vae  = ec_storage_find(&st->vault, EC_ASSET_VAE, "flux2_klein_vae");
-    if (!vae) vae = ec_storage_find(&st->vault, EC_ASSET_VAE, "flux2");
-    const ec_storage_asset_t *te   = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "qwen_3_4b");
-    if (!te) te = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "qwen3_4b");
-    const ec_storage_asset_t *tok  = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "qwen3_tokenizer");
-    if (!tok) tok = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "tokenizer");
-    if (ckpt && vae && te && tok) {
+    const ec_storage_asset_t *vae  = st_find_asset2(&st->vault, EC_ASSET_VAE, "flux2_klein_vae", EC_ASSET_VAE, "flux2");
+    if (ckpt && vae && qwen_te && qwen_tok) {
       ec_flux2_paths_t p = {};
-      snprintf(p.checkpoint_path,   sizeof p.checkpoint_path,   "%s", ckpt->path);
-      snprintf(p.vae_path,          sizeof p.vae_path,          "%s", vae->path);
-      snprintf(p.text_encoder_path, sizeof p.text_encoder_path, "%s", te->path);
-      snprintf(p.tokenizer_path,    sizeof p.tokenizer_path,    "%s", tok->path);
-      if (st->flux2) { ec_flux2_destroy(st->flux2); st->flux2 = NULL; }
+      st_str_copy(p.checkpoint_path, sizeof p.checkpoint_path, ckpt->path);
+      st_str_copy(p.vae_path, sizeof p.vae_path, vae->path);
+      st_str_copy(p.text_encoder_path, sizeof p.text_encoder_path, qwen_te->path);
+      st_str_copy(p.tokenizer_path, sizeof p.tokenizer_path, qwen_tok->path);
+      if (st->flux2) ec_flux2_destroy(st->flux2);
       st->flux2 = ec_flux2_create(&p);
     }
   }
@@ -123,19 +148,14 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
   // 1b. Photoreal Image: Tongyi-MAI Z-Image-Turbo (6.15B S3-DiT + FLUX.1 16ch VAE + shared Qwen3-4B!)
   if (!st->zimage || !ec_zimage_is_ready(st->zimage)) {
     const ec_storage_asset_t *dit = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "z_image_turbo");
-    const ec_storage_asset_t *vae = ec_storage_find(&st->vault, EC_ASSET_VAE, "flux1_ae");
-    if (!vae) vae = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "flux1_ae");
-    const ec_storage_asset_t *te  = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "qwen_3_4b");
-    if (!te) te = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "qwen3_4b");
-    const ec_storage_asset_t *tok = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "qwen3_tokenizer");
-    if (!tok) tok = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "tokenizer");
-    if (dit && vae && te && tok) {
+    const ec_storage_asset_t *vae = st_find_asset2(&st->vault, EC_ASSET_VAE, "flux1_ae", EC_ASSET_CHECKPOINT, "flux1_ae");
+    if (dit && vae && qwen_te && qwen_tok) {
       ec_zimage_paths_t zp = {};
-      snprintf(zp.dit_path,          sizeof zp.dit_path,          "%s", dit->path);
-      snprintf(zp.vae_path,          sizeof zp.vae_path,          "%s", vae->path);
-      snprintf(zp.text_encoder_path, sizeof zp.text_encoder_path, "%s", te->path);
-      snprintf(zp.tokenizer_path,    sizeof zp.tokenizer_path,    "%s", tok->path);
-      if (st->zimage) { ec_zimage_destroy(st->zimage); st->zimage = NULL; }
+      st_str_copy(zp.dit_path, sizeof zp.dit_path, dit->path);
+      st_str_copy(zp.vae_path, sizeof zp.vae_path, vae->path);
+      st_str_copy(zp.text_encoder_path, sizeof zp.text_encoder_path, qwen_te->path);
+      st_str_copy(zp.tokenizer_path, sizeof zp.tokenizer_path, qwen_tok->path);
+      if (st->zimage) ec_zimage_destroy(st->zimage);
       st->zimage = ec_zimage_create(&zp);
     }
   }
@@ -149,12 +169,12 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
     const ec_storage_asset_t *tok = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "qwen3_tokenizer");
     if (dit && vae && te && sil && tok) {
       ec_acestep_paths_t p = {};
-      snprintf(p.dit_path,            sizeof p.dit_path,            "%s", dit->path);
-      snprintf(p.vae_path,            sizeof p.vae_path,            "%s", vae->path);
-      snprintf(p.text_encoder_path,   sizeof p.text_encoder_path,   "%s", te->path);
-      snprintf(p.silence_latent_path, sizeof p.silence_latent_path, "%s", sil->path);
-      snprintf(p.tokenizer_path,      sizeof p.tokenizer_path,      "%s", tok->path);
-      if (st->acestep) { ec_acestep_destroy(st->acestep); st->acestep = NULL; }
+      st_str_copy(p.dit_path, sizeof p.dit_path, dit->path);
+      st_str_copy(p.vae_path, sizeof p.vae_path, vae->path);
+      st_str_copy(p.text_encoder_path, sizeof p.text_encoder_path, te->path);
+      st_str_copy(p.silence_latent_path, sizeof p.silence_latent_path, sil->path);
+      st_str_copy(p.tokenizer_path, sizeof p.tokenizer_path, tok->path);
+      if (st->acestep) ec_acestep_destroy(st->acestep);
       st->acestep = ec_acestep_create(&p);
     }
   }
@@ -166,20 +186,20 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
     const ec_storage_asset_t *dec  = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_ss_dec");
     if (dino && flow && dec) {
       ec_trellis2_paths_t p = {};
-      snprintf(p.dino_path,    sizeof p.dino_path,    "%s", dino->path);
-      snprintf(p.ss_flow_path, sizeof p.ss_flow_path, "%s", flow->path);
-      snprintf(p.ss_dec_path,  sizeof p.ss_dec_path,  "%s", dec->path);
+      st_str_copy(p.dino_path, sizeof p.dino_path, dino->path);
+      st_str_copy(p.ss_flow_path, sizeof p.ss_flow_path, flow->path);
+      st_str_copy(p.ss_dec_path, sizeof p.ss_dec_path, dec->path);
       const ec_storage_asset_t *s_fl = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_slat_shape_flow");
       const ec_storage_asset_t *t_fl = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_slat_tex_flow");
       const ec_storage_asset_t *s_dc = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_shape_dec");
       const ec_storage_asset_t *t_dc = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "trellis2_tex_dec");
       if (s_fl && t_fl && s_dc && t_dc) {
-        snprintf(p.slat_shape_flow_path, sizeof p.slat_shape_flow_path, "%s", s_fl->path);
-        snprintf(p.slat_tex_flow_path,   sizeof p.slat_tex_flow_path,   "%s", t_fl->path);
-        snprintf(p.shape_dec_path,       sizeof p.shape_dec_path,       "%s", s_dc->path);
-        snprintf(p.tex_dec_path,         sizeof p.tex_dec_path,         "%s", t_dc->path);
+        st_str_copy(p.slat_shape_flow_path, sizeof p.slat_shape_flow_path, s_fl->path);
+        st_str_copy(p.slat_tex_flow_path, sizeof p.slat_tex_flow_path, t_fl->path);
+        st_str_copy(p.shape_dec_path, sizeof p.shape_dec_path, s_dc->path);
+        st_str_copy(p.tex_dec_path, sizeof p.tex_dec_path, t_dc->path);
       }
-      if (st->trellis2) { ec_trellis2_destroy(st->trellis2); st->trellis2 = NULL; }
+      if (st->trellis2) ec_trellis2_destroy(st->trellis2);
       st->trellis2 = ec_trellis2_create(&p);
     }
   }
@@ -192,28 +212,26 @@ static void studio_try_init_all_engines_locked(ec_studio_t *st) {
     const ec_storage_asset_t *tok = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "umt5_tokenizer");
     if (dit && vae && te && tok) {
       ec_wan22_paths_t p = {};
-      snprintf(p.dit_path,          sizeof p.dit_path,          "%s", dit->path);
-      snprintf(p.vae_path,          sizeof p.vae_path,          "%s", vae->path);
-      snprintf(p.text_encoder_path, sizeof p.text_encoder_path, "%s", te->path);
-      snprintf(p.tokenizer_path,    sizeof p.tokenizer_path,    "%s", tok->path);
-      if (st->wan22) { ec_wan22_destroy(st->wan22); st->wan22 = NULL; }
+      st_str_copy(p.dit_path, sizeof p.dit_path, dit->path);
+      st_str_copy(p.vae_path, sizeof p.vae_path, vae->path);
+      st_str_copy(p.text_encoder_path, sizeof p.text_encoder_path, te->path);
+      st_str_copy(p.tokenizer_path, sizeof p.tokenizer_path, tok->path);
+      if (st->wan22) ec_wan22_destroy(st->wan22);
       st->wan22 = ec_wan22_create(&p);
     }
   }
 
   // 5. v17.3 Joint Synchronized Audio+Video Frontier: Lightricks LTX-2.3 (22B Distilled FP8 + Gemma-3-12B-IT)
   if (!st->ltx2 || !ec_ltx2_is_ready(st->ltx2)) {
-    const ec_storage_asset_t *ckpt = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "ltx-2.3");
-    if (!ckpt) ckpt = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "ltx2");
-    const ec_storage_asset_t *te   = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "gemma_3_12B");
-    if (!te) te = ec_storage_find(&st->vault, EC_ASSET_TEXT_ENC, "gemma");
+    const ec_storage_asset_t *ckpt = st_find_asset2(&st->vault, EC_ASSET_CHECKPOINT, "ltx-2.3", EC_ASSET_CHECKPOINT, "ltx2");
+    const ec_storage_asset_t *te   = st_find_asset2(&st->vault, EC_ASSET_TEXT_ENC, "gemma_3_12B", EC_ASSET_TEXT_ENC, "gemma");
     const ec_storage_asset_t *tok  = ec_storage_find(&st->vault, EC_ASSET_TOKENIZER, "gemma3_tokenizer");
     if (ckpt && te && tok) {
       ec_ltx2_paths_t lp = {};
-      snprintf(lp.checkpoint_path,   sizeof lp.checkpoint_path,   "%s", ckpt->path);
-      snprintf(lp.text_encoder_path, sizeof lp.text_encoder_path, "%s", te->path);
-      snprintf(lp.tokenizer_path,    sizeof lp.tokenizer_path,    "%s", tok->path);
-      if (st->ltx2) { ec_ltx2_destroy(st->ltx2); st->ltx2 = NULL; }
+      st_str_copy(lp.checkpoint_path, sizeof lp.checkpoint_path, ckpt->path);
+      st_str_copy(lp.text_encoder_path, sizeof lp.text_encoder_path, te->path);
+      st_str_copy(lp.tokenizer_path, sizeof lp.tokenizer_path, tok->path);
+      if (st->ltx2) ec_ltx2_destroy(st->ltx2);
       st->ltx2 = ec_ltx2_create(&lp);
     }
   }
@@ -296,6 +314,7 @@ static int ec_studio_init_impl(ec_studio_t *st, const char *artifact_dir, const 
   uint64_t rs = 0xE0ECA2026ULL;
   __half *hw = (__half *)malloc((size_t)F * E * 2);
   float  *hv = (float *)malloc(E * 4);
+  if (!hw || !hv) { free(hw); free(hv); return -1; }
   for (size_t i = 0; i < (size_t)3 * E * E; i++) hw[i] = __float2half_rn(prng_next(&rs) * 0.03f);
   cudaMemcpy(st->dit_w.w_qkv, hw, (size_t)3 * E * E * 2, cudaMemcpyHostToDevice);
   for (size_t i = 0; i < (size_t)E * E; i++) hw[i] = __float2half_rn(prng_next(&rs) * 0.03f);
@@ -485,6 +504,18 @@ static int studio_gen_hero_ref_rgb(
   return rc;
 }
 
+static int st_gen_3d_hero_ref(
+    ec_studio_t *st, const char *prompt, uint32_t seed, uint32_t tag32, const char *prefix,
+    int flux_fallback, ec_progress_cb_t cb, void *cb_ctx,
+    uint8_t **out_rgb, int *out_w, int *out_h, double *out_ms) {
+  char hero_prompt[1536], ref_png[256];
+  snprintf(hero_prompt, sizeof hero_prompt, k_studio_3d_hero_fmt,
+           (prompt && prompt[0]) ? prompt : "sculptural matte-white porcelain teapot with bamboo handle");
+  st_artifact_path(ref_png, sizeof ref_png, st->artifact_dir, "%s_%u_%08x_ref.png", prefix, seed, tag32);
+  return studio_gen_hero_ref_rgb(st, hero_prompt, seed, 1024, 1024, 0, flux_fallback, ref_png, cb, cb_ctx,
+                                 out_rgb, out_w, out_h, out_ms);
+}
+
 extern "C" int ec_studio_gen_image_v8(
     ec_studio_t *st, const ec_studio_image_v8_t *req,
     ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
@@ -523,13 +554,7 @@ extern "C" int ec_studio_gen_image_v8(
     h = hash_mix_str(h, req->checkpoint_query);
     for (int i = 0; i < nl; i++) h = hash_mix_str(h, lstack[i].path);
     h ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ (uint64_t)zreq.steps;
-    {
-      float div_c = (req->diversity > 0.0f) ? (req->diversity < 1.0f ? req->diversity : 1.0f) : 0.0f;
-      uint32_t div_bits = 0, sh_bits = 0;
-      memcpy(&div_bits, &div_c, 4);
-      memcpy(&sh_bits, &zreq.shift, 4);
-      h ^= ((uint64_t)div_bits * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)sh_bits * 0xBF58476D1CE4E5B9ULL);
-    }
+    h = st_hash_mix_div_shift(h, req->diversity, zreq.shift);
     uint32_t tag32 = next_artifact_hash32(st, h);
     st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "zimage_%u_%08x.png", req->seed, tag32);
 
@@ -610,14 +635,7 @@ extern "C" int ec_studio_gen_image_v8(
     tag = hash_mix_str(tag, req->neg_prompt);
     for (int i = 0; i < nl; i++) tag = hash_mix_str(tag, lstack[i].path);
     tag ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ ((uint64_t)freq.steps << 8) ^ (uint64_t)(int)(req->cfg_scale * 100.0f);
-    {
-      float div_c = (req->diversity > 0.0f) ? (req->diversity < 1.0f ? req->diversity : 1.0f) : 0.0f;
-      float sh_v = (req->shift >= 1.0f && req->shift <= 8.0f) ? req->shift : 0.0f;
-      uint32_t div_bits = 0, sh_bits = 0;
-      memcpy(&div_bits, &div_c, 4);
-      memcpy(&sh_bits, &sh_v, 4);
-      tag ^= ((uint64_t)div_bits * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)sh_bits * 0xBF58476D1CE4E5B9ULL);
-    }
+    tag = st_hash_mix_div_shift(tag, req->diversity, (req->shift >= 1.0f && req->shift <= 8.0f) ? req->shift : 0.0f);
     if (init_rgb) tag ^= 0x12101210ULL;
     if (mask_gray) tag ^= 0xA1B2C3D4ULL;
     if (req->tile_upscale) tag ^= 0x20002000ULL;
@@ -694,12 +712,8 @@ extern "C" int ec_studio_gen_3d_v8(
     fx_cb_bridge_t bridge = { cb, cb_ctx };
     double ref_ms = 0.0;
     if (!in_rgb && ((st->zimage && ec_zimage_is_ready(st->zimage)) || (st->flux2 && ec_flux2_is_ready(st->flux2)))) {
-      char hero_prompt[1536], ref_png[256];
-      snprintf(hero_prompt, sizeof hero_prompt, k_studio_3d_hero_fmt,
-               (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
-      st_artifact_path(ref_png, sizeof ref_png, st->artifact_dir, "idol_%u_%08x_ref.png", req->seed, tag32);
-      int rc_ref = studio_gen_hero_ref_rgb(st, hero_prompt, req->seed, 1024, 1024, 0, 1, ref_png, cb, cb_ctx,
-                                           &in_rgb, &in_w, &in_h, &ref_ms);
+      int rc_ref = st_gen_3d_hero_ref(st, req->prompt, req->seed, tag32, "idol", 1, cb, cb_ctx,
+                                      &in_rgb, &in_w, &in_h, &ref_ms);
       if (rc_ref != 0 || !in_rgb) {
         free(in_rgb); free(in_alpha);
         if (rc_ref == -2) { res->cancelled = 1; return 0; }
@@ -767,12 +781,8 @@ extern "C" int ec_studio_gen_3d_v8(
     fx_cb_bridge_t bridge = { cb, cb_ctx };
     double ref_ms = 0.0;
     if (n_loaded == 0 && ((st->zimage && ec_zimage_is_ready(st->zimage)) || (st->flux2 && ec_flux2_is_ready(st->flux2)))) {
-      char hero_prompt[1536], ref_png[256];
-      snprintf(hero_prompt, sizeof hero_prompt, k_studio_3d_hero_fmt,
-               (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
-      st_artifact_path(ref_png, sizeof ref_png, st->artifact_dir, "trellis2_%u_%08x_ref.png", req->seed, tag32);
-      int rc_ref = studio_gen_hero_ref_rgb(st, hero_prompt, req->seed, 1024, 1024, 0, 0, ref_png, cb, cb_ctx,
-                                           &views[0], &vw[0], &vh[0], &ref_ms);
+      int rc_ref = st_gen_3d_hero_ref(st, req->prompt, req->seed, tag32, "trellis2", 0, cb, cb_ctx,
+                                      &views[0], &vw[0], &vh[0], &ref_ms);
       if (rc_ref == 0 && views[0]) n_loaded = 1;
       if (rc_ref != 0 || !views[0]) {
         free(views[0]);
@@ -1127,6 +1137,7 @@ extern "C" int ec_studio_gen_image(
   double t0 = st_now_ms();
   const int N = 256, E = st->dit_cfg.dim;
   float *x0 = (float *)malloc((size_t)N * E * 4);
+  if (!x0) return -1;
   uint64_t rs = hash_prompt_seed(prompt, seed);
   for (int i = 0; i < N * E; i++) x0[i] = prng_next(&rs);
 
@@ -1203,6 +1214,7 @@ extern "C" int ec_studio_gen_image(
 
   // CPU PNG encoding runs OUTSIDE gpu_mu so other GPU requests run in parallel!
   uint8_t *rgb = (uint8_t *)malloc((size_t)width * height * 3u);
+  if (!rgb) return -1;
   const float hue_shift = (float)((hash_prompt_seed(prompt, seed) & 0xFFu)) / 255.0f * 6.283185f;
   for (int y = 0; y < height; y++) {
     float fy = (float)y / (float)(height - 1) * 15.0f;
@@ -1292,6 +1304,7 @@ extern "C" int ec_studio_gen_3d(
   float *fin_h = (float *)malloc((size_t)n_act * Cin * 4);
   float *fout_h = (float *)malloc((size_t)n_act * Cout * 4);
   float *w_h = (float *)malloc((size_t)27 * Cout * Cin * 4);
+  if (!fin_h || !fout_h || !w_h) { free(coords_h); free(fin_h); free(fout_h); free(w_h); return -1; }
   for (int i = 0; i < n_act * Cin; i++) fin_h[i] = prng_next(&rs) * 0.8f;
   for (int i = 0; i < 27 * Cout * Cin; i++) w_h[i] = prng_next(&rs) * 0.15f;
 
@@ -1378,6 +1391,7 @@ extern "C" int ec_studio_gen_music(
   uint64_t rs = hash_prompt_seed(prompt, seed);
   const int N = 256, E = st->dit_cfg.dim;
   float *x0 = (float *)malloc((size_t)N * E * 4);
+  if (!x0) return -1;
   for (int i = 0; i < N * E; i++) x0[i] = prng_next(&rs);
   float env[4 * 256];
 
@@ -1424,6 +1438,7 @@ extern "C" int ec_studio_gen_music(
   static const char *stem_names[4] = { "drums", "bass", "harmony", "lead" };
   float *master = (float *)calloc((size_t)NF * 2u, sizeof(float));
   float *stem_buf = (float *)malloc((size_t)NF * 2u * sizeof(float));
+  if (!master || !stem_buf) { free(master); free(stem_buf); return -1; }
   int rc = 0;
   for (int si = 0; si < 4; si++) {
     for (uint32_t i = 0; i < NF; i++) {
@@ -1521,6 +1536,7 @@ extern "C" int ec_studio_gen_video(
   uint64_t rs = hash_prompt_seed(prompt, seed);
   const int N = 256, E = st->dit_cfg.dim;
   float *x0 = (float *)malloc((size_t)N * E * 4);
+  if (!x0) return -1;
   for (int i = 0; i < N * E; i++) x0[i] = prng_next(&rs);
   float vrgb[3 * 4 * 64];
 
@@ -1574,7 +1590,7 @@ extern "C" int ec_studio_gen_video(
                                      (uint32_t)width, (uint32_t)height, (uint32_t)fps, 1,
                                      res->encoder_used, sizeof res->encoder_used);
   uint8_t *rgb = (uint8_t *)malloc((size_t)width * height * 3u);
-  int rc = (mp4 != NULL) ? 0 : -1;
+  int rc = (mp4 != NULL && rgb != NULL) ? 0 : -1;
   for (int f = 0; f < n_frames && rc == 0; f++) {
     int tf = (f * 3) / (n_frames > 1 ? (n_frames - 1) : 1);
     float phase = (float)f / (float)n_frames * 6.283185f;
@@ -1618,6 +1634,7 @@ extern "C" int ec_studio_realtime_burst(
   const char *rname = (shm_name && shm_name[0]) ? shm_name : "/eureka_rt_studio_live";
   if (ec_shm_ring_create(&ring, rname, W, H) != 0) return -1;
   uint8_t *frame = (uint8_t *)malloc((size_t)W * H * 4u);
+  if (!frame) { ec_shm_ring_close(&ring); return -1; }
 
   pthread_mutex_lock(&st->gpu_mu);
   st->dit_cfg.ndims = 3;
@@ -1713,46 +1730,26 @@ static const ec_node_val_t *flow_get_up_val(
 
 static void flow_merge_val(ec_node_val_t *dst, const ec_node_val_t *src) {
   if (!dst || !src) return;
-  if (src->modality[0] && !dst->modality[0]) snprintf(dst->modality, sizeof dst->modality, "%s", src->modality);
-  if (src->checkpoint[0] && !dst->checkpoint[0]) snprintf(dst->checkpoint, sizeof dst->checkpoint, "%s", src->checkpoint);
+  #define MS(f) do { if (src->f[0] && !dst->f[0]) st_str_copy(dst->f, sizeof dst->f, src->f); } while (0)
+  #define MP(f) do { if (src->f > 0 && dst->f <= 0) dst->f = src->f; } while (0)
+  MS(modality); MS(checkpoint); MS(prompt); MS(neg_prompt); MS(lyrics);
+  MS(image_path); MS(end_image_path); MS(mask_path); MS(audio_path); MS(video_path);
+  MS(glb_path); MS(ply_path); MS(camera_motion); MS(key_scale); MS(vocal_mode); MS(audio_mode); MS(engine_mode);
+  for (int i = 0; i < 8; i++) MS(stem_paths[i]);
   for (int i = 0; i < src->n_loras && dst->n_loras < EC_STUDIO_MAX_LORAS; i++) {
     int dup = 0;
     for (int j = 0; j < dst->n_loras; j++) if (!strcmp(dst->loras[j].path, src->loras[i].path)) dup = 1;
     if (!dup) dst->loras[dst->n_loras++] = src->loras[i];
   }
-  if (src->prompt[0] && !dst->prompt[0]) snprintf(dst->prompt, sizeof dst->prompt, "%s", src->prompt);
-  if (src->neg_prompt[0] && !dst->neg_prompt[0]) snprintf(dst->neg_prompt, sizeof dst->neg_prompt, "%s", src->neg_prompt);
-  if (src->lyrics[0] && !dst->lyrics[0]) snprintf(dst->lyrics, sizeof dst->lyrics, "%s", src->lyrics);
-  if (src->width > 0 && dst->width <= 0) dst->width = src->width;
-  if (src->height > 0 && dst->height <= 0) dst->height = src->height;
-  if (src->frames > 0 && dst->frames <= 0) dst->frames = src->frames;
-  if (src->steps > 0 && dst->steps <= 0) dst->steps = src->steps;
-  if (src->bpm > 0 && dst->bpm <= 0) dst->bpm = src->bpm;
-  if (src->duration_sec > 0.0f && dst->duration_sec <= 0.0f) dst->duration_sec = src->duration_sec;
+  MP(width); MP(height); MP(frames); MP(steps); MP(bpm); MP(duration_sec); MP(cfg);
+  MP(denoise); MP(repaint_start); MP(repaint_end);
   if (src->seed > 0 && dst->seed == 0) dst->seed = src->seed;
-  if (src->cfg > 0.0f && dst->cfg <= 0.0f) dst->cfg = src->cfg;
   if (src->full_model && !dst->full_model) dst->full_model = src->full_model;
-  if (src->image_path[0] && !dst->image_path[0]) snprintf(dst->image_path, sizeof dst->image_path, "%s", src->image_path);
-  if (src->end_image_path[0] && !dst->end_image_path[0]) snprintf(dst->end_image_path, sizeof dst->end_image_path, "%s", src->end_image_path);
-  if (src->mask_path[0] && !dst->mask_path[0]) snprintf(dst->mask_path, sizeof dst->mask_path, "%s", src->mask_path);
-  if (src->audio_path[0] && !dst->audio_path[0]) snprintf(dst->audio_path, sizeof dst->audio_path, "%s", src->audio_path);
-  if (src->video_path[0] && !dst->video_path[0]) snprintf(dst->video_path, sizeof dst->video_path, "%s", src->video_path);
-  if (src->glb_path[0] && !dst->glb_path[0]) snprintf(dst->glb_path, sizeof dst->glb_path, "%s", src->glb_path);
-  if (src->ply_path[0] && !dst->ply_path[0]) snprintf(dst->ply_path, sizeof dst->ply_path, "%s", src->ply_path);
-  if (src->camera_motion[0] && !dst->camera_motion[0]) snprintf(dst->camera_motion, sizeof dst->camera_motion, "%s", src->camera_motion);
-  if (src->key_scale[0] && !dst->key_scale[0]) snprintf(dst->key_scale, sizeof dst->key_scale, "%s", src->key_scale);
-  if (src->vocal_mode[0] && !dst->vocal_mode[0]) snprintf(dst->vocal_mode, sizeof dst->vocal_mode, "%s", src->vocal_mode);
-  if (src->audio_mode[0] && !dst->audio_mode[0]) snprintf(dst->audio_mode, sizeof dst->audio_mode, "%s", src->audio_mode);
-  if (src->denoise > 0.0f && dst->denoise <= 0.0f) dst->denoise = src->denoise;
-  if (src->repaint_start > 0.0f && dst->repaint_start <= 0.0f) dst->repaint_start = src->repaint_start;
-  if (src->repaint_end > 0.0f && dst->repaint_end <= 0.0f) dst->repaint_end = src->repaint_end;
   if (src->stem_mode_set && !dst->stem_mode_set) { dst->stem_mode = src->stem_mode; dst->stem_mode_set = 1; }
   if (src->tile_upscale && !dst->tile_upscale) dst->tile_upscale = src->tile_upscale;
   if (src->isolate_fg && !dst->isolate_fg) dst->isolate_fg = src->isolate_fg;
-  for (int i = 0; i < 8; i++) {
-    if (src->stem_paths[i][0] && !dst->stem_paths[i][0]) snprintf(dst->stem_paths[i], sizeof dst->stem_paths[i], "%s", src->stem_paths[i]);
-  }
-  if (src->engine_mode[0] && !dst->engine_mode[0]) snprintf(dst->engine_mode, sizeof dst->engine_mode, "%s", src->engine_mode);
+  #undef MS
+  #undef MP
 }
 
 static const char *flow_primary_artifact_url(const ec_node_val_t *v, char *buf, size_t cap) {
@@ -1806,62 +1803,68 @@ static int studio_dag_cb(
   if (neg_v && neg_v->prompt[0]) snprintf(val->neg_prompt, sizeof val->neg_prompt, "%s", neg_v->prompt);
 
   // Local scalar input helpers
-  const ec_flow_input_t *in_p = ec_flow_get_input(nd, "prompt");
-  if (!in_p) in_p = ec_flow_get_input(nd, "text");
-  if (!in_p) in_p = ec_flow_get_input(nd, "tags");
-  if (!in_p) in_p = ec_flow_get_input(nd, "value");
-  if (in_p && in_p->kind == EC_VAL_STRING && in_p->str_val[0]) {
-    snprintf(val->prompt, sizeof val->prompt, "%s", in_p->str_val);
-  }
-  const ec_flow_input_t *in_lyr = ec_flow_get_input(nd, "lyrics");
-  if (in_lyr && in_lyr->kind == EC_VAL_STRING && in_lyr->str_val[0]) {
-    snprintf(val->lyrics, sizeof val->lyrics, "%s", in_lyr->str_val);
-  }
-  const ec_flow_input_t *in_s = ec_flow_get_input(nd, "seed");
-  if (!in_s) in_s = ec_flow_get_input(nd, "noise_seed");
-  if (in_s && in_s->kind == EC_VAL_NUMBER) val->seed = (uint32_t)in_s->num_val;
-  const ec_flow_input_t *in_w = ec_flow_get_input(nd, "width");
-  if (in_w && in_w->kind == EC_VAL_NUMBER && in_w->num_val > 0) val->width = (int)in_w->num_val;
-  const ec_flow_input_t *in_h = ec_flow_get_input(nd, "height");
-  if (in_h && in_h->kind == EC_VAL_NUMBER && in_h->num_val > 0) val->height = (int)in_h->num_val;
-  const ec_flow_input_t *in_st = ec_flow_get_input(nd, "steps");
-  if (in_st && in_st->kind == EC_VAL_NUMBER && in_st->num_val > 0) val->steps = (int)in_st->num_val;
-  const ec_flow_input_t *in_cfg = ec_flow_get_input(nd, "cfg");
-  if (!in_cfg) in_cfg = ec_flow_get_input(nd, "guidance");
-  if (in_cfg && in_cfg->kind == EC_VAL_NUMBER && in_cfg->num_val > 0) val->cfg = (float)in_cfg->num_val;
-  const ec_flow_input_t *in_bpm = ec_flow_get_input(nd, "bpm");
-  if (in_bpm && in_bpm->kind == EC_VAL_NUMBER && in_bpm->num_val > 0) val->bpm = (int)in_bpm->num_val;
-  const ec_flow_input_t *in_dur = ec_flow_get_input(nd, "seconds");
-  if (!in_dur) in_dur = ec_flow_get_input(nd, "duration");
-  if (!in_dur) in_dur = ec_flow_get_input(nd, "duration_sec");
-  if (in_dur && in_dur->kind == EC_VAL_NUMBER && in_dur->num_val > 0) val->duration_sec = (float)in_dur->num_val;
-  const ec_flow_input_t *in_fr = ec_flow_get_input(nd, "length");
-  if (!in_fr) in_fr = ec_flow_get_input(nd, "frames");
-  if (in_fr && in_fr->kind == EC_VAL_NUMBER && in_fr->num_val > 0) val->frames = (int)in_fr->num_val;
-  const ec_flow_input_t *in_fm = ec_flow_get_input(nd, "full_model");
-  if (!in_fm) in_fm = ec_flow_get_input(nd, "photoreal");
+  auto get_in = [&](const char *k1, const char *k2 = NULL, const char *k3 = NULL, const char *k4 = NULL) -> const ec_flow_input_t * {
+    const ec_flow_input_t *r = ec_flow_get_input(nd, k1);
+    if (!r && k2) r = ec_flow_get_input(nd, k2);
+    if (!r && k3) r = ec_flow_get_input(nd, k3);
+    if (!r && k4) r = ec_flow_get_input(nd, k4);
+    return r;
+  };
+  auto read_str = [&](char *dst, size_t cap, const char *k1, const char *k2 = NULL, const char *k3 = NULL, const char *k4 = NULL) {
+    const ec_flow_input_t *in = get_in(k1, k2, k3, k4);
+    if (in && in->kind == EC_VAL_STRING && in->str_val[0]) st_str_copy(dst, cap, in->str_val);
+  };
+  auto set_media = [&](char *dst, size_t cap, const char *key) {
+    const ec_flow_input_t *in = ec_flow_get_input(nd, key);
+    if (in && in->kind == EC_VAL_STRING && in->str_val[0]) {
+      if (in->str_val[0] == '/') st_str_copy(dst, cap, in->str_val);
+      else st_artifact_path(dst, cap, fc->st->artifact_dir, "%s", flow_bname(in->str_val));
+    }
+  };
+  auto parse_stem = [&](int *out_sm, int *out_set) {
+    const ec_flow_input_t *in = ec_flow_get_input(nd, "stem_mode");
+    if (!in) return;
+    if (in->kind == EC_VAL_NUMBER) { *out_sm = (int)in->num_val; if (out_set) *out_set = 1; }
+    else if (in->kind == EC_VAL_STRING) {
+      if (out_set) *out_set = 1;
+      if (!strcmp(in->str_val, "8stem") || !strcmp(in->str_val, "8")) *out_sm = 8;
+      else if (!strcmp(in->str_val, "4stem") || !strcmp(in->str_val, "4")) *out_sm = 4;
+      else if (!strcmp(in->str_val, "2stem") || !strcmp(in->str_val, "2")) *out_sm = 2;
+      else if (!strcmp(in->str_val, "full_mix") || !strcmp(in->str_val, "0")) *out_sm = 0;
+    }
+  };
+  read_str(val->prompt, sizeof val->prompt, "prompt", "text", "tags", "value");
+  read_str(val->lyrics, sizeof val->lyrics, "lyrics");
+  const ec_flow_input_t *in_v = NULL;
+  if ((in_v = get_in("seed", "noise_seed")) && in_v->kind == EC_VAL_NUMBER) val->seed = (uint32_t)in_v->num_val;
+  if ((in_v = get_in("width")) && in_v->kind == EC_VAL_NUMBER && in_v->num_val > 0) val->width = (int)in_v->num_val;
+  if ((in_v = get_in("height")) && in_v->kind == EC_VAL_NUMBER && in_v->num_val > 0) val->height = (int)in_v->num_val;
+  if ((in_v = get_in("steps")) && in_v->kind == EC_VAL_NUMBER && in_v->num_val > 0) val->steps = (int)in_v->num_val;
+  if ((in_v = get_in("cfg", "guidance")) && in_v->kind == EC_VAL_NUMBER && in_v->num_val > 0) val->cfg = (float)in_v->num_val;
+  if ((in_v = get_in("bpm")) && in_v->kind == EC_VAL_NUMBER && in_v->num_val > 0) val->bpm = (int)in_v->num_val;
+  if ((in_v = get_in("seconds", "duration", "duration_sec")) && in_v->kind == EC_VAL_NUMBER && in_v->num_val > 0) val->duration_sec = (float)in_v->num_val;
+  if ((in_v = get_in("length", "frames")) && in_v->kind == EC_VAL_NUMBER && in_v->num_val > 0) val->frames = (int)in_v->num_val;
+  const ec_flow_input_t *in_fm = get_in("full_model", "photoreal");
   if (in_fm && in_fm->kind == EC_VAL_NUMBER) val->full_model = (int)in_fm->num_val;
 
   // --- 1. MODEL & LORA LOADERS (0 ms Merkle-cached on rerun!) ---
   if (!strcmp(ct, "CheckpointLoaderSimple") || !strcmp(ct, "UNETLoader") || !strcmp(ct, "DiffusionModelLoader")) {
-    const ec_flow_input_t *in_ck = ec_flow_get_input(nd, "ckpt_name");
-    if (!in_ck) in_ck = ec_flow_get_input(nd, "unet_name");
+    const ec_flow_input_t *in_ck = get_in("ckpt_name", "unet_name");
     if (in_ck && in_ck->kind == EC_VAL_STRING && in_ck->str_val[0]) {
       pthread_mutex_lock(&fc->st->gpu_mu);
       const ec_storage_asset_t *a = ec_storage_find(&fc->st->vault, EC_ASSET_CHECKPOINT, in_ck->str_val);
       pthread_mutex_unlock(&fc->st->gpu_mu);
       st_str_copy(val->checkpoint, sizeof val->checkpoint, a ? a->path : in_ck->str_val);
-      if (strstr(in_ck->str_val, "acestep") || strstr(in_ck->str_val, "ace_step")) snprintf(val->modality, sizeof val->modality, "music");
-      else if (strstr(in_ck->str_val, "wan2.2") || strstr(in_ck->str_val, "wan22")) snprintf(val->modality, sizeof val->modality, "video");
-      else if (strstr(in_ck->str_val, "trellis")) snprintf(val->modality, sizeof val->modality, "3d");
-      else snprintf(val->modality, sizeof val->modality, "image");
+      const char *m = (strstr(in_ck->str_val, "acestep") || strstr(in_ck->str_val, "ace_step")) ? "music"
+                    : (strstr(in_ck->str_val, "wan2.2") || strstr(in_ck->str_val, "wan22")) ? "video"
+                    : strstr(in_ck->str_val, "trellis") ? "3d" : "image";
+      snprintf(val->modality, sizeof val->modality, "%s", m);
     }
     return 0;
   }
   if (!strcmp(ct, "LoraLoader") || !strcmp(ct, "LoraLoaderModelOnly") || !strcmp(ct, "QLoRALoader")) {
     const ec_flow_input_t *in_ln = ec_flow_get_input(nd, "lora_name");
-    const ec_flow_input_t *in_ls = ec_flow_get_input(nd, "strength_model");
-    if (!in_ls) in_ls = ec_flow_get_input(nd, "strength");
+    const ec_flow_input_t *in_ls = get_in("strength_model", "strength");
     float str = (in_ls && in_ls->kind == EC_VAL_NUMBER) ? (float)in_ls->num_val : 0.85f;
     if (in_ln && in_ln->kind == EC_VAL_STRING && in_ln->str_val[0] &&
         strcmp(in_ln->str_val, "None") != 0 && val->n_loras < EC_STUDIO_MAX_LORAS) {
@@ -1871,37 +1874,17 @@ static int studio_dag_cb(
       const char *lp = a ? a->path : in_ln->str_val;
       if (lp[0]) {
         st_str_copy(val->loras[val->n_loras].path, sizeof val->loras[val->n_loras].path, lp);
-        val->loras[val->n_loras].strength = str;
-        val->n_loras++;
+        val->loras[val->n_loras++].strength = str;
       }
     }
     return 0;
   }
-  if (!strcmp(ct, "LoadImage")) {
-    const ec_flow_input_t *in_im = ec_flow_get_input(nd, "image");
-    if (in_im && in_im->kind == EC_VAL_STRING && in_im->str_val[0]) {
-      if (in_im->str_val[0] == '/') st_str_copy(val->image_path, sizeof val->image_path, in_im->str_val);
-      else st_artifact_path(val->image_path, sizeof val->image_path, fc->st->artifact_dir, "%s", flow_bname(in_im->str_val));
-    }
-    return 0;
-  }
-  if (!strcmp(ct, "LoadAudio")) {
-    const ec_flow_input_t *in_au = ec_flow_get_input(nd, "audio");
-    if (in_au && in_au->kind == EC_VAL_STRING && in_au->str_val[0]) {
-      if (in_au->str_val[0] == '/') st_str_copy(val->audio_path, sizeof val->audio_path, in_au->str_val);
-      else st_artifact_path(val->audio_path, sizeof val->audio_path, fc->st->artifact_dir, "%s", flow_bname(in_au->str_val));
-    }
-    return 0;
-  }
+  if (!strcmp(ct, "LoadImage")) { set_media(val->image_path, sizeof val->image_path, "image"); return 0; }
+  if (!strcmp(ct, "LoadAudio")) { set_media(val->audio_path, sizeof val->audio_path, "audio"); return 0; }
   if (!strcmp(ct, "VAEEncode") || !strcmp(ct, "ImageInpaintMask")) {
     if (!val->modality[0]) snprintf(val->modality, sizeof val->modality, "image");
-    const ec_flow_input_t *dn = ec_flow_get_input(nd, "denoise");
-    if (dn && dn->kind == EC_VAL_NUMBER) val->denoise = (float)dn->num_val;
-    const ec_flow_input_t *mk = ec_flow_get_input(nd, "mask");
-    if (mk && mk->kind == EC_VAL_STRING && mk->str_val[0]) {
-      if (mk->str_val[0] == '/') st_str_copy(val->mask_path, sizeof val->mask_path, mk->str_val);
-      else st_artifact_path(val->mask_path, sizeof val->mask_path, fc->st->artifact_dir, "%s", flow_bname(mk->str_val));
-    }
+    if ((in_v = get_in("denoise")) && in_v->kind == EC_VAL_NUMBER) val->denoise = (float)in_v->num_val;
+    set_media(val->mask_path, sizeof val->mask_path, "mask");
     return 0;
   }
   if (!strcmp(ct, "AceStepAudioEncode") || !strcmp(ct, "AceStepRepaint") || !strcmp(ct, "AceStepExtend")) {
@@ -1912,14 +1895,10 @@ static int studio_dag_cb(
       const ec_flow_input_t *am = ec_flow_get_input(nd, "audio_mode");
       st_str_copy(val->audio_mode, sizeof val->audio_mode, (am && am->kind == EC_VAL_STRING && am->str_val[0]) ? am->str_val : "cover");
     }
-    const ec_flow_input_t *dn = ec_flow_get_input(nd, "denoise");
-    if (dn && dn->kind == EC_VAL_NUMBER) val->denoise = (float)dn->num_val;
-    const ec_flow_input_t *rs = ec_flow_get_input(nd, "start_sec");
-    if (rs && rs->kind == EC_VAL_NUMBER) val->repaint_start = (float)rs->num_val;
-    const ec_flow_input_t *re = ec_flow_get_input(nd, "end_sec");
-    if (re && re->kind == EC_VAL_NUMBER) val->repaint_end = (float)re->num_val;
-    const ec_flow_input_t *ts = ec_flow_get_input(nd, "target_seconds");
-    if (ts && ts->kind == EC_VAL_NUMBER && ts->num_val > 0) val->duration_sec = (float)ts->num_val;
+    if ((in_v = get_in("denoise")) && in_v->kind == EC_VAL_NUMBER) val->denoise = (float)in_v->num_val;
+    if ((in_v = get_in("start_sec")) && in_v->kind == EC_VAL_NUMBER) val->repaint_start = (float)in_v->num_val;
+    if ((in_v = get_in("end_sec")) && in_v->kind == EC_VAL_NUMBER) val->repaint_end = (float)in_v->num_val;
+    if ((in_v = get_in("target_seconds")) && in_v->kind == EC_VAL_NUMBER && in_v->num_val > 0) val->duration_sec = (float)in_v->num_val;
     return 0;
   }
   if (!strcmp(ct, "WanFirstLastFrameToVideo")) {
@@ -1928,8 +1907,7 @@ static int studio_dag_cb(
     const ec_node_val_t *ev = flow_get_up_val(g, nd, ups, n_up, "end_image");
     if (sv && sv->image_path[0]) snprintf(val->image_path, sizeof val->image_path, "%s", sv->image_path);
     if (ev && ev->image_path[0]) snprintf(val->end_image_path, sizeof val->end_image_path, "%s", ev->image_path);
-    const ec_flow_input_t *cm = ec_flow_get_input(nd, "camera_motion");
-    if (cm && cm->kind == EC_VAL_STRING && cm->str_val[0]) st_str_copy(val->camera_motion, sizeof val->camera_motion, cm->str_val);
+    read_str(val->camera_motion, sizeof val->camera_motion, "camera_motion");
     if (val->width <= 0) val->width = 832;
     if (val->height <= 0) val->height = 480;
     if (val->frames <= 0) val->frames = 17;
@@ -1949,19 +1927,9 @@ static int studio_dag_cb(
   }
   if (!strcmp(ct, "TextEncodeAceStepAudio") || !strcmp(ct, "TextEncodeAceStepAudio1.5")) {
     snprintf(val->modality, sizeof val->modality, "music");
-    const ec_flow_input_t *in_ks = ec_flow_get_input(nd, "key_scale");
-    if (in_ks && in_ks->kind == EC_VAL_STRING && in_ks->str_val[0]) st_str_copy(val->key_scale, sizeof val->key_scale, in_ks->str_val);
-    const ec_flow_input_t *in_vm = ec_flow_get_input(nd, "vocal_mode");
-    if (in_vm && in_vm->kind == EC_VAL_STRING && in_vm->str_val[0]) st_str_copy(val->vocal_mode, sizeof val->vocal_mode, in_vm->str_val);
-    const ec_flow_input_t *in_sm = ec_flow_get_input(nd, "stem_mode");
-    if (in_sm && in_sm->kind == EC_VAL_NUMBER) { val->stem_mode = (int)in_sm->num_val; val->stem_mode_set = 1; }
-    else if (in_sm && in_sm->kind == EC_VAL_STRING) {
-      val->stem_mode_set = 1;
-      if (!strcmp(in_sm->str_val, "8stem") || !strcmp(in_sm->str_val, "8")) val->stem_mode = 8;
-      else if (!strcmp(in_sm->str_val, "4stem") || !strcmp(in_sm->str_val, "4")) val->stem_mode = 4;
-      else if (!strcmp(in_sm->str_val, "2stem") || !strcmp(in_sm->str_val, "2")) val->stem_mode = 2;
-      else if (!strcmp(in_sm->str_val, "full_mix") || !strcmp(in_sm->str_val, "0")) val->stem_mode = 0;
-    }
+    read_str(val->key_scale, sizeof val->key_scale, "key_scale");
+    read_str(val->vocal_mode, sizeof val->vocal_mode, "vocal_mode");
+    parse_stem(&val->stem_mode, &val->stem_mode_set);
     return 0;
   }
   if (!strcmp(ct, "EmptyLatentImage") || !strcmp(ct, "EmptySD3LatentImage") || !strcmp(ct, "EmptyFlux2LatentImage")) {
@@ -2060,12 +2028,19 @@ static int studio_dag_cb(
     return 0;
   };
 
+  auto commit_img_res = [&]() -> int {
+    snprintf(val->image_path, sizeof val->image_path, "%s", sub.file_main);
+    snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
+    val->gpu_ms = sub.gpu_ms;
+    snprintf(fc->res->file_main, sizeof fc->res->file_main, "%s", sub.file_main);
+    fc->res->lora_tensors_fused += sub.lora_tensors_fused;
+    fc->res->gpu_ms += sub.gpu_ms;
+    return 0;
+  };
   if (!strcmp(ct, "KSampler") || !strcmp(ct, "KSamplerAdvanced") || !strcmp(ct, "SamplerCustomAdvanced")) {
     const char *mod = val->modality[0] ? val->modality : "image";
-    const ec_flow_input_t *in_dn = ec_flow_get_input(nd, "denoise");
-    if (in_dn && in_dn->kind == EC_VAL_NUMBER) val->denoise = (float)in_dn->num_val;
-    const ec_flow_input_t *in_tu = ec_flow_get_input(nd, "tile_upscale");
-    if (in_tu && in_tu->kind == EC_VAL_NUMBER) val->tile_upscale = (int)in_tu->num_val;
+    if ((in_v = get_in("denoise")) && in_v->kind == EC_VAL_NUMBER) val->denoise = (float)in_v->num_val;
+    if ((in_v = get_in("tile_upscale")) && in_v->kind == EC_VAL_NUMBER) val->tile_upscale = (int)in_v->num_val;
     if (!strcmp(mod, "music")) {
       int fm = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : (fc->st->acestep ? 1 : 0);
       return run_dag_music(124, 2.0f, 20.0f, 64, val->stem_mode_set ? val->stem_mode : 4, fm);
@@ -2082,8 +2057,7 @@ static int studio_dag_cb(
       iq.width = val->width >= 256 ? val->width : 1024;
       iq.height = val->height >= 256 ? val->height : 1024;
       iq.steps = (val->steps >= 1 && val->steps <= 64) ? val->steps : 4;
-      iq.cfg_scale = val->cfg;
-      iq.tier = EC_TIER_EXACT;
+      iq.cfg_scale = val->cfg; iq.tier = EC_TIER_EXACT;
       iq.photoreal = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((iq.width >= 512 && fc->st->flux2) ? 1 : 0);
       iq.checkpoint_query = val->checkpoint[0] ? val->checkpoint : NULL;
       iq.loras = val->n_loras > 0 ? val->loras : NULL; iq.n_loras = val->n_loras;
@@ -2092,14 +2066,7 @@ static int studio_dag_cb(
       iq.denoise = val->denoise; iq.tile_upscale = val->tile_upscale;
       int rc = ec_studio_gen_image_v8(fc->st, &iq, flow_sub_progress_cb, fc, &sub);
       if (sub.cancelled) return -2;
-      if (rc != 0) return -1;
-      snprintf(val->image_path, sizeof val->image_path, "%s", sub.file_main);
-      snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
-      val->gpu_ms = sub.gpu_ms;
-      snprintf(fc->res->file_main, sizeof fc->res->file_main, "%s", sub.file_main);
-      fc->res->lora_tensors_fused += sub.lora_tensors_fused;
-      fc->res->gpu_ms += sub.gpu_ms;
-      return 0;
+      return rc == 0 ? commit_img_res() : -1;
     }
   }
 
@@ -2109,8 +2076,7 @@ static int studio_dag_cb(
       snprintf(fc->res->file_main, sizeof fc->res->file_main, "%s", val->image_path);
       return 0;
     }
-    int iw = val->width >= 256 ? val->width : 256;
-    int ih = val->height >= 256 ? val->height : 256;
+    int iw = val->width >= 256 ? val->width : 256, ih = val->height >= 256 ? val->height : 256;
     int is = val->steps > 0 ? val->steps : (iw >= 512 ? 4 : 6);
     int pr = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((iw >= 512 && fc->st->flux2) ? 1 : 0);
     int rc = ec_studio_gen_image_ex(
@@ -2119,28 +2085,15 @@ static int studio_dag_cb(
         val->n_loras > 0 ? val->loras : NULL, val->n_loras,
         flow_sub_progress_cb, fc, &sub);
     if (sub.cancelled) return -2;
-    if (rc != 0) return -1;
-    snprintf(val->image_path, sizeof val->image_path, "%s", sub.file_main);
-    snprintf(val->engine_mode, sizeof val->engine_mode, "%s", sub.engine_mode);
-    val->gpu_ms = sub.gpu_ms;
-    snprintf(fc->res->file_main, sizeof fc->res->file_main, "%s", sub.file_main);
-    fc->res->gpu_ms += sub.gpu_ms;
-    return 0;
+    return rc == 0 ? commit_img_res() : -1;
   }
   if (!strcmp(ct, "VAEDecodeAudio") || !strcmp(ct, "EurekaMusicGen") || !strcmp(ct, "ACEStepMusic")) {
     if (val->audio_path[0] && !strcmp(ct, "VAEDecodeAudio")) {
       snprintf(fc->res->stem_files[0], sizeof fc->res->stem_files[0], "%s", val->audio_path);
       return 0;
     }
-    const ec_flow_input_t *in_sm = ec_flow_get_input(nd, "stem_mode");
     int sm = val->stem_mode > 0 ? val->stem_mode : 4;
-    if (in_sm && in_sm->kind == EC_VAL_NUMBER) sm = (int)in_sm->num_val;
-    else if (in_sm && in_sm->kind == EC_VAL_STRING) {
-      if (!strcmp(in_sm->str_val, "8stem") || !strcmp(in_sm->str_val, "8")) sm = 8;
-      else if (!strcmp(in_sm->str_val, "4stem") || !strcmp(in_sm->str_val, "4")) sm = 4;
-      else if (!strcmp(in_sm->str_val, "2stem") || !strcmp(in_sm->str_val, "2")) sm = 2;
-      else if (!strcmp(in_sm->str_val, "full_mix") || !strcmp(in_sm->str_val, "0")) sm = 0;
-    }
+    parse_stem(&sm, NULL);
     float dur = (val->duration_sec >= 1.0f && val->duration_sec <= 120.0f) ? val->duration_sec : 10.0f;
     int fm = (in_fm && in_fm->kind == EC_VAL_NUMBER) ? (int)in_fm->num_val : ((dur >= 4.0f && fc->st->acestep) ? 1 : 0);
     return run_dag_music(120, 1.0f, 10.0f, 8, sm, fm);
@@ -2239,7 +2192,7 @@ static int studio_dag_event_cb(
     if (v->video_path[0]) snprintf(fc->res->file_mp4, sizeof fc->res->file_mp4, "%s", v->video_path);
     if (v->glb_path[0])   snprintf(fc->res->file_aux, sizeof fc->res->file_aux, "%s", v->glb_path);
 
-    if (fc->node_outs_json && (size_t)fc->node_outs_pos + 512 < fc->node_outs_cap) {
+    if (fc->node_outs_json && fc->node_outs_pos >= 0 && (size_t)fc->node_outs_pos + 512 < fc->node_outs_cap) {
       char e_id[64], e_ct[96], e_url[320], e_glb[320], e_ply[320], e_aud[320], e_vid[320];
       st_json_esc(nd->id, e_id, sizeof e_id);
       st_json_esc(nd->class_type, e_ct, sizeof e_ct);
@@ -2248,12 +2201,13 @@ static int studio_dag_event_cb(
       snprintf(e_ply, sizeof e_ply, "%s%s", v->ply_path[0] ? "/artifacts/" : "", v->ply_path[0] ? flow_bname(v->ply_path) : "");
       snprintf(e_aud, sizeof e_aud, "%s%s", v->audio_path[0] ? "/artifacts/" : "", v->audio_path[0] ? flow_bname(v->audio_path) : "");
       snprintf(e_vid, sizeof e_vid, "%s%s", v->video_path[0] ? "/artifacts/" : "", v->video_path[0] ? flow_bname(v->video_path) : "");
-      fc->node_outs_pos += snprintf(
-          fc->node_outs_json + fc->node_outs_pos, fc->node_outs_cap - (size_t)fc->node_outs_pos,
+      size_t npos = (size_t)fc->node_outs_pos;
+      st_appendf(fc->node_outs_json, fc->node_outs_cap, &npos,
           "%s\"%s\":{\"class_type\":\"%s\",\"status\":\"%s\",\"ms\":%.1f,\"artifact_url\":\"%s\","
           "\"glb_url\":\"%s\",\"ply_url\":\"%s\",\"audio_url\":\"%s\",\"video_url\":\"%s\",\"engine_mode\":\"%s\"}",
           fc->node_outs_cnt ? "," : "", e_id, e_ct, status, node_ms, e_url,
           e_glb, e_ply, e_aud, e_vid, v->engine_mode);
+      fc->node_outs_pos = (int)npos;
       fc->node_outs_cnt++;
     }
   }
@@ -2612,7 +2566,7 @@ extern "C" int ec_studio_recipe_delete(ec_studio_t *st, const char *id) {
 extern "C" int ec_studio_import_comfy_ex(
     ec_studio_t *st, const uint8_t *payload, size_t payload_len, int is_png, int execute_now,
     const char *source_tag, char *out_json, size_t out_cap) {
-  if (!st || !st->initialized || !payload || !payload_len || !out_json) return -1;
+  if (!st || !st->initialized || !payload || !payload_len || !out_json || out_cap < 2) return -1;
   char *raw_json = (char *)malloc(262144);
   char *api_json = (char *)malloc(262144);
   if (!raw_json || !api_json) { free(raw_json); free(api_json); return -1; }
@@ -2650,14 +2604,12 @@ extern "C" int ec_studio_import_comfy_ex(
     int grc = -1;
     const char *run_prompt = info.extracted_prompt[0] ? info.extracted_prompt
                              : (info.input_image_hint[0] ? info.input_image_hint : "eureka imported studio scene");
+    const char *art_src = NULL;
     if (strcmp(info.modality, "music") == 0) {
       float dur = (info.duration_sec >= 2.0f && info.duration_sec <= 15.0f) ? info.duration_sec : 10.0f;
       int bpm = (info.bpm >= 40 && info.bpm <= 240) ? info.bpm : 124;
       grc = ec_studio_gen_music_ex(st, run_prompt, info.extracted_lyrics, info.seed, bpm, dur, EC_TIER_FAST, 1, NULL, NULL, &r);
-      if (grc == 0) {
-        const char *bn = strrchr(r.file_main, '/');
-        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : r.file_main);
-      }
+      art_src = r.file_main;
     } else if (strcmp(info.modality, "video") == 0) {
       int vw = (info.width >= 640 && info.width <= 1280) ? info.width : 832;
       int vh = (info.height >= 384 && info.height <= 768) ? info.height : 480;
@@ -2665,40 +2617,32 @@ extern "C" int ec_studio_import_comfy_ex(
       int vf = (info.frames >= 5 && info.frames <= 33) ? info.frames : 17;
       int vs = (info.steps >= 8 && info.steps <= 24) ? info.steps : 20;
       grc = ec_studio_gen_video_ex(st, run_prompt, info.seed, vf, vw, vh, 16, vs, 1, EC_TIER_FAST, 1, NULL, NULL, &r);
-      if (grc == 0) {
-        const char *bn = strrchr(r.file_mp4, '/');
-        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : r.file_mp4);
-      }
+      art_src = r.file_mp4;
     } else if (strcmp(info.modality, "3d") == 0) {
       grc = ec_studio_gen_3d_ex(st, run_prompt, info.seed, 64, EC_TIER_FAST, 1, NULL, NULL, &r);
-      if (grc == 0) {
-        const char *bn = strrchr(r.file_main, '/');
-        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : r.file_main);
-      }
+      art_src = r.file_main;
     } else if (info.extracted_prompt[0]) {
       ec_studio_lora_t loras[4] = {};
       int nl = 0;
       for (int i = 0; i < info.n_loras && nl < 4; i++) {
         if (info.resolved_loras[i][0]) {
-          snprintf(loras[nl].path, sizeof loras[nl].path, "%s", info.resolved_loras[i]);
-          loras[nl].strength = info.extracted_lora_strengths[i];
-          nl++;
+          st_str_copy(loras[nl].path, sizeof loras[nl].path, info.resolved_loras[i]);
+          loras[nl++].strength = info.extracted_lora_strengths[i];
         }
       }
       grc = ec_studio_gen_image_ex(
           st, info.extracted_prompt, info.seed,
-          info.width >= 256 ? info.width : 512,
-          info.height >= 256 ? info.height : 512,
-          info.steps > 0 && info.steps <= 12 ? info.steps : 4,
-          EC_TIER_FAST, 1,
+          info.width >= 256 ? info.width : 512, info.height >= 256 ? info.height : 512,
+          info.steps > 0 && info.steps <= 12 ? info.steps : 4, EC_TIER_FAST, 1,
           info.resolved_checkpoint[0] ? info.resolved_checkpoint : NULL,
           nl > 0 ? loras : NULL, nl, NULL, NULL, &r);
-      if (grc == 0) {
-        const char *bn = strrchr(r.file_main, '/');
-        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : r.file_main);
-      }
+      art_src = r.file_main;
     }
     if (grc == 0) {
+      if (art_src) {
+        const char *bn = strrchr(art_src, '/');
+        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : art_src);
+      }
       exec_ms = r.gpu_ms;
       snprintf(exec_mode, sizeof exec_mode, "%s", r.engine_mode);
     }
@@ -2710,7 +2654,9 @@ extern "C" int ec_studio_import_comfy_ex(
   st_json_esc(info.extracted_lyrics, elyr, sizeof elyr);
   st_json_esc(info.input_image_hint, ehint, sizeof ehint);
 
-  int pos = snprintf(out_json, out_cap,
+  size_t pos = 0;
+  out_json[0] = '\0';
+  st_appendf(out_json, out_cap, &pos,
       "{\"ok\":true,\"source_format\":\"%s\",\"modality\":\"%s\",\"node_count\":%d,\"subgraph_count\":%d,"
       "\"extracted\":{\"modality\":\"%s\",\"prompt\":\"%s\",\"neg_prompt\":\"%s\",\"lyrics\":\"%s\","
       "\"checkpoint\":\"%s\",\"resolved_checkpoint\":\"%s\","
@@ -2721,8 +2667,8 @@ extern "C" int ec_studio_import_comfy_ex(
       info.extracted_checkpoint, info.resolved_checkpoint,
       info.width, info.height, info.steps, info.frames, info.bpm, info.duration_sec,
       info.needs_image_input ? "true" : "false", ehint, info.seed);
-  for (int i = 0; i < info.n_loras && (size_t)pos < out_cap - 512; i++) {
-    pos += snprintf(out_json + pos, out_cap - (size_t)pos,
+  for (int i = 0; i < info.n_loras && pos + 512 < out_cap; i++) {
+    st_appendf(out_json, out_cap, &pos,
         "%s{\"name\":\"%s\",\"resolved\":\"%s\",\"strength\":%.2f}",
         i ? "," : "", info.extracted_loras[i], info.resolved_loras[i], info.extracted_lora_strengths[i]);
   }
@@ -2739,7 +2685,9 @@ extern "C" int ec_studio_import_comfy_ex(
   st_json_esc(cw_meta.r1, e_r1, sizeof e_r1);
   st_json_esc(src_t, e_src_t, sizeof e_src_t);
 
-  pos += snprintf(out_json + pos, out_cap - (size_t)pos,
+  size_t api_len = strlen(api_json);
+  const char *api_emit = (pos + 32 < out_cap && api_len < (out_cap - pos - 32)) ? api_json : "{}";
+  st_appendf(out_json, out_cap, &pos,
       "]},\"executed\":%s,\"artifact_url\":\"%s\",\"engine_mode\":\"%s\",\"gpu_ms\":%.2f,"
       "\"cowrie\":{\"enabled\":%s,\"shani\":%s,\"cid\":\"%s\",\"handle\":\"%s\","
       "\"authority\":%u,\"tainted\":%s,\"source\":\"%s\",\"raw_bytes\":%zu,\"cowr_bytes\":%zu,"
@@ -2750,8 +2698,7 @@ extern "C" int ec_studio_import_comfy_ex(
       ec_cowrie_has_shani() ? "true" : "false",
       cw_meta.cid_hex, cw_meta.handle, (unsigned)cw_meta.authority,
       cw_meta.tainted ? "true" : "false", e_src_t, cw_meta.raw_bytes, cw_meta.cowr_bytes,
-      e_r0, e_r1,
-      strlen(api_json) < (out_cap - (size_t)pos - 32) ? api_json : "{}");
+      e_r0, e_r1, api_emit);
   free(api_json);
   return 0;
 }

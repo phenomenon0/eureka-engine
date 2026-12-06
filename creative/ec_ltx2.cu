@@ -40,38 +40,9 @@
 #define d_f32_to_bf16 ec_f32_to_bf16_d
 #define d_silu ec_silu_d
 
-__constant__ float c_fp8_e4m3_lut[256];
-static int g_fp8_lut_ready = 0;
-
-static void ltx_init_fp8_lut(void) {
-  if (g_fp8_lut_ready) return;
-  float lut[256];
-  ec_av_build_fp8_lut(lut);
-  cudaMemcpyToSymbol(c_fp8_e4m3_lut, lut, sizeof(lut));
-  g_fp8_lut_ready = 1;
-}
-
 // ===========================================================================
-// 1. Core Native CUDA Kernels (FP8 Dequant, Norms, RoPE, Attention, AdaLN)
+// 1. Core Native CUDA Kernels (Norms, RoPE, Attention, AdaLN; FP8 via ec_av_turbo)
 // ===========================================================================
-
-__global__ void k_fp8_to_bf16(const uint8_t *__restrict__ src, float scale, uint16_t *__restrict__ dst, size_t n) {
-  size_t idx = ((size_t)blockIdx.x * blockDim.x + threadIdx.x) * 4;
-  if (idx + 3 < n) {
-    uint32_t b4 = *(const uint32_t *)(src + idx);
-    uint16_t o0 = d_f32_to_bf16(c_fp8_e4m3_lut[b4 & 0xFFu] * scale);
-    uint16_t o1 = d_f32_to_bf16(c_fp8_e4m3_lut[(b4 >> 8) & 0xFFu] * scale);
-    uint16_t o2 = d_f32_to_bf16(c_fp8_e4m3_lut[(b4 >> 16) & 0xFFu] * scale);
-    uint16_t o3 = d_f32_to_bf16(c_fp8_e4m3_lut[(b4 >> 24) & 0xFFu] * scale);
-    uint32_t p0 = (uint32_t)o0 | ((uint32_t)o1 << 16);
-    uint32_t p1 = (uint32_t)o2 | ((uint32_t)o3 << 16);
-    *(uint2 *)(dst + idx) = make_uint2(p0, p1);
-  } else {
-    for (size_t i = idx; i < n && i < idx + 4; i++) {
-      dst[i] = d_f32_to_bf16(c_fp8_e4m3_lut[src[i]] * scale);
-    }
-  }
-}
 
 // Gemma-3 zero-centered RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1.0f + w)
 // Note: called in-place (x == y_f32) at several Gemma-3 call sites, so x and y_f32 omit __restrict__.
@@ -356,8 +327,7 @@ static int ltx_run_lin(
       cudaMemcpyAsync(eng->fp8_stage_d, ec_st_ptr(st, lin->w_e), ne, cudaMemcpyHostToDevice, eng->stream);
       w_u8 = eng->fp8_stage_d;
     }
-    int grid = (int)(((ne + 3) / 4 + 255) / 256);
-    k_fp8_to_bf16<<<grid, 256, 0, eng->stream>>>(w_u8, lin->scale, eng->bf16_stage_d, ne);
+    ec_av_fp8_to_bf16_scaled(w_u8, lin->scale, eng->bf16_stage_d, ne, eng->stream);
     W_bf16 = eng->bf16_stage_d;
   } else {
     if (lin->w_d) {
@@ -404,6 +374,7 @@ static int ltx_precompute_split_rope(
   int pad_size = half - current_freqs;
 
   double *indices = (double *)malloc((size_t)Kf * sizeof(double));
+  if (!indices) return -1;
   for (int k = 0; k < Kf; k++) {
     double frac = (Kf > 1) ? ((double)k / (double)(Kf - 1)) : 0.0;
     indices[k] = pow(theta, frac) * (M_PI * 0.5);
@@ -511,6 +482,11 @@ static int run_ltx_connector_8l(
 
   // Precompute 1D split float64 RoPE on indices 0..1023, max_pos=[4096], use_middle=False
   float *pos_h = (float *)malloc((size_t)S * 4);
+  if (!pos_h) {
+    cudaFree(x_d); cudaFree(tmp_f); cudaFree(q_f); cudaFree(k_f); cudaFree(v_f); cudaFree(g_f); cudaFree(ff_f);
+    cudaFree(xn_b); cudaFree(qp_b); cudaFree(kp_b); cudaFree(vp_b); cudaFree(ob_b); cudaFree(ff_b);
+    return -1;
+  }
   for (int t = 0; t < S; t++) pos_h[t] = (float)t;
   int max_p[1] = {4096};
   float *cos_d = NULL, *sin_d = NULL;
@@ -612,6 +588,7 @@ static int run_gemma3_and_connectors(
   float emb_scale = sqrtf((float)DIM);
 
   float *x_h = (float *)malloc((size_t)K * DIM * 4);
+  if (!x_h) return -1;
   for (int t = 0; t < K; t++) {
     int id = ids[t];
     if (id < 0 || id >= (int)emb_e->shape[0]) id = 0;
@@ -781,34 +758,31 @@ static int run_gemma3_and_connectors(
 // 5. Stage 2: 8-Step Distilled Dual-Stream AVTransformer3DModel (48 Layers)
 // ===========================================================================
 
+static void ltx_block_lins(ltx_dit_block_t *blk, ltx_lin_t *out[34]) {
+  ltx_lin_t *src[34] = {
+    &blk->a1_q, &blk->a1_k, &blk->a1_v, &blk->a1_g, &blk->a1_o,
+    &blk->a2_q, &blk->a2_k, &blk->a2_v, &blk->a2_g, &blk->a2_o, &blk->ff_0, &blk->ff_2,
+    &blk->aa1_q, &blk->aa1_k, &blk->aa1_v, &blk->aa1_g, &blk->aa1_o,
+    &blk->aa2_q, &blk->aa2_k, &blk->aa2_v, &blk->aa2_g, &blk->aa2_o, &blk->aff_0, &blk->aff_2,
+    &blk->a2v_q, &blk->a2v_k, &blk->a2v_v, &blk->a2v_g, &blk->a2v_o,
+    &blk->v2a_q, &blk->v2a_k, &blk->v2a_v, &blk->v2a_g, &blk->v2a_o
+  };
+  memcpy(out, src, sizeof src);
+}
+
 static void ltx_free_dit_cache(ec_ltx2_t *eng) {
   for (int b = 0; b < 48; b++) {
     ltx_dit_block_t *blk = &eng->blocks[b];
-    ltx_free_lin_cache(&blk->a1_q); ltx_free_lin_cache(&blk->a1_k); ltx_free_lin_cache(&blk->a1_v);
-    ltx_free_lin_cache(&blk->a1_g); ltx_free_lin_cache(&blk->a1_o);
-    ltx_free_lin_cache(&blk->a2_q); ltx_free_lin_cache(&blk->a2_k); ltx_free_lin_cache(&blk->a2_v);
-    ltx_free_lin_cache(&blk->a2_g); ltx_free_lin_cache(&blk->a2_o);
-    ltx_free_lin_cache(&blk->ff_0); ltx_free_lin_cache(&blk->ff_2);
-    ltx_free_lin_cache(&blk->aa1_q); ltx_free_lin_cache(&blk->aa1_k); ltx_free_lin_cache(&blk->aa1_v);
-    ltx_free_lin_cache(&blk->aa1_g); ltx_free_lin_cache(&blk->aa1_o);
-    ltx_free_lin_cache(&blk->aa2_q); ltx_free_lin_cache(&blk->aa2_k); ltx_free_lin_cache(&blk->aa2_v);
-    ltx_free_lin_cache(&blk->aa2_g); ltx_free_lin_cache(&blk->aa2_o);
-    ltx_free_lin_cache(&blk->aff_0); ltx_free_lin_cache(&blk->aff_2);
-    ltx_free_lin_cache(&blk->a2v_q); ltx_free_lin_cache(&blk->a2v_k); ltx_free_lin_cache(&blk->a2v_v);
-    ltx_free_lin_cache(&blk->a2v_g); ltx_free_lin_cache(&blk->a2v_o);
-    ltx_free_lin_cache(&blk->v2a_q); ltx_free_lin_cache(&blk->v2a_k); ltx_free_lin_cache(&blk->v2a_v);
-    ltx_free_lin_cache(&blk->v2a_g); ltx_free_lin_cache(&blk->v2a_o);
-    float **vecs[14] = {
+    ltx_lin_t *all_lins[34];
+    ltx_block_lins(blk, all_lins);
+    for (int i = 0; i < 34; i++) ltx_free_lin_cache(all_lins[i]);
+    float **vecs[18] = {
       &blk->a1_qn, &blk->a1_kn, &blk->a2_qn, &blk->a2_kn,
       &blk->aa1_qn, &blk->aa1_kn, &blk->aa2_qn, &blk->aa2_kn,
       &blk->a2v_qn, &blk->a2v_kn, &blk->v2a_qn, &blk->v2a_kn,
-      &blk->sst_v, &blk->psst_v
+      &blk->sst_v, &blk->psst_v, &blk->sst_a, &blk->psst_a, &blk->ca_sst_v, &blk->ca_sst_a
     };
-    for (int i = 0; i < 14; i++) { if (*vecs[i]) { cudaFree(*vecs[i]); *vecs[i] = NULL; } }
-    if (blk->sst_a)    { cudaFree(blk->sst_a);    blk->sst_a = NULL; }
-    if (blk->psst_a)   { cudaFree(blk->psst_a);   blk->psst_a = NULL; }
-    if (blk->ca_sst_v) { cudaFree(blk->ca_sst_v); blk->ca_sst_v = NULL; }
-    if (blk->ca_sst_a) { cudaFree(blk->ca_sst_a); blk->ca_sst_a = NULL; }
+    for (int i = 0; i < 18; i++) { if (*vecs[i]) { cudaFree(*vecs[i]); *vecs[i] = NULL; } }
     blk->resident = 0;
   }
   eng->dit_cached = 0;
@@ -830,59 +804,47 @@ static int ltx_ensure_dit_cache(ec_ltx2_t *eng) {
     char bp[128], ln[192];
     snprintf(bp, sizeof bp, "model.diffusion_model.transformer_blocks.%d", b);
 
-    auto fl = [&](const char *sub, ltx_lin_t *dst) {
-      snprintf(ln, sizeof ln, "%s.%s", bp, sub);
-      return ltx_find_lin(&eng->main_st, ln, dst);
+    static const char *k_lin_names[34] = {
+      "attn1.to_q", "attn1.to_k", "attn1.to_v", "attn1.to_gate_logits", "attn1.to_out.0",
+      "attn2.to_q", "attn2.to_k", "attn2.to_v", "attn2.to_gate_logits", "attn2.to_out.0", "ff.net.0.proj", "ff.net.2",
+      "audio_attn1.to_q", "audio_attn1.to_k", "audio_attn1.to_v", "audio_attn1.to_gate_logits", "audio_attn1.to_out.0",
+      "audio_attn2.to_q", "audio_attn2.to_k", "audio_attn2.to_v", "audio_attn2.to_gate_logits", "audio_attn2.to_out.0",
+      "audio_ff.net.0.proj", "audio_ff.net.2",
+      "audio_to_video_attn.to_q", "audio_to_video_attn.to_k", "audio_to_video_attn.to_v",
+      "audio_to_video_attn.to_gate_logits", "audio_to_video_attn.to_out.0",
+      "video_to_audio_attn.to_q", "video_to_audio_attn.to_k", "video_to_audio_attn.to_v",
+      "video_to_audio_attn.to_gate_logits", "video_to_audio_attn.to_out.0"
     };
-    if (fl("attn1.to_q", &blk->a1_q) || fl("attn1.to_k", &blk->a1_k) || fl("attn1.to_v", &blk->a1_v) ||
-        fl("attn1.to_gate_logits", &blk->a1_g) || fl("attn1.to_out.0", &blk->a1_o) ||
-        fl("attn2.to_q", &blk->a2_q) || fl("attn2.to_k", &blk->a2_k) || fl("attn2.to_v", &blk->a2_v) ||
-        fl("attn2.to_gate_logits", &blk->a2_g) || fl("attn2.to_out.0", &blk->a2_o) ||
-        fl("ff.net.0.proj", &blk->ff_0) || fl("ff.net.2", &blk->ff_2) ||
-        fl("audio_attn1.to_q", &blk->aa1_q) || fl("audio_attn1.to_k", &blk->aa1_k) || fl("audio_attn1.to_v", &blk->aa1_v) ||
-        fl("audio_attn1.to_gate_logits", &blk->aa1_g) || fl("audio_attn1.to_out.0", &blk->aa1_o) ||
-        fl("audio_attn2.to_q", &blk->aa2_q) || fl("audio_attn2.to_k", &blk->aa2_k) || fl("audio_attn2.to_v", &blk->aa2_v) ||
-        fl("audio_attn2.to_gate_logits", &blk->aa2_g) || fl("audio_attn2.to_out.0", &blk->aa2_o) ||
-        fl("audio_ff.net.0.proj", &blk->aff_0) || fl("audio_ff.net.2", &blk->aff_2) ||
-        fl("audio_to_video_attn.to_q", &blk->a2v_q) || fl("audio_to_video_attn.to_k", &blk->a2v_k) ||
-        fl("audio_to_video_attn.to_v", &blk->a2v_v) || fl("audio_to_video_attn.to_gate_logits", &blk->a2v_g) ||
-        fl("audio_to_video_attn.to_out.0", &blk->a2v_o) ||
-        fl("video_to_audio_attn.to_q", &blk->v2a_q) || fl("video_to_audio_attn.to_k", &blk->v2a_k) ||
-        fl("video_to_audio_attn.to_v", &blk->v2a_v) || fl("video_to_audio_attn.to_gate_logits", &blk->v2a_g) ||
-        fl("video_to_audio_attn.to_out.0", &blk->v2a_o)) {
-      fprintf(stderr, "[ltx2] Missing tensor in transformer_blocks.%d\n", b);
-      ltx_free_dit_cache(eng);
-      return -1;
+    ltx_lin_t *all_lins[34];
+    ltx_block_lins(blk, all_lins);
+    for (int i = 0; i < 34; i++) {
+      snprintf(ln, sizeof ln, "%s.%s", bp, k_lin_names[i]);
+      if (ltx_find_lin(&eng->main_st, ln, all_lins[i])) {
+        fprintf(stderr, "[ltx2] Missing tensor in transformer_blocks.%d\n", b);
+        ltx_free_dit_cache(eng);
+        return -1;
+      }
     }
 
-    auto uv = [&](const char *sub) {
-      snprintf(ln, sizeof ln, "%s.%s", bp, sub);
-      return ltx_upload_vec_f32(&eng->main_st, ln, eng->stream);
+    static const char *k_vec_names[18] = {
+      "attn1.q_norm.weight", "attn1.k_norm.weight", "attn2.q_norm.weight", "attn2.k_norm.weight",
+      "audio_attn1.q_norm.weight", "audio_attn1.k_norm.weight", "audio_attn2.q_norm.weight", "audio_attn2.k_norm.weight",
+      "audio_to_video_attn.q_norm.weight", "audio_to_video_attn.k_norm.weight",
+      "video_to_audio_attn.q_norm.weight", "video_to_audio_attn.k_norm.weight",
+      "scale_shift_table", "prompt_scale_shift_table", "audio_scale_shift_table",
+      "audio_prompt_scale_shift_table", "scale_shift_table_a2v_ca_video", "scale_shift_table_a2v_ca_audio"
     };
-    blk->a1_qn = uv("attn1.q_norm.weight"); blk->a1_kn = uv("attn1.k_norm.weight");
-    blk->a2_qn = uv("attn2.q_norm.weight"); blk->a2_kn = uv("attn2.k_norm.weight");
-    blk->aa1_qn = uv("audio_attn1.q_norm.weight"); blk->aa1_kn = uv("audio_attn1.k_norm.weight");
-    blk->aa2_qn = uv("audio_attn2.q_norm.weight"); blk->aa2_kn = uv("audio_attn2.k_norm.weight");
-    blk->a2v_qn = uv("audio_to_video_attn.q_norm.weight"); blk->a2v_kn = uv("audio_to_video_attn.k_norm.weight");
-    blk->v2a_qn = uv("video_to_audio_attn.q_norm.weight"); blk->v2a_kn = uv("video_to_audio_attn.k_norm.weight");
-    blk->sst_v = uv("scale_shift_table");
-    blk->psst_v = uv("prompt_scale_shift_table");
-    blk->sst_a = uv("audio_scale_shift_table");
-    blk->psst_a = uv("audio_prompt_scale_shift_table");
-    blk->ca_sst_v = uv("scale_shift_table_a2v_ca_video");
-    blk->ca_sst_a = uv("scale_shift_table_a2v_ca_audio");
+    float **vecs[18] = {
+      &blk->a1_qn, &blk->a1_kn, &blk->a2_qn, &blk->a2_kn, &blk->aa1_qn, &blk->aa1_kn,
+      &blk->aa2_qn, &blk->aa2_kn, &blk->a2v_qn, &blk->a2v_kn, &blk->v2a_qn, &blk->v2a_kn,
+      &blk->sst_v, &blk->psst_v, &blk->sst_a, &blk->psst_a, &blk->ca_sst_v, &blk->ca_sst_a
+    };
+    for (int i = 0; i < 18; i++) {
+      snprintf(ln, sizeof ln, "%s.%s", bp, k_vec_names[i]);
+      *vecs[i] = ltx_upload_vec_f32(&eng->main_st, ln, eng->stream);
+    }
 
     // Compute exact byte size of this block's linear weights; prefer caching FP8 blocks (2x denser in VRAM!)
-    ltx_lin_t *all_lins[34] = {
-      &blk->a1_q, &blk->a1_k, &blk->a1_v, &blk->a1_g, &blk->a1_o,
-      &blk->a2_q, &blk->a2_k, &blk->a2_v, &blk->a2_g, &blk->a2_o,
-      &blk->ff_0, &blk->ff_2,
-      &blk->aa1_q, &blk->aa1_k, &blk->aa1_v, &blk->aa1_g, &blk->aa1_o,
-      &blk->aa2_q, &blk->aa2_k, &blk->aa2_v, &blk->aa2_g, &blk->aa2_o,
-      &blk->aff_0, &blk->aff_2,
-      &blk->a2v_q, &blk->a2v_k, &blk->a2v_v, &blk->a2v_g, &blk->a2v_o,
-      &blk->v2a_q, &blk->v2a_k, &blk->v2a_v, &blk->v2a_g, &blk->v2a_o
-    };
     size_t blk_bytes = 0;
     for (int i = 0; i < 34; i++) {
       blk_bytes += (size_t)all_lins[i]->w_e->nbytes + (all_lins[i]->b_e ? (size_t)all_lins[i]->N * 4 : 0);
@@ -1029,6 +991,7 @@ static int run_ltx2_dit_8step(
     // Video 3D pixel bounds with causal_fix=True, temporal axis divided by fps (units = seconds!)
     float *vpos = (float *)malloc((size_t)3 * Nv * 2 * 4);
     float *vtpos = (float *)malloc((size_t)1 * Nv * 2 * 4);
+    if (!vpos || !vtpos) { free(vpos); free(vtpos); return -1; }
     int idx = 0;
     for (int f = 0; f < F_lat; f++) {
       float ts = fmaxf(0.0f, (float)(f * 8 + 1 - 8)) / (float)fps;
@@ -1053,6 +1016,10 @@ static int run_ltx2_dit_8step(
 
     // Audio 1D causal timing bounds in seconds (patchifiers.py:232-278)
     float *apos = (float *)malloc((size_t)Na * 2 * 4);
+    if (!apos) {
+      cudaFree(v_cos_d); cudaFree(v_sin_d); cudaFree(vc_cos_d); cudaFree(vc_sin_d);
+      return -1;
+    }
     for (int t = 0; t < Na; t++) {
       float ts = fmaxf(0.0f, (float)(t * 4 + 1 - 4)) * (160.0f / 16000.0f);
       float te = fmaxf(0.0f, (float)((t + 1) * 4 + 1 - 4)) * (160.0f / 16000.0f);
@@ -1446,6 +1413,7 @@ static int ltx_vvae_conv3d(
   // Permute [Cout, Cin, 3, 3, 3] -> [Cout, 27*Cin] BF16 on host and upload once!
   size_t k_dim = (size_t)27 * Cin;
   uint16_t *wh = (uint16_t *)malloc((size_t)Cout * k_dim * 2);
+  if (!wh) return -1;
   const uint16_t *ws = (const uint16_t *)ec_st_ptr(&eng->main_st, we);
   for (int co = 0; co < Cout; co++) {
     for (int ci = 0; ci < Cin; ci++) {
@@ -1805,45 +1773,52 @@ __global__ void k_f32_clamp(float *__restrict__ x, float lo, float hi, size_t n)
   }
 }
 
-static int ltx_voc_conv1d_f32(
-    ec_ltx2_t *eng, const char *prefix,
-    const float *x_d, float *y_d, int Cin, int Cout, int L, int K, int dil) {
-  cudaStream_t as = eng->audio_stream ? eng->audio_stream : eng->stream;
+static float *ltx_voc_upload_w(
+    ec_ltx2_t *eng, const char *prefix, int Cin, int Cout, int K, int is_convt, float **out_bd, cudaStream_t as) {
   char wn[192], bn[192];
   snprintf(wn, sizeof wn, "%s.weight", prefix);
   snprintf(bn, sizeof bn, "%s.bias", prefix);
   const ec_st_entry_t *we = ec_st_find(&eng->main_st, wn);
-  if (!we) { fprintf(stderr, "[ltx2] Missing voc conv1d %s\n", wn); return -1; }
+  if (!we) { fprintf(stderr, "[ltx2] Missing voc %s %s\n", is_convt ? "convT1d" : "conv1d", wn); return NULL; }
   const uint16_t *ws16 = (const uint16_t *)ec_st_ptr(&eng->main_st, we);
   const float *ws32 = (const float *)ec_st_ptr(&eng->main_st, we);
   int is_f32 = (we->dtype == EC_DTYPE_F32);
-
-  size_t k_dim = (size_t)K * Cin;
-  float *wh = (float *)malloc((size_t)Cout * k_dim * 4);
-  if (!wh) return -1;
-  for (int co = 0; co < Cout; co++) {
-    for (int ci = 0; ci < Cin; ci++) {
+  size_t total = (size_t)Cout * (size_t)Cin * (size_t)K;
+  float *wh = (float *)malloc(total * 4u);
+  if (!wh) return NULL;
+  for (int co = 0; co < Cout; co++)
+    for (int ci = 0; ci < Cin; ci++)
       for (int k = 0; k < K; k++) {
-        size_t s = ((size_t)co * Cin + ci) * K + k;
-        wh[(size_t)co * k_dim + (size_t)k * Cin + ci] = is_f32 ? ws32[s] : ltx_bf16_to_f32_host(ws16[s]);
+        size_t s = is_convt ? (((size_t)ci * Cout + co) * K + k) : (((size_t)co * Cin + ci) * K + k);
+        size_t d = is_convt ? (((size_t)co * K + k) * Cin + ci)   : ((size_t)co * ((size_t)K * Cin) + (size_t)k * Cin + ci);
+        wh[d] = is_f32 ? ws32[s] : ltx_bf16_to_f32_host(ws16[s]);
       }
-    }
-  }
-  float *wd = NULL, *col = NULL, *ylc = NULL;
-  cudaMalloc(&wd,  (size_t)Cout * k_dim * 4);
-  cudaMalloc(&col, (size_t)L * k_dim * 4);
-  cudaMalloc(&ylc, (size_t)L * Cout * 4);
-  cudaMemcpyAsync(wd, wh, (size_t)Cout * k_dim * 4, cudaMemcpyHostToDevice, as);
+  float *wd = NULL;
+  if (cudaMalloc(&wd, total * 4u) != cudaSuccess) { free(wh); return NULL; }
+  cudaMemcpyAsync(wd, wh, total * 4u, cudaMemcpyHostToDevice, as);
   free(wh);
-  float *bd = ltx_upload_vec_f32(&eng->main_st, bn, as);
+  *out_bd = ltx_upload_vec_f32(&eng->main_st, bn, as);
+  return wd;
+}
 
+static int ltx_voc_conv1d_f32(
+    ec_ltx2_t *eng, const char *prefix,
+    const float *x_d, float *y_d, int Cin, int Cout, int L, int K, int dil) {
+  cudaStream_t as = eng->audio_stream ? eng->audio_stream : eng->stream;
+  float *bd = NULL, *wd = ltx_voc_upload_w(eng, prefix, Cin, Cout, K, 0, &bd, as);
+  if (!wd) return -1;
+  size_t k_dim = (size_t)K * Cin;
+  float *col = NULL, *ylc = NULL;
+  if (cudaMalloc(&col, (size_t)L * k_dim * 4u) != cudaSuccess ||
+      cudaMalloc(&ylc, (size_t)L * Cout * 4u) != cudaSuccess) {
+    cudaFree(wd); cudaFree(col); cudaFree(ylc); cudaFree(bd); return -1;
+  }
   int pad = (K * dil - dil) / 2;
   k_voc_conv1d_im2col_f32<<<((size_t)L * k_dim + 255) / 256, 256, 0, as>>>(x_d, col, Cin, L, K, dil, pad);
   ec_ops_gemm_f32(col, wd, bd, ylc, L, Cout, (int)k_dim, as);
   k_f32_transpose_2d<<<((size_t)L * Cout + 255) / 256, 256, 0, as>>>(ylc, y_d, L, Cout);
   cudaStreamSynchronize(as);
-  cudaFree(wd); cudaFree(col); cudaFree(ylc);
-  if (bd) cudaFree(bd);
+  cudaFree(wd); cudaFree(col); cudaFree(ylc); cudaFree(bd);
   return 0;
 }
 
@@ -1851,45 +1826,23 @@ static int ltx_voc_convt1d_f32(
     ec_ltx2_t *eng, const char *prefix,
     const float *x_d, float *y_d, int Cin, int Cout, int L_in, int K, int stride, int *out_L) {
   cudaStream_t as = eng->audio_stream ? eng->audio_stream : eng->stream;
-  char wn[192], bn[192];
-  snprintf(wn, sizeof wn, "%s.weight", prefix);
-  snprintf(bn, sizeof bn, "%s.bias", prefix);
-  const ec_st_entry_t *we = ec_st_find(&eng->main_st, wn);
-  if (!we) { fprintf(stderr, "[ltx2] Missing voc convT1d %s\n", wn); return -1; }
-  const uint16_t *ws16 = (const uint16_t *)ec_st_ptr(&eng->main_st, we);
-  const float *ws32 = (const float *)ec_st_ptr(&eng->main_st, we);
-  int is_f32 = (we->dtype == EC_DTYPE_F32);
-
+  float *bd = NULL, *wd = ltx_voc_upload_w(eng, prefix, Cin, Cout, K, 1, &bd, as);
+  if (!wd) return -1;
   int pad = (K - stride) / 2;
   int L_out = (L_in - 1) * stride - 2 * pad + K;
   if (out_L) *out_L = L_out;
-
   size_t ck = (size_t)Cout * K;
-  float *wh = (float *)malloc(ck * Cin * 4);
-  if (!wh) return -1;
-  for (int ci = 0; ci < Cin; ci++) {
-    for (int co = 0; co < Cout; co++) {
-      for (int k = 0; k < K; k++) {
-        size_t s = ((size_t)ci * Cout + co) * K + k;
-        wh[((size_t)co * K + k) * Cin + ci] = is_f32 ? ws32[s] : ltx_bf16_to_f32_host(ws16[s]);
-      }
-    }
+  float *xlc = NULL, *ylck = NULL;
+  if (cudaMalloc(&xlc, (size_t)L_in * Cin * 4u) != cudaSuccess ||
+      cudaMalloc(&ylck, (size_t)L_in * ck * 4u) != cudaSuccess) {
+    cudaFree(wd); cudaFree(xlc); cudaFree(ylck); cudaFree(bd); return -1;
   }
-  float *wd = NULL, *xlc = NULL, *ylck = NULL;
-  cudaMalloc(&wd,   ck * Cin * 4);
-  cudaMalloc(&xlc,  (size_t)L_in * Cin * 4);
-  cudaMalloc(&ylck, (size_t)L_in * ck * 4);
-  cudaMemcpyAsync(wd, wh, ck * Cin * 4, cudaMemcpyHostToDevice, as);
-  free(wh);
-  float *bd = ltx_upload_vec_f32(&eng->main_st, bn, as);
-
   k_f32_transpose_2d<<<((size_t)Cin * L_in + 255) / 256, 256, 0, as>>>(x_d, xlc, Cin, L_in);
   ec_ops_gemm_f32(xlc, wd, NULL, ylck, L_in, (int)ck, Cin, as);
   k_voc_convt1d_gather_f32<<<((size_t)Cout * L_out + 255) / 256, 256, 0, as>>>(
       ylck, bd, y_d, L_in, Cout, K, stride, pad, L_out);
   cudaStreamSynchronize(as);
-  cudaFree(wd); cudaFree(xlc); cudaFree(ylck);
-  if (bd) cudaFree(bd);
+  cudaFree(wd); cudaFree(xlc); cudaFree(ylck); cudaFree(bd);
   return 0;
 }
 
@@ -2275,7 +2228,6 @@ static int run_ltx2_audio_decoder_and_vocoder(
 
 extern "C" ec_ltx2_t *ec_ltx2_create(const ec_ltx2_paths_t *paths) {
   if (!paths || !paths->checkpoint_path[0] || !paths->text_encoder_path[0] || !paths->tokenizer_path[0]) return NULL;
-  ltx_init_fp8_lut();
   ec_ltx2_t *eng = (ec_ltx2_t *)calloc(1, sizeof *eng);
   if (!eng) return NULL;
 

@@ -3,9 +3,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include "ec_media.h"
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +17,62 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+#define EC_MEDIA_MAX_DIM 16384u
+
+static int media_is_safe_path(const char *p) {
+  return (p && p[0] != '\0' && p[0] != '-') ? 1 : 0;
+}
+
+static ssize_t read_no_eintr(int fd, void *buf, size_t n) {
+  ssize_t r;
+  do { r = read(fd, buf, n); } while (r < 0 && errno == EINTR);
+  return r;
+}
+
+static void waitpid_no_eintr(pid_t pid, int *st) {
+  if (pid <= 0) return;
+  while (waitpid(pid, st, 0) < 0 && errno == EINTR) {}
+}
+
+static uint8_t *media_read_file(const char *path, size_t min_sz, size_t max_sz, size_t *out_sz, int *out_bad_size) {
+  if (out_bad_size) *out_bad_size = 0;
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+  long sz = ftell(f);
+  if (sz < 0 || (size_t)sz < min_sz || (size_t)sz > max_sz) {
+    if (out_bad_size) *out_bad_size = 1;
+    fclose(f); return NULL;
+  }
+  fseek(f, 0, SEEK_SET);
+  uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+  if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return NULL; }
+  fclose(f);
+  *out_sz = (size_t)sz;
+  return buf;
+}
+
+static int glb_appendf(char **buf, size_t *pos, size_t *cap, const char *fmt, ...) {
+  for (;;) {
+    va_list ap;
+    va_start(ap, fmt);
+    int need = vsnprintf(*buf + *pos, *cap - *pos, fmt, ap);
+    va_end(ap);
+    if (need < 0) return -1;
+    if ((size_t)need < *cap - *pos) { *pos += (size_t)need; return 0; }
+    size_t req = *pos + (size_t)need + 1u;
+    size_t nc = *cap ? *cap : 4096u;
+    while (nc < req) {
+      if (nc > (SIZE_MAX >> 1)) return -1;
+      nc *= 2u;
+    }
+    char *nb = (char *)realloc(*buf, nc);
+    if (!nb) return -1;
+    *buf = nb;
+    *cap = nc;
+  }
+}
 
 // Slice-by-8 IEEE 802.3 CRC32 (100% self-contained, ~15x faster than bit-loop -> 1+ GB/s!)
 static uint32_t g_crc_tab[8][256];
@@ -63,31 +122,40 @@ uint32_t ec_crc32_fast(const uint8_t *data, size_t len) {
 // 1. Native GLB 2.0 (glTF Binary) 3D PBR Mesh Exporter
 // ===========================================================================
 int ec_export_glb(const char *path, const ec_mesh_t *m) {
-  if (!path || !m || !m->positions || !m->indices || m->n_verts == 0 || m->n_tris == 0) return -1;
+  if (!path || !path[0] || !m || !m->positions || !m->indices || m->n_verts == 0 || m->n_tris == 0) return -1;
+  if (m->n_verts > (UINT32_MAX / 12u) || m->n_tris > (UINT32_MAX / 12u)) return -1;
 
   // Compute AABB min/max (required by glTF 2.0 spec for POSITION accessor)
   float pmin[3] = { FLT_MAX, FLT_MAX, FLT_MAX };
   float pmax[3] = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
   for (uint32_t i = 0; i < m->n_verts; i++) {
     for (int a = 0; a < 3; a++) {
-      float v = m->positions[3 * i + a];
+      float v = m->positions[(size_t)i * 3u + (size_t)a];
+      if (!isfinite(v)) v = 0.0f;
       if (v < pmin[a]) pmin[a] = v;
       if (v > pmax[a]) pmax[a] = v;
     }
   }
 
-  const uint32_t pos_bytes = m->n_verts * 3u * 4u;
-  const uint32_t nrm_bytes = m->normals ? (m->n_verts * 3u * 4u) : 0u;
-  const uint32_t uv_bytes  = m->uvs     ? (m->n_verts * 2u * 4u) : 0u;
-  const uint32_t col_bytes = m->colors  ? (m->n_verts * 3u * 4u) : 0u;
-  const uint32_t idx_bytes = m->n_tris  * 3u * 4u;
+  const uint64_t pos_b64 = (uint64_t)m->n_verts * 12ULL;
+  const uint64_t nrm_b64 = m->normals ? ((uint64_t)m->n_verts * 12ULL) : 0ULL;
+  const uint64_t uv_b64  = m->uvs     ? ((uint64_t)m->n_verts * 8ULL)  : 0ULL;
+  const uint64_t col_b64 = m->colors  ? ((uint64_t)m->n_verts * 12ULL) : 0ULL;
+  const uint64_t idx_b64 = (uint64_t)m->n_tris  * 12ULL;
+  const uint64_t bin_raw64 = pos_b64 + nrm_b64 + uv_b64 + col_b64 + idx_b64;
+  if (bin_raw64 > (uint64_t)(UINT32_MAX - 64u)) return -1;
 
+  const uint32_t pos_bytes = (uint32_t)pos_b64;
+  const uint32_t nrm_bytes = (uint32_t)nrm_b64;
+  const uint32_t uv_bytes  = (uint32_t)uv_b64;
+  const uint32_t col_bytes = (uint32_t)col_b64;
+  const uint32_t idx_bytes = (uint32_t)idx_b64;
   const uint32_t off_pos = 0u;
   const uint32_t off_nrm = off_pos + pos_bytes;
   const uint32_t off_uv  = off_nrm + nrm_bytes;
   const uint32_t off_col = off_uv  + uv_bytes;
   const uint32_t off_idx = off_col + col_bytes;
-  const uint32_t bin_raw = off_idx + idx_bytes;
+  const uint32_t bin_raw = (uint32_t)bin_raw64;
   const uint32_t bin_pad = (bin_raw + 3u) & ~3u;
 
   // Support multi-material PBR primitives (distinct metallic/roughness regions sharing 1 vertex buffer!)
@@ -119,27 +187,26 @@ int ec_export_glb(const char *path, const ec_mesh_t *m) {
         uint32_t mid = m->tri_mat_ids[t];
         if (mid >= m->n_mats) mid = 0;
         uint32_t dst = write_pos[mid]++;
-        sorted_idx[dst * 3 + 0] = m->indices[t * 3 + 0];
-        sorted_idx[dst * 3 + 1] = m->indices[t * 3 + 1];
-        sorted_idx[dst * 3 + 2] = m->indices[t * 3 + 2];
+        sorted_idx[(size_t)dst * 3u + 0] = m->indices[(size_t)t * 3u + 0];
+        sorted_idx[(size_t)dst * 3u + 1] = m->indices[(size_t)t * 3u + 1];
+        sorted_idx[(size_t)dst * 3u + 2] = m->indices[(size_t)t * 3u + 2];
       }
     }
   }
 
-  size_t json_cap = 32768;
+  size_t json_cap = 32768u, jn = 0u;
   char *json = (char *)malloc(json_cap);
   if (!json) { free(sorted_idx); return -1; }
-  int jn = 0;
-  int bv_idx = 0;
+  int bv_idx = 0, jerr = 0;
   int acc_pos = 0, acc_nrm = -1, acc_uv = -1, acc_col = -1, acc_ind_base = 0;
 
-  jn += snprintf(json + jn, json_cap - (size_t)jn,
+  jerr |= glb_appendf(&json, &jn, &json_cap,
       "{\"asset\":{\"version\":\"2.0\",\"generator\":\"eureka-engine-creative\"},"
       "\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"materials\":[");
   if (multi_mat) {
-    for (int i = 0; i < n_active_mats; i++) {
+    for (int i = 0; i < n_active_mats && !jerr; i++) {
       const ec_pbr_mat_t *pm = &m->mats[active_mat_ids[i]];
-      jn += snprintf(json + jn, json_cap - (size_t)jn,
+      jerr |= glb_appendf(&json, &jn, &json_cap,
           "%s{\"pbrMetallicRoughness\":{\"baseColorFactor\":[%.4f,%.4f,%.4f,%.4f],"
           "\"metallicFactor\":%.4f,\"roughnessFactor\":%.4f}%s}",
           i ? "," : "",
@@ -148,93 +215,70 @@ int ec_export_glb(const char *path, const ec_mesh_t *m) {
           pm->double_sided ? ",\"doubleSided\":true" : "");
     }
   } else {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
+    jerr |= glb_appendf(&json, &jn, &json_cap,
         "{\"pbrMetallicRoughness\":{\"baseColorFactor\":[%.4f,%.4f,%.4f,%.4f],"
         "\"metallicFactor\":%.4f,\"roughnessFactor\":%.4f},\"doubleSided\":true}",
         m->base_color[0], m->base_color[1], m->base_color[2], m->base_color[3],
         m->metallic, m->roughness);
   }
-  jn += snprintf(json + jn, json_cap - (size_t)jn,
+  jerr |= glb_appendf(&json, &jn, &json_cap,
       "],\"buffers\":[{\"byteLength\":%u}],\"bufferViews\":[", bin_raw);
 
-  // bufferView 0: positions
-  jn += snprintf(json + jn, json_cap - (size_t)jn,
-      "{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34962}", off_pos, pos_bytes);
-  bv_idx++;
-  if (m->normals) {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
-        ",{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34962}", off_nrm, nrm_bytes);
-    acc_nrm = bv_idx++;
-  }
-  if (m->uvs) {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
-        ",{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34962}", off_uv, uv_bytes);
-    acc_uv = bv_idx++;
-  }
-  if (m->colors) {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
-        ",{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34962}", off_col, col_bytes);
-    acc_col = bv_idx++;
+  // bufferViews + accessors (positions, optional normals/uvs/colors, indices)
+  struct { const void *ptr; uint32_t off, len; const char *type; int *acc; } attrs[4] = {
+    { m->positions, off_pos, pos_bytes, "VEC3", &acc_pos },
+    { m->normals,   off_nrm, nrm_bytes, "VEC3", &acc_nrm },
+    { m->uvs,       off_uv,  uv_bytes,  "VEC2", &acc_uv  },
+    { m->colors,    off_col, col_bytes, "VEC3", &acc_col },
+  };
+  for (int i = 0; i < 4 && !jerr; i++) {
+    if (!attrs[i].ptr) continue;
+    jerr |= glb_appendf(&json, &jn, &json_cap,
+        "%s{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34962}",
+        bv_idx ? "," : "", attrs[i].off, attrs[i].len);
+    *attrs[i].acc = bv_idx++;
   }
   acc_ind_base = bv_idx;
-  if (multi_mat) {
-    for (int i = 0; i < n_active_mats; i++) {
-      int k = active_mat_ids[i];
-      uint32_t bo = off_idx + mat_tri_off[k] * 3u * 4u;
-      uint32_t bl = mat_tri_cnt[k] * 3u * 4u;
-      jn += snprintf(json + jn, json_cap - (size_t)jn,
-          ",{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34963}", bo, bl);
-      bv_idx++;
-    }
-  } else {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
-        ",{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34963}", off_idx, idx_bytes);
+  int n_prims = multi_mat ? n_active_mats : 1;
+  for (int i = 0; i < n_prims && !jerr; i++) {
+    uint32_t bo = multi_mat ? (off_idx + mat_tri_off[active_mat_ids[i]] * 12u) : off_idx;
+    uint32_t bl = multi_mat ? (mat_tri_cnt[active_mat_ids[i]] * 12u) : idx_bytes;
+    jerr |= glb_appendf(&json, &jn, &json_cap,
+        ",{\"buffer\":0,\"byteOffset\":%u,\"byteLength\":%u,\"target\":34963}", bo, bl);
     bv_idx++;
   }
-  jn += snprintf(json + jn, json_cap - (size_t)jn, "],\"accessors\":[");
-
-  // accessors mirror bufferViews 1:1
-  jn += snprintf(json + jn, json_cap - (size_t)jn,
-      "{\"bufferView\":%d,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\","
+  jerr |= glb_appendf(&json, &jn, &json_cap,
+      "],\"accessors\":[{\"bufferView\":%d,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\","
       "\"min\":[%.6f,%.6f,%.6f],\"max\":[%.6f,%.6f,%.6f]}",
       acc_pos, m->n_verts, pmin[0], pmin[1], pmin[2], pmax[0], pmax[1], pmax[2]);
-  if (acc_nrm >= 0) {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
-        ",{\"bufferView\":%d,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\"}", acc_nrm, m->n_verts);
-  }
-  if (acc_uv >= 0) {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
-        ",{\"bufferView\":%d,\"componentType\":5126,\"count\":%u,\"type\":\"VEC2\"}", acc_uv, m->n_verts);
-  }
-  if (acc_col >= 0) {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
-        ",{\"bufferView\":%d,\"componentType\":5126,\"count\":%u,\"type\":\"VEC3\"}", acc_col, m->n_verts);
-  }
-  if (multi_mat) {
-    for (int i = 0; i < n_active_mats; i++) {
-      int k = active_mat_ids[i];
-      jn += snprintf(json + jn, json_cap - (size_t)jn,
-          ",{\"bufferView\":%d,\"componentType\":5125,\"count\":%u,\"type\":\"SCALAR\"}",
-          acc_ind_base + i, mat_tri_cnt[k] * 3u);
+  for (int i = 1; i < 4 && !jerr; i++) {
+    if (*attrs[i].acc >= 0) {
+      jerr |= glb_appendf(&json, &jn, &json_cap,
+          ",{\"bufferView\":%d,\"componentType\":5126,\"count\":%u,\"type\":\"%s\"}",
+          *attrs[i].acc, m->n_verts, attrs[i].type);
     }
-  } else {
-    jn += snprintf(json + jn, json_cap - (size_t)jn,
+  }
+  for (int i = 0; i < n_prims && !jerr; i++) {
+    uint32_t cnt = multi_mat ? (mat_tri_cnt[active_mat_ids[i]] * 3u) : (m->n_tris * 3u);
+    jerr |= glb_appendf(&json, &jn, &json_cap,
         ",{\"bufferView\":%d,\"componentType\":5125,\"count\":%u,\"type\":\"SCALAR\"}",
-        acc_ind_base, m->n_tris * 3u);
+        acc_ind_base + i, cnt);
   }
-
-  jn += snprintf(json + jn, json_cap - (size_t)jn, "],\"meshes\":[{\"primitives\":[");
-  int n_prims = multi_mat ? n_active_mats : 1;
-  for (int i = 0; i < n_prims; i++) {
-    jn += snprintf(json + jn, json_cap - (size_t)jn, "%s{\"attributes\":{\"POSITION\":0", i ? "," : "");
-    if (acc_nrm >= 0) jn += snprintf(json + jn, json_cap - (size_t)jn, ",\"NORMAL\":%d", acc_nrm);
-    if (acc_uv  >= 0) jn += snprintf(json + jn, json_cap - (size_t)jn, ",\"TEXCOORD_0\":%d", acc_uv);
-    if (acc_col >= 0) jn += snprintf(json + jn, json_cap - (size_t)jn, ",\"COLOR_0\":%d", acc_col);
-    jn += snprintf(json + jn, json_cap - (size_t)jn, "},\"indices\":%d,\"material\":%d}", acc_ind_base + i, i);
+  jerr |= glb_appendf(&json, &jn, &json_cap, "],\"meshes\":[{\"primitives\":[");
+  for (int i = 0; i < n_prims && !jerr; i++) {
+    jerr |= glb_appendf(&json, &jn, &json_cap, "%s{\"attributes\":{\"POSITION\":0", i ? "," : "");
+    if (acc_nrm >= 0) jerr |= glb_appendf(&json, &jn, &json_cap, ",\"NORMAL\":%d", acc_nrm);
+    if (acc_uv  >= 0) jerr |= glb_appendf(&json, &jn, &json_cap, ",\"TEXCOORD_0\":%d", acc_uv);
+    if (acc_col >= 0) jerr |= glb_appendf(&json, &jn, &json_cap, ",\"COLOR_0\":%d", acc_col);
+    jerr |= glb_appendf(&json, &jn, &json_cap, "},\"indices\":%d,\"material\":%d}", acc_ind_base + i, i);
   }
-  jn += snprintf(json + jn, json_cap - (size_t)jn, "]}]}");
+  jerr |= glb_appendf(&json, &jn, &json_cap, "]}]}");
 
+  if (jerr || jn > (size_t)(UINT32_MAX - 32u)) { free(json); free(sorted_idx); return -1; }
   const uint32_t json_pad = ((uint32_t)jn + 3u) & ~3u;
+  if ((uint64_t)json_pad + (uint64_t)bin_pad > (uint64_t)(UINT32_MAX - 28u)) {
+    free(json); free(sorted_idx); return -1;
+  }
   const uint32_t total_len = 12u + 8u + json_pad + 8u + bin_pad;
 
   FILE *f = fopen(path, "wb");
@@ -244,7 +288,7 @@ int ec_export_glb(const char *path, const ec_mesh_t *m) {
   uint32_t bchk[2] = { bin_pad,  0x004E4942u };     // "BIN\0"
   fwrite(hdr, 4, 3, f);
   fwrite(jchk, 4, 2, f);
-  fwrite(json, 1, (size_t)jn, f);
+  fwrite(json, 1, jn, f);
   for (uint32_t p = (uint32_t)jn; p < json_pad; p++) fputc(' ', f);
   fwrite(bchk, 4, 2, f);
   fwrite(m->positions, 1, pos_bytes, f);
@@ -264,7 +308,8 @@ int ec_export_glb(const char *path, const ec_mesh_t *m) {
 // 2. Native 3D Gaussian Splat (.ply) Exporter
 // ===========================================================================
 int ec_export_splat_ply(const char *path, const ec_splat3d_t *s) {
-  if (!path || !s || s->n_splats == 0) return -1;
+  if (!path || !path[0] || !s || s->n_splats == 0 ||
+      !s->pos || !s->sh_dc || !s->opacity || !s->scale || !s->rot) return -1;
   FILE *f = fopen(path, "wb");
   if (!f) return -1;
   fprintf(f,
@@ -277,12 +322,13 @@ int ec_export_splat_ply(const char *path, const ec_splat3d_t *s) {
       "property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n"
       "end_header\n", s->n_splats);
   for (uint32_t i = 0; i < s->n_splats; i++) {
+    size_t i3 = (size_t)i * 3u, i4 = (size_t)i * 4u;
     float rec[14] = {
-      s->pos[3 * i + 0], s->pos[3 * i + 1], s->pos[3 * i + 2],
-      s->sh_dc[3 * i + 0], s->sh_dc[3 * i + 1], s->sh_dc[3 * i + 2],
+      s->pos[i3 + 0], s->pos[i3 + 1], s->pos[i3 + 2],
+      s->sh_dc[i3 + 0], s->sh_dc[i3 + 1], s->sh_dc[i3 + 2],
       s->opacity[i],
-      s->scale[3 * i + 0], s->scale[3 * i + 1], s->scale[3 * i + 2],
-      s->rot[4 * i + 0], s->rot[4 * i + 1], s->rot[4 * i + 2], s->rot[4 * i + 3],
+      s->scale[i3 + 0], s->scale[i3 + 1], s->scale[i3 + 2],
+      s->rot[i4 + 0], s->rot[i4 + 1], s->rot[i4 + 2], s->rot[i4 + 3],
     };
     fwrite(rec, sizeof(float), 14, f);
   }
@@ -295,7 +341,10 @@ int ec_export_splat_ply(const char *path, const ec_splat3d_t *s) {
 // 3. Native 16-bit PCM Stereo/Mono WAV Exporter
 // ===========================================================================
 int ec_export_wav(const char *path, const ec_audio_t *a) {
-  if (!path || !a || !a->pcm || a->n_frames == 0 || (a->channels != 1 && a->channels != 2)) return -1;
+  if (!path || !path[0] || !a || !a->pcm || a->n_frames == 0 ||
+      (a->channels != 1 && a->channels != 2) ||
+      a->sample_rate == 0 || a->sample_rate > 768000u) return -1;
+  if (a->n_frames > (UINT32_MAX - 36u) / (2u * (uint32_t)a->channels)) return -1;
   FILE *f = fopen(path, "wb");
   if (!f) return -1;
   const uint32_t n_samples = a->n_frames * (uint32_t)a->channels;
@@ -564,6 +613,7 @@ static uint32_t rd_le32(const uint8_t *p) {
 }
 
 static int load_audio_via_ffmpeg(const char *path, int target_sr, float **out_pcm_lr, int *out_samples) {
+  if (!media_is_safe_path(path) || target_sr < 8000 || target_sr > 192000) return -1;
   int pipefd[2];
   if (pipe(pipefd) != 0) return -1;
   pid_t pid = fork();
@@ -582,47 +632,42 @@ static int load_audio_via_ffmpeg(const char *path, int target_sr, float **out_pc
   }
   close(pipefd[1]);
   size_t cap = (size_t)target_sr * 2u * sizeof(float) * 8u;
-  uint8_t *buf = (uint8_t *)malloc(cap);
+  float *buf = (float *)malloc(cap);
   size_t got = 0;
   if (buf) {
     for (;;) {
-      if (got + 65536 > cap) {
+      if (got + 65536u > cap) {
         if (cap >= 128u * 1024u * 1024u) break;
-        cap *= 2;
-        uint8_t *nb = (uint8_t *)realloc(buf, cap);
+        cap *= 2u;
+        float *nb = (float *)realloc(buf, cap);
         if (!nb) { free(buf); buf = NULL; break; }
         buf = nb;
       }
-      ssize_t r = read(pipefd[0], buf + got, cap - got);
+      ssize_t r = read_no_eintr(pipefd[0], (char *)buf + got, cap - got);
       if (r <= 0) break;
       got += (size_t)r;
     }
   }
   close(pipefd[0]);
   int st = 0;
-  waitpid(pid, &st, 0);
+  waitpid_no_eintr(pid, &st);
   size_t n_frames = got / (2u * sizeof(float));
-  if (!buf || n_frames == 0) { free(buf); return -1; }
-  *out_pcm_lr = (float *)buf;
+  if (!buf || n_frames == 0 || n_frames > (size_t)INT_MAX) { free(buf); return -1; }
+  *out_pcm_lr = buf;
   *out_samples = (int)n_frames;
   return 0;
 }
 
 int ec_load_wav_stereo_f32(const char *path, int target_sr, float **out_pcm_lr, int *out_samples) {
-  if (!path || !out_pcm_lr || !out_samples) return -1;
+  if (!path || !path[0] || !out_pcm_lr || !out_samples) return -1;
   *out_pcm_lr = NULL;
   *out_samples = 0;
-  if (target_sr <= 0) target_sr = 48000;
+  if (target_sr == 0) target_sr = 48000;
+  if (target_sr < 8000 || target_sr > 192000) return -1;
 
-  FILE *f = fopen(path, "rb");
-  if (!f) return -1;
-  fseek(f, 0, SEEK_END);
-  long sz = ftell(f);
-  fseek(f, 0, SEEK_SET);
-  if (sz < 44 || sz > 256L * 1024L * 1024L) { fclose(f); return load_audio_via_ffmpeg(path, target_sr, out_pcm_lr, out_samples); }
-  uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-  if (!buf || fread(buf, 1, (size_t)sz, f) != (size_t)sz) { free(buf); fclose(f); return -1; }
-  fclose(f);
+  size_t sz = 0; int bad_sz = 0;
+  uint8_t *buf = media_read_file(path, 44u, 256u * 1024u * 1024u, &sz, &bad_sz);
+  if (!buf) return bad_sz ? load_audio_via_ffmpeg(path, target_sr, out_pcm_lr, out_samples) : -1;
 
   if (memcmp(buf, "RIFF", 4) != 0 || memcmp(buf + 8, "WAVE", 4) != 0) {
     free(buf);
@@ -634,10 +679,10 @@ int ec_load_wav_stereo_f32(const char *path, int target_sr, float **out_pcm_lr, 
   const uint8_t *data_ptr = NULL;
   uint32_t data_len = 0;
   size_t off = 12;
-  while (off + 8 <= (size_t)sz) {
+  while (off + 8u <= (size_t)sz) {
     uint32_t clen = rd_le32(buf + off + 4);
-    if (off + 8 + (size_t)clen > (size_t)sz) break;
-    if (memcmp(buf + off, "fmt ", 4) == 0 && clen >= 16) {
+    if ((size_t)clen > (size_t)sz - off - 8u) break;
+    if (memcmp(buf + off, "fmt ", 4) == 0 && clen >= 16u) {
       audio_fmt = rd_le16(buf + off + 8);
       ch        = rd_le16(buf + off + 10);
       sr        = rd_le32(buf + off + 12);
@@ -646,7 +691,9 @@ int ec_load_wav_stereo_f32(const char *path, int target_sr, float **out_pcm_lr, 
       data_ptr = buf + off + 8;
       data_len = clen;
     }
-    off += 8 + (size_t)clen + (clen & 1u);
+    size_t step = 8u + (size_t)clen + (size_t)(clen & 1u);
+    if (step > (size_t)sz - off) break;
+    off += step;
   }
   if (!data_ptr || !data_len || ch < 1 || ch > 2 || sr < 8000 || sr > 192000 ||
       !((audio_fmt == 1 && (bits == 16 || bits == 24)) || (audio_fmt == 3 && bits == 32))) {
@@ -656,7 +703,7 @@ int ec_load_wav_stereo_f32(const char *path, int target_sr, float **out_pcm_lr, 
 
   uint32_t bps = bits / 8u;
   uint32_t n_in = data_len / (ch * bps);
-  if (n_in == 0) { free(buf); return -1; }
+  if (n_in == 0 || n_in > 64000000u) { free(buf); return -1; }
   float *src_lr = (float *)malloc((size_t)n_in * 2u * sizeof(float));
   if (!src_lr) { free(buf); return -1; }
   for (uint32_t i = 0; i < n_in; i++) {
@@ -676,8 +723,8 @@ int ec_load_wav_stereo_f32(const char *path, int target_sr, float **out_pcm_lr, 
       }
     }
     if (ch == 1) lr[1] = lr[0];
-    src_lr[2 * i + 0] = lr[0];
-    src_lr[2 * i + 1] = lr[1];
+    src_lr[(size_t)i * 2u + 0] = lr[0];
+    src_lr[(size_t)i * 2u + 1] = lr[1];
   }
   free(buf);
 
@@ -687,23 +734,25 @@ int ec_load_wav_stereo_f32(const char *path, int target_sr, float **out_pcm_lr, 
     return 0;
   }
 
-  int n_out = (int)llround((double)n_in * (double)target_sr / (double)sr);
-  if (n_out < 1) n_out = 1;
-  float *dst_lr = (float *)malloc((size_t)n_out * 2u * sizeof(float));
+  long long n_out_ll = llround((double)n_in * (double)target_sr / (double)sr);
+  if (n_out_ll < 1) n_out_ll = 1;
+  if (n_out_ll > 64000000LL) { free(src_lr); return -1; }
+  size_t n_out = (size_t)n_out_ll;
+  float *dst_lr = (float *)malloc(n_out * 2u * sizeof(float));
   if (!dst_lr) { free(src_lr); return -1; }
   double step = (double)sr / (double)target_sr;
-  for (int i = 0; i < n_out; i++) {
+  for (size_t i = 0; i < n_out; i++) {
     double pos = (double)i * step;
-    int i0 = (int)pos;
-    if (i0 >= (int)n_in - 1) i0 = (int)n_in - 1;
-    int i1 = (i0 + 1 < (int)n_in) ? (i0 + 1) : i0;
+    size_t i0 = (pos >= 0.0) ? (size_t)pos : 0u;
+    if (i0 >= (size_t)n_in - 1u) i0 = (size_t)n_in - 1u;
+    size_t i1 = (i0 + 1u < (size_t)n_in) ? (i0 + 1u) : i0;
     float frac = (float)(pos - (double)i0);
-    dst_lr[2 * i + 0] = src_lr[2 * i0 + 0] * (1.0f - frac) + src_lr[2 * i1 + 0] * frac;
-    dst_lr[2 * i + 1] = src_lr[2 * i0 + 1] * (1.0f - frac) + src_lr[2 * i1 + 1] * frac;
+    dst_lr[i * 2u + 0] = src_lr[i0 * 2u + 0] * (1.0f - frac) + src_lr[i1 * 2u + 0] * frac;
+    dst_lr[i * 2u + 1] = src_lr[i0 * 2u + 1] * (1.0f - frac) + src_lr[i1 * 2u + 1] * frac;
   }
   free(src_lr);
   *out_pcm_lr = dst_lr;
-  *out_samples = n_out;
+  *out_samples = (int)n_out;
   return 0;
 }
 
@@ -828,7 +877,7 @@ int ec_audio_split_stems(
 // 4. Native Image Exporters: PPM + Zero-Dependency Real PNG (RFC 2083)
 // ===========================================================================
 int ec_export_ppm(const char *path, const uint8_t *rgb, uint32_t w, uint32_t h) {
-  if (!path || !rgb || w == 0 || h == 0) return -1;
+  if (!path || !path[0] || !rgb || w == 0 || h == 0 || w > EC_MEDIA_MAX_DIM || h > EC_MEDIA_MAX_DIM) return -1;
   FILE *f = fopen(path, "wb");
   if (!f) return -1;
   fprintf(f, "P6\n%u %u\n255\n", w, h);
@@ -861,7 +910,7 @@ static int png_write_chunk(FILE *f, const char tag[4], const uint8_t *data, uint
 }
 
 int ec_export_png(const char *path, const uint8_t *rgb, uint32_t w, uint32_t h) {
-  if (!path || !rgb || w == 0 || h == 0) return -1;
+  if (!path || !path[0] || !rgb || w == 0 || h == 0 || w > EC_MEDIA_MAX_DIM || h > EC_MEDIA_MAX_DIM) return -1;
   const size_t row_bytes = (size_t)w * 3u + 1u; // filter byte 0 + RGB
   const size_t raw_len = row_bytes * (size_t)h;
   uint8_t *raw = (uint8_t *)malloc(raw_len);
@@ -927,27 +976,20 @@ static uint32_t rd_be32(const uint8_t *p) {
 int ec_png_inject_comfy_metadata(
     const char *src_png, const char *dst_png, const char *prompt_json, const char *workflow_json) {
   if (!src_png || !dst_png) return -1;
-  FILE *fi = fopen(src_png, "rb");
-  if (!fi) return -1;
-  fseek(fi, 0, SEEK_END);
-  long sz = ftell(fi);
-  if (sz < 24 || sz > 64 * 1024 * 1024) { fclose(fi); return -1; }
-  fseek(fi, 0, SEEK_SET);
-  uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-  if (!buf) { fclose(fi); return -1; }
-  if (fread(buf, 1, (size_t)sz, fi) != (size_t)sz) { free(buf); fclose(fi); return -1; }
-  fclose(fi);
+  size_t sz = 0;
+  uint8_t *buf = media_read_file(src_png, 24u, 64u * 1024u * 1024u, &sz, NULL);
+  if (!buf) return -1;
 
   static const uint8_t sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
   if (memcmp(buf, sig, 8) != 0) { free(buf); return -1; }
 
   // Find IEND chunk offset
   size_t off = 8, iend_off = (size_t)sz;
-  while (off + 12 <= (size_t)sz) {
+  while (off + 12u <= (size_t)sz) {
     uint32_t clen = rd_be32(buf + off);
-    if (off + 12 + (size_t)clen > (size_t)sz) break;
+    if ((size_t)clen > (size_t)sz - off - 12u) break;
     if (memcmp(buf + off + 4, "IEND", 4) == 0) { iend_off = off; break; }
-    off += 12 + (size_t)clen;
+    off += 12u + (size_t)clen;
   }
 
   FILE *fo = fopen(dst_png, "wb");
@@ -956,24 +998,32 @@ int ec_png_inject_comfy_metadata(
 
   if (rc == 0 && prompt_json && prompt_json[0]) {
     size_t plen = strlen(prompt_json);
-    size_t tlen = 7 + plen; // "prompt\0" + json
-    uint8_t *td = (uint8_t *)malloc(tlen);
-    if (td) {
-      memcpy(td, "prompt", 7);
-      memcpy(td + 7, prompt_json, plen);
-      rc = png_write_chunk(fo, "tEXt", td, (uint32_t)tlen);
-      free(td);
+    size_t tlen = 7u + plen; // "prompt\0" + json
+    if (plen > (size_t)(UINT32_MAX - 7u)) { rc = -1; }
+    else {
+      uint8_t *td = (uint8_t *)malloc(tlen);
+      if (!td) rc = -1;
+      else {
+        memcpy(td, "prompt", 7);
+        memcpy(td + 7, prompt_json, plen);
+        rc = png_write_chunk(fo, "tEXt", td, (uint32_t)tlen);
+        free(td);
+      }
     }
   }
   if (rc == 0 && workflow_json && workflow_json[0]) {
     size_t wlen = strlen(workflow_json);
-    size_t tlen = 9 + wlen; // "workflow\0" + json
-    uint8_t *td = (uint8_t *)malloc(tlen);
-    if (td) {
-      memcpy(td, "workflow", 9);
-      memcpy(td + 9, workflow_json, wlen);
-      rc = png_write_chunk(fo, "tEXt", td, (uint32_t)tlen);
-      free(td);
+    size_t tlen = 9u + wlen; // "workflow\0" + json
+    if (wlen > (size_t)(UINT32_MAX - 9u)) { rc = -1; }
+    else {
+      uint8_t *td = (uint8_t *)malloc(tlen);
+      if (!td) rc = -1;
+      else {
+        memcpy(td, "workflow", 9);
+        memcpy(td + 9, workflow_json, wlen);
+        rc = png_write_chunk(fo, "tEXt", td, (uint32_t)tlen);
+        free(td);
+      }
     }
   }
   if (rc == 0) rc = png_write_chunk(fo, "IEND", NULL, 0u);
@@ -999,6 +1049,7 @@ static int paeth_pred(int a, int b, int c) {
 typedef int (*zlib_uncompress_fn)(uint8_t *dst, unsigned long *dst_len, const uint8_t *src, unsigned long src_len);
 
 static int load_image_via_ffmpeg(const char *path, uint8_t **out_rgb, int *out_w, int *out_h) {
+  if (!media_is_safe_path(path)) return -1;
   int pfd[2];
   if (pipe(pfd) != 0) return -1;
   pid_t pid = fork();
@@ -1015,10 +1066,10 @@ static int load_image_via_ffmpeg(const char *path, uint8_t **out_rgb, int *out_w
   }
   close(pfd[1]);
   char dim_buf[64] = {0};
-  ssize_t dn = read(pfd[0], dim_buf, sizeof(dim_buf) - 1);
+  ssize_t dn = read_no_eintr(pfd[0], dim_buf, sizeof(dim_buf) - 1);
   close(pfd[0]);
   int st = 0;
-  waitpid(pid, &st, 0);
+  waitpid_no_eintr(pid, &st);
   int w = 0, h = 0;
   if (dn <= 0 || sscanf(dim_buf, "%dx%d", &w, &h) != 2 || w <= 0 || h <= 0 || w > 8192 || h > 8192) return -1;
 
@@ -1042,45 +1093,50 @@ static int load_image_via_ffmpeg(const char *path, uint8_t **out_rgb, int *out_w
   close(pfd[1]);
   size_t got = 0;
   while (got < need) {
-    ssize_t r = read(pfd[0], rgb + got, need - got);
+    ssize_t r = read_no_eintr(pfd[0], rgb + got, need - got);
     if (r <= 0) break;
     got += (size_t)r;
   }
   close(pfd[0]);
-  waitpid(pid, &st, 0);
+  waitpid_no_eintr(pid, &st);
   if (got != need) { free(rgb); return -1; }
   *out_rgb = rgb; *out_w = w; *out_h = h;
   return 0;
 }
 
 int ec_load_image_rgb(const char *path, uint8_t **out_rgb, int *out_w, int *out_h) {
-  if (!path || !out_rgb || !out_w || !out_h) return -1;
+  if (!path || !path[0] || !out_rgb || !out_w || !out_h) return -1;
   *out_rgb = NULL; *out_w = 0; *out_h = 0;
 
-  FILE *fi = fopen(path, "rb");
-  if (!fi) return -1;
-  fseek(fi, 0, SEEK_END);
-  long sz = ftell(fi);
-  if (sz < 16 || sz > 64L * 1024L * 1024L) { fclose(fi); return -1; }
-  fseek(fi, 0, SEEK_SET);
-  uint8_t *buf = (uint8_t *)malloc((size_t)sz);
-  if (!buf || fread(buf, 1, (size_t)sz, fi) != (size_t)sz) { free(buf); fclose(fi); return -1; }
-  fclose(fi);
+  size_t sz = 0;
+  uint8_t *buf = media_read_file(path, 16u, 64u * 1024u * 1024u, &sz, NULL);
+  if (!buf) return -1;
 
-  if (buf[0] == 'P' && buf[1] == '6' && (buf[2] == '\n' || buf[2] == ' ')) {
-    const char *p = (const char *)buf + 2, *end = (const char *)buf + sz;
-    int vals[3] = {0}, vi = 0;
+  if (buf[0] == 'P' && buf[1] == '6' && (buf[2] == '\n' || buf[2] == ' ' || buf[2] == '\t' || buf[2] == '\r')) {
+    const uint8_t *p = buf + 2, *end = buf + sz;
+    uint32_t vals[3] = {0, 0, 0};
+    int vi = 0, bad = 0;
     while (p < end && vi < 3) {
       while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
       if (p < end && *p == '#') { while (p < end && *p != '\n') p++; continue; }
-      vals[vi++] = (int)strtol(p, (char **)&p, 10);
+      if (p >= end || *p < '0' || *p > '9') { bad = 1; break; }
+      uint32_t v = 0;
+      while (p < end && *p >= '0' && *p <= '9') {
+        uint32_t d = (uint32_t)(*p++ - '0');
+        if (v > (EC_MEDIA_MAX_DIM - d) / 10u) { bad = 1; break; }
+        v = v * 10u + d;
+      }
+      if (bad) break;
+      vals[vi++] = v;
     }
-    if (vi == 3 && vals[0] > 0 && vals[1] > 0 && vals[2] == 255 && p < end) {
+    if (!bad && vi == 3 && vals[0] > 0 && vals[1] > 0 &&
+        vals[0] <= EC_MEDIA_MAX_DIM && vals[1] <= EC_MEDIA_MAX_DIM && vals[2] == 255u &&
+        p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) {
       p++;
       size_t need = (size_t)vals[0] * (size_t)vals[1] * 3u;
       if ((size_t)(end - p) >= need) {
         uint8_t *rgb = (uint8_t *)malloc(need);
-        if (rgb) { memcpy(rgb, p, need); free(buf); *out_rgb = rgb; *out_w = vals[0]; *out_h = vals[1]; return 0; }
+        if (rgb) { memcpy(rgb, p, need); free(buf); *out_rgb = rgb; *out_w = (int)vals[0]; *out_h = (int)vals[1]; return 0; }
       }
     }
     free(buf);
@@ -1092,33 +1148,37 @@ int ec_load_image_rgb(const char *path, uint8_t **out_rgb, int *out_w, int *out_
 
   uint32_t w = 0, h = 0;
   uint8_t bit_depth = 0, color_type = 0, interlace = 0;
-  uint8_t plte[256 * 3]; int has_plte = 0;
+  uint8_t plte[256 * 3];
+  memset(plte, 0, sizeof plte);
+  uint32_t plte_entries = 0;
   uint8_t *idat = NULL; size_t idat_len = 0, idat_cap = 0;
 
   size_t off = 8;
-  while (off + 12 <= (size_t)sz) {
+  while (off + 12u <= (size_t)sz) {
     uint32_t clen = rd_be32(buf + off);
-    if (off + 12 + (size_t)clen > (size_t)sz) break;
+    if ((size_t)clen > (size_t)sz - off - 12u) break;
     const uint8_t *tag = buf + off + 4, *cd = buf + off + 8;
-    if (memcmp(tag, "IHDR", 4) == 0 && clen >= 13) {
+    if (memcmp(tag, "IHDR", 4) == 0 && clen >= 13u) {
       w = rd_be32(cd); h = rd_be32(cd + 4); bit_depth = cd[8]; color_type = cd[9]; interlace = cd[12];
-    } else if (memcmp(tag, "PLTE", 4) == 0 && clen >= 3 && clen <= sizeof(plte)) {
-      memcpy(plte, cd, clen); has_plte = 1;
+    } else if (memcmp(tag, "PLTE", 4) == 0 && clen >= 3u && clen <= sizeof(plte) && (clen % 3u) == 0u) {
+      memcpy(plte, cd, clen);
+      plte_entries = clen / 3u;
     } else if (memcmp(tag, "IDAT", 4) == 0) {
-      if (idat_len + clen > idat_cap) {
-        idat_cap = (idat_len + clen) * 2 + 1024;
-        uint8_t *ni = (uint8_t *)realloc(idat, idat_cap);
+      if ((size_t)clen > (128u * 1024u * 1024u) - idat_len) { free(idat); free(buf); return -1; }
+      if (idat_len + (size_t)clen > idat_cap) {
+        size_t ncap = (idat_len + (size_t)clen) * 2u + 1024u;
+        uint8_t *ni = (uint8_t *)realloc(idat, ncap);
         if (!ni) { free(idat); free(buf); return -1; }
-        idat = ni;
+        idat = ni; idat_cap = ncap;
       }
-      memcpy(idat + idat_len, cd, clen); idat_len += clen;
+      memcpy(idat + idat_len, cd, clen); idat_len += (size_t)clen;
     } else if (memcmp(tag, "IEND", 4) == 0) break;
-    off += 12 + (size_t)clen;
+    off += 12u + (size_t)clen;
   }
   free(buf);
 
   int bpp = (color_type == 2) ? 3 : (color_type == 6) ? 4 : (color_type == 0 || color_type == 3) ? 1 : (color_type == 4) ? 2 : 0;
-  if (w == 0 || h == 0 || w > 8192 || h > 8192 || bit_depth != 8 || bpp == 0 || interlace != 0 || !idat || idat_len < 7 || (color_type == 3 && !has_plte)) {
+  if (w == 0 || h == 0 || w > 8192u || h > 8192u || bit_depth != 8 || bpp == 0 || interlace != 0 || !idat || idat_len < 7u || (color_type == 3 && plte_entries == 0u)) {
     free(idat);
     return load_image_via_ffmpeg(path, out_rgb, out_w, out_h);
   }
@@ -1130,12 +1190,13 @@ int ec_load_image_rgb(const char *path, uint8_t **out_rgb, int *out_w, int *out_
   int inflated_ok = 0;
   {
     size_t ip = 2, op = 0; int stored_ok = 1;
-    while (ip + 5 <= idat_len && op < expected) {
+    while (ip + 5u <= idat_len && op < expected) {
       uint8_t hdr_b = idat[ip++];
       if ((hdr_b & 6u) != 0) { stored_ok = 0; break; }
       uint16_t blen = (uint16_t)idat[ip] | ((uint16_t)idat[ip + 1] << 8);
-      ip += 4;
-      if (ip + blen > idat_len || op + blen > expected) { stored_ok = 0; break; }
+      uint16_t nlen = (uint16_t)idat[ip + 2] | ((uint16_t)idat[ip + 3] << 8);
+      ip += 4u;
+      if (blen != (uint16_t)(~nlen) || blen > idat_len - ip || blen > expected - op) { stored_ok = 0; break; }
       memcpy(raw + op, idat + ip, blen); ip += blen; op += blen;
       if (hdr_b & 1u) break;
     }
@@ -1170,6 +1231,7 @@ int ec_load_image_rgb(const char *path, uint8_t **out_rgb, int *out_w, int *out_
   if (!recon || !rgb) { free(raw); free(recon); free(rgb); return -1; }
   for (uint32_t y = 0; y < h; y++) {
     uint8_t filt = raw[(size_t)y * row_bytes];
+    if (filt > 4u) { free(raw); free(recon); free(rgb); return -1; }
     const uint8_t *src = raw + (size_t)y * row_bytes + 1u;
     uint8_t *cur = recon + (size_t)y * stride;
     const uint8_t *prev = (y > 0) ? (recon + (size_t)(y - 1) * stride) : NULL;
@@ -1189,11 +1251,16 @@ int ec_load_image_rgb(const char *path, uint8_t **out_rgb, int *out_w, int *out_
     const uint8_t *row = recon + (size_t)y * stride;
     uint8_t *dst = rgb + (size_t)y * (size_t)w * 3u;
     for (uint32_t x = 0; x < w; x++) {
-      if (color_type == 2) { dst[x*3+0]=row[x*3+0]; dst[x*3+1]=row[x*3+1]; dst[x*3+2]=row[x*3+2]; }
-      else if (color_type == 6) { dst[x*3+0]=row[x*4+0]; dst[x*3+1]=row[x*4+1]; dst[x*3+2]=row[x*4+2]; }
-      else if (color_type == 0) { uint8_t g=row[x]; dst[x*3+0]=g; dst[x*3+1]=g; dst[x*3+2]=g; }
-      else if (color_type == 4) { uint8_t g=row[x*2]; dst[x*3+0]=g; dst[x*3+1]=g; dst[x*3+2]=g; }
-      else if (color_type == 3) { uint8_t pi=row[x]; dst[x*3+0]=plte[pi*3+0]; dst[x*3+1]=plte[pi*3+1]; dst[x*3+2]=plte[pi*3+2]; }
+      size_t x3 = (size_t)x * 3u;
+      if (color_type == 2) { dst[x3+0]=row[x3+0]; dst[x3+1]=row[x3+1]; dst[x3+2]=row[x3+2]; }
+      else if (color_type == 6) { size_t x4 = (size_t)x * 4u; dst[x3+0]=row[x4+0]; dst[x3+1]=row[x4+1]; dst[x3+2]=row[x4+2]; }
+      else if (color_type == 0) { uint8_t g=row[x]; dst[x3+0]=g; dst[x3+1]=g; dst[x3+2]=g; }
+      else if (color_type == 4) { uint8_t g=row[(size_t)x*2u]; dst[x3+0]=g; dst[x3+1]=g; dst[x3+2]=g; }
+      else if (color_type == 3) {
+        uint8_t pi = row[x];
+        if ((uint32_t)pi >= plte_entries) { free(recon); free(rgb); return -1; }
+        dst[x3+0]=plte[(size_t)pi*3u+0]; dst[x3+1]=plte[(size_t)pi*3u+1]; dst[x3+2]=plte[(size_t)pi*3u+2];
+      }
     }
   }
   free(recon);
@@ -1202,7 +1269,9 @@ int ec_load_image_rgb(const char *path, uint8_t **out_rgb, int *out_w, int *out_
 }
 
 uint8_t *ec_rgb_resize_bilinear(const uint8_t *src, int sw, int sh, int dw, int dh) {
-  if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return NULL;
+  if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+      (uint32_t)sw > EC_MEDIA_MAX_DIM || (uint32_t)sh > EC_MEDIA_MAX_DIM ||
+      (uint32_t)dw > EC_MEDIA_MAX_DIM || (uint32_t)dh > EC_MEDIA_MAX_DIM) return NULL;
   uint8_t *dst = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
   if (!dst) return NULL;
   if (sw == dw && sh == dh) { memcpy(dst, src, (size_t)dw * dh * 3u); return dst; }
@@ -1240,7 +1309,9 @@ static inline float lanczos3_w(float x) {
 
 // High-precision 2-pass separable Lanczos-3 RGB resizer (eliminates bilinear blur in HiRes, Img2Img & I2V!)
 uint8_t *ec_rgb_resize_lanczos3(const uint8_t *src, int sw, int sh, int dw, int dh) {
-  if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return NULL;
+  if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0 ||
+      (uint32_t)sw > EC_MEDIA_MAX_DIM || (uint32_t)sh > EC_MEDIA_MAX_DIM ||
+      (uint32_t)dw > EC_MEDIA_MAX_DIM || (uint32_t)dh > EC_MEDIA_MAX_DIM) return NULL;
   uint8_t *dst = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
   if (!dst) return NULL;
   if (sw == dw && sh == dh) { memcpy(dst, src, (size_t)dw * dh * 3u); return dst; }
@@ -1309,14 +1380,9 @@ uint8_t *ec_rgb_resize_lanczos3(const uint8_t *src, int sw, int sh, int dw, int 
 
 // Alpha-preserving RGBA PNG/image loader (for TRELLIS.2 studio transparent PNGs!)
 int ec_load_image_rgba(const char *path, uint8_t **out_rgba, int *out_w, int *out_h, int *out_has_alpha) {
-  if (!path || !out_rgba || !out_w || !out_h) return -1;
+  if (!path || !path[0] || !out_rgba || !out_w || !out_h) return -1;
+  *out_rgba = NULL; *out_w = 0; *out_h = 0;
   if (out_has_alpha) *out_has_alpha = 0;
-  // Probe PNG alpha via ffmpeg or native RGB fallback (ffmpeg cleanly decodes RGBA PNG/WebP/TGA!)
-  int pipefd[2];
-  if (pipe(pipefd) == 0) {
-    // First probe dimensions with ffprobe or fallback to ec_load_image_rgb for non-RGBA
-    close(pipefd[0]); close(pipefd[1]);
-  }
   // Check PNG signature & color_type directly for fast native RGBA PNG decoding
   FILE *fp = fopen(path, "rb");
   if (fp) {
@@ -1324,43 +1390,46 @@ int ec_load_image_rgba(const char *path, uint8_t **out_rgba, int *out_w, int *ou
     size_t nr = fread(sig, 1, 32, fp);
     fclose(fp);
     if (nr >= 26 && sig[0] == 0x89 && sig[1] == 'P' && sig[2] == 'N' && sig[3] == 'G' &&
-        (sig[25] == 6 || sig[25] == 4)) {
+        (sig[25] == 6 || sig[25] == 4) && media_is_safe_path(path)) {
       uint32_t pw = ((uint32_t)sig[16]<<24)|((uint32_t)sig[17]<<16)|((uint32_t)sig[18]<<8)|sig[19];
       uint32_t ph = ((uint32_t)sig[20]<<24)|((uint32_t)sig[21]<<16)|((uint32_t)sig[22]<<8)|sig[23];
       if (pw >= 16 && ph >= 16 && pw <= 8192 && ph <= 8192) {
         int pfd[2];
         if (pipe(pfd) == 0) {
           pid_t pid = fork();
-          if (pid == 0) {
+          if (pid < 0) {
+            close(pfd[0]); close(pfd[1]);
+          } else if (pid == 0) {
             close(pfd[0]);
             dup2(pfd[1], STDOUT_FILENO);
             close(pfd[1]);
-            FILE *dn = fopen("/dev/null", "wb");
-            if (dn) { dup2(fileno(dn), STDERR_FILENO); fclose(dn); }
+            int dn = open("/dev/null", O_WRONLY);
+            if (dn >= 0) { dup2(dn, STDERR_FILENO); close(dn); }
             execlp("ffmpeg", "ffmpeg", "-hide_banner", "-loglevel", "error",
                    "-i", path, "-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1", (char *)NULL);
             _exit(127);
-          }
-          close(pfd[1]);
-          size_t need = (size_t)pw * ph * 4u;
-          uint8_t *rgba = (uint8_t *)malloc(need);
-          size_t got = 0;
-          if (rgba) {
-            while (got < need) {
-              ssize_t n = read(pfd[0], rgba + got, need - got);
-              if (n <= 0) break;
-              got += (size_t)n;
+          } else {
+            close(pfd[1]);
+            size_t need = (size_t)pw * ph * 4u;
+            uint8_t *rgba = (uint8_t *)malloc(need);
+            size_t got = 0;
+            if (rgba) {
+              while (got < need) {
+                ssize_t n = read_no_eintr(pfd[0], rgba + got, need - got);
+                if (n <= 0) break;
+                got += (size_t)n;
+              }
             }
+            close(pfd[0]);
+            int status = 0;
+            waitpid_no_eintr(pid, &status);
+            if (rgba && got == need) {
+              *out_rgba = rgba; *out_w = (int)pw; *out_h = (int)ph;
+              if (out_has_alpha) *out_has_alpha = 1;
+              return 0;
+            }
+            free(rgba);
           }
-          close(pfd[0]);
-          int status = 0;
-          waitpid(pid, &status, 0);
-          if (rgba && got == need) {
-            *out_rgba = rgba; *out_w = (int)pw; *out_h = (int)ph;
-            if (out_has_alpha) *out_has_alpha = 1;
-            return 0;
-          }
-          free(rgba);
         }
       }
     }
@@ -1368,9 +1437,9 @@ int ec_load_image_rgba(const char *path, uint8_t **out_rgba, int *out_w, int *ou
   // Fallback: load RGB and fill alpha=255
   uint8_t *rgb = NULL; int w = 0, h = 0;
   if (ec_load_image_rgb(path, &rgb, &w, &h) != 0) return -1;
-  uint8_t *rgba = (uint8_t *)malloc((size_t)w * h * 4u);
+  uint8_t *rgba = (uint8_t *)malloc((size_t)w * (size_t)h * 4u);
   if (!rgba) { free(rgb); return -1; }
-  for (size_t i = 0; i < (size_t)w * h; i++) {
+  for (size_t i = 0; i < (size_t)w * (size_t)h; i++) {
     rgba[i * 4 + 0] = rgb[i * 3 + 0];
     rgba[i * 4 + 1] = rgb[i * 3 + 1];
     rgba[i * 4 + 2] = rgb[i * 3 + 2];
@@ -1382,16 +1451,18 @@ int ec_load_image_rgba(const char *path, uint8_t **out_rgba, int *out_w, int *ou
 }
 
 int ec_load_mask_gray(const char *path, int target_w, int target_h, float **out_mask) {
-  if (!path || !out_mask || target_w <= 0 || target_h <= 0) return -1;
+  if (!path || !out_mask || target_w <= 0 || target_h <= 0 ||
+      (uint32_t)target_w > EC_MEDIA_MAX_DIM || (uint32_t)target_h > EC_MEDIA_MAX_DIM) return -1;
   uint8_t *rgb = NULL; int sw = 0, sh = 0;
   if (ec_load_image_rgb(path, &rgb, &sw, &sh) != 0) return -1;
   uint8_t *res = ec_rgb_resize_bilinear(rgb, sw, sh, target_w, target_h);
   free(rgb);
   if (!res) return -1;
-  float *m = (float *)malloc((size_t)target_w * (size_t)target_h * sizeof(float));
+  size_t npix = (size_t)target_w * (size_t)target_h;
+  float *m = (float *)malloc(npix * sizeof(float));
   if (!m) { free(res); return -1; }
-  for (int i = 0; i < target_w * target_h; i++) {
-    float lum = (0.299f * res[i*3+0] + 0.587f * res[i*3+1] + 0.114f * res[i*3+2]) / 255.0f;
+  for (size_t i = 0; i < npix; i++) {
+    float lum = (0.299f * res[i*3u+0] + 0.587f * res[i*3u+1] + 0.114f * res[i*3u+2]) / 255.0f;
     m[i] = lum < 0.0f ? 0.0f : (lum > 1.0f ? 1.0f : lum);
   }
   free(res);
@@ -1403,11 +1474,15 @@ int ec_rgb_pad_outpaint(
     const uint8_t *src, int sw, int sh,
     int pad_left, int pad_top, int pad_right, int pad_bottom,
     int target_w, int target_h, uint8_t **out_rgb, float **out_mask) {
-  if (!src || sw <= 0 || sh <= 0 || target_w <= 0 || target_h <= 0 || !out_rgb || !out_mask) return -1;
+  if (!src || sw <= 0 || sh <= 0 || target_w <= 0 || target_h <= 0 || !out_rgb || !out_mask ||
+      (uint32_t)sw > EC_MEDIA_MAX_DIM || (uint32_t)sh > EC_MEDIA_MAX_DIM ||
+      (uint32_t)target_w > EC_MEDIA_MAX_DIM || (uint32_t)target_h > EC_MEDIA_MAX_DIM) return -1;
   if (pad_left < 0) pad_left = 0;
   if (pad_top < 0) pad_top = 0;
   if (pad_right < 0) pad_right = 0;
   if (pad_bottom < 0) pad_bottom = 0;
+  if ((uint64_t)sw + (uint64_t)pad_left + (uint64_t)pad_right > EC_MEDIA_MAX_DIM ||
+      (uint64_t)sh + (uint64_t)pad_top  + (uint64_t)pad_bottom > EC_MEDIA_MAX_DIM) return -1;
   int cw = sw + pad_left + pad_right, ch = sh + pad_top + pad_bottom;
   uint8_t *canvas = (uint8_t *)malloc((size_t)cw * (size_t)ch * 3u);
   float *cmask = (float *)malloc((size_t)cw * (size_t)ch * sizeof(float));
@@ -1498,11 +1573,12 @@ int ec_png_postprocess_grade(
       for (uint32_t x = 0; x < w; x++) {
         uint32_t ym = y > 0 ? y - 1 : 0, yp = y + 1 < h ? y + 1 : h - 1;
         uint32_t xm = x > 0 ? x - 1 : 0, xp = x + 1 < w ? x + 1 : w - 1;
-        for (int c = 0; c < 3; c++) {
-          float ctr = rgb[(y * w + x) * 3u + c];
-          float avg = 0.25f * (rgb[(ym * w + x) * 3u + c] + rgb[(yp * w + x) * 3u + c] +
-                               rgb[(y * w + xm) * 3u + c] + rgb[(y * w + xp) * 3u + c]);
-          out[(y * w + x) * 3u + c] = clamp_u8(ctr + sharpen * (ctr - avg));
+        for (size_t c = 0; c < 3u; c++) {
+          size_t idx = ((size_t)y * w + x) * 3u + c;
+          float ctr = rgb[idx];
+          float avg = 0.25f * (rgb[((size_t)ym * w + x) * 3u + c] + rgb[((size_t)yp * w + x) * 3u + c] +
+                               rgb[((size_t)y * w + xm) * 3u + c] + rgb[((size_t)y * w + xp) * 3u + c]);
+          out[idx] = clamp_u8(ctr + sharpen * (ctr - avg));
         }
       }
     }
@@ -1563,8 +1639,9 @@ int ec_png_postprocess_grade(
 int ec_ovoxel_build_mesh(
     const int32_t *coords_h, const float *feats_h, int n_active, int channels, int grid_res,
     ec_mesh_t *out) {
+  if (!out) return -1;
   memset(out, 0, sizeof *out);
-  if (!coords_h || n_active <= 0 || grid_res <= 0) return -1;
+  if (!coords_h || n_active <= 0 || n_active > 16000000 || grid_res <= 0 || grid_res > 4096) return -1;
 
   // Build quick host occupancy grid (capped at grid_res <= 64 for fast O(1) face culling)
   const int G = grid_res;
@@ -1660,8 +1737,9 @@ void ec_mesh_free(ec_mesh_t *m) {
 int ec_ovoxel_build_splats(
     const int32_t *coords_h, const float *feats_h, int n_active, int channels, int grid_res,
     ec_splat3d_t *s) {
+  if (!s) return -1;
   memset(s, 0, sizeof *s);
-  if (!coords_h || n_active <= 0 || grid_res <= 0) return -1;
+  if (!coords_h || n_active <= 0 || n_active > 16000000 || grid_res <= 0 || grid_res > 4096) return -1;
   s->n_splats = (uint32_t)n_active;
   s->pos     = (float *)malloc((size_t)n_active * 3u * sizeof(float));
   s->scale   = (float *)malloc((size_t)n_active * 3u * sizeof(float));
@@ -1699,10 +1777,11 @@ void ec_splat_free(ec_splat3d_t *s) {
 // 5. Lock-Free Triple-Buffered POSIX SHM Zero-Copy Realtime Video Ring
 // ===========================================================================
 int ec_shm_ring_create(ec_shm_ring_t *r, const char *name, uint32_t w, uint32_t h) {
+  if (!r || !name || !name[0] || w == 0 || h == 0 || w > EC_MEDIA_MAX_DIM || h > EC_MEDIA_MAX_DIM) return -1;
   memset(r, 0, sizeof *r);
   r->fd = -1;
   snprintf(r->shm_name, sizeof r->shm_name, "%s", name);
-  const uint64_t fbytes = (uint64_t)w * h * 4ULL;
+  const uint64_t fbytes = (uint64_t)w * (uint64_t)h * 4ULL;
   const size_t hdr_aligned = (sizeof(ec_shm_ring_hdr_t) + 63u) & ~(size_t)63u;
   r->map_bytes = hdr_aligned + (size_t)fbytes * EC_RING_SLOTS;
 #ifdef _WIN32
@@ -1733,6 +1812,7 @@ int ec_shm_ring_create(ec_shm_ring_t *r, const char *name, uint32_t w, uint32_t 
 }
 
 int ec_shm_ring_open(ec_shm_ring_t *r, const char *name) {
+  if (!r || !name || !name[0]) return -1;
   memset(r, 0, sizeof *r);
   r->fd = -1;
   snprintf(r->shm_name, sizeof r->shm_name, "%s", name);
@@ -1742,17 +1822,20 @@ int ec_shm_ring_open(ec_shm_ring_t *r, const char *name) {
   r->fd = shm_open(r->shm_name, O_RDWR, 0600);
   if (r->fd < 0) return -1;
   struct stat sb;
-  if (fstat(r->fd, &sb) != 0 || sb.st_size < (off_t)sizeof(ec_shm_ring_hdr_t)) {
+  const size_t hdr_aligned = (sizeof(ec_shm_ring_hdr_t) + 63u) & ~(size_t)63u;
+  if (fstat(r->fd, &sb) != 0 || sb.st_size < (off_t)hdr_aligned) {
     close(r->fd); r->fd = -1; return -1;
   }
   r->map_bytes = (size_t)sb.st_size;
   void *p = mmap(NULL, r->map_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, r->fd, 0);
   if (p == MAP_FAILED) { close(r->fd); r->fd = -1; return -1; }
   r->hdr = (ec_shm_ring_hdr_t *)p;
-  if (r->hdr->magic != EC_RING_MAGIC) {
-    munmap(p, r->map_bytes); close(r->fd); r->fd = -1; return -1;
+  uint64_t fb = r->hdr->frame_bytes;
+  if (r->hdr->magic != EC_RING_MAGIC || fb == 0 ||
+      fb > (uint64_t)EC_MEDIA_MAX_DIM * (uint64_t)EC_MEDIA_MAX_DIM * 4ULL ||
+      fb > (uint64_t)(r->map_bytes - hdr_aligned) / (uint64_t)EC_RING_SLOTS) {
+    munmap(p, r->map_bytes); close(r->fd); r->hdr = NULL; r->fd = -1; return -1;
   }
-  const size_t hdr_aligned = (sizeof(ec_shm_ring_hdr_t) + 63u) & ~(size_t)63u;
   r->slots_base = (uint8_t *)p + hdr_aligned;
   r->is_owner = 0;
   return 0;

@@ -32,14 +32,6 @@
 #define wn_splitmix64 ec_sm64
 #define wn_randn ec_randn
 
-// Exact OCP FP8 E4M3FN -> F32 LUT (bias=7, no inf, 0x7F/0xFF=NaN -> 0.0)
-static float g_fp8_lut[256];
-static int   g_fp8_lut_ready = 0;
-static void wn_init_fp8_lut(void) {
-  if (g_fp8_lut_ready) return;
-  ec_av_build_fp8_lut(g_fp8_lut);
-  g_fp8_lut_ready = 1;
-}
 // ===========================================================================
 // 1. Unified High-Throughput BF16 TensorCore GEMM (via shared ec_ops.cu)
 // ===========================================================================
@@ -50,17 +42,7 @@ static void wn_gemm(
 }
 
 // ===========================================================================
-// 2. Wan-Specific FP8 Dequant Kernel (common norm/elementwise via ec_ops/ec_av_turbo)
-// ===========================================================================
-__global__ void k_wn_fp8_to_bf16_scaled(
-    const uint8_t *__restrict__ src, const float *__restrict__ lut,
-    float scale, uint16_t *__restrict__ dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = wn_f32_to_bf16(lut[src[i]] * scale);
-}
-
-// ===========================================================================
-// 3. UMT5-XXL Attention Kernel (H=64, D=64, NO 1/sqrt(D) scaling, Per-Block Relative Bias!)
+// 2. UMT5-XXL Attention Kernel (H=64, D=64, NO 1/sqrt(D) scaling, Per-Block Relative Bias!)
 // ===========================================================================
 __device__ __forceinline__ int t5_rel_bucket(int rel_pos) {
   // bidirectional=True, num_buckets=32, max_dist=128 (wan22_t5.py lines 245-264)
@@ -520,10 +502,9 @@ static uint16_t *wn_upload_bf16(const ec_safetensors_t *st, const char *name, cu
   return d;
 }
 
-// Upload FP8_E4M3 linear weight + scalar F32 scale_weight -> BF16 on GPU
+// Upload FP8_E4M3 linear weight + scalar F32 scale_weight -> BF16 on GPU via shared ec_av_turbo
 static uint16_t *wn_upload_fp8_bf16(
-    const ec_safetensors_t *st, const char *w_name, const char *s_name,
-    const float *lut_d, cudaStream_t stream) {
+    const ec_safetensors_t *st, const char *w_name, const char *s_name, cudaStream_t stream) {
   const ec_st_entry_t *ew = ec_st_find(st, w_name);
   const ec_st_entry_t *es = ec_st_find(st, s_name);
   if (!ew || !es) { fprintf(stderr, "[wan22] missing fp8 pair: %s\n", w_name); return NULL; }
@@ -534,89 +515,50 @@ static uint16_t *wn_upload_fp8_bf16(
   if (cudaMalloc(&raw_d, n) != cudaSuccess) return NULL;
   if (cudaMalloc(&out_d, n * 2) != cudaSuccess) { cudaFree(raw_d); return NULL; }
   cudaMemcpyAsync(raw_d, ec_st_ptr(st, ew), n, cudaMemcpyHostToDevice, stream);
-  EC_LAUNCH_1D(k_wn_fp8_to_bf16_scaled, (n + 255) / 256, 256, stream, raw_d, lut_d, scale, out_d, (long)n);
+  ec_av_fp8_to_bf16_scaled(raw_d, scale, out_d, n, stream);
   cudaStreamSynchronize(stream);
   cudaFree(raw_d);
   return out_d;
 }
 
-// Transpose Conv weight [Cout, Cin, K] -> [Cout, K * Cin] BF16 (direct dtype read, zero intermediate F32 malloc!)
-static uint16_t *wn_upload_conv_k_bf16(const ec_safetensors_t *st, const char *name, int Cout, int Cin, int K) {
+// Transpose Conv weight slice [Cout, Cin, src_k][.., k_off..k_off+out_k) -> [Cout, out_k * Cin] BF16
+static uint16_t *wn_upload_conv_slice_bf16(
+    const ec_safetensors_t *st, const char *name, int Cout, int Cin, int src_k, int k_off, int out_k) {
   const ec_st_entry_t *e = ec_st_find(st, name);
   if (!e) return NULL;
-  uint16_t *wt = (uint16_t *)malloc((size_t)Cout * K * Cin * 2);
+  const size_t nbytes = (size_t)Cout * (size_t)out_k * (size_t)Cin * 2u;
+  uint16_t *wt = (uint16_t *)malloc(nbytes);
   if (!wt) return NULL;
   const void *src = ec_st_ptr(st, e);
-  if (e->dtype == EC_DTYPE_BF16) {
-    const uint16_t *sp = (const uint16_t *)src;
-    for (int oc = 0; oc < Cout; oc++)
-      for (int ic = 0; ic < Cin; ic++) {
-        const uint16_t *srow = sp + ((long)oc * Cin + ic) * K;
-        uint16_t *drow = wt + (long)oc * (K * Cin) + ic;
-        for (int k = 0; k < K; k++) drow[(long)k * Cin] = srow[k];
+  for (int oc = 0; oc < Cout; oc++)
+    for (int ic = 0; ic < Cin; ic++) {
+      const long soff = ((long)oc * Cin + ic) * src_k + k_off;
+      uint16_t *drow = wt + (long)oc * (out_k * Cin) + ic;
+      if (e->dtype == EC_DTYPE_BF16) {
+        const uint16_t *srow = (const uint16_t *)src + soff;
+        for (int k = 0; k < out_k; k++) drow[(long)k * Cin] = srow[k];
+      } else if (e->dtype == EC_DTYPE_F32) {
+        const float *srow = (const float *)src + soff;
+        for (int k = 0; k < out_k; k++) drow[(long)k * Cin] = wn_f32_to_bf16_h(srow[k]);
+      } else {
+        const uint16_t *srow = (const uint16_t *)src + soff;
+        for (int k = 0; k < out_k; k++) drow[(long)k * Cin] = wn_f32_to_bf16_h(wn_f16_to_f32_h(srow[k]));
       }
-  } else if (e->dtype == EC_DTYPE_F32) {
-    const float *sp = (const float *)src;
-    for (int oc = 0; oc < Cout; oc++)
-      for (int ic = 0; ic < Cin; ic++) {
-        const float *srow = sp + ((long)oc * Cin + ic) * K;
-        uint16_t *drow = wt + (long)oc * (K * Cin) + ic;
-        for (int k = 0; k < K; k++) drow[(long)k * Cin] = wn_f32_to_bf16_h(srow[k]);
-      }
-  } else {
-    const uint16_t *sp = (const uint16_t *)src;
-    for (int oc = 0; oc < Cout; oc++)
-      for (int ic = 0; ic < Cin; ic++) {
-        const uint16_t *srow = sp + ((long)oc * Cin + ic) * K;
-        uint16_t *drow = wt + (long)oc * (K * Cin) + ic;
-        for (int k = 0; k < K; k++) drow[(long)k * Cin] = wn_f32_to_bf16_h(wn_f16_to_f32_h(srow[k]));
-      }
-  }
+    }
   uint16_t *d = NULL;
-  cudaMalloc(&d, (size_t)Cout * K * Cin * 2);
-  cudaMemcpy(d, wt, (size_t)Cout * K * Cin * 2, cudaMemcpyHostToDevice);
+  if (cudaMalloc(&d, nbytes) != cudaSuccess) { free(wt); return NULL; }
+  cudaMemcpy(d, wt, nbytes, cudaMemcpyHostToDevice);
   free(wt);
   return d;
 }
 
+static uint16_t *wn_upload_conv_k_bf16(const ec_safetensors_t *st, const char *name, int Cout, int Cin, int K) {
+  return wn_upload_conv_slice_bf16(st, name, Cout, Cin, K, 0, K);
+}
+
 // Bit-exact T=1 CausalConv3d kt=2 slice extractor: reads ONLY taps 18..26 from [Cout, Cin, 27] -> [Cout, 9 * Cin] BF16!
-// Skips the 18 identically-zero-multiplied causal padding taps (3x less CPU/H2D work & 3x fewer GEMM FLOPs!)
 static uint16_t *wn_upload_conv3d_kt2_bf16(const ec_safetensors_t *st, const char *name, int Cout, int Cin) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e) return NULL;
-  uint16_t *wt = (uint16_t *)malloc((size_t)Cout * 9u * (size_t)Cin * 2);
-  if (!wt) return NULL;
-  const void *src = ec_st_ptr(st, e);
-  if (e->dtype == EC_DTYPE_BF16) {
-    const uint16_t *sp = (const uint16_t *)src;
-    for (int oc = 0; oc < Cout; oc++)
-      for (int ic = 0; ic < Cin; ic++) {
-        const uint16_t *srow = sp + ((long)oc * Cin + ic) * 27 + 18;
-        uint16_t *drow = wt + (long)oc * (9 * Cin) + ic;
-        for (int k = 0; k < 9; k++) drow[(long)k * Cin] = srow[k];
-      }
-  } else if (e->dtype == EC_DTYPE_F32) {
-    const float *sp = (const float *)src;
-    for (int oc = 0; oc < Cout; oc++)
-      for (int ic = 0; ic < Cin; ic++) {
-        const float *srow = sp + ((long)oc * Cin + ic) * 27 + 18;
-        uint16_t *drow = wt + (long)oc * (9 * Cin) + ic;
-        for (int k = 0; k < 9; k++) drow[(long)k * Cin] = wn_f32_to_bf16_h(srow[k]);
-      }
-  } else {
-    const uint16_t *sp = (const uint16_t *)src;
-    for (int oc = 0; oc < Cout; oc++)
-      for (int ic = 0; ic < Cin; ic++) {
-        const uint16_t *srow = sp + ((long)oc * Cin + ic) * 27 + 18;
-        uint16_t *drow = wt + (long)oc * (9 * Cin) + ic;
-        for (int k = 0; k < 9; k++) drow[(long)k * Cin] = wn_f32_to_bf16_h(wn_f16_to_f32_h(srow[k]));
-      }
-  }
-  uint16_t *d = NULL;
-  cudaMalloc(&d, (size_t)Cout * 9u * (size_t)Cin * 2);
-  cudaMemcpy(d, wt, (size_t)Cout * 9u * (size_t)Cin * 2, cudaMemcpyHostToDevice);
-  free(wt);
-  return d;
+  return wn_upload_conv_slice_bf16(st, name, Cout, Cin, 27, 18, 9);
 }
 
 // ===========================================================================
@@ -837,19 +779,23 @@ static int ensure_dit_loaded(ec_wan22_t *w, const ec_lora_spec_t *loras, int n_l
   char k[192];
   for (int i = 0; i < 30; i++) {
     wn_dit_blk_t *B = &d->blocks[i];
-    snprintf(k, sizeof k, "blocks.%d.modulation", i);             B->mod     = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.q.weight", i);     uint16_t *qw = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && qw) ec_lora_fuse_onto_bf16(qw, 3072, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.k.weight", i);     uint16_t *kw = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && kw) ec_lora_fuse_onto_bf16(kw, 3072, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.v.weight", i);     uint16_t *vw = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && vw) ec_lora_fuse_onto_bf16(vw, 3072, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.q.bias", i);       float *qb = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.k.bias", i);       float *kb = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.v.bias", i);       float *vb = wn_upload_f32(st, k);
+    auto up_f32 = [&](const char *sub) {
+      snprintf(k, sizeof k, "blocks.%d.%s", i, sub);
+      return wn_upload_f32(st, k);
+    };
+    auto up_bf_lora = [&](const char *sub, int od, int id) {
+      snprintf(k, sizeof k, "blocks.%d.%s", i, sub);
+      uint16_t *p = wn_upload_bf16(st, k, w->stream);
+      if (n_loras > 0 && p) ec_lora_fuse_onto_bf16(p, od, id, k, loras, n_loras, &lstats, w->stream);
+      return p;
+    };
+    B->mod = up_f32("modulation");
+    uint16_t *qw = up_bf_lora("self_attn.q.weight", 3072, 3072);
+    uint16_t *kw = up_bf_lora("self_attn.k.weight", 3072, 3072);
+    uint16_t *vw = up_bf_lora("self_attn.v.weight", 3072, 3072);
+    float *qb = up_f32("self_attn.q.bias"), *kb = up_f32("self_attn.k.bias"), *vb = up_f32("self_attn.v.bias");
     if (qw && kw && vw && qb && kb && vb) {
-      const size_t W_BYTES = (size_t)3072 * 3072 * 2;
-      const size_t B_BYTES = (size_t)3072 * 4;
+      const size_t W_BYTES = (size_t)3072 * 3072 * 2, B_BYTES = (size_t)3072 * 4;
       if (cudaMalloc(&B->sa_qkv_w, 3 * W_BYTES) == cudaSuccess &&
           cudaMalloc(&B->sa_qkv_b, 3 * B_BYTES) == cudaSuccess) {
         cudaMemcpyAsync(B->sa_qkv_w,                  qw, W_BYTES, cudaMemcpyDeviceToDevice, w->stream);
@@ -862,33 +808,16 @@ static int ensure_dit_loaded(ec_wan22_t *w, const ec_lora_spec_t *loras, int n_l
       }
     }
     cudaFree(qw); cudaFree(kw); cudaFree(vw); cudaFree(qb); cudaFree(kb); cudaFree(vb);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.o.weight", i);     B->sa_o_w  = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && B->sa_o_w) ec_lora_fuse_onto_bf16(B->sa_o_w, 3072, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.o.bias", i);       B->sa_o_b  = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.norm_q.weight", i); B->sa_nq  = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.self_attn.norm_k.weight", i); B->sa_nk  = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.norm3.weight", i);           B->norm3_w = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.norm3.bias", i);             B->norm3_b = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.q.weight", i);    B->ca_q_w  = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && B->ca_q_w) ec_lora_fuse_onto_bf16(B->ca_q_w, 3072, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.q.bias", i);      B->ca_q_b  = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.k.weight", i);    B->ca_k_w  = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && B->ca_k_w) ec_lora_fuse_onto_bf16(B->ca_k_w, 3072, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.k.bias", i);      B->ca_k_b  = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.v.weight", i);    B->ca_v_w  = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && B->ca_v_w) ec_lora_fuse_onto_bf16(B->ca_v_w, 3072, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.v.bias", i);      B->ca_v_b  = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.o.weight", i);    B->ca_o_w  = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && B->ca_o_w) ec_lora_fuse_onto_bf16(B->ca_o_w, 3072, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.o.bias", i);      B->ca_o_b  = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.norm_q.weight", i); B->ca_nq = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.cross_attn.norm_k.weight", i); B->ca_nk = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.ffn.0.weight", i);           B->ffn0_w  = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && B->ffn0_w) ec_lora_fuse_onto_bf16(B->ffn0_w, 14336, 3072, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.ffn.0.bias", i);             B->ffn0_b  = wn_upload_f32(st, k);
-    snprintf(k, sizeof k, "blocks.%d.ffn.2.weight", i);           B->ffn2_w  = wn_upload_bf16(st, k, w->stream);
-    if (n_loras > 0 && B->ffn2_w) ec_lora_fuse_onto_bf16(B->ffn2_w, 3072, 14336, k, loras, n_loras, &lstats, w->stream);
-    snprintf(k, sizeof k, "blocks.%d.ffn.2.bias", i);             B->ffn2_b  = wn_upload_f32(st, k);
+    B->sa_o_w  = up_bf_lora("self_attn.o.weight",  3072, 3072); B->sa_o_b  = up_f32("self_attn.o.bias");
+    B->sa_nq   = up_f32("self_attn.norm_q.weight");             B->sa_nk   = up_f32("self_attn.norm_k.weight");
+    B->norm3_w = up_f32("norm3.weight");                        B->norm3_b = up_f32("norm3.bias");
+    B->ca_q_w  = up_bf_lora("cross_attn.q.weight", 3072, 3072); B->ca_q_b  = up_f32("cross_attn.q.bias");
+    B->ca_k_w  = up_bf_lora("cross_attn.k.weight", 3072, 3072); B->ca_k_b  = up_f32("cross_attn.k.bias");
+    B->ca_v_w  = up_bf_lora("cross_attn.v.weight", 3072, 3072); B->ca_v_b  = up_f32("cross_attn.v.bias");
+    B->ca_o_w  = up_bf_lora("cross_attn.o.weight", 3072, 3072); B->ca_o_b  = up_f32("cross_attn.o.bias");
+    B->ca_nq   = up_f32("cross_attn.norm_q.weight");            B->ca_nk   = up_f32("cross_attn.norm_k.weight");
+    B->ffn0_w  = up_bf_lora("ffn.0.weight", 14336, 3072);       B->ffn0_b  = up_f32("ffn.0.bias");
+    B->ffn2_w  = up_bf_lora("ffn.2.weight", 3072, 14336);       B->ffn2_b  = up_f32("ffn.2.bias");
     if (!B->sa_qkv_w || !B->sa_qkv_b || !B->ca_q_w || !B->ffn2_w) { free_dit_res(d); return -1; }
   }
   snprintf(d->lora_sig, sizeof d->lora_sig, "%s", lsig);
@@ -900,14 +829,16 @@ static int ensure_dit_loaded(ec_wan22_t *w, const ec_lora_spec_t *loras, int n_l
   return 0;
 }
 
-static int load_vae_rb(const ec_safetensors_t *st, const char *pfx, int in_c, int out_c, wn_vae_resblk_t *r) {
+static int load_vae_rb(const ec_safetensors_t *st, const char *pfx, int in_c, int out_c, wn_vae_resblk_t *r, int is_enc) {
   char k[192];
   r->in_c = in_c; r->out_c = out_c; r->has_sc = (in_c != out_c);
   snprintf(k, sizeof k, "%s.residual.0.gamma", pfx);  r->g0 = wn_upload_f32(st, k);
-  snprintf(k, sizeof k, "%s.residual.2.weight", pfx); r->w2 = wn_upload_conv_k_bf16(st, k, out_c, in_c, 27);
+  snprintf(k, sizeof k, "%s.residual.2.weight", pfx);
+  r->w2 = is_enc ? wn_upload_conv3d_kt2_bf16(st, k, out_c, in_c) : wn_upload_conv_k_bf16(st, k, out_c, in_c, 27);
   snprintf(k, sizeof k, "%s.residual.2.bias", pfx);   r->b2 = wn_upload_f32(st, k);
   snprintf(k, sizeof k, "%s.residual.3.gamma", pfx);  r->g3 = wn_upload_f32(st, k);
-  snprintf(k, sizeof k, "%s.residual.6.weight", pfx); r->w6 = wn_upload_conv_k_bf16(st, k, out_c, out_c, 27);
+  snprintf(k, sizeof k, "%s.residual.6.weight", pfx);
+  r->w6 = is_enc ? wn_upload_conv3d_kt2_bf16(st, k, out_c, out_c) : wn_upload_conv_k_bf16(st, k, out_c, out_c, 27);
   snprintf(k, sizeof k, "%s.residual.6.bias", pfx);   r->b6 = wn_upload_f32(st, k);
   if (r->has_sc) {
     snprintf(k, sizeof k, "%s.shortcut.weight", pfx); r->sc_w = wn_upload_conv_k_bf16(st, k, out_c, in_c, 1);
@@ -934,8 +865,8 @@ static int ensure_vae_loaded(ec_wan22_t *w) {
   v->head_w     = wn_upload_conv_k_bf16(st, "decoder.head.2.weight", 12, 256, 27);
   v->head_b     = wn_upload_f32(st, "decoder.head.2.bias");
   if (!v->conv2_w || !v->conv1_w || !v->attn_qkv_w || !v->head_w) { free_vae_res(v); return -1; }
-  if (load_vae_rb(st, "decoder.middle.0", 1024, 1024, &v->mid0) != 0 ||
-      load_vae_rb(st, "decoder.middle.2", 1024, 1024, &v->mid2) != 0) { free_vae_res(v); return -1; }
+  if (load_vae_rb(st, "decoder.middle.0", 1024, 1024, &v->mid0, 0) != 0 ||
+      load_vae_rb(st, "decoder.middle.2", 1024, 1024, &v->mid2, 0) != 0) { free_vae_res(v); return -1; }
 
   const int ic[4] = {1024, 1024, 1024, 512};
   const int oc[4] = {1024, 1024,  512, 256};
@@ -947,7 +878,7 @@ static int ensure_vae_loaded(ec_wan22_t *w) {
     U->in_c = ic[i]; U->out_c = oc[i]; U->up_flag = uf[i]; U->t_up_flag = tf[i];
     for (int j = 0; j < 3; j++) {
       snprintf(pfx, sizeof pfx, "decoder.upsamples.%d.upsamples.%d", i, j);
-      if (load_vae_rb(st, pfx, j == 0 ? ic[i] : oc[i], oc[i], &U->r[j]) != 0) {
+      if (load_vae_rb(st, pfx, j == 0 ? ic[i] : oc[i], oc[i], &U->r[j], 0) != 0) {
         free_vae_res(v); return -1;
       }
     }
@@ -1003,7 +934,6 @@ static int run_umt5_xxl(
       return 0;
     }
   }
-  wn_init_fp8_lut();
   const ec_safetensors_t *st = &w->te_st;
   const int DIM = 4096, H = 64, FFN = 10240;
 
@@ -1017,6 +947,7 @@ static int run_umt5_xxl(
   const uint16_t *emb = (const uint16_t *)ec_st_ptr(st, es);
   int vocab = (int)es->shape[0];
   float *x_h = (float *)malloc((size_t)L * DIM * 4);
+  if (!x_h) return -1;
   for (int i = 0; i < L; i++) {
     int id = ids[i];
     if (id < 0 || id >= vocab) id = 3;
@@ -1024,10 +955,9 @@ static int run_umt5_xxl(
     for (int c = 0; c < DIM; c++) x_h[(long)i * DIM + c] = wn_f16_to_f32_h(row[c]);
   }
 
-  float *lut_d = NULL, *x_d = NULL, *q_d = NULL, *k_d = NULL, *v_d = NULL;
+  float *x_d = NULL, *q_d = NULL, *k_d = NULL, *v_d = NULL;
   float *tmp_d = NULL, *w0_d = NULL, *w1_d = NULL;
   uint16_t *xn_bf16 = NULL, *ao_bf16 = NULL, *mlp_bf16 = NULL;
-  cudaMalloc(&lut_d,    256 * 4);
   cudaMalloc(&x_d,      (size_t)L * DIM * 4);
   cudaMalloc(&xn_bf16,  (size_t)L * DIM * 2);
   cudaMalloc(&q_d,      (size_t)L * DIM * 4);
@@ -1038,7 +968,6 @@ static int run_umt5_xxl(
   cudaMalloc(&w0_d,     (size_t)L * FFN * 4);
   cudaMalloc(&w1_d,     (size_t)L * FFN * 4);
   cudaMalloc(&mlp_bf16, (size_t)L * FFN * 2);
-  cudaMemcpyAsync(lut_d, g_fp8_lut, 256 * 4, cudaMemcpyHostToDevice, w->stream);
   cudaMemcpyAsync(x_d, x_h, (size_t)L * DIM * 4, cudaMemcpyHostToDevice, w->stream);
   free(x_h);
 
@@ -1051,16 +980,16 @@ static int run_umt5_xxl(
     float *rb  = wn_upload_f32(st, kw);
     snprintf(kw, sizeof kw, "encoder.block.%d.layer.0.SelfAttention.q.weight", l);
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.0.SelfAttention.q.scale_weight", l);
-    uint16_t *wq = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
+    uint16_t *wq = wn_upload_fp8_bf16(st, kw, ks, w->stream);
     snprintf(kw, sizeof kw, "encoder.block.%d.layer.0.SelfAttention.k.weight", l);
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.0.SelfAttention.k.scale_weight", l);
-    uint16_t *wk = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
+    uint16_t *wk = wn_upload_fp8_bf16(st, kw, ks, w->stream);
     snprintf(kw, sizeof kw, "encoder.block.%d.layer.0.SelfAttention.v.weight", l);
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.0.SelfAttention.v.scale_weight", l);
-    uint16_t *wv = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
+    uint16_t *wv = wn_upload_fp8_bf16(st, kw, ks, w->stream);
     snprintf(kw, sizeof kw, "encoder.block.%d.layer.0.SelfAttention.o.weight", l);
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.0.SelfAttention.o.scale_weight", l);
-    uint16_t *wo = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
+    uint16_t *wo = wn_upload_fp8_bf16(st, kw, ks, w->stream);
 
     ec_ops_rmsnorm_adaln(x_d, ln0, NULL, NULL, NULL, xn_bf16, L, DIM, 1e-6f, w->stream);
     wn_gemm(xn_bf16, wq, NULL, q_d, NULL, L, DIM, DIM, w->stream);
@@ -1077,13 +1006,13 @@ static int run_umt5_xxl(
     float *ln1 = wn_upload_f32(st, kw);
     snprintf(kw, sizeof kw, "encoder.block.%d.layer.1.DenseReluDense.wi_0.weight", l);
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.1.DenseReluDense.wi_0.scale_weight", l);
-    uint16_t *w0 = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
+    uint16_t *w0 = wn_upload_fp8_bf16(st, kw, ks, w->stream);
     snprintf(kw, sizeof kw, "encoder.block.%d.layer.1.DenseReluDense.wi_1.weight", l);
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.1.DenseReluDense.wi_1.scale_weight", l);
-    uint16_t *w1 = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
+    uint16_t *w1 = wn_upload_fp8_bf16(st, kw, ks, w->stream);
     snprintf(kw, sizeof kw, "encoder.block.%d.layer.1.DenseReluDense.wo.weight", l);
     snprintf(ks, sizeof ks, "encoder.block.%d.layer.1.DenseReluDense.wo.scale_weight", l);
-    uint16_t *wd = wn_upload_fp8_bf16(st, kw, ks, lut_d, w->stream);
+    uint16_t *wd = wn_upload_fp8_bf16(st, kw, ks, w->stream);
 
     ec_ops_rmsnorm_adaln(x_d, ln1, NULL, NULL, NULL, xn_bf16, L, DIM, 1e-6f, w->stream);
     wn_gemm(xn_bf16, w0, NULL, w0_d, NULL, L, FFN, DIM, w->stream);
@@ -1118,7 +1047,7 @@ static int run_umt5_xxl(
     }
   }
 
-  cudaFree(fnorm); cudaFree(lut_d);
+  cudaFree(fnorm);
   cudaFree(x_d); cudaFree(xn_bf16); cudaFree(q_d); cudaFree(k_d); cudaFree(v_d);
   cudaFree(ao_bf16); cudaFree(tmp_d); cudaFree(w0_d); cudaFree(w1_d); cudaFree(mlp_bf16);
   if (out_ms) *out_ms = wn_now_ms() - t0;
@@ -1860,22 +1789,6 @@ static int run_wan_vae_decode(
 // 10b. Stage 3b: Native CUDA Wan2_2_VAE Single-Frame Image Encoder (T=1 -> [H/16, W/16, 48]!)
 //      Bit-exact kt=2 9-tap resident cache (~48 MB, freed in unload_vram) + NHWC Implicit-GEMM Conv2D!
 // ===========================================================================
-static int load_vae_enc_rb(const ec_safetensors_t *st, const char *pfx, int in_c, int out_c, wn_vae_resblk_t *r) {
-  char k[192];
-  r->in_c = in_c; r->out_c = out_c; r->has_sc = (in_c != out_c);
-  snprintf(k, sizeof k, "%s.residual.0.gamma", pfx);  r->g0 = wn_upload_f32(st, k);
-  snprintf(k, sizeof k, "%s.residual.2.weight", pfx); r->w2 = wn_upload_conv3d_kt2_bf16(st, k, out_c, in_c);
-  snprintf(k, sizeof k, "%s.residual.2.bias", pfx);   r->b2 = wn_upload_f32(st, k);
-  snprintf(k, sizeof k, "%s.residual.3.gamma", pfx);  r->g3 = wn_upload_f32(st, k);
-  snprintf(k, sizeof k, "%s.residual.6.weight", pfx); r->w6 = wn_upload_conv3d_kt2_bf16(st, k, out_c, out_c);
-  snprintf(k, sizeof k, "%s.residual.6.bias", pfx);   r->b6 = wn_upload_f32(st, k);
-  if (r->has_sc) {
-    snprintf(k, sizeof k, "%s.shortcut.weight", pfx); r->sc_w = wn_upload_conv_k_bf16(st, k, out_c, in_c, 1);
-    snprintf(k, sizeof k, "%s.shortcut.bias", pfx);   r->sc_b = wn_upload_f32(st, k);
-  }
-  return (r->g0 && r->w2 && r->g3 && r->w6 && (!r->has_sc || r->sc_w)) ? 0 : -1;
-}
-
 static int ensure_vae_enc_loaded(ec_wan22_t *w) {
   if (w->vae_enc.loaded) return 0;
   const ec_safetensors_t *st = &w->vae_st;
@@ -1900,9 +1813,9 @@ static int ensure_vae_enc_loaded(ec_wan22_t *w) {
   char pfx[192], kw[192], kb[192];
   for (int b = 0; b < 4; b++) {
     snprintf(pfx, sizeof pfx, "encoder.downsamples.%d.downsamples.0", b);
-    if (load_vae_enc_rb(st, pfx, in_cs[b], out_cs[b], &e->dn_r[b][0]) != 0) { free_vae_enc_res(e); return -1; }
+    if (load_vae_rb(st, pfx, in_cs[b], out_cs[b], &e->dn_r[b][0], 1) != 0) { free_vae_enc_res(e); return -1; }
     snprintf(pfx, sizeof pfx, "encoder.downsamples.%d.downsamples.1", b);
-    if (load_vae_enc_rb(st, pfx, out_cs[b], out_cs[b], &e->dn_r[b][1]) != 0) { free_vae_enc_res(e); return -1; }
+    if (load_vae_rb(st, pfx, out_cs[b], out_cs[b], &e->dn_r[b][1], 1) != 0) { free_vae_enc_res(e); return -1; }
     if (b < 3) {
       snprintf(kw, sizeof kw, "encoder.downsamples.%d.downsamples.2.resample.1.weight", b);
       snprintf(kb, sizeof kb, "encoder.downsamples.%d.downsamples.2.resample.1.bias", b);
@@ -1911,8 +1824,8 @@ static int ensure_vae_enc_loaded(ec_wan22_t *w) {
       if (!e->dn_sp_w[b] || !e->dn_sp_b[b]) { free_vae_enc_res(e); return -1; }
     }
   }
-  if (load_vae_enc_rb(st, "encoder.middle.0", 640, 640, &e->mid0) != 0 ||
-      load_vae_enc_rb(st, "encoder.middle.2", 640, 640, &e->mid2) != 0) { free_vae_enc_res(e); return -1; }
+  if (load_vae_rb(st, "encoder.middle.0", 640, 640, &e->mid0, 1) != 0 ||
+      load_vae_rb(st, "encoder.middle.2", 640, 640, &e->mid2, 1) != 0) { free_vae_enc_res(e); return -1; }
   e->loaded = 1;
   return 0;
 }
