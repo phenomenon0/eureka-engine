@@ -1,0 +1,848 @@
+#version 460
+// vision/ec_perception_vk.comp — Unified Portable Vulkan 1.2 (SPIR-V 1.3) Perception Kernels
+// Zero vendor extensions required: runs natively on NVIDIA, AMD RADV, Intel Arc, Qualcomm & Lavapipe.
+// Compiled offline to embedded C11 SPIR-V arrays in vision/ec_perception_vk_spv.h via glslangValidator.
+//
+// Uniform 8-SSBO descriptor set layout (shared by all 11 pipelines):
+//   binding 0..4: readonly  storage buffers (b0..b4 as uint32 arrays)
+//   binding 5..7: readwrite storage buffers (b5..b7 as uint32 arrays)
+// Push constants (96 bytes <= 128 B Vulkan 1.0 guarantee):
+//   p0..p11 (12 uints), o0..o7 (8 uint32 element offsets), f0..f3 (4 floats).
+
+layout(set = 0, binding = 0) readonly buffer B0 { uint b0[]; };
+layout(set = 0, binding = 1) readonly buffer B1 { uint b1[]; };
+layout(set = 0, binding = 2) readonly buffer B2 { uint b2[]; };
+layout(set = 0, binding = 3) readonly buffer B3 { uint b3[]; };
+layout(set = 0, binding = 4) readonly buffer B4 { uint b4[]; };
+layout(set = 0, binding = 5)          buffer B5 { uint b5[]; };
+layout(set = 0, binding = 6)          buffer B6 { uint b6[]; };
+layout(set = 0, binding = 7)          buffer B7 { uint b7[]; };
+
+layout(push_constant) uniform PC {
+  uint p0, p1, p2, p3;
+  uint p4, p5, p6, p7;
+  uint p8, p9, p10, p11;
+  uint o0, o1, o2, o3;
+  uint o4, o5, o6, o7;
+  float f0, f1, f2, f3;
+} pc;
+
+// Exact dtype ordinals matching creative/ec_types.h
+const uint DT_F32  = 0u;
+const uint DT_F16  = 1u;
+const uint DT_BF16 = 2u;
+const uint DT_FP8  = 3u;
+const uint DT_I8   = 4u;
+
+const uint ACT_NONE = 0u;
+const uint ACT_GELU = 1u;
+const uint ACT_SILU = 2u;
+const uint ACT_RELU = 3u;
+
+float f32_b0(uint i) { return uintBitsToFloat(b0[pc.o0 + i]); }
+float f32_b1(uint i) { return uintBitsToFloat(b1[pc.o1 + i]); }
+float f32_b2(uint i) { return uintBitsToFloat(b2[pc.o2 + i]); }
+float f32_b3(uint i) { return uintBitsToFloat(b3[pc.o3 + i]); }
+float f32_b4(uint i) { return uintBitsToFloat(b4[pc.o4 + i]); }
+float f32_b5(uint i) { return uintBitsToFloat(b5[pc.o5 + i]); }
+float f32_b6(uint i) { return uintBitsToFloat(b6[pc.o6 + i]); }
+
+void store_b5(uint i, float v) { b5[pc.o5 + i] = floatBitsToUint(v); }
+void store_b6(uint i, float v) { b6[pc.o6 + i] = floatBitsToUint(v); }
+void store_b7(uint i, float v) { b7[pc.o7 + i] = floatBitsToUint(v); }
+
+float decode_fp8_e4m3(uint v) {
+  uint sign = (v & 0x80u) << 24u;
+  uint exp  = (v >> 3u) & 0x0fu;
+  uint mant = v & 0x07u;
+  if (exp == 15u && mant == 7u) return 0.0;
+  if (exp == 0u) {
+    float val = float(mant) * (1.0 / 512.0);
+    return (sign != 0u) ? -val : val;
+  }
+  return uintBitsToFloat(sign | ((exp + 120u) << 23u) | (mant << 20u));
+}
+
+float read_w_b1(uint idx, uint out_ch, uint dtype, uint n_scale, float scalar_scale) {
+  float v = 0.0;
+  if (dtype == DT_F32) {
+    v = uintBitsToFloat(b1[pc.o1 + idx]);
+  } else if (dtype == DT_F16) {
+    uint w = b1[pc.o1 + (idx >> 1u)];
+    vec2 h2 = unpackHalf2x16(w);
+    v = ((idx & 1u) != 0u) ? h2.y : h2.x;
+  } else if (dtype == DT_BF16) {
+    uint w = b1[pc.o1 + (idx >> 1u)];
+    v = ((idx & 1u) != 0u) ? uintBitsToFloat(w & 0xffff0000u) : uintBitsToFloat(w << 16u);
+  } else if (dtype == DT_FP8) {
+    uint w = b1[pc.o1 + (idx >> 2u)];
+    uint byte_v = (w >> ((idx & 3u) * 8u)) & 0xffu;
+    float sc = (out_ch < n_scale) ? uintBitsToFloat(b2[pc.o2 + out_ch]) : scalar_scale;
+    v = decode_fp8_e4m3(byte_v) * sc;
+  } else if (dtype == DT_I8) {
+    int w = int(b1[pc.o1 + (idx >> 2u)]);
+    int sv = bitfieldExtract(w, int((idx & 3u) * 8u), 8);
+    float sc = (out_ch < n_scale) ? uintBitsToFloat(b2[pc.o2 + out_ch]) : scalar_scale;
+    v = float(sv) * sc;
+  }
+  return v;
+}
+
+float read_w_b3(uint idx, uint dtype) {
+  if (dtype == DT_F32) return uintBitsToFloat(b3[pc.o3 + idx]);
+  if (dtype == DT_F16) {
+    vec2 h2 = unpackHalf2x16(b3[pc.o3 + (idx >> 1u)]);
+    return ((idx & 1u) != 0u) ? h2.y : h2.x;
+  }
+  if (dtype == DT_BF16) {
+    uint w = b3[pc.o3 + (idx >> 1u)];
+    return ((idx & 1u) != 0u) ? uintBitsToFloat(w & 0xffff0000u) : uintBitsToFloat(w << 16u);
+  }
+  return 0.0;
+}
+
+float read_w_b2_norm(uint idx, uint dtype) {
+  if (dtype == DT_F32) return uintBitsToFloat(b2[pc.o2 + idx]);
+  if (dtype == DT_F16) {
+    vec2 h2 = unpackHalf2x16(b2[pc.o2 + (idx >> 1u)]);
+    return ((idx & 1u) != 0u) ? h2.y : h2.x;
+  }
+  if (dtype == DT_BF16) {
+    uint w = b2[pc.o2 + (idx >> 1u)];
+    return ((idx & 1u) != 0u) ? uintBitsToFloat(w & 0xffff0000u) : uintBitsToFloat(w << 16u);
+  }
+  return 0.0;
+}
+
+float apply_act(float x, uint act) {
+  if (act == ACT_GELU) {
+    float c = 0.79788456080286535588;
+    float t = tanh(c * (x + 0.044715 * x * x * x));
+    return 0.5 * x * (1.0 + t);
+  }
+  if (act == ACT_SILU) {
+    return x / (1.0 + exp(-x));
+  }
+  if (act == ACT_RELU) {
+    return max(x, 0.0);
+  }
+  return x;
+}
+
+// =========================================================================
+// 1. OP_LINEAR_64: High-Throughput 64x64 Register-Blocked (4x4/thread) Multi-Dtype GEMM
+//    b0=X[M,K], b1=W[N,K], b2=W_scale, b3=bias[N], b4=res[M,N], b7=Y[M,N]
+//    p0=M, p1=N, p2=K, p3=act, p4=w_dtype, p5=w_n_scale, p6=has_bias, p7=bias_dtype, p8=has_res
+//    f0=w_scalar_scale
+//    Grid: (ceil(N/64), ceil(M/64), 1), local_size = (16, 16, 1)
+// =========================================================================
+#ifdef OP_LINEAR_64
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+shared float As[64][33];
+shared float Bs[64][33];
+
+void main() {
+  uint tx = gl_LocalInvocationID.x; // 0..15
+  uint ty = gl_LocalInvocationID.y; // 0..15
+  uint tid = ty * 16u + tx;         // 0..255
+  uint m0 = gl_WorkGroupID.y * 64u;
+  uint n0 = gl_WorkGroupID.x * 64u;
+  uint M = pc.p0, N = pc.p1, K = pc.p2;
+  uint act = pc.p3, w_dt = pc.p4, w_nsc = pc.p5;
+  float w_sc = pc.f0;
+
+  vec4 c0 = vec4(0.0), c1 = vec4(0.0), c2 = vec4(0.0), c3 = vec4(0.0);
+  uint rm = ty * 4u;
+  uint rn = tx * 4u;
+  bool fast_f16  = (w_dt == DT_F16)  && ((K & 1u) == 0u);
+  bool fast_bf16 = (w_dt == DT_BF16) && ((K & 1u) == 0u);
+  bool fast_i8   = (w_dt == DT_I8)   && ((K & 3u) == 0u) && (w_nsc == 0u);
+
+  for (uint kb = 0u; kb < K; kb += 32u) {
+    bool full_k = (kb + 32u <= K);
+    // Load 64x32 tile of X -> As
+    for (uint it = 0u; it < 8u; it++) {
+      uint idx = tid + it * 256u;
+      uint r = idx >> 5u, k = idx & 31u;
+      uint gm = m0 + r, gk = kb + k;
+      As[r][k] = (gm < M && gk < K) ? f32_b0(gm * K + gk) : 0.0;
+    }
+    // Load 64x32 tile of W -> Bs with vectorized packed decode for F16/BF16/I8
+    if (full_k && fast_f16) {
+      uint K2 = K >> 1u, kb2 = kb >> 1u;
+      for (uint it = 0u; it < 4u; it++) {
+        uint idx = tid + it * 256u; // 0..1023 = 64 rows x 16 pairs
+        uint r = idx >> 4u, kp = idx & 15u;
+        uint gn = n0 + r;
+        vec2 h2 = (gn < N) ? unpackHalf2x16(b1[pc.o1 + gn * K2 + kb2 + kp]) : vec2(0.0);
+        Bs[r][kp * 2u + 0u] = h2.x;
+        Bs[r][kp * 2u + 1u] = h2.y;
+      }
+    } else if (full_k && fast_bf16) {
+      uint K2 = K >> 1u, kb2 = kb >> 1u;
+      for (uint it = 0u; it < 4u; it++) {
+        uint idx = tid + it * 256u;
+        uint r = idx >> 4u, kp = idx & 15u;
+        uint gn = n0 + r;
+        uint w = (gn < N) ? b1[pc.o1 + gn * K2 + kb2 + kp] : 0u;
+        Bs[r][kp * 2u + 0u] = uintBitsToFloat(w << 16u);
+        Bs[r][kp * 2u + 1u] = uintBitsToFloat(w & 0xffff0000u);
+      }
+    } else if (full_k && fast_i8) {
+      uint K4 = K >> 2u, kb4 = kb >> 2u;
+      for (uint it = 0u; it < 2u; it++) {
+        uint idx = tid + it * 256u; // 0..511 = 64 rows x 8 quads
+        uint r = idx >> 3u, kq = idx & 7u;
+        uint gn = n0 + r;
+        int w = (gn < N) ? int(b1[pc.o1 + gn * K4 + kb4 + kq]) : 0;
+        Bs[r][kq * 4u + 0u] = float(bitfieldExtract(w,  0, 8)) * w_sc;
+        Bs[r][kq * 4u + 1u] = float(bitfieldExtract(w,  8, 8)) * w_sc;
+        Bs[r][kq * 4u + 2u] = float(bitfieldExtract(w, 16, 8)) * w_sc;
+        Bs[r][kq * 4u + 3u] = float(bitfieldExtract(w, 24, 8)) * w_sc;
+      }
+    } else if (w_dt == DT_F32) {
+      for (uint it = 0u; it < 8u; it++) {
+        uint idx = tid + it * 256u;
+        uint r = idx >> 5u, k = idx & 31u;
+        uint gn = n0 + r, gk = kb + k;
+        Bs[r][k] = (gn < N && gk < K) ? uintBitsToFloat(b1[pc.o1 + gn * K + gk]) : 0.0;
+      }
+    } else {
+      for (uint it = 0u; it < 8u; it++) {
+        uint idx = tid + it * 256u;
+        uint r = idx >> 5u, k = idx & 31u;
+        uint gn = n0 + r, gk = kb + k;
+        Bs[r][k] = (gn < N && gk < K) ? read_w_b1(gn * K + gk, gn, w_dt, w_nsc, w_sc) : 0.0;
+      }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (uint k = 0u; k < 32u; k++) {
+      vec4 bv = vec4(Bs[rn + 0u][k], Bs[rn + 1u][k], Bs[rn + 2u][k], Bs[rn + 3u][k]);
+      c0 = fma(vec4(As[rm + 0u][k]), bv, c0);
+      c1 = fma(vec4(As[rm + 1u][k]), bv, c1);
+      c2 = fma(vec4(As[rm + 2u][k]), bv, c2);
+      c3 = fma(vec4(As[rm + 3u][k]), bv, c3);
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+
+  uint gr0 = m0 + rm, gc0 = n0 + rn;
+  float b0_v = (pc.p6 != 0u && gc0 + 0u < N) ? read_w_b3(gc0 + 0u, pc.p7) : 0.0;
+  float b1_v = (pc.p6 != 0u && gc0 + 1u < N) ? read_w_b3(gc0 + 1u, pc.p7) : 0.0;
+  float b2_v = (pc.p6 != 0u && gc0 + 2u < N) ? read_w_b3(gc0 + 2u, pc.p7) : 0.0;
+  float b3_v = (pc.p6 != 0u && gc0 + 3u < N) ? read_w_b3(gc0 + 3u, pc.p7) : 0.0;
+  vec4 bv_bi = vec4(b0_v, b1_v, b2_v, b3_v);
+
+  #define STORE_ROW(r_off, cv) do { \
+    uint r = gr0 + (r_off); \
+    if (r < M) { \
+      vec4 tv = (cv) + bv_bi; \
+      if (gc0 + 0u < N) { uint oi = r * N + gc0 + 0u; float v = apply_act(tv.x, act); if (pc.p8 != 0u) v += f32_b4(oi); store_b7(oi, v); } \
+      if (gc0 + 1u < N) { uint oi = r * N + gc0 + 1u; float v = apply_act(tv.y, act); if (pc.p8 != 0u) v += f32_b4(oi); store_b7(oi, v); } \
+      if (gc0 + 2u < N) { uint oi = r * N + gc0 + 2u; float v = apply_act(tv.z, act); if (pc.p8 != 0u) v += f32_b4(oi); store_b7(oi, v); } \
+      if (gc0 + 3u < N) { uint oi = r * N + gc0 + 3u; float v = apply_act(tv.w, act); if (pc.p8 != 0u) v += f32_b4(oi); store_b7(oi, v); } \
+    } \
+  } while (false)
+  STORE_ROW(0u, c0);
+  STORE_ROW(1u, c1);
+  STORE_ROW(2u, c2);
+  STORE_ROW(3u, c3);
+  #undef STORE_ROW
+}
+#endif
+
+// =========================================================================
+// 2. OP_CONV2D: Standard, Strided, Dilated & Depthwise Conv2d (Multi-Dtype)
+//    b0=X, b1=W, b2=W_scale, b3=bias, b7=Y
+//    p0=C_in, p1=H_in, p2=W_in, p3=C_out, p4=H_out, p5=W_out,
+//    p6=(kH | kW<<8 | sH<<16 | sW<<24), p7=(pH | pW<<8 | dH<<16 | dW<<24),
+//    p8=groups, p9=(act | w_dt<<4 | b_dt<<8 | has_bias<<12), p10=w_n_scale
+//    f0=w_scalar_scale
+// =========================================================================
+#ifdef OP_CONV2D
+layout(local_size_x = 256) in;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint C_out = pc.p3, H_out = pc.p4, W_out = pc.p5;
+  uint tot = C_out * H_out * W_out;
+  if (idx >= tot) return;
+
+  uint ow = idx % W_out;
+  uint tmp = idx / W_out;
+  uint oh = tmp % H_out;
+  uint oc = tmp / H_out;
+
+  uint C_in = pc.p0, H_in = pc.p1, W_in = pc.p2;
+  uint kH = pc.p6 & 0xffu, kW = (pc.p6 >> 8u) & 0xffu;
+  uint sH = (pc.p6 >> 16u) & 0xffu, sW = (pc.p6 >> 24u) & 0xffu;
+  int  pH = int(pc.p7 & 0xffu), pW = int((pc.p7 >> 8u) & 0xffu);
+  int  dH = int((pc.p7 >> 16u) & 0xffu), dW = int((pc.p7 >> 24u) & 0xffu);
+  uint groups = pc.p8;
+  uint act = pc.p9 & 0xfu, w_dt = (pc.p9 >> 4u) & 0xfu;
+  uint b_dt = (pc.p9 >> 8u) & 0xfu, has_b = (pc.p9 >> 12u) & 1u;
+  uint w_nsc = pc.p10;
+
+  uint cin_g = C_in / groups;
+  uint cout_g = C_out / groups;
+  uint g = oc / cout_g;
+  uint ic_base = g * cin_g;
+
+  float acc = (has_b != 0u) ? read_w_b3(oc, b_dt) : 0.0;
+  for (uint ic = 0u; ic < cin_g; ic++) {
+    uint in_c = ic_base + ic;
+    uint w_base = (oc * cin_g + ic) * (kH * kW);
+    for (uint kh = 0u; kh < kH; kh++) {
+      int ih = int(oh * sH) - pH + int(kh) * dH;
+      if (ih < 0 || ih >= int(H_in)) continue;
+      for (uint kw = 0u; kw < kW; kw++) {
+        int iw = int(ow * sW) - pW + int(kw) * dW;
+        if (iw < 0 || iw >= int(W_in)) continue;
+        float xv = f32_b0((in_c * H_in + uint(ih)) * W_in + uint(iw));
+        float wv = read_w_b1(w_base + kh * kW + kw, oc, w_dt, w_nsc, pc.f0);
+        acc += xv * wv;
+      }
+    }
+  }
+  store_b7(idx, apply_act(acc, act));
+}
+#endif
+
+// =========================================================================
+// 3. OP_CONV_TRANSPOSE2D: Transposed Conv2d (SimpleFPN, Mask Decoder, DPT)
+// =========================================================================
+#ifdef OP_CONV_TRANSPOSE2D
+layout(local_size_x = 256) in;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint C_out = pc.p3, H_out = pc.p4, W_out = pc.p5;
+  uint tot = C_out * H_out * W_out;
+  if (idx >= tot) return;
+
+  uint ow = idx % W_out;
+  uint tmp = idx / W_out;
+  uint oh = tmp % H_out;
+  uint oc = tmp / H_out;
+
+  uint C_in = pc.p0, H_in = pc.p1, W_in = pc.p2;
+  uint kH = pc.p6 & 0xffu, kW = (pc.p6 >> 8u) & 0xffu;
+  int  sH = int((pc.p6 >> 16u) & 0xffu), sW = int((pc.p6 >> 24u) & 0xffu);
+  int  pH = int(pc.p7 & 0xffu), pW = int((pc.p7 >> 8u) & 0xffu);
+  uint act = pc.p9 & 0xfu, w_dt = (pc.p9 >> 4u) & 0xfu;
+  uint b_dt = (pc.p9 >> 8u) & 0xfu, has_b = (pc.p9 >> 12u) & 1u;
+  uint w_nsc = pc.p10;
+
+  float acc = (has_b != 0u) ? read_w_b3(oc, b_dt) : 0.0;
+  for (uint ic = 0u; ic < C_in; ic++) {
+    for (uint kh = 0u; kh < kH; kh++) {
+      int nh = int(oh) + pH - int(kh);
+      if (nh < 0 || (nh % sH) != 0) continue;
+      int ih = nh / sH;
+      if (ih >= int(H_in)) continue;
+      for (uint kw = 0u; kw < kW; kw++) {
+        int nw = int(ow) + pW - int(kw);
+        if (nw < 0 || (nw % sW) != 0) continue;
+        int iw = nw / sW;
+        if (iw >= int(W_in)) continue;
+        float xv = f32_b0((ic * H_in + uint(ih)) * W_in + uint(iw));
+        uint wi = (((ic * C_out + oc) * kH + kh) * kW) + kw;
+        acc += xv * read_w_b1(wi, ic, w_dt, w_nsc, pc.f0);
+      }
+    }
+  }
+  store_b7(idx, apply_act(acc, act));
+}
+#endif
+
+// =========================================================================
+// 4. OP_LAYERNORM: Width-Agnostic Shared-Memory Parallel LayerNorm
+//    b0=X, b1=gamma, b2=beta, b7=Y
+//    p0=M, p1=C, p2=has_g, p3=g_dt, p4=has_b, p5=b_dt, f0=eps
+// =========================================================================
+#ifdef OP_LAYERNORM
+layout(local_size_x = 256) in;
+shared float sm[256];
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint M = pc.p0, C = pc.p1;
+  if (row >= M) return;
+  uint lid = gl_LocalInvocationID.x;
+  uint base = row * C;
+
+  float sum = 0.0;
+  for (uint c = lid; c < C; c += 256u) sum += f32_b0(base + c);
+  sm[lid] = sum;
+  memoryBarrierShared();
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) sm[lid] += sm[lid + s];
+    memoryBarrierShared();
+    barrier();
+  }
+  float mean = sm[0] / float(C);
+  memoryBarrierShared();
+  barrier();
+
+  float var = 0.0;
+  for (uint c = lid; c < C; c += 256u) {
+    float d = f32_b0(base + c) - mean;
+    var += d * d;
+  }
+  sm[lid] = var;
+  memoryBarrierShared();
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) sm[lid] += sm[lid + s];
+    memoryBarrierShared();
+    barrier();
+  }
+  float inv = inversesqrt(sm[0] / float(C) + pc.f0);
+
+  for (uint c = lid; c < C; c += 256u) {
+    float g = (pc.p2 != 0u) ? read_w_b1(c, c, pc.p3, 0u, 1.0) : 1.0;
+    float b = (pc.p4 != 0u) ? read_w_b2_norm(c, pc.p5) : 0.0;
+    store_b7(base + c, (f32_b0(base + c) - mean) * inv * g + b);
+  }
+}
+#endif
+
+// =========================================================================
+// 5. OP_RMSNORM: Width-Agnostic Shared-Memory Parallel RMSNorm
+// =========================================================================
+#ifdef OP_RMSNORM
+layout(local_size_x = 256) in;
+shared float sm[256];
+void main() {
+  uint row = gl_WorkGroupID.x;
+  uint M = pc.p0, C = pc.p1;
+  if (row >= M) return;
+  uint lid = gl_LocalInvocationID.x;
+  uint base = row * C;
+
+  float ms = 0.0;
+  for (uint c = lid; c < C; c += 256u) {
+    float v = f32_b0(base + c);
+    ms += v * v;
+  }
+  sm[lid] = ms;
+  memoryBarrierShared();
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) sm[lid] += sm[lid + s];
+    memoryBarrierShared();
+    barrier();
+  }
+  float inv = inversesqrt(sm[0] / float(C) + pc.f0);
+  for (uint c = lid; c < C; c += 256u) {
+    float g = (pc.p2 != 0u) ? read_w_b1(c, c, pc.p3, 0u, 1.0) : 1.0;
+    store_b7(base + c, f32_b0(base + c) * inv * g);
+  }
+}
+#endif
+
+// =========================================================================
+// 6. OP_GROUPNORM: Shared-Memory Parallel GroupNorm + Activation
+//    p0=C, p1=H, p2=W, p3=num_groups, p4=has_g, p5=g_dt, p6=has_b, p7=b_dt, p8=act, f0=eps
+// =========================================================================
+#ifdef OP_GROUPNORM
+layout(local_size_x = 256) in;
+shared float sm[256];
+void main() {
+  uint grp = gl_WorkGroupID.x;
+  uint C = pc.p0, H = pc.p1, W = pc.p2, G = pc.p3;
+  if (grp >= G) return;
+  uint lid = gl_LocalInvocationID.x;
+  uint c_per_g = C / G;
+  uint c0 = grp * c_per_g;
+  uint hw = H * W;
+  uint g_elems = c_per_g * hw;
+  uint base = c0 * hw;
+
+  float sum = 0.0;
+  for (uint i = lid; i < g_elems; i += 256u) sum += f32_b0(base + i);
+  sm[lid] = sum;
+  memoryBarrierShared();
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) sm[lid] += sm[lid + s];
+    memoryBarrierShared();
+    barrier();
+  }
+  float mean = sm[0] / float(g_elems);
+  memoryBarrierShared();
+  barrier();
+
+  float var = 0.0;
+  for (uint i = lid; i < g_elems; i += 256u) {
+    float d = f32_b0(base + i) - mean;
+    var += d * d;
+  }
+  sm[lid] = var;
+  memoryBarrierShared();
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) sm[lid] += sm[lid + s];
+    memoryBarrierShared();
+    barrier();
+  }
+  float inv = inversesqrt(sm[0] / float(g_elems) + pc.f0);
+
+  for (uint i = lid; i < g_elems; i += 256u) {
+    uint c = c0 + i / hw;
+    float gw = (pc.p4 != 0u) ? read_w_b1(c, c, pc.p5, 0u, 1.0) : 1.0;
+    float bw = (pc.p6 != 0u) ? read_w_b2_norm(c, pc.p7) : 0.0;
+    store_b7(base + i, apply_act((f32_b0(base + i) - mean) * inv * gw + bw, pc.p8));
+  }
+}
+#endif
+
+// =========================================================================
+// 7. OP_ELEMWISE: add(0), add_scaled(1), act_inplace(2), chw_to_hwc(3), hwc_to_chw(4), concat_c(5)
+// =========================================================================
+#ifdef OP_ELEMWISE
+layout(local_size_x = 256) in;
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  uint mode = pc.p0;
+  uint n = pc.p1;
+  if (i >= n) return;
+  if (mode == 0u) {
+    store_b7(i, f32_b0(i) + f32_b1(i));
+  } else if (mode == 1u) {
+    store_b7(i, pc.f0 * f32_b0(i) + pc.f1 * f32_b1(i));
+  } else if (mode == 2u) {
+    float v = uintBitsToFloat(b7[pc.o7 + i]);
+    store_b7(i, apply_act(v, pc.p2));
+  } else if (mode == 3u) {
+    uint C = pc.p2, hw = pc.p3;
+    uint c = i / hw, p = i % hw;
+    store_b7(p * C + c, f32_b0(i));
+  } else if (mode == 4u) {
+    uint C = pc.p2, hw = pc.p3;
+    uint p = i / C, c = i % C;
+    store_b7(c * hw + p, f32_b0(i));
+  } else if (mode == 5u) {
+    uint na = pc.p2;
+    store_b7(i, (i < na) ? f32_b0(i) : f32_b1(i - na));
+  }
+}
+#endif
+
+// =========================================================================
+// 8. OP_SPATIAL: bilinear_resize(0), maxpool2d(1), window_partition(2), window_unpartition(3)
+// =========================================================================
+#ifdef OP_SPATIAL
+layout(local_size_x = 256) in;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint mode = pc.p0;
+  if (mode == 0u) {
+    uint C = pc.p1, H_in = pc.p2, W_in = pc.p3, H_out = pc.p4, W_out = pc.p5, ac = pc.p6;
+    if (idx >= C * H_out * W_out) return;
+    uint ow = idx % W_out, tmp = idx / W_out, oh = tmp % H_out, c = tmp / H_out;
+    float sh = (ac != 0u) ? ((H_out > 1u) ? float(H_in - 1u) / float(H_out - 1u) : 0.0) : (float(H_in) / float(H_out));
+    float sw = (ac != 0u) ? ((W_out > 1u) ? float(W_in - 1u) / float(W_out - 1u) : 0.0) : (float(W_in) / float(W_out));
+    float sy = (ac != 0u) ? (float(oh) * sh) : ((float(oh) + 0.5) * sh - 0.5);
+    float sx = (ac != 0u) ? (float(ow) * sw) : ((float(ow) + 0.5) * sw - 0.5);
+    sy = clamp(sy, 0.0, float(H_in - 1u));
+    sx = clamp(sx, 0.0, float(W_in - 1u));
+    uint y0 = uint(floor(sy)), y1 = min(y0 + 1u, H_in - 1u);
+    uint x0 = uint(floor(sx)), x1 = min(x0 + 1u, W_in - 1u);
+    float wy = sy - float(y0), wx = sx - float(x0);
+    uint cb = c * H_in * W_in;
+    float v00 = f32_b0(cb + y0 * W_in + x0), v01 = f32_b0(cb + y0 * W_in + x1);
+    float v10 = f32_b0(cb + y1 * W_in + x0), v11 = f32_b0(cb + y1 * W_in + x1);
+    float top = mix(v00, v01, wx), bot = mix(v10, v11, wx);
+    store_b7(idx, mix(top, bot, wy));
+  } else if (mode == 1u) {
+    uint C = pc.p1, H = pc.p2, W = pc.p3, H_out = pc.p4, W_out = pc.p5;
+    uint k = pc.p6, stride = pc.p7;
+    int pad = int(pc.p8);
+    if (idx >= C * H_out * W_out) return;
+    uint ow = idx % W_out, tmp = idx / W_out, oh = tmp % H_out, c = tmp / H_out;
+    uint cb = c * H * W;
+    float best = -3.402823466e+38;
+    for (uint kh = 0u; kh < k; kh++) {
+      int ih = int(oh * stride) - pad + int(kh);
+      if (ih < 0 || ih >= int(H)) continue;
+      for (uint kw = 0u; kw < k; kw++) {
+        int iw = int(ow * stride) - pad + int(kw);
+        if (iw < 0 || iw >= int(W)) continue;
+        best = max(best, f32_b0(cb + uint(ih) * W + uint(iw)));
+      }
+    }
+    store_b7(idx, best);
+  } else if (mode == 2u) {
+    uint H = pc.p1, W = pc.p2, Hp = pc.p3, Wp = pc.p4, C = pc.p5, win = pc.p6;
+    if (idx >= Hp * Wp * C) return;
+    uint c = idx % C, t = idx / C, win2 = win * win;
+    uint in_w = t % win2, w_id = t / win2, nww = Wp / win;
+    uint wy = w_id / nww, wx = w_id % nww, ly = in_w / win, lx = in_w % win;
+    uint y = wy * win + ly, x = wx * win + lx;
+    store_b7(idx, (y < H && x < W) ? f32_b0((y * W + x) * C + c) : 0.0);
+  } else if (mode == 3u) {
+    uint H = pc.p1, W = pc.p2, Wp = pc.p4, C = pc.p5, win = pc.p6;
+    if (idx >= H * W * C) return;
+    uint c = idx % C, t = idx / C, x = t % W, y = t / W, nww = Wp / win;
+    uint wy = y / win, ly = y % win, wx = x / win, lx = x % win;
+    uint w_id = wy * nww + wx;
+    uint src = (w_id * win * win + ly * win + lx) * C + c;
+    store_b7(idx, f32_b0(src));
+  }
+}
+#endif
+
+// =========================================================================
+// 9. OP_ROPE_QKV: rope_2d(0), split_qkv_copy(1), split_qkv_rope_2d(2)
+//    b0=QKV(for modes 1,2), b5=Q(rw), b6=K(rw), b7=V(w)
+//    p0=mode, p1=batch, p2=H_grid, p3=W_grid, p4=n_heads, p5=head_dim, p6=has_K, f0=theta_base
+// =========================================================================
+#ifdef OP_ROPE_QKV
+layout(local_size_x = 256) in;
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  uint mode = pc.p0, batch = pc.p1, Hg = pc.p2, Wg = pc.p3, nH = pc.p4, Dh = pc.p5;
+  uint N = Hg * Wg, D = nH * Dh;
+
+  if (mode == 1u) {
+    uint tot = batch * N * D;
+    if (idx >= tot) return;
+    uint t = idx / D, d = idx % D;
+    uint r = t * (3u * D);
+    store_b5(idx, f32_b0(r + d));
+    store_b6(idx, f32_b0(r + D + d));
+    store_b7(idx, f32_b0(r + 2u * D + d));
+    return;
+  }
+
+  uint half_d = Dh >> 1u, qtr = Dh >> 2u;
+  uint tot = batch * N * nH * qtr;
+  if (idx >= tot) return;
+  uint i = idx % qtr, t = idx / qtr;
+  uint h = t % nH; t /= nH;
+  uint tok = t % N, b = t / N;
+  uint y = tok / Wg, x = tok % Wg;
+  float inv_freq = exp(-(float(2u * i) / float(half_d)) * log(pc.f0));
+  float ay = float(y) * inv_freq, ax = float(x) * inv_freq;
+  float cy = cos(ay), sy = sin(ay), cx = cos(ax), sx = sin(ax);
+  uint tok_id = b * N + tok;
+  uint h_off = h * Dh;
+  uint out_off = tok_id * D + h_off;
+  uint iy = 2u * i, ix = half_d + 2u * i;
+
+  if (mode == 0u) {
+    float q0 = f32_b5(out_off + iy), q1 = f32_b5(out_off + iy + 1u);
+    store_b5(out_off + iy,      q0 * cy - q1 * sy);
+    store_b5(out_off + iy + 1u, q0 * sy + q1 * cy);
+    float qx0 = f32_b5(out_off + ix), qx1 = f32_b5(out_off + ix + 1u);
+    store_b5(out_off + ix,      qx0 * cx - qx1 * sx);
+    store_b5(out_off + ix + 1u, qx0 * sx + qx1 * cx);
+    if (pc.p6 != 0u) {
+      float k0 = f32_b6(out_off + iy), k1 = f32_b6(out_off + iy + 1u);
+      store_b6(out_off + iy,      k0 * cy - k1 * sy);
+      store_b6(out_off + iy + 1u, k0 * sy + k1 * cy);
+      float kx0 = f32_b6(out_off + ix), kx1 = f32_b6(out_off + ix + 1u);
+      store_b6(out_off + ix,      kx0 * cx - kx1 * sx);
+      store_b6(out_off + ix + 1u, kx0 * sx + kx1 * cx);
+    }
+  } else {
+    uint q_src = tok_id * (3u * D) + h_off;
+    uint k_src = q_src + D;
+    uint v_src = k_src + D;
+    float q0 = f32_b0(q_src + iy), q1 = f32_b0(q_src + iy + 1u);
+    float qx0 = f32_b0(q_src + ix), qx1 = f32_b0(q_src + ix + 1u);
+    store_b5(out_off + iy,      q0 * cy - q1 * sy);
+    store_b5(out_off + iy + 1u, q0 * sy + q1 * cy);
+    store_b5(out_off + ix,      qx0 * cx - qx1 * sx);
+    store_b5(out_off + ix + 1u, qx0 * sx + qx1 * cx);
+
+    float k0 = f32_b0(k_src + iy), k1 = f32_b0(k_src + iy + 1u);
+    float kx0 = f32_b0(k_src + ix), kx1 = f32_b0(k_src + ix + 1u);
+    store_b6(out_off + iy,      k0 * cy - k1 * sy);
+    store_b6(out_off + iy + 1u, k0 * sy + k1 * cy);
+    store_b6(out_off + ix,      kx0 * cx - kx1 * sx);
+    store_b6(out_off + ix + 1u, kx0 * sx + kx1 * cx);
+
+    store_b7(out_off + iy,      f32_b0(v_src + iy));
+    store_b7(out_off + iy + 1u, f32_b0(v_src + iy + 1u));
+    store_b7(out_off + ix,      f32_b0(v_src + ix));
+    store_b7(out_off + ix + 1u, f32_b0(v_src + ix + 1u));
+  }
+}
+#endif
+
+// =========================================================================
+// 10. OP_FA2: Width-Agnostic Tiled Online-Softmax FlashAttention-2 (head_dim <= 128)
+//     b0=Q, b1=K, b2=V, b7=O
+//     p0=batch, p1=n_q, p2=n_kv, p3=n_heads, p4=head_dim, p5=is_causal, f0=scale
+//     Grid: (ceil(n_q / 4), batch * n_heads, 1), local_size_x = 128 (4 rows x 32 lanes)
+// =========================================================================
+#ifdef OP_FA2
+layout(local_size_x = 128) in;
+shared float sK[16][128];
+shared float sV[16][128];
+shared float sDot[4][32];
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint wid = lid >> 5u;   // 0..3 (4 query rows per workgroup)
+  uint lane = lid & 31u;  // 0..31
+
+  uint batch = pc.p0, n_q = pc.p1, n_kv = pc.p2, nH = pc.p3, Dh = pc.p4, causal = pc.p5;
+  uint bh = gl_WorkGroupID.y;
+  uint b = bh / nH, h = bh % nH;
+  if (b >= batch) return;
+
+  uint qi = gl_WorkGroupID.x * 4u + wid;
+  uint D_all = nH * Dh;
+  uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
+
+  float q0 = 0.0, q1 = 0.0, q2 = 0.0, q3 = 0.0;
+  if (qi < n_q) {
+    uint q_off = (b * n_q + qi) * D_all + h * Dh;
+    if (d0 < Dh) q0 = f32_b0(q_off + d0);
+    if (d1 < Dh) q1 = f32_b0(q_off + d1);
+    if (d2 < Dh) q2 = f32_b0(q_off + d2);
+    if (d3 < Dh) q3 = f32_b0(q_off + d3);
+  }
+
+  float o0 = 0.0, o1 = 0.0, o2 = 0.0, o3 = 0.0;
+  float m_i = -3.402823466e+38;
+  float l_i = 0.0;
+  uint kv_limit = (causal != 0u) ? min(gl_WorkGroupID.x * 4u + 4u, n_kv) : n_kv;
+  uint my_kv_end = (causal != 0u) ? min(qi + 1u, n_kv) : n_kv;
+
+  for (uint k0 = 0u; k0 < kv_limit; k0 += 16u) {
+    uint tile_len = min(16u, kv_limit - k0);
+    for (uint idx = lid; idx < tile_len * 128u; idx += 128u) {
+      uint j = idx >> 7u;
+      uint d = idx & 127u;
+      if (d < Dh) {
+        uint kv_off = (b * n_kv + k0 + j) * D_all + h * Dh + d;
+        sK[j][d] = f32_b1(kv_off);
+        sV[j][d] = f32_b2(kv_off);
+      } else {
+        sK[j][d] = 0.0;
+        sV[j][d] = 0.0;
+      }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (uint j = 0u; j < tile_len; j++) {
+      float part = 0.0;
+      if (qi < n_q && (k0 + j) < my_kv_end) {
+        part = q0 * sK[j][d0] + q1 * sK[j][d1] + q2 * sK[j][d2] + q3 * sK[j][d3];
+      }
+      sDot[wid][lane] = part;
+      memoryBarrierShared(); barrier();
+      if (lane < 16u) sDot[wid][lane] += sDot[wid][lane + 16u]; memoryBarrierShared(); barrier();
+      if (lane < 8u)  sDot[wid][lane] += sDot[wid][lane + 8u];  memoryBarrierShared(); barrier();
+      if (lane < 4u)  sDot[wid][lane] += sDot[wid][lane + 4u];  memoryBarrierShared(); barrier();
+      if (lane < 2u)  sDot[wid][lane] += sDot[wid][lane + 2u];  memoryBarrierShared(); barrier();
+      float dot = sDot[wid][0] + sDot[wid][1];
+      memoryBarrierShared(); barrier();
+
+      if (qi < n_q && (k0 + j) < my_kv_end) {
+        float s = dot * pc.f0;
+        float m_new = max(m_i, s);
+        float alpha = exp(m_i - m_new);
+        float p = exp(s - m_new);
+        l_i = l_i * alpha + p;
+        o0 = o0 * alpha + p * sV[j][d0];
+        o1 = o1 * alpha + p * sV[j][d1];
+        o2 = o2 * alpha + p * sV[j][d2];
+        o3 = o3 * alpha + p * sV[j][d3];
+        m_i = m_new;
+      }
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+
+  if (qi < n_q) {
+    float inv_l = (l_i > 0.0) ? (1.0 / l_i) : 0.0;
+    uint o_off = (b * n_q + qi) * D_all + h * Dh;
+    if (d0 < Dh) store_b7(o_off + d0, o0 * inv_l);
+    if (d1 < Dh) store_b7(o_off + d1, o1 * inv_l);
+    if (d2 < Dh) store_b7(o_off + d2, o2 * inv_l);
+    if (d3 < Dh) store_b7(o_off + d3, o3 * inv_l);
+  }
+}
+#endif
+
+// =========================================================================
+// 11. OP_DEFORM_DFL: Multi-Scale Deformable Sampling (mode=0) & DFL Decode (mode=1)
+//     mode=0: b0=ref_pts, b1=offsets, b2=attn_w, b3=val0, b4=val1, b5=val2, b6=val3, b7=out
+//       p1=N_q, p2=dim, p3=nH, p4=nL, p5=nP,
+//       p6=(h0 | w0<<16), p7=(h1 | w1<<16), p8=(h2 | w2<<16), p9=(h3 | w3<<16)
+//     mode=1: b0=dfl_logits, b7=out_ltrb, p1=N, p2=reg_max
+// =========================================================================
+#ifdef OP_DEFORM_DFL
+layout(local_size_x = 256) in;
+float sample_lvl(uint l, int y, int x, uint H, uint W, uint dim, uint c) {
+  if (y < 0 || y >= int(H) || x < 0 || x >= int(W)) return 0.0;
+  uint idx = (uint(y) * W + uint(x)) * dim + c;
+  if (l == 0u) return f32_b3(idx);
+  if (l == 1u) return f32_b4(idx);
+  if (l == 2u) return f32_b5(idx);
+  return f32_b6(idx);
+}
+void main() {
+  uint idx = gl_GlobalInvocationID.x;
+  if (pc.p0 == 1u) {
+    uint N = pc.p1, reg_max = pc.p2;
+    if (idx >= N * 4u) return;
+    uint base = idx * reg_max;
+    float mx = f32_b0(base);
+    for (uint r = 1u; r < reg_max; r++) mx = max(mx, f32_b0(base + r));
+    float denom = 0.0, num = 0.0;
+    for (uint r = 0u; r < reg_max; r++) {
+      float e = exp(f32_b0(base + r) - mx);
+      denom += e;
+      num += e * float(r);
+    }
+    store_b7(idx, (denom > 0.0) ? (num / denom) : 0.0);
+    return;
+  }
+
+  uint N_q = pc.p1, dim = pc.p2, nH = pc.p3, nL = pc.p4, nP = pc.p5;
+  if (idx >= N_q * dim) return;
+  uint q = idx / dim, c = idx % dim;
+  uint dH = dim / nH, h = c / dH, LP = nL * nP;
+  uint aw_base = (q * nH + h) * LP;
+  float mx = -3.402823466e+38;
+  for (uint i = 0u; i < LP; i++) mx = max(mx, f32_b2(aw_base + i));
+  float sum_e = 0.0;
+  for (uint i = 0u; i < LP; i++) sum_e += exp(f32_b2(aw_base + i) - mx);
+  float inv_s = (sum_e > 0.0) ? (1.0 / sum_e) : 0.0;
+
+  float rx = f32_b0(q * 2u + 0u), ry = f32_b0(q * 2u + 1u);
+  float acc = 0.0;
+  uint hs[4] = uint[4](pc.p6 & 0xffffu, pc.p7 & 0xffffu, pc.p8 & 0xffffu, pc.p9 & 0xffffu);
+  uint ws[4] = uint[4](pc.p6 >> 16u,    pc.p7 >> 16u,    pc.p8 >> 16u,    pc.p9 >> 16u);
+
+  for (uint l = 0u; l < nL; l++) {
+    uint Hl = hs[l], Wl = ws[l];
+    for (uint p = 0u; p < nP; p++) {
+      uint lp = l * nP + p;
+      float aw = exp(f32_b2(aw_base + lp) - mx) * inv_s;
+      uint o_idx = ((q * nH + h) * LP + lp) * 2u;
+      float dx = f32_b1(o_idx + 0u) / float(Wl);
+      float dy = f32_b1(o_idx + 1u) / float(Hl);
+      float sx = (rx + dx) * float(Wl) - 0.5;
+      float sy = (ry + dy) * float(Hl) - 0.5;
+      int x0 = int(floor(sx)), y0 = int(floor(sy));
+      float wx = sx - float(x0), wy = sy - float(y0);
+      float v00 = sample_lvl(l, y0,     x0,     Hl, Wl, dim, c);
+      float v01 = sample_lvl(l, y0,     x0 + 1, Hl, Wl, dim, c);
+      float v10 = sample_lvl(l, y0 + 1, x0,     Hl, Wl, dim, c);
+      float v11 = sample_lvl(l, y0 + 1, x0 + 1, Hl, Wl, dim, c);
+      acc += aw * mix(mix(v00, v01, wx), mix(v10, v11, wx), wy);
+    }
+  }
+  store_b7(idx, acc);
+}
+#endif

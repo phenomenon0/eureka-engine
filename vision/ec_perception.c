@@ -13,6 +13,31 @@
 
 #include "ec_perception.h"
 #include "ec_media.h"
+#ifdef EC_PERCEPTION_VULKAN
+#  include "ec_perception_vk.h"
+#  define EC_P_TRY_VK(ctx, op, ...) do { if ((ctx)->dev == EC_P_DEV_VULKAN) return ec_p_vk_##op((ctx), __VA_ARGS__); } while (0)
+#else
+#  define EC_P_TRY_VK(ctx, op, ...) do { if ((ctx)->dev == EC_P_DEV_VULKAN) return -1; } while (0)
+#endif
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+#  include "ec_perception_metal.h"
+#  define EC_P_TRY_MTL(ctx, op, ...) do { if ((ctx)->dev == EC_P_DEV_METAL) return ec_p_mtl_##op((ctx), __VA_ARGS__); } while (0)
+#else
+#  define EC_P_TRY_MTL(ctx, op, ...) do { if ((ctx)->dev == EC_P_DEV_METAL) return -1; } while (0)
+#endif
+#ifdef EC_PERCEPTION_CUDA
+#  define EC_P_TRY_CUDA(ctx, op, ...) do { if ((ctx)->dev == EC_P_DEV_CUDA) return ec_p_cuda_##op(__VA_ARGS__, (ctx)->cuda_stream); } while (0)
+#else
+#  define EC_P_TRY_CUDA(ctx, op, ...) do { if ((ctx)->dev == EC_P_DEV_CUDA) return -1; } while (0)
+#endif
+#define EC_P_DISPATCH_XPLAT(ctx, op, ...) do { \
+  EC_P_TRY_VK((ctx), op, __VA_ARGS__); \
+  EC_P_TRY_MTL((ctx), op, __VA_ARGS__); \
+} while (0)
+#define EC_P_DISPATCH_GPU(ctx, op, ...) do { \
+  EC_P_TRY_CUDA((ctx), op, __VA_ARGS__); \
+  EC_P_DISPATCH_XPLAT((ctx), op, __VA_ARGS__); \
+} while (0)
 
 #include <float.h>
 #include <math.h>
@@ -233,24 +258,172 @@ int ec_p_cuda_available(void) {
 #endif
 }
 
+int ec_p_vulkan_available(void) {
+#ifdef EC_PERCEPTION_VULKAN
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+int ec_p_metal_available(void) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+  return 1;
+#else
+  return 0;
+#endif
+}
+
+const char *ec_p_dev_name(ec_p_dev_t dev) {
+  switch (dev) {
+    case EC_P_DEV_CUDA:   return "cuda";
+    case EC_P_DEV_VULKAN: return "vulkan";
+    case EC_P_DEV_METAL:  return "metal";
+    default:              return "cpu";
+  }
+}
+
+const char *ec_p_ctx_device_name(const ec_p_ctx_t *ctx) {
+  if (!ctx) return "none";
+  if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_device_name(ctx);
+#endif
+  }
+  if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    return ec_p_mtl_device_name(ctx);
+#endif
+  }
+  return ec_p_dev_name(ctx->dev);
+}
+
+static int dev_is_gpu(ec_p_dev_t dev) {
+  return dev == EC_P_DEV_CUDA || dev == EC_P_DEV_VULKAN || dev == EC_P_DEV_METAL;
+}
+
+static int dev_malloc(ec_p_ctx_t *ctx, void **ptr, size_t nbytes) {
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_malloc(ptr, nbytes);
+#endif
+  } else if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_malloc(ctx, ptr, nbytes);
+#endif
+  } else if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    return ec_p_mtl_malloc(ctx, ptr, nbytes);
+#endif
+  }
+  (void)ptr; (void)nbytes;
+  return -1;
+}
+
+static void dev_free(ec_p_ctx_t *ctx, ec_p_dev_t dev, void *ptr) {
+  if (!ptr) return;
+  if (dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    ec_p_cuda_free(ptr);
+#endif
+  } else if (dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    if (ctx && ctx->hal_ctx) ec_p_vk_free(ctx, ptr);
+#endif
+  } else if (dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    if (ctx && ctx->hal_ctx) ec_p_mtl_free(ctx, ptr);
+#endif
+  }
+  (void)ctx;
+}
+
+static int dev_memset(ec_p_ctx_t *ctx, void *ptr, int val, size_t nbytes) {
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_memset(ptr, val, nbytes, ctx->cuda_stream);
+#endif
+  } else if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_memset(ctx, ptr, val, nbytes);
+#endif
+  } else if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    return ec_p_mtl_memset(ctx, ptr, val, nbytes);
+#endif
+  }
+  (void)ptr; (void)val; (void)nbytes;
+  return -1;
+}
+
+static int dev_h2d(ec_p_ctx_t *ctx, void *dst, const void *src, size_t nbytes) {
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_memcpy_h2d(dst, src, nbytes, ctx->cuda_stream);
+#endif
+  } else if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_memcpy_h2d(ctx, dst, src, nbytes);
+#endif
+  } else if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    return ec_p_mtl_memcpy_h2d(ctx, dst, src, nbytes);
+#endif
+  }
+  (void)dst; (void)src; (void)nbytes;
+  return -1;
+}
+
+static int dev_d2h(ec_p_ctx_t *ctx, void *dst, const void *src, size_t nbytes) {
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_memcpy_d2h(dst, src, nbytes, ctx->cuda_stream);
+#endif
+  } else if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_memcpy_d2h(ctx, dst, src, nbytes);
+#endif
+  } else if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    return ec_p_mtl_memcpy_d2h(ctx, dst, src, nbytes);
+#endif
+  }
+  (void)dst; (void)src; (void)nbytes;
+  return -1;
+}
+
+static int dev_d2d(ec_p_ctx_t *ctx, void *dst, const void *src, size_t nbytes) {
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_memcpy_d2d(dst, src, nbytes, ctx->cuda_stream);
+#endif
+  } else if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_memcpy_d2d(ctx, dst, src, nbytes);
+#endif
+  } else if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    return ec_p_mtl_memcpy_d2d(ctx, dst, src, nbytes);
+#endif
+  }
+  (void)dst; (void)src; (void)nbytes;
+  return -1;
+}
+
 int ec_p_arena_reserve(ec_p_ctx_t *ctx, size_t min_floats) {
   if (!ctx || min_floats == 0) return 0;
   if (ctx->arena_cap >= min_floats) return 0;
   if (ctx->arena_top > 0 || ctx->graph_capturing) return -1; // never relocate live pointers
   size_t aligned = (min_floats + 63u) & ~(size_t)63u;
   if (aligned > SIZE_MAX / sizeof(float)) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
+  if (dev_is_gpu(ctx->dev)) {
     void *p = NULL;
-    if (ec_p_cuda_malloc(&p, aligned * sizeof(float)) != 0) return -1;
-    if (ctx->arena_ptr) ec_p_cuda_free(ctx->arena_ptr);
+    if (dev_malloc(ctx, &p, aligned * sizeof(float)) != 0) return -1;
+    if (ctx->arena_ptr) dev_free(ctx, ctx->dev, ctx->arena_ptr);
     ctx->arena_ptr = (float *)p;
     ctx->arena_cap = aligned;
     ctx->arena_top = 0;
     return 0;
-#else
-    return -1;
-#endif
   }
   float *p = (float *)malloc(aligned * sizeof(float));
   if (!p) return -1;
@@ -274,7 +447,26 @@ int ec_p_ctx_init(ec_p_ctx_t *ctx, ec_p_dev_t dev) {
 #ifdef EC_PERCEPTION_CUDA
     if (ec_p_cuda_init_ctx(ctx) != 0) return -1;
     ctx->cuda_ready = 1;
-    // Pre-reserve 24 MiB (6M floats) zero-malloc scratch arena for ViT-Base/Large & CUDA Graphs
+    (void)ec_p_arena_reserve(ctx, 6u * 1024u * 1024u);
+    return 0;
+#else
+    return -1;
+#endif
+  }
+  if (dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    if (ec_p_vk_init_ctx(ctx) != 0) return -1;
+    ctx->cuda_ready = 1;
+    (void)ec_p_arena_reserve(ctx, 6u * 1024u * 1024u);
+    return 0;
+#else
+    return -1;
+#endif
+  }
+  if (dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    if (ec_p_mtl_init_ctx(ctx) != 0) return -1;
+    ctx->cuda_ready = 1;
     (void)ec_p_arena_reserve(ctx, 6u * 1024u * 1024u);
     return 0;
 #else
@@ -286,20 +478,16 @@ int ec_p_ctx_init(ec_p_ctx_t *ctx, ec_p_dev_t dev) {
 
 void ec_p_ctx_free(ec_p_ctx_t *ctx) {
   if (!ctx) return;
-#ifdef EC_PERCEPTION_CUDA
-  if (ctx->dev == EC_P_DEV_CUDA) {
+  if (dev_is_gpu(ctx->dev)) {
     ctx->cuda_ready = 0;
     for (int i = 0; i < ctx->pool_n; i++) {
-      if (ctx->pool[i].ptr) ec_p_cuda_free(ctx->pool[i].ptr);
+      if (ctx->pool[i].ptr) dev_free(ctx, ctx->dev, ctx->pool[i].ptr);
     }
     ctx->pool_n = 0;
   }
-#endif
   if (ctx->arena_ptr) {
-    if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-      ec_p_cuda_free(ctx->arena_ptr);
-#endif
+    if (dev_is_gpu(ctx->dev)) {
+      dev_free(ctx, ctx->dev, ctx->arena_ptr);
     } else {
       free(ctx->arena_ptr);
     }
@@ -310,44 +498,77 @@ void ec_p_ctx_free(ec_p_ctx_t *ctx) {
     ec_p_cuda_free_ctx(ctx);
   }
 #endif
+#ifdef EC_PERCEPTION_VULKAN
+  if (ctx->dev == EC_P_DEV_VULKAN && ctx->hal_ctx) {
+    ec_p_vk_free_ctx(ctx);
+  }
+#endif
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+  if (ctx->dev == EC_P_DEV_METAL && ctx->hal_ctx) {
+    ec_p_mtl_free_ctx(ctx);
+  }
+#endif
   memset(ctx, 0, sizeof *ctx);
 }
 
 int ec_p_graph_begin(ec_p_ctx_t *ctx) {
-  if (!ctx || ctx->dev != EC_P_DEV_CUDA) return -1;
+  if (!ctx) return -1;
+  if (ctx->dev == EC_P_DEV_CUDA) {
 #ifdef EC_PERCEPTION_CUDA
-  int rc = ec_p_cuda_graph_begin(ctx);
-  if (rc == 0) ctx->graph_capturing = 1;
-  return rc;
-#else
-  return -1;
+    int rc = ec_p_cuda_graph_begin(ctx);
+    if (rc == 0) ctx->graph_capturing = 1;
+    return rc;
 #endif
+  }
+  if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    int rc = ec_p_vk_graph_begin(ctx);
+    if (rc == 0) ctx->graph_capturing = 1;
+    return rc;
+#endif
+  }
+  return -1;
 }
 
 int ec_p_graph_end(ec_p_ctx_t *ctx, ec_p_graph_t *out_graph) {
   if (out_graph) memset(out_graph, 0, sizeof *out_graph);
-  if (!ctx || !out_graph || ctx->dev != EC_P_DEV_CUDA) return -1;
-#ifdef EC_PERCEPTION_CUDA
+  if (!ctx || !out_graph) return -1;
   ctx->graph_capturing = 0;
-  return ec_p_cuda_graph_end(ctx, out_graph);
-#else
-  return -1;
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_graph_end(ctx, out_graph);
 #endif
+  }
+  if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_graph_end(ctx, out_graph);
+#endif
+  }
+  return -1;
 }
 
 int ec_p_graph_replay(ec_p_ctx_t *ctx, const ec_p_graph_t *g) {
-  if (!ctx || !g || !g->valid || ctx->dev != EC_P_DEV_CUDA) return -1;
+  if (!ctx || !g || !g->valid) return -1;
+  if (ctx->dev == EC_P_DEV_CUDA) {
 #ifdef EC_PERCEPTION_CUDA
-  return ec_p_cuda_graph_replay(ctx, g);
-#else
-  return -1;
+    return ec_p_cuda_graph_replay(ctx, g);
 #endif
+  }
+  if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    return ec_p_vk_graph_replay(ctx, g);
+#endif
+  }
+  return -1;
 }
 
 void ec_p_graph_free(ec_p_graph_t *g) {
   if (!g) return;
 #ifdef EC_PERCEPTION_CUDA
-  ec_p_cuda_graph_free(g);
+  if (g->exec) ec_p_cuda_graph_free(g);
+#endif
+#ifdef EC_PERCEPTION_VULKAN
+  if (g->graph && !g->exec) ec_p_vk_graph_free(g);
 #endif
   memset(g, 0, sizeof *g);
 }
@@ -381,11 +602,15 @@ static void tmp_free(ec_p_tmp_t *t) {
 }
 
 void ec_p_ctx_sync(ec_p_ctx_t *ctx) {
-  if (!ctx) return;
+  if (!ctx || !ctx->cuda_ready) return;
 #ifdef EC_PERCEPTION_CUDA
-  if (ctx->dev == EC_P_DEV_CUDA && ctx->cuda_ready) {
-    ec_p_cuda_sync(ctx);
-  }
+  if (ctx->dev == EC_P_DEV_CUDA) { ec_p_cuda_sync(ctx); return; }
+#endif
+#ifdef EC_PERCEPTION_VULKAN
+  if (ctx->dev == EC_P_DEV_VULKAN) { ec_p_vk_sync(ctx); return; }
+#endif
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+  if (ctx->dev == EC_P_DEV_METAL) { ec_p_mtl_sync(ctx); return; }
 #endif
 }
 
@@ -483,9 +708,8 @@ int ec_p_buf_alloc(ec_p_ctx_t *ctx, ec_p_buf_t *b, size_t count) {
   if (count > SIZE_MAX / sizeof(float)) return -1;
   b->dev = ctx->dev;
   b->count = count;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    // Best-fit reuse from per-context CUDA buffer pool (0 cudaMalloc / CUDA-Graph safe!)
+  if (dev_is_gpu(ctx->dev)) {
+    // Best-fit reuse from per-context GPU buffer pool (0 alloc/free, Graph safe!)
     int best = -1;
     size_t best_cap = SIZE_MAX;
     size_t max_ok = ctx->graph_capturing ? SIZE_MAX : (count <= SIZE_MAX / 4u - 4096u ? count * 4u + 4096u : SIZE_MAX);
@@ -507,14 +731,11 @@ int ec_p_buf_alloc(ec_p_ctx_t *ctx, ec_p_buf_t *b, size_t count) {
     size_t alloc_cap = (count + 255u) & ~(size_t)255u;
     if (alloc_cap < count || alloc_cap > SIZE_MAX / sizeof(float)) alloc_cap = count;
     void *p = NULL;
-    if (ec_p_cuda_malloc(&p, alloc_cap * sizeof(float)) != 0) return -1;
+    if (dev_malloc(ctx, &p, alloc_cap * sizeof(float)) != 0) return -1;
     b->data  = (float *)p;
     b->cap   = alloc_cap;
     b->owner = ctx;
     return 0;
-#else
-    return -1;
-#endif
   }
   b->data = (float *)calloc(count, sizeof(float));
   b->cap  = count;
@@ -526,16 +747,14 @@ void ec_p_buf_free(ec_p_buf_t *b) {
     if (b) memset(b, 0, sizeof *b);
     return;
   }
-  if (b->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
+  if (dev_is_gpu(b->dev)) {
     if (b->owner && b->owner->cuda_ready && b->owner->pool_n < EC_P_POOL_MAX) {
       b->owner->pool[b->owner->pool_n].ptr = b->data;
       b->owner->pool[b->owner->pool_n].cap = b->cap ? b->cap : b->count;
       b->owner->pool_n++;
     } else if (!b->owner || !b->owner->graph_capturing) {
-      ec_p_cuda_free(b->data);
+      dev_free(b->owner, b->dev, b->data);
     }
-#endif
   } else {
     free(b->data);
   }
@@ -546,13 +765,7 @@ int ec_p_buf_zero(ec_p_ctx_t *ctx, ec_p_buf_t *b) {
   if (!ctx || !b || (!b->data && b->count > 0)) return -1;
   if (b->count == 0) return 0;
   size_t nb = b->count * sizeof(float);
-  if (b->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_memset(b->data, 0, nb, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  if (dev_is_gpu(b->dev)) return dev_memset(ctx, b->data, 0, nb);
   memset(b->data, 0, nb);
   return 0;
 }
@@ -561,13 +774,7 @@ int ec_p_buf_upload(ec_p_ctx_t *ctx, ec_p_buf_t *dst, const float *src_host, siz
   if (!ctx || !dst || !src_host || count > dst->count) return -1;
   if (count == 0) return 0;
   size_t nb = count * sizeof(float);
-  if (dst->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_memcpy_h2d(dst->data, src_host, nb, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  if (dev_is_gpu(dst->dev)) return dev_h2d(ctx, dst->data, src_host, nb);
   memcpy(dst->data, src_host, nb);
   return 0;
 }
@@ -576,13 +783,7 @@ int ec_p_buf_download(ec_p_ctx_t *ctx, float *dst_host, const ec_p_buf_t *src, s
   if (!ctx || !dst_host || !src || count > src->count) return -1;
   if (count == 0) return 0;
   size_t nb = count * sizeof(float);
-  if (src->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_memcpy_d2h(dst_host, src->data, nb, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  if (dev_is_gpu(src->dev)) return dev_d2h(ctx, dst_host, src->data, nb);
   memcpy(dst_host, src->data, nb);
   return 0;
 }
@@ -591,13 +792,7 @@ int ec_p_buf_copy(ec_p_ctx_t *ctx, ec_p_buf_t *dst, const ec_p_buf_t *src, size_
   if (!ctx || !dst || !src || count > dst->count || count > src->count) return -1;
   if (count == 0) return 0;
   size_t nb = count * sizeof(float);
-  if (dst->dev == EC_P_DEV_CUDA && src->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_memcpy_d2d(dst->data, src->data, nb, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  if (dev_is_gpu(dst->dev) && dst->dev == src->dev) return dev_d2d(ctx, dst->data, src->data, nb);
   if (dst->dev == EC_P_DEV_CPU && src->dev == EC_P_DEV_CPU) {
     memcpy(dst->data, src->data, nb);
     return 0;
@@ -630,34 +825,31 @@ int ec_p_weight_from_host(
   out->rank = rank;
   out->nbytes = ne * esz;
   out->dev = ctx->dev;
+  out->owner = ctx;
 
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
+  if (dev_is_gpu(ctx->dev)) {
     if (out->nbytes > 0) {
-      if (ec_p_cuda_malloc(&out->dev_ptr, out->nbytes) != 0) {
+      if (dev_malloc(ctx, &out->dev_ptr, out->nbytes) != 0) {
         memset(out, 0, sizeof *out);
         return -1;
       }
-      if (ec_p_cuda_memcpy_h2d(out->dev_ptr, host_data, out->nbytes, ctx->cuda_stream) != 0) {
+      if (dev_h2d(ctx, out->dev_ptr, host_data, out->nbytes) != 0) {
         ec_p_weight_free(out);
         return -1;
       }
     }
     if (host_scale && n_scale > 0) {
       void *sp = NULL;
-      if (ec_p_cuda_malloc(&sp, n_scale * sizeof(float)) != 0) {
+      if (dev_malloc(ctx, &sp, n_scale * sizeof(float)) != 0) {
         ec_p_weight_free(out);
         return -1;
       }
       out->dev_scale = (float *)sp;
-      if (ec_p_cuda_memcpy_h2d(out->dev_scale, host_scale, n_scale * sizeof(float), ctx->cuda_stream) != 0) {
+      if (dev_h2d(ctx, out->dev_scale, host_scale, n_scale * sizeof(float)) != 0) {
         ec_p_weight_free(out);
         return -1;
       }
     }
-#else
-    return -1;
-#endif
   }
   return 0;
 }
@@ -697,10 +889,10 @@ int ec_p_weight_bind(
 
 void ec_p_weight_free(ec_p_weight_t *w) {
   if (!w) return;
-#ifdef EC_PERCEPTION_CUDA
-  if (w->dev_ptr)   ec_p_cuda_free(w->dev_ptr);
-  if (w->dev_scale) ec_p_cuda_free(w->dev_scale);
-#endif
+  if (dev_is_gpu(w->dev)) {
+    if (w->dev_ptr)   dev_free(w->owner, w->dev, w->dev_ptr);
+    if (w->dev_scale) dev_free(w->owner, w->dev, w->dev_scale);
+  }
   memset(w, 0, sizeof *w);
 }
 
@@ -727,6 +919,7 @@ int ec_p_linear(
     return -1;
 #endif
   }
+  EC_P_DISPATCH_XPLAT(ctx, linear, X, W, bias, res, Y, M, N, K, act);
   for (int m = 0; m < M; m++) {
     const float *xr = X + (size_t)m * (size_t)K;
     float *yr = Y + (size_t)m * (size_t)N;
@@ -763,14 +956,8 @@ int ec_p_conv2d(
   int W_out = (W_in + 2 * pad_w - dil_w * (kW - 1) - 1) / stride_w + 1;
   if (H_out <= 0 || W_out <= 0) return -1;
 
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_conv2d(X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
-                            stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups, act, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, conv2d, X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
+                    stride_h, stride_w, pad_h, pad_w, dil_h, dil_w, groups, act);
 
   int cin_g  = C_in / groups;
   int cout_g = C_out / groups;
@@ -815,14 +1002,8 @@ int ec_p_conv_transpose2d(
   int W_out = (W_in - 1) * stride_w - 2 * pad_w + kW;
   if (H_out <= 0 || W_out <= 0) return -1;
 
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_conv_transpose2d(X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
-                                      stride_h, stride_w, pad_h, pad_w, act, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, conv_transpose2d, X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
+                    stride_h, stride_w, pad_h, pad_w, act);
 
   for (int oc = 0; oc < C_out; oc++) {
     float b = (bias && bias->host_ptr) ? read_weight_elem(bias, (size_t)oc, (size_t)oc) : 0.0f;
@@ -858,13 +1039,7 @@ int ec_p_layernorm(
     ec_p_ctx_t *ctx, const float *X, const ec_p_weight_t *gamma, const ec_p_weight_t *beta,
     float *Y, int M, int C, float eps) {
   if (!ctx || !X || !Y || M <= 0 || C <= 0) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_layernorm(X, gamma, beta, Y, M, C, eps, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, layernorm, X, gamma, beta, Y, M, C, eps);
   for (int m = 0; m < M; m++) {
     const float *xr = X + (size_t)m * (size_t)C;
     float *yr = Y + (size_t)m * (size_t)C;
@@ -887,13 +1062,7 @@ int ec_p_rmsnorm(
     ec_p_ctx_t *ctx, const float *X, const ec_p_weight_t *gamma,
     float *Y, int M, int C, float eps) {
   if (!ctx || !X || !Y || M <= 0 || C <= 0) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_rmsnorm(X, gamma, Y, M, C, eps, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, rmsnorm, X, gamma, Y, M, C, eps);
   for (int m = 0; m < M; m++) {
     const float *xr = X + (size_t)m * (size_t)C;
     float *yr = Y + (size_t)m * (size_t)C;
@@ -913,13 +1082,7 @@ int ec_p_groupnorm(
     float *Y, int C, int H, int W, int num_groups, float eps, ec_p_act_t act) {
   if (!ctx || !X || !Y || C <= 0 || H <= 0 || W <= 0 || num_groups <= 0 || (C % num_groups) != 0)
     return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_groupnorm(X, gamma, beta, Y, C, H, W, num_groups, eps, act, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, groupnorm, X, gamma, beta, Y, C, H, W, num_groups, eps, act);
   int c_per_g = C / num_groups;
   size_t hw = (size_t)H * (size_t)W;
   size_t g_elems = (size_t)c_per_g * hw;
@@ -953,13 +1116,7 @@ int ec_p_groupnorm(
 int ec_p_add(ec_p_ctx_t *ctx, const float *A, const float *B, float *Y, size_t n) {
   if (!ctx || !A || !B || !Y) return -1;
   if (n == 0) return 0;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_add(A, B, Y, n, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, add, A, B, Y, n);
   for (size_t i = 0; i < n; i++) Y[i] = A[i] + B[i];
   return 0;
 }
@@ -967,13 +1124,7 @@ int ec_p_add(ec_p_ctx_t *ctx, const float *A, const float *B, float *Y, size_t n
 int ec_p_add_scaled(ec_p_ctx_t *ctx, const float *A, float alpha, const float *B, float beta, float *Y, size_t n) {
   if (!ctx || !A || !B || !Y) return -1;
   if (n == 0) return 0;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_add_scaled(A, alpha, B, beta, Y, n, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, add_scaled, A, alpha, B, beta, Y, n);
   for (size_t i = 0; i < n; i++) Y[i] = alpha * A[i] + beta * B[i];
   return 0;
 }
@@ -981,26 +1132,14 @@ int ec_p_add_scaled(ec_p_ctx_t *ctx, const float *A, float alpha, const float *B
 int ec_p_act_inplace(ec_p_ctx_t *ctx, float *X, size_t n, ec_p_act_t act) {
   if (!ctx || !X) return -1;
   if (n == 0 || act == EC_P_ACT_NONE) return 0;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_act_inplace(X, n, act, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, act_inplace, X, n, act);
   for (size_t i = 0; i < n; i++) X[i] = apply_act(X[i], act);
   return 0;
 }
 
 int ec_p_chw_to_hwc(ec_p_ctx_t *ctx, const float *X, float *Y, int C, int H, int W) {
   if (!ctx || !X || !Y || C <= 0 || H <= 0 || W <= 0) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_chw_to_hwc(X, Y, C, H, W, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, chw_to_hwc, X, Y, C, H, W);
   size_t hw = (size_t)H * (size_t)W;
   for (int c = 0; c < C; c++) {
     for (size_t p = 0; p < hw; p++) {
@@ -1012,13 +1151,7 @@ int ec_p_chw_to_hwc(ec_p_ctx_t *ctx, const float *X, float *Y, int C, int H, int
 
 int ec_p_hwc_to_chw(ec_p_ctx_t *ctx, const float *X, float *Y, int C, int H, int W) {
   if (!ctx || !X || !Y || C <= 0 || H <= 0 || W <= 0) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_hwc_to_chw(X, Y, C, H, W, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, hwc_to_chw, X, Y, C, H, W);
   size_t hw = (size_t)H * (size_t)W;
   for (int c = 0; c < C; c++) {
     for (size_t p = 0; p < hw; p++) {
@@ -1032,13 +1165,7 @@ int ec_p_bilinear_resize(
     ec_p_ctx_t *ctx, const float *X, float *Y,
     int C, int H_in, int W_in, int H_out, int W_out, int align_corners) {
   if (!ctx || !X || !Y || C <= 0 || H_in <= 0 || W_in <= 0 || H_out <= 0 || W_out <= 0) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_bilinear_resize(X, Y, C, H_in, W_in, H_out, W_out, align_corners, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, bilinear_resize, X, Y, C, H_in, W_in, H_out, W_out, align_corners);
   float scale_h = align_corners
                       ? ((H_out > 1) ? (float)(H_in - 1) / (float)(H_out - 1) : 0.0f)
                       : ((float)H_in / (float)H_out);
@@ -1082,13 +1209,7 @@ int ec_p_maxpool2d(
   int H_out = (H + 2 * pad - k) / stride + 1;
   int W_out = (W + 2 * pad - k) / stride + 1;
   if (H_out <= 0 || W_out <= 0) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_maxpool2d(X, Y, C, H, W, k, stride, pad, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, maxpool2d, X, Y, C, H, W, k, stride, pad);
   for (int c = 0; c < C; c++) {
     const float *xc = X + (size_t)c * (size_t)H * (size_t)W;
     float *yc = Y + (size_t)c * (size_t)H_out * (size_t)W_out;
@@ -1116,13 +1237,7 @@ int ec_p_concat_c(
     ec_p_ctx_t *ctx, const float *A, int Ca, const float *B, int Cb,
     float *Y, int H, int W) {
   if (!ctx || !A || !B || !Y || Ca < 0 || Cb < 0 || H <= 0 || W <= 0) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_concat_c(A, Ca, B, Cb, Y, H, W, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, concat_c, A, Ca, B, Cb, Y, H, W);
   size_t hw = (size_t)H * (size_t)W;
   if (Ca > 0) memcpy(Y, A, (size_t)Ca * hw * sizeof(float));
   if (Cb > 0) memcpy(Y + (size_t)Ca * hw, B, (size_t)Cb * hw * sizeof(float));
@@ -1137,13 +1252,7 @@ int ec_p_window_partition(
   int Wp = ((W + win - 1) / win) * win;
   if (out_Hp) *out_Hp = Hp;
   if (out_Wp) *out_Wp = Wp;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_window_partition(X, W_out, H, W, Hp, Wp, C, win, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, window_partition, X, W_out, H, W, Hp, Wp, C, win);
   int nwh = Hp / win;
   int nww = Wp / win;
   for (int wy = 0; wy < nwh; wy++) {
@@ -1170,13 +1279,7 @@ int ec_p_window_unpartition(
     ec_p_ctx_t *ctx, const float *W_in, float *Y,
     int H, int W, int Hp, int Wp, int C, int win) {
   if (!ctx || !W_in || !Y || H <= 0 || W <= 0 || Hp < H || Wp < W || C <= 0 || win <= 0) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_window_unpartition(W_in, Y, H, W, Hp, Wp, C, win, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, window_unpartition, W_in, Y, H, W, Hp, Wp, C, win);
   int nww = Wp / win;
   for (int y = 0; y < H; y++) {
     int wy = y / win, ly = y % win;
@@ -1195,13 +1298,7 @@ int ec_p_rope_2d(
     int batch, int H_grid, int W_grid, int n_heads, int head_dim, float theta_base) {
   if (!ctx || !Q || batch <= 0 || H_grid <= 0 || W_grid <= 0 || n_heads <= 0 || head_dim < 4 || (head_dim % 4) != 0)
     return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_rope_2d(Q, K, batch, H_grid, W_grid, n_heads, head_dim, theta_base, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, rope_2d, Q, K, batch, H_grid, W_grid, n_heads, head_dim, theta_base);
   int half = head_dim / 2;   // split: [0..half-1] for Y axis, [half..head_dim-1] for X axis
   int qtr  = head_dim / 4;   // pairs per axis
   int N = H_grid * W_grid;
@@ -1254,14 +1351,8 @@ int ec_p_split_qkv_rope_2d(
   if (!ctx || !QKV || !Q || !K || !V || batch <= 0 || H_grid <= 0 || W_grid <= 0 ||
       n_heads <= 0 || head_dim <= 0) return -1;
   if (apply_rope && (head_dim < 4 || (head_dim % 4) != 0)) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_split_qkv_rope_2d(QKV, Q, K, V, batch, H_grid, W_grid, n_heads, head_dim,
-                                       apply_rope, theta_base, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, split_qkv_rope_2d, QKV, Q, K, V, batch, H_grid, W_grid, n_heads, head_dim,
+                    apply_rope, theta_base);
   int N = H_grid * W_grid;
   int D = n_heads * head_dim;
   size_t tot_tok = (size_t)batch * (size_t)N;
@@ -1285,13 +1376,7 @@ int ec_p_mha(
   if (!ctx || !Q || !K || !V || !O || batch <= 0 || n_q <= 0 || n_kv <= 0 || n_heads <= 0 || head_dim <= 0)
     return -1;
   if (scale <= 0.0f) scale = 1.0f / sqrtf((float)head_dim);
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_mha(Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim, scale, is_causal, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, mha, Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim, scale, is_causal);
   int D_all = n_heads * head_dim;
   for (int b = 0; b < batch; b++) {
     for (int h = 0; h < n_heads; h++) {
@@ -1706,6 +1791,24 @@ int ec_p_ms_deform_attn_forward(
 #else
     goto cleanup;
 #endif
+  } else if (ctx->dev == EC_P_DEV_VULKAN) {
+#ifdef EC_PERCEPTION_VULKAN
+    if (ec_p_vk_ms_deform_sample(ctx, ref_pts, b_off.data, b_attn.data,
+                                 val_ptrs, H_lvls, W_lvls,
+                                 b_sampled.data, N_q, D, nH, nL, nP) != 0)
+      goto cleanup;
+#else
+    goto cleanup;
+#endif
+  } else if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    if (ec_p_mtl_ms_deform_sample(ctx, ref_pts, b_off.data, b_attn.data,
+                                  val_ptrs, H_lvls, W_lvls,
+                                  b_sampled.data, N_q, D, nH, nL, nP) != 0)
+      goto cleanup;
+#else
+    goto cleanup;
+#endif
   } else {
     // Pure C11 reference multi-scale bilinear sampling + softmax over (L * P) per head
     int LP = nL * nP;
@@ -1926,13 +2029,7 @@ float ec_p_box_giou(const float a[4], const float b[4]) {
 int ec_p_dfl_decode(
     ec_p_ctx_t *ctx, const float *dfl_logits, float *out_ltrb, int N, int reg_max) {
   if (!ctx || !dfl_logits || !out_ltrb || N <= 0 || reg_max <= 0 || reg_max > 64) return -1;
-  if (ctx->dev == EC_P_DEV_CUDA) {
-#ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_dfl_decode(dfl_logits, out_ltrb, N, reg_max, ctx->cuda_stream);
-#else
-    return -1;
-#endif
-  }
+  EC_P_DISPATCH_GPU(ctx, dfl_decode, dfl_logits, out_ltrb, N, reg_max);
   for (int i = 0; i < N; i++) {
     for (int side = 0; side < 4; side++) {
       const float *row = dfl_logits + ((size_t)i * 4u + (size_t)side) * (size_t)reg_max;
@@ -2300,21 +2397,120 @@ int ec_p_export_depth_png(const char *path, const float *depth_hw, int H, int W)
   return rc;
 }
 
+// Zero-dep Netpbm (PPM P3/P6 & PGM P2/P5) reader supporting both ASCII and binary files
+static int pnm_next_token(FILE *f, char *tok, size_t cap) {
+  int c;
+  while ((c = fgetc(f)) != EOF) {
+    if (c == '#') {
+      while ((c = fgetc(f)) != EOF && c != '\n') {}
+      continue;
+    }
+    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+    size_t n = 0;
+    tok[n++] = (char)c;
+    while (n + 1 < cap && (c = fgetc(f)) != EOF) {
+      if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '#') {
+        if (c == '#') ungetc(c, f);
+        break;
+      }
+      tok[n++] = (char)c;
+    }
+    tok[n] = '\0';
+    return 0;
+  }
+  return -1;
+}
+
+static unsigned char *load_pnm_rgb(const char *path, int *out_w, int *out_h) {
+  FILE *f = fopen(path, "rb");
+  if (!f) return NULL;
+  char magic[8] = {0};
+  if (pnm_next_token(f, magic, sizeof magic) != 0 || magic[0] != 'P' ||
+      (magic[1] != '2' && magic[1] != '3' && magic[1] != '5' && magic[1] != '6') || magic[2] != '\0') {
+    fclose(f);
+    return NULL;
+  }
+  char sw[32], sh[32], sm[32];
+  if (pnm_next_token(f, sw, sizeof sw) != 0 ||
+      pnm_next_token(f, sh, sizeof sh) != 0 ||
+      pnm_next_token(f, sm, sizeof sm) != 0) {
+    fclose(f);
+    return NULL;
+  }
+  int w = atoi(sw), h = atoi(sh), maxv = atoi(sm);
+  if (w <= 0 || h <= 0 || w > 16384 || h > 16384 || maxv <= 0 || maxv > 65535) {
+    fclose(f);
+    return NULL;
+  }
+  size_t npix = (size_t)w * (size_t)h;
+  unsigned char *rgb = (unsigned char *)malloc(npix * 3u);
+  if (!rgb) { fclose(f); return NULL; }
+  int is_color = (magic[1] == '3' || magic[1] == '6');
+  int is_bin   = (magic[1] == '5' || magic[1] == '6');
+  if (is_bin) {
+    if (maxv > 255) { free(rgb); fclose(f); return NULL; }
+    if (is_color) {
+      if (fread(rgb, 1, npix * 3u, f) != npix * 3u) { free(rgb); fclose(f); return NULL; }
+    } else {
+      unsigned char *gray = (unsigned char *)malloc(npix);
+      if (!gray || fread(gray, 1, npix, f) != npix) { free(gray); free(rgb); fclose(f); return NULL; }
+      for (size_t i = 0; i < npix; i++) { rgb[i * 3u] = rgb[i * 3u + 1u] = rgb[i * 3u + 2u] = gray[i]; }
+      free(gray);
+    }
+    if (maxv != 255) {
+      for (size_t i = 0; i < npix * 3u; i++) rgb[i] = (unsigned char)((rgb[i] * 255u) / (unsigned)maxv);
+    }
+  } else {
+    char tok[32];
+    for (size_t i = 0; i < npix; i++) {
+      if (is_color) {
+        for (int c = 0; c < 3; c++) {
+          if (pnm_next_token(f, tok, sizeof tok) != 0) { free(rgb); fclose(f); return NULL; }
+          int v = atoi(tok);
+          if (v < 0) v = 0;
+          if (v > maxv) v = maxv;
+          rgb[i * 3u + (size_t)c] = (unsigned char)((v * 255) / maxv);
+        }
+      } else {
+        if (pnm_next_token(f, tok, sizeof tok) != 0) { free(rgb); fclose(f); return NULL; }
+        int v = atoi(tok);
+        if (v < 0) v = 0;
+        if (v > maxv) v = maxv;
+        unsigned char g = (unsigned char)((v * 255) / maxv);
+        rgb[i * 3u] = rgb[i * 3u + 1u] = rgb[i * 3u + 2u] = g;
+      }
+    }
+  }
+  fclose(f);
+  *out_w = w;
+  *out_h = h;
+  return rgb;
+}
+
 int ec_p_load_image_chw(
     const char *path, int dst_H, int dst_W,
     const float mean[3], const float std[3],
     float **out_chw, int *orig_W, int *orig_H) {
   if (!path || !out_chw || dst_H <= 0 || dst_W <= 0) return -1;
-  int w = 0, h = 0, ch = 0;
-  unsigned char *img = stbi_load(path, &w, &h, &ch, 3);
-  if (!img || w <= 0 || h <= 0) { if (img) stbi_image_free(img); return -1; }
+  int w = 0, h = 0, ch = 0, from_pnm = 0;
+  unsigned char *img = load_pnm_rgb(path, &w, &h);
+  if (img) {
+    from_pnm = 1;
+  } else {
+    img = stbi_load(path, &w, &h, &ch, 3);
+  }
+  if (!img || w <= 0 || h <= 0) {
+    if (img) { if (from_pnm) free(img); else stbi_image_free(img); }
+    return -1;
+  }
   if (orig_W) *orig_W = w;
   if (orig_H) *orig_H = h;
 
   float *src_chw = (float *)malloc(3u * (size_t)h * (size_t)w * sizeof(float));
   float *dst_chw = (float *)malloc(3u * (size_t)dst_H * (size_t)dst_W * sizeof(float));
   if (!src_chw || !dst_chw) {
-    free(src_chw); free(dst_chw); stbi_image_free(img);
+    free(src_chw); free(dst_chw);
+    if (from_pnm) free(img); else stbi_image_free(img);
     return -1;
   }
   float m0 = mean ? mean[0] : 0.485f, m1 = mean ? mean[1] : 0.456f, m2 = mean ? mean[2] : 0.406f;
@@ -2325,7 +2521,7 @@ int ec_p_load_image_chw(
     src_chw[1 * hw + i] = ((float)img[i * 3 + 1] / 255.0f - m1) / s1;
     src_chw[2 * hw + i] = ((float)img[i * 3 + 2] / 255.0f - m2) / s2;
   }
-  stbi_image_free(img);
+  if (from_pnm) free(img); else stbi_image_free(img);
 
   ec_p_ctx_t cpu_ctx;
   ec_p_ctx_init(&cpu_ctx, EC_P_DEV_CPU);

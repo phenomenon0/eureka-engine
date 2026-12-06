@@ -14,9 +14,9 @@ static void usage(void) {
       "Usage: ec-perception-cli <command> [args]\n"
       "Commands:\n"
       "  probe        <model.safetensors>\n"
-      "  segment      <model.safetensors> <image> [--text \"...\"] [--out mask.png] [--cpu|--cuda] [--fast|--exact]\n"
-      "  detect       <model.safetensors> <image> [--text \"a . b\"] [--thresh 0.3] [--iou 0.45] [--cpu|--cuda] [--fast|--exact]\n"
-      "  depth        <model.safetensors> <image> [--out depth.png] [--cpu|--cuda] [--fast|--exact]\n"
+      "  segment      <model.safetensors> <image> [--text \"...\"] [--out mask.png] [--cpu|--cuda|--vulkan|--metal] [--fast|--exact]\n"
+      "  detect       <model.safetensors> <image> [--text \"a . b\"] [--thresh 0.3] [--iou 0.45] [--cpu|--cuda|--vulkan|--metal] [--fast|--exact]\n"
+      "  depth        <model.safetensors> <image> [--out depth.png] [--cpu|--cuda|--vulkan|--metal] [--fast|--exact]\n"
       "  gen-fixtures <out_dir>\n");
 }
 
@@ -64,7 +64,9 @@ int main(int argc, char **argv) {
   const char *text       = NULL;
   const char *out_path   = NULL;
   float thresh = 0.30f, iou = 0.45f;
-  ec_p_dev_t dev = ec_p_cuda_available() ? EC_P_DEV_CUDA : EC_P_DEV_CPU;
+  ec_p_dev_t dev = ec_p_cuda_available() ? EC_P_DEV_CUDA :
+                   ec_p_vulkan_available() ? EC_P_DEV_VULKAN :
+                   ec_p_metal_available() ? EC_P_DEV_METAL : EC_P_DEV_CPU;
   ec_p_tier_t tier = EC_P_TIER_FAST;
 
   for (int i = 4; i < argc; i++) {
@@ -74,6 +76,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--iou") && i + 1 < argc) iou = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--cpu")) dev = EC_P_DEV_CPU;
     else if (!strcmp(argv[i], "--cuda")) dev = EC_P_DEV_CUDA;
+    else if (!strcmp(argv[i], "--vulkan")) dev = EC_P_DEV_VULKAN;
+    else if (!strcmp(argv[i], "--metal")) dev = EC_P_DEV_METAL;
     else if (!strcmp(argv[i], "--fast")) tier = EC_P_TIER_FAST;
     else if (!strcmp(argv[i], "--exact")) tier = EC_P_TIER_EXACT;
     else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 1; }
@@ -111,7 +115,7 @@ int main(int argc, char **argv) {
     ec_sam3_result_t res;
     if (ec_sam3_segment_image(m, img, cfg->img_size, cfg->img_size, &pr, &res) == 0) {
       printf("arch=%s dev=%s presence=%.4f dets=%d elapsed_ms=%.3f\n",
-             ec_p_arch_name(cfg->arch), dev == EC_P_DEV_CUDA ? "cuda" : "cpu",
+             ec_p_arch_name(cfg->arch), ec_p_dev_name(dev),
              res.presence_prob, res.n_dets, res.elapsed_ms);
       for (int i = 0; i < res.n_dets; i++) {
         printf("  [%d] box=(%.1f,%.1f,%.1f,%.1f) score=%.4f iou=%.4f stab=%.4f\n",
@@ -144,7 +148,7 @@ int main(int argc, char **argv) {
     ec_detect_result_t res;
     if (ec_detect_run(m, img, cfg->img_size, cfg->img_size, text, thresh, iou, 32, &res) == 0) {
       printf("arch=%s dev=%s dets=%d elapsed_ms=%.3f\n",
-             ec_p_arch_name(cfg->arch), dev == EC_P_DEV_CUDA ? "cuda" : "cpu",
+             ec_p_arch_name(cfg->arch), ec_p_dev_name(dev),
              res.n_dets, res.elapsed_ms);
       for (int i = 0; i < res.n_dets; i++) {
         printf("  [%d] cls=%d box=(%.1f,%.1f,%.1f,%.1f) score=%.4f\n",
@@ -174,7 +178,7 @@ int main(int argc, char **argv) {
     ec_depth_result_t res;
     if (ec_depth_run(m, img, cfg->img_size, cfg->img_size, &res) == 0) {
       printf("arch=%s dev=%s min=%.4f max=%.4f has_conf=%d elapsed_ms=%.3f\n",
-             ec_p_arch_name(cfg->arch), dev == EC_P_DEV_CUDA ? "cuda" : "cpu",
+             ec_p_arch_name(cfg->arch), ec_p_dev_name(dev),
              res.min_depth, res.max_depth, res.confidence != NULL, res.elapsed_ms);
       if (out_path) ec_p_export_depth_png(out_path, res.depth, res.out_H, res.out_W);
       ec_depth_result_free(&res);

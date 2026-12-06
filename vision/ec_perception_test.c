@@ -17,6 +17,7 @@
 #endif
 
 #include "ec_detect.h"
+#include "ec_media.h"
 #include "ec_perception.h"
 #include "ec_sam3.h"
 #if !defined(_WIN32)
@@ -112,6 +113,7 @@ static void make_scene(float *chw, int H, int W, int has_ball, float cx, float c
 // ---------------------------------------------------------------------------
 
 static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_dir) {
+  const char *gname = gpu ? ec_p_dev_name(gpu->dev) : "gpu";
   printf("\n=== Suite 1: Shared Vision Primitives & Multi-Dtype Parity ===\n");
 
   // 1A. Multi-dtype Linear (F32, F16, BF16, FP8_E4M3, I8)
@@ -188,17 +190,17 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
         float *y_gpu = (float *)xmalloc((size_t)M * (size_t)N * sizeof(float));
         ec_p_buf_download(gpu, y_gpu, &dy, dy.count);
         float cg_err = max_abs_diff(y_cpu, y_gpu, dy.count);
-        CHECK(cg_err <= 1e-5f, "linear[%s] CPU vs CUDA EXACT max_err=%.2e (<= 1e-5)", dtn[di], cg_err);
+        CHECK(cg_err <= 1e-5f, "linear[%s] CPU vs %s EXACT max_err=%.2e (<= 1e-5)", dtn[di], gname, cg_err);
 
-        // FAST TensorCore HMMA (F16/BF16/FP8/F32) & IMMA/DP4A (I8) parity check on odd dims
+        // FAST TensorCore / GPU fast-path parity check on odd dims
         float tc_tol[5] = { 2e-3f, 2e-3f, 2e-2f, 2e-3f, 5e-2f };
         ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
         ec_p_linear(gpu, dx.data, &wg, &bg, dr.data, dy.data, M, N, K, EC_P_ACT_GELU);
         ec_p_buf_download(gpu, y_gpu, &dy, dy.count);
         ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
         float tc_err = max_abs_diff(y_cpu, y_gpu, dy.count);
-        CHECK(tc_err <= tc_tol[di], "linear[%s] CPU vs CUDA FAST-TC (odd) max_err=%.2e (<= %.1e)",
-              dtn[di], tc_err, tc_tol[di]);
+        CHECK(tc_err <= tc_tol[di], "linear[%s] CPU vs %s FAST (odd) max_err=%.2e (<= %.1e)",
+              dtn[di], gname, tc_err, tc_tol[di]);
         free(y_gpu);
         ec_p_buf_free(&dx); ec_p_buf_free(&dr); ec_p_buf_free(&dy);
         ec_p_weight_free(&wg); ec_p_weight_free(&bg);
@@ -317,24 +319,24 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
     ec_p_conv2d(cpu, x, &wc, &bc, yc, C, H, W, C, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU);
     ec_p_conv2d(gpu, dx.data, &wg, &bg, dy.data, C, H, W, C, 3, 3, 1, 1, 1, 1, 1, 1, 1, EC_P_ACT_SILU);
     ec_p_buf_download(gpu, yg, &dy, dy.count);
-    CHECK(max_abs_diff(yc, yg, dy.count) <= 1e-5f, "conv2d CPU vs CUDA max_err=%.2e", max_abs_diff(yc, yg, dy.count));
+    CHECK(max_abs_diff(yc, yg, dy.count) <= 1e-5f, "conv2d CPU vs %s max_err=%.2e", gname, max_abs_diff(yc, yg, dy.count));
 
     // GroupNorm + GELU
     ec_p_groupnorm(cpu, x, &bc, &bc, yc, C, H, W, 4, 1e-5f, EC_P_ACT_GELU);
     ec_p_groupnorm(gpu, dx.data, &bg, &bg, dy.data, C, H, W, 4, 1e-5f, EC_P_ACT_GELU);
     ec_p_buf_download(gpu, yg, &dy, dy.count);
-    CHECK(max_abs_diff(yc, yg, dy.count) <= 1e-5f, "groupnorm CPU vs CUDA max_err=%.2e", max_abs_diff(yc, yg, dy.count));
+    CHECK(max_abs_diff(yc, yg, dy.count) <= 1e-5f, "groupnorm CPU vs %s max_err=%.2e", gname, max_abs_diff(yc, yg, dy.count));
 
     // LayerNorm & RMSNorm
     ec_p_layernorm(cpu, x, &bc, &bc, yc, N, C, 1e-6f);
     ec_p_layernorm(gpu, dx.data, &bg, &bg, dy.data, N, C, 1e-6f);
     ec_p_buf_download(gpu, yg, &dy, dy.count);
-    CHECK(max_abs_diff(yc, yg, dy.count) <= 1e-5f, "layernorm CPU vs CUDA max_err=%.2e", max_abs_diff(yc, yg, dy.count));
+    CHECK(max_abs_diff(yc, yg, dy.count) <= 1e-5f, "layernorm CPU vs %s max_err=%.2e", gname, max_abs_diff(yc, yg, dy.count));
 
     ec_p_rmsnorm(cpu, x, &bc, yc, N, C, 1e-6f);
     ec_p_rmsnorm(gpu, dx.data, &bg, dy.data, N, C, 1e-6f);
     ec_p_buf_download(gpu, yg, &dy, dy.count);
-    CHECK(max_abs_diff(yc, yg, dy.count) <= 1e-5f, "rmsnorm CPU vs CUDA max_err=%.2e", max_abs_diff(yc, yg, dy.count));
+    CHECK(max_abs_diff(yc, yg, dy.count) <= 1e-5f, "rmsnorm CPU vs %s max_err=%.2e", gname, max_abs_diff(yc, yg, dy.count));
 
     // 2D RoPE + FlashAttention-2 (head_dim=64, 2 heads -> D=128)
     {
@@ -360,7 +362,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
       ec_p_mha(gpu, dq.data, dk.data, dv.data, do_.data, 1, Nt, Nt, nH, Dh, 0.0f, 0);
       ec_p_buf_download(gpu, og, &do_, qn);
       float ferr = max_abs_diff(oc, og, qn);
-      CHECK(ferr <= 1e-5f, "2D RoPE + FlashAttn-2 (d=64) CPU vs CUDA max_err=%.2e", ferr);
+      CHECK(ferr <= 1e-5f, "2D RoPE + FlashAttn-2 (d=64) CPU vs %s max_err=%.2e", gname, ferr);
 
       free(qh); free(kh); free(vh); free(oc); free(og);
       ec_p_buf_free(&dq); ec_p_buf_free(&dk); ec_p_buf_free(&dv); ec_p_buf_free(&do_);
@@ -380,7 +382,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
       ec_p_dfl_decode(cpu, dl, oc, Nd, RM);
       ec_p_dfl_decode(gpu, ddl.data, dlo.data, Nd, RM);
       ec_p_buf_download(gpu, og, &dlo, dlo.count);
-      CHECK(max_abs_diff(oc, og, dlo.count) <= 1e-5f, "DFL decode CPU vs CUDA max_err=%.2e", max_abs_diff(oc, og, dlo.count));
+      CHECK(max_abs_diff(oc, og, dlo.count) <= 1e-5f, "DFL decode CPU vs %s max_err=%.2e", gname, max_abs_diff(oc, og, dlo.count));
       free(dl); free(oc); free(og);
       ec_p_buf_free(&ddl); ec_p_buf_free(&dlo);
     }
@@ -413,7 +415,7 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
       int eq = (kg == kc);
       for (int i = 0; i < kc && eq; i++)
         if (out_c[i].class_id != out_g[i].class_id || fabsf(out_c[i].score - out_g[i].score) > 1e-6f) eq = 0;
-      CHECK(eq, "CUDA bitmask NMS exact match vs CPU (kept=%d)", kg);
+      CHECK(eq, "%s NMS exact match vs CPU (kept=%d)", gname, kg);
     }
 
     // RLE round-trip + Polygon + PNG export
@@ -473,10 +475,11 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
   float *scene = (float *)xmalloc(3u * 64u * 64u * sizeof(float));
   make_scene(scene, 64, 64, 1, 32.0f, 32.0f, 14.0f);
 
+  const char *gname = gpu ? ec_p_dev_name(gpu->dev) : "gpu";
   ec_sam3_model_t *m_cpu = NULL, *m_gpu = NULL;
   CHECK(ec_sam3_load(cpu, p_f32, &m_cpu, err, sizeof err) == 0, "load SAM 3 F32 on CPU (%s)", err);
   if (gpu) {
-    CHECK(ec_sam3_load(gpu, p_f32, &m_gpu, err, sizeof err) == 0, "load SAM 3 F32 on CUDA (%s)", err);
+    CHECK(ec_sam3_load(gpu, p_f32, &m_gpu, err, sizeof err) == 0, "load SAM 3 F32 on %s (%s)", gname, err);
   }
 
   // Presence-Head Anti-Hallucination Gate Test: "red ball" (present) vs "unicorn" (absent)
@@ -516,7 +519,7 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
                                     (size_t)r_pos_c.mask_H * (size_t)r_pos_c.mask_W)
                      : 1.0f;
     CHECK(perr <= 1e-5f && merr <= 1e-5f && r_neg_g.n_dets == 0,
-          "SAM 3 F32 CPU vs CUDA parity: presence_err=%.2e mask_err=%.2e (<= 1e-5)", perr, merr);
+          "SAM 3 F32 CPU vs %s parity: presence_err=%.2e mask_err=%.2e (<= 1e-5)", gname, perr, merr);
     ec_sam3_result_free(&r_pos_g);
     ec_sam3_result_free(&r_neg_g);
 
@@ -531,7 +534,7 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
                                       (size_t)r_pos_c.mask_H * (size_t)r_pos_c.mask_W)
                        : 1.0f;
       CHECK(e16 <= 1e-3f && me16 <= 1e-3f,
-            "SAM 3 FP16 CUDA vs F32 CPU parity: pres_err=%.2e mask_err=%.2e (<= 1e-3)", e16, me16);
+            "SAM 3 FP16 %s vs F32 CPU parity: pres_err=%.2e mask_err=%.2e (<= 1e-3)", gname, e16, me16);
       ec_sam3_result_free(&rf16);
       ec_sam3_free(m_f16);
     }
@@ -544,7 +547,7 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
                                       (size_t)r_pos_c.mask_H * (size_t)r_pos_c.mask_W)
                        : 1.0f;
       CHECK(ebf <= 1e-3f && mebf <= 1e-2f,
-            "SAM 3 BF16 CUDA vs F32 CPU parity: pres_err=%.2e mask_err=%.2e", ebf, mebf);
+            "SAM 3 BF16 %s vs F32 CPU parity: pres_err=%.2e mask_err=%.2e", gname, ebf, mebf);
       ec_sam3_result_free(&rbf);
       ec_sam3_free(m_bf16);
     }
@@ -595,7 +598,7 @@ static void test_sam3_and_video(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tm
                                       (size_t)r3c.mask_H * (size_t)r3c.mask_W)
                        : 1.0f;
       CHECK(tid_g == tid_c && r2g.n_dets == 0 && r3g.n_dets == 1 && terr <= 1e-5f,
-            "SAM 3 4-frame video tracker CPU vs CUDA parity (frame 3 mask_err=%.2e <= 1e-5)", terr);
+            "SAM 3 4-frame video tracker CPU vs %s parity (frame 3 mask_err=%.2e <= 1e-5)", gname, terr);
       ec_sam3_result_free(&r0g); ec_sam3_result_free(&r1g); ec_sam3_result_free(&r2g); ec_sam3_result_free(&r3g);
     }
     ec_sam3_tracker_free(&tr_g);
@@ -641,7 +644,8 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
           "run %s CPU (dets=%d, top_score=%.4f)", ec_p_arch_name(a), rc.n_dets, rc.n_dets > 0 ? rc.dets[0].score : 0.0f);
 
     if (gpu) {
-      CHECK(ec_detect_load(gpu, path, &mg, err, sizeof err) == 0, "load %s CUDA", ec_p_arch_name(a));
+      const char *gname = ec_p_dev_name(gpu->dev);
+      CHECK(ec_detect_load(gpu, path, &mg, err, sizeof err) == 0, "load %s %s", ec_p_arch_name(a), gname);
       ec_detect_result_t rg = {0};
       ec_detect_run(mg, scene, 64, 64, "red ball . dog . car", 0.15f, 0.45f, 16, &rg);
       float derr = 0.0f;
@@ -652,8 +656,8 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
         if (ds > derr) derr = ds;
         if (dx > derr) derr = dx;
       }
-      CHECK(cnt_ok && derr <= 1e-4f, "%s CPU vs CUDA parity: dets=%d/%d max_err=%.2e",
-            ec_p_arch_name(a), rg.n_dets, rc.n_dets, derr);
+      CHECK(cnt_ok && derr <= 1e-4f, "%s CPU vs %s parity: dets=%d/%d max_err=%.2e",
+            ec_p_arch_name(a), gname, rg.n_dets, rc.n_dets, derr);
       ec_detect_result_free(&rg);
       ec_detect_free(mg);
     }
@@ -690,7 +694,7 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
       float err_d = (dc.depth && dg.depth) ? max_abs_diff(dc.depth, dg.depth, 64u * 64u) : 1.0f;
       float err_c = (dc.confidence && dg.confidence) ? max_abs_diff(dc.confidence, dg.confidence, 64u * 64u) : 0.0f;
       CHECK(err_d <= 1e-5f && err_c <= 1e-5f,
-            "%s CPU vs CUDA parity: depth_err=%.2e conf_err=%.2e (<= 1e-5)", ec_p_arch_name(a), err_d, err_c);
+            "%s CPU vs %s parity: depth_err=%.2e conf_err=%.2e (<= 1e-5)", ec_p_arch_name(a), ec_p_dev_name(gpu->dev), err_d, err_c);
       ec_depth_result_free(&dg);
       ec_detect_free(mg);
     }
@@ -823,8 +827,8 @@ static void bench_vit_scale(
         ec_p_buf_download(gpu, gr_host, &by, by.count);
         float gdiff = max_abs_diff(cur_host, gr_host, by.count);
         free(gr_host);
-        CHECK(gdiff == 0.0f, "%s %s CUDA Graph (%d-blk) bit-exact replay diff=%.2e",
-              tag, modes_nm[mi], n_blocks, gdiff);
+        CHECK(gdiff == 0.0f, "%s %s %s Graph (%d-blk) bit-exact replay diff=%.2e",
+              tag, modes_nm[mi], ec_p_dev_name(gpu->dev), n_blocks, gdiff);
 
         for (int w = 0; w < 3; w++) ec_p_graph_replay(gpu, &gr);
         ec_p_ctx_sync(gpu);
@@ -925,7 +929,8 @@ static void run_benchmarks(ec_p_ctx_t *gpu, const char *tmp_dir) {
   ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
 
   // 3. Production-Scale ViT-Base (D=768, 12h, 256t, 12 blk) & ViT-Large (D=1024, 16h, 256t, 24 blk)
-  printf("\n  --- Production-Scale ViT-Base & ViT-Large (HMMA FP16/BF16 + IMMA INT8 + CUDA Graph) ---\n");
+  printf("\n  --- Production-Scale ViT-Base & ViT-Large (%s: FP16/BF16/INT8 + Graph Replay) ---\n",
+         ec_p_dev_name(gpu->dev));
   bench_vit_scale(gpu, "ViT-Base",  16, 16,  768, 3072, 12, 12, 8);
   bench_vit_scale(gpu, "ViT-Large", 16, 16, 1024, 4096, 16, 24, 8);
   free(scene);
@@ -979,6 +984,70 @@ static void test_vision_http_router(const char *tmp_dir) {
   CHECK(st == 200 && strstr(resp, "\"has_confidence\":true"),
         "HTTP POST /v1/vision/depth depthv3 status=%d", st);
 
+  // Real-image PNG, ASCII PPM (P3), Binary PPM (P6) & PGM (P2) decode + HTTP inference
+  {
+    const int IW = 32, IH = 32;
+    uint8_t *rgb = (uint8_t *)xmalloc((size_t)IW * (size_t)IH * 3u);
+    for (int y = 0; y < IH; y++) {
+      for (int x = 0; x < IW; x++) {
+        size_t idx = ((size_t)y * (size_t)IW + (size_t)x) * 3u;
+        int dx = x - 16, dy = y - 16;
+        if (dx * dx + dy * dy <= 49) {
+          rgb[idx + 0] = 245; rgb[idx + 1] = 20; rgb[idx + 2] = 20;
+        } else {
+          rgb[idx + 0] = 60;  rgb[idx + 1] = 65; rgb[idx + 2] = 70;
+        }
+      }
+    }
+    char png_p[512], p3_p[512], p6_p[512], p2_p[512];
+    snprintf(png_p, sizeof png_p, "%s/real_ball.png", tmp_dir);
+    snprintf(p3_p,  sizeof p3_p,  "%s/real_ball_p3.ppm", tmp_dir);
+    snprintf(p6_p,  sizeof p6_p,  "%s/real_ball_p6.ppm", tmp_dir);
+    snprintf(p2_p,  sizeof p2_p,  "%s/real_gray_p2.pgm", tmp_dir);
+
+    int w_png = (ec_export_png(png_p, rgb, (uint32_t)IW, (uint32_t)IH) == 0);
+    FILE *fp3 = fopen(p3_p, "wb");
+    if (fp3) {
+      fprintf(fp3, "P3\n# synthetic test ppm\n%d %d\n255\n", IW, IH);
+      for (int i = 0; i < IW * IH; i++) fprintf(fp3, "%u %u %u\n", rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]);
+      fclose(fp3);
+    }
+    FILE *fp6 = fopen(p6_p, "wb");
+    if (fp6) {
+      fprintf(fp6, "P6\n%d %d\n255\n", IW, IH);
+      fwrite(rgb, 1, (size_t)IW * (size_t)IH * 3u, fp6);
+      fclose(fp6);
+    }
+    FILE *fp2 = fopen(p2_p, "wb");
+    if (fp2) {
+      fprintf(fp2, "P2\n%d %d\n255\n", IW, IH);
+      for (int i = 0; i < IW * IH; i++) fprintf(fp2, "%u\n", rgb[i * 3]);
+      fclose(fp2);
+    }
+    free(rgb);
+
+    float *im_png = NULL, *im_p3 = NULL, *im_p6 = NULL, *im_p2 = NULL;
+    int ow = 0, oh = 0;
+    int l1 = w_png && (ec_p_load_image_chw(png_p, 64, 64, NULL, NULL, &im_png, &ow, &oh) == 0) && ow == IW && oh == IH;
+    int l2 = (ec_p_load_image_chw(p3_p, 64, 64, NULL, NULL, &im_p3, &ow, &oh) == 0) && ow == IW && oh == IH;
+    int l3 = (ec_p_load_image_chw(p6_p, 64, 64, NULL, NULL, &im_p6, &ow, &oh) == 0) && ow == IW && oh == IH;
+    int l4 = (ec_p_load_image_chw(p2_p, 64, 64, NULL, NULL, &im_p2, &ow, &oh) == 0) && ow == IW && oh == IH;
+    float p3_p6_diff = (l2 && l3) ? max_abs_diff(im_p3, im_p6, 3u * 64u * 64u) : 1.0f;
+    float png_p6_diff = (l1 && l3) ? max_abs_diff(im_png, im_p6, 3u * 64u * 64u) : 1.0f;
+    CHECK(l1 && l2 && l3 && l4 && p3_p6_diff == 0.0f && png_p6_diff == 0.0f,
+          "real-image decode PNG/P3/P6/P2 exact parity (p3-p6=%.2e png-p6=%.2e)", p3_p6_diff, png_p6_diff);
+    free(im_png); free(im_p3); free(im_p6); free(im_p2);
+
+    const char *q_png = "{\"model\":\"sam3\",\"image\":\"/artifacts/real_ball.png\",\"prompt\":\"red ball\"}";
+    int st_png = ec_vision_http_handle("POST", "/v1/vision/segment", q_png, strlen(q_png), tmp_dir, NULL, resp, 65536u);
+    const char *q_ppm = "{\"model\":\"rtdetr\",\"image\":\"real_ball_p3.ppm\"}";
+    int st_ppm = ec_vision_http_handle("POST", "/v1/vision/detect", q_ppm, strlen(q_ppm), tmp_dir, NULL, resp, 65536u);
+    const char *q_p6  = "{\"model\":\"depthv3\",\"image\":\"real_ball_p6.ppm\"}";
+    int st_p6  = ec_vision_http_handle("POST", "/v1/vision/depth", q_p6, strlen(q_p6), tmp_dir, NULL, resp, 65536u);
+    CHECK(st_png == 200 && st_ppm == 200 && st_p6 == 200,
+          "HTTP real-image segment(PNG=%d) detect(P3=%d) depth(P6=%d)", st_png, st_ppm, st_p6);
+  }
+
   // Security: path traversal & bad model suffix & non-existent session must return 400/404 cleanly
   const char *bad_img = "{\"model\":\"sam3\",\"image\":\"../../../../etc/passwd\"}";
   int s1 = ec_vision_http_handle("POST", "/v1/vision/segment", bad_img, strlen(bad_img), tmp_dir, NULL, resp, 65536u);
@@ -1017,11 +1086,20 @@ int main(int argc, char **argv) {
     return 1;
   }
   ec_p_ctx_t *gpu_ptr = NULL;
-  if (!cpu_only && ec_p_cuda_available() && ec_p_ctx_init(&gpu, EC_P_DEV_CUDA) == 0) {
-    gpu_ptr = &gpu;
+  if (!cpu_only) {
+    if (ec_p_cuda_available() && ec_p_ctx_init(&gpu, EC_P_DEV_CUDA) == 0) {
+      gpu_ptr = &gpu;
+    } else if (ec_p_vulkan_available() && ec_p_ctx_init(&gpu, EC_P_DEV_VULKAN) == 0) {
+      gpu_ptr = &gpu;
+    } else if (ec_p_metal_available() && ec_p_ctx_init(&gpu, EC_P_DEV_METAL) == 0) {
+      gpu_ptr = &gpu;
+    }
   }
-  printf("ec-perception-test: cuda_compiled=%d cuda_active=%d dir=%s\n",
-         ec_p_cuda_available(), gpu_ptr != NULL, tmp_dir);
+  printf("ec-perception-test: cuda=%d vulkan=%d metal=%d active=%s (%s) dir=%s\n",
+         ec_p_cuda_available(), ec_p_vulkan_available(), ec_p_metal_available(),
+         gpu_ptr ? ec_p_dev_name(gpu_ptr->dev) : "cpu",
+         gpu_ptr ? ec_p_ctx_device_name(gpu_ptr) : "cpu",
+         tmp_dir);
 
   test_primitives(&cpu, gpu_ptr, tmp_dir);
   test_sam3_and_video(&cpu, gpu_ptr, tmp_dir);

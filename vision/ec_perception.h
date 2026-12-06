@@ -20,8 +20,10 @@ extern "C" {
 // ---------------------------------------------------------------------------
 
 typedef enum {
-  EC_P_DEV_CPU  = 0,
-  EC_P_DEV_CUDA = 1,
+  EC_P_DEV_CPU    = 0,
+  EC_P_DEV_CUDA   = 1,
+  EC_P_DEV_VULKAN = 2,
+  EC_P_DEV_METAL  = 3,
 } ec_p_dev_t;
 
 typedef enum {
@@ -61,10 +63,11 @@ typedef struct {
 typedef struct ec_p_ctx_s {
   ec_p_dev_t       dev;
   ec_p_tier_t      tier;
-  void            *cuda_stream; // opaque cudaStream_t (NULL for CPU or default stream)
-  int              cuda_ready;
+  void            *cuda_stream; // opaque cudaStream_t (NULL for CPU/Vulkan/Metal)
+  void            *hal_ctx;     // opaque Vulkan or Metal backend state
+  int              cuda_ready;  // nonzero when GPU backend (CUDA/Vulkan/Metal) is active
   int              sm_major;    // CUDA SM major version (e.g. 7=Turing, 8=Ampere/Ada, 9=Hopper, 12=Blackwell)
-  float           *arena_ptr;   // pre-allocated zero-malloc device scratch arena (CUDA Graph safe!)
+  float           *arena_ptr;   // pre-allocated zero-malloc device scratch arena (Graph safe!)
   size_t           arena_cap;   // arena capacity in floats
   size_t           arena_top;   // bump-allocator watermark in floats
   int              graph_capturing;
@@ -79,6 +82,10 @@ void        ec_p_ctx_free(ec_p_ctx_t *ctx);
 void        ec_p_ctx_set_tier(ec_p_ctx_t *ctx, ec_p_tier_t tier);
 int         ec_p_arena_reserve(ec_p_ctx_t *ctx, size_t min_floats);
 int         ec_p_cuda_available(void);
+int         ec_p_vulkan_available(void);
+int         ec_p_metal_available(void);
+const char *ec_p_dev_name(ec_p_dev_t dev);
+const char *ec_p_ctx_device_name(const ec_p_ctx_t *ctx);
 void        ec_p_ctx_sync(ec_p_ctx_t *ctx);
 const char *ec_p_arch_name(ec_p_arch_t arch);
 
@@ -112,17 +119,18 @@ typedef struct {
 // Weight view directly referencing mmap'd safetensors (zero host copy) + optional GPU mirror.
 // Supports F32, F16, BF16, FP8_E4M3, and I8 (per-tensor or per-out-channel scale).
 typedef struct {
-  const void  *host_ptr;
-  void        *dev_ptr;
-  const float *host_scale; // optional per-out-channel scale [N_out]
-  float       *dev_scale;
-  float        scalar_scale;
-  ec_dtype_t   dtype;
-  int32_t      rank;
-  int64_t      shape[5];
-  size_t       nbytes;
-  size_t       n_scale;
-  ec_p_dev_t   dev;
+  const void        *host_ptr;
+  void              *dev_ptr;
+  const float       *host_scale; // optional per-out-channel scale [N_out]
+  float             *dev_scale;
+  float              scalar_scale;
+  ec_dtype_t         dtype;
+  int32_t            rank;
+  int64_t            shape[5];
+  size_t             nbytes;
+  size_t             n_scale;
+  ec_p_dev_t         dev;
+  struct ec_p_ctx_s *owner;      // owning context for Vulkan/Metal buffer deallocation
 } ec_p_weight_t;
 
 int  ec_p_buf_alloc(ec_p_ctx_t *ctx, ec_p_buf_t *b, size_t count);

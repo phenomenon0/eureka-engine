@@ -1004,8 +1004,8 @@ static int sam3_decode_core(
   dyn_w.shape[0] = N_obj; dyn_w.shape[1] = Mdim;
   dyn_w.scalar_scale = 1.0f;
   dyn_w.dev = ctx->dev;
-  if (ctx->dev == EC_P_DEV_CUDA) dyn_w.dev_ptr = b_m2.data;
-  else                           dyn_w.host_ptr = b_m2.data;
+  if (ctx->dev != EC_P_DEV_CPU) dyn_w.dev_ptr = b_m2.data;
+  else                          dyn_w.host_ptr = b_m2.data;
   if (ec_p_linear(ctx, b_pix_hwc.data, &dyn_w, NULL, NULL, b_mlog_hwc.data,
                   (int)n_pix, N_obj, Mdim, EC_P_ACT_NONE) != 0) goto cleanup;
   if (ec_p_hwc_to_chw(ctx, b_mlog_hwc.data, b_mlog_chw.data, N_obj, H0, W0) != 0) goto cleanup;

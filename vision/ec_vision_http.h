@@ -113,9 +113,11 @@ static int v_realpath_within(const char *candidate, const char *root_dir, char o
 
 static int v_ensure_ctx_locked(void) {
   if (g_vision_ctx_init) return 0;
-  ec_p_dev_t dev = ec_p_cuda_available() ? EC_P_DEV_CUDA : EC_P_DEV_CPU;
+  ec_p_dev_t dev = ec_p_cuda_available() ? EC_P_DEV_CUDA :
+                   ec_p_vulkan_available() ? EC_P_DEV_VULKAN :
+                   ec_p_metal_available() ? EC_P_DEV_METAL : EC_P_DEV_CPU;
   if (ec_p_ctx_init(&g_vision_ctx, dev) != 0) {
-    if (dev == EC_P_DEV_CUDA && ec_p_ctx_init(&g_vision_ctx, EC_P_DEV_CPU) == 0) {
+    if (dev != EC_P_DEV_CPU && ec_p_ctx_init(&g_vision_ctx, EC_P_DEV_CPU) == 0) {
       g_vision_ctx_init = 1;
       return 0;
     }
@@ -128,16 +130,18 @@ static int v_ensure_ctx_locked(void) {
 
 static void v_make_synthetic_scene(float *chw, int H, int W, int has_obj, float cx, float cy, float rad) {
   size_t hw = (size_t)H * (size_t)W;
+  if (!has_obj) {
+    memset(chw, 0, 3u * hw * sizeof(float));
+    return;
+  }
   for (int y = 0; y < H; y++) {
     for (int x = 0; x < W; x++) {
       size_t p = (size_t)y * (size_t)W + (size_t)x;
       float bg = 0.08f + 0.04f * sinf((float)x * 0.15f) * cosf((float)y * 0.15f);
       float r = bg, g = bg, b = bg;
-      if (has_obj) {
-        float dx = (float)x - cx, dy = (float)y - cy;
-        if (dx * dx + dy * dy <= rad * rad) {
-          r = 2.4f; g = -0.6f; b = -0.6f;
-        }
+      float dx = (float)x - cx, dy = (float)y - cy;
+      if (dx * dx + dy * dy <= rad * rad) {
+        r = 2.4f; g = -0.6f; b = -0.6f;
       }
       chw[0 * hw + p] = r;
       chw[1 * hw + p] = g;
@@ -382,16 +386,21 @@ static inline int ec_vision_http_handle(
       if (g_vision_sessions[i].in_use) active++;
     }
     int cuda_ok = ec_p_cuda_available();
+    int vk_ok   = ec_p_vulkan_available();
+    int mtl_ok  = ec_p_metal_available();
+    const char *be = g_vision_ctx_init ? ec_p_dev_name(g_vision_ctx.dev)
+                     : (cuda_ok ? "cuda" : vk_ok ? "vulkan" : mtl_ok ? "metal" : "cpu");
     pthread_mutex_unlock(&g_vision_mu);
     snprintf(resp, resp_cap,
         "{\"ok\":true,\"engine\":\"eureka-native-perception-v2\","
-        "\"backend\":\"%s\",\"cuda_available\":%s,"
+        "\"backend\":\"%s\",\"cuda_available\":%s,\"vulkan_available\":%s,\"metal_available\":%s,"
         "\"architectures\":[\"SAM3\",\"SAM2.1\",\"RT-DETR\",\"RF-DETR\",\"D-FINE\","
         "\"Grounding-DINO\",\"OWL-v2\",\"YOLOv11\",\"YOLOv12\",\"Depth-Anything-V2\",\"Depth-Anything-V3\"],"
         "\"active_track_sessions\":%d,\"max_track_sessions\":%d,"
         "\"routes\":[\"/v1/vision/health\",\"/v1/vision/segment\",\"/v1/vision/track\","
         "\"/v1/vision/detect\",\"/v1/vision/depth\"]}",
-        cuda_ok ? "cuda" : "cpu", cuda_ok ? "true" : "false", active, EC_VISION_MAX_SESSIONS);
+        be, cuda_ok ? "true" : "false", vk_ok ? "true" : "false", mtl_ok ? "true" : "false",
+        active, EC_VISION_MAX_SESSIONS);
     return 200;
   }
 
@@ -477,7 +486,7 @@ static inline int ec_vision_http_handle(
       }
     }
     const char *arch_nm = ec_p_arch_name(cfg->arch);
-    const char *be_nm = (g_vision_ctx.dev == EC_P_DEV_CUDA) ? "cuda" : "cpu";
+    const char *be_nm = ec_p_dev_name(g_vision_ctx.dev);
 
     ec_vjb_t jb = { resp, resp_cap, 0 };
     if (rc == 0) {
@@ -735,7 +744,7 @@ static inline int ec_vision_http_handle(
     int rc = ec_detect_run(m, img, cfg->img_size, cfg->img_size, text[0] ? text : NULL,
                            score_th, iou_th, max_dets, &res);
     const char *arch_nm = ec_p_arch_name(cfg->arch);
-    const char *be_nm = (g_vision_ctx.dev == EC_P_DEV_CUDA) ? "cuda" : "cpu";
+    const char *be_nm = ec_p_dev_name(g_vision_ctx.dev);
 
     ec_vjb_t jb = { resp, resp_cap, 0 };
     if (rc == 0) {
@@ -813,7 +822,7 @@ static inline int ec_vision_http_handle(
       }
     }
     const char *arch_nm = ec_p_arch_name(cfg->arch);
-    const char *be_nm = (g_vision_ctx.dev == EC_P_DEV_CUDA) ? "cuda" : "cpu";
+    const char *be_nm = ec_p_dev_name(g_vision_ctx.dev);
     if (rc == 0) {
       snprintf(resp, resp_cap,
           "{\"ok\":true,\"arch\":\"%s\",\"backend\":\"%s\",\"width\":%d,\"height\":%d,"
