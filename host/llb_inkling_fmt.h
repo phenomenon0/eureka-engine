@@ -1,16 +1,25 @@
 // host/llb_inkling_fmt.h — Native C11 container (.strata v1.1 + GGUF) & HF BPE tokenizer loader
 // for Eureka's unified single-engine Inkling 2 Mini (`inkling2_loop`) runtime.
-// Zero C++ / zero vendored Strata binary; uses engine's own tools/clef3/json.h + dlopen(libzstd).
+// Cross-platform (Linux / Windows / macOS), zero C++ / zero vendored Strata binary;
+// uses engine's own tools/clef3/json.h + cached dynamic libzstd loading.
 #ifndef LLB_INKLING_FMT_H
 #define LLB_INKLING_FMT_H
 
 #include <ctype.h>
-#include <dlfcn.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <dlfcn.h>
+#endif
 
 #include "../tools/clef3/json.h"
 
@@ -46,10 +55,10 @@ enum InkFmt {
   INK_F_F32      = 101,
   INK_F_BF16     = 102,
   INK_F_F16      = 103,
+  INK_F_Q8_0     = 108,
   INK_F_Q4K      = 112,
   INK_F_Q5K      = 113,
   INK_F_Q6K      = 114,
-  INK_F_Q8_0     = 108,
 };
 
 #pragma pack(push, 1)
@@ -170,12 +179,59 @@ typedef struct {
   InkBpe             bpe;
 } InkModelMeta;
 
+// Cross-platform HAL backend dispatch hook (CUDA / Vulkan / Metal / CPU)
+typedef enum {
+  INK_BACKEND_CPU    = 0,
+  INK_BACKEND_CUDA   = 1,
+  INK_BACKEND_VULKAN = 2,
+  INK_BACKEND_METAL  = 3,
+} InkBackendKind;
+
+typedef struct {
+  InkBackendKind kind;
+  const char*    name;
+  int (*available)(void);
+  int (*run_main)(int argc, char** argv);
+} InkHalHooks;
+
+static inline const InkHalHooks* ink_hal_register(const InkHalHooks* hooks, int set) {
+  static InkHalHooks g_hooks[4];
+  static int g_set[4];
+  if (!hooks) return NULL;
+  int k = (int)hooks->kind;
+  if (k < 0 || k >= 4) return NULL;
+  if (set) { g_hooks[k] = *hooks; g_set[k] = 1; }
+  return g_set[k] ? &g_hooks[k] : NULL;
+}
+
+static inline char* ink_strdup_safe(const char* s) {
+  if (!s) return NULL;
+  size_t n = strlen(s) + 1;
+  char* p = (char*)malloc(n);
+  if (p) memcpy(p, s, n);
+  return p;
+}
+
+static inline int ink_fseek64(FILE* fp, uint64_t off) {
+#ifdef _WIN32
+  return _fseeki64(fp, (int64_t)off, SEEK_SET);
+#elif defined(__APPLE__) || defined(__USE_LARGEFILE) || (defined(_POSIX_C_SOURCE) && _POSIX_C_SOURCE >= 200112L && !defined(__GLIBC__))
+  return fseeko(fp, (off_t)off, SEEK_SET);
+#else
+  return fseek(fp, (long)off, SEEK_SET);
+#endif
+}
+
 static inline int ink_fmt_from_str(const char* s) {
   if (!s) return -1;
   if (!strcmp(s, "F32") || !strcmp(s, "float32")) return INK_F_F32;
   if (!strcmp(s, "BF16") || !strcmp(s, "bfloat16")) return INK_F_BF16;
   if (!strcmp(s, "F16") || !strcmp(s, "float16")) return INK_F_F16;
   if (!strcmp(s, "Q8_ROW")) return INK_F_Q8ROW;
+  if (!strcmp(s, "Q8_0")) return INK_F_Q8_0;
+  if (!strcmp(s, "Q4_K") || !strcmp(s, "Q4_K_M")) return INK_F_Q4K;
+  if (!strcmp(s, "Q5_K") || !strcmp(s, "Q5_K_M")) return INK_F_Q5K;
+  if (!strcmp(s, "Q6_K")) return INK_F_Q6K;
   if (!strcmp(s, "S1_25")) return INK_F_S1_25;
   if (!strcmp(s, "S1_5")) return INK_F_S1_5;
   if (!strcmp(s, "S2_K")) return INK_F_S2;
@@ -204,23 +260,34 @@ static inline void ink_cfg_defaults(InkCfg* c) {
 }
 
 static inline void ink_cfg_build_visits(InkCfg* c) {
+  if (c->n_phys <= 0) c->n_phys = 1;
+  if (c->n_phys > INK_N_PHYS) c->n_phys = INK_N_PHYS;
+  if (c->core_start < 0) c->core_start = 0;
+  if (c->core_start > c->n_phys) c->core_start = c->n_phys;
+  if (c->core_end < c->core_start) c->core_end = c->core_start;
+  if (c->core_end > c->n_phys) c->core_end = c->n_phys;
+  if (c->num_passes < 1) c->num_passes = 1;
   int core_len = c->core_end - c->core_start;
   c->n_visits = c->core_start + c->num_passes * core_len + (c->n_phys - c->core_end);
+  if (c->n_visits < 1) c->n_visits = c->n_phys;
   if (c->n_visits > INK_N_VISITS) c->n_visits = INK_N_VISITS;
   int swa_i = 0, glob_i = 0;
   for (int v = 0; v < c->n_visits; v++) {
     int ip = 0, p = 0;
-    if (v < c->core_start) { ip = v; p = 0; }
-    else if (v < c->core_start + c->num_passes * core_len) {
+    if (core_len <= 0 || v < c->core_start) {
+      ip = (v < c->n_phys) ? v : (c->n_phys - 1);
+      p = 0;
+    } else if (v < c->core_start + c->num_passes * core_len) {
       ip = c->core_start + ((v - c->core_start) % core_len);
       p = (v - c->core_start) / core_len;
     } else {
       ip = c->core_end + (v - c->core_start - c->num_passes * core_len);
+      if (ip >= c->n_phys) ip = c->n_phys - 1;
       p = 0;
     }
     c->visit_to_phys[v] = ip;
     c->visit_to_pass[v] = p;
-    uint8_t swa = (ip < INK_N_PHYS) ? c->is_swa[ip] : 1;
+    uint8_t swa = (ip >= 0 && ip < INK_N_PHYS) ? c->is_swa[ip] : 1;
     c->visit_is_swa[v] = swa;
     c->visit_kv_slot[v] = swa ? swa_i++ : glob_i++;
   }
@@ -228,46 +295,71 @@ static inline void ink_cfg_build_visits(InkCfg* c) {
   c->n_global_visits = glob_i;
 }
 
-static inline const InkTensor* ink_find_trunk(const InkModelMeta* m, const char* name) {
-  for (int i = 0; i < m->n_trunk; i++) {
-    if (!strcmp(m->trunk[i].name, name)) return &m->trunk[i];
-  }
-  return NULL;
-}
-
-static inline const InkTensor* ink_find_dspark(const InkModelMeta* m, const char* name) {
-  for (int i = 0; i < m->n_dspark; i++) {
-    if (!strcmp(m->dspark[i].name, name)) return &m->dspark[i];
-    if (!strncmp(m->dspark[i].name, "dspark.", 7) && !strcmp(m->dspark[i].name + 7, name)) return &m->dspark[i];
-  }
-  return NULL;
-}
-
-// Dynamic ZSTD decompression via dlopen("libzstd.so.1") so engine_gpu needs no extra static link dep
+// Cross-platform cached dynamic ZSTD decompression (Linux / macOS / Windows, zero dlopen leak!)
 static inline int ink_zstd_decompress(const uint8_t* src, size_t src_sz, char** out, size_t* out_sz, char* err, size_t err_cap) {
   typedef unsigned long long (*fn_fcs)(const void*, size_t);
   typedef size_t (*fn_dec)(void*, size_t, const void*, size_t);
   typedef unsigned (*fn_iserr)(size_t);
-  void* lib = dlopen("libzstd.so.1", RTLD_LAZY);
-  if (!lib) lib = dlopen("libzstd.so", RTLD_LAZY);
-  if (!lib) { snprintf(err, err_cap, "libzstd.so.1 not found (needed for .strata manifest)"); return -1; }
-  fn_fcs get_fcs = (fn_fcs)dlsym(lib, "ZSTD_getFrameContentSize");
-  fn_dec decomp = (fn_dec)dlsym(lib, "ZSTD_decompress");
-  fn_iserr iserr = (fn_iserr)dlsym(lib, "ZSTD_isError");
-  if (!get_fcs || !decomp || !iserr) { snprintf(err, err_cap, "libzstd symbols missing"); return -1; }
-  unsigned long long rsz = get_fcs(src, src_sz);
+  static fn_fcs   s_get_fcs = NULL;
+  static fn_dec   s_decomp  = NULL;
+  static fn_iserr s_iserr   = NULL;
+  if (!s_get_fcs || !s_decomp || !s_iserr) {
+#ifdef _WIN32
+    static HMODULE s_lib = NULL;
+    if (!s_lib) s_lib = LoadLibraryA("libzstd.dll");
+    if (!s_lib) s_lib = LoadLibraryA("zstd.dll");
+    if (!s_lib) { snprintf(err, err_cap, "libzstd.dll/zstd.dll not found (needed for .strata manifest)"); return -1; }
+    s_get_fcs = (fn_fcs)(void*)GetProcAddress(s_lib, "ZSTD_getFrameContentSize");
+    s_decomp  = (fn_dec)(void*)GetProcAddress(s_lib, "ZSTD_decompress");
+    s_iserr   = (fn_iserr)(void*)GetProcAddress(s_lib, "ZSTD_isError");
+#elif defined(__APPLE__)
+    static void* s_lib = NULL;
+    if (!s_lib) s_lib = dlopen("libzstd.1.dylib", RTLD_LAZY);
+    if (!s_lib) s_lib = dlopen("/opt/homebrew/lib/libzstd.1.dylib", RTLD_LAZY);
+    if (!s_lib) s_lib = dlopen("libzstd.dylib", RTLD_LAZY);
+    if (!s_lib) { snprintf(err, err_cap, "libzstd.1.dylib not found (needed for .strata manifest)"); return -1; }
+    s_get_fcs = (fn_fcs)dlsym(s_lib, "ZSTD_getFrameContentSize");
+    s_decomp  = (fn_dec)dlsym(s_lib, "ZSTD_decompress");
+    s_iserr   = (fn_iserr)dlsym(s_lib, "ZSTD_isError");
+#else
+    static void* s_lib = NULL;
+    if (!s_lib) s_lib = dlopen("libzstd.so.1", RTLD_LAZY);
+    if (!s_lib) s_lib = dlopen("libzstd.so", RTLD_LAZY);
+    if (!s_lib) { snprintf(err, err_cap, "libzstd.so.1 not found (needed for .strata manifest)"); return -1; }
+    s_get_fcs = (fn_fcs)dlsym(s_lib, "ZSTD_getFrameContentSize");
+    s_decomp  = (fn_dec)dlsym(s_lib, "ZSTD_decompress");
+    s_iserr   = (fn_iserr)dlsym(s_lib, "ZSTD_isError");
+#endif
+    if (!s_get_fcs || !s_decomp || !s_iserr) {
+      snprintf(err, err_cap, "libzstd symbols missing");
+      return -1;
+    }
+  }
+  unsigned long long rsz = s_get_fcs(src, src_sz);
   if (rsz == (unsigned long long)-2 || rsz == (unsigned long long)-1 || rsz > (256ull << 20)) {
     snprintf(err, err_cap, "invalid or streaming ZSTD manifest size");
     return -1;
   }
   char* buf = (char*)malloc((size_t)rsz + 1);
   if (!buf) { snprintf(err, err_cap, "out of memory for manifest"); return -1; }
-  size_t got = decomp(buf, (size_t)rsz, src, src_sz);
-  if (iserr(got)) { free(buf); snprintf(err, err_cap, "ZSTD_decompress failed"); return -1; }
+  size_t got = s_decomp(buf, (size_t)rsz, src, src_sz);
+  if (s_iserr(got)) { free(buf); snprintf(err, err_cap, "ZSTD_decompress failed"); return -1; }
   buf[got] = 0;
   *out = buf;
   *out_sz = got;
   return 0;
+}
+
+static inline int ink_json_num_u64(const jv* v, uint64_t* out) {
+  if (!v || v->type != J_NUM || !isfinite(v->num) || v->num < 0.0 || v->num > 9007199254740992.0) return 0;
+  *out = (uint64_t)v->num;
+  return 1;
+}
+
+static inline int ink_json_num_i64(const jv* v, int64_t* out) {
+  if (!v || v->type != J_NUM || !isfinite(v->num) || v->num < -9007199254740992.0 || v->num > 9007199254740992.0) return 0;
+  *out = (int64_t)v->num;
+  return 1;
 }
 
 static inline int ink_parse_tensor_map(const jv* obj, InkTensor* dst, int max_n) {
@@ -275,7 +367,7 @@ static inline int ink_parse_tensor_map(const jv* obj, InkTensor* dst, int max_n)
   int n = 0;
   for (size_t i = 0; i < obj->n && n < max_n; i++) {
     const jv* v = obj->items[i];
-    if (!v || v->type != J_OBJ) continue;
+    if (!v || v->type != J_OBJ || !obj->keys[i]) continue;
     InkTensor* t = &dst[n++];
     memset(t, 0, sizeof *t);
     snprintf(t->name, sizeof t->name, "%s", obj->keys[i]);
@@ -284,13 +376,17 @@ static inline int ink_parse_tensor_map(const jv* obj, InkTensor* dst, int max_n)
     t->fmt = (fm && fm->type == J_STR) ? ink_fmt_from_str(fm->str) : INK_F_F32;
     const jv* of = json_get(v, "off");
     if (!of) of = json_get(v, "offset");
-    if (of && of->type == J_NUM) t->off = (uint64_t)of->num;
+    (void)ink_json_num_u64(of, &t->off);
     const jv* by = json_get(v, "bytes");
-    if (by && by->type == J_NUM) t->bytes = (uint64_t)by->num;
+    (void)ink_json_num_u64(by, &t->bytes);
     const jv* sh = json_get(v, "shape");
     if (sh && sh->type == J_ARR && sh->n > 0) {
-      if (sh->n == 1) { t->rows = 1; t->cols = (int64_t)sh->items[0]->num; }
-      else { t->rows = (int64_t)sh->items[0]->num; t->cols = (int64_t)sh->items[sh->n - 1]->num; }
+      int64_t d0 = 0, d1 = 0;
+      if (sh->n == 1 && ink_json_num_i64(sh->items[0], &d0) && d0 >= 0) {
+        t->rows = 1; t->cols = d0;
+      } else if (sh->n >= 2 && ink_json_num_i64(sh->items[0], &d0) && ink_json_num_i64(sh->items[sh->n - 1], &d1) && d0 >= 0 && d1 >= 0) {
+        t->rows = d0; t->cols = d1;
+      }
     }
   }
   return n;
@@ -322,6 +418,7 @@ static inline void ink_bpe_init_tables(InkBpe* b) {
 }
 
 static inline void ink_ht_put(InkTokKv* ht, uint32_t mask, char* key, int32_t id) {
+  if (!ht || !key) return;
   uint32_t h = ink_fnv1a(key, strlen(key)) & mask;
   while (ht[h].str != NULL) {
     if (!strcmp(ht[h].str, key)) { ht[h].id = id; return; }
@@ -332,13 +429,30 @@ static inline void ink_ht_put(InkTokKv* ht, uint32_t mask, char* key, int32_t id
 }
 
 static inline int32_t ink_ht_get(const InkTokKv* ht, uint32_t mask, const char* key, size_t len) {
-  if (!ht) return -1;
+  if (!ht || !key) return -1;
   uint32_t h = ink_fnv1a(key, len) & mask;
   while (ht[h].str != NULL) {
     if (strlen(ht[h].str) == len && memcmp(ht[h].str, key, len) == 0) return ht[h].id;
     h = (h + 1) & mask;
   }
   return -1;
+}
+
+static inline void ink_bpe_free(InkBpe* b) {
+  if (!b) return;
+  if (b->id_to_tok) {
+    for (int i = 0; i < b->vocab_cap; i++) free(b->id_to_tok[i]);
+    free(b->id_to_tok);
+  }
+  if (b->merge_ht) {
+    uint32_t msz = b->merge_hmask + 1;
+    for (uint32_t i = 0; i < msz; i++) free(b->merge_ht[i].str);
+    free(b->merge_ht);
+  }
+  free(b->vocab_ht);
+  free(b->specials);
+  free(b->special_ids);
+  memset(b, 0, sizeof *b);
 }
 
 static inline int ink_bpe_load_json(InkBpe* b, const char* json_str) {
@@ -359,11 +473,16 @@ static inline int ink_bpe_load_json(InkBpe* b, const char* json_str) {
   uint32_t vsz = 1u << 19;  // 524288 slots for 200K vocab
   b->vocab_ht = (InkTokKv*)calloc(vsz, sizeof(InkTokKv));
   b->vocab_hmask = vsz - 1;
+  if (!b->id_to_tok || !b->vocab_ht) { ink_bpe_free(b); json_free(root); return -1; }
   if (vocab && vocab->type == J_OBJ) {
     for (size_t i = 0; i < vocab->n; i++) {
-      int32_t id = (int32_t)vocab->items[i]->num;
-      if (id >= 0 && id < b->vocab_cap) {
-        char* s = strdup(vocab->keys[i]);
+      int64_t id64 = -1;
+      if (!ink_json_num_i64(vocab->items[i], &id64)) continue;
+      int32_t id = (int32_t)id64;
+      if (id >= 0 && id < b->vocab_cap && vocab->keys[i]) {
+        char* s = ink_strdup_safe(vocab->keys[i]);
+        if (!s) continue;
+        free(b->id_to_tok[id]);
         b->id_to_tok[id] = s;
         ink_ht_put(b->vocab_ht, b->vocab_hmask, s, id);
         if (id + 1 > b->vocab_n) b->vocab_n = id + 1;
@@ -373,47 +492,59 @@ static inline int ink_bpe_load_json(InkBpe* b, const char* json_str) {
   if (added && added->type == J_ARR && added->n > 0) {
     b->specials = (char**)calloc(added->n, sizeof(char*));
     b->special_ids = (int32_t*)calloc(added->n, sizeof(int32_t));
-    for (size_t i = 0; i < added->n; i++) {
-      const jv* a = added->items[i];
-      const jv* c = json_get(a, "content");
-      const jv* idv = json_get(a, "id");
-      if (c && c->type == J_STR && idv && idv->type == J_NUM) {
-        int32_t id = (int32_t)idv->num;
-        if (id >= 0 && id < b->vocab_cap) {
-          char* s = strdup(c->str);
-          if (!b->id_to_tok[id]) b->id_to_tok[id] = s;
-          ink_ht_put(b->vocab_ht, b->vocab_hmask, s, id);
-          b->specials[b->n_specials] = s;
-          b->special_ids[b->n_specials] = id;
-          b->n_specials++;
-          if (id + 1 > b->vocab_n) b->vocab_n = id + 1;
+    if (b->specials && b->special_ids) {
+      for (size_t i = 0; i < added->n; i++) {
+        const jv* a = added->items[i];
+        const jv* c = json_get(a, "content");
+        const jv* idv = json_get(a, "id");
+        int64_t id64 = -1;
+        if (c && c->type == J_STR && ink_json_num_i64(idv, &id64)) {
+          int32_t id = (int32_t)id64;
+          if (id >= 0 && id < b->vocab_cap) {
+            char* s = b->id_to_tok[id];
+            if (!s) {
+              s = ink_strdup_safe(c->str);
+              if (!s) continue;
+              b->id_to_tok[id] = s;
+            }
+            ink_ht_put(b->vocab_ht, b->vocab_hmask, s, id);
+            b->specials[b->n_specials] = s;
+            b->special_ids[b->n_specials] = id;
+            b->n_specials++;
+            if (id + 1 > b->vocab_n) b->vocab_n = id + 1;
+          }
         }
       }
-    }
-    // Sort specials longest-first for greedy matching
-    for (int i = 0; i < b->n_specials; i++) {
-      for (int j = i + 1; j < b->n_specials; j++) {
-        if (strlen(b->specials[j]) > strlen(b->specials[i])) {
-          char* ts = b->specials[i]; b->specials[i] = b->specials[j]; b->specials[j] = ts;
-          int32_t ti = b->special_ids[i]; b->special_ids[i] = b->special_ids[j]; b->special_ids[j] = ti;
+      // Sort specials longest-first for greedy matching
+      for (int i = 0; i < b->n_specials; i++) {
+        for (int j = i + 1; j < b->n_specials; j++) {
+          if (strlen(b->specials[j]) > strlen(b->specials[i])) {
+            char* ts = b->specials[i]; b->specials[i] = b->specials[j]; b->specials[j] = ts;
+            int32_t ti = b->special_ids[i]; b->special_ids[i] = b->special_ids[j]; b->special_ids[j] = ti;
+          }
         }
       }
     }
   }
   if (merges && merges->type == J_ARR && merges->n > 0) {
     uint32_t msz = 1u << 19;
-    while (msz < merges->n * 2) msz <<= 1;
+    while (msz < merges->n * 2 && msz < (1u << 24)) msz <<= 1;
     b->merge_ht = (InkTokKv*)calloc(msz, sizeof(InkTokKv));
-    b->merge_hmask = msz - 1;
-    for (size_t i = 0; i < merges->n; i++) {
-      const jv* m = merges->items[i];
-      if (m && m->type == J_STR) {
-        ink_ht_put(b->merge_ht, b->merge_hmask, strdup(m->str), (int32_t)i);
-      } else if (m && m->type == J_ARR && m->n == 2 && m->items[0]->type == J_STR && m->items[1]->type == J_STR) {
-        size_t l0 = strlen(m->items[0]->str), l1 = strlen(m->items[1]->str);
-        char* k = (char*)malloc(l0 + l1 + 2);
-        memcpy(k, m->items[0]->str, l0); k[l0] = ' '; memcpy(k + l0 + 1, m->items[1]->str, l1 + 1);
-        ink_ht_put(b->merge_ht, b->merge_hmask, k, (int32_t)i);
+    if (b->merge_ht) {
+      b->merge_hmask = msz - 1;
+      for (size_t i = 0; i < merges->n; i++) {
+        const jv* m = merges->items[i];
+        if (m && m->type == J_STR) {
+          char* k = ink_strdup_safe(m->str);
+          if (k) ink_ht_put(b->merge_ht, b->merge_hmask, k, (int32_t)i);
+        } else if (m && m->type == J_ARR && m->n == 2 && m->items[0]->type == J_STR && m->items[1]->type == J_STR) {
+          size_t l0 = strlen(m->items[0]->str), l1 = strlen(m->items[1]->str);
+          char* k = (char*)malloc(l0 + l1 + 2);
+          if (k) {
+            memcpy(k, m->items[0]->str, l0); k[l0] = ' '; memcpy(k + l0 + 1, m->items[1]->str, l1 + 1);
+            ink_ht_put(b->merge_ht, b->merge_hmask, k, (int32_t)i);
+          }
+        }
       }
     }
   }
@@ -422,14 +553,19 @@ static inline int ink_bpe_load_json(InkBpe* b, const char* json_str) {
 }
 
 static inline int ink_bpe_encode_chunk(const InkBpe* b, const char* s, size_t n, int32_t* out, int cap) {
-  if (n == 0) return 0;
-  // Convert bytes -> ByteLevel symbols
+  if (n == 0 || cap <= 0) return 0;
   size_t cap_sym = n * 2 + 8;
   char** syms = (char**)malloc(cap_sym * sizeof(char*));
+  if (!syms) return 0;
   size_t ns = 0;
   for (size_t i = 0; i < n; i++) {
     uint8_t c = (uint8_t)s[i];
     char* p = (char*)malloc((size_t)b->b2u_len[c] + 1);
+    if (!p) {
+      for (size_t j = 0; j < ns; j++) free(syms[j]);
+      free(syms);
+      return 0;
+    }
     memcpy(p, b->b2u_utf8[c], (size_t)b->b2u_len[c]);
     p[b->b2u_len[c]] = 0;
     syms[ns++] = p;
@@ -448,6 +584,7 @@ static inline int ink_bpe_encode_chunk(const InkBpe* b, const char* s, size_t n,
     if (best_i == (size_t)-1) break;
     size_t l0 = strlen(syms[best_i]), l1 = strlen(syms[best_i + 1]);
     char* merged = (char*)malloc(l0 + l1 + 1);
+    if (!merged) break;
     memcpy(merged, syms[best_i], l0); memcpy(merged + l0, syms[best_i + 1], l1 + 1);
     free(syms[best_i]); free(syms[best_i + 1]);
     syms[best_i] = merged;
@@ -455,9 +592,11 @@ static inline int ink_bpe_encode_chunk(const InkBpe* b, const char* s, size_t n,
     ns--;
   }
   int out_n = 0;
-  for (size_t i = 0; i < ns && out_n < cap; i++) {
-    int32_t id = ink_ht_get(b->vocab_ht, b->vocab_hmask, syms[i], strlen(syms[i]));
-    if (id >= 0) out[out_n++] = id;
+  for (size_t i = 0; i < ns; i++) {
+    if (out_n < cap) {
+      int32_t id = ink_ht_get(b->vocab_ht, b->vocab_hmask, syms[i], strlen(syms[i]));
+      if (id >= 0) out[out_n++] = id;
+    }
     free(syms[i]);
   }
   free(syms);
@@ -479,7 +618,6 @@ static inline int ink_bpe_encode(const InkBpe* b, const char* text, int32_t* out
       }
     }
     if (matched) continue;
-    // Find next special or word boundary
     const char* seg = p;
     while (*p) {
       int sp = 0;
@@ -491,7 +629,6 @@ static inline int ink_bpe_encode(const InkBpe* b, const char* text, int32_t* out
       p++;
       if ((p - seg) >= 128 && (*p == ' ' || *p == '\n')) break;
     }
-    // Split segment into coarse word chunks (space + alnum / punct / newline)
     const char* q = seg;
     while (q < p && n_out < cap) {
       const char* w = q;
@@ -518,9 +655,10 @@ static inline int ink_bpe_encode(const InkBpe* b, const char* text, int32_t* out
 }
 
 static inline size_t ink_bpe_decode_id(const InkBpe* b, int32_t id, char* out, size_t cap) {
-  if (id < 0 || id >= b->vocab_cap || !b->id_to_tok[id]) return 0;
+  if (!out || cap == 0) return 0;
+  out[0] = 0;
+  if (id < 0 || id >= b->vocab_cap || !b->id_to_tok || !b->id_to_tok[id]) return 0;
   const char* s = b->id_to_tok[id];
-  // Special tokens decode literally so serve.c can parse <|content_thinking|>/<|content_text|>/<|end_message|>
   for (int i = 0; i < b->n_specials; i++) {
     if (b->special_ids[i] == id) {
       size_t n = strlen(s);
@@ -544,38 +682,65 @@ static inline size_t ink_bpe_decode_id(const InkBpe* b, int32_t id, char* out, s
   return k;
 }
 
+static inline void ink_meta_free(InkModelMeta* m) {
+  if (!m) return;
+  if (m->fp) { fclose(m->fp); m->fp = NULL; }
+  free(m->experts); m->experts = NULL;
+  free(m->vram_order); m->vram_order = NULL;
+  free(m->tokenizer_json); m->tokenizer_json = NULL;
+  free(m->chat_template); m->chat_template = NULL;
+  ink_bpe_free(&m->bpe);
+}
+
 static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, size_t err_cap) {
   memset(m, 0, sizeof *m);
   ink_cfg_defaults(&m->cfg);
   m->fp = fopen(path, "rb");
   if (!m->fp) { snprintf(err, err_cap, "cannot open %s", path); return -1; }
   uint8_t frame[4096];
-  if (fread(frame, 1, 4096, m->fp) != 4096) { snprintf(err, err_cap, "short .strata header"); return -1; }
+  if (fread(frame, 1, 4096, m->fp) != 4096) {
+    snprintf(err, err_cap, "short .strata header");
+    ink_meta_free(m); return -1;
+  }
   static const uint8_t magic[8] = {'S','T','R','A','T','A',0,1};
-  if (memcmp(frame, magic, 8) != 0) { snprintf(err, err_cap, "bad .strata magic"); return -1; }
+  if (memcmp(frame, magic, 8) != 0) {
+    snprintf(err, err_cap, "bad .strata magic");
+    ink_meta_free(m); return -1;
+  }
   m->is_strata = 1;
   memcpy(&m->flags, frame + 8, 4);
   memcpy(&m->profile, frame + 12, 2);
   uint16_t nsec = 0;
   memcpy(&nsec, frame + 14, 2);
-  if (nsec != 6) { snprintf(err, err_cap, "unexpected .strata sections=%u", nsec); return -1; }
+  if (nsec != 6) {
+    snprintf(err, err_cap, "unexpected .strata sections=%u", nsec);
+    ink_meta_free(m); return -1;
+  }
   for (int i = 0; i < 6; i++) memcpy(&m->sections[i], frame + 0x10 + i * sizeof(InkSectionEntry), sizeof(InkSectionEntry));
 
-  // Section 0: ZSTD manifest JSON
+  // Section 0: ZSTD manifest JSON (bounded <= 128 MiB compressed)
   if (m->sections[0].byte_length > 0) {
-    uint8_t* zbuf = (uint8_t*)malloc((size_t)m->sections[0].byte_length);
-    if (!zbuf || fseeko(m->fp, (off_t)m->sections[0].file_offset, SEEK_SET) != 0
-      || fread(zbuf, 1, (size_t)m->sections[0].byte_length, m->fp) != (size_t)m->sections[0].byte_length) {
-      free(zbuf); snprintf(err, err_cap, "cannot read section 0"); return -1;
+    if (m->sections[0].byte_length > (128ull << 20)) {
+      snprintf(err, err_cap, "section 0 exceeds 128 MiB limit");
+      ink_meta_free(m); return -1;
+    }
+    size_t s0b = (size_t)m->sections[0].byte_length;
+    uint8_t* zbuf = (uint8_t*)malloc(s0b);
+    if (!zbuf || ink_fseek64(m->fp, m->sections[0].file_offset) != 0 || fread(zbuf, 1, s0b, m->fp) != s0b) {
+      free(zbuf); snprintf(err, err_cap, "cannot read section 0");
+      ink_meta_free(m); return -1;
     }
     char* mjson = NULL; size_t mlen = 0;
-    int rc = ink_zstd_decompress(zbuf, (size_t)m->sections[0].byte_length, &mjson, &mlen, err, err_cap);
+    int rc = ink_zstd_decompress(zbuf, s0b, &mjson, &mlen, err, err_cap);
     free(zbuf);
-    if (rc != 0) return -1;
+    if (rc != 0) { ink_meta_free(m); return -1; }
     const char* jerr = NULL;
     jv* root = json_parse(mjson, &jerr);
     free(mjson);
-    if (!root || root->type != J_OBJ) { snprintf(err, err_cap, "bad manifest JSON"); json_free(root); return -1; }
+    if (!root || root->type != J_OBJ) {
+      snprintf(err, err_cap, "bad manifest JSON");
+      json_free(root); ink_meta_free(m); return -1;
+    }
     const jv* bld = json_get(root, "build");
     if (bld && bld->type == J_STR) snprintf(m->build, sizeof m->build, "%s", bld->str);
     const jv* cfg = json_get(root, "config");
@@ -598,7 +763,7 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
       const jv* lt = json_get(tc, "layer_types");
       if (lt && lt->type == J_ARR) {
         for (size_t i = 0; i < lt->n && i < INK_N_PHYS; i++) {
-          m->cfg.is_swa[i] = (lt->items[i]->type == J_STR && strstr(lt->items[i]->str, "sliding") != NULL) ? 1 : 0;
+          m->cfg.is_swa[i] = (lt->items[i] && lt->items[i]->type == J_STR && strstr(lt->items[i]->str, "sliding") != NULL) ? 1 : 0;
         }
       }
       const jv* lp = json_get(tc, "loop_config");
@@ -618,27 +783,38 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
       m->dspark_rank = 256;
     }
     const jv* tj = json_get(root, "tokenizer_json");
-    if (tj && tj->type == J_STR) m->tokenizer_json = strdup(tj->str);
+    if (tj && tj->type == J_STR) m->tokenizer_json = ink_strdup_safe(tj->str);
     const jv* ct = json_get(root, "chat_template");
-    if (ct && ct->type == J_STR) m->chat_template = strdup(ct->str);
+    if (ct && ct->type == J_STR) m->chat_template = ink_strdup_safe(ct->str);
     json_free(root);
   }
-  // Section 3: expert directory (+ optional v1.1 loop-weighted vram_load_order)
+  // Section 3: expert directory (+ optional v1.1 loop-weighted vram_load_order, bounded <= 64 MiB)
   if (m->sections[3].byte_length > 0) {
+    if (m->sections[3].byte_length > (64ull << 20)) {
+      snprintf(err, err_cap, "section 3 exceeds 64 MiB limit");
+      ink_meta_free(m); return -1;
+    }
     size_t s3b = (size_t)m->sections[3].byte_length;
     uint8_t* s3 = (uint8_t*)malloc(s3b);
-    if (!s3 || fseeko(m->fp, (off_t)m->sections[3].file_offset, SEEK_SET) != 0 || fread(s3, 1, s3b, m->fp) != s3b) {
-      free(s3); snprintf(err, err_cap, "cannot read section 3 expert dir"); return -1;
+    if (!s3 || ink_fseek64(m->fp, m->sections[3].file_offset) != 0 || fread(s3, 1, s3b, m->fp) != s3b) {
+      free(s3); snprintf(err, err_cap, "cannot read section 3 expert dir");
+      ink_meta_free(m); return -1;
     }
     int has_vo = (m->sections[3].flags & 1u) != 0;
     size_t stride = sizeof(InkExpertDirEntry) + (has_vo ? 2 : 0);
     int n = (int)(s3b / stride);
-    m->n_experts_dir = n;
-    m->experts = (InkExpertDirEntry*)malloc((size_t)n * sizeof(InkExpertDirEntry));
-    memcpy(m->experts, s3, (size_t)n * sizeof(InkExpertDirEntry));
-    m->vram_order = (uint16_t*)malloc((size_t)n * sizeof(uint16_t));
-    if (has_vo) memcpy(m->vram_order, s3 + (size_t)n * sizeof(InkExpertDirEntry), (size_t)n * 2);
-    else for (int i = 0; i < n; i++) m->vram_order[i] = (uint16_t)i;
+    if (n > 0) {
+      m->experts = (InkExpertDirEntry*)malloc((size_t)n * sizeof(InkExpertDirEntry));
+      m->vram_order = (uint16_t*)malloc((size_t)n * sizeof(uint16_t));
+      if (!m->experts || !m->vram_order) {
+        free(s3); snprintf(err, err_cap, "out of memory for expert dir");
+        ink_meta_free(m); return -1;
+      }
+      m->n_experts_dir = n;
+      memcpy(m->experts, s3, (size_t)n * sizeof(InkExpertDirEntry));
+      if (has_vo) memcpy(m->vram_order, s3 + (size_t)n * sizeof(InkExpertDirEntry), (size_t)n * 2);
+      else for (int i = 0; i < n; i++) m->vram_order[i] = (uint16_t)i;
+    }
     free(s3);
   }
   if (m->tokenizer_json) ink_bpe_load_json(&m->bpe, m->tokenizer_json);
@@ -646,7 +822,7 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
 }
 
 static inline int ink_read_at(const InkModelMeta* m, uint64_t off, void* dst, size_t n) {
-  if (!m->fp || fseeko(m->fp, (off_t)off, SEEK_SET) != 0) return -1;
+  if (!m || !m->fp || ink_fseek64(m->fp, off) != 0) return -1;
   return fread(dst, 1, n, m->fp) == n ? 0 : -1;
 }
 

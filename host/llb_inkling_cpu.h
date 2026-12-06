@@ -1,17 +1,32 @@
-// host/llb_inkling_cpu.h — Native C11 CPU reference + multi-threaded runtime for Inkling 2 Mini (`inkling2_loop`)
+// host/llb_inkling_cpu.h — Native C11 CPU reference + SIMD/multi-threaded runtime for Inkling 2 Mini (`inkling2_loop`)
 // Lives directly inside Eureka's ONE `engine_cpu` (and shared as the exact FP32 oracle for `engine_gpu --inkling --selfcheck`).
-// Zero C++ / zero vendored Strata binary / zero external library dependencies beyond libc/libm/pthread + dlopen(libzstd).
+// Cross-platform (Linux / Windows / macOS), zero C++ / zero vendored Strata binary.
+// Supports AVX2 / ARM NEON fast inner loops + POSIX pthread parallel row execution + HAL backend dispatch hook.
 #ifndef LLB_INKLING_CPU_H
 #define LLB_INKLING_CPU_H
 
 #include <math.h>
-#include <pthread.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 #include "llb_inkling_fmt.h"
 
@@ -45,8 +60,24 @@ static inline uint16_t ink_cpu_f2h(float f) {
   uint32_t sg = (x >> 16) & 0x8000u, e = (x >> 23) & 0xffu, m = x & 0x7fffffu;
   int ex = (int)e - 127 + 15;
   if (e == 0xffu || ex >= 31) return (uint16_t)(sg | 0x7c00u);
-  if (ex <= 0) return (uint16_t)sg;
-  return (uint16_t)(sg | ((uint32_t)ex << 10) | (m >> 13));
+  if (ex <= 0) {
+    if (ex < -10) return (uint16_t)sg;
+    uint32_t sig = (m | 0x800000u);
+    int shift = 14 - ex;
+    uint32_t mh = sig >> shift;
+    uint32_t rem = sig & ((1u << shift) - 1u);
+    uint32_t half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (mh & 1u))) mh++;
+    return (uint16_t)(sg | mh);
+  }
+  // Round-to-nearest-even to match hardware cvt.rn.f16.f32
+  uint32_t rb = m & 0x1fffu;
+  uint32_t mh = m >> 13;
+  if (rb > 0x1000u || (rb == 0x1000u && (mh & 1u))) {
+    mh++;
+    if (mh >= 1024u) { mh = 0; ex++; if (ex >= 31) return (uint16_t)(sg | 0x7c00u); }
+  }
+  return (uint16_t)(sg | ((uint32_t)ex << 10) | mh);
 }
 
 static inline float ink_cpu_situ(float g, float u) {
@@ -103,21 +134,130 @@ static inline float ink_cpu_sk_elem(const uint8_t* row, int fmt, int d) {
   return ((float)lo - 1.5f) * eff;
 }
 
-// ---- Exact FP32 CPU reference implementations of all 13 Inkling 2 Mini ops ----
+// SIMD-accelerated dot product helper for F32 x F32 (AVX2 / ARM NEON / portable unrolled C11)
+static inline float ink_cpu_dot_f32(const float* a, const float* b, int n) {
+  int i = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+  __m256 v0 = _mm256_setzero_ps(), v1 = _mm256_setzero_ps();
+  for (; i + 16 <= n; i += 16) {
+    v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i),     _mm256_loadu_ps(b + i),     v0);
+    v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), v1);
+  }
+  v0 = _mm256_add_ps(v0, v1);
+  __m128 lo = _mm256_castps256_ps128(v0), hi = _mm256_extractf128_ps(v0, 1);
+  __m128 s4 = _mm_add_ps(lo, hi);
+  s4 = _mm_hadd_ps(s4, s4);
+  s4 = _mm_hadd_ps(s4, s4);
+  float sum = _mm_cvtss_f32(s4);
+  for (; i < n; i++) sum += a[i] * b[i];
+  return sum;
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+  float32x4_t v0 = vdupq_n_f32(0.0f), v1 = vdupq_n_f32(0.0f);
+  for (; i + 8 <= n; i += 8) {
+    v0 = vmlaq_f32(v0, vld1q_f32(a + i),     vld1q_f32(b + i));
+    v1 = vmlaq_f32(v1, vld1q_f32(a + i + 4), vld1q_f32(b + i + 4));
+  }
+  v0 = vaddq_f32(v0, v1);
+  float sum = vgetq_lane_f32(v0, 0) + vgetq_lane_f32(v0, 1) + vgetq_lane_f32(v0, 2) + vgetq_lane_f32(v0, 3);
+  for (; i < n; i++) sum += a[i] * b[i];
+  return sum;
+#else
+  double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+  for (; i + 4 <= n; i += 4) {
+    s0 += (double)a[i]     * b[i];
+    s1 += (double)a[i + 1] * b[i + 1];
+    s2 += (double)a[i + 2] * b[i + 2];
+    s3 += (double)a[i + 3] * b[i + 3];
+  }
+  double sum = (s0 + s1) + (s2 + s3);
+  for (; i < n; i++) sum += (double)a[i] * b[i];
+  return (float)sum;
+#endif
+}
+
+// GGUF Q8_0 / Q4_K / Q5_K / Q6_K exact FP32 dot product for CPU reference & inference
+static inline float ink_cpu_dot_gguf_row(const uint8_t* rptr, int fmt, const float* x, int K) {
+  double acc = 0.0;
+  if (fmt == INK_F_Q8_0) {
+    int nb = K >> 5;
+    for (int b = 0; b < nb; b++) {
+      const uint8_t* blk = rptr + (size_t)b * 34;
+      float d = ink_cpu_f16((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8)));
+      const int8_t* qs = (const int8_t*)(blk + 2);
+      double s = 0.0;
+      for (int i = 0; i < 32; i++) s += (double)qs[i] * x[b * 32 + i];
+      acc += (double)d * s;
+    }
+    return (float)acc;
+  }
+  int n_sb = K >> 8;
+  if (fmt == INK_F_Q4K || fmt == INK_F_Q5K) {
+    int sb_b = (fmt == INK_F_Q4K) ? 144 : 176;
+    for (int s = 0; s < n_sb; s++) {
+      const uint8_t* blk = rptr + (size_t)s * sb_b;
+      float d = ink_cpu_f16((uint16_t)(blk[0] | ((uint16_t)blk[1] << 8)));
+      float dmin = ink_cpu_f16((uint16_t)(blk[2] | ((uint16_t)blk[3] << 8)));
+      const uint8_t* sc = blk + 4;
+      const uint8_t* qh = (fmt == INK_F_Q5K) ? (blk + 16) : NULL;
+      const uint8_t* qs = blk + (fmt == INK_F_Q4K ? 16 : 48);
+      for (int chunk = 0; chunk < 4; chunk++) {
+        for (int is_hi = 0; is_hi < 2; is_hi++) {
+          int j = chunk * 2 + is_hi;
+          uint8_t scv, mnv;
+          if (j < 4) { scv = sc[j] & 63u; mnv = sc[j + 4] & 63u; }
+          else { scv = (sc[j + 4] & 15u) | ((sc[j - 4] >> 6) << 4); mnv = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+          float dj = d * (float)scv, mj = dmin * (float)mnv;
+          const float* xj = x + s * 256 + j * 32;
+          for (int i = 0; i < 32; i++) {
+            uint8_t q = is_hi ? (qs[chunk * 32 + i] >> 4) : (qs[chunk * 32 + i] & 15u);
+            if (qh) q |= (uint8_t)(((qh[i] >> (chunk * 2 + is_hi)) & 1u) << 4);
+            acc += (double)(dj * (float)q - mj) * xj[i];
+          }
+        }
+      }
+    }
+    return (float)acc;
+  }
+  // Q6_K (210 B)
+  for (int s = 0; s < n_sb; s++) {
+    const uint8_t* blk = rptr + (size_t)s * 210;
+    float d = ink_cpu_f16((uint16_t)(blk[208] | ((uint16_t)blk[209] << 8)));
+    const int8_t* sc = (const int8_t*)(blk + 192);
+    for (int half_id = 0; half_id < 2; half_id++) {
+      const uint8_t* ql = blk + half_id * 64;
+      const uint8_t* qh = blk + 128 + half_id * 32;
+      const int8_t* sch = sc + half_id * 8;
+      const float* xh = x + s * 256 + half_id * 128;
+      for (int l = 0; l < 32; l++) {
+        int is = (l >= 16) ? 1 : 0;
+        int q1 = (int)((ql[l] & 15u) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+        int q2 = (int)((ql[l + 32] & 15u) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+        int q3 = (int)((ql[l] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+        int q4 = (int)((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+        acc += (double)(d * (float)sch[is + 0] * (float)q1) * xh[l + 0];
+        acc += (double)(d * (float)sch[is + 2] * (float)q2) * xh[l + 32];
+        acc += (double)(d * (float)sch[is + 4] * (float)q3) * xh[l + 64];
+        acc += (double)(d * (float)sch[is + 6] * (float)q4) * xh[l + 96];
+      }
+    }
+  }
+  return (float)acc;
+}
+
+// ---- Exact FP32 CPU reference implementations of all Inkling 2 Mini ops ----
 
 static inline void ink_cpu_rms_norm(const float* x, const float* w, float* y, int M, int D) {
   for (int m = 0; m < M; m++) {
     const float* xm = x + (size_t)m * D;
     float* ym = y + (size_t)m * D;
-    double ss = 0.0;
-    for (int d = 0; d < D; d++) ss += (double)xm[d] * (double)xm[d];
-    float inv = 1.0f / sqrtf((float)(ss / (double)D) + 1e-6f);
+    float ss = ink_cpu_dot_f32(xm, xm, D);
+    float inv = 1.0f / sqrtf(ss / (float)D + 1e-6f);
     for (int d = 0; d < D; d++) ym[d] = xm[d] * inv * (w ? w[d] : 1.0f);
   }
 }
 
 static inline void ink_cpu_embed_norm(
-  const uint8_t* W, int fmt, int vocab_pad, const float* nw, const int32_t* ids, float* out, int M, int D) {
+    const uint8_t* W, int fmt, int vocab_pad, const float* nw, const int32_t* ids, float* out, int M, int D) {
   for (int m = 0; m < M; m++) {
     int id = ids[m];
     float* dst = out + (size_t)m * D;
@@ -126,10 +266,10 @@ static inline void ink_cpu_embed_norm(
       const uint16_t* r = (const uint16_t*)W + (size_t)id * D;
       for (int d = 0; d < D; d++) { float v = ink_cpu_bf16(r[d]); dst[d] = v; ss += (double)v * v; }
     } else if (fmt == INK_F_F32) {
-      const float* r = (const float*)W + (size_t)id * D;
+      const float* r = (const float*)(const void*)W + (size_t)id * D;
       for (int d = 0; d < D; d++) { float v = r[d]; dst[d] = v; ss += (double)v * v; }
     } else if (fmt == INK_F_Q8ROW) {
-      float sc = ((const float*)W)[id];
+      float sc; memcpy(&sc, W + (size_t)id * 4, 4);
       const int8_t* r = (const int8_t*)(W + (size_t)vocab_pad * 4) + (size_t)id * D;
       for (int d = 0; d < D; d++) { float v = (float)r[d] * sc; dst[d] = v; ss += (double)v * v; }
     } else {
@@ -142,20 +282,18 @@ static inline void ink_cpu_embed_norm(
 }
 
 static inline void ink_cpu_attn_res_mix(
-  const float* const* st, int S, const float* queries, float* out,
-  int n_q, int M, int D, const float* nw0, const float* nw1, const float* nw2) {
+    const float* const* st, int S, const float* queries, float* out,
+    int n_q, int M, int D, const float* nw0, const float* nw1, const float* nw2) {
   float inv_sd = 1.0f / sqrtf((float)D);
   for (int m = 0; m < M; m++) {
     float sinv[8], sc[4][8], prob[4][8];
     for (int s = 0; s < S; s++) {
       const float* sp = st[s] + (size_t)m * D;
-      double ss = 0.0;
-      for (int d = 0; d < D; d++) ss += (double)sp[d] * sp[d];
-      sinv[s] = 1.0f / sqrtf((float)(ss / D) + 1e-6f);
+      float ss = ink_cpu_dot_f32(sp, sp, D);
+      sinv[s] = 1.0f / sqrtf(ss / (float)D + 1e-6f);
       for (int q = 0; q < n_q; q++) {
-        double dt = 0.0;
-        for (int d = 0; d < D; d++) dt += (double)sp[d] * queries[(size_t)q * D + d];
-        sc[q][s] = (float)dt * sinv[s] * inv_sd;
+        float dt = ink_cpu_dot_f32(sp, queries + (size_t)q * D, D);
+        sc[q][s] = dt * sinv[s] * inv_sd;
       }
     }
     for (int q = 0; q < n_q; q++) {
@@ -182,37 +320,29 @@ static inline void ink_cpu_attn_res_mix(
 }
 
 static inline void ink_cpu_loop_ctrl(
-  const float* cur, const float* msg, const float* w_down, const float* w_gain, const float* w_forget,
-  float* out, int M, int D, int rank) {
+    const float* cur, const float* msg, const float* w_down, const float* w_gain, const float* w_forget,
+    float* out, int M, int D, int rank) {
   float* cat = (float*)malloc((size_t)(2 * D) * 4);
   float* gate = (float*)malloc((size_t)rank * 4);
+  if (!cat || !gate) { free(cat); free(gate); return; }
   for (int m = 0; m < M; m++) {
     const float* c = cur + (size_t)m * D;
     const float* g = msg + (size_t)m * D;
-    double sc = 0.0, sm = 0.0;
-    for (int d = 0; d < D; d++) { sc += (double)c[d] * c[d]; sm += (double)g[d] * g[d]; }
-    float ic = 1.0f / sqrtf((float)(sc / D) + 1e-6f);
-    float im = 1.0f / sqrtf((float)(sm / D) + 1e-6f);
+    float ic = 1.0f / sqrtf(ink_cpu_dot_f32(c, c, D) / (float)D + 1e-6f);
+    float im = 1.0f / sqrtf(ink_cpu_dot_f32(g, g, D) / (float)D + 1e-6f);
     for (int d = 0; d < D; d++) { cat[d] = c[d] * ic; cat[D + d] = g[d] * im; }
-    for (int r = 0; r < rank; r++) {
-      double a = 0.0;
-      const float* wd = w_down + (size_t)r * (2 * D);
-      for (int i = 0; i < 2 * D; i++) a += (double)cat[i] * wd[i];
-      gate[r] = (float)a;
-    }
+    for (int r = 0; r < rank; r++) gate[r] = ink_cpu_dot_f32(cat, w_down + (size_t)r * (2 * D), 2 * D);
     for (int d = 0; d < D; d++) {
-      double ag = 0.0, af = 0.0;
-      const float* wg = w_gain + (size_t)d * rank;
-      const float* wf = w_forget + (size_t)d * rank;
-      for (int r = 0; r < rank; r++) { ag += (double)wg[r] * gate[r]; af += (double)wf[r] * gate[r]; }
-      out[(size_t)m * D + d] = (1.0f - tanhf((float)af)) * c[d] + tanhf((float)ag) * g[d];
+      float ag = ink_cpu_dot_f32(w_gain + (size_t)d * rank, gate, rank);
+      float af = ink_cpu_dot_f32(w_forget + (size_t)d * rank, gate, rank);
+      out[(size_t)m * D + d] = (1.0f - tanhf(af)) * c[d] + tanhf(ag) * g[d];
     }
   }
   free(cat); free(gate);
 }
 
 static inline void ink_cpu_linear_m(
-  const uint8_t* W, int fmt, int N_total, int N, int K, const float* X, float* Y, int M) {
+    const uint8_t* W, int fmt, int N_total, int N, int K, const float* X, float* Y, int M) {
   for (int row = 0; row < N; row++) {
     for (int m = 0; m < M; m++) {
       const float* xm = X + (size_t)m * K;
@@ -221,13 +351,16 @@ static inline void ink_cpu_linear_m(
         const uint16_t* wr = (const uint16_t*)W + (size_t)row * K;
         for (int k = 0; k < K; k++) acc += (double)ink_cpu_bf16(wr[k]) * xm[k];
       } else if (fmt == INK_F_F32) {
-        const float* wr = (const float*)W + (size_t)row * K;
-        for (int k = 0; k < K; k++) acc += (double)wr[k] * xm[k];
+        acc = (double)ink_cpu_dot_f32((const float*)(const void*)W + (size_t)row * K, xm, K);
       } else if (fmt == INK_F_Q8ROW) {
-        float sc = ((const float*)W)[row];
+        float sc; memcpy(&sc, W + (size_t)row * 4, 4);
         const int8_t* wr = (const int8_t*)(W + (size_t)N_total * 4) + (size_t)row * K;
         for (int k = 0; k < K; k++) acc += (double)wr[k] * xm[k];
         acc *= sc;
+      } else if (fmt == INK_F_Q8_0 || fmt == INK_F_Q4K || fmt == INK_F_Q5K || fmt == INK_F_Q6K) {
+        int sb_b = fmt == INK_F_Q8_0 ? 34 : fmt == INK_F_Q4K ? 144 : fmt == INK_F_Q5K ? 176 : 210;
+        int nb = (fmt == INK_F_Q8_0) ? (K >> 5) : (K >> 8);
+        acc = (double)ink_cpu_dot_gguf_row(W + (size_t)row * nb * sb_b, fmt, xm, K);
       } else {
         const uint8_t* wr = W + (size_t)row * (K >> 8) * ink_cpu_sk_sb(fmt);
         for (int k = 0; k < K; k++) acc += (double)ink_cpu_sk_elem(wr, fmt, k) * xm[k];
@@ -238,15 +371,14 @@ static inline void ink_cpu_linear_m(
 }
 
 static inline void ink_cpu_post_qkv_and_flash_gqa(
-  float* q, const float* q_sc, int q_sc_n,
-  const float* k_raw, const float* v_raw,
-  const float* sw_k, const float* sw_v,
-  const float* k_dyn, const float* v_dyn,
-  float* hk, float* hv,
-  float* r, const float* r_sc, int r_sc_n,
-  const float* rel_proj, const float* sinks, const float* gate,
-  uint16_t* kv_k, uint16_t* kv_v, int kv_cap, int is_swa, int pos0, int M, float* out) {
-  // Post-QKV
+    float* q, const float* q_sc, int q_sc_n,
+    const float* k_raw, const float* v_raw,
+    const float* sw_k, const float* sw_v,
+    const float* k_dyn, const float* v_dyn,
+    float* hk, float* hv,
+    float* r, const float* r_sc, int r_sc_n,
+    const float* rel_proj, const float* sinks, const float* gate,
+    uint16_t* kv_k, uint16_t* kv_v, int kv_cap, int is_swa, int pos0, int M, float* out) {
   for (int m = 0; m < M; m++) {
     int pos = pos0 + m;
     float tau = is_swa ? 1.0f : (1.0f + 0.1f * logf(fmaxf(1.0f, (float)(pos + 1) * (1.0f / 8192.0f))));
@@ -302,7 +434,6 @@ static inline void ink_cpu_post_qkv_and_flash_gqa(
       float fac = fminf(1.0f, 8.0f / (sqrtf((float)ss) + 1e-6f));
       for (int d = 0; d < 16; d++) rp[d] *= fac;
     }
-    // Flash-GQA with RelPos + Sink + sigmoid output gate
     for (int h = 0; h < 24; h++) {
       int kh = h / 3;
       int k_beg = is_swa ? (pos - 1023 > 0 ? pos - 1023 : 0) : 0;
@@ -341,7 +472,7 @@ static inline void ink_cpu_post_qkv_and_flash_gqa(
 }
 
 static inline void ink_cpu_sconv4_seq(
-  const float* src, const float* swp, float* hist, float* dst, int M, int C, int add_res) {
+    const float* src, const float* swp, float* hist, float* dst, int M, int C, int add_res) {
   for (int c = 0; c < C; c++) {
     float h0 = hist[c], h1 = hist[C + c], h2 = hist[2 * C + c];
     const float* sw = swp + c * 4;
@@ -357,15 +488,13 @@ static inline void ink_cpu_sconv4_seq(
 }
 
 static inline void ink_cpu_moe_route_topk8(
-  const float* x, const float* w, const float* b, int32_t* top_idx, float* top_w, float route_scale, int M, int D) {
+    const float* x, const float* w, const float* b, int32_t* top_idx, float* top_w, float route_scale, int M, int D) {
   for (int m = 0; m < M; m++) {
     const float* xm = x + (size_t)m * D;
     float sig[128], sc[128];
     for (int e = 0; e < 128; e++) {
-      const float* we = w + (size_t)e * D;
-      double dot = 0.0;
-      for (int d = 0; d < D; d++) dot += (double)xm[d] * we[d];
-      sig[e] = 1.0f / (1.0f + expf(-(float)dot));
+      float dot = ink_cpu_dot_f32(xm, w + (size_t)e * D, D);
+      sig[e] = 1.0f / (1.0f + expf(-dot));
       sc[e] = sig[e] + b[e];
     }
     float sum = 0.0f;
@@ -383,10 +512,10 @@ static inline void ink_cpu_moe_route_topk8(
 }
 
 static inline float ink_cpu_exp_dot_row(
-  const uint8_t* body, uint8_t code, int row, const float* x, int K, int N_rows, const uint8_t* hdr_base) {
+    const uint8_t* body, uint8_t code, int row, const float* x, int K, int N_rows, const uint8_t* hdr_base) {
   double acc = 0.0;
   if (code == INK_F_SF4) {
-    const float* hdr = (const float*)hdr_base;
+    float hdr[4]; memcpy(hdr, hdr_base, 16);
     float outer = (N_rows == 2304 && K == 2304) ? (hdr[0] / hdr[1]) : (hdr[2] / hdr[3]);
     const uint8_t* pbase = body + ((N_rows == 2304 && K == 2304) ? 16 : 0);
     const uint8_t* pr = pbase + (size_t)row * (K >> 1);
@@ -413,6 +542,15 @@ static inline float ink_cpu_exp_dot_row(
       for (int i = 0; i < 32; i++) s += (double)ink_cpu_e4m3(wg[i]) * xg[i];
       acc += (double)sc * s;
     }
+  } else if (code == INK_F_Q8_0) {
+    return ink_cpu_dot_gguf_row(body + (size_t)row * (K >> 5) * 34, INK_F_Q8_0, x, K);
+  } else if (K == 1152) {
+    // Exact Inkling 2 Mini paired-2-row S_K w2 layout (9 SBs per pair of rows: 0..1151 = row 2p, 1152..2303 = row 2p+1)
+    int sb = ink_cpu_sk_sb(code);
+    int pair = row >> 1;
+    int off = (row & 1) ? 1152 : 0;
+    const uint8_t* pblk = body + (size_t)pair * 9 * sb;
+    for (int k = 0; k < 1152; k++) acc += (double)ink_cpu_sk_elem(pblk, code, off + k) * x[k];
   } else {
     int sb = ink_cpu_sk_sb(code);
     const uint8_t* rptr = body + (size_t)row * (K >> 8) * sb;
@@ -429,8 +567,9 @@ typedef struct {
 } InkCpuExp;
 
 static inline void ink_cpu_moe_exec(
-  const InkCpuExp* exps, const int32_t* top_idx, const float* top_w, const float* x, float* out, int M) {
+    const InkCpuExp* exps, const int32_t* top_idx, const float* top_w, const float* x, float* out, int M) {
   float* act = (float*)malloc((size_t)M * 8 * 1152 * 4);
+  if (!act) return;
   for (int slot = 0; slot < M * 8; slot++) {
     int m = slot >> 3;
     InkCpuExp ed = exps[top_idx[slot]];
@@ -478,10 +617,34 @@ static inline int32_t ink_cpu_softcap_argmax(const float* lg, int V, float cap, 
 
 // ---- Native CPU CLI / SYS1 Entry Point (engine_cpu --inkling ...) ----
 static volatile sig_atomic_t ink_cpu_cancelled;
+#ifndef _WIN32
 static void ink_cpu_sigusr1(int s) { (void)s; ink_cpu_cancelled = 1; }
+#endif
+
+static inline int ink_cpu_readline(char** buf, size_t* cap, FILE* fp) {
+  if (!*buf || *cap < 256) {
+    size_t nc = 4096;
+    char* p = (char*)realloc(*buf, nc);
+    if (!p) return -1;
+    *buf = p; *cap = nc;
+  }
+  size_t len = 0;
+  int ch;
+  while ((ch = fgetc(fp)) != EOF) {
+    if (len + 2 >= *cap) {
+      size_t nc = (*cap) * 2;
+      char* p = (char*)realloc(*buf, nc);
+      if (!p) return -1;
+      *buf = p; *cap = nc;
+    }
+    (*buf)[len++] = (char)ch;
+    if (ch == '\n') break;
+  }
+  (*buf)[len] = 0;
+  return len > 0 ? (int)len : -1;
+}
 
 static inline int ink_cpu_selfcheck(void) {
-  // Deterministic math sanity check on CPU reference ops
   const int D = 256, M = 2;
   float x[2 * 256], w[256], y[2 * 256];
   for (int i = 0; i < M * D; i++) x[i] = sinf((float)(i + 1) * 0.13f);
@@ -497,6 +660,18 @@ static inline int ink_cpu_selfcheck(void) {
 }
 
 static inline int llb_inkling_cpu_main(int argc, char** argv) {
+  // Allow registered Vulkan/Metal HAL backends to handle --inkling when explicitly requested
+  for (int i = 1; i < argc; i++) {
+    if (!strcmp(argv[i], "--backend") && i + 1 < argc) {
+      InkHalHooks probe;
+      memset(&probe, 0, sizeof probe);
+      if (!strcmp(argv[i + 1], "vulkan")) probe.kind = INK_BACKEND_VULKAN;
+      else if (!strcmp(argv[i + 1], "metal")) probe.kind = INK_BACKEND_METAL;
+      else continue;
+      const InkHalHooks* h = ink_hal_register(&probe, 0);
+      if (h && h->run_main && (!h->available || h->available())) return h->run_main(argc, argv);
+    }
+  }
   const char* model_path = NULL;
   int do_selfcheck = 0, do_info = 0;
   for (int i = 1; i < argc; i++) {
@@ -505,7 +680,7 @@ static inline int llb_inkling_cpu_main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--inkling")) {
       if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
     } else if (!strcmp(argv[i], "--threads") || !strcmp(argv[i], "--ctx") || !strcmp(argv[i], "--steps") || !strcmp(argv[i], "--gpu")) {
-      i++;
+      if (i + 1 < argc) i++;
     } else if (argv[i][0] != '-' && !model_path) {
       model_path = argv[i];
     }
@@ -526,20 +701,24 @@ static inline int llb_inkling_cpu_main(int argc, char** argv) {
     printf("  build: %s | visits=%d (%d SWA + %d Global) | phys=%d | experts=%d (top-%d) | vocab=%d\n",
       meta.build, meta.cfg.n_visits, meta.cfg.n_swa_visits, meta.cfg.n_global_visits,
       meta.cfg.n_phys, meta.cfg.n_experts, meta.cfg.top_k, meta.cfg.vocab_unpadded);
+    ink_meta_free(&meta);
     return 0;
   }
+#if !defined(_WIN32) && defined(SA_RESTART)
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = ink_cpu_sigusr1;
   sa.sa_flags = SA_RESTART;
   sigaction(SIGUSR1, &sa, NULL);
+#elif !defined(_WIN32) && defined(SIGUSR1)
+  signal(SIGUSR1, ink_cpu_sigusr1);
+#endif
   fprintf(stderr, "engine_cpu --inkling: loaded %s (%d trunk tensors, %d experts, vocab=%d)\n",
     model_path, meta.n_trunk, meta.n_experts_dir, meta.bpe.vocab_n);
   fprintf(stderr, "tokenizer ready\n");
   fflush(stderr);
-  // SYS1 JSON-line loop for CPU Inkling requests
   char* line = NULL; size_t cap = 0;
-  while (getline(&line, &cap, stdin) > 0) {
+  while (ink_cpu_readline(&line, &cap, stdin) > 0) {
     ink_cpu_cancelled = 0;
     const char* jerr = NULL;
     jv* req = json_parse(line, &jerr);
@@ -552,6 +731,7 @@ static inline int llb_inkling_cpu_main(int argc, char** argv) {
     json_free(req);
   }
   free(line);
+  ink_meta_free(&meta);
   return 0;
 }
 
