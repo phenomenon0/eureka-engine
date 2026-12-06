@@ -732,7 +732,7 @@ async function probeLocalBridge() {
   } else {
     badge.className = "badge err";
     badge.textContent = "Unreachable";
-    info.textContent = `Could not reach ${base}. Ensure eureka serve (:9932) or eureka-creative-serve (:8080) is running locally with CORS enabled.`;
+    info.textContent = `Could not reach ${base}. Ensure llb-serve (:8080), eureka-creative-serve (:8099), or eureka serve (:9932) is running locally with CORS enabled.`;
   }
 }
 

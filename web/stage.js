@@ -27,7 +27,7 @@
       emits: "TEXT",
       defaultPrompt: "Expand into a concise 35mm architectural cinematography shot list with lighting cues.",
       budgetMs: 4.8,
-      cli: (n) => `eureka cli -m inkling-sq10 -p "${escSh(n.prompt)}" --dspark-tree`
+      cli: (n) => `eureka cli -m inkling-sq10 -p "${escSh(n.prompt)}"`
     },
     "qwen4-35b-a3b": {
       id: "qwen4-35b-a3b",
@@ -151,7 +151,7 @@
       emits: "IMAGE",
       defaultPrompt: "Brutalist concrete observatory over Nordic coast at golden hour, 35mm film",
       budgetMs: 10.28,
-      cli: (n) => `eureka creative image "${escSh(n.prompt)}" --model z_image_turbo_bf16 --steps ${Math.round(n.param)}`
+      cli: (n) => `eureka creative image "${escSh(n.prompt)}" --model z_image_turbo_bf16 --port ${portOf(state.creativeUrl, "8099")}`
     },
     "flux-kontext": {
       id: "flux-kontext",
@@ -166,7 +166,7 @@
       emits: "IMAGE",
       defaultPrompt: "Relight scene to overcast twilight while locking geometry and depth planes",
       budgetMs: 11.4,
-      cli: (n) => `eureka creative image "${escSh(n.prompt)}" --model flux1_kontext_dev_bf16 --steps ${Math.round(n.param)}`
+      cli: (n) => `eureka creative image "${escSh(n.prompt)}" --model flux1_kontext_dev_bf16 --port ${portOf(state.creativeUrl, "8099")}`
     },
     causvid: {
       id: "causvid",
@@ -181,7 +181,7 @@
       emits: "VIDEO",
       defaultPrompt: "Smooth continuous 24fps orbital dolly push-in, zero drift block-causal KV ring",
       budgetMs: 12.15,
-      cli: (n) => `eureka creative video "${escSh(n.prompt)}" --model causvid_1.3b_rt_bf16 --steps ${Math.round(n.param)}`
+      cli: (n) => `eureka creative video "${escSh(n.prompt)}" --model causvid_1.3b_rt_bf16 --port ${portOf(state.creativeUrl, "8099")}`
     },
     "ltx-2.3": {
       id: "ltx-2.3",
@@ -196,7 +196,7 @@
       emits: "VIDEO",
       defaultPrompt: "Synchronized rain-slicked harbor twilight dolly with ambient foley audio",
       budgetMs: 14.8,
-      cli: (n) => `eureka creative video "${escSh(n.prompt)}" --model ltx23_dual_av --steps ${Math.round(n.param)}`
+      cli: (n) => `eureka creative video "${escSh(n.prompt)}" --model ltx23_dual_av --port ${portOf(state.creativeUrl, "8099")}`
     },
     "idol-3d": {
       id: "idol-3d",
@@ -211,7 +211,7 @@
       emits: "3D",
       defaultPrompt: "Brushed anodized aluminum espresso lever machine, PBR hero 3D mesh",
       budgetMs: 24.5,
-      cli: (n) => `eureka creative 3d "${escSh(n.prompt)}" --model trellis2`
+      cli: (n) => `eureka creative 3d "${escSh(n.prompt)}" --model trellis2 --port ${portOf(state.creativeUrl, "8099")}`
     },
     "ace-step": {
       id: "ace-step",
@@ -226,16 +226,16 @@
       emits: "AUDIO",
       defaultPrompt: "Minimal analog synth cinema score, felt piano, warm sub bass, 108 BPM",
       budgetMs: 8.4,
-      cli: (n) => `eureka creative music "${escSh(n.prompt)}" --model acestep --duration ${Math.round(n.param)}`
+      cli: (n) => `eureka creative music "${escSh(n.prompt)}" --model acestep --port ${portOf(state.creativeUrl, "8099")}`
     },
 
-    // Quant (.eukc v1 Cartridges)
+    // Quant (.eukc v1 Cartridges — local CLI via eureka repack, not WShard HTTP seal)
     "euq-h4": {
       id: "euq-h4",
       mod: "quant",
       label: ".eukc EUQ-H4",
-      server: "creative",
-      endpoint: "/v1/creative/cartridge/seal",
+      server: "cli",
+      endpoint: "CLI · eureka repack",
       defaultPrec: ".eukc EUQ-H4",
       paramLabel: "Group",
       paramMin: 32, paramMax: 128, paramStep: 32, defaultParam: 64,
@@ -249,8 +249,8 @@
       id: "euq-svd4",
       mod: "quant",
       label: ".eukc EUQ-SVD4",
-      server: "creative",
-      endpoint: "/v1/creative/cartridge/seal",
+      server: "cli",
+      endpoint: "CLI · eureka repack",
       defaultPrec: ".eukc EUQ-SVD4",
       paramLabel: "Rank",
       paramMin: 16, paramMax: 64, paramStep: 16, defaultParam: 32,
@@ -264,8 +264,8 @@
       id: "euq-mm4",
       mod: "quant",
       label: ".eukc EUQ-MM4",
-      server: "creative",
-      endpoint: "/v1/creative/cartridge/seal",
+      server: "cli",
+      endpoint: "CLI · eureka repack",
       defaultPrec: ".eukc EUQ-MM4",
       paramLabel: "Outlier%",
       paramMin: 1, paramMax: 4, paramStep: 1, defaultParam: 2,
@@ -660,6 +660,7 @@
     edges: [],
     selectedUid: null,
     connectFromUid: null,
+    connectError: "",
     nextUidCounter: 10,
 
     codeTab: "curl",
@@ -682,6 +683,27 @@
 
   function escSh(s) {
     return String(s || "").replace(/"/g, '\\"').replace(/\n/g, " ");
+  }
+
+  function escSingleQuote(s) {
+    return String(s || "").replace(/'/g, "'\\''");
+  }
+
+  function portOf(urlStr, fallback) {
+    try {
+      const u = new URL(urlStr);
+      return u.port || (u.protocol === "https:" ? "443" : "80");
+    } catch (_) {
+      return fallback;
+    }
+  }
+
+  function trimWords(str, maxLen) {
+    const t = String(str || "").trim();
+    if (t.length <= maxLen) return t;
+    const cut = t.slice(0, maxLen - 1);
+    const sp = cut.lastIndexOf(" ");
+    return (sp > maxLen * 0.55 ? cut.slice(0, sp) : cut) + "…";
   }
 
   function normalizeUrl(raw, fallback) {
@@ -784,6 +806,7 @@
     state.edges = p.edges.map((e) => ({ from: e.from, to: e.to, type: e.type }));
     state.selectedUid = state.nodes[0] ? state.nodes[0].uid : null;
     state.connectFromUid = null;
+    state.connectError = "";
     state.stepCursor = 0;
     state.nodeOutputs = {};
     state.logs = [];
@@ -821,6 +844,7 @@
       state.edges.push({ from: source.uid, to: newNode.uid, type: getSpec(source).emits });
     }
     state.selectedUid = newNode.uid;
+    state.connectError = "";
     state.stepCursor = 0;
     autoLayoutNodes();
     renderAll();
@@ -841,12 +865,34 @@
   function addWire(fromUid, toUid) {
     const a = findNode(fromUid);
     const b = findNode(toUid);
-    if (!a || !b || fromUid === toUid) return false;
-    if (state.edges.some((e) => e.from === fromUid && e.to === toUid)) return false;
-    if (wouldCreateCycle(fromUid, toUid)) return false;
-    const type = getSpec(a).emits;
-    state.edges.push({ from: fromUid, to: toUid, type });
+    if (!a || !b || fromUid === toUid) {
+      state.connectFromUid = null;
+      renderGraph();
+      return false;
+    }
+    const specA = getSpec(a);
+    const specB = getSpec(b);
+    if (!specB.accepts.includes(specA.emits)) {
+      state.connectError = "Rejected: " + specA.label + " emits " + specA.emits + "; " + specB.label + " accepts " + specB.accepts.join(" / ");
+      state.connectFromUid = null;
+      renderGraph();
+      return false;
+    }
+    if (state.edges.some((e) => e.from === fromUid && e.to === toUid)) {
+      state.connectError = "Already wired: " + specA.label + " → " + specB.label;
+      state.connectFromUid = null;
+      renderGraph();
+      return false;
+    }
+    if (wouldCreateCycle(fromUid, toUid)) {
+      state.connectError = "Rejected: connecting " + specA.label + " → " + specB.label + " would create a cycle";
+      state.connectFromUid = null;
+      renderGraph();
+      return false;
+    }
+    state.edges.push({ from: fromUid, to: toUid, type: specA.emits });
     state.connectFromUid = null;
+    state.connectError = "";
     state.stepCursor = 0;
     renderAll();
     return true;
@@ -983,11 +1029,13 @@
     if (spec.endpoint === "/v1/audio/music") {
       return { prompt: (node.prompt || spec.defaultPrompt) + upSummary, checkpoint: "acestep_1_5_xl_bf16", duration_sec: Math.round(Number(node.param) || 30) };
     }
-    // Quant (.eukc)
+    // Quant (.eukc via local CLI `eureka repack`)
     return {
+      execution: "local_cli_repack",
       format: "eukc-v1",
       scheme: spec.id.toUpperCase(),
       param: Number(node.param),
+      cli_command: spec.cli(node),
       target: node.prompt || spec.defaultPrompt,
       crc32c: true
     };
@@ -1051,7 +1099,7 @@
         : "Shot 01: 35mm wide coastal basalt observatory, warm amber grazing light, crisp architectural shadow lines.";
       return {
         ms,
-        summary: content.slice(0, 88),
+        summary: trimWords(content, 88),
         json: {
           ok: true, mode_source: "deterministic_dry_run", model: spec.id, precision: node.prec,
           throughput: speed, elapsed_ms: ms, content
@@ -1094,12 +1142,21 @@
         json: { ok: true, mode_source: "deterministic_dry_run", model: spec.label, sample_rate: 44100, gpu_ms: ms, artifact_url: "/artifacts/stage_audio_dry.wav" }
       };
     }
-    // Quant (.eukc)
+    // Quant (.eukc local CLI `eureka repack`)
     const ratio = spec.id === "euq-mm4" ? "3.73x (1137.8 -> 305.1 MiB)" : spec.id === "euq-svd4" ? "344.7 TOPS core (5.96x)" : "835.5 GB/s (4.45x IMMA)";
     return {
       ms,
       summary: spec.label + " cartridge verified · " + ratio + " · CRC32C PASS",
-      json: { ok: true, mode_source: "deterministic_dry_run", format: "eukc-v1", scheme: spec.id.toUpperCase(), metric: ratio, crc32c: "0x8A4F19C2", elapsed_ms: ms }
+      json: {
+        ok: true,
+        mode_source: "local_cli_dry_run",
+        format: "eukc-v1",
+        scheme: spec.id.toUpperCase(),
+        cli_command: spec.cli(node),
+        metric: ratio,
+        crc32c: "0x8A4F19C2",
+        elapsed_ms: ms
+      }
     };
   }
 
@@ -1114,7 +1171,7 @@
       .filter(Boolean);
 
     const payload = buildNodePayload(node, upstream);
-    const canLive = spec.server === "llm" ? state.liveLlm : state.liveCreative;
+    const canLive = spec.server === "llm" ? state.liveLlm : spec.server === "creative" ? state.liveCreative : false;
     const t0 = performance.now();
 
     if (canLive) {
@@ -1134,13 +1191,12 @@
         if (!res.ok) throw new Error("HTTP " + res.status);
         node.status = "live";
         node.lastMs = ms;
-        const summary = json.choices?.[0]?.message?.content?.slice(0, 84) ||
+        const summary = trimWords(json.choices?.[0]?.message?.content || "", 84) ||
           (json.n_dets !== undefined ? json.n_dets + " detections (" + (json.arch || spec.label) + ")" : "HTTP 200 OK · " + ms + " ms");
         state.nodeOutputs[node.uid] = { mode: "live", status: "LIVE 200", ms, summary, json };
         state.logs.push({ uid: node.uid, label: spec.label, status: "LIVE 200", ms, err: false });
         return;
       } catch (err) {
-        // Fall back honestly to dry-run and note fallback
         const sim = simulateNodeOutput(node, upstream);
         node.status = "dry";
         node.lastMs = sim.ms;
@@ -1150,13 +1206,14 @@
       }
     }
 
-    // Honest deterministic dry-run execution
+    // Honest deterministic dry-run execution (and local CLI repack step for .eukc nodes)
     await new Promise((r) => setTimeout(r, 90));
     const sim = simulateNodeOutput(node, upstream);
+    const statusLabel = spec.server === "cli" ? "CLI DRY-RUN" : "DRY-RUN";
     node.status = "dry";
     node.lastMs = sim.ms;
-    state.nodeOutputs[node.uid] = { mode: "dry", status: "DRY-RUN", ms: sim.ms, summary: sim.summary, json: sim.json };
-    state.logs.push({ uid: node.uid, label: spec.label, status: "DRY-RUN", ms: sim.ms, err: false });
+    state.nodeOutputs[node.uid] = { mode: "dry", status: statusLabel, ms: sim.ms, summary: sim.summary, json: sim.json };
+    state.logs.push({ uid: node.uid, label: spec.label, status: statusLabel, ms: sim.ms, err: false });
   }
 
   async function runFullStage() {
@@ -1239,17 +1296,19 @@
     epBtn.classList.toggle("is-live", anyLive);
     epBtn.classList.toggle("is-dry", !anyLive);
 
+    const llmPort = ":" + portOf(state.llmUrl, "8080");
+    const crePort = ":" + portOf(state.creativeUrl, "8099");
     if (state.liveLlm && state.liveCreative) {
-      $("st-ep-status-text").textContent = "LIVE · :8080 & :8099";
-      $("st-probe-detail").textContent = "Connected to both llb-serve and eureka-creative-serve.";
+      $("st-ep-status-text").textContent = "LIVE · " + llmPort + " & " + crePort;
+      $("st-probe-detail").textContent = "Connected to both llb-serve (" + llmPort + ") and eureka-creative-serve (" + crePort + ").";
     } else if (state.liveCreative) {
-      $("st-ep-status-text").textContent = "PARTIAL LIVE · :8099";
-      $("st-probe-detail").textContent = "Creative/Vision :8099 LIVE · LLM :8080 unreachable (dry-run fallback).";
+      $("st-ep-status-text").textContent = "PARTIAL LIVE · " + crePort;
+      $("st-probe-detail").textContent = "Creative/Vision " + crePort + " LIVE · LLM " + llmPort + " unreachable (dry-run fallback).";
     } else if (state.liveLlm) {
-      $("st-ep-status-text").textContent = "PARTIAL LIVE · :8080";
-      $("st-probe-detail").textContent = "LLM :8080 LIVE · Creative/Vision :8099 unreachable (dry-run fallback).";
+      $("st-ep-status-text").textContent = "PARTIAL LIVE · " + llmPort;
+      $("st-probe-detail").textContent = "LLM " + llmPort + " LIVE · Creative/Vision " + crePort + " unreachable (dry-run fallback).";
     } else {
-      $("st-ep-status-text").textContent = "DRY-RUN · :8080 / :8099";
+      $("st-ep-status-text").textContent = "DRY-RUN · " + llmPort + " / " + crePort;
       $("st-probe-detail").textContent = "No local servers reached · honest deterministic dry-run remains active.";
     }
     renderDock();
@@ -1262,6 +1321,9 @@
 
   function generateCode() {
     const ordered = topologicalOrder();
+    const stepByUid = new Map();
+    ordered.forEach((n, i) => stepByUid.set(n.uid, i + 1));
+
     if (state.codeTab === "json") {
       return JSON.stringify({
         schema: "eureka-stage-pipeline-v1",
@@ -1275,56 +1337,115 @@
     }
 
     if (state.codeTab === "cli") {
-      return ordered.map((n, i) => "# Step " + (i + 1) + ": " + getSpec(n).label + " (" + n.prec + ")\n" + getSpec(n).cli(n)).join("\n\n");
+      return ordered.map((n, i) => {
+        const up = state.edges.filter((e) => e.to === n.uid).map((e) => "Step " + stepByUid.get(e.from) + " (" + e.type + ")");
+        const upNote = up.length ? " <- " + up.join(" + ") : "";
+        return "# Step " + (i + 1) + ": " + getSpec(n).label + " (" + n.prec + ")" + upNote + "\n" + getSpec(n).cli(n);
+      }).join("\n\n");
     }
 
     if (state.codeTab === "curl") {
+      const auth = state.apiKey ? ' \\\n  -H "Authorization: Bearer $EUREKA_API_KEY"' : "";
       return ordered.map((n, i) => {
         const spec = getSpec(n);
+        const stepNum = i + 1;
+        const upEdges = state.edges.filter((e) => e.to === n.uid);
+        if (spec.server === "cli") {
+          return "# Step " + stepNum + ": " + spec.label + " (local CLI .eukc v1 -> " + spec.emits + ")\n" +
+            "STEP_" + stepNum + "=$(" + spec.cli(n) + ")";
+        }
         const url = serverBaseFor(spec.server) + spec.endpoint;
         const body = buildNodePayload(n, []);
-        return "# Step " + (i + 1) + ": " + spec.label + " (" + spec.emits + ")\n" +
-          "STEP_" + (i + 1) + "=$(curl -sS -X POST " + url + " \\\n" +
-          '  -H "Content-Type: application/json" \\\n' +
-          "  -d '" + JSON.stringify(body) + "')";
+        if (!upEdges.length) {
+          return "# Step " + stepNum + ": " + spec.label + " (" + spec.emits + ")\n" +
+            "STEP_" + stepNum + "=$(curl -sS -X POST " + url + " \\\n" +
+            '  -H "Content-Type: application/json"' + auth + " \\\n" +
+            "  -d '" + escSingleQuote(JSON.stringify(body)) + "')";
+        }
+        const upVars = upEdges.map((e) => "STEP_" + stepByUid.get(e.from) + " (" + e.type + ")").join(", ");
+        const upRef = upEdges.map((e) => "${STEP_" + stepByUid.get(e.from) + ":-{}}").join(" | ");
+        return "# Step " + stepNum + ": " + spec.label + " (" + spec.emits + " <- " + upVars + ")\n" +
+          "PAYLOAD_" + stepNum + "=$(python3 -c 'import json,sys; p=json.loads(sys.argv[1]); ctx=sys.argv[2][:220]; " +
+          'p["messages"][-1]["content"]+=f" [Upstream: {ctx}]" if "messages" in p else None; ' +
+          'p.update({"prompt": p["prompt"]+f" [Upstream: {ctx}]"}) if "prompt" in p else None; ' +
+          "print(json.dumps(p))' '" + escSingleQuote(JSON.stringify(body)) + '\' "' + upRef + '")\n' +
+          "STEP_" + stepNum + "=$(curl -sS -X POST " + url + " \\\n" +
+          '  -H "Content-Type: application/json"' + auth + " \\\n" +
+          '  -d "$PAYLOAD_' + stepNum + '")';
       }).join("\n\n");
     }
 
     if (state.codeTab === "python") {
-      const lines = [
-        "import requests",
-        "",
-        'LLM_URL = "' + state.llmUrl + '"',
-        'CREATIVE_URL = "' + state.creativeUrl + '"',
-        "results = {}",
-        ""
-      ];
+      const hasCli = ordered.some((n) => getSpec(n).server === "cli");
+      const lines = ["import json"];
+      if (state.apiKey) lines.push("import os");
+      if (hasCli) lines.push("import shlex", "import subprocess");
+      lines.push("import requests", "");
+      lines.push('LLM_URL = "' + state.llmUrl + '"');
+      lines.push('CREATIVE_URL = "' + state.creativeUrl + '"');
+      lines.push(state.apiKey
+        ? 'HEADERS = {"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["EUREKA_API_KEY"]}'
+        : 'HEADERS = {"Content-Type": "application/json"}');
+      lines.push("results = {}", "");
       ordered.forEach((n, i) => {
         const spec = getSpec(n);
+        const upEdges = state.edges.filter((e) => e.to === n.uid);
+        lines.push("# Step " + (i + 1) + ": " + spec.label);
+        if (spec.server === "cli") {
+          lines.push('out_' + n.uid + ' = subprocess.check_output(shlex.split(' + JSON.stringify(spec.cli(n)) + '), text=True)');
+          lines.push('results["' + n.uid + '"] = json.loads(out_' + n.uid + ')');
+          return;
+        }
         const baseVar = spec.server === "llm" ? "LLM_URL" : "CREATIVE_URL";
         const body = JSON.stringify(buildNodePayload(n, []))
           .replace(/:true/g, ":True").replace(/:false/g, ":False").replace(/:null/g, ":None");
-        lines.push("# Step " + (i + 1) + ": " + spec.label);
-        lines.push('results["' + n.uid + '"] = requests.post(' + baseVar + ' + "' + spec.endpoint + '", json=' + body + ", timeout=15).json()");
+        lines.push("payload_" + n.uid + " = " + body);
+        if (upEdges.length) {
+          const refs = upEdges.map((e) => 'json.dumps(results["' + e.from + '"])[:180]').join(' + "; " + ');
+          lines.push("up_" + n.uid + " = " + refs);
+          if (spec.mod === "llm") {
+            lines.push('payload_' + n.uid + '["messages"][-1]["content"] += f" [Upstream: {up_' + n.uid + '}]"');
+          } else if (body.includes('"prompt"')) {
+            lines.push('payload_' + n.uid + '["prompt"] += f" [Upstream: {up_' + n.uid + '}]"');
+          }
+        }
+        lines.push('results["' + n.uid + '"] = requests.post(' + baseVar + ' + "' + spec.endpoint + '", json=payload_' + n.uid + ", headers=HEADERS, timeout=15).json()");
       });
       lines.push('print("Pipeline complete:", list(results.keys()))');
       return lines.join("\n");
     }
 
-    // JS fetch
+    // JS fetch (chains upstream outputs into downstream node payloads)
     const js = [
       "async function runEurekaStage() {",
       '  const LLM_URL = "' + state.llmUrl + '";',
       '  const CREATIVE_URL = "' + state.creativeUrl + '";',
+      state.apiKey
+        ? '  const headers = { "Content-Type": "application/json", "Authorization": "Bearer " + process.env.EUREKA_API_KEY };'
+        : '  const headers = { "Content-Type": "application/json" };',
       "  const out = {};"
     ];
     ordered.forEach((n, i) => {
       const spec = getSpec(n);
-      const baseVar = spec.server === "llm" ? "LLM_URL" : "CREATIVE_URL";
+      const upEdges = state.edges.filter((e) => e.to === n.uid);
       js.push("  // Step " + (i + 1) + ": " + spec.label);
-      js.push("  out." + n.uid + ' = await fetch(' + baseVar + ' + "' + spec.endpoint + '", {');
-      js.push('    method: "POST", headers: { "Content-Type": "application/json" },');
-      js.push("    body: JSON.stringify(" + JSON.stringify(buildNodePayload(n, [])) + ")");
+      if (spec.server === "cli") {
+        js.push("  // Run local CLI: " + spec.cli(n));
+        js.push("  out." + n.uid + ' = { format: "eukc-v1", cli: ' + JSON.stringify(spec.cli(n)) + " };");
+        return;
+      }
+      const baseVar = spec.server === "llm" ? "LLM_URL" : "CREATIVE_URL";
+      js.push("  const body_" + n.uid + " = " + JSON.stringify(buildNodePayload(n, [])) + ";");
+      if (upEdges.length) {
+        const upExpr = upEdges.map((e) => "JSON.stringify(out." + e.from + ").slice(0, 180)").join(' + "; " + ');
+        if (spec.mod === "llm") {
+          js.push("  body_" + n.uid + '.messages[body_' + n.uid + '.messages.length - 1].content += " [Upstream: " + (' + upExpr + ') + "]";');
+        } else {
+          js.push("  if (body_" + n.uid + '.prompt) body_' + n.uid + '.prompt += " [Upstream: " + (' + upExpr + ') + "]";');
+        }
+      }
+      js.push("  out." + n.uid + " = await fetch(" + baseVar + ' + "' + spec.endpoint + '", {');
+      js.push('    method: "POST", headers, body: JSON.stringify(body_' + n.uid + ")");
       js.push("  }).then((r) => r.json());");
     });
     js.push("  return out;", "}");
@@ -1353,7 +1474,7 @@
       return (
         '<div class="st-pal-group"><div class="st-pal-group-lbl">' + escHtml(grp.title) + '</div><div class="st-pal-grid">' +
         specs.map((s) =>
-          '<button type="button" class="st-pal-btn" data-add-node="' + s.id + '">+ ' + escHtml(s.label.replace(" (exp.)", "")) + "</button>"
+          '<button type="button" class="st-pal-btn" data-add-node="' + s.id + '">+ ' + escHtml(s.label) + "</button>"
         ).join("") + "</div></div>"
       );
     }).join("");
@@ -1416,34 +1537,52 @@
 
     const wiringHint = $("st-connect-hint");
     const cancelBtn = $("st-clear-connect-btn");
+    wiringHint.classList.remove("is-wiring", "is-error");
     if (state.connectFromUid) {
       const src = findNode(state.connectFromUid);
       const srcSpec = src ? getSpec(src) : null;
-      wiringHint.textContent = "Select a target IN port to connect " + (srcSpec ? srcSpec.label + " (" + srcSpec.emits + ")" : "");
+      wiringHint.textContent = "Select a compatible IN port to connect " + (srcSpec ? srcSpec.label + " (" + srcSpec.emits + ")" : "");
       wiringHint.classList.add("is-wiring");
       cancelBtn.hidden = false;
+    } else if (state.connectError) {
+      wiringHint.textContent = state.connectError;
+      wiringHint.classList.add("is-error");
+      cancelBtn.hidden = true;
     } else {
       wiringHint.textContent = "Drag nodes · click OUT→IN ports to wire · ←/→ reorder";
-      wiringHint.classList.remove("is-wiring");
       cancelBtn.hidden = true;
     }
+
+    const surface = $("st-graph-surface");
+    const minY = state.nodes.reduce((m, n) => Math.min(m, n.y), 999);
+    const singleRow = state.nodes.length > 0 && minY >= 80 && state.nodes.every((n) => Math.abs(n.y - state.nodes[0].y) < 30);
+    surface.dataset.singleRow = String(singleRow);
 
     layer.innerHTML = state.nodes.map((node) => {
       const spec = getSpec(node);
       const sel = node.uid === state.selectedUid;
       const isWireSrc = state.connectFromUid === node.uid;
       const srcNode = state.connectFromUid ? findNode(state.connectFromUid) : null;
-      const isWireTarget = Boolean(srcNode && srcNode.uid !== node.uid && !wouldCreateCycle(srcNode.uid, node.uid));
-      const portNum = spec.server === "llm" ? ":8080" : ":8099";
+      const srcSpec = srcNode ? getSpec(srcNode) : null;
+      const isWireTarget = Boolean(
+        srcNode && srcNode.uid !== node.uid &&
+        !wouldCreateCycle(srcNode.uid, node.uid) &&
+        !state.edges.some((e) => e.from === srcNode.uid && e.to === node.uid) &&
+        spec.accepts.includes(srcSpec.emits)
+      );
+      const isWireIncompat = Boolean(srcNode && srcNode.uid !== node.uid && !isWireTarget);
+      const inEdge = state.edges.find((e) => e.to === node.uid);
+      const inLabel = inEdge ? inEdge.type : (spec.accepts.length > 1 ? spec.accepts[0] + "+" : spec.accepts[0]);
+      const portTag = spec.server === "cli" ? "CLI" : (spec.server === "llm" ? ":" + portOf(state.llmUrl, "8080") : ":" + portOf(state.creativeUrl, "8099"));
       const stCls = node.status === "live" ? "is-live" : node.status === "dry" ? "is-dry" : node.status === "running" ? "is-running" : node.status === "err" ? "is-err" : "is-idle";
-      const stTxt = node.status === "live" ? "LIVE 200" : node.status === "dry" ? "DRY-RUN" : node.status === "running" ? "RUNNING…" : node.status === "err" ? "ERROR" : "IDLE";
+      const stTxt = node.status === "live" ? "LIVE 200" : node.status === "dry" ? (spec.server === "cli" ? "CLI DRY" : "DRY-RUN") : node.status === "running" ? "RUNNING…" : node.status === "err" ? "ERROR" : "IDLE";
       const msTxt = node.lastMs !== null ? node.lastMs + " ms" : "~" + spec.budgetMs + " ms";
 
       return (
         '<article class="st-node' + (sel ? " is-selected" : "") + (node.status === "running" ? " is-running" : "") +
         '" data-node-uid="' + node.uid + '" data-mod="' + spec.mod + '" style="left:' + Math.round(node.x) + "px;top:" + Math.round(node.y) + 'px;">' +
           '<div class="st-node-head" data-drag-handle="' + node.uid + '">' +
-            '<span class="st-node-mod">' + escHtml(spec.mod) + " · " + portNum + "</span>" +
+            '<span class="st-node-mod">' + escHtml(spec.mod) + " · " + escHtml(portTag) + "</span>" +
             '<div class="st-node-head-btns">' +
               '<button type="button" class="st-mini-btn" data-move-left="' + node.uid + '" aria-label="Move ' + escHtml(spec.label) + ' earlier">←</button>' +
               '<button type="button" class="st-mini-btn" data-move-right="' + node.uid + '" aria-label="Move ' + escHtml(spec.label) + ' later">→</button>' +
@@ -1460,10 +1599,11 @@
             "<span>" + escHtml(msTxt) + "</span>" +
           "</div>" +
           '<div class="st-node-ports">' +
-            '<button type="button" class="st-port-btn' + (isWireTarget ? " is-connect-target" : "") + '" data-port-in="' + node.uid + '" aria-label="Connect into ' + escHtml(spec.label) + ' input">' +
-              '<span class="st-port-dot" aria-hidden="true"></span>IN: ' + escHtml(spec.accepts[0]) +
+            '<button type="button" class="st-port-btn' + (isWireTarget ? " is-connect-target" : "") + (isWireIncompat ? " is-connect-incompatible" : "") +
+            '" data-port-in="' + node.uid + '" title="Accepts: ' + escHtml(spec.accepts.join(", ")) + '" aria-label="Connect into ' + escHtml(spec.label) + ' input (accepts ' + escHtml(spec.accepts.join(", ")) + ')">' +
+              '<span class="st-port-dot" aria-hidden="true"></span>IN: ' + escHtml(inLabel) +
             "</button>" +
-            '<button type="button" class="st-port-btn' + (isWireSrc ? " is-connect-source" : "") + '" data-port-out="' + node.uid + '" aria-label="Wire from ' + escHtml(spec.label) + ' output">' +
+            '<button type="button" class="st-port-btn' + (isWireSrc ? " is-connect-source" : "") + '" data-port-out="' + node.uid + '" aria-label="Wire from ' + escHtml(spec.label) + ' output (' + escHtml(spec.emits) + ')">' +
               "OUT: " + escHtml(spec.emits) + '<span class="st-port-dot" aria-hidden="true"></span>' +
             "</button>" +
           "</div>" +
@@ -1475,6 +1615,7 @@
     layer.querySelectorAll("[data-select-node]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.selectedUid = btn.dataset.selectNode;
+        state.connectError = "";
         renderGraph();
         renderInspector();
       });
@@ -1491,6 +1632,7 @@
     layer.querySelectorAll("[data-port-out]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const uid = btn.dataset.portOut;
+        state.connectError = "";
         state.connectFromUid = state.connectFromUid === uid ? null : uid;
         renderGraph();
       });
@@ -1587,7 +1729,8 @@
     form.hidden = false;
     state.selectedUid = node.uid;
     const spec = getSpec(node);
-    $("st-sel-badge").textContent = spec.mod.toUpperCase() + " · " + (spec.server === "llm" ? ":8080" : ":8099");
+    const inspPort = spec.server === "cli" ? "CLI · eureka repack" : (spec.server === "llm" ? ":" + portOf(state.llmUrl, "8080") : ":" + portOf(state.creativeUrl, "8099"));
+    $("st-sel-badge").textContent = spec.mod.toUpperCase() + " · " + inspPort;
 
     // Populate model selector (all models in same modality so user can hot-swap easily)
     const modelSel = $("st-cfg-model");
@@ -1606,12 +1749,17 @@
     $("st-cfg-param-val").textContent = String(node.param);
     $("st-cfg-prompt").value = node.prompt;
 
-    // Populate Wire Target dropdown
+    // Populate Wire Target dropdown (type-compatible, non-duplicate, non-cycle targets ONLY)
     const targetSel = $("st-wire-target");
-    const candidates = state.nodes.filter((other) => other.uid !== node.uid && !wouldCreateCycle(node.uid, other.uid));
+    const candidates = state.nodes.filter((other) =>
+      other.uid !== node.uid &&
+      !wouldCreateCycle(node.uid, other.uid) &&
+      !state.edges.some((e) => e.from === node.uid && e.to === other.uid) &&
+      getSpec(other).accepts.includes(spec.emits)
+    );
     targetSel.innerHTML = candidates.length
-      ? candidates.map((c) => '<option value="' + c.uid + '">→ ' + escHtml(getSpec(c).label) + " (" + c.uid + ")</option>").join("")
-      : '<option value="">No downstream target available</option>';
+      ? candidates.map((c) => '<option value="' + c.uid + '">→ ' + escHtml(getSpec(c).label) + " (" + c.uid + " · " + spec.emits + ")</option>").join("")
+      : '<option value="">No compatible target for ' + escHtml(spec.emits) + "</option>";
     $("st-wire-add-btn").disabled = candidates.length === 0;
 
     // Render connected wires for this node
@@ -1661,7 +1809,7 @@
       $("st-node-json-out").textContent = JSON.stringify({
         node: node.uid,
         model: getSpec(node).label,
-        endpoint: serverBaseFor(getSpec(node).server) + getSpec(node).endpoint,
+        endpoint: getSpec(node).server === "cli" ? getSpec(node).endpoint : serverBaseFor(getSpec(node).server) + getSpec(node).endpoint,
         request_preview: buildNodePayload(node, [])
       }, null, 2);
     } else {
@@ -1755,9 +1903,12 @@
     });
     $("st-view-graph").hidden = state.view !== "graph";
     $("st-view-api").hidden = state.view !== "api";
-    // Keep strictly ONE primary filled CTA visible per viewport (TASTE-SPEC Rule #9)
+    $("st-workspace").classList.toggle("is-api-view", state.view === "api");
+    // Hide graph-only toolbar buttons & palette toggle in API view (spacious layout + single primary CTA)
     const graphActions = $("st-graph-toolbar-actions");
     if (graphActions) graphActions.hidden = state.view !== "graph";
+    const railToggle = $("st-rail-toggle");
+    if (railToggle) railToggle.hidden = state.view === "api";
     if (state.view === "graph") renderWires();
   }
 
@@ -1791,6 +1942,18 @@
       $("st-ep-toggle").setAttribute("aria-expanded", String(!dr.hidden));
     });
     $("st-probe-btn").addEventListener("click", () => probeServers());
+    $("st-llm-url").addEventListener("input", () => {
+      state.llmUrl = normalizeUrl($("st-llm-url").value, "http://127.0.0.1:8080");
+      renderCodeExport();
+    });
+    $("st-creative-url").addEventListener("input", () => {
+      state.creativeUrl = normalizeUrl($("st-creative-url").value, "http://127.0.0.1:8099");
+      renderCodeExport();
+    });
+    $("st-api-key").addEventListener("input", () => {
+      state.apiKey = ($("st-api-key").value || "").trim();
+      renderCodeExport();
+    });
 
     // Stage action buttons
     $("st-layout-btn").addEventListener("click", () => autoLayoutNodes());
@@ -1818,8 +1981,19 @@
       node.specId = nextSpec.id;
       node.prec = nextSpec.defaultPrec;
       node.param = nextSpec.defaultParam;
-      // Update outgoing edge labels
+      // Update outgoing edge labels and prune any edges that became type-incompatible
+      const beforeCount = state.edges.length;
       state.edges.forEach((e) => { if (e.from === node.uid) e.type = nextSpec.emits; });
+      state.edges = state.edges.filter((e) => {
+        const src = findNode(e.from);
+        const dst = findNode(e.to);
+        if (!src || !dst) return false;
+        return getSpec(dst).accepts.includes(getSpec(src).emits);
+      });
+      const removed = beforeCount - state.edges.length;
+      state.connectError = removed > 0
+        ? "Pruned " + removed + " wire" + (removed > 1 ? "s" : "") + " incompatible with " + nextSpec.label
+        : "";
       renderGraph();
       renderInspector();
     });
@@ -1961,9 +2135,11 @@
     $("st-api-curl-btn").addEventListener("click", async () => {
       const route = API_ROUTES.find((r) => r.id === state.apiRouteId) || API_ROUTES[0];
       const url = $("st-api-url").value.trim();
+      const auth = state.apiKey ? ' -H "Authorization: Bearer $EUREKA_API_KEY"' : "";
       const cmd = route.method === "GET"
-        ? "curl -sS " + url
-        : "curl -sS -X POST " + url + ' -H "Content-Type: application/json" -d \'' + $("st-api-body").value.replace(/\s+/g, " ") + "'";
+        ? "curl -sS" + auth + " " + url
+        : "curl -sS -X POST " + url + ' -H "Content-Type: application/json"' + auth +
+          " -d '" + escSingleQuote($("st-api-body").value.replace(/\s+/g, " ").trim()) + "'";
       if (window.EurekaSite && window.EurekaSite.copyText) await window.EurekaSite.copyText(cmd);
       $("st-api-curl-btn").textContent = "Copied";
       setTimeout(() => { $("st-api-curl-btn").textContent = "Copy cURL"; }, 1400);

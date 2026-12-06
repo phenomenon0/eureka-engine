@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Multimodal Dev Stage — Node Pipeline &amp; API Workbench · Eureka Engine v2</title>
-  <meta name="description" content="Surgical developer stage combining Eureka LLMs (Inkling 2 Mini, Qwen4-35B, Gemma-4), 17 Vision/Detection paradigms, 28 Creative models, and .eukc quantization with typed SVG pipelines and live API playground." />
+  <meta name="description" content="Surgical developer stage combining Eureka LLMs (Inkling 2 Mini, Qwen4-35B, Gemma-4 experimental), 17 Vision/Detection paradigms, 28 Creative models, and .eukc quantization with typed SVG pipelines and live API playground." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -151,6 +151,7 @@
               </div>
               <div class="st-chrome-right">
                 <span id="st-connect-hint" class="mono st-connect-hint" aria-live="polite">Drag nodes · click OUT→IN ports to wire · Arrows reorder</span>
+                <span class="st-mobile-scroll-cue mono" aria-hidden="true">Scroll canvas →</span>
                 <button type="button" id="st-clear-connect-btn" class="btn btn-sm btn-ghost" hidden>Cancel Wire</button>
               </div>
             </div>
@@ -302,7 +303,7 @@
             <label for="st-json-import-input" class="mono st-ep-label">Paste Eureka Pipeline JSON</label>
             <textarea id="st-json-import-input" class="st-api-textarea mono" rows="4" placeholder='{"nodes":[...],"edges":[...]}'></textarea>
             <div class="st-import-actions">
-              <button type="button" id="st-json-apply-btn" class="btn btn-primary btn-sm">Load Pipeline JSON</button>
+              <button type="button" id="st-json-apply-btn" class="btn btn-sm">Load Pipeline JSON</button>
               <span id="st-json-import-err" class="mono st-import-err" aria-live="polite"></span>
             </div>
           </div>

@@ -30,7 +30,7 @@
       arch: "YOLO-World",
       family: "Open-Vocab RepVL-PAN + Implicit-GEMM TC Conv",
       latencyMs: 1.489,
-      fps: 671,
+      fps: 671.4,
       openVocab: true,
       speedTag: "7.91× CUDA",
       parity: "671.4 FPS 640px spine · 336/336 0 B spills"
@@ -58,9 +58,9 @@
     sam3: {
       name: "SAM 3 DETR",
       arch: "SAM3",
-      family: "PE-Core ViT + DETR Concept Head + Presence Gate",
+      family: "SAM 3 DETR Concept Head (/v1/vision/segment · 1024px FA2)",
       latencyMs: 1.297,
-      fps: 771,
+      fps: 771.0,
       openVocab: true,
       speedTag: "25.3× FA2",
       parity: "Presence 0.9965 vs 0.0060 · 1.30 ms 1024px"
@@ -110,19 +110,19 @@
       arch: "YOLOv11",
       family: "C3k2 + C2PSA Implicit-GEMM TC Spine + Bitmask NMS",
       latencyMs: 1.489,
-      fps: 671,
+      fps: 671.4,
       openVocab: false,
       speedTag: "7.91× CUDA",
       parity: "671.4 FPS CUDA / 400.8 FPS Vulkan"
     },
     yolo12: {
-      name: "YOLOv12 / 26",
+      name: "YOLOv12",
       arch: "YOLOv12",
-      family: "Area Attention + R-ELAN + DFL (YOLO12/26 Spine)",
+      family: "Area Attention + R-ELAN + DFL (YOLOv12 Spine)",
       latencyMs: 1.514,
-      fps: 661,
+      fps: 660.5,
       openVocab: false,
-      speedTag: "661 FPS",
+      speedTag: "660.5 FPS",
       parity: "CUDA bitmask NMS · <= 1e-4"
     },
     "yolo11-pose": {
@@ -157,7 +157,7 @@
   // Site scene ("urban") candidate detections in 640x400 coordinates
   // Includes an intentional overlapping car proposal (IoU ~0.58) so NMS slider has real live effect!
   const URBAN_CANDIDATES = [
-    { label: "person", class_id: 0, box: [104.0, 148.0, 186.0, 344.0], score: 0.964 },
+    { label: "person", class_id: 0, box: [104.0, 132.0, 186.0, 344.0], score: 0.964 },
     { label: "helmet", class_id: 3, box: [122.0, 134.0, 168.0, 174.0], score: 0.941 },
     { label: "car", class_id: 1, box: [314.0, 212.0, 566.0, 336.0], score: 0.952 },
     { label: "car", class_id: 1, box: [338.0, 224.0, 586.0, 342.0], score: 0.742, _overlapCandidate: true },
@@ -317,7 +317,7 @@
     // Mode 2: SAM 3 Segmenter
     sam3: {
       model: "sam3",
-      prompt: "red ball",
+      prompt: "person",
       tool: "point-pos",
       points: [],
       box: null,
@@ -408,6 +408,8 @@
     // Detect controls
     detBadge: $("detect-paradigm-badge"),
     detBtns: Array.from(document.querySelectorAll("[data-detect-model]")),
+    detOpenVocabGroup: $("detect-open-vocab-group"),
+    detClosedNote: $("detect-closed-note"),
     detPrompt: $("detect-prompt"),
     detQueryChips: Array.from(document.querySelectorAll("[data-query-chip]")),
     detScore: $("detect-score-thresh"),
@@ -1160,6 +1162,25 @@
     if (state.mode === "detect") {
       const d = state.detect;
       const meta = DETECTOR_META[d.model] || DETECTOR_META["yolo-world"];
+      const cliImg = state.userImageName || "frame.png";
+      // SAM 3 DETR is served by POST /v1/vision/segment in vision/ec_vision_http.h
+      if (d.model === "sam3") {
+        const promptText = d.prompt.trim() || "person . car . drone . helmet";
+        const body = {
+          model: "sam3",
+          image: img,
+          prompt: promptText,
+          presence_thresh: 0.45,
+          score_thresh: Number(d.scoreThresh.toFixed(2)),
+          export_mask: false
+        };
+        const cli = "eureka vision segment " + cliImg +
+          " --model sam3" +
+          ' --prompt "' + promptText.replace(/"/g, '\\"') + '"' +
+          " --presence 0.45 --score " + d.scoreThresh.toFixed(2) +
+          portFlag;
+        return { path: "/v1/vision/segment", body, cli };
+      }
       const body = {
         model: d.model,
         image: img,
@@ -1168,7 +1189,6 @@
         max_dets: 32
       };
       if (meta.openVocab && d.prompt.trim()) body.prompt = d.prompt.trim();
-      const cliImg = state.userImageName || "frame.png";
       const cliPrompt = meta.openVocab && d.prompt.trim()
         ? ' --prompt "' + d.prompt.trim().replace(/"/g, '\\"') + '"'
         : "";
@@ -1186,7 +1206,7 @@
       const body = {
         model: s.model,
         image: img,
-        prompt: s.prompt.trim() || "red ball",
+        prompt: s.prompt.trim() || (state.scene === "urban" ? "person" : "red ball"),
         presence_thresh: Number(s.presenceThresh.toFixed(2)),
         score_thresh: Number(s.scoreThresh.toFixed(2)),
         export_mask: true
@@ -1200,12 +1220,10 @@
         body.point_label = last.label;
       }
       if (s.box) {
-        body.box = [
-          Math.round(s.box.x1 * W),
-          Math.round(s.box.y1 * H),
-          Math.round(s.box.x2 * W),
-          Math.round(s.box.y2 * H)
-        ];
+        body.box_x1 = Math.round(s.box.x1 * W);
+        body.box_y1 = Math.round(s.box.y1 * H);
+        body.box_x2 = Math.round(s.box.x2 * W);
+        body.box_y2 = Math.round(s.box.y2 * H);
       }
       const cliParts = [
         "eureka vision segment " + (state.userImageName || "scene.png"),
@@ -1216,8 +1234,8 @@
       if (body.point_x !== undefined) {
         cliParts.push("  --point " + body.point_x + "," + body.point_y + "," + body.point_label);
       }
-      if (body.box) {
-        cliParts.push("  --box " + body.box.join(","));
+      if (body.box_x1 !== undefined) {
+        cliParts.push("  --box " + [body.box_x1, body.box_y1, body.box_x2, body.box_y2].join(","));
       }
       return { path: "/v1/vision/segment", body, cli: cliParts.join(" \\\n") };
     }
@@ -1259,21 +1277,26 @@
     return { path: "/v1/vision/depth", body, cli };
   }
 
+  function escSingleQuote(s) {
+    return String(s).replace(/'/g, "'\\''");
+  }
+
   function formatCurl(desc) {
     const auth = state.token ? ' \\\n  -H "Authorization: Bearer $EUREKA_API_KEY"' : "";
     return (
       "curl -sS -X POST " + state.endpoint + desc.path + " \\\n" +
       '  -H "Content-Type: application/json"' + auth + " \\\n" +
-      "  -d '" + JSON.stringify(desc.body) + "'"
+      "  -d '" + escSingleQuote(JSON.stringify(desc.body)) + "'"
     );
   }
 
   function formatPython(desc) {
+    const imports = state.token ? "import os\nimport requests\n\n" : "import requests\n\n";
     const headers = state.token
       ? '{"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["EUREKA_API_KEY"]}'
       : '{"Content-Type": "application/json"}';
     return (
-      "import requests\n\n" +
+      imports +
       'url = "' + state.endpoint + desc.path + '"\n' +
       "payload = " + JSON.stringify(desc.body, null, 2)
         .replace(/: true/g, ": True")
@@ -1286,10 +1309,13 @@
   }
 
   function formatJsFetch(desc) {
+    const hdr = state.token
+      ? '{ "Content-Type": "application/json", "Authorization": "Bearer " + process.env.EUREKA_API_KEY }'
+      : '{ "Content-Type": "application/json" }';
     return (
       'const res = await fetch("' + state.endpoint + desc.path + '", {\n' +
       '  method: "POST",\n' +
-      '  headers: { "Content-Type": "application/json" },\n' +
+      "  headers: " + hdr + ",\n" +
       "  body: JSON.stringify(" + JSON.stringify(desc.body, null, 2).replace(/\n/g, "\n  ") + ")\n" +
       "});\n" +
       "const data = await res.json();\n" +
@@ -1416,59 +1442,98 @@
     const p = (s.prompt || "").trim().toLowerCase();
     const W = state.userImageDims ? state.userImageDims.w : 640;
     const H = state.userImageDims ? state.userImageDims.h : 400;
+    const isUrban = state.scene === "urban" && !state.userImage;
 
-    let presenceProb = 0.9965;
-    let target = "ball";
-    let boxNorm = [0.23, 0.37, 0.45, 0.71];
-    let detScore = 0.9840;
-    let detIou = 0.9540;
-    let rleRuns = 28;
+    let presenceProb = isUrban ? 0.9840 : 0.9965;
+    let target = isUrban ? "person" : "ball";
+    let boxNorm = isUrban ? [0.162, 0.330, 0.291, 0.860] : [0.23, 0.37, 0.45, 0.71];
+    let detScore = isUrban ? 0.9710 : 0.9840;
+    let detIou = isUrban ? 0.9480 : 0.9540;
+    let rleRuns = isUrban ? 30 : 28;
     let polyPts = 18;
 
     if (p.includes("unicorn") || p.includes("dragon") || p.includes("zebra") || p.includes("elephant")) {
       presenceProb = 0.0060;
       target = "none";
     } else if (p.includes("drone")) {
-      presenceProb = 0.9620;
-      target = "drone";
-      boxNorm = [0.59, 0.14, 0.77, 0.30];
-      detScore = 0.9480;
-      detIou = 0.9310;
-      rleRuns = 34;
-      polyPts = 22;
+      if (isUrban || state.userImage) {
+        presenceProb = 0.9620;
+        target = "drone";
+        boxNorm = [0.59, 0.14, 0.77, 0.30];
+        detScore = 0.9480;
+        detIou = 0.9310;
+        rleRuns = 34;
+        polyPts = 22;
+      } else {
+        presenceProb = 0.0110;
+        target = "none";
+      }
     } else if (p.includes("car")) {
-      presenceProb = 0.9790;
-      target = "car";
-      boxNorm = [0.49, 0.53, 0.89, 0.84];
-      detScore = 0.9650;
-      detIou = 0.9420;
-      rleRuns = 38;
-      polyPts = 20;
+      if (isUrban || state.userImage) {
+        presenceProb = 0.9790;
+        target = "car";
+        boxNorm = [0.49, 0.53, 0.89, 0.84];
+        detScore = 0.9650;
+        detIou = 0.9420;
+        rleRuns = 38;
+        polyPts = 20;
+      } else {
+        presenceProb = 0.0090;
+        target = "none";
+      }
     } else if (p.includes("person") || p.includes("helmet")) {
-      presenceProb = 0.9840;
-      target = p.includes("helmet") ? "helmet" : "person";
-      boxNorm = p.includes("helmet") ? [0.19, 0.33, 0.27, 0.44] : [0.16, 0.36, 0.29, 0.86];
-      detScore = 0.9710;
-      detIou = 0.9480;
-      rleRuns = 30;
-      polyPts = 18;
+      if (isUrban || state.userImage) {
+        presenceProb = 0.9840;
+        target = p.includes("helmet") ? "helmet" : "person";
+        boxNorm = p.includes("helmet") ? [0.19, 0.335, 0.265, 0.435] : [0.162, 0.330, 0.291, 0.860];
+        detScore = 0.9710;
+        detIou = 0.9480;
+        rleRuns = 30;
+        polyPts = 18;
+      } else {
+        presenceProb = 0.0140;
+        target = "none";
+      }
+    } else if (p.includes("ball") || p.includes("red") || p.includes("sphere")) {
+      if (!isUrban || state.userImage) {
+        presenceProb = 0.9965;
+        target = "ball";
+        boxNorm = [0.23, 0.37, 0.45, 0.71];
+        detScore = 0.9840;
+        detIou = 0.9540;
+        rleRuns = 28;
+        polyPts = 18;
+      } else {
+        presenceProb = 0.0080;
+        target = "none";
+      }
     } else if (p.includes("cube") || p.includes("steel")) {
-      presenceProb = 0.9412;
-      target = "cube";
-      boxNorm = [LAB_SCENE.cube.x1, LAB_SCENE.cube.y1, LAB_SCENE.cube.x2, LAB_SCENE.cube.y2];
-      detScore = 0.9520;
-      detIou = 0.9280;
-      rleRuns = 32;
-      polyPts = 16;
+      if (!isUrban || state.userImage) {
+        presenceProb = 0.9412;
+        target = "cube";
+        boxNorm = [LAB_SCENE.cube.x1, LAB_SCENE.cube.y1, LAB_SCENE.cube.x2, LAB_SCENE.cube.y2];
+        detScore = 0.9520;
+        detIou = 0.9280;
+        rleRuns = 32;
+        polyPts = 16;
+      } else {
+        presenceProb = 0.0120;
+        target = "none";
+      }
     } else if (p.includes("cylinder")) {
-      presenceProb = 0.8840;
-      target = "cylinder";
-      boxNorm = [LAB_SCENE.cylinder.x1, LAB_SCENE.cylinder.y1, LAB_SCENE.cylinder.x2, LAB_SCENE.cylinder.y2];
-      detScore = 0.9140;
-      detIou = 0.9020;
-      rleRuns = 24;
-      polyPts = 14;
-    } else if (p && !p.includes("ball") && !p.includes("red") && !p.includes("sphere") && !s.points.length && !s.box) {
+      if (!isUrban || state.userImage) {
+        presenceProb = 0.8840;
+        target = "cylinder";
+        boxNorm = [LAB_SCENE.cylinder.x1, LAB_SCENE.cylinder.y1, LAB_SCENE.cylinder.x2, LAB_SCENE.cylinder.y2];
+        detScore = 0.9140;
+        detIou = 0.9020;
+        rleRuns = 24;
+        polyPts = 14;
+      } else {
+        presenceProb = 0.0150;
+        target = "none";
+      }
+    } else if (p && !s.points.length && !s.box) {
       presenceProb = 0.0420;
       target = "none";
     }
@@ -1892,11 +1957,15 @@
       const meta = DETECTOR_META[state.detect.model] || DETECTOR_META["yolo-world"];
       const r = state.detect.lastResult || computeOfflineDetect();
       const visDets = visibleDetectionsForDetect(r);
-      const fps = r.elapsed_ms > 0 ? Math.round(1000 / r.elapsed_ms) : meta.fps;
+      const rawFps = !state.connected ? meta.fps : (r.elapsed_ms > 0 ? 1000 / r.elapsed_ms : meta.fps);
+      const fpsStr = rawFps >= 1000 ? Math.round(rawFps).toLocaleString() : rawFps.toFixed(1);
+
+      if (dom.detOpenVocabGroup) dom.detOpenVocabGroup.hidden = !meta.openVocab;
+      if (dom.detClosedNote) dom.detClosedNote.hidden = meta.openVocab;
 
       dom.hudArch.textContent = meta.name + " · " + String(r.backend || "cuda").toUpperCase();
-      dom.hudLatency.textContent = (r.elapsed_ms || meta.latencyMs).toFixed(3) + " ms · " + fps.toLocaleString() + " FPS";
-      dom.detBadge.textContent = state.detect.model;
+      dom.hudLatency.textContent = (r.elapsed_ms || meta.latencyMs).toFixed(3) + " ms · " + fpsStr + " FPS";
+      dom.detBadge.textContent = state.detect.model === "sam3" ? "sam3 → /segment" : state.detect.model;
       dom.canvasCaption.textContent = meta.family + " · hover boxes or table rows to cross-highlight";
       dom.detNmsSummary.textContent = "Conf >= " + state.detect.scoreThresh.toFixed(2) + " · NMS IoU " +
         state.detect.iouThresh.toFixed(2) + " · " + state.detect.suppressedCount + " overlap suppressed";
@@ -1937,7 +2006,7 @@
       setStats([
         ["ARCHITECTURE", meta.name],
         ["ACTIVE BOXES", visDets.length + " shown (" + state.detect.suppressedCount + " NMS)"],
-        ["LATENCY / FPS", (r.elapsed_ms || meta.latencyMs).toFixed(3) + " ms · " + fps + " FPS"],
+        ["LATENCY / FPS", (r.elapsed_ms || meta.latencyMs).toFixed(3) + " ms · " + fpsStr + " FPS"],
         ["PHASE C GATE", meta.speedTag]
       ]);
     } else if (state.mode === "segment") {
@@ -2027,6 +2096,17 @@
       dom.depthProFovBox.hidden = !isPro;
       dom.depthFocalPx.textContent = state.depth.focalPx.toFixed(1) + " px";
       dom.depthFovDeg.textContent = state.depth.fovDeg.toFixed(1) + "°";
+
+      // Sync quick-probe button labels to exact scene metric depth values
+      const nearPt = state.scene === "urban" ? { x: 0.23, y: 0.62 } : { x: 0.34, y: 0.54 };
+      const midPt = state.scene === "urban" ? { x: 0.68, y: 0.68 } : { x: 0.70, y: 0.56 };
+      const farPt = { x: 0.16, y: 0.24 };
+      dom.depthProbeBtns.forEach((btn) => {
+        const k = btn.dataset.depthProbe;
+        if (k === "near") btn.textContent = "Foreground (" + queryDepthAt(nearPt.x, nearPt.y).metric.toFixed(2) + "m)";
+        else if (k === "mid") btn.textContent = "Mid-Ground (" + queryDepthAt(midPt.x, midPt.y).metric.toFixed(2) + "m)";
+        else if (k === "far") btn.textContent = "Background (" + queryDepthAt(farPt.x, farPt.y).metric.toFixed(2) + "m)";
+      });
 
       dom.depthProbeReadout.innerHTML =
         "Probe (" + state.depth.probe.x.toFixed(2) + ", " + state.depth.probe.y.toFixed(2) + "): " +
@@ -2540,7 +2620,9 @@
 
     if (passed) {
       if (!state.connected || !state.liveMaskImg) {
-        const tgt = r._target || "ball";
+        const tgt = r._target || (state.scene === "urban" ? "person" : "ball");
+        const sx = w / 640;
+        const sy = h / 400;
         ctx2d.save();
         ctx2d.fillStyle = "rgba(" + pal.accentRgb + ", " + alpha.toFixed(2) + ")";
         ctx2d.strokeStyle = pal.accent;
@@ -2549,6 +2631,50 @@
           const b = LAB_SCENE.ball;
           ctx2d.beginPath();
           ctx2d.arc(b.cx * w, b.cy * h, b.r * h + 2, 0, Math.PI * 2);
+          ctx2d.fill();
+          if (state.sam3.showContour) ctx2d.stroke();
+        } else if (tgt === "person" && state.scene === "urban" && !state.userImage) {
+          // Object-fitted silhouette mask for site worker (helmet + head + torso + arms + legs)
+          ctx2d.beginPath();
+          ctx2d.arc(145 * sx, 162 * sy, 18 * sy, 0, Math.PI * 2);
+          ctx2d.rect(108 * sx, 186 * sy, 74 * sx, 74 * sy);
+          ctx2d.rect(125 * sx, 256 * sy, 18 * sx, 84 * sy);
+          ctx2d.rect(147 * sx, 256 * sy, 18 * sx, 84 * sy);
+          ctx2d.fill();
+          if (state.sam3.showContour) ctx2d.stroke();
+        } else if (tgt === "helmet" && state.scene === "urban" && !state.userImage) {
+          ctx2d.beginPath();
+          ctx2d.arc(145 * sx, 160 * sy, 19 * sy, Math.PI, 0);
+          ctx2d.lineTo(166 * sx, 164 * sy);
+          ctx2d.lineTo(124 * sx, 164 * sy);
+          ctx2d.closePath();
+          ctx2d.fill();
+          if (state.sam3.showContour) ctx2d.stroke();
+        } else if (tgt === "car" && state.scene === "urban" && !state.userImage) {
+          ctx2d.beginPath();
+          ctx2d.moveTo(322 * sx, 300 * sy);
+          ctx2d.lineTo(322 * sx, 256 * sy);
+          ctx2d.lineTo(370 * sx, 250 * sy);
+          ctx2d.lineTo(407 * sx, 218 * sy);
+          ctx2d.lineTo(508 * sx, 218 * sy);
+          ctx2d.lineTo(550 * sx, 252 * sy);
+          ctx2d.lineTo(560 * sx, 258 * sy);
+          ctx2d.lineTo(560 * sx, 300 * sy);
+          ctx2d.closePath();
+          ctx2d.fill();
+          if (state.sam3.showContour) ctx2d.stroke();
+          [376, 510].forEach((wx) => {
+            ctx2d.beginPath();
+            ctx2d.arc(wx * sx, 304 * sy, 24 * sy, 0, Math.PI * 2);
+            ctx2d.fill();
+            if (state.sam3.showContour) ctx2d.stroke();
+          });
+        } else if (tgt === "drone" && state.scene === "urban" && !state.userImage) {
+          ctx2d.beginPath();
+          ctx2d.rect(380 * sx, 66 * sy, 32 * sx, 8 * sy);
+          ctx2d.rect(460 * sx, 66 * sy, 32 * sx, 8 * sy);
+          ctx2d.rect(390 * sx, 72 * sy, 92 * sx, 6 * sy);
+          ctx2d.rect(412 * sx, 76 * sy, 48 * sx, 22 * sy);
           ctx2d.fill();
           if (state.sam3.showContour) ctx2d.stroke();
         } else if (r._boxNorm) {
@@ -2680,18 +2806,65 @@
       const fill = o.id === 1 ? pal.accentFill : o.id === 2 ? pal.infoFill : pal.warnFill;
 
       if (!state.userImage) {
-        ctx2d.beginPath();
-        ctx2d.arc(sx, sy, sr, 0, Math.PI * 2);
-        ctx2d.fillStyle = o.id === 1 ? "#2D5F54" : o.id === 2 ? "#2B567D" : "#8F6524";
-        ctx2d.fill();
+        ctx2d.save();
+        if (o.label === "person") {
+          // Crisp geometric person + helmet silhouette inside tracked box
+          ctx2d.fillStyle = pal.dark ? "#295248" : "#2D5F54";
+          ctx2d.fillRect(sx - sr * 0.42, sy - sr * 0.12, sr * 0.84, sr * 0.62);
+          ctx2d.fillStyle = pal.dark ? "#3B444A" : "#566168";
+          ctx2d.fillRect(sx - sr * 0.34, sy + sr * 0.50, sr * 0.28, sr * 0.44);
+          ctx2d.fillRect(sx + sr * 0.06, sy + sr * 0.50, sr * 0.28, sr * 0.44);
+          ctx2d.beginPath();
+          ctx2d.arc(sx, sy - sr * 0.44, sr * 0.28, 0, Math.PI * 2);
+          ctx2d.fillStyle = pal.dark ? "#7C6B5D" : "#C9B09A";
+          ctx2d.fill();
+          ctx2d.beginPath();
+          ctx2d.arc(sx, sy - sr * 0.50, sr * 0.34, Math.PI, 0);
+          ctx2d.closePath();
+          ctx2d.fillStyle = "#C98B2A";
+          ctx2d.fill();
+        } else if (o.label === "car") {
+          // Crisp geometric sedan silhouette inside tracked box
+          ctx2d.fillStyle = pal.dark ? "#2A3945" : "#8FA1AE";
+          ctx2d.beginPath();
+          ctx2d.moveTo(sx - sr * 0.92, sy + sr * 0.28);
+          ctx2d.lineTo(sx - sr * 0.92, sy - sr * 0.10);
+          ctx2d.lineTo(sx - sr * 0.48, sy - sr * 0.52);
+          ctx2d.lineTo(sx + sr * 0.44, sy - sr * 0.52);
+          ctx2d.lineTo(sx + sr * 0.92, sy - sr * 0.08);
+          ctx2d.lineTo(sx + sr * 0.92, sy + sr * 0.28);
+          ctx2d.closePath();
+          ctx2d.fill();
+          ctx2d.fillStyle = pal.dark ? "#15191B" : "#2D3336";
+          ctx2d.beginPath(); ctx2d.arc(sx - sr * 0.50, sy + sr * 0.34, sr * 0.24, 0, Math.PI * 2); ctx2d.fill();
+          ctx2d.beginPath(); ctx2d.arc(sx + sr * 0.50, sy + sr * 0.34, sr * 0.24, 0, Math.PI * 2); ctx2d.fill();
+        } else if (o.label === "drone") {
+          // Crisp quad-rotor drone silhouette inside tracked box
+          ctx2d.strokeStyle = pal.dark ? "#9AA8A3" : "#495450";
+          ctx2d.lineWidth = 2;
+          ctx2d.beginPath();
+          ctx2d.moveTo(sx - sr * 0.85, sy - sr * 0.24);
+          ctx2d.lineTo(sx + sr * 0.85, sy - sr * 0.24);
+          ctx2d.stroke();
+          ctx2d.fillStyle = pal.dark ? "#43524D" : "#5D6965";
+          ctx2d.fillRect(sx - sr * 0.96, sy - sr * 0.38, sr * 0.48, sr * 0.14);
+          ctx2d.fillRect(sx + sr * 0.48, sy - sr * 0.38, sr * 0.48, sr * 0.14);
+          ctx2d.fillRect(sx - sr * 0.42, sy - sr * 0.22, sr * 0.84, sr * 0.40);
+          ctx2d.fillStyle = pal.warn;
+          ctx2d.fillRect(sx - sr * 0.14, sy + sr * 0.16, sr * 0.28, sr * 0.16);
+        } else {
+          // Optical Lab red sphere for single-ID scenario
+          ctx2d.beginPath();
+          ctx2d.arc(sx, sy, sr, 0, Math.PI * 2);
+          ctx2d.fillStyle = pal.dark ? "#9D302A" : "#9E2B25";
+          ctx2d.fill();
+        }
+        ctx2d.restore();
       }
-      ctx2d.beginPath();
-      ctx2d.arc(sx, sy, sr + 3, 0, Math.PI * 2);
       ctx2d.fillStyle = fill;
-      ctx2d.fill();
+      ctx2d.fillRect(sx - sr - 3, sy - sr - 3, (sr + 3) * 2, (sr + 3) * 2);
       ctx2d.strokeStyle = col;
       ctx2d.lineWidth = hi ? 2.5 : 1.5;
-      ctx2d.stroke();
 
       const bx = sx - sr - 4;
       const by = sy - sr - 4;
@@ -2848,6 +3021,18 @@
       dom.auxPanes[k].hidden = k !== nextMode;
     });
 
+    if (nextMode === "track") {
+      const targetScene = state.track.scenario === "single" ? "lab" : "urban";
+      if (state.scene !== targetScene) {
+        state.scene = targetScene;
+        dom.sceneBtns.forEach((b) => {
+          const active = b.dataset.scene === targetScene;
+          b.classList.toggle("is-active", active);
+          b.setAttribute("aria-pressed", String(active));
+        });
+      }
+    }
+
     runActiveMode();
   }
 
@@ -2855,6 +3040,8 @@
     if (nextScene !== "urban" && nextScene !== "lab") return;
     state.scene = nextScene;
     state.detect.hiddenClasses = {};
+    state.sam3.box = null;
+    state.sam3.points = [];
     dom.sceneBtns.forEach((b) => {
       const active = b.dataset.scene === nextScene;
       b.classList.toggle("is-active", active);
@@ -2866,6 +3053,16 @@
     } else if (nextScene === "urban" && state.detect.prompt === "red ball . steel cube . cylinder") {
       state.detect.prompt = "person . car . drone . helmet";
       dom.detPrompt.value = state.detect.prompt;
+    }
+    const sp = state.sam3.prompt.trim().toLowerCase();
+    if (nextScene === "lab" && (sp === "person" || sp === "drone" || sp === "car" || sp === "helmet")) {
+      state.sam3.prompt = "red ball";
+      dom.sam3Prompt.value = "red ball";
+      dom.sam3Presets.forEach((b) => b.classList.toggle("is-active", b.dataset.sam3Preset === "red ball"));
+    } else if (nextScene === "urban" && (sp === "red ball" || sp === "steel cube" || sp === "cylinder")) {
+      state.sam3.prompt = "person";
+      dom.sam3Prompt.value = "person";
+      dom.sam3Presets.forEach((b) => b.classList.toggle("is-active", b.dataset.sam3Preset === "person"));
     }
     syncQueryChipActive();
     buildCalibratedDepthField();
@@ -2926,6 +3123,16 @@
     dom.bridgeForm.addEventListener("submit", (e) => {
       e.preventDefault();
       probeEngine(true);
+    });
+
+    dom.endpointInput.addEventListener("input", () => {
+      state.endpoint = normalizeEndpoint(dom.endpointInput.value);
+      updateInspector();
+    });
+
+    dom.tokenInput.addEventListener("input", () => {
+      state.token = (dom.tokenInput.value || "").trim();
+      updateInspector();
     });
 
     dom.portPresetBtns.forEach((btn) => {
@@ -3140,10 +3347,12 @@
     dom.sam3Presets.forEach((btn) => {
       btn.addEventListener("click", () => {
         state.sam3.prompt = btn.dataset.sam3Preset;
+        state.sam3.box = null;
+        state.sam3.points = [];
         dom.sam3Prompt.value = state.sam3.prompt;
         dom.sam3Presets.forEach((b) => b.classList.toggle("is-active", b === btn));
         if (state.sam3.prompt === "red ball" && state.scene !== "lab") setScene("lab");
-        else if (state.sam3.prompt === "drone" && state.scene !== "urban") setScene("urban");
+        else if ((state.sam3.prompt === "person" || state.sam3.prompt === "drone") && state.scene !== "urban") setScene("urban");
         runActiveMode();
       });
     });
@@ -3197,7 +3406,9 @@
         state.track.scenario = btn.dataset.trackScenario;
         dom.trackScenarios.forEach((b) => b.classList.toggle("is-active", b === btn));
         state.track.frame = 0;
-        runActiveMode();
+        const targetScene = state.track.scenario === "single" ? "lab" : "urban";
+        if (state.scene !== targetScene) setScene(targetScene);
+        else runActiveMode();
       });
     });
     dom.trackPrompt.addEventListener("input", () => {
@@ -3310,20 +3521,21 @@
         dom.detBtns.forEach((b) => b.classList.toggle("is-active", b.dataset.detectModel === "yolo-world"));
         syncQueryChipActive();
       } else if (state.mode === "segment") {
-        state.sam3.prompt = "red ball";
+        const defPrompt = state.scene === "urban" ? "person" : "red ball";
+        state.sam3.prompt = defPrompt;
         state.sam3.points = [];
         state.sam3.box = null;
         state.sam3.presenceThresh = 0.45;
         state.sam3.scoreThresh = 0.25;
         state.sam3.maskAlpha = 38;
         state.sam3.showContour = true;
-        dom.sam3Prompt.value = "red ball";
+        dom.sam3Prompt.value = defPrompt;
         dom.sam3PresThresh.value = "0.45"; dom.sam3PresThreshVal.textContent = "0.45";
         dom.sam3MaskAlpha.value = "38"; dom.sam3MaskAlphaVal.textContent = "38%";
         dom.sam3ScoreThresh.value = "0.25"; dom.sam3ScoreThreshVal.textContent = "0.25";
         dom.sam3ContourToggle.classList.add("is-active");
         dom.sam3ContourToggle.setAttribute("aria-pressed", "true");
-        dom.sam3Presets.forEach((b) => b.classList.toggle("is-active", b.dataset.sam3Preset === "red ball"));
+        dom.sam3Presets.forEach((b) => b.classList.toggle("is-active", b.dataset.sam3Preset === defPrompt));
       } else if (state.mode === "track") {
         stopTrackPlayback();
         state.track.engine = "bytetrack+sam3";

@@ -732,7 +732,7 @@
       </div>
     </section>
 
-    <div class="catalog-tabs-row">
+    <div class="catalog-tabs-row" id="recipes">
       <div class="catalog-tablist" role="tablist" aria-label="Catalog surface">
         <button class="catalog-tab" type="button" role="tab" id="tab-models" aria-selected="true" aria-controls="panel-catalog" data-surface="models">
           <span>Models &amp; Architectures</span>
@@ -1752,7 +1752,7 @@
           hf: "https://huggingface.co/speridlabs/idol"
         },
 
-        // ── Pillar 3: Native From-Scratch SAM 3 & 13 Perception Architectures ─
+        // ── Pillar 3: Native From-Scratch SAM 3 & 17 Perception Architectures ─
         {
           id: "sam3",
           alias: "sam3",
@@ -2170,8 +2170,8 @@
           shortReceipt: "344.7 TOPS core (5.96x) · 278.3 TOPS e2e (4.64x)",
           desc: "Novel INT4 + low-rank SVD residual DiT quantization delivering up to 344.7 TOPS on RTX 3090 with zero odd-K memory faults and temporal flicker protection.",
           cli: "eureka repack dit z_image_turbo.safetensors z_image_svd4.eukc --rank 32 --json",
-          httpEndpoint: "POST /v1/creative/cartridge/seal",
-          httpJson: JSON.stringify({ format: "eukc-v1", scheme: "EUQ-SVD4", rank: 32, target: "z_image_turbo.safetensors" }, null, 2),
+          httpEndpoint: "CLI · eureka repack (local .eukc v1)",
+          httpJson: JSON.stringify({ format: "eukc-v1", scheme: "EUQ-SVD4", rank: 32, cli: "eureka repack dit z_image_turbo.safetensors z_image_svd4.eukc --rank 32 --json" }, null, 2),
           actionHref: "./stage.html?preset=eukc-quant-serve",
           actionLabel: "Run SVD4 Pipeline →"
         },
@@ -2191,14 +2191,14 @@
           shortReceipt: "3.50–3.73x mmproj · 204 TOPS · SAM 3 IoU 1.0000",
           desc: "Outlier-split 4-bit quantization tailored for multimodal vision encoders and projectors, verified bit-clean on real Qwen4 and Gemma-4 mmproj GGUF checkpoints.",
           cli: "eureka repack mmproj mmproj-google_gemma-4-26B-A4B-it-f16.gguf gemma4_mm4.eukc --mode w4a4 --json",
-          httpEndpoint: "POST /v1/creative/cartridge/seal",
-          httpJson: JSON.stringify({ format: "eukc-v1", scheme: "EUQ-MM4", mode: "w4a4", target: "mmproj-google_gemma-4-26B-A4B-it-f16.gguf" }, null, 2),
+          httpEndpoint: "CLI · eureka repack (local .eukc v1)",
+          httpJson: JSON.stringify({ format: "eukc-v1", scheme: "EUQ-MM4", mode: "w4a4", cli: "eureka repack mmproj mmproj-google_gemma-4-26B-A4B-it-f16.gguf gemma4_mm4.eukc --mode w4a4 --json" }, null, 2),
           actionHref: "./stage.html?preset=eukc-quant-serve",
           actionLabel: "Run MM4 Pipeline →"
         }
       ];
 
-      // Exact 45 Built-In Recipes extracted verbatim from creative/ec_recipes.c
+      // Exact 55 Built-In Recipes extracted verbatim from creative/ec_recipes.c
       const RECIPES = [
   {
     "id": "zimage-arthouse-portrait",
@@ -3520,6 +3520,9 @@
         renderModalityButtons();
         renderTable();
       }
+      window.addEventListener("hashchange", () => {
+        if (location.hash === "#recipes") setSurface("recipes");
+      });
     })();
   </script>
 </body>

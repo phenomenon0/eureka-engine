@@ -161,7 +161,13 @@
   border-color: var(--ink);
   background: var(--surface-2);
 }
-.btn-secondary:disabled { opacity: 0.42; cursor: not-allowed; }
+.btn-secondary:disabled {
+  opacity: 1;
+  color: var(--ink-muted);
+  background: var(--surface-2);
+  border-color: var(--rule);
+  cursor: not-allowed;
+}
 
 .btn-primary:focus-visible,
 .btn-secondary:focus-visible {

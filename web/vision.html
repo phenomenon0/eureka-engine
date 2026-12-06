@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Detection, SAM 3 &amp; 17-Paradigm Perception Workbench · Eureka Engine v2</title>
-  <meta name="description" content="First-class native detection and SAM 3 perception workbench: 17 architectures (YOLO-World, GroundingDINO, DEIM, RT-DETR, YOLOv11/12/26, Pose, OBB, SAM 3, ByteTrack+SAM3, Depth-Pro, Depth-V3) over /v1/vision/*." />
+  <meta name="description" content="First-class native detection and SAM 3 perception workbench: 17 architectures (YOLO-World, GroundingDINO, DEIM, RT-DETR, YOLOv11/12, Pose, OBB, SAM 3, ByteTrack+SAM3, Depth-Pro, Depth-V3) over /v1/vision/*." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -281,7 +281,7 @@
                   <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="rfdetr">RF-DETR</button>
                   <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="dfine">D-FINE</button>
                   <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo11">YOLOv11</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo12">YOLOv12 / 26</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo12">YOLOv12</button>
                 </div>
               </div>
 
@@ -293,7 +293,7 @@
                 </div>
               </div>
 
-              <div class="vw-field">
+              <div class="vw-field" id="detect-open-vocab-group">
                 <label for="detect-prompt" class="vw-label">Open-Vocab Text Query (dot-separated)</label>
                 <input id="detect-prompt" class="input mono" type="text" value="person . car . drone . helmet" placeholder="person . car . drone . helmet" />
                 <div class="vw-chip-row" role="group" aria-label="Quick open-vocabulary query presets">
@@ -302,6 +302,9 @@
                   <button type="button" class="vw-query-chip mono" data-query-chip="car . drone">car . drone</button>
                   <button type="button" class="vw-query-chip mono" data-query-chip="red ball . steel cube . cylinder">red ball . steel cube</button>
                 </div>
+              </div>
+              <div id="detect-closed-note" class="vw-meta-note mono" hidden>
+                Fixed-taxonomy closed-vocab / structured geometry head — text query disabled.
               </div>
 
               <div class="vw-sliders-2">
@@ -336,15 +339,16 @@
 
               <div class="vw-field">
                 <label for="sam3-prompt" class="vw-label">Open-Vocabulary Concept Prompt</label>
-                <input id="sam3-prompt" class="input mono" type="text" value="red ball" placeholder="e.g. red ball, unicorn, drone, helmet" />
+                <input id="sam3-prompt" class="input mono" type="text" value="person" placeholder="e.g. person, drone, red ball, unicorn" />
               </div>
 
               <div class="vw-field">
                 <span class="vw-label">Presence Score Gate Presets</span>
                 <div class="vw-preset-row" role="group" aria-label="SAM 3 concept presets">
-                  <button type="button" class="btn btn-sm vw-preset-btn is-active" data-sam3-preset="red ball">red ball · 0.9965</button>
-                  <button type="button" class="btn btn-sm vw-preset-btn" data-sam3-preset="unicorn">unicorn · 0.0060</button>
+                  <button type="button" class="btn btn-sm vw-preset-btn is-active" data-sam3-preset="person">person · 0.9840</button>
                   <button type="button" class="btn btn-sm vw-preset-btn" data-sam3-preset="drone">drone · 0.9620</button>
+                  <button type="button" class="btn btn-sm vw-preset-btn" data-sam3-preset="red ball">red ball · 0.9965</button>
+                  <button type="button" class="btn btn-sm vw-preset-btn" data-sam3-preset="unicorn">unicorn · 0.0060</button>
                 </div>
               </div>
 
@@ -464,9 +468,9 @@
               <div class="vw-field">
                 <span class="vw-label">Quick Metric Distance Probes</span>
                 <div class="vw-tool-row" role="group" aria-label="Quick depth probe targets">
-                  <button type="button" class="btn btn-sm" data-depth-probe="near">Foreground (~1.4m)</button>
-                  <button type="button" class="btn btn-sm" data-depth-probe="mid">Mid-Ground (~3.8m)</button>
-                  <button type="button" class="btn btn-sm" data-depth-probe="far">Background (~9.2m)</button>
+                  <button type="button" class="btn btn-sm" data-depth-probe="near">Foreground (2.06m)</button>
+                  <button type="button" class="btn btn-sm" data-depth-probe="mid">Mid-Ground (4.09m)</button>
+                  <button type="button" class="btn btn-sm" data-depth-probe="far">Background (9.76m)</button>
                 </div>
               </div>
             </section>

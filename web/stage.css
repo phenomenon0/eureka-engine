@@ -239,6 +239,16 @@
   display: none;
 }
 
+.st-workspace.is-api-view {
+  grid-template-columns: minmax(0, 1fr);
+  max-width: 1280px;
+}
+
+.st-workspace.is-api-view .st-rail,
+.st-workspace.is-api-view .st-inspector {
+  display: none;
+}
+
 /* Zone 1: Left Rail */
 .st-rail {
   background: var(--surface, #FFFFFF);
@@ -426,6 +436,18 @@
 .st-connect-hint.is-wiring {
   color: var(--accent, #0B6654);
   font-weight: 500;
+}
+
+.st-connect-hint.is-error {
+  color: var(--danger, #A12622);
+  font-weight: 500;
+}
+
+.st-mobile-scroll-cue {
+  display: none;
+  font-size: 10px;
+  color: var(--accent, #0B6654);
+  white-space: nowrap;
 }
 
 /* Interactive Node Graph Canvas */
@@ -673,6 +695,12 @@
   color: var(--accent, #0B6654);
 }
 
+.st-port-btn.is-connect-incompatible {
+  border-style: dotted;
+  color: var(--ink-muted, #555753);
+  background: var(--surface-2, #EEECE5);
+}
+
 .st-port-dot {
   width: 5px;
   height: 5px;
@@ -906,7 +934,7 @@
   margin: 0;
   padding: 10px 11px;
   min-height: 254px;
-  max-height: 360px;
+  max-height: 420px;
   overflow: auto;
   background: var(--code-bg, #EEECE5);
   color: var(--code-ink, #121312);
@@ -914,7 +942,8 @@
   border-radius: var(--r, 2px);
   font-size: 11.5px;
   line-height: 1.5;
-  white-space: pre;
+  white-space: pre-wrap;
+  word-break: break-word;
 }
 
 .st-api-resp-meta {
@@ -1093,30 +1122,32 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
-  padding: 6px 8px;
+  gap: 4px;
+  padding: 6px 7px;
   background: var(--surface, #FFFFFF);
   border-bottom: 1px solid var(--rule, #D9D6CE);
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .st-code-tabs {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 1px;
+  min-width: 0;
 }
 
 .st-code-tab {
   appearance: none;
   height: 26px;
-  padding: 0 7px;
+  padding: 0 5px;
   border: 1px solid transparent;
   border-radius: var(--r, 2px);
   background: transparent;
   color: var(--ink-muted, #555753);
   font-family: var(--font-mono, monospace);
-  font-size: 11px;
+  font-size: 10.5px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .st-code-tab:hover {
@@ -1249,7 +1280,31 @@
   }
 
   .st-graph-viewport {
-    height: 360px;
+    height: 288px;
+  }
+
+  .st-graph-surface[data-single-row="true"] {
+    margin-top: -80px;
+  }
+
+  .st-mobile-scroll-cue {
+    display: inline;
+  }
+
+  .st-endpoint-chips {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding-bottom: 4px;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .st-ep-chip {
+    flex-shrink: 0;
+    white-space: nowrap;
+  }
+
+  .st-code-bar {
+    flex-wrap: wrap;
   }
 
   .st-artifact-grid {
