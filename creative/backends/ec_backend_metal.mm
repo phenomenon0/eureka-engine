@@ -81,6 +81,22 @@ typedef struct {
 } EcMetalCausalConv3dArgs;
 
 typedef struct {
+  uint32_t n_elems;
+  float    scale;
+} EcMetalVelBlendArgs;
+
+typedef struct {
+  uint32_t n_elems;
+} EcMetalL1RelDeltaArgs;
+
+typedef struct {
+  uint32_t n_elems;
+  uint32_t flags;
+  float    a_x, a_xc, b_0, b_1, b_2, sigma_cur;
+  float    c_0, c_1, c_2;
+} EcMetalRfSamplerStepArgs;
+
+typedef struct {
   uintptr_t      user_base; // Disjoint user-visible range [user_base, user_base + user_size)
   size_t         user_size;
   NSUInteger     page_off;  // Offset inside page-aligned MTLBuffer (0 for cudaMalloc, host_ptr - p0 for no_copy)
@@ -89,7 +105,7 @@ typedef struct {
 } EcMetalAlloc;
 
 #define EC_MTL_MAX_ALLOCS 8192
-#define EC_MTL_MAX_BATCH  64
+#define EC_MTL_MAX_BATCH  256
 
 static struct {
   pthread_mutex_t             mu;
@@ -116,6 +132,9 @@ static struct {
   id<MTLComputePipelineState> pso_conv1d_snake;
   id<MTLComputePipelineState> pso_istft;
   id<MTLComputePipelineState> pso_conv3d_tiled;
+  id<MTLComputePipelineState> pso_vel_blend;
+  id<MTLComputePipelineState> pso_l1_rel_delta;
+  id<MTLComputePipelineState> pso_rf_sampler_step;
   id<MTLBuffer>               dummy_buf;
 
   // Deferred async command buffer batching (locked by mu)
@@ -291,15 +310,19 @@ extern "C" int ec_hal_init(void) {
     g_mtl.pso_av_cross_attn = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_av_cross_attn_f16");
     g_mtl.pso_dwconv3x3     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_dwconv3x3_silu_f16");
     g_mtl.pso_quant_row_i8  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quant_row_i8");
-    g_mtl.pso_conv1d_snake  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causal_conv1d_snake");
-    g_mtl.pso_istft         = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_istft_overlap_add");
-    g_mtl.pso_conv3d_tiled  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causal_conv3d_tiled");
+    g_mtl.pso_conv1d_snake    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causal_conv1d_snake");
+    g_mtl.pso_istft           = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_istft_overlap_add");
+    g_mtl.pso_conv3d_tiled    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causal_conv3d_tiled");
+    g_mtl.pso_vel_blend       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_vel_blend_f32");
+    g_mtl.pso_l1_rel_delta    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_l1_rel_delta_f32");
+    g_mtl.pso_rf_sampler_step = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_rf_sampler_step_f32");
 
     if (!g_mtl.pso_gemm_bf16 || !g_mtl.pso_gemm_f16 || !g_mtl.pso_gemm_q8g64 || !g_mtl.pso_gemm_i8 ||
         !g_mtl.pso_quant_q8g64 || !g_mtl.pso_fa2_bf16 || !g_mtl.pso_fa2_f16 || !g_mtl.pso_conv3x3 ||
         !g_mtl.pso_sana_kv_accum || !g_mtl.pso_sana_q_apply || !g_mtl.pso_axial_rope ||
         !g_mtl.pso_av_cross_attn || !g_mtl.pso_dwconv3x3 || !g_mtl.pso_quant_row_i8 ||
-        !g_mtl.pso_conv1d_snake || !g_mtl.pso_istft || !g_mtl.pso_conv3d_tiled) {
+        !g_mtl.pso_conv1d_snake || !g_mtl.pso_istft || !g_mtl.pso_conv3d_tiled ||
+        !g_mtl.pso_vel_blend || !g_mtl.pso_l1_rel_delta || !g_mtl.pso_rf_sampler_step) {
       pthread_mutex_unlock(&g_mtl.mu);
       return -1;
     }
@@ -1169,6 +1192,103 @@ extern "C" int ec_backend_causal_conv3d_tiled_f32(
     [enc setBytes:&args length:sizeof(args) atIndex:4];
     [enc dispatchThreadgroups:MTLSizeMake((sp_tot + 127u) / 128u, (uint32_t)Cout, 1)
         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+    finish_op_locked();
+  }
+  pthread_mutex_unlock(&g_mtl.mu);
+  return 0;
+}
+
+int ec_backend_vel_blend_f32(
+    const float *x, const float *h, float *v, float scale,
+    size_t n_elems, cudaStream_t stream) {
+  (void)stream;
+  if (!x || !h || !v || n_elems == 0 || n_elems > 0x7FFFFFFFu) return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t n = (uint32_t)n_elems;
+  pthread_mutex_lock(&g_mtl.mu);
+  @autoreleasepool {
+    id<MTLBuffer> bX, bH, bV;
+    NSUInteger oX, oH, oV;
+    if (!lookup_mtl_buf(x, &bX, &oX) || !lookup_mtl_buf(h, &bH, &oH) || !lookup_mtl_buf(v, &bV, &oV)) {
+      pthread_mutex_unlock(&g_mtl.mu);
+      return -1;
+    }
+    EcMetalVelBlendArgs args = { n, scale };
+    id<MTLComputeCommandEncoder> enc = get_encoder_locked();
+    [enc setComputePipelineState:g_mtl.pso_vel_blend];
+    [enc setBuffer:bX offset:oX atIndex:0];
+    [enc setBuffer:bH offset:oH atIndex:1];
+    [enc setBuffer:bV offset:oV atIndex:2];
+    [enc setBytes:&args length:sizeof(args) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    finish_op_locked();
+  }
+  pthread_mutex_unlock(&g_mtl.mu);
+  return 0;
+}
+
+int ec_backend_l1_rel_delta_f32(
+    const float *a, const float *b, float *stats2,
+    size_t n_elems, cudaStream_t stream) {
+  (void)stream;
+  if (!a || !b || !stats2 || n_elems == 0 || n_elems > 0x7FFFFFFFu) return -1;
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_mtl.mu);
+  @autoreleasepool {
+    id<MTLBuffer> bA, bB, bS;
+    NSUInteger oA, oB, oS;
+    if (!lookup_mtl_buf(a, &bA, &oA) || !lookup_mtl_buf(b, &bB, &oB) || !lookup_mtl_buf(stats2, &bS, &oS)) {
+      pthread_mutex_unlock(&g_mtl.mu);
+      return -1;
+    }
+    EcMetalL1RelDeltaArgs args = { (uint32_t)n_elems };
+    id<MTLComputeCommandEncoder> enc = get_encoder_locked();
+    [enc setComputePipelineState:g_mtl.pso_l1_rel_delta];
+    [enc setBuffer:bA offset:oA atIndex:0];
+    [enc setBuffer:bB offset:oB atIndex:1];
+    [enc setBuffer:bS offset:oS atIndex:2];
+    [enc setBytes:&args length:sizeof(args) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    finish_op_locked();
+  }
+  pthread_mutex_unlock(&g_mtl.mu);
+  return 0;
+}
+
+int ec_backend_rf_sampler_step_f32(
+    float *x, const float *v, float *prev_x, float *prev_h0, float *prev_h1,
+    size_t n_elems, const ec_rf_step_coeffs_t *c, cudaStream_t stream) {
+  (void)stream;
+  if (!x || !v || !c || n_elems == 0 || n_elems > 0x7FFFFFFFu) return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t n = (uint32_t)n_elems;
+  uint32_t fl = ((uint32_t)(c->mode & 3)) | (c->has_corr ? 4u : 0u) | (c->save_x0 ? 8u : 0u) |
+                (prev_x ? 16u : 0u) | (prev_h0 ? 32u : 0u) | (prev_h1 ? 64u : 0u);
+  pthread_mutex_lock(&g_mtl.mu);
+  @autoreleasepool {
+    id<MTLBuffer> bX, bV, bPX, bH0, bH1;
+    NSUInteger oX, oV, oPX, oH0, oH1;
+    if (!lookup_mtl_buf(x, &bX, &oX) || !lookup_mtl_buf(v, &bV, &oV) ||
+        !lookup_mtl_buf(prev_x, &bPX, &oPX) || !lookup_mtl_buf(prev_h0, &bH0, &oH0) ||
+        !lookup_mtl_buf(prev_h1, &bH1, &oH1)) {
+      pthread_mutex_unlock(&g_mtl.mu);
+      return -1;
+    }
+    EcMetalRfSamplerStepArgs args = {
+      n, fl, c->a_x, c->a_xc, c->b_0, c->b_1, c->b_2, c->sigma_cur, c->c_0, c->c_1, c->c_2
+    };
+    id<MTLComputeCommandEncoder> enc = get_encoder_locked();
+    [enc setComputePipelineState:g_mtl.pso_rf_sampler_step];
+    [enc setBuffer:bX  offset:oX  atIndex:0];
+    [enc setBuffer:bV  offset:oV  atIndex:1];
+    [enc setBuffer:bPX offset:oPX atIndex:2];
+    [enc setBuffer:bH0 offset:oH0 atIndex:3];
+    [enc setBuffer:bH1 offset:oH1 atIndex:4];
+    [enc setBytes:&args length:sizeof(args) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((n + 255u) / 256u, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     finish_op_locked();
   }
   pthread_mutex_unlock(&g_mtl.mu);

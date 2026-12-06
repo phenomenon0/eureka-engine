@@ -220,6 +220,27 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "stable-audio-open-foley-44k", "Stable Audio Open DiT — 44.1kHz Stereo Foley & SFX", "Audio SFX", "music",
     "crisp binaural field recording of heavy autumn rain pattering on a cedar cabin roof with distant rolling thunder, crackling hearth embers, and delicate wind chimes, 44.1kHz stereo Oobleck Snake master",
     "Stable Audio Open 1D DiT · GPU Snake Vocoder · 16 steps", "stable_audio_open_bf16", "", 0.0f, 0, 0, 16, 4410, 1
+  },
+  // --- Wave 4 Frontier Models: HiDream-I1 MoE, Cosmos-Predict2, Chroma/FLUX-Krea & SeedVR2 (4) ---
+  {
+    "hidream-i1-moe-photoreal", "HiDream-I1-Dev MoE — Editorial Architecture", "Image MoE", "image",
+    "brutalist travertine cliffside villa cantilevered over calm turquoise Mediterranean cove at golden hour, warm interior architectural lighting, crisp shadows, natural film grain, ultra-sharp editorial photography",
+    "HiDream-I1-Dev Sparse-MoE MMDiT · UniPC 16 steps", "hidream_i1_dev_bf16", "", 0.0f, 1024, 1024, 16, 1101, 1
+  },
+  {
+    "cosmos-predict2-world-sim", "Cosmos-Predict2 — Autonomous Robotics World Sim", "Video World", "video",
+    "first-person industrial robotics workbench where a dual-arm dexterous manipulator folds a linen cloth smoothly under overhead softbox lighting, physically consistent cloth dynamics, crisp reflections",
+    "NVIDIA Cosmos-Predict2 3D World DiT · Causal3D VAE · 24fps", "cosmos_predict2_video_bf16", "", 0.0f, 1280, 704, 16, 2026, 1
+  },
+  {
+    "chroma-flux-krea-editorial", "Chroma / FLUX-Krea — Raw 35mm Street Portrait", "Image Editorial", "image",
+    "candid 35mm Leica M11 street portrait of a violin luthier in a sunlit Milan workshop surrounded by spruce wood shavings and hand planes, authentic skin texture, unpolished documentary realism",
+    "Chroma / FLUX-Krea Modulated MMDiT · DPM++ 2M 14 steps", "chroma_flux_krea_bf16", "", 0.0f, 1024, 1280, 14, 3535, 1
+  },
+  {
+    "seedvr2-4k-video-upscale", "SeedVR2 — 1-Step 4K Cinema Video Super-Res", "Video SR", "video",
+    "1-step diffusion temporal super-resolution restoring razor-sharp 4K film grain, crisp foliage detail, and flicker-free motion coherence on archival 720p wildlife documentary footage",
+    "SeedVR2 1-Step Video SR DiT · Causal3D Upsampler · 1 step", "seedvr2_video_sr_bf16", "", 0.0f, 3840, 2160, 1, 4096, 1
   }
 };
 

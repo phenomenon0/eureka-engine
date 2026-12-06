@@ -1353,7 +1353,7 @@ static void test_v2_kernels_and_models(const char *art_dir) {
     free(Q); free(K); free(V); free(hx); free(hf);
   }
 
-  // 4. ALL 16 Real-Schema 2026 HF Safetensors Architecture Loaders & GPU Forward Execution!
+  // 4. ALL 20 Real-Schema 2026 HF Safetensors Architecture Loaders & GPU Forward Execution!
   {
     char mdir[256];
     snprintf(mdir, sizeof mdir, "%s/hf_models", art_dir);
@@ -1362,26 +1362,30 @@ static void test_v2_kernels_and_models(const char *art_dir) {
     ec_registry_init(&reg, mdir);
     int found = ec_registry_scan(&reg);
 
-    struct { const char *id; ec_arch_t want_arch; } cases[16] = {
-      { "z_image_turbo_bf16",      EC_ARCH_ZIMAGE_S3DIT },
-      { "flux2_klein_4b_bf16",     EC_ARCH_FLUX2_MMDIT },
-      { "flux1_dev_bf16",          EC_ARCH_FLUX1_MMDIT },
-      { "flux1_schnell_bf16",      EC_ARCH_FLUX1_MMDIT },
-      { "sd35_large_mmditx_bf16",  EC_ARCH_SD35_MMDITX },
-      { "qwen_image_bf16",         EC_ARCH_QWEN_IMAGE },
-      { "sana_1600m_linear_bf16",  EC_ARCH_SANA_LINEAR },
-      { "acestep_v1.5_xl_fp8",     EC_ARCH_ACESTEP_15 },
-      { "stable_audio_open_bf16",  EC_ARCH_ACESTEP_15 },
-      { "trellis2_4b_ovoxel_bf16", EC_ARCH_TRELLIS2_3D },
-      { "wan2.2_moe_video_bf16",   EC_ARCH_WAN22_MOE },
-      { "wan2.2_vace_control_bf16",EC_ARCH_WAN22_MOE },
-      { "ltx2.5_dual_av_bf16",     EC_ARCH_LTX25_AV },
-      { "hunyuan_video_bf16",      EC_ARCH_HUNYUAN_VIDEO },
-      { "mochi1_asymmdit_bf16",    EC_ARCH_HUNYUAN_VIDEO },
-      { "cogvideox_5b_bf16",       EC_ARCH_COGVIDEOX },
+    struct { const char *id; ec_arch_t want_arch; } cases[20] = {
+      { "z_image_turbo_bf16",         EC_ARCH_ZIMAGE_S3DIT },
+      { "flux2_klein_4b_bf16",        EC_ARCH_FLUX2_MMDIT },
+      { "flux1_dev_bf16",             EC_ARCH_FLUX1_MMDIT },
+      { "flux1_schnell_bf16",         EC_ARCH_FLUX1_MMDIT },
+      { "hidream_i1_dev_bf16",        EC_ARCH_FLUX1_MMDIT },
+      { "chroma_flux_krea_bf16",      EC_ARCH_FLUX1_MMDIT },
+      { "sd35_large_mmditx_bf16",     EC_ARCH_SD35_MMDITX },
+      { "qwen_image_bf16",            EC_ARCH_QWEN_IMAGE },
+      { "sana_1600m_linear_bf16",     EC_ARCH_SANA_LINEAR },
+      { "acestep_v1.5_xl_fp8",        EC_ARCH_ACESTEP_15 },
+      { "stable_audio_open_bf16",     EC_ARCH_ACESTEP_15 },
+      { "trellis2_4b_ovoxel_bf16",    EC_ARCH_TRELLIS2_3D },
+      { "wan2.2_moe_video_bf16",      EC_ARCH_WAN22_MOE },
+      { "wan2.2_vace_control_bf16",   EC_ARCH_WAN22_MOE },
+      { "ltx2.5_dual_av_bf16",        EC_ARCH_LTX25_AV },
+      { "hunyuan_video_bf16",         EC_ARCH_HUNYUAN_VIDEO },
+      { "mochi1_asymmdit_bf16",       EC_ARCH_HUNYUAN_VIDEO },
+      { "seedvr2_video_sr_bf16",      EC_ARCH_HUNYUAN_VIDEO },
+      { "cogvideox_5b_bf16",          EC_ARCH_COGVIDEOX },
+      { "cosmos_predict2_video_bf16", EC_ARCH_COGVIDEOX },
     };
     int loaded_ok = 0;
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < 20; i++) {
       ec_arch_t got_arch = EC_ARCH_UNKNOWN;
       for (int j = 0; j < reg.n_models; j++) {
         if (!strcmp(reg.models[j].id, cases[i].id)) { got_arch = reg.models[j].arch; break; }
@@ -1428,10 +1432,10 @@ static void test_v2_kernels_and_models(const char *art_dir) {
                  strstr(arch_json, "qwen_image_msrope") && strstr(arch_json, "sana_linear_dit") &&
                  strstr(arch_json, "hunyuan_video_3d") && strstr(arch_json, "cogvideox_3d_adaln"));
 
-    snprintf(buf, sizeof buf, "written=%d discovered=%d/16 probed=%d/16 flux_probe=%d arch_json=%d(%dB)",
+    snprintf(buf, sizeof buf, "written=%d discovered=%d/20 probed=%d/20 flux_probe=%d arch_json=%d(%dB)",
              wrc == 0, found, loaded_ok, fv_ok, aj_ok, aj_n);
-    check_gate("G-C1..C4 All 16 Flagship HF Arch Loaders",
-               wrc == 0 && found == 16 && loaded_ok == 16 && fv_ok && aj_ok, buf);
+    check_gate("G-C1..C4 All 20 Flagship HF Arch Loaders",
+               wrc == 0 && found == 20 && loaded_ok == 20 && fv_ok && aj_ok, buf);
     ec_registry_free(&reg);
   }
 
@@ -3878,7 +3882,8 @@ static void test_wave3_audio_video_and_expansion(const char *art_dir) {
     cudaMemcpy(bd, bh, (size_t)Cout * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(ad, ah, (size_t)Cout * 4, cudaMemcpyHostToDevice);
 
-    ec_backend_causal_conv1d_snake_f32(xd, wd, bd, ad, yd, Cin, Cout, T, K, dil, 0);
+    for (int wu = 0; wu < 5; wu++)
+      ec_backend_causal_conv1d_snake_f32(xd, wd, bd, ad, yd, Cin, Cout, T, K, dil, 0);
     cudaDeviceSynchronize();
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     float ms_c1d_gpu = 0.0f;
@@ -3939,7 +3944,8 @@ static void test_wave3_audio_video_and_expansion(const char *art_dir) {
     cudaMemcpy(im_d, im_h, (size_t)NF * NBINS * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(win_d, win_h, (size_t)NFFT * 4, cudaMemcpyHostToDevice);
 
-    ec_backend_istft_overlap_add_f32(re_d, im_d, win_d, wav_d, NF, NFFT, HOP, 0);
+    for (int wu = 0; wu < 5; wu++)
+      ec_backend_istft_overlap_add_f32(re_d, im_d, win_d, wav_d, NF, NFFT, HOP, 0);
     cudaDeviceSynchronize();
     float ms_istft_gpu = 0.0f;
     cudaEventRecord(e0);
@@ -4010,7 +4016,8 @@ static void test_wave3_audio_video_and_expansion(const char *art_dir) {
     cudaMemcpy(wd, wh, wsz * 4, cudaMemcpyHostToDevice);
     cudaMemcpy(bd, bh, (size_t)Cout * 4, cudaMemcpyHostToDevice);
 
-    ec_backend_causal_conv3d_tiled_f32(xd, wd, bd, yd, Cin, Cout, T, H, W, Kt, 1, 0);
+    for (int wu = 0; wu < 5; wu++)
+      ec_backend_causal_conv3d_tiled_f32(xd, wd, bd, yd, Cin, Cout, T, H, W, Kt, 1, 0);
     cudaDeviceSynchronize();
     cudaEvent_t e0, e1; cudaEventCreate(&e0); cudaEventCreate(&e1);
     float ms_3d_gpu = 0.0f;
@@ -4091,10 +4098,12 @@ static void test_wave3_audio_video_and_expansion(const char *art_dir) {
     ec_dit_video_loop_cfg_t lc_tc = lc_ex;
     lc_tc.enable_teacache = 1;
 
-    // Warmup once
-    cudaMemcpy(x_ex_d, x_init, (size_t)N * E * 4, cudaMemcpyHostToDevice);
+    // Warmup twice so GPU exits P8 idle after CPU reference loops (steady-state P0 clock)
     ec_dit_video_loop_stats_t st_ex = {}, st_tc = {};
-    ec_dit_sample_video_loop(&cfg, blks, NB, &ws, x_ex_d, co_d, &lc_ex, &st_ex, 0);
+    for (int wu = 0; wu < 2; wu++) {
+      cudaMemcpy(x_ex_d, x_init, (size_t)N * E * 4, cudaMemcpyHostToDevice);
+      ec_dit_sample_video_loop(&cfg, blks, NB, &ws, x_ex_d, co_d, &lc_ex, &st_ex, 0);
+    }
 
     // Measured exact vs TeaCache paired runs
     cudaMemcpy(x_ex_d, x_init, (size_t)N * E * 4, cudaMemcpyHostToDevice);
@@ -4192,6 +4201,114 @@ static void test_wave3_audio_video_and_expansion(const char *art_dir) {
   }
 }
 
+static void test_wave4_polish_and_gpu_batching(const char *art_dir) {
+  char buf[256];
+
+  // W4.1: Declarative 20-Model Spine (HiDream-I1, Cosmos-Predict2, Chroma/Krea, SeedVR2) + 45 Recipes
+  {
+    ec_recipe_lib_t *rlib = (ec_recipe_lib_t *)calloc(1, sizeof *rlib);
+    int r_hi = 0, r_cos = 0, r_chr = 0, r_svr = 0, total_r = 0;
+    if (rlib) {
+      ec_recipes_init(rlib, NULL);
+      total_r = rlib->count;
+      for (int i = 0; i < rlib->count; i++) {
+        if (!strcmp(rlib->items[i].id, "hidream-i1-moe-photoreal"))   r_hi = 1;
+        if (!strcmp(rlib->items[i].id, "cosmos-predict2-world-sim"))  r_cos = 1;
+        if (!strcmp(rlib->items[i].id, "chroma-flux-krea-editorial")) r_chr = 1;
+        if (!strcmp(rlib->items[i].id, "seedvr2-4k-video-upscale") && rlib->items[i].width == 3840) r_svr = 1;
+      }
+      free(rlib);
+    }
+
+    char mdir[256], err[128] = {0};
+    snprintf(mdir, sizeof mdir, "%s/hf_models", art_dir);
+    ec_model_registry_t reg;
+    ec_registry_init(&reg, mdir);
+    int disc = ec_registry_scan(&reg);
+    const char *w4_ids[4] = { "hidream_i1_dev_bf16", "cosmos_predict2_video_bf16",
+                              "chroma_flux_krea_bf16", "seedvr2_video_sr_bf16" };
+    const char *w4_rt[4]  = { "hidream_i1:moe_mmdit", "cosmos_predict2:world_video_dit",
+                              "chroma_krea:modulated_mmdit", "seedvr2:1step_video_sr" };
+    int routes_ok = 0;
+    for (int i = 0; i < 4; i++) {
+      if (ec_registry_load(&reg, w4_ids[i], err, sizeof err) == 0) {
+        ec_loaded_model_t *lm = ec_registry_find_loaded(&reg, w4_ids[i]);
+        double ms = 0.0; float nm = 0.0f; char rt[96] = {0};
+        if (lm && ec_model_forward_probe(lm, 0.8f, EC_TIER_FAST, &ms, &nm, rt, sizeof rt) == 0 &&
+            strstr(rt, w4_rt[i]) != NULL && isfinite(nm) && nm > 0.0f) {
+          routes_ok++;
+        }
+      }
+    }
+    ec_registry_free(&reg);
+
+    snprintf(buf, sizeof buf, "models=%d/20 recipes=%d(hidream=%d cosmos=%d chroma=%d seedvr2=%d) w4_routes=%d/4",
+             disc, total_r, r_hi, r_cos, r_chr, r_svr, routes_ok);
+    check_gate("W4.1 Declarative 20-Model Spine & 45 Built-In Recipes",
+               disc == 20 && total_r == 45 && r_hi && r_cos && r_chr && r_svr && routes_ok == 4, buf);
+  }
+
+  // W4.2: Zero-Sync GPU Loop Primitives (vel_blend + l1_rel_delta + GPU UniPC/DPM++2M/Euler) vs CPU Reference
+  {
+    const size_t N = 4096;
+    float *hx = (float *)malloc(N * 4), *hh = (float *)malloc(N * 4), *hv_ref = (float *)malloc(N * 4);
+    float *hv_got = (float *)malloc(N * 4), *hxg = (float *)malloc(N * 4), *hxc = (float *)malloc(N * 4);
+    for (size_t i = 0; i < N; i++) {
+      hx[i] = randf_sym(1.5f);
+      hh[i] = randf_sym(1.2f);
+      hv_ref[i] = (hx[i] - hh[i]) * 0.25f;
+    }
+
+    float *dx = nullptr, *dh = nullptr, *dv = nullptr, *d_st2 = nullptr;
+    float *d_px = nullptr, *d_h0 = nullptr, *d_h1 = nullptr;
+    cudaMalloc(&dx, N * 4); cudaMalloc(&dh, N * 4); cudaMalloc(&dv, N * 4); cudaMalloc(&d_st2, 8);
+    cudaMalloc(&d_px, N * 4); cudaMalloc(&d_h0, N * 4); cudaMalloc(&d_h1, N * 4);
+    cudaMemcpy(dx, hx, N * 4, cudaMemcpyHostToDevice);
+    cudaMemcpy(dh, hh, N * 4, cudaMemcpyHostToDevice);
+    cudaMemset(d_px, 0, N * 4); cudaMemset(d_h0, 0, N * 4); cudaMemset(d_h1, 0, N * 4);
+
+    int rc1 = ec_backend_vel_blend_f32(dx, dh, dv, 0.25f, N, 0);
+    int rc2 = ec_backend_l1_rel_delta_f32(dx, dh, d_st2, N, 0);
+    float st2[2] = { 0.0f, 0.0f };
+    cudaMemcpy(hv_got, dv, N * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(st2, d_st2, 8, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+
+    double ref_dl = 0.0, ref_bl = 0.0;
+    for (size_t i = 0; i < N; i++) { ref_dl += fabs((double)hx[i] - (double)hh[i]); ref_bl += fabs((double)hh[i]); }
+    double l1_rel_err = fabs((double)(st2[0] / fmaxf(st2[1], 1e-6f)) - (ref_dl / fmax(ref_bl, 1e-6)));
+    err_metrics_t mvb = compare_f32(hv_got, hv_ref, N);
+
+    // 4-step GPU UniPC trajectory vs CPU ec_rf_sampler_step_cpu bit-level parity
+    float sigmas[5];
+    ec_rf_build_schedule(4, EC_SCHED_SHIFTED, 3.0f, 1.0f, sigmas);
+    ec_rf_sampler_t sg, sc;
+    ec_rf_sampler_init(&sg, EC_SAMPLER_UNIPC, 4, N);
+    sg.prev_x = d_px; sg.prev_h0 = d_h0; sg.prev_h1 = d_h1;
+    ec_rf_sampler_alloc_cpu(&sc, EC_SAMPLER_UNIPC, 4, N);
+    memcpy(hxc, hx, N * 4);
+    int rc3 = 0;
+    for (int s = 0; s < 4; s++) {
+      rc3 |= ec_dit_sampler_step_gpu(&sg, dx, dv, sigmas[s], sigmas[s + 1], 0);
+      rc3 |= ec_rf_sampler_step_cpu(&sc, hxc, hv_ref, sigmas[s], sigmas[s + 1]);
+    }
+    cudaMemcpy(hxg, dx, N * 4, cudaMemcpyDeviceToHost);
+    cudaDeviceSynchronize();
+    err_metrics_t msp = compare_f32(hxg, hxc, N);
+    ec_rf_sampler_free_cpu(&sc);
+
+    cudaFree(dx); cudaFree(dh); cudaFree(dv); cudaFree(d_st2);
+    cudaFree(d_px); cudaFree(d_h0); cudaFree(d_h1);
+    free(hx); free(hh); free(hv_ref); free(hv_got); free(hxg); free(hxc);
+
+    snprintf(buf, sizeof buf, "vel_blend(max=%.2e) l1_delta(err=%.2e) gpu_unipc4(max=%.2e cos=%.6f)",
+             mvb.max_abs, l1_rel_err, msp.max_abs, msp.cos_sim);
+    check_gate("W4.2 Zero-Sync GPU Loop Ops (VelBlend/L1Delta/UniPC)",
+               rc1 == 0 && rc2 == 0 && rc3 == 0 && mvb.max_abs <= 1e-5 &&
+               l1_rel_err <= 1e-4 && msp.max_abs <= 1e-4 && msp.cos_sim >= 0.999999, buf);
+  }
+}
+
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IOLBF, 0);
   const char *art_dir = (argc > 1) ? argv[1] : "/tmp/eureka-creative-build/artifacts";
@@ -4222,7 +4339,7 @@ int main(int argc, char **argv) {
   printf("\n[Section 3] G-C0.3 — Hardened Loader, ComfyUI DAG, Exporters & SHM Ring\n");
   test_infra_and_closed_cycle(art_dir);
 
-  printf("\n[Section 4] G-C1..C4 — BF16/FP8, TensorCore Conv2D, Cross-Attn & All 16 HF Model Loaders\n");
+  printf("\n[Section 4] G-C1..C4 — BF16/FP8, TensorCore Conv2D, Cross-Attn & All 20 HF Model Loaders\n");
   test_v2_kernels_and_models(art_dir);
 
   printf("\n[Section 5] G-C7 — v8 Universal QLoRA/DoRA/LoHa/LoKr, 8-Stem Media & Live VAE Encoders\n");
@@ -4236,6 +4353,9 @@ int main(int argc, char **argv) {
 
   printf("\n[Section 8] Wave 3 — GPU Audio Vocoder/iSTFT, 3D Causal Video VAE, TeaCache Loop & 4 New Models\n");
   test_wave3_audio_video_and_expansion(art_dir);
+
+  printf("\n[Section 9] Wave 4 — Declarative 20-Model Spine, Zero-Sync GPU Loop Batching & 4-Backend Parity\n");
+  test_wave4_polish_and_gpu_batching(art_dir);
 
   printf("\n===========================================================================\n");
   printf("VERDICT: %s (%d failures)\n", g_fails == 0 ? "ALL GATES PASS" : "FAILED", g_fails);

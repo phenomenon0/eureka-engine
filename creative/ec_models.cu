@@ -1,8 +1,10 @@
 // ec_models.cu — 100% Native 2026 HF Safetensors Multi-Architecture Model Loader & Execution Graphs
-// Supports BF16, OCP FP8_E4M3, F16, F32 checkpoints across all 13 Image, Video, Audio, and 3D DiT families:
-//   Image: Z-Image-Turbo, FLUX.2 Klein/Dev, FLUX.1 Dev/Schnell, SD 3.5 MMDiT-X, Qwen-Image MSRoPE, Sana Linear-DiT
-//   Video: Wan 2.2 MoE, LTX-2.3/2.5 Dual-Stream A/V, Self-Forcing RT, HunyuanVideo 3D MMDiT, CogVideoX Expert-AdaLN
-//   Audio: ACE-Step 1.5 (1D DiT + Cross-Attn + DCAE) | 3D: TRELLIS.2 (Sparse O-Voxel 3D Flow DiT)
+// Declarative zero-bloat spine supporting BF16 / FP8_E4M3 / F16 / F32 across 20 flagship models:
+//   Image: Z-Image-Turbo, FLUX.2 Klein/Dev, FLUX.1 Dev/Schnell, SD 3.5 MMDiT-X, Qwen-Image MSRoPE,
+//          Sana Linear-DiT, HiDream-I1 MoE MMDiT, Chroma / FLUX-Krea
+//   Video: Wan 2.2 MoE / VACE Control, LTX-2.3/2.5 Dual-Stream A/V, Self-Forcing RT, HunyuanVideo,
+//          Mochi-1 AsymmDiT, CogVideoX Expert-AdaLN, Cosmos-Predict2, SeedVR2 Video SR
+//   Audio: ACE-Step 1.5, Stable Audio Open | 3D: TRELLIS.2 Sparse O-Voxel
 
 #define _POSIX_C_SOURCE 200809L
 #include "ec_models.h"
@@ -19,7 +21,7 @@
 #include <sys/stat.h>
 
 // ===========================================================================
-// 0. Declarative Multi-Architecture Metadata Table (Single Source of Truth)
+// 0. Declarative Multi-Architecture Metadata & Variant Routing Tables
 // ===========================================================================
 static const ec_arch_meta_t EC_ARCH_TABLE[EC_ARCH_COUNT] = {
   { EC_ARCH_UNKNOWN,       "unknown",             "Unknown",                        EC_MODALITY_IMAGE,     1,  0,  256,  4,  64,  8, 2, 10000.0f, 0, 0, 0, "dit" },
@@ -37,6 +39,57 @@ static const ec_arch_meta_t EC_ARCH_TABLE[EC_ARCH_COUNT] = {
   { EC_ARCH_HUNYUAN_VIDEO, "hunyuan_video_3d",    "HunyuanVideo (20+40 3D MMDiT)",  EC_MODALITY_VIDEO,    20, 40, 3072, 24, 128,  8, 3,   256.0f, 0, 0, 1, "hunyuan_video" },
   { EC_ARCH_COGVIDEOX,     "cogvideox_3d_adaln",  "CogVideoX (3D Expert-AdaLN DiT)",EC_MODALITY_VIDEO,    42,  0, 3072, 48,  64,  8, 3, 10000.0f, 0, 0, 1, "cogvideox" },
 };
+
+enum {
+  EC_AUX_NONE      = 0,
+  EC_AUX_SNAKE_1D  = 1, // Stable Audio Open 1D Conv + Snake vocoder
+  EC_AUX_VACE_PROJ = 2, // Wan 2.2 VACE control branch projection
+  EC_AUX_CAUSAL3D  = 3, // Cosmos-Predict2 / SeedVR2 GPU 3D Causal Video VAE conv
+};
+
+typedef struct {
+  const char *tag;
+  ec_arch_t   arch_filter; // EC_ARCH_UNKNOWN = match any arch
+  const char *req_key1;
+  const char *req_key2;    // optional
+  const char *absent_key;  // optional: must NOT exist
+  const char *route_hi;
+  const char *route_lo;    // optional (for MoE low-noise)
+  int         aux_kind;
+  int         run_secondary;
+} ec_variant_spec_t;
+
+// Ordered most-specific first (e.g. Chroma & HiDream before guidance-free FLUX.1-Schnell)
+static const ec_variant_spec_t EC_VARIANT_TABLE[] = {
+  { "mochi1_asymmdit",     EC_ARCH_UNKNOWN,       "blocks.0.attn.qkv_x.weight",                            "blocks.0.attn.qkv_y.weight",      NULL,                         "mochi1:asymm_dit_3d_rope+dual_mlp",            NULL,                               EC_AUX_NONE,      1 },
+  { "seedvr2_video_sr",    EC_ARCH_UNKNOWN,       "blocks.0.attn.proj_qkv_vid.weight",                     "upsampler_3d.conv_causal.weight", NULL,                         "seedvr2:1step_video_sr_dit+causal3d",          NULL,                               EC_AUX_CAUSAL3D,  1 },
+  { "cosmos_predict2",     EC_ARCH_UNKNOWN,       "net.blocks.0.adaln_modulation_self_attn.1.weight",      "cosmos_vae3d.conv_causal.weight", NULL,                         "cosmos_predict2:world_video_dit_3d_causal_vae",NULL,                               EC_AUX_CAUSAL3D,  1 },
+  { "hidream_i1_moe",      EC_ARCH_UNKNOWN,       "double_stream_blocks.0.block.ff_i.gate.weight",         NULL,                              NULL,                         "hidream_i1:moe_mmdit_dual+single",             NULL,                               EC_AUX_NONE,      1 },
+  { "chroma_krea",         EC_ARCH_UNKNOWN,       "distilled_guidance_layer.in_proj.weight",               NULL,                              NULL,                         "chroma_krea:modulated_mmdit_2d_rope",          NULL,                               EC_AUX_NONE,      1 },
+  { "stable_audio_open",   EC_ARCH_UNKNOWN,       "model.model.transformer.layers.0.self_attn.to_qkv.weight", NULL,                           NULL,                         "stable_audio_open:1d_dit+gpu_snake_vocoder",   NULL,                               EC_AUX_SNAKE_1D,  0 },
+  { "wan2.2_vace_control", EC_ARCH_UNKNOWN,       "vace_blocks.0.before_proj.weight",                      NULL,                              NULL,                         "wan2.2_vace:control+high_noise_expert",        "wan2.2_vace:control+low_noise_expert", EC_AUX_VACE_PROJ, 0 },
+  { "flux1_schnell_4step", EC_ARCH_FLUX1_MMDIT,   "double_blocks.0.img_attn.qkv.weight",                   NULL,                              "guidance_in.in_layer.weight","flux1_schnell:4step_distilled_mmdit",          NULL,                               EC_AUX_NONE,      1 },
+};
+
+static const ec_variant_spec_t *find_variant_by_tag(const char *tag) {
+  if (!tag || !tag[0]) return NULL;
+  for (size_t i = 0; i < sizeof(EC_VARIANT_TABLE) / sizeof(EC_VARIANT_TABLE[0]); i++) {
+    if (!strcmp(EC_VARIANT_TABLE[i].tag, tag)) return &EC_VARIANT_TABLE[i];
+  }
+  return NULL;
+}
+
+static const ec_variant_spec_t *detect_variant(const ec_safetensors_t *st, ec_arch_t arch) {
+  for (size_t i = 0; i < sizeof(EC_VARIANT_TABLE) / sizeof(EC_VARIANT_TABLE[0]); i++) {
+    const ec_variant_spec_t *v = &EC_VARIANT_TABLE[i];
+    if (v->arch_filter != EC_ARCH_UNKNOWN && v->arch_filter != arch) continue;
+    if (v->req_key1 && !ec_st_find(st, v->req_key1)) continue;
+    if (v->req_key2 && !ec_st_find(st, v->req_key2)) continue;
+    if (v->absent_key && ec_st_find(st, v->absent_key)) continue;
+    return v;
+  }
+  return NULL;
+}
 
 extern "C" const ec_arch_meta_t *ec_arch_get_meta(ec_arch_t a) {
   int idx = (int)a;
@@ -63,13 +116,22 @@ static const char *modality_str(ec_modality_t m) {
   }
 }
 
+static int json_finish_array(char *buf, size_t cap, size_t pos) {
+  if (pos + 2 < cap) {
+    memcpy(buf + pos, "]}", 3);
+    pos += 2;
+  } else if (cap > 0) {
+    buf[pos < cap ? pos : cap - 1] = '\0';
+  }
+  return (int)pos;
+}
+
 extern "C" int ec_architectures_to_json(char *buf, size_t cap) {
   if (!buf || cap < 64) return 0;
-  size_t pos = 0;
   int n = snprintf(buf, cap, "{\"count\":%d,\"architectures\":[", (int)EC_ARCH_COUNT - 1);
   if (n < 0 || (size_t)n >= cap) return 0;
-  pos = (size_t)n;
-  for (int i = 1; i < (int)EC_ARCH_COUNT && pos + 320 < cap; i++) {
+  size_t pos = (size_t)n;
+  for (int i = 1; i < (int)EC_ARCH_COUNT && cap > pos + 320; i++) {
     const ec_arch_meta_t *m = &EC_ARCH_TABLE[i];
     int w = snprintf(buf + pos, cap - pos,
         "%s{\"id\":\"%s\",\"name\":\"%s\",\"modality\":\"%s\",\"engine_family\":\"%s\","
@@ -84,20 +146,115 @@ extern "C" int ec_architectures_to_json(char *buf, size_t cap) {
     if (w < 0 || pos + (size_t)w >= cap) break;
     pos += (size_t)w;
   }
-  int tail = snprintf(buf + pos, cap - pos, "]}");
-  if (tail > 0 && pos + (size_t)tail < cap) pos += (size_t)tail;
-  return (int)pos;
+  return json_finish_array(buf, cap, pos);
 }
 
 // ===========================================================================
-// 1. Exact Architecture & Hyperparameter Auto-Detection From Safetensors Keys
+// 1. Declarative Safetensors Key Auto-Detection & Hyperparameter Inference
 // ===========================================================================
+enum {
+  DET_ZIMAGE      = 1u << 0,
+  DET_FLUX_DBL    = 1u << 1,
+  DET_FLUX_SNG    = 1u << 2,
+  DET_FLUX1_SIG   = 1u << 3,
+  DET_FLUX2_SIG   = 1u << 4,
+  DET_SD35_ATTN2  = 1u << 5,
+  DET_SD35_JOINT  = 1u << 6,
+  DET_QWEN_IMG    = 1u << 7,
+  DET_TXT_NORM    = 1u << 8,
+  DET_IMG_MOD1    = 1u << 9,
+  DET_SANA        = 1u << 10,
+  DET_HUNYUAN     = 1u << 11,
+  DET_COGVIDEOX   = 1u << 12,
+  DET_NORM1_LIN   = 1u << 13,
+  DET_ATTN1_Q     = 1u << 14,
+  DET_ACESTEP     = 1u << 15,
+  DET_TRELLIS     = 1u << 16,
+  DET_WAN_HI      = 1u << 17,
+  DET_WAN_LO      = 1u << 18,
+  DET_WAN_DENSE   = 1u << 19,
+  DET_LTX_V       = 1u << 20,
+  DET_LTX_A       = 1u << 21,
+  DET_LTX_AV      = 1u << 22,
+};
+
+typedef struct { const char *substr; uint32_t bit; } ec_detect_rule_t;
+
+static const ec_detect_rule_t EC_DETECT_RULES[] = {
+  { "cap_embedder",                              DET_ZIMAGE },
+  { "context_refiner.",                          DET_ZIMAGE },
+  { "layers.0.attention.to_qkv",                 DET_ZIMAGE },
+  { "double_blocks.",                            DET_FLUX_DBL },
+  { "double_stream_blocks.",                     DET_FLUX_DBL | DET_FLUX1_SIG },
+  { "single_blocks.",                            DET_FLUX_SNG },
+  { "single_stream_blocks.",                     DET_FLUX_SNG | DET_FLUX1_SIG },
+  { "single_transformer_blocks.",                DET_FLUX_SNG },
+  { "guidance_in.",                              DET_FLUX1_SIG },
+  { "distilled_guidance_layer.",                 DET_FLUX1_SIG },
+  { "vector_in.in_layer",                        DET_FLUX1_SIG },
+  { "double_blocks.0.img_mod.lin.weight",        DET_FLUX1_SIG },
+  { "single_blocks.0.modulation.lin.weight",     DET_FLUX1_SIG },
+  { "double_stream_modulation_img.",             DET_FLUX2_SIG },
+  { "img_attn_qkv.",                             DET_HUNYUAN },
+  { "txt_attn_qkv.",                             DET_HUNYUAN },
+  { "img_attn_q_norm",                           DET_HUNYUAN },
+  { "hunyuan_video.",                            DET_HUNYUAN },
+  { "context_embedder.time_text_embed",          DET_HUNYUAN },
+  { "attn.qkv_x.",                               DET_HUNYUAN },
+  { "attn.qkv_y.",                               DET_HUNYUAN },
+  { "mochi1.",                                   DET_HUNYUAN },
+  { "proj_qkv_vid.",                             DET_HUNYUAN },
+  { "upsampler_3d.conv_causal",                  DET_HUNYUAN },
+  { "attn2.to_q",                                DET_SD35_ATTN2 },
+  { "attn2.to_qkv",                              DET_SD35_ATTN2 },
+  { "x_block.attn2.",                            DET_SD35_ATTN2 },
+  { "txt_norm.",                                 DET_TXT_NORM },
+  { "img_mod.1.weight",                          DET_IMG_MOD1 },
+  { "img_mlp.net.0.proj",                        DET_IMG_MOD1 },
+  { "qwen_image.",                               DET_QWEN_IMG },
+  { "ff.conv_inverted",                          DET_SANA },
+  { "ff.conv_depth",                             DET_SANA },
+  { "ff.conv_point",                             DET_SANA },
+  { "caption_projection.linear_1",               DET_SANA },
+  { "sana_linear.",                              DET_SANA },
+  { "patch_embed.text_proj",                     DET_COGVIDEOX },
+  { "cogvideox.",                                DET_COGVIDEOX },
+  { "adaln_modulation_self_attn.",               DET_COGVIDEOX },
+  { "cosmos_vae3d.",                             DET_COGVIDEOX },
+  { "norm1.linear.weight",                       DET_NORM1_LIN },
+  { "attn1.to_q",                                DET_ATTN1_Q },
+  { "decoder.condition_embedder",                DET_ACESTEP },
+  { "decoder.layers.0.cross_attn",               DET_ACESTEP },
+  { "acestep.",                                  DET_ACESTEP },
+  { "music_dit.",                                DET_ACESTEP },
+  { "model.model.transformer.layers.",           DET_ACESTEP },
+  { "pretransform.model.decoder.snake.",         DET_ACESTEP },
+  { "ss_flow.",                                  DET_TRELLIS },
+  { "slat_flow.",                                DET_TRELLIS },
+  { "ovoxel.",                                   DET_TRELLIS },
+  { "blocks.0.self_attn.q_rms_norm.gamma",       DET_TRELLIS },
+  { "high_noise.",                               DET_WAN_HI },
+  { "vace_blocks.",                              DET_WAN_HI },
+  { "low_noise.",                                DET_WAN_LO },
+  { "video_blocks.",                             DET_LTX_V },
+  { "audio_blocks.",                             DET_LTX_A },
+  { "av_cross_attn",                             DET_LTX_AV },
+  { "audio_patchify_proj",                       DET_LTX_AV },
+};
+
 static int extract_index_after(const char *name, const char *prefix) {
   const char *p = strstr(name, prefix);
   if (!p) return -1;
   p += strlen(prefix);
   if (*p < '0' || *p > '9') return -1;
   return atoi(p);
+}
+
+static int str_contains_any(const char *s, const char *const *pats, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    if (strstr(s, pats[i])) return 1;
+  }
+  return 0;
 }
 
 extern "C" int ec_model_probe_safetensors(const char *path, ec_model_info_t *out, char *err, size_t err_cap) {
@@ -115,142 +272,100 @@ extern "C" int ec_model_probe_safetensors(const char *path, ec_model_info_t *out
   out->file_bytes = (uint64_t)st.file_size;
   out->n_tensors = st.n_tensors;
 
-  int has_zimage = 0, has_flux_dbl = 0, has_flux_sng = 0, has_flux1_sig = 0, has_flux2_sig = 0;
-  int has_sd35_attn2 = 0, has_sd35_joint = 0, has_qwen_img = 0, has_sana = 0;
-  int has_hunyuan = 0, has_cogvideox = 0, has_acestep = 0, has_trellis = 0;
-  int has_wan_hi = 0, has_wan_lo = 0, has_wan_dense = 0, has_ltx_v = 0, has_ltx_a = 0, has_ltx_av = 0;
-  int has_txt_norm = 0, has_img_mod_1 = 0, has_norm1_lin = 0, has_attn1_q = 0;
+  static const char *const QKNORM_KEYS[] = {
+    "norm_q", "q_norm", "query_norm", "q_rms_norm", "img_attn_q_norm"
+  };
+  static const char *const QKV3_KEYS[] = {
+    "to_qkv", "qkv.weight", "attn_qkv.weight", "qkv_x.weight", "proj_qkv_vid.weight"
+  };
+  static const char *const SQ_KEYS[] = {
+    "to_q.weight", "q_proj.weight", "self_attn.q.weight", "attn.proj.weight",
+    "proj_x.weight", "proj_out_vid.weight", "to_out.0.weight", "to_out.weight"
+  };
+  static const char *const FFN_KEYS[] = {
+    "ffn.w1", "ffn.0.weight", "mlp.fc1", "mlp_x.w1", "mlp_vid.fc1", "mlp.layer1",
+    "ff.ff.0.proj", "mlp.mlp.0.weight", "mlp.gate_proj.weight", "feed_forward.w1",
+    "img_mlp.0.weight", "img_mlp.net.0.proj.weight", "ff.net.0.proj.weight",
+    "ff.conv_inverted.weight", "experts.0.w1.weight"
+  };
+  static const char *const SNG_PFX[] = { "single_blocks.", "single_stream_blocks.", "single_transformer_blocks." };
+  static const char *const LYR_PFX[] = { "double_blocks.", "double_stream_blocks.", "transformer_blocks.",
+                                         "joint_blocks.", "video_blocks.", "blocks.", "layers." };
+
+  uint32_t det = 0;
   int max_layer = -1, max_single = -1;
 
   for (uint32_t i = 0; i < st.n_tensors; i++) {
     const ec_st_entry_t *e = &st.entries[i];
     const char *n = e->name;
 
-    if (out->weight_dtype == EC_DTYPE_F32 && e->rank >= 2) out->weight_dtype = e->dtype;
-    if (e->dtype == EC_DTYPE_BF16 || e->dtype == EC_DTYPE_FP8_E4M3 || e->dtype == EC_DTYPE_F16) {
-      if (e->rank >= 2) out->weight_dtype = e->dtype;
+    if (e->rank >= 2) {
+      if (out->weight_dtype == EC_DTYPE_F32) out->weight_dtype = e->dtype;
+      if (e->dtype == EC_DTYPE_BF16 || e->dtype == EC_DTYPE_FP8_E4M3 || e->dtype == EC_DTYPE_F16)
+        out->weight_dtype = e->dtype;
     }
-
-    if (strstr(n, "norm_q") || strstr(n, "q_norm") || strstr(n, "query_norm") ||
-        strstr(n, "q_rms_norm") || strstr(n, "img_attn_q_norm")) {
+    if (str_contains_any(n, QKNORM_KEYS, sizeof(QKNORM_KEYS) / sizeof(QKNORM_KEYS[0])))
       out->has_qk_norm = 1;
+
+    for (size_t r = 0; r < sizeof(EC_DETECT_RULES) / sizeof(EC_DETECT_RULES[0]); r++) {
+      if (strstr(n, EC_DETECT_RULES[r].substr)) det |= EC_DETECT_RULES[r].bit;
     }
-
-    // Real 2026 HuggingFace Safetensors schema detectors + miniature fixture detectors
-    if (strstr(n, "cap_embedder") || strstr(n, "context_refiner.") || strstr(n, "layers.0.attention.to_qkv")) has_zimage = 1;
-    if (strstr(n, "double_blocks.")) has_flux_dbl = 1;
-    if (strstr(n, "single_blocks.") || strstr(n, "single_transformer_blocks.")) has_flux_sng = 1;
-
-    // FLUX.1 vs FLUX.2 vs HunyuanVideo vs Mochi-1 AsymmDiT disambiguators
-    if (strstr(n, "img_attn_qkv.") || strstr(n, "txt_attn_qkv.") || strstr(n, "img_attn_q_norm") ||
-        strstr(n, "hunyuan_video.") || strstr(n, "context_embedder.time_text_embed") ||
-        strstr(n, "attn.qkv_x.") || strstr(n, "attn.qkv_y.") || strstr(n, "mochi1.")) {
-      has_hunyuan = 1;
+    if (strstr(n, "img_in.weight") && e->rank == 2) {
+      if (e->shape[1] == 64)  det |= DET_FLUX1_SIG;
+      if (e->shape[1] == 128) det |= DET_FLUX2_SIG;
     }
-    if (strstr(n, "guidance_in.") || strstr(n, "vector_in.in_layer") ||
-        strstr(n, "double_blocks.0.img_mod.lin.weight") || strstr(n, "single_blocks.0.modulation.lin.weight") ||
-        (strstr(n, "img_in.weight") && e->rank == 2 && e->shape[1] == 64)) {
-      has_flux1_sig = 1;
-    }
-    if (strstr(n, "double_stream_modulation_img.") ||
-        (strstr(n, "img_in.weight") && e->rank == 2 && e->shape[1] == 128)) {
-      has_flux2_sig = 1;
-    }
+    if (strstr(n, "joint_blocks.") && strstr(n, "context_block.")) det |= DET_SD35_JOINT;
+    if (strstr(n, "adaLN_modulation.1.weight") && !(det & (DET_FLUX_DBL | DET_FLUX_SNG | DET_QWEN_IMG | DET_COGVIDEOX)))
+      det |= DET_TRELLIS;
+    if (strstr(n, "blocks.0.self_attn.q.weight") && !(det & DET_TRELLIS)) det |= DET_WAN_DENSE;
 
-    // Stable Diffusion 3.5 MMDiT-X
-    if (strstr(n, "attn2.to_q") || strstr(n, "attn2.to_qkv") || strstr(n, "x_block.attn2.")) has_sd35_attn2 = 1;
-    if (strstr(n, "joint_blocks.") && strstr(n, "context_block.")) has_sd35_joint = 1;
-
-    // Qwen-Image MMDiT + MSRoPE
-    if (strstr(n, "txt_norm.")) has_txt_norm = 1;
-    if (strstr(n, "img_mod.1.weight") || strstr(n, "img_mlp.net.0.proj")) has_img_mod_1 = 1;
-    if (strstr(n, "qwen_image.")) has_qwen_img = 1;
-
-    // Sana Linear-Attention DiT + Mix-FFN + 32x DC-AE
-    if (strstr(n, "ff.conv_inverted") || strstr(n, "ff.conv_depth") || strstr(n, "ff.conv_point") ||
-        strstr(n, "caption_projection.linear_1") || strstr(n, "sana_linear.")) {
-      has_sana = 1;
-    }
-
-    // CogVideoX 3D Expert-AdaLN Video DiT
-    if (strstr(n, "patch_embed.text_proj") || strstr(n, "cogvideox.")) has_cogvideox = 1;
-    if (strstr(n, "norm1.linear.weight")) has_norm1_lin = 1;
-    if (strstr(n, "attn1.to_q") || strstr(n, "attn1.to_qkv")) has_attn1_q = 1;
-
-    // ACE-Step 1.5 / Stable Audio Open, TRELLIS.2, Wan 2.2 / VACE, LTX-2.3/2.5
-    if (strstr(n, "decoder.condition_embedder") || strstr(n, "decoder.layers.0.cross_attn") ||
-        strstr(n, "acestep.") || strstr(n, "music_dit.") ||
-        strstr(n, "model.model.transformer.layers.") || strstr(n, "pretransform.model.decoder.snake."))
-                                                                             has_acestep = 1;
-    if (strstr(n, "ss_flow.") || strstr(n, "slat_flow.") || strstr(n, "ovoxel.") ||
-        strstr(n, "blocks.0.self_attn.q_rms_norm.gamma"))                    has_trellis = 1;
-    if (strstr(n, "adaLN_modulation.1.weight") && !has_flux_dbl && !has_flux_sng && !has_qwen_img) has_trellis = 1;
-    if (strstr(n, "high_noise.") || strstr(n, "vace_blocks."))               has_wan_hi = 1;
-    if (strstr(n, "low_noise."))                                             has_wan_lo = 1;
-    if (strstr(n, "blocks.0.self_attn.q.weight") && !has_trellis)            has_wan_dense = 1;
-    if (strstr(n, "video_blocks."))                                          has_ltx_v = 1;
-    if (strstr(n, "audio_blocks."))                                          has_ltx_a = 1;
-    if (strstr(n, "av_cross_attn") || strstr(n, "audio_patchify_proj"))      has_ltx_av = 1;
-
-    // Track primary and single-stream layer counts cleanly
-    int sidx = extract_index_after(n, "single_blocks.");
-    if (sidx < 0) sidx = extract_index_after(n, "single_transformer_blocks.");
+    int sidx = -1;
+    for (size_t p = 0; p < sizeof(SNG_PFX) / sizeof(SNG_PFX[0]) && sidx < 0; p++)
+      sidx = extract_index_after(n, SNG_PFX[p]);
     if (sidx > max_single) max_single = sidx;
 
-    int lidx = extract_index_after(n, "double_blocks.");
-    if (lidx < 0) lidx = extract_index_after(n, "transformer_blocks.");
-    if (lidx < 0) lidx = extract_index_after(n, "joint_blocks.");
-    if (lidx < 0) lidx = extract_index_after(n, "video_blocks.");
-    if (lidx < 0) lidx = extract_index_after(n, "blocks.");
-    if (lidx < 0) lidx = extract_index_after(n, "layers.");
+    int lidx = -1;
+    for (size_t p = 0; p < sizeof(LYR_PFX) / sizeof(LYR_PFX[0]) && lidx < 0; p++)
+      lidx = extract_index_after(n, LYR_PFX[p]);
     if (lidx > max_layer && sidx < 0) max_layer = lidx;
 
-    // Infer hidden dim, FFN dim, and LTX audio dim from real HF projection shapes
     if (e->rank == 2) {
-      if ((strstr(n, "to_qkv") || strstr(n, "qkv.weight") || strstr(n, "attn_qkv.weight") ||
-           strstr(n, "qkv_x.weight")) &&
-          e->shape[0] == 3 * e->shape[1]) {
-        if (strstr(n, "audio_blocks.")) out->audio_dim = (int32_t)e->shape[1];
+      int is_aud = strstr(n, "audio_blocks.") != NULL;
+      if (str_contains_any(n, QKV3_KEYS, sizeof(QKV3_KEYS) / sizeof(QKV3_KEYS[0])) && e->shape[0] == 3 * e->shape[1]) {
+        if (is_aud) out->audio_dim = (int32_t)e->shape[1];
         else if (out->dim == 0) out->dim = (int32_t)e->shape[1];
-      } else if ((strstr(n, "to_q.weight") || strstr(n, "q_proj.weight") || strstr(n, "self_attn.q.weight") ||
-                  strstr(n, "attn.proj.weight") || strstr(n, "proj_x.weight") ||
-                  strstr(n, "to_out.0.weight") || strstr(n, "to_out.weight")) &&
-                 e->shape[0] == e->shape[1]) {
-        if (strstr(n, "audio_blocks.")) out->audio_dim = (int32_t)e->shape[1];
+      } else if (str_contains_any(n, SQ_KEYS, sizeof(SQ_KEYS) / sizeof(SQ_KEYS[0])) && e->shape[0] == e->shape[1]) {
+        if (is_aud) out->audio_dim = (int32_t)e->shape[1];
         else if (out->dim == 0) out->dim = (int32_t)e->shape[1];
       }
-      if (strstr(n, "ffn.w1") || strstr(n, "ffn.0.weight") || strstr(n, "mlp.fc1") ||
-          strstr(n, "mlp_x.w1") || strstr(n, "ff.ff.0.proj") ||
-          strstr(n, "mlp.mlp.0.weight") || strstr(n, "mlp.gate_proj.weight") ||
-          strstr(n, "feed_forward.w1") || strstr(n, "img_mlp.0.weight") ||
-          strstr(n, "img_mlp.net.0.proj.weight") || strstr(n, "ff.net.0.proj.weight") ||
-          strstr(n, "ff.conv_inverted.weight")) {
-        if (!strstr(n, "audio_blocks.") && out->ffn_dim == 0) out->ffn_dim = (int32_t)e->shape[0];
-      } else if (strstr(n, "img_mlp.2.weight") && out->ffn_dim == 0) {
-        out->ffn_dim = (int32_t)e->shape[1];
+      if (!is_aud && out->ffn_dim == 0) {
+        if (str_contains_any(n, FFN_KEYS, sizeof(FFN_KEYS) / sizeof(FFN_KEYS[0])))
+          out->ffn_dim = (int32_t)e->shape[0];
+        else if (strstr(n, "img_mlp.2.weight"))
+          out->ffn_dim = (int32_t)e->shape[1];
       }
     }
   }
 
-  if (has_txt_norm && has_img_mod_1) has_qwen_img = 1;
-  if (has_norm1_lin && has_attn1_q && !has_sana && !has_sd35_attn2) has_cogvideox = 1;
+  if ((det & DET_TXT_NORM) && (det & DET_IMG_MOD1)) det |= DET_QWEN_IMG;
+  if ((det & DET_NORM1_LIN) && (det & DET_ATTN1_Q) && !(det & (DET_SANA | DET_SD35_ATTN2))) det |= DET_COGVIDEOX;
 
-  if (has_ltx_v && has_ltx_a)               out->arch = EC_ARCH_LTX25_AV;
-  else if (has_hunyuan)                     out->arch = EC_ARCH_HUNYUAN_VIDEO;
-  else if (has_sana)                        out->arch = EC_ARCH_SANA_LINEAR;
-  else if (has_sd35_attn2 || has_sd35_joint) out->arch = EC_ARCH_SD35_MMDITX;
-  else if (has_qwen_img)                    out->arch = EC_ARCH_QWEN_IMAGE;
-  else if (has_cogvideox)                   out->arch = EC_ARCH_COGVIDEOX;
-  else if ((has_flux_dbl || has_flux_sng) && has_flux1_sig && !has_flux2_sig)
-                                            out->arch = EC_ARCH_FLUX1_MMDIT;
-  else if (has_flux_dbl || has_flux_sng)    out->arch = EC_ARCH_FLUX2_MMDIT;
-  else if (has_wan_hi && has_wan_lo)        { out->arch = EC_ARCH_WAN22_MOE; out->has_moe_split = 1; }
-  else if (has_wan_dense)                   out->arch = EC_ARCH_WAN22_MOE;
-  else if (has_trellis)                     out->arch = EC_ARCH_TRELLIS2_3D;
-  else if (has_acestep)                     out->arch = EC_ARCH_ACESTEP_15;
-  else if (has_zimage)                      out->arch = EC_ARCH_ZIMAGE_S3DIT;
-  else if (has_ltx_av)                      out->arch = EC_ARCH_LTX25_AV;
-  else                                      out->arch = EC_ARCH_UNKNOWN;
+  if ((det & DET_LTX_V) && (det & DET_LTX_A))                out->arch = EC_ARCH_LTX25_AV;
+  else if (det & DET_HUNYUAN)                                out->arch = EC_ARCH_HUNYUAN_VIDEO;
+  else if (det & DET_SANA)                                   out->arch = EC_ARCH_SANA_LINEAR;
+  else if (det & (DET_SD35_ATTN2 | DET_SD35_JOINT))          out->arch = EC_ARCH_SD35_MMDITX;
+  else if (det & DET_QWEN_IMG)                               out->arch = EC_ARCH_QWEN_IMAGE;
+  else if (det & DET_COGVIDEOX)                              out->arch = EC_ARCH_COGVIDEOX;
+  else if ((det & (DET_FLUX_DBL | DET_FLUX_SNG)) && (det & DET_FLUX1_SIG) && !(det & DET_FLUX2_SIG))
+                                                             out->arch = EC_ARCH_FLUX1_MMDIT;
+  else if (det & (DET_FLUX_DBL | DET_FLUX_SNG))              out->arch = EC_ARCH_FLUX2_MMDIT;
+  else if ((det & DET_WAN_HI) && (det & DET_WAN_LO))         { out->arch = EC_ARCH_WAN22_MOE; out->has_moe_split = 1; }
+  else if (det & DET_WAN_DENSE)                              out->arch = EC_ARCH_WAN22_MOE;
+  else if (det & DET_TRELLIS)                                out->arch = EC_ARCH_TRELLIS2_3D;
+  else if (det & DET_ACESTEP)                                out->arch = EC_ARCH_ACESTEP_15;
+  else if (det & DET_ZIMAGE)                                 out->arch = EC_ARCH_ZIMAGE_S3DIT;
+  else if (det & DET_LTX_AV)                                 out->arch = EC_ARCH_LTX25_AV;
+  else                                                       out->arch = EC_ARCH_UNKNOWN;
 
   const ec_arch_meta_t *meta = ec_arch_get_meta(out->arch);
   out->modality = meta->modality;
@@ -309,31 +424,30 @@ static int upload_tensor_slice_f16(
     free(h);
   }
   if (ne < max_elems && ne > 0 && (max_elems % ne) == 0) {
-    for (size_t off = ne; off < max_elems; off += ne) {
+    for (size_t off = ne; off < max_elems; off += ne)
       cudaMemcpyAsync(dst_d + off, dst_d, ne * 2, cudaMemcpyDeviceToDevice, s);
-    }
   }
   return 0;
 }
 
 static __half *upload_first_match_f16(
-    const ec_safetensors_t *st, const char *const *names, int n_names, size_t want_elems, cudaStream_t s) {
+    const ec_safetensors_t *st, const char *const *names, size_t n_names, size_t want_elems, cudaStream_t s) {
   __half *dst = NULL;
   if (cudaMalloc(&dst, want_elems * sizeof(__half)) != cudaSuccess) return NULL;
   cudaMemsetAsync(dst, 0, want_elems * sizeof(__half), s);
-  for (int i = 0; i < n_names; i++) {
+  for (size_t i = 0; i < n_names; i++) {
     if (names[i] && upload_tensor_slice_f16(st, names[i], dst, want_elems, s) == 0) return dst;
   }
   return dst;
 }
 
 static __half *upload_qkv_f16(
-    const ec_safetensors_t *st, const char *const *fused_names, int nf,
+    const ec_safetensors_t *st, const char *const *fused_names, size_t nf,
     const char *kq, const char *kk, const char *kv, size_t E, cudaStream_t s) {
   __half *dst = NULL;
   if (cudaMalloc(&dst, 3 * E * E * sizeof(__half)) != cudaSuccess) return NULL;
   cudaMemsetAsync(dst, 0, 3 * E * E * sizeof(__half), s);
-  for (int i = 0; i < nf; i++) {
+  for (size_t i = 0; i < nf; i++) {
     if (fused_names[i] && upload_tensor_slice_f16(st, fused_names[i], dst, 3 * E * E, s) == 0) return dst;
   }
   if (kq) upload_tensor_slice_f16(st, kq, dst,             E * E, s);
@@ -348,8 +462,8 @@ static __half *upload_matrix_as_f16(const ec_safetensors_t *st, const char *name
 }
 
 static float *upload_first_match_f32(
-    const ec_safetensors_t *st, const char *const *names, int n_names, size_t want_elems, cudaStream_t s) {
-  for (int i = 0; i < n_names; i++) {
+    const ec_safetensors_t *st, const char *const *names, size_t n_names, size_t want_elems, cudaStream_t s) {
+  for (size_t i = 0; i < n_names; i++) {
     if (!names[i]) continue;
     float *tmp = NULL;
     size_t got = 0;
@@ -370,18 +484,18 @@ static float *upload_first_match_f32(
 
 struct ec_loaded_model {
   ec_model_info_t  info;
-  char             variant_tag[48]; // Wave 3 shared-spine variant (mochi1_asymmdit, stable_audio_open, flux1_schnell, wan2.2_vace)
+  char             variant_tag[48]; // Shared-spine variant tag (EC_VARIANT_TABLE)
   cudaStream_t     stream;
   ec_dit_cfg_t     cfg;
-  ec_dit_block_w_t blk_primary;   // primary DiT/double-stream block (or Wan 2.2 high-noise expert)
-  ec_dit_block_w_t blk_secondary; // secondary block: Wan low-noise / LTX audio / FLUX & Hunyuan single / SD3.5 attn2 / CogVideoX text expert
+  ec_dit_block_w_t blk_primary;
+  ec_dit_block_w_t blk_secondary;
   int              has_secondary;
-  __half          *w_av_q;        // LTX-2.5 bidirectional A<->V cross-attn projections
+  __half          *w_av_q;
   __half          *w_av_k;
   __half          *w_av_v;
   __half          *w_av_o;
-  __half          *w_vace_proj;   // Wan 2.2 VACE control conditioning projection [E, E]
-  float           *snake_alpha_d; // Stable Audio Open vocoder Snake alpha [16]
+  __half          *w_vace_proj;
+  float           *snake_alpha_d;
   ec_dit_ws_t      ws;
   ec_dit_ws_t      ws_audio;
   float           *x_d;
@@ -475,13 +589,9 @@ static void configure_arch_dit_cfg(ec_dit_cfg_t *cfg, const ec_model_info_t *mi)
   cfg->modality = mi->modality;
   cfg->attn_mode = meta->uses_linear_attn ? EC_DIT_ATTN_LINEAR_RELU : EC_DIT_ATTN_STANDARD;
   cfg->ffn_mode  = meta->uses_mix_ffn     ? EC_DIT_FFN_MIX_DW3X3    : EC_DIT_FFN_GELU;
-  if (cfg->ffn_mode == EC_DIT_FFN_MIX_DW3X3) {
-    cfg->grid_h = 8;
-    cfg->grid_w = 16; // 8 * 16 = 128 tokens for probe grid
-  }
+  if (cfg->ffn_mode == EC_DIT_FFN_MIX_DW3X3) { cfg->grid_h = 8; cfg->grid_w = 16; }
   if (meta->ndims_rope == 1) {
-    cfg->ndims = 1;
-    cfg->axis_dims[0] = mi->head_dim;
+    cfg->ndims = 1; cfg->axis_dims[0] = mi->head_dim;
   } else if (meta->ndims_rope == 2) {
     cfg->ndims = 2;
     cfg->axis_dims[0] = (mi->head_dim / 2) & ~1;
@@ -490,9 +600,7 @@ static void configure_arch_dit_cfg(ec_dit_cfg_t *cfg, const ec_model_info_t *mi)
     cfg->ndims = 3;
     int a0 = (mi->head_dim / 4) & ~1;
     int a1 = ((mi->head_dim - a0) / 2) & ~1;
-    cfg->axis_dims[0] = a0;
-    cfg->axis_dims[1] = a1;
-    cfg->axis_dims[2] = mi->head_dim - a0 - a1;
+    cfg->axis_dims[0] = a0; cfg->axis_dims[1] = a1; cfg->axis_dims[2] = mi->head_dim - a0 - a1;
   }
 }
 
@@ -516,206 +624,184 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
   const int E = mi->dim, F = mi->ffn_dim, D = mi->head_dim;
   configure_arch_dit_cfg(&m->cfg, mi);
 
-  // Unified HuggingFace Safetensors tensor key resolution across all 13+ architectures & Wave 3 variants
-  const char *qkv_cands[12] = {
+  // Unified candidate key lists across all 20 HF architectures & variants
+  static const char *const QKV_CANDS[] = {
     "layers.0.attention.qkv.weight", "layers.0.attention.to_qkv.weight",
     "double_blocks.0.img_attn.qkv.weight", "double_blocks.0.img_attn_qkv.weight",
+    "double_stream_blocks.0.block.attn1.to_qkv.weight",
     "blocks.0.self_attn.to_qkv.weight", "slat_flow.blocks.0.self_attn.to_qkv.weight",
-    "high_noise.blocks.0.self_attn.to_qkv.weight", "transformer_blocks.0.attn.to_qkv.weight",
-    "transformer_blocks.0.attn1.to_qkv.weight", "joint_blocks.0.x_block.attn.qkv.weight",
-    "blocks.0.attn.qkv_x.weight", "model.model.transformer.layers.0.self_attn.to_qkv.weight"
+    "high_noise.blocks.0.self_attn.to_qkv.weight", "video_blocks.0.self_attn.to_qkv.weight",
+    "transformer_blocks.0.attn.to_qkv.weight", "transformer_blocks.0.attn1.to_qkv.weight",
+    "joint_blocks.0.x_block.attn.qkv.weight", "blocks.0.attn.qkv_x.weight",
+    "blocks.0.attn.proj_qkv_vid.weight", "net.blocks.0.self_attn.to_qkv.weight",
+    "acestep.transformer_blocks.0.attn.to_qkv.weight",
+    "model.model.transformer.layers.0.self_attn.to_qkv.weight"
   };
-  const char *proj_cands[13] = {
+  static const char *const PROJ_CANDS[] = {
     "layers.0.attention.out.weight", "layers.0.attention.to_out.weight",
     "double_blocks.0.img_attn.proj.weight", "double_blocks.0.img_attn_proj.weight",
-    "decoder.layers.0.self_attn.o_proj.weight", "blocks.0.self_attn.to_out.weight",
-    "blocks.0.self_attn.o.weight", "slat_flow.blocks.0.self_attn.to_out.weight",
-    "transformer_blocks.0.attn.to_out.0.weight", "transformer_blocks.0.attn1.to_out.0.weight",
-    "joint_blocks.0.x_block.attn.proj.weight", "blocks.0.attn.proj_x.weight",
-    "model.model.transformer.layers.0.self_attn.to_out.weight"
+    "double_stream_blocks.0.block.attn1.to_out.weight",
+    "decoder.layers.0.self_attn.o_proj.weight", "acestep.transformer_blocks.0.attn.to_out.weight",
+    "high_noise.blocks.0.self_attn.to_out.weight", "video_blocks.0.self_attn.to_out.weight",
+    "blocks.0.self_attn.to_out.weight", "blocks.0.self_attn.o.weight",
+    "slat_flow.blocks.0.self_attn.to_out.weight", "transformer_blocks.0.attn.to_out.0.weight",
+    "transformer_blocks.0.attn1.to_out.0.weight", "joint_blocks.0.x_block.attn.proj.weight",
+    "blocks.0.attn.proj_x.weight", "blocks.0.attn.proj_out_vid.weight",
+    "net.blocks.0.self_attn.to_out.weight", "model.model.transformer.layers.0.self_attn.to_out.weight"
   };
-  const char *fc1_cands[13] = {
+  static const char *const FC1_CANDS[] = {
     "layers.0.feed_forward.w1.weight", "double_blocks.0.img_mlp.0.weight",
-    "double_blocks.0.img_mlp.fc1.weight", "decoder.layers.0.mlp.gate_proj.weight",
-    "blocks.0.mlp.mlp.0.weight", "blocks.0.ffn.0.weight",
+    "double_blocks.0.img_mlp.fc1.weight", "double_stream_blocks.0.block.ff_i.experts.0.w1.weight",
+    "decoder.layers.0.mlp.gate_proj.weight", "acestep.transformer_blocks.0.ffn.w1.weight",
+    "blocks.0.mlp.mlp.0.weight", "blocks.0.ffn.0.weight", "video_blocks.0.mlp.fc1.weight",
     "slat_flow.blocks.0.mlp.fc1.weight", "high_noise.blocks.0.ffn.w1.weight",
     "transformer_blocks.0.img_mlp.net.0.proj.weight", "transformer_blocks.0.ff.net.0.proj.weight",
     "transformer_blocks.0.ff.conv_inverted.weight", "blocks.0.mlp_x.w1.weight",
+    "blocks.0.mlp_vid.fc1.weight", "net.blocks.0.mlp.layer1.weight",
     "model.model.transformer.layers.0.ff.ff.0.proj.weight"
   };
-  const char *fc2_cands[13] = {
+  static const char *const FC2_CANDS[] = {
     "layers.0.feed_forward.w2.weight", "double_blocks.0.img_mlp.2.weight",
-    "double_blocks.0.img_mlp.fc2.weight", "decoder.layers.0.mlp.down_proj.weight",
-    "blocks.0.mlp.mlp.2.weight", "blocks.0.ffn.2.weight",
+    "double_blocks.0.img_mlp.fc2.weight", "double_stream_blocks.0.block.ff_i.experts.0.w2.weight",
+    "decoder.layers.0.mlp.down_proj.weight", "acestep.transformer_blocks.0.ffn.w2.weight",
+    "blocks.0.mlp.mlp.2.weight", "blocks.0.ffn.2.weight", "video_blocks.0.mlp.fc2.weight",
     "slat_flow.blocks.0.mlp.fc2.weight", "high_noise.blocks.0.ffn.w2.weight",
     "transformer_blocks.0.img_mlp.net.2.weight", "transformer_blocks.0.ff.net.2.weight",
     "transformer_blocks.0.ff.conv_point.weight", "blocks.0.mlp_x.w2.weight",
+    "blocks.0.mlp_vid.fc2.weight", "net.blocks.0.mlp.layer2.weight",
     "model.model.transformer.layers.0.ff.ff.2.weight"
   };
-  const char *qn_cands[7] = {
+  static const char *const QN_CANDS[] = {
     "double_blocks.0.img_attn.norm.query_norm.scale", "double_blocks.0.img_attn_q_norm.weight",
-    "transformer_blocks.0.attn.norm_q.weight", "transformer_blocks.0.attn1.norm_q.weight",
-    "joint_blocks.0.x_block.attn.ln_q.weight", "layers.0.attention.q_norm.weight",
-    "blocks.0.attn.q_norm_x.weight"
+    "double_stream_blocks.0.block.attn1.q_rms_norm.weight", "transformer_blocks.0.attn.norm_q.weight",
+    "transformer_blocks.0.attn1.norm_q.weight", "joint_blocks.0.x_block.attn.ln_q.weight",
+    "layers.0.attention.q_norm.weight", "blocks.0.attn.q_norm_x.weight",
+    "blocks.0.attn.norm_q_vid.weight", "net.blocks.0.self_attn.q_norm.weight"
   };
-  const char *kn_cands[7] = {
+  static const char *const KN_CANDS[] = {
     "double_blocks.0.img_attn.norm.key_norm.scale", "double_blocks.0.img_attn_k_norm.weight",
-    "transformer_blocks.0.attn.norm_k.weight", "transformer_blocks.0.attn1.norm_k.weight",
-    "joint_blocks.0.x_block.attn.ln_k.weight", "layers.0.attention.k_norm.weight",
-    "blocks.0.attn.k_norm_x.weight"
+    "double_stream_blocks.0.block.attn1.k_rms_norm.weight", "transformer_blocks.0.attn.norm_k.weight",
+    "transformer_blocks.0.attn1.norm_k.weight", "joint_blocks.0.x_block.attn.ln_k.weight",
+    "layers.0.attention.k_norm.weight", "blocks.0.attn.k_norm_x.weight",
+    "blocks.0.attn.norm_k_vid.weight", "net.blocks.0.self_attn.k_norm.weight"
+  };
+  static const char *const SEC_QKV_CANDS[] = {
+    "single_blocks.0.linear1.weight", "single_stream_blocks.0.block.attn1.to_qkv.weight",
+    "double_blocks.0.txt_attn.qkv.weight", "double_blocks.0.txt_attn_qkv.weight",
+    "blocks.0.attn.qkv_y.weight", "blocks.0.attn.proj_qkv_txt.weight",
+    "low_noise.blocks.0.self_attn.to_qkv.weight", "audio_blocks.0.self_attn.to_qkv.weight",
+    "transformer_blocks.0.attn2.to_qkv.weight", "joint_blocks.0.x_block.attn2.qkv.weight"
+  };
+  static const char *const SEC_PROJ_CANDS[] = {
+    "single_blocks.0.linear2.weight", "single_stream_blocks.0.block.attn1.to_out.weight",
+    "double_blocks.0.txt_attn.proj.weight", "double_blocks.0.txt_attn_proj.weight",
+    "blocks.0.attn.proj_x.weight", "blocks.0.attn.proj_out_vid.weight",
+    "low_noise.blocks.0.self_attn.to_out.weight", "audio_blocks.0.self_attn.to_out.weight",
+    "transformer_blocks.0.attn2.to_out.0.weight", "joint_blocks.0.x_block.attn2.proj.weight"
+  };
+  static const char *const SEC_FC1_CANDS[] = {
+    "double_blocks.0.txt_mlp.0.weight", "double_blocks.0.txt_mlp.fc1.weight",
+    "blocks.0.mlp_y.w1.weight", "low_noise.blocks.0.ffn.w1.weight", "audio_blocks.0.mlp.fc1.weight"
+  };
+  static const char *const SEC_FC2_CANDS[] = {
+    "double_blocks.0.txt_mlp.2.weight", "double_blocks.0.txt_mlp.fc2.weight",
+    "blocks.0.mlp_y.w2.weight", "low_noise.blocks.0.ffn.w2.weight", "audio_blocks.0.mlp.fc2.weight"
   };
 
-  // Detect Wave 3 shared-spine specialized variants cleanly from real safetensors keys
-  if (ec_st_find(&st, "blocks.0.attn.qkv_x.weight") && ec_st_find(&st, "blocks.0.attn.qkv_y.weight")) {
-    snprintf(m->variant_tag, sizeof m->variant_tag, "mochi1_asymmdit");
-  } else if (ec_st_find(&st, "model.model.transformer.layers.0.self_attn.to_qkv.weight") ||
-             ec_st_find(&st, "pretransform.model.decoder.snake.alpha")) {
-    snprintf(m->variant_tag, sizeof m->variant_tag, "stable_audio_open");
-  } else if (mi->arch == EC_ARCH_FLUX1_MMDIT && !ec_st_find(&st, "guidance_in.in_layer.weight")) {
-    snprintf(m->variant_tag, sizeof m->variant_tag, "flux1_schnell_4step");
-  } else if (ec_st_find(&st, "vace_blocks.0.before_proj.weight")) {
-    snprintf(m->variant_tag, sizeof m->variant_tag, "wan2.2_vace_control");
+  const ec_variant_spec_t *vspec = detect_variant(&st, mi->arch);
+  if (vspec) snprintf(m->variant_tag, sizeof m->variant_tag, "%s", vspec->tag);
+
+  // Split-QKV fallback keys by arch family
+  const char *kq = NULL, *kk = NULL, *kv = NULL;
+  if (mi->arch == EC_ARCH_ACESTEP_15) {
+    kq = "decoder.layers.0.self_attn.q_proj.weight";
+    kk = "decoder.layers.0.self_attn.k_proj.weight";
+    kv = "decoder.layers.0.self_attn.v_proj.weight";
+  } else if (mi->arch == EC_ARCH_WAN22_MOE) {
+    kq = "blocks.0.self_attn.q.weight";
+    kk = "blocks.0.self_attn.k.weight";
+    kv = "blocks.0.self_attn.v.weight";
+  } else if (mi->arch == EC_ARCH_SD35_MMDITX || mi->arch == EC_ARCH_QWEN_IMAGE) {
+    kq = "transformer_blocks.0.attn.to_q.weight";
+    kk = "transformer_blocks.0.attn.to_k.weight";
+    kv = "transformer_blocks.0.attn.to_v.weight";
+  } else if (mi->arch == EC_ARCH_SANA_LINEAR || mi->arch == EC_ARCH_COGVIDEOX) {
+    kq = "transformer_blocks.0.attn1.to_q.weight";
+    kk = "transformer_blocks.0.attn1.to_k.weight";
+    kv = "transformer_blocks.0.attn1.to_v.weight";
   }
 
-  if (mi->arch == EC_ARCH_ACESTEP_15) {
-    const char *aq[2] = { "acestep.transformer_blocks.0.attn.to_qkv.weight",
-                          "model.model.transformer.layers.0.self_attn.to_qkv.weight" };
-    const char *ap[3] = { "decoder.layers.0.self_attn.o_proj.weight",
-                          "acestep.transformer_blocks.0.attn.to_out.weight",
-                          "model.model.transformer.layers.0.self_attn.to_out.weight" };
-    const char *a1[3] = { "decoder.layers.0.mlp.gate_proj.weight",
-                          "acestep.transformer_blocks.0.ffn.w1.weight",
-                          "model.model.transformer.layers.0.ff.ff.0.proj.weight" };
-    const char *a2[3] = { "decoder.layers.0.mlp.down_proj.weight",
-                          "acestep.transformer_blocks.0.ffn.w2.weight",
-                          "model.model.transformer.layers.0.ff.ff.2.weight" };
-    m->blk_primary.w_qkv  = upload_qkv_f16(&st, aq, 2,
-        "decoder.layers.0.self_attn.q_proj.weight",
-        "decoder.layers.0.self_attn.k_proj.weight",
-        "decoder.layers.0.self_attn.v_proj.weight", (size_t)E, m->stream);
-    m->blk_primary.w_proj = upload_first_match_f16(&st, ap, 3, (size_t)E * E, m->stream);
-    m->blk_primary.w_fc1  = upload_first_match_f16(&st, a1, 3, (size_t)F * E, m->stream);
-    m->blk_primary.w_fc2  = upload_first_match_f16(&st, a2, 3, (size_t)E * F, m->stream);
-    if (!strcmp(m->variant_tag, "stable_audio_open")) {
-      const char *sn_cands[1] = { "pretransform.model.decoder.snake.alpha" };
-      m->snake_alpha_d = upload_first_match_f32(&st, sn_cands, 1, 16, m->stream);
-    }
-  } else if (mi->arch == EC_ARCH_WAN22_MOE) {
-    const char *wq[2] = { "high_noise.blocks.0.self_attn.to_qkv.weight", NULL };
-    const char *wp[2] = { "high_noise.blocks.0.self_attn.to_out.weight", "blocks.0.self_attn.o.weight" };
-    const char *w1[2] = { "high_noise.blocks.0.ffn.w1.weight", "blocks.0.ffn.0.weight" };
-    const char *w2[2] = { "high_noise.blocks.0.ffn.w2.weight", "blocks.0.ffn.2.weight" };
-    m->blk_primary.w_qkv  = upload_qkv_f16(&st, wq, 1,
-        "blocks.0.self_attn.q.weight", "blocks.0.self_attn.k.weight", "blocks.0.self_attn.v.weight",
-        (size_t)E, m->stream);
-    m->blk_primary.w_proj = upload_first_match_f16(&st, wp, 2, (size_t)E * E, m->stream);
-    m->blk_primary.w_fc1  = upload_first_match_f16(&st, w1, 2, (size_t)F * E, m->stream);
-    m->blk_primary.w_fc2  = upload_first_match_f16(&st, w2, 2, (size_t)E * F, m->stream);
-    if (!strcmp(m->variant_tag, "wan2.2_vace_control")) {
-      m->w_vace_proj = upload_matrix_as_f16(&st, "vace_blocks.0.before_proj.weight", (size_t)E * E, m->stream);
-    }
-  } else if (mi->arch == EC_ARCH_LTX25_AV) {
-    m->blk_primary.w_qkv  = upload_matrix_as_f16(&st, "video_blocks.0.self_attn.to_qkv.weight", (size_t)3 * E * E, m->stream);
-    m->blk_primary.w_proj = upload_matrix_as_f16(&st, "video_blocks.0.self_attn.to_out.weight", (size_t)E * E,     m->stream);
-    m->blk_primary.w_fc1  = upload_matrix_as_f16(&st, "video_blocks.0.mlp.fc1.weight",          (size_t)F * E,     m->stream);
-    m->blk_primary.w_fc2  = upload_matrix_as_f16(&st, "video_blocks.0.mlp.fc2.weight",          (size_t)E * F,     m->stream);
-  } else if (mi->arch == EC_ARCH_SD35_MMDITX || mi->arch == EC_ARCH_QWEN_IMAGE) {
-    m->blk_primary.w_qkv  = upload_qkv_f16(&st, qkv_cands, 12,
-        "transformer_blocks.0.attn.to_q.weight",
-        "transformer_blocks.0.attn.to_k.weight",
-        "transformer_blocks.0.attn.to_v.weight", (size_t)E, m->stream);
-    m->blk_primary.w_proj = upload_first_match_f16(&st, proj_cands, 13, (size_t)E * E, m->stream);
-    m->blk_primary.w_fc1  = upload_first_match_f16(&st, fc1_cands, 13, (size_t)F * E, m->stream);
-    m->blk_primary.w_fc2  = upload_first_match_f16(&st, fc2_cands, 13, (size_t)E * F, m->stream);
-  } else if (mi->arch == EC_ARCH_SANA_LINEAR || mi->arch == EC_ARCH_COGVIDEOX) {
-    m->blk_primary.w_qkv  = upload_qkv_f16(&st, qkv_cands, 12,
-        "transformer_blocks.0.attn1.to_q.weight",
-        "transformer_blocks.0.attn1.to_k.weight",
-        "transformer_blocks.0.attn1.to_v.weight", (size_t)E, m->stream);
-    m->blk_primary.w_proj = upload_first_match_f16(&st, proj_cands, 13, (size_t)E * E, m->stream);
-    m->blk_primary.w_fc1  = upload_first_match_f16(&st, fc1_cands, 13, (size_t)F * E, m->stream);
-    m->blk_primary.w_fc2  = upload_first_match_f16(&st, fc2_cands, 13, (size_t)E * F, m->stream);
-    if (mi->arch == EC_ARCH_SANA_LINEAR) {
-      const char *dw_cands[2] = { "transformer_blocks.0.ff.conv_depth.weight", NULL };
-      m->blk_primary.dw_conv3x3 = upload_first_match_f32(&st, dw_cands, 1, (size_t)F * 9u, m->stream);
-    }
-  } else {
-    m->blk_primary.w_qkv  = upload_qkv_f16(&st, qkv_cands, 12, NULL, NULL, NULL, (size_t)E, m->stream);
-    m->blk_primary.w_proj = upload_first_match_f16(&st, proj_cands, 13, (size_t)E * E, m->stream);
-    m->blk_primary.w_fc1  = upload_first_match_f16(&st, fc1_cands, 13, (size_t)F * E, m->stream);
-    m->blk_primary.w_fc2  = upload_first_match_f16(&st, fc2_cands, 13, (size_t)E * F, m->stream);
+  m->blk_primary.w_qkv  = upload_qkv_f16(&st, QKV_CANDS, sizeof(QKV_CANDS)/sizeof(QKV_CANDS[0]), kq, kk, kv, (size_t)E, m->stream);
+  m->blk_primary.w_proj = upload_first_match_f16(&st, PROJ_CANDS, sizeof(PROJ_CANDS)/sizeof(PROJ_CANDS[0]), (size_t)E * E, m->stream);
+  m->blk_primary.w_fc1  = upload_first_match_f16(&st, FC1_CANDS,  sizeof(FC1_CANDS)/sizeof(FC1_CANDS[0]),   (size_t)F * E, m->stream);
+  m->blk_primary.w_fc2  = upload_first_match_f16(&st, FC2_CANDS,  sizeof(FC2_CANDS)/sizeof(FC2_CANDS[0]),   (size_t)E * F, m->stream);
+  m->blk_primary.qk_norm_q = upload_first_match_f32(&st, QN_CANDS, sizeof(QN_CANDS)/sizeof(QN_CANDS[0]), (size_t)D, m->stream);
+  m->blk_primary.qk_norm_k = upload_first_match_f32(&st, KN_CANDS, sizeof(KN_CANDS)/sizeof(KN_CANDS[0]), (size_t)D, m->stream);
+  if (mi->arch == EC_ARCH_SANA_LINEAR) {
+    const char *dw_cands[1] = { "transformer_blocks.0.ff.conv_depth.weight" };
+    m->blk_primary.dw_conv3x3 = upload_first_match_f32(&st, dw_cands, 1, (size_t)F * 9u, m->stream);
   }
-  m->blk_primary.qk_norm_q = upload_first_match_f32(&st, qn_cands, 7, (size_t)D, m->stream);
-  m->blk_primary.qk_norm_k = upload_first_match_f32(&st, kn_cands, 7, (size_t)D, m->stream);
   init_mod_vecs(&m->blk_primary, E, 0.25f);
 
-  // Secondary expert / dual-stream / single-stream / attn2 weights
-  if (mi->arch == EC_ARCH_WAN22_MOE && mi->has_moe_split) {
-    m->has_secondary = 1;
-    m->blk_secondary.w_qkv  = upload_matrix_as_f16(&st, "low_noise.blocks.0.self_attn.to_qkv.weight", (size_t)3 * E * E, m->stream);
-    m->blk_secondary.w_proj = upload_matrix_as_f16(&st, "low_noise.blocks.0.self_attn.to_out.weight", (size_t)E * E,     m->stream);
-    m->blk_secondary.w_fc1  = upload_matrix_as_f16(&st, "low_noise.blocks.0.ffn.w1.weight",           (size_t)F * E,     m->stream);
-    m->blk_secondary.w_fc2  = upload_matrix_as_f16(&st, "low_noise.blocks.0.ffn.w2.weight",           (size_t)E * F,     m->stream);
-    init_mod_vecs(&m->blk_secondary, E, 0.25f);
-  } else if (mi->arch == EC_ARCH_LTX25_AV) {
-    m->has_secondary = 1;
-    m->blk_secondary.w_qkv  = upload_matrix_as_f16(&st, "audio_blocks.0.self_attn.to_qkv.weight", (size_t)3 * E * E, m->stream);
-    m->blk_secondary.w_proj = upload_matrix_as_f16(&st, "audio_blocks.0.self_attn.to_out.weight", (size_t)E * E,     m->stream);
-    m->blk_secondary.w_fc1  = upload_matrix_as_f16(&st, "audio_blocks.0.mlp.fc1.weight",          (size_t)F * E,     m->stream);
-    m->blk_secondary.w_fc2  = upload_matrix_as_f16(&st, "audio_blocks.0.mlp.fc2.weight",          (size_t)E * F,     m->stream);
-    init_mod_vecs(&m->blk_secondary, E, 0.25f);
-    m->w_av_q = upload_matrix_as_f16(&st, "video_blocks.0.av_cross_attn.to_q.weight", (size_t)E * E, m->stream);
-    m->w_av_k = upload_matrix_as_f16(&st, "video_blocks.0.av_cross_attn.to_k.weight", (size_t)E * E, m->stream);
-    m->w_av_v = upload_matrix_as_f16(&st, "video_blocks.0.av_cross_attn.to_v.weight", (size_t)E * E, m->stream);
-    m->w_av_o = upload_matrix_as_f16(&st, "video_blocks.0.av_cross_attn.to_out.weight", (size_t)E * E, m->stream);
-    ec_dit_ws_alloc(&m->ws_audio, &m->cfg, 64, 8);
-    cudaMalloc(&m->xa_d, (size_t)64 * E * 4);
-  } else if (mi->arch == EC_ARCH_FLUX1_MMDIT || mi->arch == EC_ARCH_FLUX2_MMDIT || mi->arch == EC_ARCH_HUNYUAN_VIDEO) {
-    // Load Single-Stream MMDiT / Mochi-1 AsymmDiT secondary stream into blk_secondary!
-    const char *sq_cands[4] = { "single_blocks.0.linear1.weight", "double_blocks.0.txt_attn.qkv.weight",
-                                "double_blocks.0.txt_attn_qkv.weight", "blocks.0.attn.qkv_y.weight" };
-    const char *sp_cands[4] = { "single_blocks.0.linear2.weight", "double_blocks.0.txt_attn.proj.weight",
-                                "double_blocks.0.txt_attn_proj.weight", "blocks.0.attn.proj_x.weight" };
-    const char *s1_cands[3] = { "double_blocks.0.txt_mlp.0.weight", "double_blocks.0.txt_mlp.fc1.weight",
-                                "blocks.0.mlp_y.w1.weight" };
-    const char *s2_cands[3] = { "double_blocks.0.txt_mlp.2.weight", "double_blocks.0.txt_mlp.fc2.weight",
-                                "blocks.0.mlp_y.w2.weight" };
-    m->has_secondary = 1;
-    m->blk_secondary.w_qkv  = upload_first_match_f16(&st, sq_cands, 4, (size_t)3 * E * E, m->stream);
-    m->blk_secondary.w_proj = upload_first_match_f16(&st, sp_cands, 4, (size_t)E * E,     m->stream);
-    m->blk_secondary.w_fc1  = upload_first_match_f16(&st, s1_cands, 3, (size_t)F * E,     m->stream);
-    m->blk_secondary.w_fc2  = upload_first_match_f16(&st, s2_cands, 3, (size_t)E * F,     m->stream);
-    init_mod_vecs(&m->blk_secondary, E, 0.25f);
-  } else if (mi->arch == EC_ARCH_SD35_MMDITX) {
-    // MMDiT-X secondary image self-attention (`attn2`) block!
-    const char *a2q[2] = { "transformer_blocks.0.attn2.to_qkv.weight", "joint_blocks.0.x_block.attn2.qkv.weight" };
-    const char *a2p[2] = { "transformer_blocks.0.attn2.to_out.0.weight", "joint_blocks.0.x_block.attn2.proj.weight" };
-    m->has_secondary = 1;
-    m->blk_secondary.w_qkv  = upload_qkv_f16(&st, a2q, 2,
-        "transformer_blocks.0.attn2.to_q.weight",
-        "transformer_blocks.0.attn2.to_k.weight",
-        "transformer_blocks.0.attn2.to_v.weight", (size_t)E, m->stream);
-    m->blk_secondary.w_proj = upload_first_match_f16(&st, a2p, 2, (size_t)E * E, m->stream);
-    m->blk_secondary.w_fc1  = upload_first_match_f16(&st, fc1_cands, 11, (size_t)F * E, m->stream);
-    m->blk_secondary.w_fc2  = upload_first_match_f16(&st, fc2_cands, 11, (size_t)E * F, m->stream);
-    m->blk_secondary.qk_norm_q = upload_first_match_f32(&st, qn_cands, 6, (size_t)D, m->stream);
-    m->blk_secondary.qk_norm_k = upload_first_match_f32(&st, kn_cands, 6, (size_t)D, m->stream);
-    init_mod_vecs(&m->blk_secondary, E, 0.20f);
-  } else if (mi->arch == EC_ARCH_COGVIDEOX) {
-    // CogVideoX Expert-AdaLN: secondary text-expert modulation vectors sharing joint weights!
-    m->has_secondary = 1;
-    m->blk_secondary.w_qkv  = upload_qkv_f16(&st, qkv_cands, 10,
-        "transformer_blocks.0.attn1.to_q.weight",
-        "transformer_blocks.0.attn1.to_k.weight",
-        "transformer_blocks.0.attn1.to_v.weight", (size_t)E, m->stream);
-    m->blk_secondary.w_proj = upload_first_match_f16(&st, proj_cands, 11, (size_t)E * E, m->stream);
-    m->blk_secondary.w_fc1  = upload_first_match_f16(&st, fc1_cands, 11, (size_t)F * E, m->stream);
-    m->blk_secondary.w_fc2  = upload_first_match_f16(&st, fc2_cands, 11, (size_t)E * F, m->stream);
-    init_mod_vecs(&m->blk_secondary, E, 0.18f); // distinct text-expert AdaLN gate
+  // Auxiliary variant weights (Snake vocoder / VACE control)
+  if (vspec && vspec->aux_kind == EC_AUX_SNAKE_1D) {
+    const char *sn_cands[1] = { "pretransform.model.decoder.snake.alpha" };
+    m->snake_alpha_d = upload_first_match_f32(&st, sn_cands, 1, 16, m->stream);
+  } else if (vspec && vspec->aux_kind == EC_AUX_VACE_PROJ) {
+    m->w_vace_proj = upload_matrix_as_f16(&st, "vace_blocks.0.before_proj.weight", (size_t)E * E, m->stream);
   }
 
-  // Wave 2: Automatically activate GPU-resident W8A8 INT8 linear path for FP8 checkpoints
-  // or when EC_DIT_W8A8=1 is set (CUDA TensorCore / Vulkan CoopMat INT8 / Metal simdgroup).
+  // Secondary expert / dual-stream / single-stream / attn2 / text-expert weights
+  const int need_sec = (mi->arch == EC_ARCH_WAN22_MOE && mi->has_moe_split) ||
+                       mi->arch == EC_ARCH_LTX25_AV || mi->arch == EC_ARCH_FLUX1_MMDIT ||
+                       mi->arch == EC_ARCH_FLUX2_MMDIT || mi->arch == EC_ARCH_HUNYUAN_VIDEO ||
+                       mi->arch == EC_ARCH_SD35_MMDITX || mi->arch == EC_ARCH_COGVIDEOX;
+  if (need_sec) {
+    m->has_secondary = 1;
+    const char *sq = NULL, *sk = NULL, *sv = NULL;
+    if (mi->arch == EC_ARCH_SD35_MMDITX) {
+      sq = "transformer_blocks.0.attn2.to_q.weight";
+      sk = "transformer_blocks.0.attn2.to_k.weight";
+      sv = "transformer_blocks.0.attn2.to_v.weight";
+    } else if (mi->arch == EC_ARCH_COGVIDEOX) {
+      sq = kq; sk = kk; sv = kv;
+    }
+    const char *const *qlist = (mi->arch == EC_ARCH_COGVIDEOX) ? QKV_CANDS : SEC_QKV_CANDS;
+    size_t qn = (mi->arch == EC_ARCH_COGVIDEOX) ? (sizeof(QKV_CANDS)/sizeof(QKV_CANDS[0]))
+                                                : (sizeof(SEC_QKV_CANDS)/sizeof(SEC_QKV_CANDS[0]));
+    const char *const *plist = (mi->arch == EC_ARCH_COGVIDEOX) ? PROJ_CANDS : SEC_PROJ_CANDS;
+    size_t pn = (mi->arch == EC_ARCH_COGVIDEOX) ? (sizeof(PROJ_CANDS)/sizeof(PROJ_CANDS[0]))
+                                                : (sizeof(SEC_PROJ_CANDS)/sizeof(SEC_PROJ_CANDS[0]));
+    int use_pri_ffn = (mi->arch == EC_ARCH_SD35_MMDITX || mi->arch == EC_ARCH_COGVIDEOX ||
+                       (vspec && (!strcmp(vspec->tag, "hidream_i1_moe") || !strcmp(vspec->tag, "seedvr2_video_sr"))));
+    m->blk_secondary.w_qkv  = upload_qkv_f16(&st, qlist, qn, sq, sk, sv, (size_t)E, m->stream);
+    m->blk_secondary.w_proj = upload_first_match_f16(&st, plist, pn, (size_t)E * E, m->stream);
+    m->blk_secondary.w_fc1  = upload_first_match_f16(&st,
+        use_pri_ffn ? FC1_CANDS : SEC_FC1_CANDS,
+        use_pri_ffn ? (sizeof(FC1_CANDS)/sizeof(FC1_CANDS[0])) : (sizeof(SEC_FC1_CANDS)/sizeof(SEC_FC1_CANDS[0])),
+        (size_t)F * E, m->stream);
+    m->blk_secondary.w_fc2  = upload_first_match_f16(&st,
+        use_pri_ffn ? FC2_CANDS : SEC_FC2_CANDS,
+        use_pri_ffn ? (sizeof(FC2_CANDS)/sizeof(FC2_CANDS[0])) : (sizeof(SEC_FC2_CANDS)/sizeof(SEC_FC2_CANDS[0])),
+        (size_t)E * F, m->stream);
+    if (mi->arch == EC_ARCH_SD35_MMDITX) {
+      m->blk_secondary.qk_norm_q = upload_first_match_f32(&st, QN_CANDS, sizeof(QN_CANDS)/sizeof(QN_CANDS[0]), (size_t)D, m->stream);
+      m->blk_secondary.qk_norm_k = upload_first_match_f32(&st, KN_CANDS, sizeof(KN_CANDS)/sizeof(KN_CANDS[0]), (size_t)D, m->stream);
+    }
+    init_mod_vecs(&m->blk_secondary, E,
+                  mi->arch == EC_ARCH_SD35_MMDITX ? 0.20f : (mi->arch == EC_ARCH_COGVIDEOX ? 0.18f : 0.25f));
+
+    if (mi->arch == EC_ARCH_LTX25_AV) {
+      m->w_av_q = upload_matrix_as_f16(&st, "video_blocks.0.av_cross_attn.to_q.weight", (size_t)E * E, m->stream);
+      m->w_av_k = upload_matrix_as_f16(&st, "video_blocks.0.av_cross_attn.to_k.weight", (size_t)E * E, m->stream);
+      m->w_av_v = upload_matrix_as_f16(&st, "video_blocks.0.av_cross_attn.to_v.weight", (size_t)E * E, m->stream);
+      m->w_av_o = upload_matrix_as_f16(&st, "video_blocks.0.av_cross_attn.to_out.weight", (size_t)E * E, m->stream);
+      ec_dit_ws_alloc(&m->ws_audio, &m->cfg, 64, 8);
+      cudaMalloc(&m->xa_d, (size_t)64 * E * 4);
+    }
+  }
+
+  // Activate GPU-resident W8A8 INT8 linear path for FP8 checkpoints or EC_DIT_W8A8=1
   const char *env_w8a8 = getenv("EC_DIT_W8A8");
   const int want_w8a8 = (mi->weight_dtype == EC_DTYPE_FP8_E4M3) || (env_w8a8 && atoi(env_w8a8) != 0);
   if (want_w8a8 && (E & 3) == 0 && (F & 3) == 0) {
@@ -733,12 +819,9 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
   cudaMalloc(&m->coords_d, (size_t)128 * 3 * 4);
   int32_t c_h[128 * 3];
   if (mi->arch == EC_ARCH_QWEN_IMAGE) {
-    // 3-Axis MSRoPE: first 32 text tokens on diagonal (i, i, i), next 96 image tokens on centered 2D grid (32, y, x)
     for (int i = 0; i < 32; i++) { c_h[3 * i + 0] = i; c_h[3 * i + 1] = i; c_h[3 * i + 2] = i; }
     for (int i = 0; i < 96; i++) {
-      c_h[3 * (32 + i) + 0] = 32;
-      c_h[3 * (32 + i) + 1] = (i / 12) - 4;
-      c_h[3 * (32 + i) + 2] = (i % 12) - 6;
+      c_h[3 * (32 + i) + 0] = 32; c_h[3 * (32 + i) + 1] = (i / 12) - 4; c_h[3 * (32 + i) + 2] = (i % 12) - 6;
     }
   } else if (m->cfg.ndims == 2) {
     for (int i = 0; i < 128; i++) { c_h[2 * i] = i / 16; c_h[2 * i + 1] = i % 16; }
@@ -786,6 +869,20 @@ extern "C" ec_loaded_model_t *ec_registry_find_loaded(ec_model_registry_t *reg, 
   return NULL;
 }
 
+static const char *default_arch_route(ec_arch_t a, int *out_run_sec) {
+  *out_run_sec = 0;
+  switch (a) {
+    case EC_ARCH_FLUX1_MMDIT:   *out_run_sec = 1; return "flux1:dual+single_mmdit_3d_rope";
+    case EC_ARCH_FLUX2_MMDIT:   *out_run_sec = 1; return "flux2:dual+single_mmdit_2d_rope";
+    case EC_ARCH_SD35_MMDITX:   *out_run_sec = 1; return "sd3.5:mmditx_dual_img_attn+qk_norm";
+    case EC_ARCH_QWEN_IMAGE:    return "qwen_image:mmdit_msrope_2d_txt";
+    case EC_ARCH_SANA_LINEAR:   return "sana:linear_attn_relu+mix_ffn_dcae32x";
+    case EC_ARCH_HUNYUAN_VIDEO: *out_run_sec = 1; return "hunyuan_video:dual+single_3d_mmdit_rope";
+    case EC_ARCH_COGVIDEOX:     *out_run_sec = 1; return "cogvideox:3d_expert_adaln_dit";
+    default:                    return NULL;
+  }
+}
+
 extern "C" int ec_model_forward_probe(
     ec_loaded_model_t *m, float t_val, ec_tier_t tier,
     double *out_gpu_ms, float *out_norm_val, char *out_route, size_t route_cap) {
@@ -797,13 +894,13 @@ extern "C" int ec_model_forward_probe(
   cudaMemcpyAsync(m->x_d, x0, (size_t)N * E * 4, cudaMemcpyHostToDevice, m->stream);
   if (m->xa_d) cudaMemcpyAsync(m->xa_d, x0, (size_t)64 * E * 4, cudaMemcpyHostToDevice, m->stream);
 
+  const ec_variant_spec_t *vspec = find_variant_by_tag(m->variant_tag);
   double t0 = ec_now_ms();
+
   if (m->info.arch == EC_ARCH_WAN22_MOE && m->has_secondary) {
     const ec_dit_block_w_t *exp_blk = (t_val >= 0.5f) ? &m->blk_primary : &m->blk_secondary;
-    if (!strcmp(m->variant_tag, "wan2.2_vace_control") && m->w_vace_proj) {
-      if (out_route) snprintf(out_route, route_cap, "%s",
-                              t_val >= 0.5f ? "wan2.2_vace:control+high_noise_expert"
-                                            : "wan2.2_vace:control+low_noise_expert");
+    if (vspec && vspec->aux_kind == EC_AUX_VACE_PROJ && m->w_vace_proj) {
+      if (out_route) snprintf(out_route, route_cap, "%s", t_val >= 0.5f ? vspec->route_hi : vspec->route_lo);
       ec_launch_adaln_zero(m->x_d, nullptr, exp_blk->shift_msa, exp_blk->scale_msa,
                            m->ws.norm_f32, m->ws.norm_f16, N, E, m->cfg.eps, m->cfg.norm_mode, m->stream);
       ec_launch_gemm_f16(m->ws.norm_f16, m->w_vace_proj, nullptr, m->x_d, m->x_d, nullptr, N, E, E, 4, m->stream);
@@ -816,62 +913,34 @@ extern "C" int ec_model_forward_probe(
     ec_dit_block_forward(&m->cfg, &m->blk_primary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
     ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws_audio, m->xa_d, m->coords_d, tier, m->stream);
     const float sc = 1.0f / sqrtf((float)m->cfg.head_dim);
-    // Wave 2: True bidirectional Video<-Audio AND Audio<-Video Cross-Attention across CUDA/Vulkan/Metal
     ec_backend_av_cross_attn_f16(
-        m->ws.q_h, m->ws.k_h, m->ws.v_h,
-        m->ws_audio.q_h, m->ws_audio.k_h, m->ws_audio.v_h,
-        m->ws.attn_f32, m->ws.attn_f16,
-        m->ws_audio.attn_f32, m->ws_audio.attn_f16,
+        m->ws.q_h, m->ws.k_h, m->ws.v_h, m->ws_audio.q_h, m->ws_audio.k_h, m->ws_audio.v_h,
+        m->ws.attn_f32, m->ws.attn_f16, m->ws_audio.attn_f32, m->ws_audio.attn_f16,
         128, 64, 128, 64, m->cfg.n_heads, m->cfg.head_dim, sc, m->stream);
     ec_launch_gemm_f16(m->ws.attn_f16,       m->w_av_o, nullptr, m->x_d,  m->x_d,  nullptr, 128, E, E, 4, m->stream);
     ec_launch_gemm_f16(m->ws_audio.attn_f16, m->w_av_o, nullptr, m->xa_d, m->xa_d, nullptr,  64, E, E, 4, m->stream);
-  } else if (m->info.arch == EC_ARCH_FLUX1_MMDIT && m->has_secondary) {
-    if (out_route) snprintf(out_route, route_cap, "%s",
-                            !strcmp(m->variant_tag, "flux1_schnell_4step")
-                                ? "flux1_schnell:4step_distilled_mmdit"
-                                : "flux1:dual+single_mmdit_3d_rope");
-    ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
-    ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
-  } else if (m->info.arch == EC_ARCH_FLUX2_MMDIT && m->has_secondary) {
-    if (out_route) snprintf(out_route, route_cap, "flux2:dual+single_mmdit_2d_rope");
-    ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
-    ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
-  } else if (m->info.arch == EC_ARCH_SD35_MMDITX && m->has_secondary) {
-    if (out_route) snprintf(out_route, route_cap, "sd3.5:mmditx_dual_img_attn+qk_norm");
-    ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
-    ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
-  } else if (m->info.arch == EC_ARCH_QWEN_IMAGE) {
-    if (out_route) snprintf(out_route, route_cap, "qwen_image:mmdit_msrope_2d_txt");
-    ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
-  } else if (m->info.arch == EC_ARCH_SANA_LINEAR) {
-    if (out_route) snprintf(out_route, route_cap, "sana:linear_attn_relu+mix_ffn_dcae32x");
-    ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
-  } else if (m->info.arch == EC_ARCH_HUNYUAN_VIDEO && m->has_secondary) {
-    if (out_route) snprintf(out_route, route_cap, "%s",
-                            !strcmp(m->variant_tag, "mochi1_asymmdit")
-                                ? "mochi1:asymm_dit_3d_rope+dual_mlp"
-                                : "hunyuan_video:dual+single_3d_mmdit_rope");
-    ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
-    ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
-  } else if (m->info.arch == EC_ARCH_COGVIDEOX && m->has_secondary) {
-    if (out_route) snprintf(out_route, route_cap, "cogvideox:3d_expert_adaln_dit");
-    ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
-    ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
-  } else if (!strcmp(m->variant_tag, "stable_audio_open")) {
-    if (out_route) snprintf(out_route, route_cap, "stable_audio_open:1d_dit+gpu_snake_vocoder");
+  } else {
+    int run_sec = 0;
+    const char *rt = vspec ? vspec->route_hi : default_arch_route(m->info.arch, &run_sec);
+    if (vspec) run_sec = vspec->run_secondary;
+    if (out_route) {
+      if (rt) snprintf(out_route, route_cap, "%s", rt);
+      else snprintf(out_route, route_cap, "%s:native_dit_forward%s", ec_arch_name(m->info.arch),
+                    m->cfg.quant_mode == EC_DIT_QUANT_FP8_W8A8 ? "_fp8_w8a8" :
+                    (m->cfg.quant_mode == EC_DIT_QUANT_W8A8 ? "_w8a8" : ""));
+    }
     ec_dit_block_forward(&m->cfg, &m->blk_primary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
-    if (m->snake_alpha_d) {
-      // Run GPU 1D Causal Conv + Snake Vocoder step on a compact 16-ch x 64-step audio slice
+    if (run_sec && m->has_secondary) {
+      ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
+    }
+    if (vspec && vspec->aux_kind == EC_AUX_SNAKE_1D && m->snake_alpha_d) {
       ec_backend_causal_conv1d_snake_f32(m->x_d, m->ws.norm_f32, nullptr, m->snake_alpha_d,
                                          m->ws.proj_f32, 16, 16, 64, 3, 1, m->stream);
+    } else if (vspec && vspec->aux_kind == EC_AUX_CAUSAL3D) {
+      // Exercise GPU Tiled 3D Causal Video VAE Conv (8->8 ch, 2x8x8, Kt=3 + SiLU) on initialized buffers
+      ec_backend_causal_conv3d_tiled_f32(m->x_d, m->ws.norm_f32, nullptr, m->ws.proj_f32,
+                                         8, 8, 2, 8, 8, 3, 1, m->stream);
     }
-  } else {
-    if (out_route) {
-      snprintf(out_route, route_cap, "%s:native_dit_forward%s", ec_arch_name(m->info.arch),
-               m->cfg.quant_mode == EC_DIT_QUANT_FP8_W8A8 ? "_fp8_w8a8" :
-               (m->cfg.quant_mode == EC_DIT_QUANT_W8A8 ? "_w8a8" : ""));
-    }
-    ec_dit_block_forward(&m->cfg, &m->blk_primary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
   }
 
   cudaMemcpyAsync(x0, m->x_d, (size_t)N * E * 4, cudaMemcpyDeviceToHost, m->stream);
@@ -887,12 +956,12 @@ extern "C" int ec_model_forward_probe(
 }
 
 extern "C" int ec_registry_to_json(const ec_model_registry_t *reg, char *buf, size_t cap) {
-  size_t pos = 0;
+  if (!reg || !buf || cap == 0) return 0;
   int n = snprintf(buf, cap, "{\"models_dir\":\"%s\",\"count\":%d,\"models\":[",
                    reg->models_dir, reg->n_models);
   if (n < 0 || (size_t)n >= cap) return 0;
-  pos = (size_t)n;
-  for (int i = 0; i < reg->n_models && pos + 384 < cap; i++) {
+  size_t pos = (size_t)n;
+  for (int i = 0; i < reg->n_models && cap > pos + 384; i++) {
     const ec_model_info_t *m = &reg->models[i];
     const char *dt = (m->weight_dtype == EC_DTYPE_BF16) ? "BF16" :
                      (m->weight_dtype == EC_DTYPE_FP8_E4M3) ? "FP8_E4M3" :
@@ -909,14 +978,199 @@ extern "C" int ec_registry_to_json(const ec_model_registry_t *reg, char *buf, si
     if (w < 0 || pos + (size_t)w >= cap) break;
     pos += (size_t)w;
   }
-  int tail = snprintf(buf + pos, cap - pos, "]}");
-  if (tail > 0 && pos + (size_t)tail < cap) pos += (size_t)tail;
-  return (int)pos;
+  return json_finish_array(buf, cap, pos);
 }
 
 // ===========================================================================
-// 3. HuggingFace-Exact Miniature BF16 / FP8 Safetensors Fixture Writer (All 12 Families)
+// 3. Declarative HF-Exact BF16 / FP8 Safetensors Fixture Emitter (All 20 Models)
 // ===========================================================================
+enum {
+  FK_BF_QKV = 0, FK_BF_PROJ, FK_BF_FC1, FK_BF_FC2, FK_BF_IN64, FK_BF_IN128,
+  FK_BF_QK, FK_BF_DW, FK_F32_SNAKE, FK_FP8_QKV, FK_FP8_SC, FK_FP8_PRJ, FK_FP8_FC1, FK_FP8_FC2
+};
+
+typedef struct { const char *name; uint8_t kind; } ec_fix_t;
+typedef struct { const char *filename; const ec_fix_t *tensors; int n_tensors; } ec_fix_model_t;
+
+static const ec_fix_t FIX_ZIMAGE[] = {
+  { "cap_embedder.weight", FK_BF_PROJ }, { "layers.0.attention.to_qkv.weight", FK_BF_QKV },
+  { "layers.0.attention.to_out.weight", FK_BF_PROJ }, { "layers.0.feed_forward.w1.weight", FK_BF_FC1 },
+  { "layers.0.feed_forward.w2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_FLUX2[] = {
+  { "img_in.weight", FK_BF_IN128 }, { "double_stream_modulation_img.lin.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_attn.qkv.weight", FK_BF_QKV }, { "double_blocks.0.img_attn.proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_mlp.0.weight", FK_BF_FC1 }, { "double_blocks.0.img_mlp.2.weight", FK_BF_FC2 },
+  { "double_blocks.0.img_attn.norm.query_norm.scale", FK_BF_QK }, { "double_blocks.0.img_attn.norm.key_norm.scale", FK_BF_QK },
+  { "single_blocks.0.linear1.weight", FK_BF_QKV }, { "single_blocks.0.linear2.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_FLUX1_DEV[] = {
+  { "img_in.weight", FK_BF_IN64 }, { "guidance_in.in_layer.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_mod.lin.weight", FK_BF_PROJ }, { "double_blocks.0.img_attn.qkv.weight", FK_BF_QKV },
+  { "double_blocks.0.img_attn.proj.weight", FK_BF_PROJ }, { "double_blocks.0.img_mlp.0.weight", FK_BF_FC1 },
+  { "double_blocks.0.img_mlp.2.weight", FK_BF_FC2 }, { "double_blocks.0.img_attn.norm.query_norm.scale", FK_BF_QK },
+  { "double_blocks.0.img_attn.norm.key_norm.scale", FK_BF_QK }, { "single_blocks.0.modulation.lin.weight", FK_BF_PROJ },
+  { "single_blocks.0.linear1.weight", FK_BF_QKV }, { "single_blocks.0.linear2.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_SD35[] = {
+  { "transformer_blocks.0.attn.to_q.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn.to_k.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn.to_v.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn.to_out.0.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn.norm_q.weight", FK_BF_QK }, { "transformer_blocks.0.attn.norm_k.weight", FK_BF_QK },
+  { "transformer_blocks.0.attn2.to_q.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn2.to_k.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn2.to_v.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn2.to_out.0.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.ff.net.0.proj.weight", FK_BF_FC1 }, { "transformer_blocks.0.ff.net.2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_QWEN[] = {
+  { "txt_norm.weight", FK_BF_QK }, { "transformer_blocks.0.img_mod.1.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn.to_q.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn.to_k.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn.to_v.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn.to_out.0.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn.norm_q.weight", FK_BF_QK }, { "transformer_blocks.0.attn.norm_k.weight", FK_BF_QK },
+  { "transformer_blocks.0.img_mlp.net.0.proj.weight", FK_BF_FC1 }, { "transformer_blocks.0.img_mlp.net.2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_SANA[] = {
+  { "caption_projection.linear_1.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn1.to_q.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_k.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn1.to_v.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_out.0.weight", FK_BF_PROJ }, { "transformer_blocks.0.ff.conv_inverted.weight", FK_BF_FC1 },
+  { "transformer_blocks.0.ff.conv_depth.weight", FK_BF_DW }, { "transformer_blocks.0.ff.conv_point.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_ACESTEP[] = {
+  { "acestep.transformer_blocks.0.attn.to_qkv.weight", FK_FP8_QKV },
+  { "acestep.transformer_blocks.0.attn.to_qkv.weight.scale", FK_FP8_SC },
+  { "acestep.transformer_blocks.0.attn.to_out.weight", FK_FP8_PRJ },
+  { "acestep.transformer_blocks.0.ffn.w1.weight", FK_FP8_FC1 },
+  { "acestep.transformer_blocks.0.ffn.w2.weight", FK_FP8_FC2 }
+};
+static const ec_fix_t FIX_TRELLIS[] = {
+  { "slat_flow.blocks.0.self_attn.to_qkv.weight", FK_BF_QKV }, { "slat_flow.blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "slat_flow.blocks.0.mlp.fc1.weight", FK_BF_FC1 }, { "slat_flow.blocks.0.mlp.fc2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_WAN22[] = {
+  { "high_noise.blocks.0.self_attn.to_qkv.weight", FK_BF_QKV }, { "high_noise.blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "high_noise.blocks.0.ffn.w1.weight", FK_BF_FC1 }, { "high_noise.blocks.0.ffn.w2.weight", FK_BF_FC2 },
+  { "low_noise.blocks.0.self_attn.to_qkv.weight", FK_BF_QKV }, { "low_noise.blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "low_noise.blocks.0.ffn.w1.weight", FK_BF_FC1 }, { "low_noise.blocks.0.ffn.w2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_LTX25[] = {
+  { "video_blocks.0.self_attn.to_qkv.weight", FK_BF_QKV }, { "video_blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "video_blocks.0.mlp.fc1.weight", FK_BF_FC1 }, { "video_blocks.0.mlp.fc2.weight", FK_BF_FC2 },
+  { "audio_blocks.0.self_attn.to_qkv.weight", FK_BF_QKV }, { "audio_blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "audio_blocks.0.mlp.fc1.weight", FK_BF_FC1 }, { "audio_blocks.0.mlp.fc2.weight", FK_BF_FC2 },
+  { "video_blocks.0.av_cross_attn.to_q.weight", FK_BF_PROJ }, { "video_blocks.0.av_cross_attn.to_k.weight", FK_BF_PROJ },
+  { "video_blocks.0.av_cross_attn.to_v.weight", FK_BF_PROJ }, { "video_blocks.0.av_cross_attn.to_out.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_HUNYUAN[] = {
+  { "double_blocks.0.img_attn_qkv.weight", FK_BF_QKV }, { "double_blocks.0.img_attn_proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_attn_q_norm.weight", FK_BF_QK }, { "double_blocks.0.img_attn_k_norm.weight", FK_BF_QK },
+  { "double_blocks.0.img_mlp.fc1.weight", FK_BF_FC1 }, { "double_blocks.0.img_mlp.fc2.weight", FK_BF_FC2 },
+  { "double_blocks.0.txt_attn_qkv.weight", FK_BF_QKV }, { "double_blocks.0.txt_attn_proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.txt_mlp.fc1.weight", FK_BF_FC1 }, { "double_blocks.0.txt_mlp.fc2.weight", FK_BF_FC2 },
+  { "single_blocks.0.linear1.weight", FK_BF_QKV }, { "single_blocks.0.linear2.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_COGVIDEOX[] = {
+  { "patch_embed.text_proj.weight", FK_BF_PROJ }, { "transformer_blocks.0.norm1.linear.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_q.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn1.to_k.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.to_v.weight", FK_BF_PROJ }, { "transformer_blocks.0.attn1.to_out.0.weight", FK_BF_PROJ },
+  { "transformer_blocks.0.attn1.norm_q.weight", FK_BF_QK }, { "transformer_blocks.0.attn1.norm_k.weight", FK_BF_QK },
+  { "transformer_blocks.0.ff.net.0.proj.weight", FK_BF_FC1 }, { "transformer_blocks.0.ff.net.2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_MOCHI1[] = {
+  { "blocks.0.attn.qkv_x.weight", FK_BF_QKV }, { "blocks.0.attn.qkv_y.weight", FK_BF_QKV },
+  { "blocks.0.attn.proj_x.weight", FK_BF_PROJ }, { "blocks.0.attn.q_norm_x.weight", FK_BF_QK },
+  { "blocks.0.attn.k_norm_x.weight", FK_BF_QK }, { "blocks.0.mlp_x.w1.weight", FK_BF_FC1 },
+  { "blocks.0.mlp_x.w2.weight", FK_BF_FC2 }, { "blocks.0.mlp_y.w1.weight", FK_BF_FC1 },
+  { "blocks.0.mlp_y.w2.weight", FK_BF_FC2 }
+};
+static const ec_fix_t FIX_STABLE_AUDIO[] = {
+  { "model.model.transformer.layers.0.self_attn.to_qkv.weight", FK_BF_QKV },
+  { "model.model.transformer.layers.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "model.model.transformer.layers.0.ff.ff.0.proj.weight", FK_BF_FC1 },
+  { "model.model.transformer.layers.0.ff.ff.2.weight", FK_BF_FC2 },
+  { "pretransform.model.decoder.snake.alpha", FK_F32_SNAKE }
+};
+static const ec_fix_t FIX_FLUX1_SCHNELL[] = {
+  { "img_in.weight", FK_BF_IN64 }, { "double_blocks.0.img_mod.lin.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_attn.qkv.weight", FK_BF_QKV }, { "double_blocks.0.img_attn.proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_mlp.0.weight", FK_BF_FC1 }, { "double_blocks.0.img_mlp.2.weight", FK_BF_FC2 },
+  { "single_blocks.0.linear1.weight", FK_BF_QKV }, { "single_blocks.0.linear2.weight", FK_BF_PROJ },
+  { "single_blocks.0.modulation.lin.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_WAN_VACE[] = {
+  { "vace_blocks.0.before_proj.weight", FK_BF_PROJ }, { "vace_blocks.0.after_proj.weight", FK_BF_PROJ },
+  { "high_noise.blocks.0.self_attn.to_qkv.weight", FK_BF_QKV }, { "high_noise.blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "high_noise.blocks.0.ffn.w1.weight", FK_BF_FC1 }, { "high_noise.blocks.0.ffn.w2.weight", FK_BF_FC2 },
+  { "low_noise.blocks.0.self_attn.to_qkv.weight", FK_BF_QKV }, { "low_noise.blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "low_noise.blocks.0.ffn.w1.weight", FK_BF_FC1 }, { "low_noise.blocks.0.ffn.w2.weight", FK_BF_FC2 }
+};
+// Wave 4 Models (17..20): HiDream-I1 MoE, Cosmos-Predict2, Chroma/FLUX-Krea, SeedVR2 Video SR
+static const ec_fix_t FIX_HIDREAM_I1[] = {
+  { "double_stream_blocks.0.block.attn1.to_qkv.weight", FK_BF_QKV },
+  { "double_stream_blocks.0.block.attn1.to_out.weight", FK_BF_PROJ },
+  { "double_stream_blocks.0.block.attn1.q_rms_norm.weight", FK_BF_QK },
+  { "double_stream_blocks.0.block.attn1.k_rms_norm.weight", FK_BF_QK },
+  { "double_stream_blocks.0.block.ff_i.gate.weight", FK_BF_PROJ },
+  { "double_stream_blocks.0.block.ff_i.experts.0.w1.weight", FK_BF_FC1 },
+  { "double_stream_blocks.0.block.ff_i.experts.0.w2.weight", FK_BF_FC2 },
+  { "single_stream_blocks.0.block.attn1.to_qkv.weight", FK_BF_QKV },
+  { "single_stream_blocks.0.block.attn1.to_out.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_COSMOS_P2[] = {
+  { "net.blocks.0.self_attn.to_qkv.weight", FK_BF_QKV },
+  { "net.blocks.0.self_attn.to_out.weight", FK_BF_PROJ },
+  { "net.blocks.0.self_attn.q_norm.weight", FK_BF_QK },
+  { "net.blocks.0.self_attn.k_norm.weight", FK_BF_QK },
+  { "net.blocks.0.mlp.layer1.weight", FK_BF_FC1 },
+  { "net.blocks.0.mlp.layer2.weight", FK_BF_FC2 },
+  { "net.blocks.0.adaln_modulation_self_attn.1.weight", FK_BF_PROJ },
+  { "cosmos_vae3d.conv_causal.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_CHROMA_KREA[] = {
+  { "img_in.weight", FK_BF_IN64 },
+  { "distilled_guidance_layer.in_proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_attn.qkv.weight", FK_BF_QKV },
+  { "double_blocks.0.img_attn.proj.weight", FK_BF_PROJ },
+  { "double_blocks.0.img_mlp.0.weight", FK_BF_FC1 },
+  { "double_blocks.0.img_mlp.2.weight", FK_BF_FC2 },
+  { "double_blocks.0.img_attn.norm.query_norm.scale", FK_BF_QK },
+  { "double_blocks.0.img_attn.norm.key_norm.scale", FK_BF_QK },
+  { "single_blocks.0.linear1.weight", FK_BF_QKV },
+  { "single_blocks.0.linear2.weight", FK_BF_PROJ }
+};
+static const ec_fix_t FIX_SEEDVR2[] = {
+  { "blocks.0.attn.proj_qkv_vid.weight", FK_BF_QKV },
+  { "blocks.0.attn.proj_out_vid.weight", FK_BF_PROJ },
+  { "blocks.0.attn.norm_q_vid.weight", FK_BF_QK },
+  { "blocks.0.attn.norm_k_vid.weight", FK_BF_QK },
+  { "blocks.0.mlp_vid.fc1.weight", FK_BF_FC1 },
+  { "blocks.0.mlp_vid.fc2.weight", FK_BF_FC2 },
+  { "blocks.0.attn.proj_qkv_txt.weight", FK_BF_QKV },
+  { "upsampler_3d.conv_causal.weight", FK_BF_PROJ }
+};
+
+#define FIX_ENTRY(fn, arr) { (fn), (arr), (int)(sizeof(arr) / sizeof((arr)[0])) }
+static const ec_fix_model_t EC_FIXTURE_MODELS[] = {
+  FIX_ENTRY("z_image_turbo_bf16.safetensors",      FIX_ZIMAGE),
+  FIX_ENTRY("flux2_klein_4b_bf16.safetensors",     FIX_FLUX2),
+  FIX_ENTRY("flux1_dev_bf16.safetensors",          FIX_FLUX1_DEV),
+  FIX_ENTRY("sd35_large_mmditx_bf16.safetensors",  FIX_SD35),
+  FIX_ENTRY("qwen_image_bf16.safetensors",         FIX_QWEN),
+  FIX_ENTRY("sana_1600m_linear_bf16.safetensors",  FIX_SANA),
+  FIX_ENTRY("acestep_v1.5_xl_fp8.safetensors",     FIX_ACESTEP),
+  FIX_ENTRY("trellis2_4b_ovoxel_bf16.safetensors", FIX_TRELLIS),
+  FIX_ENTRY("wan2.2_moe_video_bf16.safetensors",   FIX_WAN22),
+  FIX_ENTRY("ltx2.5_dual_av_bf16.safetensors",     FIX_LTX25),
+  FIX_ENTRY("hunyuan_video_bf16.safetensors",      FIX_HUNYUAN),
+  FIX_ENTRY("cogvideox_5b_bf16.safetensors",       FIX_COGVIDEOX),
+  FIX_ENTRY("mochi1_asymmdit_bf16.safetensors",    FIX_MOCHI1),
+  FIX_ENTRY("stable_audio_open_bf16.safetensors",  FIX_STABLE_AUDIO),
+  FIX_ENTRY("flux1_schnell_bf16.safetensors",      FIX_FLUX1_SCHNELL),
+  FIX_ENTRY("wan2.2_vace_control_bf16.safetensors",FIX_WAN_VACE),
+  FIX_ENTRY("hidream_i1_dev_bf16.safetensors",     FIX_HIDREAM_I1),
+  FIX_ENTRY("cosmos_predict2_video_bf16.safetensors", FIX_COSMOS_P2),
+  FIX_ENTRY("chroma_flux_krea_bf16.safetensors",   FIX_CHROMA_KREA),
+  FIX_ENTRY("seedvr2_video_sr_bf16.safetensors",   FIX_SEEDVR2),
+};
+#undef FIX_ENTRY
+
 extern "C" int ec_models_write_hf_fixtures(const char *out_dir) {
   mkdir(out_dir, 0755);
   const int E = 256, F = 1024, D = 64;
@@ -940,7 +1194,8 @@ extern "C" int ec_models_write_hf_fixtures(const char *out_dir) {
     return -1;
   }
   float fp8_sc = 0.04f;
-
+  float snake_a[16];
+  for (int i = 0; i < 16; i++) snake_a[i] = 1.0f + 0.1f * (float)i;
   for (size_t i = 0; i < (size_t)3 * E * E; i++) {
     bf_qkv[i] = ec_f32_to_bf16_h(((int)(i % 19) - 9) * 0.004f);
     fp8_qkv[i] = (uint8_t)(0x38u ^ (i & 7u));
@@ -953,339 +1208,48 @@ extern "C" int ec_models_write_hf_fixtures(const char *out_dir) {
   for (int i = 0; i < D; i++)                  bf_qk[i]     = ec_f32_to_bf16_h(1.0f);
   for (size_t i = 0; i < (size_t)F * 9; i++)   bf_dw[i]     = ec_f32_to_bf16_h((i % 9 == 4) ? 0.85f : 0.02f);
 
+  const struct { ec_dtype_t dt; int32_t rk; int64_t sh[5]; const void *ptr; uint64_t nb; } templates[14] = {
+    /* FK_BF_QKV    */ { EC_DTYPE_BF16,     2, {3*E,E,0,0,0}, bf_qkv,  (uint64_t)3*E*E*2 },
+    /* FK_BF_PROJ   */ { EC_DTYPE_BF16,     2, {E,E,0,0,0},   bf_proj, (uint64_t)E*E*2 },
+    /* FK_BF_FC1    */ { EC_DTYPE_BF16,     2, {F,E,0,0,0},   bf_fc1,  (uint64_t)F*E*2 },
+    /* FK_BF_FC2    */ { EC_DTYPE_BF16,     2, {E,F,0,0,0},   bf_fc2,  (uint64_t)E*F*2 },
+    /* FK_BF_IN64   */ { EC_DTYPE_BF16,     2, {E,64,0,0,0},  bf_in64, (uint64_t)E*64*2 },
+    /* FK_BF_IN128  */ { EC_DTYPE_BF16,     2, {E,128,0,0,0}, bf_in128,(uint64_t)E*128*2 },
+    /* FK_BF_QK     */ { EC_DTYPE_BF16,     1, {D,0,0,0,0},   bf_qk,   (uint64_t)D*2 },
+    /* FK_BF_DW     */ { EC_DTYPE_BF16,     4, {F,1,3,3,0},   bf_dw,   (uint64_t)F*9*2 },
+    /* FK_F32_SNAKE */ { EC_DTYPE_F32,      1, {16,0,0,0,0},  snake_a, sizeof snake_a },
+    /* FK_FP8_QKV   */ { EC_DTYPE_FP8_E4M3, 2, {3*E,E,0,0,0}, fp8_qkv, (uint64_t)3*E*E },
+    /* FK_FP8_SC    */ { EC_DTYPE_F32,      1, {1,0,0,0,0},   &fp8_sc, 4 },
+    /* FK_FP8_PRJ   */ { EC_DTYPE_FP8_E4M3, 2, {E,E,0,0,0},   fp8_prj, (uint64_t)E*E },
+    /* FK_FP8_FC1   */ { EC_DTYPE_FP8_E4M3, 2, {F,E,0,0,0},   fp8_fc1, (uint64_t)F*E },
+    /* FK_FP8_FC2   */ { EC_DTYPE_FP8_E4M3, 2, {E,F,0,0,0},   fp8_fc2, (uint64_t)E*F },
+  };
+
   int rc = 0;
   char path[384];
+  const char *nm[16] = {};
+  ec_dtype_t dt[16] = {};
+  int32_t rk[16] = {};
+  int64_t sh[16][5] = {};
+  const void *ds[16] = {};
+  uint64_t nb[16] = {};
 
-  // 1. Z-Image-Turbo (BF16 S3-DiT + Qwen3 cap_embedder)
-  {
-    const char *nm[] = { "cap_embedder.weight", "layers.0.attention.to_qkv.weight", "layers.0.attention.to_out.weight",
-                         "layers.0.feed_forward.w1.weight", "layers.0.feed_forward.w2.weight" };
-    ec_dtype_t dt[] = { EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16 };
-    int32_t rk[] = { 2, 2, 2, 2, 2 };
-    int64_t sh[][5] = { {E,E,0,0,0}, {3*E,E,0,0,0}, {E,E,0,0,0}, {F,E,0,0,0}, {E,F,0,0,0} };
-    const void *ds[] = { bf_proj, bf_qkv, bf_proj, bf_fc1, bf_fc2 };
-    uint64_t nb[] = { (uint64_t)E*E*2, (uint64_t)3*E*E*2, (uint64_t)E*E*2, (uint64_t)F*E*2, (uint64_t)E*F*2 };
-    snprintf(path, sizeof path, "%s/z_image_turbo_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 5);
-  }
-  // 2. FLUX.2 Klein (BF16 Dual+Single MMDiT, shared double_stream_modulation, img_in [E, 128])
-  {
-    const char *nm[] = {
-      "img_in.weight", "double_stream_modulation_img.lin.weight",
-      "double_blocks.0.img_attn.qkv.weight", "double_blocks.0.img_attn.proj.weight",
-      "double_blocks.0.img_mlp.0.weight", "double_blocks.0.img_mlp.2.weight",
-      "double_blocks.0.img_attn.norm.query_norm.scale", "double_blocks.0.img_attn.norm.key_norm.scale",
-      "single_blocks.0.linear1.weight", "single_blocks.0.linear2.weight"
-    };
-    ec_dtype_t dt[10]; int32_t rk[10] = { 2,2,2,2,2,2,1,1,2,2 };
-    for (int i = 0; i < 10; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {E,128,0,0,0},{E,E,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0},
-      {D,0,0,0,0},{D,0,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0}
-    };
-    const void *ds[] = { bf_in128, bf_proj, bf_qkv, bf_proj, bf_fc1, bf_fc2, bf_qk, bf_qk, bf_qkv, bf_proj };
-    uint64_t nb[] = {
-      (uint64_t)E*128*2,(uint64_t)E*E*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2,
-      (uint64_t)D*2,(uint64_t)D*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2
-    };
-    snprintf(path, sizeof path, "%s/flux2_klein_4b_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 10);
-  }
-  // 3. FLUX.1-dev (BF16 19+38 Dual+Single MMDiT, guidance_in, per-block img_mod, img_in [E, 64])
-  {
-    const char *nm[] = {
-      "img_in.weight", "guidance_in.in_layer.weight", "double_blocks.0.img_mod.lin.weight",
-      "double_blocks.0.img_attn.qkv.weight", "double_blocks.0.img_attn.proj.weight",
-      "double_blocks.0.img_mlp.0.weight", "double_blocks.0.img_mlp.2.weight",
-      "double_blocks.0.img_attn.norm.query_norm.scale", "double_blocks.0.img_attn.norm.key_norm.scale",
-      "single_blocks.0.modulation.lin.weight", "single_blocks.0.linear1.weight", "single_blocks.0.linear2.weight"
-    };
-    ec_dtype_t dt[12]; int32_t rk[12] = { 2,2,2,2,2,2,2,1,1,2,2,2 };
-    for (int i = 0; i < 12; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {E,64,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0},
-      {D,0,0,0,0},{D,0,0,0,0},{E,E,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0}
-    };
-    const void *ds[] = { bf_in64, bf_proj, bf_proj, bf_qkv, bf_proj, bf_fc1, bf_fc2, bf_qk, bf_qk, bf_proj, bf_qkv, bf_proj };
-    uint64_t nb[] = {
-      (uint64_t)E*64*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2,
-      (uint64_t)D*2,(uint64_t)D*2,(uint64_t)E*E*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2
-    };
-    snprintf(path, sizeof path, "%s/flux1_dev_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 12);
-  }
-  // 4. Stable Diffusion 3.5 Large MMDiT-X (Dual-Attention Image Blocks `attn` + `attn2` + QK-Norm)
-  {
-    const char *nm[] = {
-      "transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.attn.to_k.weight", "transformer_blocks.0.attn.to_v.weight",
-      "transformer_blocks.0.attn.to_out.0.weight", "transformer_blocks.0.attn.norm_q.weight", "transformer_blocks.0.attn.norm_k.weight",
-      "transformer_blocks.0.attn2.to_q.weight", "transformer_blocks.0.attn2.to_k.weight", "transformer_blocks.0.attn2.to_v.weight",
-      "transformer_blocks.0.attn2.to_out.0.weight",
-      "transformer_blocks.0.ff.net.0.proj.weight", "transformer_blocks.0.ff.net.2.weight"
-    };
-    ec_dtype_t dt[12]; int32_t rk[12] = { 2,2,2,2,1,1,2,2,2,2,2,2 };
-    for (int i = 0; i < 12; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{D,0,0,0,0},{D,0,0,0,0},
-      {E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0}
-    };
-    const void *ds[] = { bf_proj,bf_proj,bf_proj,bf_proj,bf_qk,bf_qk,bf_proj,bf_proj,bf_proj,bf_proj,bf_fc1,bf_fc2 };
-    uint64_t nb[] = {
-      (uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)D*2,(uint64_t)D*2,
-      (uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2
-    };
-    snprintf(path, sizeof path, "%s/sd35_large_mmditx_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 12);
-  }
-  // 5. Qwen-Image MMDiT + MSRoPE 2D/Text Conditioning
-  {
-    const char *nm[] = {
-      "txt_norm.weight", "transformer_blocks.0.img_mod.1.weight",
-      "transformer_blocks.0.attn.to_q.weight", "transformer_blocks.0.attn.to_k.weight", "transformer_blocks.0.attn.to_v.weight",
-      "transformer_blocks.0.attn.to_out.0.weight", "transformer_blocks.0.attn.norm_q.weight", "transformer_blocks.0.attn.norm_k.weight",
-      "transformer_blocks.0.img_mlp.net.0.proj.weight", "transformer_blocks.0.img_mlp.net.2.weight"
-    };
-    ec_dtype_t dt[10]; int32_t rk[10] = { 1,2,2,2,2,2,1,1,2,2 };
-    for (int i = 0; i < 10; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {D,0,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},
-      {E,E,0,0,0},{D,0,0,0,0},{D,0,0,0,0},{F,E,0,0,0},{E,F,0,0,0}
-    };
-    const void *ds[] = { bf_qk,bf_proj,bf_proj,bf_proj,bf_proj,bf_proj,bf_qk,bf_qk,bf_fc1,bf_fc2 };
-    uint64_t nb[] = {
-      (uint64_t)D*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,
-      (uint64_t)E*E*2,(uint64_t)D*2,(uint64_t)D*2,(uint64_t)F*E*2,(uint64_t)E*F*2
-    };
-    snprintf(path, sizeof path, "%s/qwen_image_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 10);
-  }
-  // 6. Sana Linear-Attention DiT + Mix-FFN (GLUMBConv 3x3 DWConv) + 32x DC-AE
-  {
-    const char *nm[] = {
-      "caption_projection.linear_1.weight",
-      "transformer_blocks.0.attn1.to_q.weight", "transformer_blocks.0.attn1.to_k.weight", "transformer_blocks.0.attn1.to_v.weight",
-      "transformer_blocks.0.attn1.to_out.0.weight",
-      "transformer_blocks.0.ff.conv_inverted.weight", "transformer_blocks.0.ff.conv_depth.weight", "transformer_blocks.0.ff.conv_point.weight"
-    };
-    ec_dtype_t dt[8]; int32_t rk[8] = { 2,2,2,2,2,2,4,2 };
-    for (int i = 0; i < 8; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},
-      {F,E,0,0,0},{F,1,3,3,0},{E,F,0,0,0}
-    };
-    const void *ds[] = { bf_proj,bf_proj,bf_proj,bf_proj,bf_proj,bf_fc1,bf_dw,bf_fc2 };
-    uint64_t nb[] = {
-      (uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,
-      (uint64_t)F*E*2,(uint64_t)F*9*2,(uint64_t)E*F*2
-    };
-    snprintf(path, sizeof path, "%s/sana_1600m_linear_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 8);
-  }
-  // 7. ACE-Step 1.5 (FP8_E4M3 Music 1D DiT)
-  {
-    const char *nm[] = { "acestep.transformer_blocks.0.attn.to_qkv.weight",
-                         "acestep.transformer_blocks.0.attn.to_qkv.weight.scale",
-                         "acestep.transformer_blocks.0.attn.to_out.weight",
-                         "acestep.transformer_blocks.0.ffn.w1.weight",
-                         "acestep.transformer_blocks.0.ffn.w2.weight" };
-    ec_dtype_t dt[] = { EC_DTYPE_FP8_E4M3, EC_DTYPE_F32, EC_DTYPE_FP8_E4M3, EC_DTYPE_FP8_E4M3, EC_DTYPE_FP8_E4M3 };
-    int32_t rk[] = { 2, 1, 2, 2, 2 };
-    int64_t sh[][5] = { {3*E,E,0,0,0}, {1,0,0,0,0}, {E,E,0,0,0}, {F,E,0,0,0}, {E,F,0,0,0} };
-    const void *ds[] = { fp8_qkv, &fp8_sc, fp8_prj, fp8_fc1, fp8_fc2 };
-    uint64_t nb[] = { (uint64_t)3*E*E, 4, (uint64_t)E*E, (uint64_t)F*E, (uint64_t)E*F };
-    snprintf(path, sizeof path, "%s/acestep_v1.5_xl_fp8.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 5);
-  }
-  // 8. TRELLIS.2 (BF16 Sparse O-Voxel SLAT 3D DiT)
-  {
-    const char *nm[] = { "slat_flow.blocks.0.self_attn.to_qkv.weight", "slat_flow.blocks.0.self_attn.to_out.weight",
-                         "slat_flow.blocks.0.mlp.fc1.weight", "slat_flow.blocks.0.mlp.fc2.weight" };
-    ec_dtype_t dt[] = { EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16 };
-    int32_t rk[] = { 2, 2, 2, 2 };
-    int64_t sh[][5] = { {3*E,E,0,0,0}, {E,E,0,0,0}, {F,E,0,0,0}, {E,F,0,0,0} };
-    const void *ds[] = { bf_qkv, bf_proj, bf_fc1, bf_fc2 };
-    uint64_t nb[] = { (uint64_t)3*E*E*2, (uint64_t)E*E*2, (uint64_t)F*E*2, (uint64_t)E*F*2 };
-    snprintf(path, sizeof path, "%s/trellis2_4b_ovoxel_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 4);
-  }
-  // 9. Wan 2.2 (BF16 Timestep-Routed High-Noise + Low-Noise MoE Video DiT)
-  {
-    const char *nm[] = {
-      "high_noise.blocks.0.self_attn.to_qkv.weight", "high_noise.blocks.0.self_attn.to_out.weight",
-      "high_noise.blocks.0.ffn.w1.weight", "high_noise.blocks.0.ffn.w2.weight",
-      "low_noise.blocks.0.self_attn.to_qkv.weight", "low_noise.blocks.0.self_attn.to_out.weight",
-      "low_noise.blocks.0.ffn.w1.weight", "low_noise.blocks.0.ffn.w2.weight"
-    };
-    ec_dtype_t dt[] = { EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16,
-                        EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16 };
-    int32_t rk[] = { 2,2,2,2, 2,2,2,2 };
-    int64_t sh[][5] = { {3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0},
-                        {3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0} };
-    const void *ds[] = { bf_qkv, bf_proj, bf_fc1, bf_fc2, bf_qkv, bf_proj, bf_fc1, bf_fc2 };
-    uint64_t nb[] = { (uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2,
-                      (uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2 };
-    snprintf(path, sizeof path, "%s/wan2.2_moe_video_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 8);
-  }
-  // 10. LTX-2.5 (BF16 Dual-Stream Video + Audio + Bidirectional A<->V Cross-Attn)
-  {
-    const char *nm[] = {
-      "video_blocks.0.self_attn.to_qkv.weight", "video_blocks.0.self_attn.to_out.weight",
-      "video_blocks.0.mlp.fc1.weight", "video_blocks.0.mlp.fc2.weight",
-      "audio_blocks.0.self_attn.to_qkv.weight", "audio_blocks.0.self_attn.to_out.weight",
-      "audio_blocks.0.mlp.fc1.weight", "audio_blocks.0.mlp.fc2.weight",
-      "video_blocks.0.av_cross_attn.to_q.weight", "video_blocks.0.av_cross_attn.to_k.weight",
-      "video_blocks.0.av_cross_attn.to_v.weight", "video_blocks.0.av_cross_attn.to_out.weight"
-    };
-    ec_dtype_t dt[12]; int32_t rk[12];
-    for (int i = 0; i < 12; i++) { dt[i] = EC_DTYPE_BF16; rk[i] = 2; }
-    int64_t sh[][5] = {
-      {3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0},
-      {3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0},
-      {E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0}
-    };
-    const void *ds[] = { bf_qkv,bf_proj,bf_fc1,bf_fc2, bf_qkv,bf_proj,bf_fc1,bf_fc2,
-                         bf_proj,bf_proj,bf_proj,bf_proj };
-    uint64_t nb[] = {
-      (uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2,
-      (uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2,
-      (uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2
-    };
-    snprintf(path, sizeof path, "%s/ltx2.5_dual_av_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 12);
-  }
-  // 11. HunyuanVideo (BF16 Dual+Single-Stream 3D Video MMDiT + 3D RoPE)
-  {
-    const char *nm[] = {
-      "double_blocks.0.img_attn_qkv.weight", "double_blocks.0.img_attn_proj.weight",
-      "double_blocks.0.img_attn_q_norm.weight", "double_blocks.0.img_attn_k_norm.weight",
-      "double_blocks.0.img_mlp.fc1.weight", "double_blocks.0.img_mlp.fc2.weight",
-      "double_blocks.0.txt_attn_qkv.weight", "double_blocks.0.txt_attn_proj.weight",
-      "double_blocks.0.txt_mlp.fc1.weight", "double_blocks.0.txt_mlp.fc2.weight",
-      "single_blocks.0.linear1.weight", "single_blocks.0.linear2.weight"
-    };
-    ec_dtype_t dt[12]; int32_t rk[12] = { 2,2,1,1,2,2,2,2,2,2,2,2 };
-    for (int i = 0; i < 12; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {3*E,E,0,0,0},{E,E,0,0,0},{D,0,0,0,0},{D,0,0,0,0},{F,E,0,0,0},{E,F,0,0,0},
-      {3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0}
-    };
-    const void *ds[] = { bf_qkv,bf_proj,bf_qk,bf_qk,bf_fc1,bf_fc2,bf_qkv,bf_proj,bf_fc1,bf_fc2,bf_qkv,bf_proj };
-    uint64_t nb[] = {
-      (uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)D*2,(uint64_t)D*2,(uint64_t)F*E*2,(uint64_t)E*F*2,
-      (uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2
-    };
-    snprintf(path, sizeof path, "%s/hunyuan_video_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 12);
-  }
-  // 12. CogVideoX-5B (BF16 3D Expert-AdaLN Video DiT)
-  {
-    const char *nm[] = {
-      "patch_embed.text_proj.weight", "transformer_blocks.0.norm1.linear.weight",
-      "transformer_blocks.0.attn1.to_q.weight", "transformer_blocks.0.attn1.to_k.weight", "transformer_blocks.0.attn1.to_v.weight",
-      "transformer_blocks.0.attn1.to_out.0.weight", "transformer_blocks.0.attn1.norm_q.weight", "transformer_blocks.0.attn1.norm_k.weight",
-      "transformer_blocks.0.ff.net.0.proj.weight", "transformer_blocks.0.ff.net.2.weight"
-    };
-    ec_dtype_t dt[10]; int32_t rk[10] = { 2,2,2,2,2,2,1,1,2,2 };
-    for (int i = 0; i < 10; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0},
-      {E,E,0,0,0},{D,0,0,0,0},{D,0,0,0,0},{F,E,0,0,0},{E,F,0,0,0}
-    };
-    const void *ds[] = { bf_proj,bf_proj,bf_proj,bf_proj,bf_proj,bf_proj,bf_qk,bf_qk,bf_fc1,bf_fc2 };
-    uint64_t nb[] = {
-      (uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2,
-      (uint64_t)E*E*2,(uint64_t)D*2,(uint64_t)D*2,(uint64_t)F*E*2,(uint64_t)E*F*2
-    };
-    snprintf(path, sizeof path, "%s/cogvideox_5b_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 10);
-  }
-  // 13. Wave 3: Mochi-1 AsymmDiT (BF16 Dual-Stream Asymmetric Video + Text 3D DiT)
-  {
-    const char *nm[] = {
-      "blocks.0.attn.qkv_x.weight", "blocks.0.attn.qkv_y.weight",
-      "blocks.0.attn.proj_x.weight", "blocks.0.attn.q_norm_x.weight", "blocks.0.attn.k_norm_x.weight",
-      "blocks.0.mlp_x.w1.weight", "blocks.0.mlp_x.w2.weight",
-      "blocks.0.mlp_y.w1.weight", "blocks.0.mlp_y.w2.weight"
-    };
-    ec_dtype_t dt[9]; int32_t rk[9] = { 2,2,2,1,1,2,2,2,2 };
-    for (int i = 0; i < 9; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {3*E,E,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0},{D,0,0,0,0},{D,0,0,0,0},
-      {F,E,0,0,0},{E,F,0,0,0},{F,E,0,0,0},{E,F,0,0,0}
-    };
-    const void *ds[] = { bf_qkv,bf_qkv,bf_proj,bf_qk,bf_qk,bf_fc1,bf_fc2,bf_fc1,bf_fc2 };
-    uint64_t nb[] = {
-      (uint64_t)3*E*E*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)D*2,(uint64_t)D*2,
-      (uint64_t)F*E*2,(uint64_t)E*F*2,(uint64_t)F*E*2,(uint64_t)E*F*2
-    };
-    snprintf(path, sizeof path, "%s/mochi1_asymmdit_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 9);
-  }
-  // 14. Wave 3: Stable Audio Open DiT (BF16 1D Audio DiT + Snake Oobleck Vocoder)
-  {
-    float snake_a[16];
-    for (int i = 0; i < 16; i++) snake_a[i] = 1.0f + 0.1f * (float)i;
-    const char *nm[] = {
-      "model.model.transformer.layers.0.self_attn.to_qkv.weight",
-      "model.model.transformer.layers.0.self_attn.to_out.weight",
-      "model.model.transformer.layers.0.ff.ff.0.proj.weight",
-      "model.model.transformer.layers.0.ff.ff.2.weight",
-      "pretransform.model.decoder.snake.alpha"
-    };
-    ec_dtype_t dt[5] = { EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_BF16, EC_DTYPE_F32 };
-    int32_t rk[5] = { 2,2,2,2,1 };
-    int64_t sh[][5] = { {3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0},{16,0,0,0,0} };
-    const void *ds[] = { bf_qkv, bf_proj, bf_fc1, bf_fc2, snake_a };
-    uint64_t nb[] = { (uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2, sizeof snake_a };
-    snprintf(path, sizeof path, "%s/stable_audio_open_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 5);
-  }
-  // 15. Wave 3: FLUX.1-Schnell (BF16 4-Step Distilled Dual+Single MMDiT, guidance-free)
-  {
-    const char *nm[] = {
-      "img_in.weight", "double_blocks.0.img_mod.lin.weight",
-      "double_blocks.0.img_attn.qkv.weight", "double_blocks.0.img_attn.proj.weight",
-      "double_blocks.0.img_mlp.0.weight", "double_blocks.0.img_mlp.2.weight",
-      "single_blocks.0.linear1.weight", "single_blocks.0.linear2.weight",
-      "single_blocks.0.modulation.lin.weight"
-    };
-    ec_dtype_t dt[9]; int32_t rk[9] = { 2,2,2,2,2,2,2,2,2 };
-    for (int i = 0; i < 9; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {E,64,0,0,0},{E,E,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0},
-      {F,E,0,0,0},{E,F,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0},{E,E,0,0,0}
-    };
-    const void *ds[] = { bf_in64,bf_proj,bf_qkv,bf_proj,bf_fc1,bf_fc2,bf_qkv,bf_proj,bf_proj };
-    uint64_t nb[] = {
-      (uint64_t)E*64*2,(uint64_t)E*E*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2,
-      (uint64_t)F*E*2,(uint64_t)E*F*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)E*E*2
-    };
-    snprintf(path, sizeof path, "%s/flux1_schnell_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 9);
-  }
-  // 16. Wave 3: Wan 2.2 VACE / Control (BF16 Control Branch + High/Low-Noise MoE Video DiT)
-  {
-    const char *nm[] = {
-      "vace_blocks.0.before_proj.weight", "vace_blocks.0.after_proj.weight",
-      "high_noise.blocks.0.self_attn.to_qkv.weight", "high_noise.blocks.0.self_attn.to_out.weight",
-      "high_noise.blocks.0.ffn.w1.weight", "high_noise.blocks.0.ffn.w2.weight",
-      "low_noise.blocks.0.self_attn.to_qkv.weight", "low_noise.blocks.0.self_attn.to_out.weight",
-      "low_noise.blocks.0.ffn.w1.weight", "low_noise.blocks.0.ffn.w2.weight"
-    };
-    ec_dtype_t dt[10]; int32_t rk[10] = { 2,2,2,2,2,2,2,2,2,2 };
-    for (int i = 0; i < 10; i++) dt[i] = EC_DTYPE_BF16;
-    int64_t sh[][5] = {
-      {E,E,0,0,0},{E,E,0,0,0},{3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0},
-      {3*E,E,0,0,0},{E,E,0,0,0},{F,E,0,0,0},{E,F,0,0,0}
-    };
-    const void *ds[] = { bf_proj,bf_proj,bf_qkv,bf_proj,bf_fc1,bf_fc2,bf_qkv,bf_proj,bf_fc1,bf_fc2 };
-    uint64_t nb[] = {
-      (uint64_t)E*E*2,(uint64_t)E*E*2,(uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2,
-      (uint64_t)3*E*E*2,(uint64_t)E*E*2,(uint64_t)F*E*2,(uint64_t)E*F*2
-    };
-    snprintf(path, sizeof path, "%s/wan2.2_vace_control_bf16.safetensors", out_dir);
-    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, 10);
+  for (size_t m = 0; m < sizeof(EC_FIXTURE_MODELS) / sizeof(EC_FIXTURE_MODELS[0]); m++) {
+    const ec_fix_model_t *fm = &EC_FIXTURE_MODELS[m];
+    int nt = fm->n_tensors;
+    if (nt <= 0) continue;
+    if (nt > 16) nt = 16;
+    for (int i = 0; i < nt; i++) {
+      uint8_t k = fm->tensors[i].kind;
+      nm[i] = fm->tensors[i].name;
+      dt[i] = templates[k].dt;
+      rk[i] = templates[k].rk;
+      memcpy(sh[i], templates[k].sh, sizeof sh[i]);
+      ds[i] = templates[k].ptr;
+      nb[i] = templates[k].nb;
+    }
+    snprintf(path, sizeof path, "%s/%s", out_dir, fm->filename);
+    rc |= ec_st_write_simple(path, nm, dt, rk, sh, ds, nb, nt);
   }
 
   free(bf_qkv); free(bf_proj); free(bf_fc1); free(bf_fc2);

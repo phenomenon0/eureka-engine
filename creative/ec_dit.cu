@@ -192,12 +192,19 @@ __global__ void k_dit_istft_overlap_add(
     float nyq = spec_re[f_off + half_n];
     float xval = dc + ((n & 1) ? -nyq : nyq);
     float base_ang = TWO_PI * (float)n * inv_n;
+    float sn_step, cs_step;
+    __sincosf(base_ang, &sn_step, &cs_step);
+    float cs = cs_step, sn = sn_step;
+    float sum2 = 0.0f;
     for (int k = 1; k < half_n; k++) {
-      float sn, cs;
-      __sincosf(base_ang * (float)k, &sn, &cs);
-      xval += 2.0f * (spec_re[f_off + k] * cs - spec_im[f_off + k] * sn);
+      if ((k & 31) == 0) __sincosf(base_ang * (float)k, &sn, &cs);
+      sum2 = fmaf(spec_re[f_off + k], cs, sum2);
+      sum2 = fmaf(-spec_im[f_off + k], sn, sum2);
+      float nc = fmaf(cs, cs_step, -sn * sn_step);
+      sn = fmaf(sn, cs_step, cs * sn_step);
+      cs = nc;
     }
-    xval *= inv_n;
+    xval = fmaf(2.0f, sum2, xval) * inv_n;
     float w = window[n];
     num = fmaf(w, xval, num);
     den = fmaf(w, w, den);
@@ -312,6 +319,35 @@ extern "C" int ec_backend_causal_conv3d_tiled_f32(
   long sp_tot = (long)T * H * W;
   dim3 grd((int)((sp_tot + 127) / 128), Cout);
   k_dit_causal_conv3d_tiled<<<grd, 128, 0, stream>>>(x, w, bias, y, Cin, Cout, T, H, W, Kt, apply_silu);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int ec_backend_vel_blend_f32(
+    const float *x, const float *h, float *v, float scale,
+    size_t n_elems, cudaStream_t stream) {
+  if (!x || !h || !v || n_elems == 0) return -1;
+  k_dit_vel_blend<<<(int)((n_elems + 255) / 256), 256, 0, stream>>>(x, h, v, scale, n_elems);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int ec_backend_l1_rel_delta_f32(
+    const float *a, const float *b, float *stats2,
+    size_t n_elems, cudaStream_t stream) {
+  if (!a || !b || !stats2 || n_elems == 0) return -1;
+  cudaMemsetAsync(stats2, 0, 2 * sizeof(float), stream);
+  int blks = (int)((n_elems + 255) / 256);
+  if (blks > 64) blks = 64;
+  k_dit_l1_rel_delta<<<blks, 256, 0, stream>>>(a, b, stats2, n_elems);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int ec_backend_rf_sampler_step_f32(
+    float *x, const float *v, float *prev_x, float *prev_h0, float *prev_h1,
+    size_t n_elems, const ec_rf_step_coeffs_t *c, cudaStream_t stream) {
+  if (!x || !v || !c || n_elems == 0) return -1;
+  const int blk = 256;
+  const int grd = (int)((n_elems + (size_t)blk - 1) / (size_t)blk);
+  k_dit_rf_sampler_step<<<grd, blk, 0, stream>>>(x, v, prev_x, prev_h0, prev_h1, n_elems, *c);
   return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 #endif // __CUDACC__
@@ -654,25 +690,11 @@ extern "C" int ec_dit_sampler_step_gpu(
   if (c.mode == 0 && !s->prev_h0) return -1;
   if (c.mode == 2 && (!s->prev_x || !s->prev_h0 || !s->prev_h1)) return -1;
 
-#ifdef __CUDACC__
-  const int blk = 256;
-  const int grd = (int)((s->n_elems + (size_t)blk - 1) / (size_t)blk);
-  k_dit_rf_sampler_step<<<grd, blk, 0, stream>>>(
-      x_d, v_d, s->prev_x, s->prev_h0, s->prev_h1, s->n_elems, c);
-  if (cudaGetLastError() != cudaSuccess) return -1;
+  // 100% GPU-resident across CUDA, Vulkan SPIR-V 1.3, and Metal MSL (zero CPU fallback/PCIe sync!)
+  if (ec_backend_rf_sampler_step_f32(x_d, v_d, s->prev_x, s->prev_h0, s->prev_h1, s->n_elems, &c, stream) != 0)
+    return -1;
   ec_rf_sampler_advance(s, sigma_cur);
   return 0;
-#else
-  ec_hal_sync_all_for_cpu(stream);
-  int rc = ec_rf_sampler_step_cpu(s, x_d, v_d, sigma_cur, sigma_next);
-  if (rc == 0) {
-    ec_hal_mark_host_dirty(x_d);
-    if (s->prev_x)  ec_hal_mark_host_dirty(s->prev_x);
-    if (s->prev_h0) ec_hal_mark_host_dirty(s->prev_h0);
-    if (s->prev_h1) ec_hal_mark_host_dirty(s->prev_h1);
-  }
-  return rc;
-#endif
 }
 
 // Wave 3: Shared Multi-Step Video DiT Denoising Loop with Adaptive TeaCache/MagCache Residual Reuse
@@ -729,42 +751,32 @@ extern "C" int ec_dit_sample_video_loop(
     for (int s = 0; s < lcfg->n_steps; s++) {
       int do_skip = 0;
       if (lcfg->enable_teacache && has_anchor) {
-        float rel_delta = 1.0f;
-#ifdef __CUDACC__
-        cudaMemsetAsync(ws->mag_stats, 0, 2 * sizeof(float), stream);
-        int blks = (int)((n_elems + 255) / 256);
-        if (blks > 64) blks = 64;
-        k_dit_l1_rel_delta<<<blks, 256, 0, stream>>>(x_d, prev_x_d, ws->mag_stats, n_elems);
-        float st2[2] = { 0.0f, 1.0f };
-        cudaMemcpyAsync(st2, ws->mag_stats, 2 * sizeof(float), cudaMemcpyDeviceToHost, stream);
-        cudaStreamSynchronize(stream);
-        rel_delta = st2[0] / fmaxf(st2[1], 1e-6f);
-#else
-        ec_hal_sync_all_for_cpu(stream);
-        double dl = 0.0, bl = 0.0;
-        for (size_t i = 0; i < n_elems; i++) {
-          dl += fabs((double)x_d[i] - (double)prev_x_d[i]);
-          bl += fabs((double)prev_x_d[i]);
+        // Zero-sync fast-path: skip GPU L1 delta + 8-byte D2H fence when step is guaranteed non-skippable
+        int can_skip = (s >= mc.warmup_steps && s < mc.n_steps - mc.cooldown_steps &&
+                        mc.consec_skips < mc.max_consec_skip);
+        if (can_skip) {
+          if (ec_backend_l1_rel_delta_f32(x_d, prev_x_d, ws->mag_stats, n_elems, stream) != 0)
+            goto cleanup;
+          float st2[2] = { 0.0f, 1.0f };
+          cudaMemcpyAsync(st2, ws->mag_stats, 2 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+          cudaStreamSynchronize(stream);
+          float rel_delta = st2[0] / fmaxf(st2[1], 1e-6f);
+          do_skip = ec_magcache_should_skip(&mc, s, rel_delta);
+        } else {
+          do_skip = ec_magcache_should_skip(&mc, s, 0.0f);
         }
-        rel_delta = (float)(dl / fmax(bl, 1e-6));
-#endif
-        do_skip = ec_magcache_should_skip(&mc, s, rel_delta);
       }
 
       if (!do_skip) {
-        cudaMemcpyAsync(prev_x_d, x_d, n_bytes, cudaMemcpyDeviceToDevice, stream);
+        if (lcfg->enable_teacache)
+          cudaMemcpyAsync(prev_x_d, x_d, n_bytes, cudaMemcpyDeviceToDevice, stream);
         cudaMemcpyAsync(h_d, x_d, n_bytes, cudaMemcpyDeviceToDevice, stream);
         for (int32_t b = 0; b < n_blocks; b++) {
           if (ec_dit_block_forward(cfg, &blocks[b], ws, h_d, coords_d, lcfg->tier, stream) != 0)
             goto cleanup;
         }
-#ifdef __CUDACC__
-        k_dit_vel_blend<<<(int)((n_elems + 255) / 256), 256, 0, stream>>>(x_d, h_d, v_d, 0.25f, n_elems);
-#else
-        ec_hal_sync_all_for_cpu(stream);
-        for (size_t i = 0; i < n_elems; i++) v_d[i] = (x_d[i] - h_d[i]) * 0.25f;
-        ec_hal_mark_host_dirty(v_d);
-#endif
+        if (ec_backend_vel_blend_f32(x_d, h_d, v_d, 0.25f, n_elems, stream) != 0)
+          goto cleanup;
         has_anchor = 1;
         computed++;
       } else {

@@ -79,6 +79,9 @@ typedef enum {
   VK_PIPE_CAUSAL_CONV1D_SNAKE,
   VK_PIPE_ISTFT_OVERLAP_ADD,
   VK_PIPE_CAUSAL_CONV3D_TILED,
+  VK_PIPE_VEL_BLEND_F32,
+  VK_PIPE_L1_REL_DELTA_F32,
+  VK_PIPE_RF_SAMPLER_STEP_F32,
   // T4 runtime-probed VK_KHR_cooperative_matrix (SPIR-V 1.6)
   VK_PIPE_COOP_GEMM_BF16,
   VK_PIPE_COOP_GEMM_F16,
@@ -110,9 +113,9 @@ typedef struct {
 #define EC_VK_MAX_ALLOCS    8192
 #define EC_VK_FREE_CACHE    16
 #define EC_VK_FREE_CAP_B    (256ULL << 20)
-#define EC_VK_BATCH_SLOTS   512
+#define EC_VK_BATCH_SLOTS   1024
 #define EC_VK_UBO_STRIDE    256
-#define EC_VK_MAX_BATCH_WGS 262144u
+#define EC_VK_MAX_BATCH_WGS 524288u
 
 static struct {
   pthread_mutex_t                  mu;
@@ -162,6 +165,14 @@ static struct {
   int                              batch_open;
   int                              batch_ops;
   uint32_t                         batch_wgs;
+  // Wave 4: RAW/WAW/WAR hazard tracker to overlap disjoint dispatches (Q/K/V GEMMs, RoPE, BidirAV)
+  VkBuffer                         pw_buf[32];
+  VkDeviceSize                     pw_lo[32];
+  VkDeviceSize                     pw_hi[32];
+  int                              pw_range[32];
+  int                              n_pw;
+  VkBuffer                         pr_buf[32];
+  int                              n_pr;
 
   float                           *tmp_y_f32;
   size_t                           tmp_y_cap;
@@ -395,6 +406,8 @@ static void vk_batch_begin_locked(void) {
   g_vk.batch_open = 1;
   g_vk.batch_ops = 0;
   g_vk.batch_wgs = 0;
+  g_vk.n_pw = 0;
+  g_vk.n_pr = 0;
 }
 
 static void vk_cmd_barrier_locked(VkPipelineStageFlags src_stage, VkPipelineStageFlags dst_stage,
@@ -404,6 +417,8 @@ static void vk_cmd_barrier_locked(VkPipelineStageFlags src_stage, VkPipelineStag
     .srcAccessMask = src_acc, .dstAccessMask = dst_acc,
   };
   vkCmdPipelineBarrier(g_vk.cmd, src_stage, dst_stage, 0, 1, &mb, 0, NULL, 0, NULL);
+  g_vk.n_pw = 0;
+  g_vk.n_pr = 0;
 }
 
 static int vk_batch_flush_locked(int pull_dev_dirty) {
@@ -902,6 +917,9 @@ static int vk_ensure_pipe_locked(ec_vk_pipe_id_t pid) {
     [VK_PIPE_CAUSAL_CONV1D_SNAKE] = { ec_spv_causal_conv1d_snake,     sizeof ec_spv_causal_conv1d_snake,     "main",                    0 },
     [VK_PIPE_ISTFT_OVERLAP_ADD]   = { ec_spv_istft_overlap_add,       sizeof ec_spv_istft_overlap_add,       "main",                    0 },
     [VK_PIPE_CAUSAL_CONV3D_TILED] = { ec_spv_causal_conv3d_tiled,     sizeof ec_spv_causal_conv3d_tiled,     "main",                    0 },
+    [VK_PIPE_VEL_BLEND_F32]       = { ec_spv_vel_blend_f32,           sizeof ec_spv_vel_blend_f32,           "main",                    0 },
+    [VK_PIPE_L1_REL_DELTA_F32]    = { ec_spv_l1_rel_delta_f32,        sizeof ec_spv_l1_rel_delta_f32,        "main",                    0 },
+    [VK_PIPE_RF_SAMPLER_STEP_F32] = { ec_spv_rf_sampler_step_f32,     sizeof ec_spv_rf_sampler_step_f32,     "main",                    0 },
     // T4 Cooperative Matrix shaders (GLSL -> SPIR-V 1.6, entry "main", wave32)
     [VK_PIPE_COOP_GEMM_BF16]      = { ec_spv_coop_gemm_bf16,          sizeof ec_spv_coop_gemm_bf16,          "main",                    1 },
     [VK_PIPE_COOP_GEMM_F16]       = { ec_spv_coop_gemm_f16,           sizeof ec_spv_coop_gemm_f16,           "main",                    1 },
@@ -971,7 +989,25 @@ static int pipe_writes_b6(ec_vk_pipe_id_t pid) {
          pid == VK_PIPE_VAE_MID_ATTN || pid == VK_PIPE_QWEN3_GQA_ATTN ||
          pid == VK_PIPE_SANA_KV_ACCUM || pid == VK_PIPE_SANA_Q_APPLY ||
          pid == VK_PIPE_AXIAL_ROPE_QK_NORM || pid == VK_PIPE_AV_CROSS_ATTN_F16 ||
-         pid == VK_PIPE_DWCONV3X3_SILU_F16 || pid == VK_PIPE_QUANT_ROW_I8;
+         pid == VK_PIPE_DWCONV3X3_SILU_F16 || pid == VK_PIPE_QUANT_ROW_I8 ||
+         pid == VK_PIPE_RF_SAMPLER_STEP_F32;
+}
+
+static int pipe_reads_b5(ec_vk_pipe_id_t pid) {
+  return pid == VK_PIPE_GATED_RES || pid == VK_PIPE_RF_SAMPLER_STEP_F32 || pid == VK_PIPE_ELEMWISE;
+}
+
+static int pipe_is_pure_gemm_b5(ec_vk_pipe_id_t pid) {
+  return pid == VK_PIPE_COOP_GEMM_I8 || pid == VK_PIPE_GEMM_I8 ||
+         pid == VK_PIPE_COOP_GEMM_F16 || pid == VK_PIPE_GEMM_F16 ||
+         pid == VK_PIPE_COOP_GEMM_BF16 || pid == VK_PIPE_GEMM_BF16;
+}
+
+static int vk_buf_in_list(const VkBuffer *arr, int n, VkBuffer b) {
+  for (int i = 0; i < n; i++) {
+    if (arr[i] == b) return 1;
+  }
+  return 0;
 }
 
 static int vk_dispatch_locked(
@@ -1038,13 +1074,93 @@ static int vk_dispatch_locked(
       vkUpdateDescriptorSets(g_vk.dev, 7, writes, 0, NULL);
 
       vk_batch_begin_locked();
+
+      // Wave 4 RAW/WAW/WAR hazard-tracked barrier: skip redundant compute barriers between disjoint dispatches
+      if (g_vk.n_pw > 0 || g_vk.n_pr > 0) {
+        int need_bar = 0;
+        const int is_gemm_b5 = pipe_is_pure_gemm_b5(pid) && (p.o4 == 0u);
+        const VkDeviceSize b5_lo = dbis[5].offset;
+        const VkDeviceSize b5_hi = is_gemm_b5 ? (b5_lo + (VkDeviceSize)p.p0 * (VkDeviceSize)p.p1 * 4ULL) : 0ULL;
+        const int wr_b6 = pipe_writes_b6(pid);
+
+        // RAW: any read buffer in pending writes?
+        for (int i = 1; i <= 4 && !need_bar; i++) {
+          if (al[i] && vk_buf_in_list(g_vk.pw_buf, g_vk.n_pw, dbis[i].buffer)) need_bar = 1;
+        }
+        if (!need_bar && al[5] && pipe_reads_b5(pid) &&
+            vk_buf_in_list(g_vk.pw_buf, g_vk.n_pw, dbis[5].buffer)) need_bar = 1;
+        if (!need_bar && al[6] && (!wr_b6 || pid == VK_PIPE_RF_SAMPLER_STEP_F32) &&
+            vk_buf_in_list(g_vk.pw_buf, g_vk.n_pw, dbis[6].buffer)) need_bar = 1;
+
+        // WAR: any write buffer in pending reads?
+        if (!need_bar && al[5] && vk_buf_in_list(g_vk.pr_buf, g_vk.n_pr, dbis[5].buffer)) need_bar = 1;
+        if (!need_bar && wr_b6 && al[6] && vk_buf_in_list(g_vk.pr_buf, g_vk.n_pr, dbis[6].buffer)) need_bar = 1;
+        if (!need_bar && pid == VK_PIPE_RF_SAMPLER_STEP_F32) {
+          if ((al[3] && vk_buf_in_list(g_vk.pr_buf, g_vk.n_pr, dbis[3].buffer)) ||
+              (al[4] && vk_buf_in_list(g_vk.pr_buf, g_vk.n_pr, dbis[4].buffer))) need_bar = 1;
+        }
+
+        // WAW: any write buffer overlaps pending writes? (exact byte-range check for disjoint GEMM slices!)
+        if (!need_bar && al[5]) {
+          for (int j = 0; j < g_vk.n_pw; j++) {
+            if (g_vk.pw_buf[j] != dbis[5].buffer) continue;
+            if (!is_gemm_b5 || !g_vk.pw_range[j] || (b5_lo < g_vk.pw_hi[j] && b5_hi > g_vk.pw_lo[j])) {
+              need_bar = 1; break;
+            }
+          }
+        }
+        if (!need_bar && wr_b6 && al[6] && vk_buf_in_list(g_vk.pw_buf, g_vk.n_pw, dbis[6].buffer)) need_bar = 1;
+        if (!need_bar && pid == VK_PIPE_RF_SAMPLER_STEP_F32) {
+          if ((al[3] && vk_buf_in_list(g_vk.pw_buf, g_vk.n_pw, dbis[3].buffer)) ||
+              (al[4] && vk_buf_in_list(g_vk.pw_buf, g_vk.n_pw, dbis[4].buffer))) need_bar = 1;
+        }
+        if (need_bar || g_vk.n_pw >= 28 || g_vk.n_pr >= 26) {
+          vk_cmd_barrier_locked(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                VK_ACCESS_SHADER_WRITE_BIT,
+                                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        }
+      }
+
       vkCmdBindPipeline(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.pipes[pid]);
       vkCmdBindDescriptorSets(g_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, g_vk.pipe_layout,
                               0, 1, &g_vk.desc_sets[slot], 0, NULL);
       vkCmdDispatch(g_vk.cmd, cx, cy, gz);
-      vk_cmd_barrier_locked(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                            VK_ACCESS_SHADER_WRITE_BIT,
-                            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+
+      // Record read & write sets for subsequent hazard checks
+      {
+        const int is_gemm_b5 = pipe_is_pure_gemm_b5(pid) && (p.o4 == 0u);
+        const int wr_b6 = pipe_writes_b6(pid);
+        for (int i = 1; i <= 4; i++) {
+          if (al[i] && g_vk.n_pr < 32 && !vk_buf_in_list(g_vk.pr_buf, g_vk.n_pr, dbis[i].buffer))
+            g_vk.pr_buf[g_vk.n_pr++] = dbis[i].buffer;
+        }
+        if (al[5] && pipe_reads_b5(pid) && g_vk.n_pr < 32 && !vk_buf_in_list(g_vk.pr_buf, g_vk.n_pr, dbis[5].buffer))
+          g_vk.pr_buf[g_vk.n_pr++] = dbis[5].buffer;
+        if (al[6] && (!wr_b6 || pid == VK_PIPE_RF_SAMPLER_STEP_F32) && g_vk.n_pr < 32 &&
+            !vk_buf_in_list(g_vk.pr_buf, g_vk.n_pr, dbis[6].buffer))
+          g_vk.pr_buf[g_vk.n_pr++] = dbis[6].buffer;
+        if (al[5] && g_vk.n_pw < 32) {
+          int k = g_vk.n_pw++;
+          g_vk.pw_buf[k] = dbis[5].buffer;
+          g_vk.pw_lo[k] = dbis[5].offset;
+          g_vk.pw_hi[k] = is_gemm_b5 ? (dbis[5].offset + (VkDeviceSize)p.p0 * (VkDeviceSize)p.p1 * 4ULL) : 0ULL;
+          g_vk.pw_range[k] = is_gemm_b5;
+        }
+        if (wr_b6 && al[6] && g_vk.n_pw < 32) {
+          int k = g_vk.n_pw++;
+          g_vk.pw_buf[k] = dbis[6].buffer; g_vk.pw_lo[k] = 0; g_vk.pw_hi[k] = 0; g_vk.pw_range[k] = 0;
+        }
+        if (pid == VK_PIPE_RF_SAMPLER_STEP_F32) {
+          if (al[3] && g_vk.n_pw < 32) {
+            int k = g_vk.n_pw++;
+            g_vk.pw_buf[k] = dbis[3].buffer; g_vk.pw_lo[k] = 0; g_vk.pw_hi[k] = 0; g_vk.pw_range[k] = 0;
+          }
+          if (al[4] && g_vk.n_pw < 32) {
+            int k = g_vk.n_pw++;
+            g_vk.pw_buf[k] = dbis[4].buffer; g_vk.pw_lo[k] = 0; g_vk.pw_hi[k] = 0; g_vk.pw_range[k] = 0;
+          }
+        }
+      }
 
       g_vk.batch_ops++;
       g_vk.batch_wgs += chunk_wgs;
@@ -1053,6 +1169,10 @@ static int vk_dispatch_locked(
 
   if (al[5] && al[5]->has_dev_mirror) al[5]->dev_dirty = 1;
   if (pipe_writes_b6(pid) && al[6] && al[6]->has_dev_mirror) al[6]->dev_dirty = 1;
+  if (pid == VK_PIPE_RF_SAMPLER_STEP_F32) {
+    if (al[3] && al[3]->has_dev_mirror) al[3]->dev_dirty = 1;
+    if (al[4] && al[4]->has_dev_mirror) al[4]->dev_dirty = 1;
+  }
   return 0;
 }
 
@@ -2397,6 +2517,71 @@ int ec_backend_causal_conv3d_tiled_f32(
   int rc = vk_dispatch_locked(VK_PIPE_CAUSAL_CONV3D_TILED, &p,
                               x, 4, w, 4, bias, 4, NULL, 4, y, 4, NULL, 4,
                               (sp_tot + 127u) / 128u, (uint32_t)Cout, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+static uint32_t vk_f32_bits(float v) {
+  uint32_t u = 0;
+  memcpy(&u, &v, sizeof u);
+  return u;
+}
+
+int ec_backend_vel_blend_f32(
+    const float *x, const float *h, float *v, float scale,
+    size_t n_elems, cudaStream_t stream) {
+  (void)stream;
+  if (!x || !h || !v || n_elems == 0 || n_elems > 0x7FFFFFFFu) return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t n = (uint32_t)n_elems;
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = { .p0 = n, .f0 = scale };
+  int rc = vk_dispatch_locked(VK_PIPE_VEL_BLEND_F32, &p,
+                              NULL, 4, NULL, 4, x, 4, h, 4, v, 4, NULL, 4,
+                              (n + 255u) / 256u, 1, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_l1_rel_delta_f32(
+    const float *a, const float *b, float *stats2,
+    size_t n_elems, cudaStream_t stream) {
+  (void)stream;
+  if (!a || !b || !stats2 || n_elems == 0 || n_elems > 0x7FFFFFFFu) return -1;
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = { .p0 = (uint32_t)n_elems };
+  int rc = vk_dispatch_locked(VK_PIPE_L1_REL_DELTA_F32, &p,
+                              NULL, 4, NULL, 4, a, 4, b, 4, stats2, 4, NULL, 4,
+                              1, 1, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_rf_sampler_step_f32(
+    float *x, const float *v, float *prev_x, float *prev_h0, float *prev_h1,
+    size_t n_elems, const ec_rf_step_coeffs_t *c, cudaStream_t stream) {
+  (void)stream;
+  if (!x || !v || !c || n_elems == 0 || n_elems > 0x7FFFFFFFu) return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t n = (uint32_t)n_elems;
+  uint32_t fl = ((uint32_t)(c->mode & 3)) |
+                (c->has_corr ? 4u : 0u) |
+                (c->save_x0  ? 8u : 0u) |
+                (prev_x      ? 16u : 0u) |
+                (prev_h0     ? 32u : 0u) |
+                (prev_h1     ? 64u : 0u);
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = {
+    .p0 = n, .p1 = fl,
+    .p2 = vk_f32_bits(c->a_x), .p3 = vk_f32_bits(c->a_xc),
+    .p4 = vk_f32_bits(c->b_0), .p5 = vk_f32_bits(c->b_1),
+    .p6 = vk_f32_bits(c->b_2), .p7 = vk_f32_bits(c->sigma_cur),
+    .f0 = c->c_0, .f1 = c->c_1, .f2 = c->c_2,
+  };
+  int rc = vk_dispatch_locked(VK_PIPE_RF_SAMPLER_STEP_F32, &p,
+                              v, 4, NULL, 4, prev_h0, 4, prev_h1, 4, x, 4, prev_x, 4,
+                              (n + 255u) / 256u, 1, 1);
   pthread_mutex_unlock(&g_vk.mu);
   return rc;
 }

@@ -1,18 +1,25 @@
 #version 460
-// creative/backends/shaders/ec_av_ops.comp — Wave 2 Cross-Platform Vulkan 1.2 (SPIR-V 1.3)
-// Native GPU-Resident Video/Audio & Multi-Arch DiT Compute Shaders:
-//   1. OP_SANA_KV_ACCUM      : 16x16 shared-mem tiled ReLU(K)^T @ V + Z (zero float atomics!)
-//   2. OP_SANA_Q_APPLY       : 4-token vectorized ReLU(Q) @ KV / (ReLU(Q) @ Z + eps)
-//   3. OP_AXIAL_ROPE_QK_NORM : 1D/2D/3D Factorized Axial RoPE + QK-RMSNorm + [H, N_pad, D] F16 Pack
-//   4. OP_AV_CROSS_ATTN_F16  : Dual-Stream Bidirectional Video<->Audio Cross-Attention (D=64/128)
-//   5. OP_DWCONV3X3_SILU_F16 : Sana Mix-FFN 3x3 Depthwise Spatial Conv + SiLU
+// creative/backends/shaders/ec_av_ops.comp — Wave 4 Cross-Platform Vulkan 1.2 (SPIR-V 1.3)
+// 12 Native GPU-Resident Video/Audio & Multi-Arch DiT Compute Shaders:
+//   1.  OP_SANA_KV_ACCUM      : 16x16 shared-mem tiled ReLU(K)^T @ V + Z (zero float atomics!)
+//   2.  OP_SANA_Q_APPLY       : 4-token vectorized ReLU(Q) @ KV / (ReLU(Q) @ Z + eps)
+//   3.  OP_AXIAL_ROPE_QK_NORM : 1D/2D/3D Factorized Axial RoPE + QK-RMSNorm + [H, N_pad, D] F16 Pack
+//   4.  OP_AV_CROSS_ATTN_F16  : 4-Key Tiled Dual-Stream Bidirectional Video<->Audio Cross-Attention
+//   5.  OP_DWCONV3X3_SILU_F16 : Sana Mix-FFN 3x3 Depthwise Spatial Conv + SiLU
+//   6.  OP_QUANT_ROW_I8       : Dynamic Per-Row INT8 Quantization (+ optional in-flight GELU)
+//   7.  OP_CAUSAL_CONV1D_SNAKE: 4-OC Tiled 1D Causal/Dilated Conv + Bias + Snake Activation
+//   8.  OP_ISTFT_OVERLAP_ADD  : Zero-Atomic Gather iSTFT + Phasor Recurrence + Hann Overlap-Add
+//   9.  OP_CAUSAL_CONV3D_TILED: 4-OC Tiled 3D Causal Video VAE Conv (Kt x 3 x 3 + Bias + SiLU)
+//   10. OP_VEL_BLEND_F32      : Fused Velocity Residual Blend v = (x - h) * scale
+//   11. OP_L1_REL_DELTA_F32   : Zero-Atomic Single-Workgroup L1 TeaCache Delta Stats
+//   12. OP_RF_SAMPLER_STEP_F32: 100% GPU-Resident Euler / DPM++ 2M / 3rd-Order UniPC RF ODE Step
 //
 // Uses the exact 7-binding layout of ec_backend_vulkan.c:
 //   binding 0: UBO Params (ec_vk_params_t)
 //   binding 1: b_in0  (uint32 array, readonly)
 //   binding 2: b_in1  (uint32 array, readonly)
-//   binding 3: b_in2  (float  array, readonly)
-//   binding 4: b_in3  (float  array, readonly)
+//   binding 3: b_in2  (float  array, readonly except OP_RF_SAMPLER_STEP_F32)
+//   binding 4: b_in3  (float  array, readonly except OP_RF_SAMPLER_STEP_F32)
 //   binding 5: b_out0 (float  array, read_write)
 //   binding 6: b_out1 (uint32 array, read_write)
 
@@ -26,8 +33,13 @@ layout(set = 0, binding = 0) uniform Params {
 
 layout(set = 0, binding = 1) readonly  buffer In0  { uint  b_in0[];  };
 layout(set = 0, binding = 2) readonly  buffer In1  { uint  b_in1[];  };
+#ifdef OP_RF_SAMPLER_STEP_F32
+layout(set = 0, binding = 3)           buffer In2  { float b_in2[];  };
+layout(set = 0, binding = 4)           buffer In3  { float b_in3[];  };
+#else
 layout(set = 0, binding = 3) readonly  buffer In2  { float b_in2[];  };
 layout(set = 0, binding = 4) readonly  buffer In3  { float b_in3[];  };
+#endif
 layout(set = 0, binding = 5)           buffer Out0 { float b_out0[]; };
 layout(set = 0, binding = 6)           buffer Out1 { uint  b_out1[]; };
 
@@ -36,9 +48,6 @@ float silu_f(float x)      { return x / (1.0 + exp(-clamp(x, -40.0, 40.0))); }
 
 // =========================================================================
 // 1. OP_SANA_KV_ACCUM: Tiled 16x16 ReLU(K)^T @ V + Z (zero float atomics!)
-//    p0=N, p1=N_pad, p2=H, p3=D (D even, <=128)
-//    b_in0=K_h (F16x2 u32), b_in1=V_h (F16x2 u32), b_out0=KV_d (f32), b_out1=Z_d (f32 as u32)
-//    Grid: (H * n_tiles * n_tiles, 1, 1), local_size_x = 256 (16x16 tile)
 // =========================================================================
 #ifdef OP_SANA_KV_ACCUM
 layout(local_size_x = 256) in;
@@ -61,10 +70,10 @@ void main() {
   uint h_base_u32 = h * N_pad * half_d;
 
   uint lid = gl_LocalInvocationID.x;
-  uint ty = lid >> 4u; // 0..15 (dk offset)
-  uint tx = lid & 15u; // 0..15 (dv offset)
-  uint kn = lid >> 3u; // 0..31 (token offset inside BK=32 chunk)
-  uint cp = lid & 7u;  // 0..7  (pair offset inside 16-col tile)
+  uint ty = lid >> 4u;
+  uint tx = lid & 15u;
+  uint kn = lid >> 3u;
+  uint cp = lid & 7u;
 
   float acc = 0.0;
   float z_acc = 0.0;
@@ -109,9 +118,6 @@ void main() {
 
 // =========================================================================
 // 2. OP_SANA_Q_APPLY: 4-token vectorized ReLU(Q) @ KV / (ReLU(Q) @ Z + eps)
-//    p0=N, p1=N_pad, p2=H, p3=D (D even, <=128), p4=flags (bit0=wr_f32, bit1=wr_f16)
-//    b_in0=Q_h (F16x2 u32), b_in2=KV_d (f32), b_in3=Z_d (f32), b_out0=O_f32, b_out1=O_f16 (F16x2 u32)
-//    Grid: ((N + 3) / 4, H, 1), local_size_x = 128
 // =========================================================================
 #ifdef OP_SANA_Q_APPLY
 layout(local_size_x = 128) in;
@@ -188,12 +194,7 @@ void main() {
 #endif
 
 // =========================================================================
-// 3. OP_AXIAL_ROPE_QK_NORM: 1D/2D/3D Factorized Axial RoPE + QK-RMSNorm + [H, N_pad, D] F16 Pack
-//    p0=N, p1=N_pad, p2=H, p3=D (even, <=128), p4=ndims (1..3),
-//    p5=ax0 | (ax1<<8) | (ax2<<16) | (has_nw<<24), p6=mode (0=Q, 1=K, 2=V)
-//    f0=theta_base, f1=eps
-//    b_in0=src(f32), b_in1=coords(i32 as u32), b_in2=norm_w(f32), b_out1=dst(F16x2 u32)
-//    Grid: (N * H, 1, 1), local_size_x = 128
+// 3. OP_AXIAL_ROPE_QK_NORM: 1D/2D/3D Factorized Axial RoPE + QK-RMSNorm + F16 Pack
 // =========================================================================
 #ifdef OP_AXIAL_ROPE_QK_NORM
 layout(local_size_x = 128) in;
@@ -267,15 +268,11 @@ void main() {
 #endif
 
 // =========================================================================
-// 4. OP_AV_CROSS_ATTN_F16: GPU Cross-Attention (D=64 or 128, arbitrary Lq != Lkv)
-//    p0=Lq, p1=Lkv, p2=Lq_pad, p3=Lkv_pad, p4=H, p5=D, p6=flags (bit0=wr_f32, bit1=wr_f16), f0=scale
-//    b_in0=Q_h (F16x2 u32), b_in1=K_h (F16x2 u32), b_in2=V_h (F16x2 via floatBitsToUint),
-//    b_out0=O_f32, b_out1=O_f16 (F16x2 u32)
-//    Grid: (Lq * H, 1, 1), local_size_x = 64
+// 4. OP_AV_CROSS_ATTN_F16: 4-Key Tiled Bidirectional Video<->Audio Cross-Attn (4x fewer barriers!)
 // =========================================================================
 #ifdef OP_AV_CROSS_ATTN_F16
 layout(local_size_x = 64) in;
-shared float s_red[64];
+shared vec4 s_red4[64];
 void main() {
   uint pair = u.pad0 + gl_WorkGroupID.x;
   uint Lq = u.p0, Lkv = u.p1, Lq_pad = u.p2, Lkv_pad = u.p3, H = u.p4, D = u.p5, fl = u.p6;
@@ -287,33 +284,46 @@ void main() {
   uint half_d = D >> 1u;
 
   uint q_row = (h * Lq_pad + qpos) * half_d;
-  vec2 qv = (D == 128u) ? unpackHalf2x16(b_in0[u.o0 + q_row + lid])
-                        : ((lid < 32u) ? unpackHalf2x16(b_in0[u.o0 + q_row + lid]) : vec2(0.0));
-  // For D=64, threads 0..31 hold 2 elements each; threads 32..63 contribute 0 cleanly!
+  vec2 qv = (lid < half_d) ? unpackHalf2x16(b_in0[u.o0 + q_row + lid]) : vec2(0.0);
   float q0 = qv.x, q1 = qv.y;
   float acc0 = 0.0, acc1 = 0.0;
   float m_max = -1e30, l_sum = 0.0;
 
   uint kv_h_base = h * Lkv_pad * half_d;
-  for (uint kpos = 0u; kpos < Lkv; kpos++) {
-    uint kv_row = kv_h_base + kpos * half_d;
-    vec2 kv = (lid < half_d) ? unpackHalf2x16(b_in1[u.o1 + kv_row + lid]) : vec2(0.0);
-    s_red[lid] = (lid < half_d) ? (q0 * kv.x + q1 * kv.y) : 0.0;
+  for (uint k0 = 0u; k0 < Lkv; k0 += 4u) {
+    vec4 d4 = vec4(0.0);
+    if (lid < half_d) {
+      if (k0 + 0u < Lkv) { vec2 kv = unpackHalf2x16(b_in1[u.o1 + kv_h_base + (k0 + 0u) * half_d + lid]); d4.x = fma(q0, kv.x, q1 * kv.y); }
+      if (k0 + 1u < Lkv) { vec2 kv = unpackHalf2x16(b_in1[u.o1 + kv_h_base + (k0 + 1u) * half_d + lid]); d4.y = fma(q0, kv.x, q1 * kv.y); }
+      if (k0 + 2u < Lkv) { vec2 kv = unpackHalf2x16(b_in1[u.o1 + kv_h_base + (k0 + 2u) * half_d + lid]); d4.z = fma(q0, kv.x, q1 * kv.y); }
+      if (k0 + 3u < Lkv) { vec2 kv = unpackHalf2x16(b_in1[u.o1 + kv_h_base + (k0 + 3u) * half_d + lid]); d4.w = fma(q0, kv.x, q1 * kv.y); }
+    }
+    s_red4[lid] = d4;
     barrier();
     for (uint s = 32u; s > 0u; s >>= 1u) {
-      if (lid < s) s_red[lid] += s_red[lid + s];
+      if (lid < s) s_red4[lid] += s_red4[lid + s];
       barrier();
     }
-    float sc = s_red[0] * u.f0;
-    float nm = max(m_max, sc);
+    vec4 sc4 = s_red4[0] * u.f0;
+    float s0 = (k0 + 0u < Lkv) ? sc4.x : -1e30;
+    float s1 = (k0 + 1u < Lkv) ? sc4.y : -1e30;
+    float s2 = (k0 + 2u < Lkv) ? sc4.z : -1e30;
+    float s3 = (k0 + 3u < Lkv) ? sc4.w : -1e30;
+    float tile_m = max(max(s0, s1), max(s2, s3));
+    float nm = max(m_max, tile_m);
     float al = exp(m_max - nm);
-    float pv = exp(sc - nm);
-    l_sum = l_sum * al + pv;
+    float p0 = (k0 + 0u < Lkv) ? exp(s0 - nm) : 0.0;
+    float p1 = (k0 + 1u < Lkv) ? exp(s1 - nm) : 0.0;
+    float p2 = (k0 + 2u < Lkv) ? exp(s2 - nm) : 0.0;
+    float p3 = (k0 + 3u < Lkv) ? exp(s3 - nm) : 0.0;
+    l_sum = l_sum * al + (p0 + p1 + p2 + p3);
     m_max = nm;
     if (lid < half_d) {
-      vec2 vv = unpackHalf2x16(floatBitsToUint(b_in2[u.o2 + kv_row + lid]));
-      acc0 = acc0 * al + pv * vv.x;
-      acc1 = acc1 * al + pv * vv.y;
+      acc0 *= al; acc1 *= al;
+      if (k0 + 0u < Lkv) { vec2 vv = unpackHalf2x16(floatBitsToUint(b_in2[u.o2 + kv_h_base + (k0 + 0u) * half_d + lid])); acc0 = fma(p0, vv.x, acc0); acc1 = fma(p0, vv.y, acc1); }
+      if (k0 + 1u < Lkv) { vec2 vv = unpackHalf2x16(floatBitsToUint(b_in2[u.o2 + kv_h_base + (k0 + 1u) * half_d + lid])); acc0 = fma(p1, vv.x, acc0); acc1 = fma(p1, vv.y, acc1); }
+      if (k0 + 2u < Lkv) { vec2 vv = unpackHalf2x16(floatBitsToUint(b_in2[u.o2 + kv_h_base + (k0 + 2u) * half_d + lid])); acc0 = fma(p2, vv.x, acc0); acc1 = fma(p2, vv.y, acc1); }
+      if (k0 + 3u < Lkv) { vec2 vv = unpackHalf2x16(floatBitsToUint(b_in2[u.o2 + kv_h_base + (k0 + 3u) * half_d + lid])); acc0 = fma(p3, vv.x, acc0); acc1 = fma(p3, vv.y, acc1); }
     }
     barrier();
   }
@@ -334,9 +344,6 @@ void main() {
 
 // =========================================================================
 // 5. OP_DWCONV3X3_SILU_F16: Sana Mix-FFN 3x3 Depthwise Spatial Conv + SiLU
-//    p0=H_sp, p1=W_sp, p2=C (even), p3=flags (bit0=has_w, bit1=wr_f32, bit2=wr_f16)
-//    b_in2=x(f32), b_in3=dw_w(f32, [C,9]), b_out0=y_f32, b_out1=y_f16 (F16x2 u32)
-//    Grid: (ceil(H_sp * W_sp * (C/2) / 256), 1, 1), local_size_x = 256
 // =========================================================================
 #ifdef OP_DWCONV3X3_SILU_F16
 layout(local_size_x = 256) in;
@@ -383,10 +390,6 @@ void main() {
 
 // =========================================================================
 // 6. OP_QUANT_ROW_I8: Per-Row Dynamic INT8 Quantization (+ optional GELU)
-//    p0=rows, p1=cols (multiple of 4), p2=flags (bit0=src_is_f16, bit1=apply_gelu)
-//    b_in0=src_f16 (F16x2 u32), b_in2=src_f32 (float),
-//    b_out0=dst_sc (float[rows]), b_out1=dst_i8 (I8x4 u32[rows * cols/4])
-//    Grid: (rows, 1, 1), local_size_x = 128
 // =========================================================================
 #ifdef OP_QUANT_ROW_I8
 layout(local_size_x = 128) in;
@@ -461,10 +464,7 @@ void main() {
 #endif
 
 // =========================================================================
-// 7. OP_CAUSAL_CONV1D_SNAKE: Fused 1D Causal/Dilated Conv + Bias + Snake
-//    p0=Cin, p1=Cout, p2=T, p3=K, p4=dilation, p5=flags (bit0=has_bias, bit1=has_snake)
-//    b_in0=x[Cin,T] (f32 via u32), b_in1=w[Cout,Cin,K] (f32 via u32),
-//    b_in2=bias[Cout], b_in3=snake_alpha[Cout], b_out0=y[Cout,T]
+// 7. OP_CAUSAL_CONV1D_SNAKE: High-Occupancy 1D Causal/Dilated Conv + Bias + Snake
 //    Grid: (ceil(T/128), Cout, 1), local_size_x = 128
 // =========================================================================
 #ifdef OP_CAUSAL_CONV1D_SNAKE
@@ -501,11 +501,7 @@ void main() {
 #endif
 
 // =========================================================================
-// 8. OP_ISTFT_OVERLAP_ADD: Zero-Atomic Gather iSTFT + Hann Overlap-Add
-//    p0=n_frames, p1=n_fft, p2=hop, p3=out_len
-//    b_in0=spec_re[F, n_bins] (f32 via u32), b_in1=spec_im[F, n_bins] (f32 via u32),
-//    b_in2=window[n_fft], b_out0=wav_out[out_len]
-//    Grid: (ceil(out_len/128), 1, 1), local_size_x = 128
+// 8. OP_ISTFT_OVERLAP_ADD: Zero-Atomic Gather iSTFT + Phasor Recurrence + Hann OLA
 // =========================================================================
 #ifdef OP_ISTFT_OVERLAP_ADD
 layout(local_size_x = 128) in;
@@ -532,13 +528,26 @@ void main() {
     float nyq = uintBitsToFloat(b_in0[u.o0 + f_off + half_n]);
     float xval = dc + (((n & 1u) != 0u) ? -nyq : nyq);
     float base_ang = TWO_PI * float(n) * inv_n;
+    float cs_step = cos(base_ang);
+    float sn_step = sin(base_ang);
+    float cs = cs_step;
+    float sn = sn_step;
+    float sum2 = 0.0;
     for (uint k = 1u; k < half_n; k++) {
-      float ang = base_ang * float(k);
+      if ((k & 31u) == 0u) {
+        float ang = base_ang * float(k);
+        cs = cos(ang);
+        sn = sin(ang);
+      }
       float re = uintBitsToFloat(b_in0[u.o0 + f_off + k]);
       float im = uintBitsToFloat(b_in1[u.o1 + f_off + k]);
-      xval += 2.0 * (re * cos(ang) - im * sin(ang));
+      sum2 = fma(re, cs, sum2);
+      sum2 = fma(-im, sn, sum2);
+      float nc = fma(cs, cs_step, -sn * sn_step);
+      sn = fma(sn, cs_step, cs * sn_step);
+      cs = nc;
     }
-    xval *= inv_n;
+    xval = fma(2.0, sum2, xval) * inv_n;
     float w = b_in2[u.o2 + n];
     num = fma(w, xval, num);
     den = fma(w, w, den);
@@ -548,10 +557,7 @@ void main() {
 #endif
 
 // =========================================================================
-// 9. OP_CAUSAL_CONV3D_TILED: GPU Tiled 3D Causal Video VAE Conv (Kt x 3 x 3)
-//    p0=Cin, p1=Cout, p2=T, p3=H, p4=W, p5=Kt, p6=flags (bit0=has_bias, bit1=apply_silu)
-//    b_in0=x[Cin,T,H,W] (f32 via u32), b_in1=w[Cout,Cin,Kt,3,3] (f32 via u32),
-//    b_in2=bias[Cout], b_out0=y[Cout,T,H,W]
+// 9. OP_CAUSAL_CONV3D_TILED: High-Occupancy 3D Causal Video VAE Conv (Kt x 3 x 3)
 //    Grid: (ceil(T*H*W/128), Cout, 1), local_size_x = 128
 // =========================================================================
 #ifdef OP_CAUSAL_CONV3D_TILED
@@ -598,5 +604,119 @@ void main() {
   }
   if ((fl & 2u) != 0u) acc = silu_f(acc);
   b_out0[u.o4 + oc * sp_tot + idx] = acc;
+}
+#endif
+
+// =========================================================================
+// 10. OP_VEL_BLEND_F32: Fused Velocity Residual Blend v[i] = (x[i] - h[i]) * scale
+//     p0=n_elems, f0=scale | b_in2=x, b_in3=h, b_out0=v | Grid: (ceil(n/256), 1, 1)
+// =========================================================================
+#ifdef OP_VEL_BLEND_F32
+layout(local_size_x = 256) in;
+void main() {
+  uint n = u.p0;
+  uint i = (u.pad0 + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+  if (i < n) {
+    b_out0[u.o4 + i] = (b_in2[u.o2 + i] - b_in3[u.o3 + i]) * u.f0;
+  }
+}
+#endif
+
+// =========================================================================
+// 11. OP_L1_REL_DELTA_F32: Zero-Atomic Single-Workgroup L1 TeaCache Delta
+//     p0=n_elems | b_in2=a, b_in3=b, b_out0=stats2[2] | Grid: (1, 1, 1), local_size_x=256
+// =========================================================================
+#ifdef OP_L1_REL_DELTA_F32
+layout(local_size_x = 256) in;
+shared float s_dl[256];
+shared float s_bl[256];
+void main() {
+  uint n = u.p0;
+  uint lid = gl_LocalInvocationID.x;
+  float dl = 0.0, bl = 0.0;
+  for (uint i = lid; i < n; i += 256u) {
+    float bv = b_in3[u.o3 + i];
+    dl += abs(b_in2[u.o2 + i] - bv);
+    bl += abs(bv);
+  }
+  s_dl[lid] = dl;
+  s_bl[lid] = bl;
+  barrier();
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      s_dl[lid] += s_dl[lid + s];
+      s_bl[lid] += s_bl[lid + s];
+    }
+    barrier();
+  }
+  if (lid == 0u) {
+    b_out0[u.o4 + 0u] = s_dl[0];
+    b_out0[u.o4 + 1u] = s_bl[0];
+  }
+}
+#endif
+
+// =========================================================================
+// 12. OP_RF_SAMPLER_STEP_F32: 100% GPU-Resident Euler / DPM++ 2M / 3rd-Order UniPC
+//     p0=n_elems, p1=(mode&3)|(has_corr<<2)|(save_x0<<3)|(has_px<<4)|(has_h0<<5)|(has_h1<<6)
+//     p2=a_x, p3=a_xc, p4=b_0, p5=b_1, p6=b_2, p7=sigma_cur (bitcast f32)
+//     f0=c_0, f1=c_1, f2=c_2
+//     b_in0=v (f32 via u32), b_in2=prev_h0 (rw), b_in3=prev_h1 (rw),
+//     b_out0=x (rw), b_out1=prev_x (rw f32 via u32)
+//     Grid: (ceil(n/256), 1, 1), local_size_x=256
+// =========================================================================
+#ifdef OP_RF_SAMPLER_STEP_F32
+layout(local_size_x = 256) in;
+void main() {
+  uint n = u.p0;
+  uint i = (u.pad0 + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+  if (i >= n) return;
+
+  uint fl = u.p1;
+  uint mode = fl & 3u;
+  bool has_corr = (fl & 4u)  != 0u;
+  bool save_x0  = (fl & 8u)  != 0u;
+  bool has_px   = (fl & 16u) != 0u;
+  bool has_h0   = (fl & 32u) != 0u;
+  bool has_h1   = (fl & 64u) != 0u;
+
+  float a_x       = uintBitsToFloat(u.p2);
+  float a_xc      = uintBitsToFloat(u.p3);
+  float b_0       = uintBitsToFloat(u.p4);
+  float b_1       = uintBitsToFloat(u.p5);
+  float b_2       = uintBitsToFloat(u.p6);
+  float sigma_cur = uintBitsToFloat(u.p7);
+
+  float xi = b_out0[u.o4 + i];
+  float vi = uintBitsToFloat(b_in0[u.o0 + i]);
+
+  if (mode == 1u) {
+    b_out0[u.o4 + i] = fma(b_0, vi, xi);
+    return;
+  }
+
+  if (mode == 0u) {
+    float x0_cur = xi - sigma_cur * vi;
+    float h0 = has_h0 ? b_in2[u.o2 + i] : 0.0;
+    float xn = fma(a_x, xi, fma(b_0, x0_cur, b_1 * h0));
+    b_out0[u.o4 + i] = xn;
+    if (has_h0) b_in2[u.o2 + i] = x0_cur;
+    return;
+  }
+
+  // mode == 2u: UniPC exponential predictor-corrector
+  float h0 = has_h0 ? b_in2[u.o2 + i] : 0.0;
+  float h1 = has_h1 ? b_in3[u.o3 + i] : 0.0;
+  float x0_cur = xi - sigma_cur * vi;
+  float x_corr = xi;
+  if (has_corr && has_px) {
+    float px = uintBitsToFloat(b_out1[u.o5 + i]);
+    x_corr = fma(a_xc, px, fma(u.f0, x0_cur, fma(u.f1, h0, u.f2 * h1)));
+  }
+  float x_next = fma(a_x, x_corr, fma(b_0, x0_cur, fma(b_1, h0, b_2 * h1)));
+  if (has_px) b_out1[u.o5 + i] = floatBitsToUint(x_corr);
+  if (has_h1) b_in3[u.o3 + i] = h0;
+  if (has_h0) b_in2[u.o2 + i] = x0_cur;
+  b_out0[u.o4 + i] = x_next;
 }
 #endif

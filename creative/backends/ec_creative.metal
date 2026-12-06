@@ -1034,6 +1034,22 @@ struct EcCausalConv3dArgs {
   uint Cin, Cout, T, H, W, Kt, has_bias, apply_silu;
 };
 
+struct EcVelBlendArgs {
+  uint  n_elems;
+  float scale;
+};
+
+struct EcL1RelDeltaArgs {
+  uint n_elems;
+};
+
+struct EcRfSamplerStepArgs {
+  uint  n_elems;
+  uint  flags;
+  float a_x, a_xc, b_0, b_1, b_2, sigma_cur;
+  float c_0, c_1, c_2;
+};
+
 // 1. Sana O(N * D^2) Pass 1: 16x16 tiled ReLU(K)^T @ V + Z (zero float atomics!)
 kernel void k_metal_sana_kv_accum(
     device const half      *K    [[buffer(0)]],
@@ -1426,11 +1442,21 @@ kernel void k_metal_istft_overlap_add(
     float nyq = spec_re[f_off + half_n];
     float xval = dc + (((n & 1u) != 0u) ? -nyq : nyq);
     float base_ang = TWO_PI * float(n) * inv_n;
+    float cs_step = cos(base_ang), sn_step = sin(base_ang);
+    float cs = cs_step, sn = sn_step;
+    float sum2 = 0.0f;
     for (uint k = 1u; k < half_n; k++) {
-      float ang = base_ang * float(k);
-      xval += 2.0f * (spec_re[f_off + k] * cos(ang) - spec_im[f_off + k] * sin(ang));
+      if ((k & 31u) == 0u) {
+        float ang = base_ang * float(k);
+        cs = cos(ang); sn = sin(ang);
+      }
+      sum2 = fma(spec_re[f_off + k], cs, sum2);
+      sum2 = fma(-spec_im[f_off + k], sn, sum2);
+      float nc = fma(cs, cs_step, -sn * sn_step);
+      sn = fma(sn, cs_step, cs * sn_step);
+      cs = nc;
     }
-    xval *= inv_n;
+    xval = fma(2.0f, sum2, xval) * inv_n;
     float w = window[n];
     num = fma(w, xval, num);
     den = fma(w, w, den);
@@ -1483,4 +1509,79 @@ kernel void k_metal_causal_conv3d_tiled(
   }
   if (args.apply_silu) acc = ec_silu(clamp(acc, -40.0f, 40.0f));
   y[ulong(oc) * sp_tot + idx] = acc;
+}
+
+// 10. Wave 4: GPU-Resident Velocity Residual Blend v[i] = (x[i] - h[i]) * scale
+kernel void k_metal_vel_blend_f32(
+    device const float       *x    [[buffer(0)]],
+    device const float       *h    [[buffer(1)]],
+    device float             *v    [[buffer(2)]],
+    constant EcVelBlendArgs  &args [[buffer(3)]],
+    uint i                         [[thread_position_in_grid]]) {
+  if (i < args.n_elems) v[i] = (x[i] - h[i]) * args.scale;
+}
+
+// 11. Wave 4: Zero-Atomic Single-Threadgroup L1 TeaCache Delta Stats
+kernel void k_metal_l1_rel_delta_f32(
+    device const float        *a      [[buffer(0)]],
+    device const float        *b      [[buffer(1)]],
+    device float              *stats2 [[buffer(2)]],
+    constant EcL1RelDeltaArgs &args   [[buffer(3)]],
+    uint lid                          [[thread_index_in_threadgroup]]) {
+  threadgroup float s_dl[256];
+  threadgroup float s_bl[256];
+  float dl = 0.0f, bl = 0.0f;
+  for (uint i = lid; i < args.n_elems; i += 256u) {
+    float bv = b[i];
+    dl += abs(a[i] - bv);
+    bl += abs(bv);
+  }
+  s_dl[lid] = dl;
+  s_bl[lid] = bl;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = 128u; s > 0u; s >>= 1u) {
+    if (lid < s) {
+      s_dl[lid] += s_dl[lid + s];
+      s_bl[lid] += s_bl[lid + s];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (lid == 0u) {
+    stats2[0] = s_dl[0];
+    stats2[1] = s_bl[0];
+  }
+}
+
+// 12. Wave 4: GPU-Resident Rectified-Flow ODE Sampler Step (Euler / DPM++ 2M / 3rd-Order UniPC)
+kernel void k_metal_rf_sampler_step_f32(
+    device float                 *x       [[buffer(0)]],
+    device const float           *v       [[buffer(1)]],
+    device float                 *prev_x  [[buffer(2)]],
+    device float                 *prev_h0 [[buffer(3)]],
+    device float                 *prev_h1 [[buffer(4)]],
+    constant EcRfSamplerStepArgs &args    [[buffer(5)]],
+    uint i                                [[thread_position_in_grid]]) {
+  if (i >= args.n_elems) return;
+  uint mode = args.flags & 3u;
+  float xi = x[i], vi = v[i];
+  if (mode == 1u) {
+    x[i] = fma(args.b_0, vi, xi);
+    return;
+  }
+  float x0 = fma(-args.sigma_cur, vi, xi);
+  float h0 = (args.flags & 32u) ? prev_h0[i] : 0.0f;
+  if (mode == 0u) {
+    x[i] = fma(args.a_x, xi, fma(args.b_0, x0, args.b_1 * h0));
+    if (args.flags & 32u) prev_h0[i] = x0;
+    return;
+  }
+  float h1 = (args.flags & 64u) ? prev_h1[i] : 0.0f;
+  float x_corr = xi;
+  if ((args.flags & 4u) && (args.flags & 16u)) {
+    x_corr = fma(args.a_xc, prev_x[i], fma(args.c_0, x0, fma(args.c_1, h0, args.c_2 * h1)));
+  }
+  x[i] = fma(args.a_x, x_corr, fma(args.b_0, x0, fma(args.b_1, h0, args.b_2 * h1)));
+  if (args.flags & 16u) prev_x[i]  = x_corr;
+  if (args.flags & 64u) prev_h1[i] = h0;
+  if (args.flags & 32u) prev_h0[i] = x0;
 }
