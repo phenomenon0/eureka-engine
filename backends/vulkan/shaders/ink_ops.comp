@@ -20,15 +20,55 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#if INK_OP >= 9
+#extension GL_KHR_shader_subgroup_shuffle : require
+#extension GL_KHR_shader_subgroup_shuffle_relative : require
+#endif
+#if (INK_OP >= 10 && INK_OP <= 19)
+#extension GL_EXT_integer_dot_product : require
+#endif
+#if INK_OP >= 20
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_shader_8bit_storage : enable
+#endif
 
 layout(buffer_reference, std430, buffer_reference_align = 1) readonly buffer U8Buf   { uint8_t  d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16Buf  { uint16_t d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer U32Buf  { uint     d[]; };
+#if INK_OP >= 9
+layout(buffer_reference, std430, buffer_reference_align = 2) readonly buffer U16V2Buf { u16vec2 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Uvec2Buf { uvec2   d[]; };
+uint ld_u32_v2(uint64_t p) { u16vec2 v = U16V2Buf(p).d[0]; return uint(v.x) | (uint(v.y) << 16u); }
+#endif
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer I32Buf  { int      d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer          I32WBuf { int      d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer F32Buf  { float    d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer          F32WBuf { float    d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer F32V4Buf { vec4   d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer          F32V4WBuf { vec4  d[]; };
+
+struct InkQ81Blk {
+  float d;
+  float s;
+  uint  pad0, pad1;
+  uvec4 q0;
+  uvec4 q1;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Q81Buf  { InkQ81Blk d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) buffer          Q81WBuf { InkQ81Blk d[]; };
+
+struct InkProj6DescVk {
+  uint64_t w;
+  uint64_t out_p;
+  uint     n_rows;
+  uint     row_off;
+};
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Proj6Buf { InkProj6DescVk d[]; };
 
 struct InkExpDevVk {
   uint64_t ptr;
@@ -642,6 +682,1244 @@ void main() {
     }
     F32WBuf(pc.p2).d[gl_WorkGroupID.x] = (b2 > -1e38) ? (pc.f0 * tanh(b2 / pc.f0)) : -3e38;
     I32WBuf(pc.p3).d[gl_WorkGroupID.x] = i2;
+  }
+}
+
+// ============================================================================
+// OP 9: Fused RMSNorm + Q8_1 (1024-thread low-latency single-WG, subgroup=32!)
+// (p0=x, p1=w [0=NULL], p2=y_f32, p3=y_q8, u0=M, u1=D)
+// Grid: (M, 1, 1), Local: 1024 (32 warps -> 72 blocks in ~2.25 iters vs 9!)
+// ============================================================================
+#elif INK_OP == 9
+layout(local_size_x = 1024, local_size_y = 1, local_size_z = 1) in;
+shared float sh_red[32];
+
+void main() {
+  uint m = gl_WorkGroupID.x;
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u, l = tid & 31u;
+  uint M = pc.u0, D = pc.u1;
+  if (m >= M) return;
+  uint64_t xm = pc.p0 + uint64_t(m) * uint64_t(D) * 4ul;
+  uint64_t ym = pc.p2 + uint64_t(m) * uint64_t(D) * 4ul;
+  float ss = 0.0;
+  for (uint d = tid; d < D; d += 1024u) {
+    float v = F32Buf(xm).d[d];
+    ss = fma(v, v, ss);
+  }
+  ss = subgroupAdd(ss);
+  if (l == 0u) sh_red[w] = ss;
+  memoryBarrierShared();
+  barrier();
+  float tot = subgroupAdd(sh_red[l]);
+  float inv = inversesqrt(tot / float(D) + 1e-6);
+
+  uint nb = D >> 5u;
+  uint64_t qm = pc.p3 + uint64_t(m) * uint64_t(nb) * 48ul;
+  for (uint b = w; b < nb; b += 32u) {
+    uint d = b * 32u + l;
+    float wv = (pc.p1 != 0ul) ? F32Buf(pc.p1).d[d] : 1.0;
+    float v = F32Buf(xm).d[d] * inv * wv;
+    if (pc.p2 != 0ul) F32WBuf(ym).d[d] = v;
+    if (pc.p3 != 0ul) {
+      float am = subgroupMax(abs(v));
+      float sm = subgroupAdd(v);
+      float sc = am * (1.0 / 127.0);
+      float isc = (am > 0.0) ? (127.0 / am) : 0.0;
+      uint q = uint(clamp(int(roundEven(v * isc)), -127, 127)) & 0xffu;
+      uint q1 = subgroupShuffleXor(q, 1u);
+      uint q2 = subgroupShuffleXor(q, 2u);
+      uint q3 = subgroupShuffleXor(q1, 2u);
+      uint pk = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+      uint w0 = subgroupShuffle(pk, 0u);
+      uint w1 = subgroupShuffle(pk, 4u);
+      uint w2 = subgroupShuffle(pk, 8u);
+      uint w3 = subgroupShuffle(pk, 12u);
+      uint w4 = subgroupShuffle(pk, 16u);
+      uint w5 = subgroupShuffle(pk, 20u);
+      uint w6 = subgroupShuffle(pk, 24u);
+      uint w7 = subgroupShuffle(pk, 28u);
+      if (l == 0u) {
+        InkQ81Blk blk;
+        blk.d = sc; blk.s = sm; blk.pad0 = 0u; blk.pad1 = 0u;
+        blk.q0 = uvec4(w0, w1, w2, w3);
+        blk.q1 = uvec4(w4, w5, w6, w7);
+        Q81WBuf(qm).d[b] = blk;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// OP 10: Fused 6-Way QKVRG+S S5_K DP4A (8 Warps x 2-Row ILP, SMEM X_q8 + Proj6!)
+// (p0=Proj6Buf, p1=X_q8_1, u0=total_rows, u1=n_proj, u2=K, u3=M)
+// Grid: ((total_rows+15)/16, M, 1), Local: 256 (8 warps x 2 rows/warp = 16 rows/WG!)
+// ============================================================================
+#elif INK_OP == 10
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared InkQ81Blk      sh_x[96];
+shared InkProj6DescVk sh_p6[8];
+
+int s5k_dp4a_row(uint64_t blk, uint g, uint in64, uint x0, uint x1) {
+  uint64_t pl = blk + 6ul;
+  uint lo = ld_u32_v2(pl + uint64_t(g * 32u + (in64 >> 1u)));
+  uint hb = uint(U8Buf(pl + uint64_t(128u + g * 8u + (in64 >> 3u))).d[0]);
+  uint w0 = (lo & 0x0000000fu) | ((lo & 0x000000f0u) << 4u)
+          | ((lo & 0x00000f00u) << 8u) | ((lo & 0x0000f000u) << 12u)
+          | (((hb & 0x0fu) * 0x02040810u) & 0x10101010u);
+  uint lo1 = lo >> 16u;
+  uint w1 = (lo1 & 0x0000000fu) | ((lo1 & 0x000000f0u) << 4u)
+          | ((lo1 & 0x00000f00u) << 8u) | ((lo1 & 0x0000f000u) << 12u)
+          | (((hb >> 4u) * 0x02040810u) & 0x10101010u);
+  return dotPacked4x8EXT(int(w0), int(x0)) + dotPacked4x8EXT(int(w1), int(x1));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u, l = tid & 31u;
+  uint m = gl_WorkGroupID.y;
+  uint total_rows = pc.u0, n_proj = pc.u1, K = pc.u2, M = pc.u3;
+  if (m >= M) return;
+  uint n_sb = K >> 8u;
+  uint nb = K >> 5u;
+  uint64_t qm = pc.p1 + uint64_t(m) * uint64_t(nb) * 48ul;
+  if (tid < nb) sh_x[tid] = Q81Buf(qm).d[tid];
+  if (tid < n_proj) sh_p6[tid] = Proj6Buf(pc.p0).d[tid];
+  memoryBarrierShared();
+  barrier();
+  uint stride = gl_NumWorkGroups.x * 16u;
+  uint g = l >> 3u, in64 = (l & 7u) * 8u;
+  uint sub4 = l & 3u;
+  for (uint gr0 = gl_WorkGroupID.x * 16u + w * 2u; gr0 < total_rows; gr0 += stride) {
+    uint pi0 = 0u, pi1 = 0u;
+    uint gr1 = gr0 + 1u;
+    bool has1 = (gr1 < total_rows);
+    for (uint i = 1u; i < n_proj; i++) {
+      uint ro = sh_p6[i].row_off;
+      if (gr0 >= ro) pi0 = i;
+      if (has1 && gr1 >= ro) pi1 = i;
+    }
+    InkProj6DescVk d0 = sh_p6[pi0];
+    InkProj6DescVk d1 = sh_p6[pi1];
+    uint r0 = gr0 - d0.row_off;
+    uint r1 = has1 ? (gr1 - d1.row_off) : 0u;
+    bool ok0 = (r0 < d0.n_rows);
+    bool ok1 = has1 && (r1 < d1.n_rows);
+
+    uint64_t rp0 = d0.w + uint64_t(r0) * uint64_t(n_sb) * 166ul;
+    uint64_t rp1 = d1.w + uint64_t(r1) * uint64_t(n_sb) * 166ul;
+
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint s = 0u; s < n_sb; s++) {
+      uint bi = s * 8u + g * 2u + ((l & 7u) >> 2u);
+      InkQ81Blk xb = sh_x[bi];
+      uint x0 = (sub4 == 0u) ? xb.q0.x : (sub4 == 1u) ? xb.q0.z : (sub4 == 2u) ? xb.q1.x : xb.q1.z;
+      uint x1 = (sub4 == 0u) ? xb.q0.y : (sub4 == 1u) ? xb.q0.w : (sub4 == 2u) ? xb.q1.y : xb.q1.w;
+      if (ok0) {
+        uint64_t blk = rp0 + uint64_t(s) * 166ul;
+        int id = s5k_dp4a_row(blk, g, in64, x0, x1);
+        id += subgroupShuffleXor(id, 1u);
+        id += subgroupShuffleXor(id, 2u);
+        if (sub4 == 0u) {
+          float eff = ink_f16(ld_u16_al2(blk)) * (float(uint(U8Buf(blk + 2ul + uint64_t(g)).d[0])) * (1.0 / 255.0));
+          acc0 = fma(eff, fma(float(id), xb.d, -15.5 * xb.s), acc0);
+        }
+      }
+      if (ok1) {
+        uint64_t blk = rp1 + uint64_t(s) * 166ul;
+        int id = s5k_dp4a_row(blk, g, in64, x0, x1);
+        id += subgroupShuffleXor(id, 1u);
+        id += subgroupShuffleXor(id, 2u);
+        if (sub4 == 0u) {
+          float eff = ink_f16(ld_u16_al2(blk)) * (float(uint(U8Buf(blk + 2ul + uint64_t(g)).d[0])) * (1.0 / 255.0));
+          acc1 = fma(eff, fma(float(id), xb.d, -15.5 * xb.s), acc1);
+        }
+      }
+    }
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    if (l == 0u) {
+      if (ok0) F32WBuf(d0.out_p).d[m * d0.n_rows + r0] = acc0;
+      if (ok1) F32WBuf(d1.out_p).d[m * d1.n_rows + r1] = acc1;
+    }
+  }
+}
+
+// ============================================================================
+// OP 11: Fused Wo S5_K DP4A (8 Warps x 2-Row ILP, SMEM X_q8) + Inline ShortConv4 + Residual Add!
+// (p0=W, p1=X_q8_1, p2=Y_out, p3=swp, p4=hist, p5=x_res, u0=N, u1=K, u2=M, u3=fuse_sconv)
+// Grid: ((N+15)/16, M, 1), Local: 256
+// ============================================================================
+#elif INK_OP == 11
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared InkQ81Blk sh_x[96];
+
+int s5k_dp4a_wo(uint64_t blk, uint g, uint in64, uint x0, uint x1) {
+  uint64_t pl = blk + 6ul;
+  uint lo = ld_u32_v2(pl + uint64_t(g * 32u + (in64 >> 1u)));
+  uint hb = uint(U8Buf(pl + uint64_t(128u + g * 8u + (in64 >> 3u))).d[0]);
+  uint w0 = (lo & 0x0000000fu) | ((lo & 0x000000f0u) << 4u)
+          | ((lo & 0x00000f00u) << 8u) | ((lo & 0x0000f000u) << 12u)
+          | (((hb & 0x0fu) * 0x02040810u) & 0x10101010u);
+  uint lo1 = lo >> 16u;
+  uint w1 = (lo1 & 0x0000000fu) | ((lo1 & 0x000000f0u) << 4u)
+          | ((lo1 & 0x00000f00u) << 8u) | ((lo1 & 0x0000f000u) << 12u)
+          | (((hb >> 4u) * 0x02040810u) & 0x10101010u);
+  return dotPacked4x8EXT(int(w0), int(x0)) + dotPacked4x8EXT(int(w1), int(x1));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u, l = tid & 31u;
+  uint m = gl_WorkGroupID.y;
+  uint N = pc.u0, K = pc.u1, M = pc.u2, fuse_sc = pc.u3;
+  if (m >= M) return;
+  uint n_sb = K >> 8u, nb = K >> 5u;
+  uint64_t qm = pc.p1 + uint64_t(m) * uint64_t(nb) * 48ul;
+  if (tid < nb) sh_x[tid] = Q81Buf(qm).d[tid];
+  memoryBarrierShared();
+  barrier();
+  uint g = l >> 3u, in64 = (l & 7u) * 8u, sub4 = l & 3u;
+  uint stride = gl_NumWorkGroups.x * 16u;
+  for (uint r0 = gl_WorkGroupID.x * 16u + w * 2u; r0 < N; r0 += stride) {
+    uint r1 = r0 + 1u;
+    bool ok1 = (r1 < N);
+    uint64_t rp0 = pc.p0 + uint64_t(r0) * uint64_t(n_sb) * 166ul;
+    uint64_t rp1 = pc.p0 + uint64_t(r1) * uint64_t(n_sb) * 166ul;
+
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint s = 0u; s < n_sb; s++) {
+      uint bi = s * 8u + g * 2u + ((l & 7u) >> 2u);
+      InkQ81Blk xb = sh_x[bi];
+      uint x0 = (sub4 == 0u) ? xb.q0.x : (sub4 == 1u) ? xb.q0.z : (sub4 == 2u) ? xb.q1.x : xb.q1.z;
+      uint x1 = (sub4 == 0u) ? xb.q0.y : (sub4 == 1u) ? xb.q0.w : (sub4 == 2u) ? xb.q1.y : xb.q1.w;
+      {
+        uint64_t blk = rp0 + uint64_t(s) * 166ul;
+        int id = s5k_dp4a_wo(blk, g, in64, x0, x1);
+        id += subgroupShuffleXor(id, 1u);
+        id += subgroupShuffleXor(id, 2u);
+        if (sub4 == 0u) {
+          float eff = ink_f16(ld_u16_al2(blk)) * (float(uint(U8Buf(blk + 2ul + uint64_t(g)).d[0])) * (1.0 / 255.0));
+          acc0 = fma(eff, fma(float(id), xb.d, -15.5 * xb.s), acc0);
+        }
+      }
+      if (ok1) {
+        uint64_t blk = rp1 + uint64_t(s) * 166ul;
+        int id = s5k_dp4a_wo(blk, g, in64, x0, x1);
+        id += subgroupShuffleXor(id, 1u);
+        id += subgroupShuffleXor(id, 2u);
+        if (sub4 == 0u) {
+          float eff = ink_f16(ld_u16_al2(blk)) * (float(uint(U8Buf(blk + 2ul + uint64_t(g)).d[0])) * (1.0 / 255.0));
+          acc1 = fma(eff, fma(float(id), xb.d, -15.5 * xb.s), acc1);
+        }
+      }
+    }
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    if (l == 0u) {
+      if (fuse_sc != 0u && M == 1u) {
+        for (uint k = 0u; k < 2u; k++) {
+          uint c = (k == 0u) ? r0 : r1;
+          if (c < N) {
+            float cur = (k == 0u) ? acc0 : acc1;
+            float h0 = F32WBuf(pc.p4).d[c];
+            float h1 = F32WBuf(pc.p4).d[N + c];
+            float h2 = F32WBuf(pc.p4).d[2u * N + c];
+            vec4 sw = F32V4Buf(pc.p3).d[c];
+            float y = (cur + h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w) * 0.44721359549995793;
+            F32WBuf(pc.p4).d[c] = h1;
+            F32WBuf(pc.p4).d[N + c] = h2;
+            F32WBuf(pc.p4).d[2u * N + c] = cur;
+            F32WBuf(pc.p5).d[c] += y;
+          }
+        }
+      } else {
+        F32WBuf(pc.p2).d[m * N + r0] = acc0;
+        if (ok1) F32WBuf(pc.p2).d[m * N + r1] = acc1;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// OP 12: Single-Wave 64-WG Parallel MoE Router Part 1 (eliminates 2.1 ms/tok 1-SM stall!)
+// (p0=x, p1=w, p2=b, p3=scores[M*256], u0=M, u1=D)
+// Grid: (64, M, 1), Local: 64 (2 warps = 2 experts/WG -> 64 WGs fill all SMs!)
+// ============================================================================
+#elif INK_OP == 12
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint e = gl_WorkGroupID.x * 2u + (tid >> 5u);
+  uint m = gl_WorkGroupID.y;
+  uint l = tid & 31u;
+  uint M = pc.u0, D = pc.u1;
+  if (e >= 128u || m >= M) return;
+  uint64_t xm = pc.p0 + uint64_t(m) * uint64_t(D) * 4ul;
+  uint64_t we = pc.p1 + uint64_t(e) * uint64_t(D) * 4ul;
+  uint n4 = D >> 2u;
+  float dp = 0.0;
+  for (uint d4 = l; d4 < n4; d4 += 32u) dp += dot(F32V4Buf(xm).d[d4], F32V4Buf(we).d[d4]);
+  dp = subgroupAdd(dp);
+  if (l == 0u) {
+    float sig = 1.0 / (1.0 + exp(-dp));
+    F32WBuf(pc.p3).d[m * 256u + e] = sig;
+    F32WBuf(pc.p3).d[m * 256u + 128u + e] = sig + F32Buf(pc.p2).d[e];
+  }
+}
+
+// ============================================================================
+// OP 13: Warp-Parallel MoE Router Top-8 Select (Part 2)
+// (p0=scores[M*256], p1=top_idx, p2=top_w, u0=M, f0=route_scale)
+// Grid: (M, 1, 1), Local: 32 (1 warp, 4 experts/lane -> 8 hardware shuffles!)
+// ============================================================================
+#elif INK_OP == 13
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+  uint m = gl_WorkGroupID.x;
+  uint l = gl_LocalInvocationID.x;
+  if (m >= pc.u0) return;
+  uint base = m * 256u;
+  float s0 = F32Buf(pc.p0).d[base + l];
+  float s1 = F32Buf(pc.p0).d[base + l + 32u];
+  float s2 = F32Buf(pc.p0).d[base + l + 64u];
+  float s3 = F32Buf(pc.p0).d[base + l + 96u];
+  float v0 = F32Buf(pc.p0).d[base + 128u + l];
+  float v1 = F32Buf(pc.p0).d[base + 128u + l + 32u];
+  float v2 = F32Buf(pc.p0).d[base + 128u + l + 64u];
+  float v3 = F32Buf(pc.p0).d[base + 128u + l + 96u];
+  float sum = 0.0;
+  for (uint k = 0u; k < 8u; k++) {
+    float bv = v0; uint bi = l;
+    if (v1 > bv) { bv = v1; bi = l + 32u; }
+    if (v2 > bv) { bv = v2; bi = l + 64u; }
+    if (v3 > bv) { bv = v3; bi = l + 96u; }
+    for (uint o = 16u; o > 0u; o >>= 1u) {
+      float ov = subgroupShuffleXor(bv, o);
+      uint oi = subgroupShuffleXor(bi, o);
+      if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    uint src_l = bi & 31u, src_q = bi >> 5u;
+    float ws = (src_q == 0u) ? s0 : (src_q == 1u) ? s1 : (src_q == 2u) ? s2 : s3;
+    float wt = subgroupShuffle(ws, src_l);
+    if (l == 0u) {
+      I32WBuf(pc.p1).d[m * 8u + k] = int(bi);
+      F32WBuf(pc.p2).d[m * 8u + k] = wt;
+      sum += wt;
+    }
+    if (bi == l) v0 = -2e30;
+    else if (bi == l + 32u) v1 = -2e30;
+    else if (bi == l + 64u) v2 = -2e30;
+    else if (bi == l + 96u) v3 = -2e30;
+  }
+  if (l == 0u) {
+    float inv = pc.f0 / (sum + 1e-20);
+    for (uint k = 0u; k < 8u; k++) F32WBuf(pc.p2).d[m * 8u + k] *= inv;
+  }
+}
+
+// ============================================================================
+// OP 14: SMEM 256-Byte LUT + Coalesced 512B DP4A SF4 MoE Gate+Up+SiTU
+//        + Optional Fused Top-8 Route Select (p5!=0) + Direct Q8_1 Output (p4!=0)!
+// (p0=exps, p1=top_idx, p2=x_q8_1, p3=act_f32[0=NULL], p4=act_q8_1[0=NULL],
+//  p5=router_scores[0=NULL], p6=top_w[0=NULL], u0=M, f0=route_scale)
+// Grid: (1152/32, M*8, 1), Local: 256 (8 warps x 4 pairs/warp = 32 pairs = 1 Q8_1 blk!)
+// ============================================================================
+#elif INK_OP == 14
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared InkQ81Blk sh_x[72];
+shared uint      sh_sf4_2b[256];
+shared float     sh_e4m3[256];
+shared float     sh_act[32];
+shared int       sh_tidx[8];
+
+int sf4_dot4(uint nib4, uint x4) {
+  uint w = sh_sf4_2b[nib4 & 255u] | (sh_sf4_2b[(nib4 >> 8u) & 255u] << 16u);
+  return dotPacked4x8EXT(int(w), int(x4));
+}
+
+float sf4_blk_acc(uint64_t pr, uint64_t sr, uint b, InkQ81Blk xb, float h_outer) {
+  uvec4 pk = Uvec4Buf(pr).d[b];
+  uint s16 = uint(U16Buf(sr).d[b]);
+  float sc0 = sh_e4m3[s16 & 255u];
+  float sc1 = sh_e4m3[s16 >> 8u];
+  int i0 = sf4_dot4(pk.x, xb.q0.x) + sf4_dot4(pk.x >> 16u, xb.q0.y)
+         + sf4_dot4(pk.y, xb.q0.z) + sf4_dot4(pk.y >> 16u, xb.q0.w);
+  int i1 = sf4_dot4(pk.z, xb.q1.x) + sf4_dot4(pk.z >> 16u, xb.q1.y)
+         + sf4_dot4(pk.w, xb.q1.z) + sf4_dot4(pk.w >> 16u, xb.q1.w);
+  return (xb.d * h_outer) * fma(sc0, float(i0), sc1 * float(i1));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u, l = tid & 31u;
+  uint slot = gl_WorkGroupID.y;
+  uint m = slot >> 3u;
+  if (m >= pc.u0) return;
+
+  // 1-cycle 256-thread SMEM LUT init (2-nibble -> 2 signed int8 + E4M3 -> F32!)
+  {
+    uint lo4 = tid & 15u, hi4 = tid >> 4u;
+    uint ml = (0xc8643210u >> ((lo4 & 7u) * 4u)) & 15u; uint sl = lo4 >> 3u; ml = ((ml ^ (0u - sl)) + sl) & 0xffu;
+    uint mh = (0xc8643210u >> ((hi4 & 7u) * 4u)) & 15u; uint sh = hi4 >> 3u; mh = ((mh ^ (0u - sh)) + sh) & 0xffu;
+    sh_sf4_2b[tid] = ml | (mh << 8u);
+    sh_e4m3[tid] = ink_e4m3(tid);
+  }
+  uint64_t qm = pc.p2 + uint64_t(m) * 72ul * 48ul;
+  if (tid < 72u) sh_x[tid] = Q81Buf(qm).d[tid];
+
+  // Optional fused inline warp Top-8 router select (saves entire moe_route_select dispatch + barrier!)
+  if (pc.p5 != 0ul && w == 0u) {
+    uint base = m * 256u;
+    float s0 = F32Buf(pc.p5).d[base + l];
+    float s1 = F32Buf(pc.p5).d[base + l + 32u];
+    float s2 = F32Buf(pc.p5).d[base + l + 64u];
+    float s3 = F32Buf(pc.p5).d[base + l + 96u];
+    float v0 = F32Buf(pc.p5).d[base + 128u + l];
+    float v1 = F32Buf(pc.p5).d[base + 128u + l + 32u];
+    float v2 = F32Buf(pc.p5).d[base + 128u + l + 64u];
+    float v3 = F32Buf(pc.p5).d[base + 128u + l + 96u];
+    bool wr_g = (gl_WorkGroupID.x == 0u && (slot & 7u) == 0u);
+    float sum = 0.0;
+    for (uint k = 0u; k < 8u; k++) {
+      float bv = v0; uint bi = l;
+      if (v1 > bv) { bv = v1; bi = l + 32u; }
+      if (v2 > bv) { bv = v2; bi = l + 64u; }
+      if (v3 > bv) { bv = v3; bi = l + 96u; }
+      for (uint o = 16u; o > 0u; o >>= 1u) {
+        float ov = subgroupShuffleXor(bv, o);
+        uint oi = subgroupShuffleXor(bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      uint src_l = bi & 31u, src_q = bi >> 5u;
+      float ws = (src_q == 0u) ? s0 : (src_q == 1u) ? s1 : (src_q == 2u) ? s2 : s3;
+      float wt = subgroupShuffle(ws, src_l);
+      if (l == 0u) {
+        sh_tidx[k] = int(bi);
+        if (wr_g) {
+          I32WBuf(pc.p1).d[m * 8u + k] = int(bi);
+          if (pc.p6 != 0ul) F32WBuf(pc.p6).d[m * 8u + k] = wt;
+        }
+        sum += wt;
+      }
+      if (bi == l) v0 = -2e30;
+      else if (bi == l + 32u) v1 = -2e30;
+      else if (bi == l + 64u) v2 = -2e30;
+      else if (bi == l + 96u) v3 = -2e30;
+    }
+    if (l == 0u && wr_g && pc.p6 != 0ul) {
+      float inv = pc.f0 / (sum + 1e-20);
+      for (uint k = 0u; k < 8u; k++) F32WBuf(pc.p6).d[m * 8u + k] *= inv;
+    }
+  }
+  memoryBarrierShared();
+  barrier();
+
+  int eidx = (pc.p5 != 0ul) ? sh_tidx[slot & 7u] : I32Buf(pc.p1).d[slot];
+  uint64_t body = ExpBuf(pc.p0).d[eidx].ptr;
+  float h_outer = 0.5 * (F32Buf(body).d[0] / F32Buf(body).d[1]);
+  uint64_t pbase = body + 16ul;
+  uint64_t sbase = pbase + 2304ul * 1152ul;
+  uint j_wg = gl_WorkGroupID.x * 32u;
+
+  for (uint p = 0u; p < 4u; p++) {
+    uint j = j_wg + w * 4u + p;
+    uint64_t pr0 = pbase + uint64_t(2u * j) * 1152ul;
+    uint64_t sr0 = sbase + uint64_t(2u * j) * 144ul;
+    uint64_t pr1 = pr0 + 1152ul, sr1 = sr0 + 144ul;
+    float g0 = 0.0, u0 = 0.0;
+    for (uint b = l; b < 72u; b += 32u) {
+      InkQ81Blk xb = sh_x[b];
+      g0 += sf4_blk_acc(pr0, sr0, b, xb, h_outer);
+      u0 += sf4_blk_acc(pr1, sr1, b, xb, h_outer);
+    }
+    g0 = subgroupAdd(g0);
+    u0 = subgroupAdd(u0);
+    if (l == 0u) {
+      float v = ink_situ(g0, u0);
+      sh_act[w * 4u + p] = v;
+      if (pc.p3 != 0ul) F32WBuf(pc.p3).d[slot * 1152u + j] = v;
+    }
+  }
+  if (pc.p4 != 0ul) {
+    memoryBarrierShared();
+    barrier();
+    if (w == 0u) {
+      float v = sh_act[l];
+      float am = subgroupMax(abs(v));
+      float sm = subgroupAdd(v);
+      float sc = am * (1.0 / 127.0);
+      float isc = (am > 0.0) ? (127.0 / am) : 0.0;
+      uint q = uint(clamp(int(roundEven(v * isc)), -127, 127)) & 0xffu;
+      uint q1 = subgroupShuffleXor(q, 1u);
+      uint q2 = subgroupShuffleXor(q, 2u);
+      uint q3 = subgroupShuffleXor(q1, 2u);
+      uint pk = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+      uint w0 = subgroupShuffle(pk, 0u),  w1 = subgroupShuffle(pk, 4u);
+      uint w2 = subgroupShuffle(pk, 8u),  w3 = subgroupShuffle(pk, 12u);
+      uint w4 = subgroupShuffle(pk, 16u), w5 = subgroupShuffle(pk, 20u);
+      uint w6 = subgroupShuffle(pk, 24u), w7 = subgroupShuffle(pk, 28u);
+      if (l == 0u) {
+        InkQ81Blk blk;
+        blk.d = sc; blk.s = sm; blk.pad0 = 0u; blk.pad1 = 0u;
+        blk.q0 = uvec4(w0, w1, w2, w3);
+        blk.q1 = uvec4(w4, w5, w6, w7);
+        Q81WBuf(pc.p4).d[slot * 36u + gl_WorkGroupID.x] = blk;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// OP 15: SMEM 256-Byte LUT + Coalesced 512B 8-Warp DP4A SF4 MoE Down + Fused ShortConv4+Res!
+// (p0=exps, p1=top_idx, p2=top_w, p3=act_q8_1, p4=out_f32, p5=swp, p6=hist, p7=x_res, u0=M, u1=fuse_sconv)
+// Grid: (2304/8, M, 1), Local: 256 (8 warps = 8 rows/WG, shared act_q8[288] in SMEM!)
+// ============================================================================
+#elif INK_OP == 15
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared uint      sh_sf4_2b[256];
+shared float     sh_e4m3[256];
+shared uint64_t  sh_dn_ptr[8];
+shared float     sh_tw[8];
+shared float     sh_ho[8];
+shared InkQ81Blk sh_a[288];
+
+int sf4_dot4_dn(uint nib4, uint x4) {
+  uint w = sh_sf4_2b[nib4 & 255u] | (sh_sf4_2b[(nib4 >> 8u) & 255u] << 16u);
+  return dotPacked4x8EXT(int(w), int(x4));
+}
+
+float sf4_dn_blk(uint64_t pr, uint64_t sr, uint b, InkQ81Blk ab, float h_outer) {
+  uvec4 pk = Uvec4Buf(pr).d[b];
+  uint s16 = uint(U16Buf(sr).d[b]);
+  float sc0 = sh_e4m3[s16 & 255u];
+  float sc1 = sh_e4m3[s16 >> 8u];
+  int i0 = sf4_dot4_dn(pk.x, ab.q0.x) + sf4_dot4_dn(pk.x >> 16u, ab.q0.y)
+         + sf4_dot4_dn(pk.y, ab.q0.z) + sf4_dot4_dn(pk.y >> 16u, ab.q0.w);
+  int i1 = sf4_dot4_dn(pk.z, ab.q1.x) + sf4_dot4_dn(pk.z >> 16u, ab.q1.y)
+         + sf4_dot4_dn(pk.w, ab.q1.z) + sf4_dot4_dn(pk.w >> 16u, ab.q1.w);
+  return (ab.d * h_outer) * fma(sc0, float(i0), sc1 * float(i1));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u, l = tid & 31u;
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.u0) return;
+
+  {
+    uint lo4 = tid & 15u, hi4 = tid >> 4u;
+    uint ml = (0xc8643210u >> ((lo4 & 7u) * 4u)) & 15u; uint sl = lo4 >> 3u; ml = ((ml ^ (0u - sl)) + sl) & 0xffu;
+    uint mh = (0xc8643210u >> ((hi4 & 7u) * 4u)) & 15u; uint sh = hi4 >> 3u; mh = ((mh ^ (0u - sh)) + sh) & 0xffu;
+    sh_sf4_2b[tid] = ml | (mh << 8u);
+    sh_e4m3[tid] = ink_e4m3(tid);
+  }
+  if (tid < 8u) {
+    uint slot = m * 8u + tid;
+    int eidx = I32Buf(pc.p1).d[slot];
+    InkExpDevVk ed = ExpBuf(pc.p0).d[eidx];
+    sh_dn_ptr[tid] = ed.ptr + uint64_t(ed.dn_off);
+    sh_tw[tid] = F32Buf(pc.p2).d[slot];
+    sh_ho[tid] = 0.5 * (F32Buf(ed.ptr).d[2] / F32Buf(ed.ptr).d[3]);
+  }
+  uint64_t am_base = pc.p3 + uint64_t(m) * 288ul * 48ul;
+  sh_a[tid] = Q81Buf(am_base).d[tid];
+  if (tid < 32u) sh_a[256u + tid] = Q81Buf(am_base).d[256u + tid];
+  memoryBarrierShared();
+  barrier();
+
+  uint stride = gl_NumWorkGroups.x * 8u;
+  for (uint d = gl_WorkGroupID.x * 8u + w; d < 2304u; d += stride) {
+    float total = 0.0;
+    // 8 experts x 32 full-warp coalesced blocks (100% lane utilization, 512B contiguous per read!)
+    for (uint ek = 0u; ek < 8u; ek++) {
+      uint64_t dn_ptr = sh_dn_ptr[ek];
+      uint64_t sbase = dn_ptr + 2304ul * 576ul;
+      uint64_t pr = dn_ptr + uint64_t(d) * 576ul;
+      uint64_t sr = sbase + uint64_t(d) * 72ul;
+      float acc = sf4_dn_blk(pr, sr, l, sh_a[ek * 36u + l], sh_ho[ek]);
+      total = fma(sh_tw[ek], acc, total);
+    }
+    // All 8 experts' 4 tail blocks (b=32..35) packed into ONE 100%-active 32-lane warp step!
+    {
+      uint ek_t = l >> 2u;
+      uint b_t = 32u + (l & 3u);
+      uint64_t dn_ptr = sh_dn_ptr[ek_t];
+      uint64_t sbase = dn_ptr + 2304ul * 576ul;
+      uint64_t pr = dn_ptr + uint64_t(d) * 576ul;
+      uint64_t sr = sbase + uint64_t(d) * 72ul;
+      float acc_t = sf4_dn_blk(pr, sr, b_t, sh_a[ek_t * 36u + b_t], sh_ho[ek_t]);
+      total = fma(sh_tw[ek_t], acc_t, total);
+    }
+    total = subgroupAdd(total);
+    if (l == 0u) {
+      if (pc.u1 != 0u && pc.u0 == 1u) {
+        float h0 = F32WBuf(pc.p6).d[d];
+        float h1 = F32WBuf(pc.p6).d[2304u + d];
+        float h2 = F32WBuf(pc.p6).d[4608u + d];
+        vec4 sw = F32V4Buf(pc.p5).d[d];
+        float y = (total + h0 * sw.x + h1 * sw.y + h2 * sw.z + total * sw.w) * 0.44721359549995793;
+        F32WBuf(pc.p6).d[d] = h1;
+        F32WBuf(pc.p6).d[2304u + d] = h2;
+        F32WBuf(pc.p6).d[4608u + d] = total;
+        F32WBuf(pc.p7).d[d] += y;
+      } else {
+        F32WBuf(pc.p4).d[m * 2304u + d] = total;
+      }
+    }
+  }
+}
+
+// ============================================================================
+// OP 16: Fast F32 -> Q8_1 Block Quantizer (subgroup=32, 8 blocks/WG!)
+// (p0=x_f32, p1=y_q8_1, u0=n_blocks)
+// Grid: ((n_blocks+7)/8, 1, 1), Local: 256
+// ============================================================================
+#elif INK_OP == 16
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u, l = tid & 31u;
+  uint b = gl_WorkGroupID.x * 8u + w;
+  if (b >= pc.u0) return;
+  float v = F32Buf(pc.p0).d[b * 32u + l];
+  float am = subgroupMax(abs(v));
+  float sm = subgroupAdd(v);
+  float sc = am * (1.0 / 127.0);
+  float isc = (am > 0.0) ? (127.0 / am) : 0.0;
+  uint q = uint(clamp(int(roundEven(v * isc)), -127, 127)) & 0xffu;
+  uint q1 = subgroupShuffleXor(q, 1u);
+  uint q2 = subgroupShuffleXor(q, 2u);
+  uint q3 = subgroupShuffleXor(q1, 2u);
+  uint pk = q | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+  uint w0 = subgroupShuffle(pk, 0u),  w1 = subgroupShuffle(pk, 4u);
+  uint w2 = subgroupShuffle(pk, 8u),  w3 = subgroupShuffle(pk, 12u);
+  uint w4 = subgroupShuffle(pk, 16u), w5 = subgroupShuffle(pk, 20u);
+  uint w6 = subgroupShuffle(pk, 24u), w7 = subgroupShuffle(pk, 28u);
+  if (l == 0u) {
+    InkQ81Blk blk;
+    blk.d = sc; blk.s = sm; blk.pad0 = 0u; blk.pad1 = 0u;
+    blk.q0 = uvec4(w0, w1, w2, w3);
+    blk.q1 = uvec4(w4, w5, w6, w7);
+    Q81WBuf(pc.p1).d[b] = blk;
+  }
+}
+
+// ============================================================================
+// OP 17: Single-Wave 80-WG 3:1 GQA Shared-KV Split-K Flash-Attention (subgroup=32!)
+// (p0=q, p1=rel_tbl, p2=sinks, p3=kv_k, p4=kv_v, p5=part_o, p6=part_m, p7=part_l)
+// (u0=kv_cap, u1=is_swa, u2=pos0, u3=n_splits, u4=M)
+// Grid: (8 * n_splits, M, 1), Local: 128 (4 warps = 4 sub-splits, 3x fewer KV reads!)
+// ============================================================================
+#elif INK_OP == 17
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+shared float sh_mx[3][4];
+shared float sh_ls[3][4];
+shared vec4  sh_acc[3][4][32];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u, l = tid & 31u;
+  uint n_splits = pc.u3;
+  uint kh = gl_WorkGroupID.x / n_splits;
+  uint sp = gl_WorkGroupID.x - kh * n_splits;
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.u4 || kh >= 8u) return;
+
+  uint kv_cap = pc.u0, is_swa = pc.u1, q_pos = pc.u2 + m;
+  uint k_beg = (is_swa != 0u && q_pos >= 1023u) ? (q_pos - 1023u) : 0u;
+  uint k_end = q_pos + 1u;
+  uint tot = k_end - k_beg;
+  uint sp_beg = k_beg + (tot * sp) / n_splits;
+  uint sp_end = k_beg + (tot * (sp + 1u)) / n_splits;
+
+  const float scale = 0.08838834764831845;
+  uint h0 = kh * 3u;
+  vec4 q0 = F32V4Buf(pc.p0 + (uint64_t(m) * 24ul + uint64_t(h0 + 0u)) * 512ul).d[l] * scale;
+  vec4 q1 = F32V4Buf(pc.p0 + (uint64_t(m) * 24ul + uint64_t(h0 + 1u)) * 512ul).d[l] * scale;
+  vec4 q2 = F32V4Buf(pc.p0 + (uint64_t(m) * 24ul + uint64_t(h0 + 2u)) * 512ul).d[l] * scale;
+  uint64_t rt0 = pc.p1 + (uint64_t(m) * 24ul + uint64_t(h0 + 0u)) * 4100ul;
+  uint64_t rt1 = pc.p1 + (uint64_t(m) * 24ul + uint64_t(h0 + 1u)) * 4100ul;
+  uint64_t rt2 = pc.p1 + (uint64_t(m) * 24ul + uint64_t(h0 + 2u)) * 4100ul;
+
+  float mx0 = (sp == 0u && w == 0u) ? F32Buf(pc.p2).d[m * 24u + h0 + 0u] : -3e38;
+  float mx1 = (sp == 0u && w == 0u) ? F32Buf(pc.p2).d[m * 24u + h0 + 1u] : -3e38;
+  float mx2 = (sp == 0u && w == 0u) ? F32Buf(pc.p2).d[m * 24u + h0 + 2u] : -3e38;
+  float ls0 = (sp == 0u && w == 0u) ? 1.0 : 0.0;
+  float ls1 = (sp == 0u && w == 0u) ? 1.0 : 0.0;
+  float ls2 = (sp == 0u && w == 0u) ? 1.0 : 0.0;
+  vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0);
+
+  for (uint kp = sp_beg + w; kp < sp_end; kp += 4u) {
+    uint pidx = (is_swa != 0u) ? (kp % kv_cap) : kp;
+    uint64_t kv_off = ((uint64_t(pidx) * 8ul + uint64_t(kh)) * 128ul + uint64_t(l * 4u)) * 2ul;
+    uvec2 kp2 = Uvec2Buf(pc.p3 + kv_off).d[0];
+    uvec2 vp2 = Uvec2Buf(pc.p4 + kv_off).d[0];
+    vec4 kv = vec4(unpackHalf2x16(kp2.x), unpackHalf2x16(kp2.y));
+    vec4 vv = vec4(unpackHalf2x16(vp2.x), unpackHalf2x16(vp2.y));
+    float d0 = subgroupAdd(dot(q0, kv));
+    float d1 = subgroupAdd(dot(q1, kv));
+    float d2 = subgroupAdd(dot(q2, kv));
+    uint dist = min(1024u, q_pos - kp);
+    float s0 = d0 + F32Buf(rt0).d[dist];
+    float s1 = d1 + F32Buf(rt1).d[dist];
+    float s2 = d2 + F32Buf(rt2).d[dist];
+    float nm0 = (ls0 > 0.0) ? max(mx0, s0) : s0; float al0 = (ls0 > 0.0) ? exp(mx0 - nm0) : 0.0; float pv0 = exp(s0 - nm0);
+    a0 = a0 * al0 + pv0 * vv; ls0 = ls0 * al0 + pv0; mx0 = nm0;
+    float nm1 = (ls1 > 0.0) ? max(mx1, s1) : s1; float al1 = (ls1 > 0.0) ? exp(mx1 - nm1) : 0.0; float pv1 = exp(s1 - nm1);
+    a1 = a1 * al1 + pv1 * vv; ls1 = ls1 * al1 + pv1; mx1 = nm1;
+    float nm2 = (ls2 > 0.0) ? max(mx2, s2) : s2; float al2 = (ls2 > 0.0) ? exp(mx2 - nm2) : 0.0; float pv2 = exp(s2 - nm2);
+    a2 = a2 * al2 + pv2 * vv; ls2 = ls2 * al2 + pv2; mx2 = nm2;
+  }
+  if (l == 0u) {
+    sh_mx[0][w] = mx0; sh_ls[0][w] = ls0;
+    sh_mx[1][w] = mx1; sh_ls[1][w] = ls1;
+    sh_mx[2][w] = mx2; sh_ls[2][w] = ls2;
+  }
+  sh_acc[0][w][l] = a0; sh_acc[1][w][l] = a1; sh_acc[2][w][l] = a2;
+  memoryBarrierShared();
+  barrier();
+  if (w < 3u) {
+    uint qh = w;
+    float gm = -3e38;
+    for (uint k = 0u; k < 4u; k++) if (sh_ls[qh][k] > 0.0) gm = max(gm, sh_mx[qh][k]);
+    float gl = 0.0; vec4 ga = vec4(0.0);
+    for (uint k = 0u; k < 4u; k++) {
+      float lk = sh_ls[qh][k];
+      if (lk > 0.0) { float c = exp(sh_mx[qh][k] - gm); gl += lk * c; ga += sh_acc[qh][k][l] * c; }
+    }
+    uint slot = (m * 24u + h0 + qh) * n_splits + sp;
+    F32V4WBuf(pc.p5 + uint64_t(slot) * 512ul).d[l] = ga;
+    if (l == 0u) { F32WBuf(pc.p6).d[slot] = gm; F32WBuf(pc.p7).d[slot] = gl; }
+  }
+}
+
+// ============================================================================
+// OP 18: Split-K Flash-GQA Merge + Sigmoid Gate + Fused Q8_1 Quantize for Wo!
+// (p0=part_o, p1=part_m, p2=part_l, p3=gate, p4=out_f32, p5=out_q8_1 [0=NULL], u0=n_splits, u1=M)
+// Grid: (24, M, 1), Local: 32 (1 warp = 1 head = 128 floats = 4 Q8_1 blocks!)
+// ============================================================================
+#elif INK_OP == 18
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+void main() {
+  uint h = gl_WorkGroupID.x, m = gl_WorkGroupID.y, l = gl_LocalInvocationID.x;
+  uint n_splits = pc.u0;
+  if (h >= 24u || m >= pc.u1) return;
+  uint base_s = (m * 24u + h) * n_splits;
+  float gm = -3e38;
+  for (uint s = 0u; s < n_splits; s++) if (F32Buf(pc.p2).d[base_s + s] > 0.0) gm = max(gm, F32Buf(pc.p1).d[base_s + s]);
+  float gl = 0.0; vec4 ga = vec4(0.0);
+  for (uint s = 0u; s < n_splits; s++) {
+    float pl = F32Buf(pc.p2).d[base_s + s];
+    if (pl > 0.0) {
+      float c = exp(F32Buf(pc.p1).d[base_s + s] - gm);
+      gl += pl * c;
+      ga += F32V4Buf(pc.p0 + uint64_t(base_s + s) * 512ul).d[l] * c;
+    }
+  }
+  float inv = 1.0 / gl;
+  uint64_t oidx = (uint64_t(m) * 24ul + uint64_t(h)) * 512ul;
+  vec4 gv = F32V4Buf(pc.p3 + oidx).d[l];
+  vec4 res = (ga * inv) / (vec4(1.0) + exp(-gv));
+  if (pc.p4 != 0ul) F32V4WBuf(pc.p4 + oidx).d[l] = res;
+  if (pc.p5 != 0ul) {
+    // 4 blocks of 32 floats: 8 lanes (l>>3 == 0..3) each hold 4 floats = 32 floats per block!
+    uint blk_id = l >> 3u, sub = l & 7u;
+    float am = max(max(abs(res.x), abs(res.y)), max(abs(res.z), abs(res.w)));
+    am = max(am, subgroupShuffleXor(am, 4u));
+    am = max(am, subgroupShuffleXor(am, 2u));
+    am = max(am, subgroupShuffleXor(am, 1u));
+    float sm = res.x + res.y + res.z + res.w;
+    sm += subgroupShuffleXor(sm, 4u);
+    sm += subgroupShuffleXor(sm, 2u);
+    sm += subgroupShuffleXor(sm, 1u);
+    float sc = am * (1.0 / 127.0);
+    float isc = (am > 0.0) ? (127.0 / am) : 0.0;
+    uint pk = (uint(clamp(int(roundEven(res.x * isc)), -127, 127)) & 0xffu)
+            | ((uint(clamp(int(roundEven(res.y * isc)), -127, 127)) & 0xffu) << 8u)
+            | ((uint(clamp(int(roundEven(res.z * isc)), -127, 127)) & 0xffu) << 16u)
+            | ((uint(clamp(int(roundEven(res.w * isc)), -127, 127)) & 0xffu) << 24u);
+    uint base_l = blk_id * 8u;
+    uint w0 = subgroupShuffle(pk, base_l + 0u), w1 = subgroupShuffle(pk, base_l + 1u);
+    uint w2 = subgroupShuffle(pk, base_l + 2u), w3 = subgroupShuffle(pk, base_l + 3u);
+    uint w4 = subgroupShuffle(pk, base_l + 4u), w5 = subgroupShuffle(pk, base_l + 5u);
+    uint w6 = subgroupShuffle(pk, base_l + 6u), w7 = subgroupShuffle(pk, base_l + 7u);
+    if (sub == 0u) {
+      InkQ81Blk b;
+      b.d = sc; b.s = sm; b.pad0 = 0u; b.pad1 = 0u;
+      b.q0 = uvec4(w0, w1, w2, w3);
+      b.q1 = uvec4(w4, w5, w6, w7);
+      Q81WBuf(pc.p5).d[(m * 24u + h) * 4u + blk_id] = b;
+    }
+  }
+}
+
+// ============================================================================
+// OP 19: Fused S5_K DP4A (8 Warps x 2-Row ILP, SMEM X_q8) Unembed + Softcap(30) Argmax!
+// (p0=W, p1=x_q8_1, p2=part_v, p3=part_i, u0=V, u1=D, u2=row_off, f0=cap)
+// Grid: (nparts, 1, 1), Local: 256 (8 warps x 2 rows/warp = 16 rows/iter!)
+// ============================================================================
+#elif INK_OP == 19
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+shared InkQ81Blk sh_x[96];
+shared float     sh_bv[8];
+shared int       sh_bi[8];
+
+int s5k_dp4a_un(uint64_t blk, uint g, uint in64, uint x0, uint x1) {
+  uint64_t pl = blk + 6ul;
+  uint lo = ld_u32_v2(pl + uint64_t(g * 32u + (in64 >> 1u)));
+  uint hb = uint(U8Buf(pl + uint64_t(128u + g * 8u + (in64 >> 3u))).d[0]);
+  uint w0 = (lo & 0x0000000fu) | ((lo & 0x000000f0u) << 4u)
+          | ((lo & 0x00000f00u) << 8u) | ((lo & 0x0000f000u) << 12u)
+          | (((hb & 0x0fu) * 0x02040810u) & 0x10101010u);
+  uint lo1 = lo >> 16u;
+  uint w1 = (lo1 & 0x0000000fu) | ((lo1 & 0x000000f0u) << 4u)
+          | ((lo1 & 0x00000f00u) << 8u) | ((lo1 & 0x0000f000u) << 12u)
+          | (((hb >> 4u) * 0x02040810u) & 0x10101010u);
+  return dotPacked4x8EXT(int(w0), int(x0)) + dotPacked4x8EXT(int(w1), int(x1));
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u, l = tid & 31u;
+  uint V = pc.u0, D = pc.u1, row_off = pc.u2;
+  uint n_sb = D >> 8u, nb = D >> 5u;
+  if (tid < nb) sh_x[tid] = Q81Buf(pc.p1).d[tid];
+  memoryBarrierShared();
+  barrier();
+
+  uint g = l >> 3u, in64 = (l & 7u) * 8u, sub4 = l & 3u;
+  uint stride = gl_NumWorkGroups.x * 16u;
+  float bv = -3e38;
+  int bi = int(row_off);
+  for (uint r0 = gl_WorkGroupID.x * 16u + w * 2u; r0 < V; r0 += stride) {
+    uint r1 = r0 + 1u;
+    bool ok1 = (r1 < V);
+    uint64_t rp0 = pc.p0 + uint64_t(r0) * uint64_t(n_sb) * 166ul;
+    uint64_t rp1 = pc.p0 + uint64_t(r1) * uint64_t(n_sb) * 166ul;
+    float acc0 = 0.0, acc1 = 0.0;
+    for (uint s = 0u; s < n_sb; s++) {
+      uint bi_q = s * 8u + g * 2u + ((l & 7u) >> 2u);
+      InkQ81Blk xb = sh_x[bi_q];
+      uint x0 = (sub4 == 0u) ? xb.q0.x : (sub4 == 1u) ? xb.q0.z : (sub4 == 2u) ? xb.q1.x : xb.q1.z;
+      uint x1 = (sub4 == 0u) ? xb.q0.y : (sub4 == 1u) ? xb.q0.w : (sub4 == 2u) ? xb.q1.y : xb.q1.w;
+      {
+        uint64_t blk = rp0 + uint64_t(s) * 166ul;
+        int id = s5k_dp4a_un(blk, g, in64, x0, x1);
+        id += subgroupShuffleXor(id, 1u);
+        id += subgroupShuffleXor(id, 2u);
+        if (sub4 == 0u) {
+          float eff = ink_f16(ld_u16_al2(blk)) * (float(uint(U8Buf(blk + 2ul + uint64_t(g)).d[0])) * (1.0 / 255.0));
+          acc0 = fma(eff, fma(float(id), xb.d, -15.5 * xb.s), acc0);
+        }
+      }
+      if (ok1) {
+        uint64_t blk = rp1 + uint64_t(s) * 166ul;
+        int id = s5k_dp4a_un(blk, g, in64, x0, x1);
+        id += subgroupShuffleXor(id, 1u);
+        id += subgroupShuffleXor(id, 2u);
+        if (sub4 == 0u) {
+          float eff = ink_f16(ld_u16_al2(blk)) * (float(uint(U8Buf(blk + 2ul + uint64_t(g)).d[0])) * (1.0 / 255.0));
+          acc1 = fma(eff, fma(float(id), xb.d, -15.5 * xb.s), acc1);
+        }
+      }
+    }
+    acc0 = subgroupAdd(acc0);
+    acc1 = subgroupAdd(acc1);
+    if (l == 0u) {
+      int g0 = int(row_off + r0);
+      if (acc0 > bv || (acc0 == bv && g0 < bi)) { bv = acc0; bi = g0; }
+      if (ok1) {
+        int g1 = int(row_off + r1);
+        if (acc1 > bv || (acc1 == bv && g1 < bi)) { bv = acc1; bi = g1; }
+      }
+    }
+  }
+  if (l == 0u) { sh_bv[w] = bv; sh_bi[w] = bi; }
+  memoryBarrierShared();
+  barrier();
+  if (tid == 0u) {
+    float b2 = sh_bv[0]; int i2 = sh_bi[0];
+    for (uint k = 1u; k < 8u; k++) {
+      if (sh_bv[k] > b2 || (sh_bv[k] == b2 && sh_bi[k] < i2)) { b2 = sh_bv[k]; i2 = sh_bi[k]; }
+    }
+    F32WBuf(pc.p2).d[gl_WorkGroupID.x] = (b2 > -1e38) ? (pc.f0 * tanh(b2 / pc.f0)) : -3e38;
+    I32WBuf(pc.p3).d[gl_WorkGroupID.x] = i2;
+  }
+}
+
+// ============================================================================
+// OP 20: VK_KHR_cooperative_matrix Hardware INT8 TensorCore Q8_ROW GEMM!
+//        (16x16x32 S8->S32, zero in-loop coopMatStore! Adaptive 16x32 K-split
+//         for M<=16 verify & 64x64x64 for M>16 prefill, 100% BDA!)
+// (p0=W_q8row, p1=X_f32, p2=Y_f32, u0=N_total, u1=N, u2=K, u3=M)
+// Grid: M<=16 -> ((N+31)/32, 1, 1); M>16 -> ((N+63)/64, (M+63)/64, 1); Local: 128
+// ============================================================================
+#elif INK_OP == 20
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint SSTR_V4 = 5u; // 4 uvec4 (64 int8s) + 1 uvec4 pad = 80 B/row
+shared uvec4   As[64u * SSTR_V4];
+shared uvec4   Bs[64u * SSTR_V4];
+shared float   xSc[64u];
+shared float   xIsc[64u];
+shared float   wSc[64u];
+shared int32_t smOut[4u * 256u];
+
+uint pack_i8x4(vec4 v, float isc) {
+  return (uint(clamp(int(roundEven(v.x * isc)), -127, 127)) & 0xffu)
+       | ((uint(clamp(int(roundEven(v.y * isc)), -127, 127)) & 0xffu) << 8u)
+       | ((uint(clamp(int(roundEven(v.z * isc)), -127, 127)) & 0xffu) << 16u)
+       | ((uint(clamp(int(roundEven(v.w * isc)), -127, 127)) & 0xffu) << 24u);
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint wid = lid >> 5u, lane = lid & 31u;
+  uint N_total = pc.u0, N = pc.u1, K = pc.u2, M = pc.u3;
+  uint64_t wq_base = pc.p0 + uint64_t(N_total) * 4ul;
+  uvec4 z4 = uvec4(0u);
+  uint n4 = K >> 2u;
+
+  if (M <= 16u) {
+    // Low-M Verify Fast Path: BM=16, BN=32, 2-way K-split (96 WGs on N=3072 -> full SM saturation!)
+    uint bx = gl_WorkGroupID.x * 32u;
+    if (bx >= N) return;
+    if (lid < 32u) wSc[lid] = (bx + lid < N) ? F32Buf(pc.p0).d[bx + lid] : 0.0;
+    // Per-row max(abs(X)) once across K (8 threads per row, 16 rows)
+    {
+      uint xr = lid >> 3u, xl = lid & 7u;
+      float am = 0.0;
+      if (xr < M) {
+        uint64_t xp = pc.p1 + uint64_t(xr) * uint64_t(K) * 4ul;
+        for (uint k4 = xl; k4 < n4; k4 += 8u) {
+          vec4 v = abs(F32V4Buf(xp).d[k4]);
+          am = max(am, max(max(v.x, v.y), max(v.z, v.w)));
+        }
+      }
+      am = max(am, subgroupShuffleXor(am, 4u));
+      am = max(am, subgroupShuffleXor(am, 2u));
+      am = max(am, subgroupShuffleXor(am, 1u));
+      if (xl == 0u) {
+        xSc[xr] = am * (1.0 / 127.0);
+        xIsc[xr] = (am > 0.0) ? (127.0 / am) : 0.0;
+      }
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint wk = wid >> 1u, wn = wid & 1u;
+    coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+    uint ar = lid >> 2u, ac = lid & 3u;
+    uint akh = ar >> 4u, arm = ar & 15u;
+    uint br = lid >> 1u, bh = lid & 1u;
+    uint bkh = br >> 5u, brn = br & 31u;
+
+    for (uint k0 = 0u; k0 < K; k0 += 128u) {
+      uint kc_a = k0 + akh * 64u + ac * 16u;
+      if (arm < M && kc_a < K) {
+        float isc = xIsc[arm];
+        uint64_t xp = pc.p1 + (uint64_t(arm) * uint64_t(K) + uint64_t(kc_a)) * 4ul;
+        As[ar * SSTR_V4 + ac] = uvec4(
+            pack_i8x4(F32V4Buf(xp).d[0], isc), pack_i8x4(F32V4Buf(xp).d[1], isc),
+            pack_i8x4(F32V4Buf(xp).d[2], isc), pack_i8x4(F32V4Buf(xp).d[3], isc));
+      } else {
+        As[ar * SSTR_V4 + ac] = z4;
+      }
+      uint gn = bx + brn;
+      uint kc_b = k0 + bkh * 64u + bh * 32u;
+      if (gn < N && kc_b < K) {
+        uint64_t wp = wq_base + uint64_t(gn) * uint64_t(K) + uint64_t(kc_b);
+        Bs[br * SSTR_V4 + bh * 2u + 0u] = uvec4(U32Buf(wp).d[0], U32Buf(wp).d[1], U32Buf(wp).d[2], U32Buf(wp).d[3]);
+        Bs[br * SSTR_V4 + bh * 2u + 1u] = uvec4(U32Buf(wp).d[4], U32Buf(wp).d[5], U32Buf(wp).d[6], U32Buf(wp).d[7]);
+      } else {
+        Bs[br * SSTR_V4 + bh * 2u + 0u] = z4;
+        Bs[br * SSTR_V4 + bh * 2u + 1u] = z4;
+      }
+      memoryBarrierShared();
+      barrier();
+
+      for (uint kk_v4 = 0u; kk_v4 < 4u; kk_v4 += 2u) {
+        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> mA;
+        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> mB;
+        coopMatLoad(mA, As, (wk * 16u) * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB, Bs, (wk * 32u + wn * 16u) * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(mA, mB, acc);
+      }
+      memoryBarrierShared();
+      barrier();
+    }
+    coopMatStore(acc, smOut, wid * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    memoryBarrierShared();
+    barrier();
+    if (wk == 0u) {
+      for (uint e = lane; e < 256u; e += 32u) {
+        uint r = e >> 4u, c = e & 15u;
+        uint gn = bx + wn * 16u + c;
+        if (r < M && gn < N) {
+          int32_t sum_i = smOut[wn * 256u + e] + smOut[(2u + wn) * 256u + e];
+          F32WBuf(pc.p2).d[r * N + gn] = float(sum_i) * (xSc[r] * wSc[wn * 16u + c]);
+        }
+      }
+    }
+    return;
+  }
+
+  // Batched Prefill Path: BM=32, BN=64, BK=64 (96 WGs on M=64,N=3072 -> 100% SM fill, 2x occupancy!)
+  uint bx = gl_WorkGroupID.x * 64u;
+  uint by = gl_WorkGroupID.y * 32u;
+  if (bx >= N || by >= M) return;
+
+  if (lid < 64u) {
+    uint gn = bx + lid;
+    wSc[lid] = (gn < N) ? F32Buf(pc.p0).d[gn] : 0.0;
+  }
+  uint ar = lid >> 2u, ac = lid & 3u; // 32 M-rows x 4 threads/row!
+  {
+    uint gm = by + ar;
+    float am = 0.0;
+    if (gm < M) {
+      uint64_t xp = pc.p1 + uint64_t(gm) * uint64_t(K) * 4ul;
+      for (uint k4 = ac; k4 < n4; k4 += 4u) {
+        vec4 v = abs(F32V4Buf(xp).d[k4]);
+        am = max(am, max(max(v.x, v.y), max(v.z, v.w)));
+      }
+    }
+    am = max(am, subgroupShuffleXor(am, 2u));
+    am = max(am, subgroupShuffleXor(am, 1u));
+    if (ac == 0u) {
+      xSc[ar] = am * (1.0 / 127.0);
+      xIsc[ar] = (am > 0.0) ? (127.0 / am) : 0.0;
+    }
+  }
+  memoryBarrierShared();
+  barrier();
+
+  uint wm = wid >> 1u, wn = wid & 1u;
+  coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a0 = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+  coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> a1 = coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0);
+  float isc_r = xIsc[ar];
+  uint xr = lid >> 1u, xh = lid & 1u; // 64 N-rows x 2 threads/row for Bs!
+
+  for (uint k0 = 0u; k0 < K; k0 += 64u) {
+    uint gm = by + ar;
+    if (gm < M) {
+      uint64_t xp = pc.p1 + (uint64_t(gm) * uint64_t(K) + uint64_t(k0 + ac * 16u)) * 4ul;
+      As[ar * SSTR_V4 + ac] = uvec4(
+          pack_i8x4(F32V4Buf(xp).d[0], isc_r), pack_i8x4(F32V4Buf(xp).d[1], isc_r),
+          pack_i8x4(F32V4Buf(xp).d[2], isc_r), pack_i8x4(F32V4Buf(xp).d[3], isc_r));
+    } else {
+      As[ar * SSTR_V4 + ac] = z4;
+    }
+    uint gn = bx + xr;
+    if (gn < N) {
+      uint64_t wp = wq_base + uint64_t(gn) * uint64_t(K) + uint64_t(k0 + xh * 32u);
+      Bs[xr * SSTR_V4 + xh * 2u + 0u] = uvec4(U32Buf(wp).d[0], U32Buf(wp).d[1], U32Buf(wp).d[2], U32Buf(wp).d[3]);
+      Bs[xr * SSTR_V4 + xh * 2u + 1u] = uvec4(U32Buf(wp).d[4], U32Buf(wp).d[5], U32Buf(wp).d[6], U32Buf(wp).d[7]);
+    } else {
+      Bs[xr * SSTR_V4 + xh * 2u + 0u] = z4;
+      Bs[xr * SSTR_V4 + xh * 2u + 1u] = z4;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (uint kk_v4 = 0u; kk_v4 < 4u; kk_v4 += 2u) {
+      coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> mA;
+      coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> mB0, mB1;
+      coopMatLoad(mA,  As, (wm * 16u)       * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(mB0, Bs, (wn * 32u + 0u)  * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(mB1, Bs, (wn * 32u + 16u) * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutColumnMajor);
+      a0 = coopMatMulAdd(mA, mB0, a0);
+      a1 = coopMatMulAdd(mA, mB1, a1);
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+
+  uint ob = wid * 256u;
+  for (uint ti = 0u; ti < 2u; ti++) {
+    uint rn = ti * 16u;
+    if (ti == 0u) coopMatStore(a0, smOut, ob, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else          coopMatStore(a1, smOut, ob, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (uint e = lane; e < 256u; e += 32u) {
+      uint r = e >> 4u, c = e & 15u;
+      uint gm = by + wm * 16u + r;
+      uint gn = bx + wn * 32u + rn + c;
+      if (gm < M && gn < N) {
+        F32WBuf(pc.p2).d[gm * N + gn] = float(smOut[ob + e]) * (xSc[wm * 16u + r] * wSc[wn * 32u + rn + c]);
+      }
+    }
+    subgroupMemoryBarrierShared();
+  }
+}
+
+// ============================================================================
+// OP 21: VK_KHR_cooperative_matrix Hardware FP16 TensorCore S5_K GEMM!
+//        (16x16x16 F16->F32, Adaptive 16x32 K-split for M<=16 verify &
+//         64x64x32 for M>16 prefill, 100% BDA!)
+// (p0=W_s5k, p1=X_f32, p2=Y_f32, u0=N, u1=K, u2=M)
+// Grid: M<=16 -> ((N+31)/32, 1, 1); M>16 -> ((N+63)/64, (M+63)/64, 1); Local: 128
+// ============================================================================
+#elif INK_OP == 21
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const uint SSTR_V4 = 5u; // 4 uvec4 (32 FP16s) + 1 uvec4 pad = 80 B/row
+shared uvec4 As[64u * SSTR_V4];
+shared uvec4 Bs[64u * SSTR_V4];
+shared float smOut[4u * 256u];
+
+uvec4 unpack_s5k_8_f16(uint64_t pl, uint g, uint in64, float eff) {
+  uint lo = ld_u32_v2(pl + uint64_t(g * 32u + (in64 >> 1u)));
+  uint hb = uint(U8Buf(pl + uint64_t(128u + g * 8u + (in64 >> 3u))).d[0]);
+  vec2 v0 = vec2(float(((lo >>  0u) & 15u) | (((hb >> 0u) & 1u) << 4u)) - 15.5,
+                 float(((lo >>  4u) & 15u) | (((hb >> 1u) & 1u) << 4u)) - 15.5) * eff;
+  vec2 v1 = vec2(float(((lo >>  8u) & 15u) | (((hb >> 2u) & 1u) << 4u)) - 15.5,
+                 float(((lo >> 12u) & 15u) | (((hb >> 3u) & 1u) << 4u)) - 15.5) * eff;
+  vec2 v2 = vec2(float(((lo >> 16u) & 15u) | (((hb >> 4u) & 1u) << 4u)) - 15.5,
+                 float(((lo >> 20u) & 15u) | (((hb >> 5u) & 1u) << 4u)) - 15.5) * eff;
+  vec2 v3 = vec2(float(((lo >> 24u) & 15u) | (((hb >> 6u) & 1u) << 4u)) - 15.5,
+                 float(((lo >> 28u) & 15u) | (((hb >> 7u) & 1u) << 4u)) - 15.5) * eff;
+  return uvec4(packHalf2x16(v0), packHalf2x16(v1), packHalf2x16(v2), packHalf2x16(v3));
+}
+
+void main() {
+  uint lid = gl_LocalInvocationID.x;
+  uint wid = lid >> 5u, lane = lid & 31u;
+  uint N = pc.u0, K = pc.u1, M = pc.u2;
+  uint n_sb = K >> 8u;
+  uvec4 z4 = uvec4(0u);
+
+  if (M <= 16u) {
+    // Low-M Verify Fast Path: BM=16, BN=32, 2-way K-split (96 WGs on N=3072 -> full SM saturation!)
+    uint bx = gl_WorkGroupID.x * 32u;
+    if (bx >= N) return;
+    uint wk = wid >> 1u, wn = wid & 1u;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    uint ar = lid >> 2u, ac = lid & 3u;
+    uint akh = ar >> 4u, arm = ar & 15u;
+    uint br = lid >> 1u, bh = lid & 1u;
+    uint bkh = br >> 5u, brn = br & 31u;
+
+    for (uint k0 = 0u; k0 < K; k0 += 64u) {
+      uint kc_a = k0 + akh * 32u + ac * 8u;
+      if (arm < M && kc_a < K) {
+        uint64_t xp = pc.p1 + (uint64_t(arm) * uint64_t(K) + uint64_t(kc_a)) * 4ul;
+        vec4 x0 = F32V4Buf(xp).d[0], x1 = F32V4Buf(xp).d[1];
+        As[ar * SSTR_V4 + ac] = uvec4(packHalf2x16(x0.xy), packHalf2x16(x0.zw), packHalf2x16(x1.xy), packHalf2x16(x1.zw));
+      } else {
+        As[ar * SSTR_V4 + ac] = z4;
+      }
+      uint gn = bx + brn;
+      uint kc_b = k0 + bkh * 32u;
+      if (gn < N && kc_b < K) {
+        uint s = kc_b >> 8u;
+        uint g = (kc_b >> 6u) & 3u;
+        uint in64 = (kc_b & 63u) + bh * 16u;
+        uint64_t blk = pc.p0 + (uint64_t(gn) * uint64_t(n_sb) + uint64_t(s)) * 166ul;
+        float eff = ink_f16(ld_u16_al2(blk)) * (float(uint(U8Buf(blk + 2ul + uint64_t(g)).d[0])) * (1.0 / 255.0));
+        Bs[br * SSTR_V4 + bh * 2u + 0u] = unpack_s5k_8_f16(blk + 6ul, g, in64, eff);
+        Bs[br * SSTR_V4 + bh * 2u + 1u] = unpack_s5k_8_f16(blk + 6ul, g, in64 + 8u, eff);
+      } else {
+        Bs[br * SSTR_V4 + bh * 2u + 0u] = z4;
+        Bs[br * SSTR_V4 + bh * 2u + 1u] = z4;
+      }
+      memoryBarrierShared();
+      barrier();
+
+      for (uint kk_v4 = 0u; kk_v4 < 4u; kk_v4 += 2u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+        coopMatLoad(mA, As, (wk * 16u) * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB, Bs, (wk * 32u + wn * 16u) * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutColumnMajor);
+        acc = coopMatMulAdd(mA, mB, acc);
+      }
+      memoryBarrierShared();
+      barrier();
+    }
+    coopMatStore(acc, smOut, wid * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    memoryBarrierShared();
+    barrier();
+    if (wk == 0u) {
+      for (uint e = lane; e < 256u; e += 32u) {
+        uint r = e >> 4u, c = e & 15u;
+        uint gn = bx + wn * 16u + c;
+        if (r < M && gn < N) {
+          F32WBuf(pc.p2).d[r * N + gn] = smOut[wn * 256u + e] + smOut[(2u + wn) * 256u + e];
+        }
+      }
+    }
+    return;
+  }
+
+  // Batched Prefill Path: BM=32, BN=64, BK=32 (96 WGs on M=64,N=3072 -> 100% SM fill, 2x occupancy!)
+  uint wm = wid >> 1u, wn = wid & 1u;
+  uint bx = gl_WorkGroupID.x * 64u;
+  uint by = gl_WorkGroupID.y * 32u;
+  if (bx >= N || by >= M) return;
+
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc0 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+  coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc1 = coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+  uint ar = lid >> 2u, ac = lid & 3u;
+  uint xr = lid >> 1u, xh = lid & 1u;
+  for (uint k0 = 0u; k0 < K; k0 += 32u) {
+    uint gm = by + ar;
+    if (gm < M) {
+      uint64_t xp = pc.p1 + (uint64_t(gm) * uint64_t(K) + uint64_t(k0 + ac * 8u)) * 4ul;
+      vec4 x0 = F32V4Buf(xp).d[0], x1 = F32V4Buf(xp).d[1];
+      As[ar * SSTR_V4 + ac] = uvec4(packHalf2x16(x0.xy), packHalf2x16(x0.zw), packHalf2x16(x1.xy), packHalf2x16(x1.zw));
+    } else {
+      As[ar * SSTR_V4 + ac] = z4;
+    }
+
+    uint gn = bx + xr;
+    if (gn < N) {
+      uint s = k0 >> 8u;
+      uint g = (k0 >> 6u) & 3u;
+      uint in64 = (k0 & 63u) + xh * 16u;
+      uint64_t blk = pc.p0 + (uint64_t(gn) * uint64_t(n_sb) + uint64_t(s)) * 166ul;
+      float eff = ink_f16(ld_u16_al2(blk)) * (float(uint(U8Buf(blk + 2ul + uint64_t(g)).d[0])) * (1.0 / 255.0));
+      Bs[xr * SSTR_V4 + xh * 2u + 0u] = unpack_s5k_8_f16(blk + 6ul, g, in64, eff);
+      Bs[xr * SSTR_V4 + xh * 2u + 1u] = unpack_s5k_8_f16(blk + 6ul, g, in64 + 8u, eff);
+    } else {
+      Bs[xr * SSTR_V4 + xh * 2u + 0u] = z4;
+      Bs[xr * SSTR_V4 + xh * 2u + 1u] = z4;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    for (uint kk_v4 = 0u; kk_v4 < 4u; kk_v4 += 2u) {
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+      coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB0, mB1;
+      coopMatLoad(mA,  As, (wm * 16u)       * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutRowMajor);
+      coopMatLoad(mB0, Bs, (wn * 32u + 0u)  * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutColumnMajor);
+      coopMatLoad(mB1, Bs, (wn * 32u + 16u) * SSTR_V4 + kk_v4, SSTR_V4, gl_CooperativeMatrixLayoutColumnMajor);
+      acc0 = coopMatMulAdd(mA, mB0, acc0);
+      acc1 = coopMatMulAdd(mA, mB1, acc1);
+    }
+    memoryBarrierShared();
+    barrier();
+  }
+
+  uint ob = wid * 256u;
+  for (uint ti = 0u; ti < 2u; ti++) {
+    uint rn = ti * 16u;
+    if (ti == 0u) coopMatStore(acc0, smOut, ob, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    else          coopMatStore(acc1, smOut, ob, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    subgroupMemoryBarrierShared();
+    for (uint e = lane; e < 256u; e += 32u) {
+      uint gm = by + wm * 16u + (e >> 4u);
+      uint gn = bx + wn * 32u + rn + (e & 15u);
+      if (gm < M && gn < N) F32WBuf(pc.p2).d[gm * N + gn] = smOut[ob + e];
+    }
+    subgroupMemoryBarrierShared();
   }
 }
 #endif

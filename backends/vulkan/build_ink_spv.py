@@ -13,15 +13,30 @@ SHADER_PATH = os.path.join(HERE, "shaders", "ink_ops.comp")
 OUT_PATH = os.path.join(HERE, "generated", "llb_inkling_vk_spv.h")
 
 SPECS = [
-    ("rms_norm",     0),
-    ("linear_q8row", 1),
-    ("linear_s5k",   2),
-    ("moe_sf4_gu",   3),
-    ("moe_sf4_dn",   4),
-    ("flash_gqa",    5),
-    ("sconv4_seq",   6),
-    ("moe_route",    7),
-    ("unembed_s5k",  8),
+    ("rms_norm",          0),
+    ("linear_q8row",      1),
+    ("linear_s5k",        2),
+    ("moe_sf4_gu",        3),
+    ("moe_sf4_dn",        4),
+    ("flash_gqa",         5),
+    ("sconv4_seq",        6),
+    ("moe_route",         7),
+    ("unembed_s5k",       8),
+    # Vulkan 1.3 DP4A / Split-K / Fused Decode Roofline Shaders (subgroup=32 + shaderIntegerDotProduct)
+    ("rms_norm_q8",       9),
+    ("qkvrg_s_s5k_dp4a", 10),
+    ("wo_s5k_sconv4",    11),
+    ("moe_route_part",   12),
+    ("moe_route_select", 13),
+    ("moe_sf4_gu_dp4a",  14),
+    ("moe_sf4_dn_sc",    15),
+    ("quantize_q8_1",    16),
+    ("flash_gqa_splitk", 17),
+    ("flash_gqa_red_q8", 18),
+    ("unembed_s5k_dp4a", 19),
+    # VK_KHR_cooperative_matrix Hardware TensorCore Prefill/Verify Shaders (runtime-probed!)
+    ("coop_gemm_q8row",  20),
+    ("coop_gemm_s5k",    21),
 ]
 
 def main():
