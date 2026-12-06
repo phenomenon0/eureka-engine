@@ -1,0 +1,2378 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Eureka v2 Upgrade Campaign — Complete Engineering Chronicle (Edition 1)</title>
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none'%3E%3Crect x='1' y='1' width='22' height='22' rx='2' fill='%23F7F6F2' stroke='%23121312' stroke-width='1.5'/%3E%3Cpath d='M6.5 7H17.5M6.5 12H14.5M6.5 17H17.5M6.5 7V17' stroke='%23121312' stroke-width='1.5' stroke-linecap='square'/%3E%3Crect x='15.5' y='10.5' width='3' height='3' fill='%230B6654'/%3E%3C/svg%3E">
+  <style>
+    :root {
+      --bg: #F7F6F2;
+      --surface: #FFFFFF;
+      --surface-2: #EEECE5;
+      --code-bg: #EEECE5;
+      --code-ink: #121312;
+      --ink: #121312;
+      --ink-muted: #555753;
+      --rule: #D9D6CE;
+      --rule-strong: #BDB9AE;
+      --accent: #0B6654;
+      --accent-soft: #E5F1EE;
+      --ok: #0B6654;
+      --ok-soft: #E5F1EE;
+      --warn: #8C4A08;
+      --warn-soft: #F9EFE2;
+      --danger: #A12622;
+      --danger-soft: #FAEAEA;
+      --info: #1D5485;
+      --info-soft: #E6F0F8;
+      --cta-bg: #121312;
+      --cta-ink: #F7F6F2;
+      --r: 2px;
+      --focus-ring: 2px solid var(--accent);
+      --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      --font-mono: "IBM Plex Mono", ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+      --nav-h: 56px;
+    }
+
+    [data-theme="dark"] {
+      --bg: #101211;
+      --surface: #171A18;
+      --surface-2: #1F2321;
+      --code-bg: #0A0C0B;
+      --code-ink: #F2F1EC;
+      --ink: #F2F1EC;
+      --ink-muted: #A0A39D;
+      --rule: #282D2A;
+      --rule-strong: #3A403C;
+      --accent: #39C6A4;
+      --accent-soft: #132C26;
+      --ok: #39C6A4;
+      --ok-soft: #132C26;
+      --warn: #E2A24B;
+      --warn-soft: #2C2112;
+      --danger: #E87470;
+      --danger-soft: #301717;
+      --info: #69A9E8;
+      --info-soft: #132333;
+      --cta-bg: #F2F1EC;
+      --cta-ink: #101211;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    html {
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 15px;
+      line-height: 1.55;
+      font-weight: 400;
+      -webkit-font-smoothing: antialiased;
+      scroll-behavior: smooth;
+    }
+
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--ink);
+    }
+
+    strong, b, th { font-weight: 500; }
+
+    a {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      text-decoration-thickness: 1px;
+    }
+
+    a:hover { color: var(--ink); }
+
+    :focus-visible {
+      outline: var(--focus-ring);
+      outline-offset: 2px;
+    }
+
+    code {
+      font-family: var(--font-mono);
+      font-size: 0.86em;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      padding: 1px 5px;
+      border-radius: var(--r);
+      border: 1px solid var(--rule);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+
+    .mono {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .num {
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .container {
+      max-width: 1240px;
+      margin: 0 auto;
+      padding: 0 24px;
+    }
+
+    /* Sticky Top Masthead */
+    .masthead {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--bg);
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .masthead-inner {
+      min-height: var(--nav-h);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 8px 0;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      text-decoration: none;
+      color: var(--ink);
+      font-weight: 500;
+      font-size: 14px;
+      letter-spacing: -0.01em;
+    }
+
+    .brand-tag {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      border: 1px solid var(--accent);
+      padding: 1px 6px;
+      border-radius: var(--r);
+      font-weight: 500;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 18px;
+      flex-wrap: wrap;
+    }
+
+    .nav-links a {
+      text-decoration: none;
+      color: var(--ink-muted);
+      font-size: 13px;
+      font-weight: 500;
+      padding: 4px 0;
+      border-bottom: 2px solid transparent;
+    }
+
+    .nav-links a:hover {
+      color: var(--ink);
+      border-bottom-color: var(--accent);
+    }
+
+    .masthead-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    /* Controls (Strict --r: 2px, 34px / 30px height, 1 primary CTA rule) */
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      height: 32px;
+      padding: 0 12px;
+      font-family: var(--font-sans);
+      font-size: 13px;
+      font-weight: 500;
+      border-radius: var(--r);
+      border: 1px solid var(--rule-strong);
+      background: var(--surface);
+      color: var(--ink);
+      cursor: pointer;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+
+    .btn:hover {
+      border-color: var(--ink);
+    }
+
+    .btn-primary {
+      background: var(--cta-bg);
+      color: var(--cta-ink);
+      border-color: var(--cta-bg);
+    }
+
+    .btn-primary:hover {
+      opacity: 0.9;
+      color: var(--cta-ink);
+    }
+
+    .btn-filter {
+      height: 30px;
+      padding: 0 10px;
+      font-size: 12px;
+      font-family: var(--font-mono);
+      background: var(--surface);
+      color: var(--ink-muted);
+      border: 1px solid var(--rule);
+    }
+
+    .btn-filter:hover {
+      color: var(--ink);
+      border-color: var(--rule-strong);
+    }
+
+    .btn-filter[aria-pressed="true"] {
+      background: var(--accent-soft);
+      color: var(--accent);
+      border-color: var(--accent);
+    }
+
+    /* Hero */
+    .hero {
+      padding: 40px 0 32px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .hero-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+      gap: 32px;
+      align-items: start;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--ink-muted);
+      margin-bottom: 14px;
+    }
+
+    .sq {
+      display: inline-block;
+      width: 6px;
+      height: 6px;
+      background: var(--accent);
+      border-radius: 0;
+      flex-shrink: 0;
+    }
+
+    .sq-ok { background: var(--ok); }
+    .sq-warn { background: var(--warn); }
+    .sq-danger { background: var(--danger); }
+    .sq-info { background: var(--info); }
+
+    h1 {
+      margin: 0 0 14px;
+      font-size: clamp(30px, 4vw, 48px);
+      line-height: 1.08;
+      letter-spacing: -0.025em;
+      font-weight: 400;
+    }
+
+    h1 .muted {
+      color: var(--ink-muted);
+      font-weight: 300;
+    }
+
+    .lead {
+      margin: 0 0 18px;
+      color: var(--ink-muted);
+      font-size: 15px;
+      max-width: 62ch;
+    }
+
+    .hero-actions {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+
+    .text-link {
+      font-size: 13px;
+      font-weight: 500;
+      color: var(--accent);
+      text-decoration: none;
+      border-bottom: 1px solid var(--accent);
+      padding-bottom: 1px;
+    }
+
+    .text-link:hover {
+      color: var(--ink);
+      border-bottom-color: var(--ink);
+    }
+
+    /* Flat hairline metadata strip (NOT a rainbow KPI card wall) */
+    .meta-ledger {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      border-top: 1px solid var(--rule);
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .meta-cell {
+      padding: 10px 12px 10px 0;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .meta-cell:nth-child(odd) {
+      padding-right: 16px;
+      border-right: 1px solid var(--rule);
+    }
+
+    .meta-cell:nth-child(even) {
+      padding-left: 16px;
+    }
+
+    .meta-cell:nth-last-child(-n+2) {
+      border-bottom: 0;
+    }
+
+    .meta-label {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      margin-bottom: 2px;
+    }
+
+    .meta-val {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+    }
+
+    /* Fiducial SVG Plate */
+    .fiducial-frame {
+      position: relative;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--r);
+      padding: 14px;
+    }
+
+    .plate-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 10px;
+      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+
+    .plate-head strong {
+      color: var(--ink);
+      font-weight: 500;
+    }
+
+    .svg-box {
+      width: 100%;
+      display: block;
+    }
+
+    /* Sections */
+    .section {
+      padding: 36px 0;
+      border-bottom: 1px solid var(--rule);
+      scroll-margin-top: calc(var(--nav-h) + 16px);
+    }
+
+    .sec-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 16px;
+      flex-wrap: wrap;
+      margin-bottom: 18px;
+    }
+
+    .sec-idx {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--accent);
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      display: block;
+      margin-bottom: 4px;
+    }
+
+    h2 {
+      margin: 0;
+      font-size: clamp(22px, 2.6vw, 28px);
+      line-height: 1.18;
+      letter-spacing: -0.02em;
+      font-weight: 400;
+    }
+
+    .sec-note {
+      margin: 0;
+      font-size: 13px;
+      color: var(--ink-muted);
+      max-width: 60ch;
+    }
+
+    /* Branch Isolation Bar */
+    .branch-strip {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 16px;
+      margin-top: 20px;
+    }
+
+    .branch-box {
+      border: 1px solid var(--rule);
+      border-radius: var(--r);
+      background: var(--surface);
+      padding: 12px 14px;
+    }
+
+    .branch-box-accent {
+      border-color: var(--accent);
+    }
+
+    .branch-box-title {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      margin-bottom: 6px;
+    }
+
+    .branch-box p {
+      margin: 0;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Tabs */
+    .tablist {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      border-bottom: 1px solid var(--rule);
+      margin-bottom: 18px;
+    }
+
+    .tab-btn {
+      height: 34px;
+      padding: 0 12px;
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      border-radius: var(--r);
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+
+    .tab-btn:hover { color: var(--ink); }
+
+    .tab-btn[aria-selected="true"] {
+      color: var(--accent);
+      border-bottom-color: var(--accent);
+      background: var(--accent-soft);
+    }
+
+    .tab-pane[hidden] { display: none; }
+
+    /* Comparator Bars */
+    .comp-panel {
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--r);
+      padding: 18px;
+    }
+
+    .comp-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding-bottom: 12px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .comp-title {
+      font-size: 15px;
+      font-weight: 500;
+    }
+
+    .comp-receipt {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      overflow-wrap: anywhere;
+    }
+
+    .bar-group {
+      margin-bottom: 14px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    .bar-group:last-child {
+      margin-bottom: 0;
+      padding-bottom: 0;
+      border-bottom: 0;
+    }
+
+    .bar-group-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      font-size: 13px;
+      margin-bottom: 8px;
+    }
+
+    .bar-delta {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--accent);
+      font-weight: 500;
+    }
+
+    .bar-row {
+      display: grid;
+      grid-template-columns: 205px minmax(0, 1fr) 215px;
+      gap: 10px;
+      align-items: center;
+      margin-bottom: 5px;
+      font-size: 12px;
+    }
+
+    .bar-row:last-child { margin-bottom: 0; }
+
+    .bar-label {
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+    }
+
+    .bar-track {
+      height: 10px;
+      background: var(--surface-2);
+      border-radius: var(--r);
+      overflow: hidden;
+    }
+
+    .bar-fill {
+      height: 100%;
+      background: var(--rule-strong);
+      border-radius: var(--r);
+    }
+
+    .bar-fill.eureka {
+      background: var(--accent);
+    }
+
+    .bar-val {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      text-align: right;
+      font-variant-numeric: tabular-nums;
+      color: var(--ink);
+    }
+
+    /* Global Filter Toolbar */
+    .filter-toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      background: var(--surface);
+      border: 1px solid var(--rule);
+      border-radius: var(--r);
+      margin-bottom: 16px;
+    }
+
+    .filter-groups {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .filter-group {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 4px;
+    }
+
+    .filter-group-label {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+      margin-right: 4px;
+      text-transform: uppercase;
+    }
+
+    .search-input {
+      height: 30px;
+      padding: 0 10px;
+      min-width: 220px;
+      background: var(--bg);
+      color: var(--ink);
+      border: 1px solid var(--rule-strong);
+      border-radius: var(--r);
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .filter-count {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    /* Tables */
+    .table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border: 1px solid var(--rule);
+      border-radius: var(--r);
+      background: var(--surface);
+    }
+
+    table.spec-table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+    }
+
+    table.spec-table th,
+    table.spec-table td {
+      padding: 9px 11px;
+      text-align: left;
+      vertical-align: top;
+      border-bottom: 1px solid var(--rule);
+    }
+
+    table.spec-table tbody tr:last-child td {
+      border-bottom: 0;
+    }
+
+    table.spec-table th {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--ink-muted);
+      background: var(--surface-2);
+      white-space: nowrap;
+    }
+
+    tr[data-hidden="true"] { display: none; }
+
+    /* Status Badges (Sharp 2px, <= 1 per row, high WCAG contrast) */
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 6px;
+      border-radius: var(--r);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      white-space: nowrap;
+      border: 1px solid transparent;
+    }
+
+    .badge-ok {
+      background: var(--ok-soft);
+      color: var(--ok);
+      border-color: var(--ok);
+    }
+
+    .badge-warn {
+      background: var(--warn-soft);
+      color: var(--warn);
+      border-color: var(--warn);
+    }
+
+    .badge-danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border-color: var(--danger);
+    }
+
+    .badge-info {
+      background: var(--info-soft);
+      color: var(--info);
+      border-color: var(--info);
+    }
+
+    .badge-muted {
+      background: var(--surface-2);
+      color: var(--ink-muted);
+      border-color: var(--rule-strong);
+    }
+
+    /* Earned Dark Verification, Rejection & Drop Chapter */
+    .chapter-dark {
+      background: #101211;
+      color: #F2F1EC;
+      --bg: #101211;
+      --surface: #171A18;
+      --surface-2: #1F2321;
+      --code-bg: #0A0C0B;
+      --code-ink: #F2F1EC;
+      --ink: #F2F1EC;
+      --ink-muted: #A0A39D;
+      --rule: #282D2A;
+      --rule-strong: #3A403C;
+      --accent: #39C6A4;
+      --accent-soft: #132C26;
+      --ok: #39C6A4;
+      --ok-soft: #132C26;
+      --warn: #E2A24B;
+      --warn-soft: #2C2112;
+      --danger: #E87470;
+      --danger-soft: #301717;
+      --info: #69A9E8;
+      --info-soft: #132333;
+      padding: 44px 0;
+      border-bottom: 1px solid #282D2A;
+    }
+
+    .spine-grid {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0;
+      border-top: 1px solid #282D2A;
+      border-bottom: 1px solid #282D2A;
+      margin-bottom: 28px;
+    }
+
+    .spine-item {
+      padding: 16px 18px;
+      border-right: 1px dashed rgba(242, 241, 236, 0.24);
+    }
+
+    .spine-item:last-child { border-right: 0; }
+
+    .spine-num {
+      display: block;
+      font-weight: 300;
+      font-size: clamp(28px, 3.2vw, 40px);
+      line-height: 1.05;
+      letter-spacing: -0.02em;
+      font-variant-numeric: tabular-nums;
+      color: #F2F1EC;
+      margin-bottom: 6px;
+    }
+
+    .spine-num .unit {
+      font-size: 0.45em;
+      color: #39C6A4;
+      font-family: var(--font-mono);
+      margin-left: 3px;
+    }
+
+    .spine-label {
+      display: block;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #A0A39D;
+    }
+
+    .dark-two-col {
+      display: grid;
+      grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr);
+      gap: 24px;
+      margin-bottom: 28px;
+      align-items: start;
+    }
+
+    .rejection-list {
+      border: 1px solid #282D2A;
+      border-radius: var(--r);
+      background: #171A18;
+    }
+
+    .rejection-row {
+      padding: 14px 16px;
+      border-bottom: 1px solid #282D2A;
+    }
+
+    .rejection-row:last-child { border-bottom: 0; }
+
+    .rejection-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      flex-wrap: nowrap;
+      margin-bottom: 6px;
+    }
+
+    .rejection-head .badge {
+      flex-shrink: 0;
+    }
+
+    .rejection-title {
+      font-weight: 500;
+      font-size: 13.5px;
+      color: #F2F1EC;
+      min-width: 0;
+    }
+
+    .rejection-body {
+      margin: 0;
+      font-size: 12.5px;
+      color: #A0A39D;
+    }
+
+    .rejection-fix {
+      margin: 6px 0 0;
+      font-size: 12.5px;
+      color: #F2F1EC;
+    }
+
+    /* Footer */
+    .footer {
+      padding: 24px 0 36px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+    }
+
+    .footer-inner {
+      display: flex;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    /* Responsive Mobile (390x844 zero overflow) */
+    @media (max-width: 960px) {
+      .hero-grid,
+      .dark-two-col,
+      .branch-strip {
+        grid-template-columns: minmax(0, 1fr);
+      }
+
+      .spine-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+
+      .spine-item:nth-child(2) { border-right: 0; }
+      .spine-item:nth-child(1),
+      .spine-item:nth-child(2) {
+        border-bottom: 1px solid #282D2A;
+      }
+    }
+
+    @media (max-width: 720px) {
+      .masthead-inner {
+        padding: 8px 0 6px;
+        gap: 6px 12px;
+      }
+      .brand { order: 1; }
+      .masthead-actions { order: 2; margin-left: auto; }
+      .nav-links {
+        order: 3;
+        width: 100%;
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        white-space: nowrap;
+        gap: 14px;
+        padding-top: 6px;
+        border-top: 1px solid var(--rule);
+        scrollbar-width: none;
+      }
+      .nav-links::-webkit-scrollbar { display: none; }
+      .nav-links a { font-size: 12px; padding: 2px 0; }
+      .masthead-actions .btn { padding: 4px 10px; font-size: 12px; }
+    }
+
+    @media (max-width: 640px) {
+      .container { padding: 0 14px; }
+      .hero { padding: 24px 0 24px; }
+      .section { padding: 26px 0; }
+      .rejection-head { flex-wrap: wrap; }
+      .meta-ledger { grid-template-columns: minmax(0, 1fr); }
+      .meta-cell:nth-child(odd) { border-right: 0; padding-right: 0; }
+      .meta-cell:nth-child(even) { padding-left: 0; }
+      .meta-cell:nth-last-child(2) { border-bottom: 1px solid var(--rule); }
+      .bar-row {
+        grid-template-columns: minmax(0, 1fr);
+        gap: 3px;
+      }
+      .bar-val { text-align: left; }
+      .search-input { width: 100%; min-width: 0; }
+      .spine-grid { grid-template-columns: minmax(0, 1fr); }
+      .spine-item {
+        border-right: 0;
+        border-bottom: 1px solid #282D2A;
+      }
+      .spine-item:last-child { border-bottom: 0; }
+    }
+  </style>
+</head>
+<body>
+  <header class="masthead">
+    <div class="container masthead-inner">
+      <a class="brand" href="#top">
+        <svg viewBox="0 0 24 24" width="20" height="20" fill="none" aria-hidden="true">
+          <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="2" stroke="currentColor" stroke-width="1.5"/>
+          <path d="M6.5 7H17.5M6.5 12H14.5M6.5 17H17.5M6.5 7V17" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>
+          <rect x="15.5" y="10.5" width="3" height="3" fill="var(--accent)"/>
+        </svg>
+        <span>Eureka v2 Chronicle</span>
+        <span class="brand-tag">EDITION 1</span>
+      </a>
+      <nav class="nav-links" aria-label="Document sections">
+        <a href="#comparator">Before vs After</a>
+        <a href="#roster">25 Agents</a>
+        <a href="#commits">Commits (32+1)</a>
+        <a href="#verification">Rejections &amp; Diet</a>
+        <a href="#drops">Dropped (15)</a>
+      </nav>
+      <div class="masthead-actions">
+        <button id="themeToggle" class="btn" type="button" aria-pressed="false" aria-label="Toggle color theme">Dark Mode</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-grid">
+          <div>
+            <div class="eyebrow">
+              <span class="sq"></span>
+              <span>EUREKA v2 UPGRADE CAMPAIGN · 2026-12-05 22:55 → 2026-12-06 09:32 CST</span>
+            </div>
+            <h1>
+              Eureka v2 Upgrade Campaign.<br>
+              <span class="muted">Complete Engineering Chronicle.</span>
+            </h1>
+            <p class="lead">
+              Falsifiable audit of every agent, accepted commit, adversarial QA rejection, architecture diet pass, and Verdict Gates v2 drop across Phases A, B, and C on 1× RTX 3090 (<code>sm_86</code>), Vulkan 1.3, Metal 4, WebGPU WGSL, and multi-core CPU.
+            </p>
+            <div class="hero-actions">
+              <a class="btn btn-primary" href="#comparator">Inspect Verified Gains</a>
+              <a class="text-link" href="#verification">Jump to 5 QA Rejections &amp; Binary Diet →</a>
+            </div>
+            <div class="meta-ledger">
+              <div class="meta-cell">
+                <span class="meta-label">eureka-platform (experimental)</span>
+                <span class="meta-val">3b3e0e7 → <strong>3bc9f8c</strong> (32 commits)</span>
+              </div>
+              <div class="meta-cell">
+                <span class="meta-label">eureka-app-v2 (experimental)</span>
+                <span class="meta-val">438461b6 → <strong>0ac22bea</strong> (1 commit)</span>
+              </div>
+              <div class="meta-cell">
+                <span class="meta-label">Stable main Branches</span>
+                <span class="meta-val">Untouched: <code>63e8fa8</code> / <code>8c2ef350</code></span>
+              </div>
+              <div class="meta-cell">
+                <span class="meta-label">Active Closeout Queue (#196)</span>
+                <span class="meta-val">3 Batch 1 QA · 1 Active Slot #2 · 2 Parked</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- FIG 01 PURE INLINE SVG -->
+          <div class="fiducial-frame">
+            <div class="plate-head">
+              <strong>FIG 01 · CAMPAIGN TOPOLOGY &amp; BRANCH ISOLATION</strong>
+              <span>SEQ #60..#196</span>
+            </div>
+            <svg class="svg-box" viewBox="0 0 640 326" role="img" aria-label="Campaign phase flow from base 3b3e0e7 through Phase A, Phase B, and Phase C onto experimental branches while keeping main untouched">
+              <!-- Outer hairline + 4 corner fiducials -->
+              <rect x="2" y="2" width="636" height="322" fill="none" stroke="var(--rule)" stroke-width="1"/>
+              <rect x="2" y="2" width="5" height="5" fill="var(--accent)"/>
+              <rect x="633" y="2" width="5" height="5" fill="var(--accent)"/>
+              <rect x="2" y="319" width="5" height="5" fill="var(--accent)"/>
+              <rect x="633" y="319" width="5" height="5" fill="var(--accent)"/>
+
+              <!-- Row 1: Branch isolation boxes -->
+              <rect x="18" y="16" width="292" height="34" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" stroke-width="1"/>
+              <text x="28" y="30" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-muted)">STABLE main (100% UNTOUCHED)</text>
+              <text x="28" y="43" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="var(--ink)">platform: 63e8fa8 · app-v2: 8c2ef350</text>
+
+              <rect x="326" y="16" width="296" height="34" rx="2" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1"/>
+              <text x="336" y="30" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--accent)">ACTIVE experimental (CAMPAIGN LANDING)</text>
+              <text x="336" y="43" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="var(--ink)">platform: 3bc9f8c · app-v2: 0ac22bea</text>
+
+              <!-- Dedicated text-free bus channel y=50..68 -->
+              <line x1="474" y1="50" x2="474" y2="60" stroke="var(--accent)" stroke-width="1"/>
+              <line x1="114" y1="60" x2="526" y2="60" stroke="var(--rule-strong)" stroke-width="1" stroke-dasharray="3 3"/>
+              <line x1="114" y1="60" x2="114" y2="70" stroke="var(--rule-strong)" stroke-width="1"/>
+              <line x1="320" y1="60" x2="320" y2="70" stroke="var(--rule-strong)" stroke-width="1"/>
+              <line x1="526" y1="60" x2="526" y2="70" stroke="var(--accent)" stroke-width="1"/>
+
+              <!-- Phase A Box -->
+              <rect x="18" y="70" width="192" height="156" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" stroke-width="1"/>
+              <text x="28" y="88" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--accent)">01 · PHASE A · ENGINE</text>
+              <text x="28" y="103" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-muted)">3b3e0e7 → ddea0b7 (16)</text>
+              <line x1="28" y1="112" x2="200" y2="112" stroke="var(--rule)" stroke-width="1"/>
+              <text x="28" y="128" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• Diet Pass #1–3 (-1.75 MiB)</text>
+              <text x="28" y="145" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• SAM 3 + 13 Vision (490 FPS)</text>
+              <text x="28" y="162" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• 20 Creative + 45 Recipes</text>
+              <text x="28" y="179" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• Inkling 5-Backend Parity</text>
+              <text x="28" y="198" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ok)">SEALED · 6 workers retired</text>
+              <text x="28" y="213" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-muted)">1 QA reject (#77) fixed</text>
+
+              <!-- Inter-column connector A -> B -->
+              <line x1="210" y1="148" x2="224" y2="148" stroke="var(--accent)" stroke-width="1.2"/>
+              <polygon points="224,148 219,145 219,151" fill="var(--accent)"/>
+
+              <!-- Phase B Box -->
+              <rect x="224" y="70" width="192" height="156" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" stroke-width="1"/>
+              <text x="234" y="88" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--accent)">02 · PHASE B · DESIGN</text>
+              <text x="234" y="103" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-muted)">ddea0b7 → 71ea4c7 (7)</text>
+              <line x1="234" y1="112" x2="406" y2="112" stroke="var(--rule)" stroke-width="1"/>
+              <text x="234" y="128" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• Direction A Swiss Spec</text>
+              <text x="234" y="145" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• Interactive SAM 3 Web</text>
+              <text x="234" y="162" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• 47 Models + 45 Recipes UI</text>
+              <text x="234" y="179" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• 5,560/5,560 WCAG AA</text>
+              <text x="234" y="198" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ok)">SEALED · 10/10 Anti-Slop</text>
+              <text x="234" y="213" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-muted)">R1 revise (#131) fixed</text>
+
+              <!-- Inter-column connector B -> C -->
+              <line x1="416" y1="148" x2="430" y2="148" stroke="var(--accent)" stroke-width="1.2"/>
+              <polygon points="430,148 425,145 425,151" fill="var(--accent)"/>
+
+              <!-- Phase C Box -->
+              <rect x="430" y="70" width="192" height="156" rx="2" fill="var(--surface)" stroke="var(--accent)" stroke-width="1"/>
+              <text x="440" y="88" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--accent)">03 · PHASE C · ROOFLINE</text>
+              <text x="440" y="103" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-muted)">71ea4c7 → 3bc9f8c (9+1)</text>
+              <line x1="440" y1="112" x2="612" y2="112" stroke="var(--rule)" stroke-width="1"/>
+              <text x="440" y="128" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• Real SQ-10/20 + DSpark</text>
+              <text x="440" y="145" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• Qwen4 519t MTP / 138t Vk</text>
+              <text x="440" y="162" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• Novel .eukc v1 Quant</text>
+              <text x="440" y="179" font-family="IBM Plex Sans, sans-serif" font-size="11.5" fill="var(--ink)">• 3 QA pending · 3 in-flight</text>
+              <text x="440" y="198" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--warn)">ACTIVE · &lt;= 2 heavy slots</text>
+              <text x="440" y="213" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-muted)">3 QA rejects caught</text>
+
+              <!-- Text-free drop channel y=226..246 -->
+              <line x1="114" y1="226" x2="114" y2="246" stroke="var(--rule-strong)" stroke-width="1"/>
+              <line x1="320" y1="226" x2="320" y2="246" stroke="var(--rule-strong)" stroke-width="1"/>
+              <line x1="526" y1="226" x2="526" y2="246" stroke="var(--accent)" stroke-width="1"/>
+
+              <!-- Bottom Verification Membrane -->
+              <rect x="18" y="246" width="604" height="60" rx="2" fill="var(--surface-2)" stroke="var(--rule-strong)" stroke-width="1"/>
+              <text x="30" y="264" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--accent)">MANDATORY PRE-MERGE GATE (ZERO EXCEPTIONS)</text>
+              <text x="30" y="280" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink)">6-Arch ptxas 0 B spill · compute-sanitizer 0 err · ASan/UBSan/Valgrind 0 leak</text>
+              <text x="30" y="295" font-family="IBM Plex Mono, monospace" font-size="10" fill="var(--ink-muted)">cppcheck &amp; semgrep 0 findings · Verdict Gates v2 paired-form keep/drop evidence</text>
+            </svg>
+          </div>
+        </div>
+
+        <!-- Branch Isolation Callout -->
+        <div class="branch-strip">
+          <div class="branch-box branch-box-accent">
+            <div class="branch-box-title">
+              <span>eureka-platform · experimental</span>
+              <span class="badge badge-ok">HEAD 3bc9f8c · 32 COMMITS</span>
+            </div>
+            <p>Branched from <code>feat/eureka-v2-frontier-swarm</code> (base <code>3b3e0e7</code>). Stable <code>main</code> stays 100% untouched at <code>63e8fa8</code>.</p>
+          </div>
+          <div class="branch-box">
+            <div class="branch-box-title">
+              <span>eureka-app-v2 · experimental</span>
+              <span class="badge badge-ok">HEAD 0ac22bea · 1 COMMIT</span>
+            </div>
+            <p>Branched from <code>feat/inkling-v2-roof</code> (base <code>438461b6</code>, 2,427/2,427 tests PASS). Stable <code>main</code> stays 100% untouched at <code>8c2ef350</code>.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 01: BEFORE VS AFTER DOMAIN COMPARATOR -->
+    <section id="comparator" class="section">
+      <div class="container">
+        <div class="sec-head">
+          <div>
+            <span class="sec-idx">01 · PAIRED HARDWARE &amp; QUALITY RECEIPTS</span>
+            <h2>Before-vs-After Verified Gains</h2>
+          </div>
+          <p class="sec-note">Measured on 1× RTX 3090 (<code>sm_86</code>, dual-flocked). Synthetic Phase A fixtures are strictly separated from Phase C real-weight <code>.strata</code> / <code>.gguf</code> runs; pending Batch 1 items are explicitly labeled.</p>
+        </div>
+
+        <div class="tablist" role="tablist" aria-label="Domain benchmark comparator">
+          <button class="tab-btn" role="tab" aria-selected="true" aria-controls="pane-inkling" id="tab-inkling" type="button">01 Inkling 2 Mini</button>
+          <button class="tab-btn" role="tab" aria-selected="false" aria-controls="pane-qwen4" id="tab-qwen4" type="button">02 Qwen4-35B-A3B</button>
+          <button class="tab-btn" role="tab" aria-selected="false" aria-controls="pane-vision" id="tab-vision" type="button">03 SAM 3 &amp; Vision</button>
+          <button class="tab-btn" role="tab" aria-selected="false" aria-controls="pane-creative" id="tab-creative" type="button">04 Creative A/V</button>
+          <button class="tab-btn" role="tab" aria-selected="false" aria-controls="pane-quant" id="tab-quant" type="button">05 Novel .eukc Quant</button>
+          <button class="tab-btn" role="tab" aria-selected="false" aria-controls="pane-web" id="tab-web" type="button">06 Web &amp; Full-Stack</button>
+        </div>
+
+        <!-- TAB 1: INKLING -->
+        <div id="pane-inkling" class="tab-pane comp-panel" role="tabpanel" aria-labelledby="tab-inkling">
+          <div class="comp-meta">
+            <span class="comp-title">Inkling 2 Mini (48-Visit Looped MoE, Real <code>SQ-10.strata</code> &amp; <code>SQ-20.strata</code> vs MIT Strata RTX 3090 Oracle)</span>
+            <span class="comp-receipt">Receipts: QA_REVIEW_DECODE_R2.md · QA_REVIEW_DSPARK_W2.md · QA_REVIEW_PREFILL.md · wave2_verify_turbo.md</span>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>Real <code>SQ-10.strata</code> Plain B=1 CUDA Graph Decode (100% VRAM)</strong>
+              <span class="bar-delta">+48.6% vs MIT Strata 3090 · 10780e3 [ACCEPTED]</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka 71ea4c7 (Pre-Phase C)</span>
+              <div class="bar-track"><div class="bar-fill" style="width:2%"></div></div>
+              <span class="bar-val">BROKEN (n_trunk=0)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">MIT Strata RTX 3090 Ref</span>
+              <div class="bar-track"><div class="bar-fill" style="width:67%"></div></div>
+              <span class="bar-val">99.78 tok/s (10.02 ms)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka Phase C (10780e3)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">148.25–148.44 tok/s</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>Real <code>SQ-20.strata</code> (Lossless BF16 Trunk) Plain B=1 Decode · 192/192 Bit-Exact <code>--exact</code></strong>
+              <span class="bar-delta">+39.0% vs MIT Strata 3090 · 10780e3 [ACCEPTED]</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">MIT Strata RTX 3090 Ref</span>
+              <div class="bar-track"><div class="bar-fill" style="width:72%"></div></div>
+              <span class="bar-val">79.69 tok/s (12.55 ms)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka Phase C (10780e3)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">110.77–111.13 tok/s</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>On-GPU DSpark Block-8 Graph Draft Latency (Lower is Better · 768/768 Bit-Exact SQ-20)</strong>
+              <span class="bar-delta">3.7–3.8× faster than Strata 3090 · 2ee8404 [ACCEPTED]</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">MIT Strata 3090 (SQ-10/20)</span>
+              <div class="bar-track"><div class="bar-fill" style="width:100%"></div></div>
+              <span class="bar-val">1.98–2.00 ms</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka W2 SQ-20 (0-Copy Q8)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:35%"></div></div>
+              <span class="bar-val">0.689 ms (0.696 QA)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka W2 SQ-10 (Q4_G64)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:26%"></div></div>
+              <span class="bar-val">0.516 ms (0.535 QA)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">MIT Strata RTX 5090 Note</span>
+              <div class="bar-track"><div class="bar-fill" style="width:22%"></div></div>
+              <span class="bar-val">&lt; 0.45 ms (sm_120 ref)</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>TC Prefill (<code>pp2048</code> SQ-10-REAL) &amp; Low-M Verify (<code>M=8</code>) + Vulkan 1.3 DP4A-Turbo</strong>
+              <span class="bar-delta">1.93×–2.51× vs Strata 3090 · W1 [ACCEPTED] / W2 [PENDING QA]</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">MIT Strata 3090 pp2048</span>
+              <div class="bar-track"><div class="bar-fill" style="width:50%"></div></div>
+              <span class="bar-val">2,399.2 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">MIT Strata 5070 Ti Ref</span>
+              <div class="bar-track"><div class="bar-fill" style="width:88%"></div></div>
+              <span class="bar-val">4,136–4,237 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka W1 TC (d27d8e1 ACC)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:97%"></div></div>
+              <span class="bar-val">4,648.5 tok/s (pp2048)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka W2 TC (d146a7e QA)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">4,815.7 pp1024 · 11.95ms M8</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka Vulkan 1.3 (d27d8e1)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:65%"></div></div>
+              <span class="bar-val">155.0–155.7 tok/s (1.93×)</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 2: QWEN4 -->
+        <div id="pane-qwen4" class="tab-pane comp-panel" role="tabpanel" aria-labelledby="tab-qwen4" hidden>
+          <div class="comp-meta">
+            <span class="comp-title">Qwen4-35B-A3B (<code>UD-IQ4_XS</code>, 100% Lossless Top-8, Full 248K Vocab, 1× RTX 3090) — <code>3bc9f8c</code> [ACCEPTED #194/#195]</span>
+            <span class="comp-receipt">Receipts: QA_REVIEW_QWEN4_W1.md · wave1_qwen4_roof.md · receipts/qwen4-35b-a3b/LEDGER.md</span>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>Pure B=1 CUDA Decode (Separated Honestly from MTP)</strong>
+              <span class="bar-delta">+13.2% vs Wave-6 · 1.84× llama.cpp · +18.5% Strata</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">llama.cpp (B=1)</span>
+              <div class="bar-track"><div class="bar-fill" style="width:54%"></div></div>
+              <span class="bar-val">117.11 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Strata v0.2.25 (B=1)</span>
+              <div class="bar-track"><div class="bar-fill" style="width:84%"></div></div>
+              <span class="bar-val">181.40 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka Wave-6 (3b3e0e7)</span>
+              <div class="bar-track"><div class="bar-fill" style="width:88%"></div></div>
+              <span class="bar-val">189.94 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Eureka Phase C (3bc9f8c)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">214.93 (208.52 QA)</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>Lossless Top-8 MTP Decode (K=4 / K=5 / K=6 · 64/64 Quicksort Bit-Exact vs K=0)</strong>
+              <span class="bar-delta">+24.1% to +32.7% vs Wave-6 Lossless K=4</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Wave-6 Lossless MTP K=4</span>
+              <div class="bar-track"><div class="bar-fill" style="width:75%"></div></div>
+              <span class="bar-val">391.64 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Phase C Lossless MTP K=4</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:93%"></div></div>
+              <span class="bar-val">485.90 (484.44 QA)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Phase C Lossless MTP K=5</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:97%"></div></div>
+              <span class="bar-val">506.48 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Phase C Lossless MTP K=6</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">519.69 (504.94 QA)</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>Prefill <code>pp2048</code> (100% Deterministic) &amp; Vulkan 1.3 Cross-Platform Decode</strong>
+              <span class="bar-delta">2.21× Strata pp2048 · 3.65× Vulkan Decode / 6.6× Prefill</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Strata v0.2.25 pp2048</span>
+              <div class="bar-track"><div class="bar-fill" style="width:45%"></div></div>
+              <span class="bar-val">2,496.9 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">llama.cpp pp2048</span>
+              <div class="bar-track"><div class="bar-fill" style="width:64%"></div></div>
+              <span class="bar-val">3,551.1 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Wave-6 pp2048</span>
+              <div class="bar-track"><div class="bar-fill" style="width:82%"></div></div>
+              <span class="bar-val">4,512.7 tok/s</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Phase C pp2048 (3bc9f8c)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">5,512.3 (5,382 QA)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Vulkan 1.3 Base → Phase C</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:92%"></div></div>
+              <span class="bar-val">37.9 → 138.37 tok/s</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 3: SAM 3 & VISION -->
+        <div id="pane-vision" class="tab-pane comp-panel" role="tabpanel" aria-labelledby="tab-vision" hidden>
+          <div class="comp-meta">
+            <span class="comp-title">From-Scratch Native SAM 3 &amp; 13-Architecture Unified Perception (Zero Python / PyTorch / ONNX / cuBLAS)</span>
+            <span class="comp-receipt">Receipts: LEDGER.md · wave4_perception.md · phaseA_final_integrated_gate.md (1ad846f [ACCEPTED])</span>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>ViT-Base Backbone (12 Blocks, D=768, 256 Tokens · Bit-Exact 0.00e+00 Graph Replay)</strong>
+              <span class="bar-delta">10.3× CUDA IMMA · 2.99× Vulkan CoopMat</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Wave 1 CUDA F32 Baseline</span>
+              <div class="bar-track"><div class="bar-fill" style="width:10%"></div></div>
+              <span class="bar-val">47.5 FPS (21.04 ms)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Wave 3 Vulkan Tier-0</span>
+              <div class="bar-track"><div class="bar-fill" style="width:25%"></div></div>
+              <span class="bar-val">122.0 FPS (8.19 ms)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Wave 4 Vulkan [CoopMat] I8</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:75%"></div></div>
+              <span class="bar-val">365.9 FPS (2.73 ms)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Wave 4 CUDA FP16-TC Graph</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:82%"></div></div>
+              <span class="bar-val">400.1 FPS (2.50 ms)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Wave 4 CUDA INT8-IMMA Graph</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">490.2 FPS (2.04 ms)</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>ViT-Large (24 Blocks) &amp; End-to-End Model Latencies (5 Backends: CUDA / Vulkan / Metal / WGSL / CPU)</strong>
+              <span class="bar-delta">Presence Head: 0.9965 ("red ball") vs 0.0060 ("unicorn")</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">ViT-Large Vulkan Tier-0 → CoopMat</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:77%"></div></div>
+              <span class="bar-val">40.3 → 146.4 FPS (3.64×)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">ViT-Large CUDA INT8-IMMA Graph</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">190.9 FPS (5.24 ms)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">SAM 3 Image / Video Step (CUDA)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:94%"></div></div>
+              <span class="bar-val">0.825 ms / 1.247 ms</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">RT-DETR / YOLOv11 / Depth-V3</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:89%"></div></div>
+              <span class="bar-val">0.593 / 1.448 / 0.806 ms</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 4: CREATIVE A/V -->
+        <div id="pane-creative" class="tab-pane comp-panel" role="tabpanel" aria-labelledby="tab-creative" hidden>
+          <div class="comp-meta">
+            <span class="comp-title">Creative Studio — 20 HF Architectures, 45 Built-In Recipes, 4-Backend Shader Parity (CUDA / Vulkan / Metal / WGSL)</span>
+            <span class="comp-receipt">Receipts: LEDGER.md · wave4_creative.md · phaseA_final_integrated_gate.md (557922a [ACCEPTED])</span>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>100% GPU-Resident Audio Vocoder &amp; 3D Causal Video VAE (CUDA &amp; Vulkan, cos = 1.000000)</strong>
+              <span class="bar-delta">280× – 1,929× over CPU reference</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">iSTFT Overlap-Add (Gather)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">41.3 → 0.02 ms (1,929×)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Tiled 3D Causal Video VAE</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:86%"></div></div>
+              <span class="bar-val">27.0 → 0.06 ms (429×)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Audio Conv1D + Snake</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:82%"></div></div>
+              <span class="bar-val">17.9 → 0.05 ms (352×)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">ACE-Step 1D / Wan 3D RoPE</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:68%"></div></div>
+              <span class="bar-val">22.9× / 15.1× fused</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>DiT Acceleration: W8A8, Sana Linear Attn, Bidir A/V Cross-Attn, UniPC/DPM++ 2M &amp; TeaCache</strong>
+              <span class="bar-delta">20/20 HF Models + 45 Recipes · -36 net LOC in ec_models.cu</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Vulkan W2.1 BidirAV (W3→W4)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:94%"></div></div>
+              <span class="bar-val">1.31 → 0.176 ms (7.44×)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Sana Linear Attn vs FA2</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:85%"></div></div>
+              <span class="bar-val">5.89× CUDA / 4.02× Vk</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">W8A8 / FP8 DiT Block</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:72%"></div></div>
+              <span class="bar-val">1.99× CUDA / 1.80× Vk</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">UniPC 10-Step vs Euler 20-Step</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:76%"></div></div>
+              <span class="bar-val">2× fewer steps (+4..+14 dB)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">16-Step 3D Video TeaCache</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:65%"></div></div>
+              <span class="bar-val">1.51× CUDA (PSNR 63.2 dB)</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 5: NOVEL .EUKC QUANT -->
+        <div id="pane-quant" class="tab-pane comp-panel" role="tabpanel" aria-labelledby="tab-quant" hidden>
+          <div class="comp-meta">
+            <span class="comp-title">Novel <code>.eukc</code> v1 Multimodal Repacking &amp; Requantization Research (Real Checkpoints, 1× RTX 3090)</span>
+            <span class="comp-receipt">Receipts: llm_euq_report.md (f133a41 [ACCEPTED]) · mm_euq_report.md (7766b10 [QA]) · dit_euq_report.md (847949d [R2 QA])</span>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>LLM Lane (<code>f133a41</code> [ACCEPTED #183]) — Real <code>SQ-20.strata</code> &amp; <code>Qwen4-35B-A3B</code></strong>
+              <span class="bar-delta">98.2% BF16 Roof · 4.45× M=8 IMMA · 9.93× Lower KL</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">BASE .strata S3_K (3.19 bpw)</span>
+              <div class="bar-track"><div class="bar-fill" style="width:73%"></div></div>
+              <span class="bar-val">625.0 GB/s (9–13 dB)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">BASE .strata SF4 (4.50 bpw)</span>
+              <div class="bar-track"><div class="bar-fill" style="width:91%"></div></div>
+              <span class="bar-val">775.2 GB/s (20.4 dB)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">EUQ-NF4-PRMT [LM4] (4.25)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:94%"></div></div>
+              <span class="bar-val">799.3 GB/s (21.66 dB)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">EUQ-H4 G128 (4.125 bpw)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:98%"></div></div>
+              <span class="bar-val">835.5 GB/s (0.00ms FWHT)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">EUQ-H4 IMMA M=8 Verify</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">0.0430 ms (4.45× DP4A)</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>Video/Image/Audio DiT (<code>847949d</code> [R2 QA]) &amp; Multimodal <code>mmproj</code> (<code>7766b10</code> [QA])</strong>
+              <span class="bar-delta">339 TOPS Core DiT · 3.5–3.7× Real mmproj Compression</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">FP16 HMMA DiT Baseline</span>
+              <div class="bar-track"><div class="bar-fill" style="width:18%"></div></div>
+              <span class="bar-val">51.7–60.3 TFLOPS</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">W8A8 IMMA DiT Baseline</span>
+              <div class="bar-track"><div class="bar-fill" style="width:52%"></div></div>
+              <span class="bar-val">144–176 TOPS (23.6 dB)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">EUQ-SVD4-ROW (r=16, 4.14b)</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">315–339T core / 278T e2e</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Qwen4 mmproj → .eukc v1</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:82%"></div></div>
+              <span class="bar-val">861→245.7 MiB (3.50×)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Gemma-4 mmproj → .eukc v1</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:88%"></div></div>
+              <span class="bar-val">1,138→305.1 MiB (3.73×)</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- TAB 6: WEB & FULL-STACK -->
+        <div id="pane-web" class="tab-pane comp-panel" role="tabpanel" aria-labelledby="tab-web" hidden>
+          <div class="comp-meta">
+            <span class="comp-title">Web Presentation (10/10 Anti-Slop) &amp; Unified Full-Stack CLI / Desktop App (<code>ef8e4e8</code>, <code>d86a6a1</code>, <code>0ac22bea</code> [ACCEPTED])</span>
+            <span class="comp-receipt">Receipts: r2_full_audit.json · wave1_fullstack.md · QA_REVIEW_FULLSTACK_R1.md</span>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>Phase B Web Redesign: Baseline SaaS Template → Direction A Swiss Hardware Spec Sheet</strong>
+              <span class="bar-delta">10/10 Anti-Slop · 5,560/5,560 WCAG AA PASS</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">index.html Page Height</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:52%"></div></div>
+              <span class="bar-val">7,239px → 3,788px (-48%)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Studio 390px Overflow</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">+237px → 0px (390/390)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">WCAG AA Contrast Fails</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">11 fails → 0 / 5,560</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Live Vulkan E2E Routes</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">25/25 Vision + 4/4 Studio</span>
+            </div>
+          </div>
+
+          <div class="bar-group">
+            <div class="bar-group-head">
+              <strong>Full-Stack Unified Engine, Rust CLI &amp; Desktop App (<code>eureka-app-v2</code>)</strong>
+              <span class="bar-delta">2,427/2,427 App Tests · 17/17 CLI · 0 Separate Inkling Binary Bloat</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">eureka-app-v2 Test Suite</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">2,427/2,427 PASS (576 suites)</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">Desktop Engine &amp; Tauri</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">46/46 JS + 5/5 Rust PASS</span>
+            </div>
+            <div class="bar-row">
+              <span class="bar-label">eureka CLI &amp; serve.c ASan</span>
+              <div class="bar-track"><div class="bar-fill eureka" style="width:100%"></div></div>
+              <span class="bar-val">17/17 Rust + 5/5 Live SSE</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 02: COMPLETE 25-AGENT ROSTER WITH SEMANTIC FILTERS -->
+    <section id="roster" class="section">
+      <div class="container">
+        <div class="sec-head">
+          <div>
+            <span class="sec-idx">02 · COMPLETE AGENT LEDGER</span>
+            <h2>All 25 Campaign Agents (Phases A, B &amp; C)</h2>
+          </div>
+          <p class="sec-note">Filter by phase, status, or keyword. Every retired Phase A/B/C worker and active Phase C worker is documented with exact exclusive locks and commit SHAs.</p>
+        </div>
+
+        <div class="filter-toolbar" role="region" aria-label="Filter agents and commits">
+          <div class="filter-groups">
+            <div class="filter-group" role="group" aria-label="Filter by phase">
+              <span class="filter-group-label">Phase</span>
+              <button class="btn btn-filter" type="button" data-filter-phase="all" aria-pressed="true">All</button>
+              <button class="btn btn-filter" type="button" data-filter-phase="A" aria-pressed="false">Phase A</button>
+              <button class="btn btn-filter" type="button" data-filter-phase="B" aria-pressed="false">Phase B</button>
+              <button class="btn btn-filter" type="button" data-filter-phase="C" aria-pressed="false">Phase C</button>
+            </div>
+            <div class="filter-group" role="group" aria-label="Filter by status">
+              <span class="filter-group-label">Status</span>
+              <button class="btn btn-filter" type="button" data-filter-status="all" aria-pressed="true">All</button>
+              <button class="btn btn-filter" type="button" data-filter-status="accepted" aria-pressed="false">Accepted</button>
+              <button class="btn btn-filter" type="button" data-filter-status="rejected" aria-pressed="false">Had QA Reject</button>
+              <button class="btn btn-filter" type="button" data-filter-status="pending" aria-pressed="false">Pending QA</button>
+              <button class="btn btn-filter" type="button" data-filter-status="inflight" aria-pressed="false">In-Flight</button>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+            <label for="chronicleSearch" class="filter-group-label">Search</label>
+            <input id="chronicleSearch" class="search-input" type="search" placeholder="agent, SHA, kernel, model...">
+            <span id="rosterCount" class="filter-count" aria-live="polite">25 / 25 agents</span>
+          </div>
+        </div>
+
+        <div class="table-wrap">
+          <table class="spec-table" id="rosterTable">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Agent</th>
+                <th>Phase</th>
+                <th>State</th>
+                <th>Exclusive Scope</th>
+                <th>Built &amp; Verified Deliverables</th>
+                <th>Status &amp; SHAs</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr data-phase="A B C" data-status="accepted">
+                <td class="num">01</td>
+                <td class="mono"><strong>@coordinator</strong></td>
+                <td class="mono">A, B, C</td>
+                <td class="mono">Active</td>
+                <td><code>experimental</code>, <code>LEDGER.md</code></td>
+                <td>Orchestrated 3-phase swarm, enforced disjoint locks &amp; <code>&lt;= 2</code> heavy-slot OOM guardrail (#191), integrated 32+1 commits, preserved untouched <code>main</code> (#196).</td>
+                <td><span class="badge badge-info">ORCHESTRATOR</span><br><span class="mono">ddea0b7 · 71ea4c7 · 3bc9f8c</span></td>
+              </tr>
+              <tr data-phase="A" data-status="accepted">
+                <td class="num">02</td>
+                <td class="mono"><strong>@diet-refactor</strong></td>
+                <td class="mono">A (W1–3)</td>
+                <td class="mono">Killed</td>
+                <td><code>creative/ec_*</code>, <code>tools/</code>, <code>backends/linux/build.sh</code></td>
+                <td>3 prune passes (<code>-1,990</code> net LOC, 60+ dup kernels deleted, <code>-1.75 MiB</code> ELF / <code>-2.29 MiB</code> fatbin), 0-spill SageAttn-I8 (<code>91.6 TF</code>), deep media/safetensors/nvenc security sweep, <code>ec-perception-cli</code> release staging.</td>
+                <td><span class="badge badge-ok">ACCEPTED</span><br><span class="mono">0f198b3 · 8876250 · a8aad55</span></td>
+              </tr>
+              <tr data-phase="A" data-status="accepted">
+                <td class="num">03</td>
+                <td class="mono"><strong>@inkling-turbo</strong></td>
+                <td class="mono">A (W1–3)</td>
+                <td class="mono">Killed</td>
+                <td><code>host/llb_inkling*</code>, <code>backends/{vulkan,metal,webgpu}</code></td>
+                <td>42/42 CUDA kernels 0 B spills (<code>sm_75..120</code>), synthetic <code>171.3 tok/s</code> SQ-10, MT AVX2/NEON CPU (<code>5.58×</code>), barrier-uniform Vulkan VkGraph (<code>80.8 tok/s</code>), Metal 4 (<code>10/10</code>), Dawn-verified WGSL (<code>9/9</code>).</td>
+                <td><span class="badge badge-ok">ACCEPTED</span><br><span class="mono">8936101 · 5f2c315 · 70dd08c</span></td>
+              </tr>
+              <tr data-phase="A" data-status="accepted">
+                <td class="num">04</td>
+                <td class="mono"><strong>@creative-img-vid</strong></td>
+                <td class="mono">A (W1–4)</td>
+                <td class="mono">Killed</td>
+                <td><code>creative/ec_{models,dit,flow,recipes,bench,serve}*</code>, <code>creative/backends/*</code></td>
+                <td>Expanded 6→20 HF models (declarative <code>-36</code> LOC) &amp; 45 recipes, 4-backend parity (12 WGSL/MSL/SPIR-V/CUDA), Audio <code>352×</code>/<code>1,929×</code>, 3D VAE <code>429×</code>, UniPC/DPM++ 2M, W8A8 <code>1.99×</code>, TeaCache <code>1.51×</code>, Vulkan hazard batching (<code>7.44×</code> BidirAV).</td>
+                <td><span class="badge badge-ok">ACCEPTED</span><br><span class="mono">99ad8fa · 7c62a08 · 614c095 · 557922a</span></td>
+              </tr>
+              <tr data-phase="A" data-status="accepted rejected">
+                <td class="num">05</td>
+                <td class="mono"><strong>@vision-sam3-det</strong></td>
+                <td class="mono">A (W1–4)</td>
+                <td class="mono">Killed</td>
+                <td><code>vision/*</code>, <code>ec_serve.c</code> (W2), <code>cli/eureka</code> (W2)</td>
+                <td>Zero-dep SAM 3 (Presence Head <code>0.9965</code> vs <code>0.0060</code> + Multi-Object Tracker) + 13 unified archs across 5 backends (<code>490 FPS</code> CUDA / <code>366 FPS</code> Vulkan CoopMat ViT-B), HTTP + Rust CLI, real Netpbm/PNG decode, W4 <code>-2,959</code> net LOC.</td>
+                <td><span class="badge badge-ok">ACCEPTED (R1 #77 FIXED)</span><br><span class="mono">bd3ea83 · d828799 · 50d3eda · bddbe4d · 1ad846f</span></td>
+              </tr>
+              <tr data-phase="A" data-status="accepted">
+                <td class="num">06</td>
+                <td class="mono"><strong>@qa-security</strong></td>
+                <td class="mono">A (P0–4)</td>
+                <td class="mono">Killed</td>
+                <td>Read-only + scratch builds</td>
+                <td>Phase 0 baseline audit (#69); independently verified all 15 Phase A commits (caught #77 invalid-free SIGABRT + 7 advisories); signed <code>FINAL PHASE A APPROVE</code> (#113).</td>
+                <td><span class="badge badge-info">GATEKEEPER</span><br><span class="mono">a8aad55 · #113</span></td>
+              </tr>
+              <tr data-phase="A B" data-status="accepted">
+                <td class="num">07</td>
+                <td class="mono"><strong>@monitor</strong></td>
+                <td class="mono">A, B</td>
+                <td class="mono">Killed</td>
+                <td>Read-only watchdog</td>
+                <td>Phase A &amp; B stall watchdog; unstuck <code>@vision-sam3-det</code> (#78) and <code>@diet-refactor</code> (#107).</td>
+                <td><span class="badge badge-muted">WATCHDOG</span><br><span class="mono">#78 · #107</span></td>
+              </tr>
+              <tr data-phase="B" data-status="accepted rejected">
+                <td class="num">08</td>
+                <td class="mono"><strong>@design-director</strong></td>
+                <td class="mono">B (S1–R2)</td>
+                <td class="mono">Killed</td>
+                <td><code>web/{site.css,site.js,index.html}</code>, <code>README.md</code></td>
+                <td>Proposed 3 Stage 1 concepts; locked Direction A Swiss Spec Sheet; built flagship <code>index.html</code> (<code>3,788px</code>, 3-tier <code>FIG 01</code>, separated Qwen4 bars, dark <code>PLATE 01..03</code>) &amp; <code>README.md</code>.</td>
+                <td><span class="badge badge-ok">ACCEPTED (R1 #131 FIXED)</span><br><span class="mono">0856e96 · 5a3498e</span></td>
+              </tr>
+              <tr data-phase="B" data-status="accepted rejected">
+                <td class="num">09</td>
+                <td class="mono"><strong>@vision-ux-builder</strong></td>
+                <td class="mono">B (S1–R2)</td>
+                <td class="mono">Killed</td>
+                <td><code>web/vision.{html,css,js}</code></td>
+                <td>Interactive HiDPI SAM 3 &amp; 13-arch Workbench (4 modes, live <code>/v1/vision/*</code> bridge, CLI/cURL/JSON inspector); remapped live Depth-V3 PNG to Teal-Ochre (<code>0</code> magenta pixels).</td>
+                <td><span class="badge badge-ok">ACCEPTED (R1 #131 FIXED)</span><br><span class="mono">7311826 · ef8e4e8</span></td>
+              </tr>
+              <tr data-phase="B" data-status="accepted rejected">
+                <td class="num">10</td>
+                <td class="mono"><strong>@catalog-docs-ux</strong></td>
+                <td class="mono">B (S1–R2)</td>
+                <td class="mono">Killed</td>
+                <td><code>web/{models,docs,studio}.html</code>, <code>style.css</code>, <code>app.js</code></td>
+                <td>Flat 47-model + 45-recipe matrix w/ Escape-closable Side-Peek drawer; sticky/mobile <code>docs.html</code>; fixed Studio <code>+237px</code> mobile overflow &amp; 0-404 live bridge.</td>
+                <td><span class="badge badge-ok">ACCEPTED (R1 #131 FIXED)</span><br><span class="mono">709ef5f · 8c8c468</span></td>
+              </tr>
+              <tr data-phase="B" data-status="accepted">
+                <td class="num">11</td>
+                <td class="mono"><strong>@design-qa</strong></td>
+                <td class="mono">B (S1–R2)</td>
+                <td class="mono">Killed</td>
+                <td>Read-only + Playwright</td>
+                <td>Baseline (#120), R1 (#130: caught <code>QA-1</code> docs overflow &amp; <code>QA-2</code> studio 404), and R2 (#137: 20/20 static, 5,560/5,560 WCAG AA, 6/6 live Vulkan E2E PASS).</td>
+                <td><span class="badge badge-info">GATEKEEPER</span><br><span class="mono">r2_full_audit.json</span></td>
+              </tr>
+              <tr data-phase="B" data-status="accepted">
+                <td class="num">12</td>
+                <td class="mono"><strong>@ux-critic</strong></td>
+                <td class="mono">B (S1–R2)</td>
+                <td class="mono">Killed</td>
+                <td>Read-only visual audit</td>
+                <td>Rejected Directions B/C (#124); pixel-inspected 19 R1 PNGs (REVISE 8.6/10 #131, caught 4 P0 + 5 P1); inspected 22 R2 PNGs → <code>10/10 VISUAL APPROVE</code> (#138).</td>
+                <td><span class="badge badge-info">GATEKEEPER</span><br><span class="mono">#124 · #131 · #138</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted rejected">
+                <td class="num">13</td>
+                <td class="mono"><strong>@eureka-fullstack</strong></td>
+                <td class="mono">C (W1)</td>
+                <td class="mono">Killed</td>
+                <td><code>serve.c</code>, <code>cli/eureka</code>, <code>linux/build.sh</code>, <code>eureka-app-v2</code></td>
+                <td>Unified <code>engine_gpu --inkling</code> (retired <code>engine_inkling_gpu</code>), <code>inkling-sq10/15/20</code> catalog, Inkling chat/<code>reasoning_content</code> routing, <code>eureka-app-v2</code> <code>.strata</code> &amp; SAM 3 wiring (2,427/2,427 PASS).</td>
+                <td><span class="badge badge-ok">ACCEPTED (R1 #154 FIXED)</span><br><span class="mono">ec8f473 · d86a6a1 · 0ac22bea</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted">
+                <td class="num">14</td>
+                <td class="mono"><strong>@ink-dspark</strong></td>
+                <td class="mono">C (W1–2)</td>
+                <td class="mono">Killed</td>
+                <td><code>host/llb_inkling_{fmt.h,dspark.cuh,dspark.h}</code></td>
+                <td>Fixed <code>.strata</code> v1.1 <code>J_ARR</code> parser; 36-kernel 0-spill (<code>216/216</code>) on-GPU DSpark: <code>0.516 ms</code> SQ-10 / <code>0.689 ms</code> SQ-20 Block-8, <code>768/768</code> bit-exact SQ-20, <code>-106.5 MiB</code> VRAM (<code>Q2_G128</code>), closed #160 OOM.</td>
+                <td><span class="badge badge-ok">ACCEPTED</span><br><span class="mono">494fbb3 · 2ee8404</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted">
+                <td class="num">15</td>
+                <td class="mono"><strong>@quant-llm-research</strong></td>
+                <td class="mono">C (W1)</td>
+                <td class="mono">Killed</td>
+                <td><code>quant/euq_llm*</code>, <code>llm_euq_report.md</code></td>
+                <td><code>EUQ-LM4</code> (<code>21.66 dB</code>, <code>-28%</code> KL, <code>799 GB/s</code>), <code>EUQ-H4</code> (<code>835.5 GB/s</code>, <code>4.45×</code> M=8 IMMA), <code>EUQ-Q3H</code> (beats <code>S3_K</code>), <code>LoopMix</code> (<code>9.93×</code> lower KL); <code>96/96</code> 0-spill; honest drops.</td>
+                <td><span class="badge badge-ok">ACCEPTED</span><br><span class="mono">f133a41 (#183)</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted">
+                <td class="num">16</td>
+                <td class="mono"><strong>@qwen4-roof</strong></td>
+                <td class="mono">C (W1)</td>
+                <td class="mono">Killed (#195)</td>
+                <td><code>host/llb_qwen4*</code>, <code>backends/vulkan/*q4*</code></td>
+                <td>Real <code>UD-IQ4_XS</code> roof: <code>214.9</code> (<code>208.5</code> QA) B=1, <code>485.9–519.7</code> (<code>484.4–504.9</code> QA) Lossless MTP K=4..6, <code>5,382–5,512</code> pp2048, <code>138.2–138.4</code> Vulkan (<code>3.65×</code>), <code>149/149</code> 0-spill, 64/64 QS &amp; 32/32 Vk bit-exact.</td>
+                <td><span class="badge badge-ok">ACCEPTED</span><br><span class="mono">3bc9f8c (#194/#195)</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted pending">
+                <td class="num">17</td>
+                <td class="mono"><strong>@ink-prefill-tc</strong></td>
+                <td class="mono">C (W1–2)</td>
+                <td class="mono">Waiting (QA #2)</td>
+                <td><code>host/llb_inkling_{prefill.cuh,vk.h}</code>, <code>ink_ops.comp</code></td>
+                <td><strong>W1 (MERGED <code>d27d8e1</code>):</strong> <code>4,711</code> SQ-10 / <code>4,171</code> SQ-20 prefill, Vulkan <code>155.0–155.7 tok/s</code>. <strong>W2 (<code>d146a7e</code>):</strong> <code>Verify M=8</code> crushed to <code>11.95 ms</code> SQ-10 / <code>13.54–13.75 ms</code> SQ-20, <code>192/192</code> 0-spill, closed 4 #162 advisories.</td>
+                <td><span class="badge badge-ok">W1 ACCEPTED</span> <span class="badge badge-warn">W2 PENDING QA</span><br><span class="mono">d27d8e1 · d146a7e</span></td>
+              </tr>
+              <tr data-phase="C" data-status="pending">
+                <td class="num">18</td>
+                <td class="mono"><strong>@quant-multimodal-quality</strong></td>
+                <td class="mono">C (W1)</td>
+                <td class="mono">Waiting (QA #3)</td>
+                <td><code>quant/euq_{cartridge.h,mm*}</code>, <code>SUMMARY_KEEP_DROP.md</code></td>
+                <td>Unified 16 KiB <code>.eukc</code> v1 container (CRC32C, Verdict Gates v2 refusal, 20 attacks + 128 fuzz, 3-lane interop); <code>EUQ-MM4</code> compressing real Qwen4/Gemma4 <code>mmproj</code> <code>3.50–3.73×</code>, SAM 3 <code>IoU 1.0000</code>, Depth <code>AbsRel 0.00049</code>; caught <code>euq_llm</code>/<code>euq_dit</code> clash.</td>
+                <td><span class="badge badge-warn">PENDING QA (B1 #3)</span><br><span class="mono">7766b10 (#186)</span></td>
+              </tr>
+              <tr data-phase="C" data-status="pending rejected">
+                <td class="num">19</td>
+                <td class="mono"><strong>@quant-video-img-research</strong></td>
+                <td class="mono">C (W1 R1→2)</td>
+                <td class="mono">Waiting (QA #4)</td>
+                <td><code>quant/euq_dit*</code>, <code>dit_euq_report.md</code></td>
+                <td><code>EUQ-SVD4</code> (<code>314.9–339.4 TOPS</code> core, beats W8A8 on LTX-2.3/Z-Image/ACE-Step), <code>EUQ-StepMix</code> (<code>43.2–47.7 dB</code>), <code>EUQ-VAE3D</code> (<code>3–6×</code> less flicker). R1 <code>248c7d1</code> rejected (#187); R2 <code>847949d</code> (#192) closed all 3 defects + <code>sm_75</code> (<code>102/102</code> 0-spill).</td>
+                <td><span class="badge badge-warn">PENDING QA R2 (B1 #4)</span><br><span class="mono">248c7d1 → 847949d</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted rejected inflight">
+                <td class="num">20</td>
+                <td class="mono"><strong>@ink-decode-roof</strong></td>
+                <td class="mono">C (W1–2)</td>
+                <td class="mono">Sleeping (B2)</td>
+                <td><code>host/llb_inkling.{cuh,h}</code></td>
+                <td><strong>W1 (R1 #165 fixed → MERGED <code>10780e3</code>):</strong> Real <code>SQ-10</code> <code>148.3</code> / <code>SQ-20</code> <code>110.8 tok/s</code>, <code>192/192</code> bit-exact, <code>396/396</code> 0-spill. <strong>W2 (Batch 2):</strong> Unified all-in-one DSpark + TC prefill + <code>--serve-stdio</code>.</td>
+                <td><span class="badge badge-ok">W1 ACCEPTED</span> <span class="badge badge-info">W2 IN-FLIGHT</span><br><span class="mono">49f53e0 · 10780e3</span></td>
+              </tr>
+              <tr data-phase="C" data-status="inflight">
+                <td class="num">21</td>
+                <td class="mono"><strong>@vision-realtime-5x</strong></td>
+                <td class="mono">C (W1)</td>
+                <td class="mono">Active (Slot #2)</td>
+                <td><code>vision/*</code> (7 modified files)</td>
+                <td>Implicit-GEMM TC Conv2D/C3k2 + HMMA FA2 + 3-stage <code>cp.async</code> W4A8/IMMA + whole-model CUDA Graphs + 4 new paradigms (DEIM, YOLO-World, Depth Pro, ByteTrack+SAM 3 → 17 total).</td>
+                <td><span class="badge badge-info">IN-FLIGHT (SLOT #2)</span><br><span class="mono">base 10780e3 (#193)</span></td>
+              </tr>
+              <tr data-phase="C" data-status="inflight">
+                <td class="num">22</td>
+                <td class="mono"><strong>@creative-realtime-5x</strong></td>
+                <td class="mono">C (W1)</td>
+                <td class="mono">Sleeping (B2/3)</td>
+                <td><code>creative/*</code> (19 modified files)</td>
+                <td>W4A8 IMMA + SageAttention-2 + SpargeAttn + TaylorSeer + CausVid 4-step streaming video + TAEF1/TAEHV + TC 3D Causal VAE + 8 new models (20→28 models / 55 recipes).</td>
+                <td><span class="badge badge-info">IN-FLIGHT (B2/3)</span><br><span class="mono">base 10780e3 (#170)</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted">
+                <td class="num">23</td>
+                <td class="mono"><strong>@roof-qa-oracle</strong></td>
+                <td class="mono">C (All)</td>
+                <td class="mono">Active (Slot #1)</td>
+                <td>Read-only + Golden Oracles</td>
+                <td>Built real-weight <code>SQ-10</code> (#151) &amp; <code>SQ-20</code> (#157) Golden Oracles; issued 8 APPROVEs + 3 REJECTs (catching 7,818 &amp; 90 memcheck crashes); auditing remaining 3 Batch 1 branches.</td>
+                <td><span class="badge badge-info">GATEKEEPER</span><br><span class="mono">audit_* receipts</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted">
+                <td class="num">24</td>
+                <td class="mono"><strong>@roof-monitor</strong></td>
+                <td class="mono">C (All)</td>
+                <td class="mono">Sleeping</td>
+                <td>Read-only watchdog</td>
+                <td>Phase C 10-minute stall watchdog (#145); paused during OOM-throttled Batch 1 (#191).</td>
+                <td><span class="badge badge-muted">WATCHDOG</span><br><span class="mono">#145</span></td>
+              </tr>
+              <tr data-phase="C" data-status="accepted">
+                <td class="num">25</td>
+                <td class="mono"><strong>@campaign-chronicler</strong></td>
+                <td class="mono">C (Doc)</td>
+                <td class="mono">Active</td>
+                <td><code>receipts/CAMPAIGN_CHRONICLE.{md,html}</code></td>
+                <td>Lightweight doc chronicler producing Edition 1 now (<code>#60..#196</code>) and Edition 2 final sync after Batch 1/2/3 integration.</td>
+                <td><span class="badge badge-ok">EDITION 1</span><br><span class="mono">swarm/campaign-chronicler</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 03: ACCEPTED COMMIT CHAIN -->
+    <section id="commits" class="section">
+      <div class="container">
+        <div class="sec-head">
+          <div>
+            <span class="sec-idx">03 · ACCEPTED &amp; INTEGRATED LEDGER</span>
+            <h2>Complete Commit Chain (32 Platform + 1 App-v2)</h2>
+          </div>
+          <p class="sec-note">Every commit carries <code>Author</code> &amp; <code>Signed-off-by: phenomenon0 &lt;jethro.adeniran@gmail.com&gt;</code>, clean <code>git diff --check</code>, and independent QA approval prior to cherry-pick onto <code>experimental</code>. Filter controls above apply to this ledger too.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="spec-table" id="commitTable">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>SHA</th>
+                <th>Phase / Lane</th>
+                <th>Time (CST)</th>
+                <th>Diff Stat</th>
+                <th>Summary &amp; Verified Proof</th>
+                <th>Gate</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr data-phase="A" data-status="accepted"><td class="num">01</td><td class="mono">0f198b3</td><td class="mono">A · diet-refactor W1</td><td class="mono">12-05 23:33</td><td class="mono">27f +1724/-2010</td><td>Creative diet (-286 LOC, -10 kernels, deleted <code>ec_kernels_v2.cu</code>), 0-spill SageAttn (91.6 TF), #69 security fixes</td><td><span class="badge badge-ok">QA #72</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">02</td><td class="mono">99ad8fa</td><td class="mono">A · creative-img-vid W1</td><td class="mono">12-05 23:35</td><td class="mono">13f +3653/-715</td><td>6 new image/video models (12/12 HF), <code>ec_av_turbo</code>, Sana 5.88×, RoPE 15–23×, TeaCache 1.60×, <code>ec_serve.c</code> hardening</td><td><span class="badge badge-ok">QA #75</span></td></tr>
+              <tr data-phase="A" data-status="accepted rejected"><td class="num">03</td><td class="mono">bd3ea83</td><td class="mono">A · vision-sam3-det W1</td><td class="mono">12-05 23:37</td><td class="mono">12f +8548/-3</td><td>Native zero-dep C11+CUDA SAM 3 (Presence Head + 4-frame Video Tracker) &amp; unified detectors (11 schemas)</td><td><span class="badge badge-danger">R1 #77</span></td></tr>
+              <tr data-phase="A" data-status="accepted rejected"><td class="num">04</td><td class="mono">d828799</td><td class="mono">A · vision-sam3-det R2</td><td class="mono">12-05 23:47</td><td class="mono">3f +65/-27</td><td>Closed #77 invalid-free SIGABRT (231 Valgrind errs) via zero-init before checks + portable <code>ensure_dir()</code></td><td><span class="badge badge-ok">QA #80</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">05</td><td class="mono">8936101</td><td class="mono">A · inkling-turbo W1</td><td class="mono">12-06 00:00</td><td class="mono">4f +3929/-732</td><td>37-kernel <code>sm_86</code> Inkling turbo (0 B spills <code>sm_75..89</code>), synthetic 7–10× decode / 15× prefill, #69 fixes</td><td><span class="badge badge-ok">QA #83</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">06</td><td class="mono">50d3eda</td><td class="mono">A · vision-sam3-det W2</td><td class="mono">12-06 00:16</td><td class="mono">14f +3189/-213</td><td>HMMA/IMMA TensorCore + CUDA Graph (490 FPS ViT-B, 191 FPS ViT-L), <code>/v1/vision/*</code> HTTP &amp; <code>eureka vision</code> CLI</td><td><span class="badge badge-ok">QA #87</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">07</td><td class="mono">7c62a08</td><td class="mono">A · creative-img-vid W2</td><td class="mono">12-06 00:18</td><td class="mono">14f +3078/-57</td><td>Vulkan SPIR-V 1.3 &amp; Metal MSL A/V kernels (32.7× Sana vs W1 CPU), DPM++ 2M/UniPC, W8A8/FP8 DiT (1.99×)</td><td><span class="badge badge-ok">QA #89</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">08</td><td class="mono">8876250</td><td class="mono">A · diet-refactor W2</td><td class="mono">12-06 00:32</td><td class="mono">10f +2008/-3088</td><td>Fatbin diet (-1,080 net LOC, -50 dup CUDA kernels, -3.87 MiB ELF / -21.4% fatbin), 8B safetensors pad, Win32 guard</td><td><span class="badge badge-ok">QA #92</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">09</td><td class="mono">614c095</td><td class="mono">A · creative-img-vid W3</td><td class="mono">12-06 00:43</td><td class="mono">11f +1630/-102</td><td>GPU Vocoder (<code>Conv1D+Snake</code> 352×, <code>iSTFT</code> 1,929×), 3D Causal VAE (429×), TeaCache loop (1.44×), 16/16 HF, #89 fixes</td><td><span class="badge badge-ok">QA #95</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">10</td><td class="mono">bddbe4d</td><td class="mono">A · vision-sam3-det W3</td><td class="mono">12-06 00:50</td><td class="mono">14f +10267/-297</td><td>Zero-dep Vulkan 1.2/SPIR-V 1.3 (RTX 119/119, Lavapipe ASan 110/110) + Metal 4 MSL + real Netpbm/PNG decode</td><td><span class="badge badge-ok">QA #98</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">11</td><td class="mono">5f2c315</td><td class="mono">A · inkling-turbo W2</td><td class="mono">12-06 00:58</td><td class="mono">9f +3764/-818</td><td>42/42 CUDA kernels 0 B spills (<code>sm_75..120</code>), synthetic 171 tok/s SQ-10, MT SIMD CPU (5.58×), Vulkan BDA &amp; Metal 4</td><td><span class="badge badge-ok">QA #101</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">12</td><td class="mono">1ad846f</td><td class="mono">A · vision-sam3-det W4</td><td class="mono">12-06 01:19</td><td class="mono">14f +3430/-6389</td><td>Vulkan CoopMat (366 FPS ViT-B / 146 FPS ViT-L), YOLO11-Pose/OBB, SAM 3 multi-track, WGSL, <code>-2,959</code> net LOC</td><td><span class="badge badge-ok">QA #106</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">13</td><td class="mono">70dd08c</td><td class="mono">A · inkling-turbo W3</td><td class="mono">12-06 01:22</td><td class="mono">6f +2054/-502</td><td>Closed #101 odd-N barrier deadlock + ISO C11 timers, E2E VkGraph 80.8 tok/s, Dawn-verified WebGPU WGSL (9/9)</td><td><span class="badge badge-ok">QA #108</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">14</td><td class="mono">557922a</td><td class="mono">A · creative-img-vid W4</td><td class="mono">12-06 01:22</td><td class="mono">11f +2413/-944</td><td>Declarative 20-model spine (<code>ec_models.cu</code> -36 LOC), 45 recipes, Vulkan hazard batching (7.44× BidirAV), 12 WGSL</td><td><span class="badge badge-ok">QA #110</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">15</td><td class="mono">a8aad55</td><td class="mono">A · diet-refactor W3</td><td class="mono">12-06 01:26</td><td class="mono">14f +1893/-2517</td><td>Diet Pass #3 (-624 LOC, -764 KiB fatbin, 131/131 0-spill), <code>ec_media</code>/<code>nvenc</code>/<code>safetensors</code> hardening, Linux build wiring</td><td><span class="badge badge-ok">QA #111</span></td></tr>
+              <tr data-phase="A" data-status="accepted"><td class="num">16</td><td class="mono">ddea0b7</td><td class="mono">A · coordinator</td><td class="mono">12-06 01:42</td><td class="mono">1f +79</td><td>Sealed Phase A <code>receipts/v2-frontier-swarm/LEDGER.md</code> after <code>FINAL PHASE A APPROVE</code> (#113)</td><td><span class="badge badge-ok">SEAL #113</span></td></tr>
+              <tr data-phase="B" data-status="accepted rejected"><td class="num">17</td><td class="mono">0856e96</td><td class="mono">B · design-director R1</td><td class="mono">12-06 01:58</td><td class="mono">4f +2667/-1230</td><td>Direction A Swiss Hardware Spec Sheet tokens, flagship <code>web/index.html</code> &amp; v2 <code>README.md</code></td><td><span class="badge badge-danger">R1 #131</span></td></tr>
+              <tr data-phase="B" data-status="accepted rejected"><td class="num">18</td><td class="mono">7311826</td><td class="mono">B · vision-ux-builder R1</td><td class="mono">12-06 02:03</td><td class="mono">3f +4540</td><td>Interactive HiDPI SAM 3 &amp; 13-arch perception workbench (<code>web/vision.{html,css,js}</code>)</td><td><span class="badge badge-danger">R1 #131</span></td></tr>
+              <tr data-phase="B" data-status="accepted rejected"><td class="num">19</td><td class="mono">709ef5f</td><td class="mono">B · catalog-docs-ux R1</td><td class="mono">12-06 02:06</td><td class="mono">5f +4777/-1046</td><td>Flat 47-model + 45-recipe matrix &amp; Side-Peek drawer (<code>models.html</code>), <code>docs.html</code>, unified <code>studio.html</code></td><td><span class="badge badge-danger">R1 #130</span></td></tr>
+              <tr data-phase="B" data-status="accepted rejected"><td class="num">20</td><td class="mono">5a3498e</td><td class="mono">B · design-director R2</td><td class="mono">12-06 02:19</td><td class="mono">2f +144/-132</td><td>Closed <code>P0-4</code> (<code>FIG 01</code> zero stroke-through-text, <code>SAM 3 (13 Arch)</code>), <code>P0-2</code> code wrap, <code>P1-1</code> CTA &amp; dark plates</td><td><span class="badge badge-ok">10/10 #138</span></td></tr>
+              <tr data-phase="B" data-status="accepted rejected"><td class="num">21</td><td class="mono">8c8c468</td><td class="mono">B · catalog-docs-ux R2</td><td class="mono">12-06 02:19</td><td class="mono">5f +172/-40</td><td>Closed <code>P0-2/QA-1</code> docs overflow, <code>P0-3/QA-2</code> Studio 0-404 live bridge, <code>P0-4</code>, <code>P1-3..P1-5</code></td><td><span class="badge badge-ok">10/10 #138</span></td></tr>
+              <tr data-phase="B" data-status="accepted rejected"><td class="num">22</td><td class="mono">ef8e4e8</td><td class="mono">B · vision-ux-builder R2</td><td class="mono">12-06 02:19</td><td class="mono">3f +298/-62</td><td>Closed <code>P0-1</code> live Depth-V3 magenta PNG remapped to Teal-Ochre (0 magenta px) &amp; <code>P1-2</code> mobile fold/Pose/optics</td><td><span class="badge badge-ok">10/10 #138</span></td></tr>
+              <tr data-phase="B" data-status="accepted"><td class="num">23</td><td class="mono">71ea4c7</td><td class="mono">B · coordinator</td><td class="mono">12-06 02:25</td><td class="mono">1f +22/-1</td><td>Appended Phase B 10/10 visual &amp; automated QA ledger to <code>receipts/v2-frontier-swarm/LEDGER.md</code></td><td><span class="badge badge-ok">SEAL #138</span></td></tr>
+              <tr data-phase="C" data-status="accepted rejected"><td class="num">24</td><td class="mono">ec8f473</td><td class="mono">C · eureka-fullstack W1</td><td class="mono">12-06 05:33</td><td class="mono">10f +1029/-88</td><td>Unified <code>engine_gpu --inkling</code> (retired separate binary), <code>.strata</code> catalog, DSpark flags/telemetry in <code>serve.c</code>/CLI</td><td><span class="badge badge-danger">R1 #154</span></td></tr>
+              <tr data-phase="C" data-status="accepted rejected"><td class="num">25</td><td class="mono">d86a6a1</td><td class="mono">C · eureka-fullstack R2</td><td class="mono">12-06 05:43</td><td class="mono">2f +70/-28</td><td>Closed #154 P1 (Inkling control-tag suppression + <code>reasoning_content</code>) &amp; P2 (<code>--exact</code> overrides ambient env)</td><td><span class="badge badge-ok">QA #156</span></td></tr>
+              <tr data-phase="C" data-status="accepted"><td class="num">26</td><td class="mono">494fbb3</td><td class="mono">C · ink-dspark W1</td><td class="mono">12-06 06:16</td><td class="mono">3f +4081/-51</td><td><code>.strata</code> v1.1 <code>J_ARR</code> parser + 36-kernel 0-spill on-GPU DSpark (<code>0.727</code>/<code>0.966 ms</code> Block-8, <code>768/768</code> bit-exact SQ-20)</td><td><span class="badge badge-ok">QA #160</span></td></tr>
+              <tr data-phase="C" data-status="accepted"><td class="num">27</td><td class="mono">d27d8e1</td><td class="mono">C · ink-prefill-tc W1</td><td class="mono">12-06 07:00</td><td class="mono">5f +7794/-102</td><td>27-kernel TC prefill (<code>162/162</code> 0-spill, <code>4,711</code> SQ-10 / <code>4,171</code> SQ-20) + Vulkan DP4A-Turbo (<code>155.0–155.7 tok/s</code>) &amp; CoopMat</td><td><span class="badge badge-ok">QA #162</span></td></tr>
+              <tr data-phase="C" data-status="accepted rejected"><td class="num">28</td><td class="mono">49f53e0</td><td class="mono">C · ink-decode-roof W1</td><td class="mono">12-06 07:16</td><td class="mono">2f +4050/-593</td><td>Real-weight 48-visit CUDA Graph decode (<code>148.4</code> SQ-10 / <code>111.1</code> SQ-20, <code>396/396</code> 0-spill, <code>--serve-stdio</code>, W2 hooks)</td><td><span class="badge badge-danger">R1 #165</span></td></tr>
+              <tr data-phase="C" data-status="accepted rejected"><td class="num">29</td><td class="mono">10780e3</td><td class="mono">C · ink-decode-roof R2</td><td class="mono">12-06 07:37</td><td class="mono">2f +78/-55</td><td>Closed #165 P0-1 (<code>M=9..15</code> 7,818 OOB errs), P0-2 (<code>kv_global_cap</code>), P1-3 (<code>--exact</code> 100% det., <code>192/192</code> bit-exact SQ-20)</td><td><span class="badge badge-ok">QA #167</span></td></tr>
+              <tr data-phase="C" data-status="accepted"><td class="num">30</td><td class="mono">2ee8404</td><td class="mono">C · ink-dspark W2</td><td class="mono">12-06 08:29</td><td class="mono">2f +1078/-812</td><td>2-bit <code>Q2_G128</code> screen (<code>-106.5 MiB</code>), register-direct IMMA (<code>0.516</code>/<code>0.689 ms</code> B8, <code>0.614</code>/<code>0.782 ms</code> T16), closed #160 OOM</td><td><span class="badge badge-ok">QA #181</span></td></tr>
+              <tr data-phase="C" data-status="accepted"><td class="num">31</td><td class="mono">f133a41</td><td class="mono">C · quant-llm-research</td><td class="mono">12-06 08:39</td><td class="mono">4f +3284</td><td><code>EUQ-H4</code> (<code>835.5 GB/s</code>, <code>4.45×</code> M=8 IMMA), <code>EUQ-LM4</code> (<code>21.66 dB</code>, <code>-28%</code> KL), <code>Q3H</code>/<code>Q2.5H</code>, <code>LoopMix</code> (<code>9.93×</code> lower KL), 96/96 0-spill</td><td><span class="badge badge-ok">QA #183</span></td></tr>
+              <tr data-phase="C" data-status="accepted"><td class="num">32</td><td class="mono">3bc9f8c</td><td class="mono">C · qwen4-roof W1</td><td class="mono">12-06 08:53</td><td class="mono">21f (CUDA+37 SPV)</td><td>Qwen4 <code>UD-IQ4_XS</code> roof: <code>214.9</code> (<code>208.5</code> QA) B=1, <code>485.9–519.7</code> MTP K=4..6, <code>5,382–5,512</code> pp2048, <code>138.2–138.4</code> Vulkan (<code>3.65×</code>), <code>149/149</code> 0-spill</td><td><span class="badge badge-ok">QA #194</span></td></tr>
+              <tr data-phase="C" data-status="accepted"><td class="num">A1</td><td class="mono">0ac22bea</td><td class="mono">C · eureka-app-v2</td><td class="mono">12-06 05:33</td><td class="mono">6f +243/-33</td><td>Desktop app (<code>experimental</code>): <code>.strata</code> header/catalog/DSpark env + unified <code>engine_gpu --inkling</code> + SAM 3 <code>/v1/vision/*</code> (2,427/2,427 PASS)</td><td><span class="badge badge-ok">QA #154</span></td></tr>
+              <tr data-phase="C" data-status="pending"><td class="num">Q2</td><td class="mono">d146a7e</td><td class="mono">C · ink-prefill-tc W2</td><td class="mono">12-06 08:59</td><td class="mono">4f (branch)</td><td>Crushed <code>Verify@512 M=8</code> to <code>11.95 ms</code> SQ-10-REAL (<code>-45.6%</code>) / <code>13.54–13.75 ms</code> SQ-20, <code>pp1024=4,815.7</code>, <code>192/192</code> 0-spill, closed 4 #162 advisories</td><td><span class="badge badge-warn">PENDING QA</span></td></tr>
+              <tr data-phase="C" data-status="pending"><td class="num">Q3</td><td class="mono">7766b10</td><td class="mono">C · quant-mm-quality</td><td class="mono">12-06 08:56</td><td class="mono">8f (branch)</td><td><code>.eukc</code> v1 container + <code>EUQ-MM4</code> (Qwen4 <code>3.50×</code>, Gemma4 <code>3.73×</code>, SAM 3 <code>IoU 1.0000</code>, Depth <code>AbsRel 0.00049</code>) + <code>SUMMARY_KEEP_DROP.md</code></td><td><span class="badge badge-warn">PENDING QA</span></td></tr>
+              <tr data-phase="C" data-status="pending rejected"><td class="num">Q4</td><td class="mono">847949d</td><td class="mono">C · quant-dit R2</td><td class="mono">12-06 09:25</td><td class="mono">7f (branch)</td><td>Closed #187 <code>P0-1</code> (<code>euq_dit_*</code> 0 dup symbols), <code>P0-2</code> (odd <code>K=100/27</code> 0 memcheck), <code>P1-3</code> bounds + <code>sm_75</code> (<code>102/102</code> 0-spill, <code>339T</code> core)</td><td><span class="badge badge-warn">PENDING R2 QA</span></td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- EARNED DARK CHAPTER: ADVERSARIAL QA REJECTIONS & BINARY DIET -->
+    <section id="verification" class="chapter-dark">
+      <div class="container">
+        <div class="sec-head">
+          <div>
+            <span class="sec-idx">04 · ADVERSARIAL VERIFICATION &amp; ARCHITECTURE DIET</span>
+            <h2>Rejections Caught &amp; Binary Shrink Proved</h2>
+          </div>
+          <p class="sec-note">Zero rubber-stamping. Every branch was independently recompiled and fuzzed; 5 formal rejections blocked real crashes, leaks, and slop before integration, while 3 architecture-diet passes made shipping binaries smaller than baseline.</p>
+        </div>
+
+        <!-- Direction B Vertical Dashed Spine Numerals -->
+        <div class="spine-grid">
+          <div class="spine-item">
+            <span class="spine-num">5<span class="unit">REJECTS</span></span>
+            <span class="spine-label">4 closed &amp; merged · 1 R2 queued for QA</span>
+          </div>
+          <div class="spine-item">
+            <span class="spine-num">8,139<span class="unit">ERRS</span></span>
+            <span class="spine-label">7,818 + 90 memcheck &amp; 231 Valgrind blocked</span>
+          </div>
+          <div class="spine-item">
+            <span class="spine-num">-2.29<span class="unit">MiB</span></span>
+            <span class="spine-label">.nv_fatbin shrink (-1.75 MiB ELF) after 15 commits</span>
+          </div>
+          <div class="spine-item">
+            <span class="spine-num">0<span class="unit">B SPILL</span></span>
+            <span class="spine-label">ptxas STL/LDL across all sm_75..sm_120 kernels</span>
+          </div>
+        </div>
+
+        <div class="dark-two-col">
+          <!-- 5 REJECTIONS -->
+          <div>
+            <div class="plate-head">
+              <strong>ALL 5 FORMAL QA &amp; VISUAL REJECTIONS (EXACT DEFECT COUNTS &amp; FIXES)</strong>
+              <span>100% TRACKED</span>
+            </div>
+            <div class="rejection-list">
+              <div class="rejection-row">
+                <div class="rejection-head">
+                  <span class="rejection-title">01 · @vision-sam3-det W1 (88a67f9 → #77 REQUEST CHANGES)</span>
+                  <span class="badge badge-ok">FIXED d828799 · #80</span>
+                </div>
+                <p class="rejection-body"><strong>1 P0 crash (SIGABRT rc=134, 231 Valgrind errors):</strong> <code>ec_sam3_tracker_init</code> (<code>vision/ec_sam3.c:1201</code>) returned before <code>memset(tr, 0)</code> when <code>tmp_dir</code> was absent, freeing uninitialized pointers in <code>ec_perception_test.c:435-471</code>.</p>
+                <p class="rejection-fix"><strong>Fix:</strong> Zero-init before arg checks + portable <code>ensure_dir()</code> → <code>58/58</code> Valgrind 0 errors/leaks + unwritable <code>/dev/null/nope</code> exits <code>rc=1</code> cleanly.</p>
+              </div>
+              <div class="rejection-row">
+                <div class="rejection-head">
+                  <span class="rejection-title">02 · Phase B Web/UX Round 1 (709ef5f → #130 QA + #131 REVISE 8.6/10)</span>
+                  <span class="badge badge-ok">FIXED ef8e4e8 · 10/10</span>
+                </div>
+                <p class="rejection-body"><strong>4 P0 blockers + 5 P1 craft issues:</strong> Live Depth-V3 rendered raw neon-magenta PNG (Anti-Slop Rule #1, <code>vision.js:2078</code>); <code>docs.html</code> mobile inline <code>&lt;code&gt;</code> overflowed <code>+28px</code>; Studio bridge emitted <code>1</code> HTTP 404 (<code>/v1/models</code>); <code>FIG 01</code> strokes cut through text + <code>"SAM 3 + 13"</code> count drift.</p>
+                <p class="rejection-fix"><strong>Fix:</strong> Remapped Depth-V3 to Teal-Ochre (<code>0</code> magenta px across <code>119,583</code> px), wrapped inline code, fixed 4-route probe (<code>0</code> 404s), rebuilt 3-tier <code>FIG 01</code> → <code>20/20</code> static, <code>5,560/5,560</code> WCAG AA, <code>10/10</code> Visual Approve.</p>
+              </div>
+              <div class="rejection-row">
+                <div class="rejection-head">
+                  <span class="rejection-title">03 · @eureka-fullstack W1 (8a0e49b → #154 REJECT; app-v2 APPROVED)</span>
+                  <span class="badge badge-ok">FIXED d86a6a1 · #156</span>
+                </div>
+                <p class="rejection-body"><strong>2 blocking defects:</strong> (P1) <code>serve.c:1246-1288</code> omitted <code>add_generation_prompt</code> and leaked raw Inkling tags (<code>200001/200004/200008/200010</code>) into OpenAI <code>content</code>; (P2) <code>--exact</code> failed to override ambient <code>LLB_INKLING_DSPARK=1</code>.</p>
+                <p class="rejection-fix"><strong>Fix:</strong> Honored <code>add_generation_prompt</code>, routed thinking to <code>reasoning_content</code>, forced <code>setenv(..., 1)</code> on <code>--exact</code> → <code>4/4</code> adversarial R2 live <code>.strata</code> ASan+UBSan PASS.</p>
+              </div>
+              <div class="rejection-row">
+                <div class="rejection-head">
+                  <span class="rejection-title">04 · @ink-decode-roof W1 (3ac6bdc → #165 REJECT R1)</span>
+                  <span class="badge badge-ok">FIXED 10780e3 · #167</span>
+                </div>
+                <p class="rejection-body"><strong>3 blocking defects:</strong> (P0-1) <strong>7,818 memcheck GPU OOB writes</strong> in <code>ink_flash_gqa_splitk</code> + zeroed <code>d_rel_tbl</code> for ANY <code>M ∈ [9..15]</code>; (P0-2) missing <code>kv_global_cap</code> overflow (<code>arraycopy!!!!!!!!</code>); (P1-3) dead <code>rt-&gt;exact_mode</code> + non-deterministic <code>atomicAdd</code>.</p>
+                <p class="rejection-fix"><strong>Fix:</strong> Routed <code>M &gt;= 9</code> to prefill path (<code>7,818 → 0</code> errs on <code>M=14</code>), guarded <code>kv_global_cap</code> host+device, wired <code>--exact</code> → <code>100%</code> deterministic &amp; <code>192/192</code> bit-exact SQ-20.</p>
+              </div>
+              <div class="rejection-row">
+                <div class="rejection-head">
+                  <span class="rejection-title">05 · @quant-video-img-research W1 (248c7d1 → #187 REJECT R1)</span>
+                  <span class="badge badge-warn">R2 847949d · QA #4</span>
+                </div>
+                <p class="rejection-body"><strong>2 P0 + 1 P1:</strong> (P0-1) 4 global symbol collisions with approved <code>euq_llm.c</code> (incl. reversed-arg <code>euq_rht_sign</code>, also caught by #186 <code>nm</code> audit); (P0-2) <strong>90 memcheck misaligned-address crashes</strong> on odd/non-mult-8 <code>K=100</code>/<code>K=27</code>; (P1-3) incomplete cartridge/safetensors bounds.</p>
+                <p class="rejection-fix"><strong>R2 Status (#192):</strong> Renamed to <code>euq_dit_*</code> (<code>0</code> dup symbols in 3-lane link), guarded <code>uint4</code>/<code>__half2</code> (<code>K=100</code> &amp; <code>N=33,K=27</code> <code>0</code> memcheck/initcheck errs), added bounds + <code>sm_75</code> (<code>102/102</code> 0-spill) — queued for R2 QA.</p>
+              </div>
+            </div>
+          </div>
+
+          <!-- PLATE 01: BINARY SHRINK SVG + PRUNE SUMMARY -->
+          <div>
+            <div class="fiducial-frame" style="margin-bottom:16px;">
+              <div class="plate-head">
+                <strong>PLATE 01 · PAIRED CUDA ELF &amp; .nv_fatbin DIET</strong>
+                <span>3b3e0e7 → a8aad55</span>
+              </div>
+              <svg class="svg-box" viewBox="0 0 600 232" role="img" aria-label="Paired bar chart comparing baseline 3b3e0e7 versus Phase A integrated a8aad55 binary ELF and nv_fatbin sizes">
+                <!-- Legend top right -->
+                <rect x="380" y="6" width="10" height="8" rx="1" fill="#3A403C"/>
+                <text x="395" y="14" font-family="IBM Plex Mono, monospace" font-size="10" fill="#A0A39D">Base 3b3e0e7</text>
+                <rect x="492" y="6" width="10" height="8" rx="1" fill="#39C6A4"/>
+                <text x="507" y="14" font-family="IBM Plex Mono, monospace" font-size="10" fill="#39C6A4">v2 a8aad55</text>
+
+                <!-- Row 1: ec-bench ELF -->
+                <text x="10" y="34" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#F2F1EC">ec-bench · TOTAL ELF</text>
+                <text x="590" y="34" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#39C6A4">18.51 → 16.83 MiB (-1.60 MiB / -9.1%)</text>
+                <rect x="10" y="42" width="537" height="8" rx="1" fill="#3A403C"/>
+                <rect x="10" y="53" width="488" height="8" rx="1" fill="#39C6A4"/>
+
+                <!-- Row 2: ec-bench .nv_fatbin -->
+                <text x="10" y="88" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#F2F1EC">ec-bench · .nv_fatbin</text>
+                <text x="590" y="88" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#39C6A4">15.86 → 14.02 MiB (-1.76 MiB / -11.6%)</text>
+                <rect x="10" y="96" width="460" height="8" rx="1" fill="#3A403C"/>
+                <rect x="10" y="107" width="407" height="8" rx="1" fill="#39C6A4"/>
+
+                <!-- Row 3: eureka-creative-serve ELF -->
+                <text x="10" y="142" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#F2F1EC">eureka-creative-serve · TOTAL ELF</text>
+                <text x="590" y="142" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#39C6A4">18.61 → 16.77 MiB (-1.75 MiB / -9.9%)</text>
+                <rect x="10" y="150" width="540" height="8" rx="1" fill="#3A403C"/>
+                <rect x="10" y="161" width="486" height="8" rx="1" fill="#39C6A4"/>
+
+                <!-- Row 4: eureka-creative-serve .nv_fatbin -->
+                <text x="10" y="196" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#F2F1EC">eureka-creative-serve · .nv_fatbin</text>
+                <text x="590" y="196" text-anchor="end" font-family="IBM Plex Mono, monospace" font-size="10.5" fill="#39C6A4">15.86 → 13.46 MiB (-2.29 MiB / -15.1%)</text>
+                <rect x="10" y="204" width="460" height="8" rx="1" fill="#3A403C"/>
+                <rect x="10" y="215" width="390" height="8" rx="1" fill="#39C6A4"/>
+              </svg>
+            </div>
+
+            <div class="rejection-list">
+              <div class="rejection-row">
+                <div class="rejection-head">
+                  <span class="rejection-title">Pruned Dead Kernels &amp; Duplicate Bloat</span>
+                  <span class="badge badge-ok">-4,985 NET LOC PRUNED</span>
+                </div>
+                <p class="rejection-body">
+                  <code>@diet-refactor</code> W1–W3 (<code>-1,990</code> LOC: deleted <code>ec_kernels_v2.cu</code>, <code>k_gemm_i8_128</code>, <code>k_ops_fa2_bf16&lt;128&gt;</code>, 60+ duplicate CUDA kernels, moved <code>ec_av_turbo.cuh</code> 8 kernels to 1 TU saving <code>-3.75 MiB</code> fatbin), <code>vision/</code> W4 (<code>-2,959</code> LOC via <code>SHADERC_OPT_PERFORMANCE</code>), <code>ec_models.cu</code> W4 (<code>-36</code> LOC declarative table), retired standalone <code>engine_inkling_gpu</code>.
+                </p>
+              </div>
+              <div class="rejection-row">
+                <div class="rejection-head">
+                  <span class="rejection-title">11 Non-Blocking Advisories Closed + Security Membrane</span>
+                  <span class="badge badge-ok">0 ASAN / VALGRIND / SEMGREP</span>
+                </div>
+                <p class="rejection-body">
+                  Closed <code>realpath()</code> arbitrary file read, <code>ec_st_write_simple</code> heap overflow + 8B alignment, <code>ec_serve.c</code> ring UAF/constant-time auth, <code>ec_recipes.c</code> <code>cap&lt;1024</code> underflow, PPM P6 OOB + PNG PLTE uninit stack + SHM mmap OOB, <code>ffmpeg</code> arg injection, Vulkan odd-N barrier deadlock, and DSpark OOM teardown.
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SECTION 05: VERDICT GATES v2 SCIENTIFICALLY DROPPED EXPERIMENTS -->
+    <section id="drops" class="section">
+      <div class="container">
+        <div class="sec-head">
+          <div>
+            <span class="sec-idx">05 · VERDICT GATES v2 DROP LEDGER</span>
+            <h2>Scientifically Dropped Experiments &amp; Rejected Directions (15)</h2>
+          </div>
+          <p class="sec-note">Every drop carries its measured delta, failure mechanism, kept replacement, and source receipt path — zero silent burying of negative results.</p>
+        </div>
+
+        <div class="table-wrap">
+          <table class="spec-table">
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Lane / Domain</th>
+                <th>Dropped Candidate</th>
+                <th>Measured Failure / Delta</th>
+                <th>Kept Replacement</th>
+                <th>Verdict &amp; Receipt</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td class="num">01</td>
+                <td class="mono">Phase B Design</td>
+                <td><strong>Direction C</strong> ("Editorial Monograph" / Newsreader / Ochre)</td>
+                <td>Violates sister-brand separation from <code>mostlyquantized.com</code>; serif essay cadence fights dense tool UI</td>
+                <td><strong>Direction A</strong> (Swiss Hardware Spec Sheet / Oxide Teal / IBM Plex)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">#124</span></td>
+              </tr>
+              <tr>
+                <td class="num">02</td>
+                <td class="mono">Phase B Design</td>
+                <td><strong>Direction B</strong> ("One Worked Pipeline" / Signal Cobalt) as primary</td>
+                <td>Single-column waterfall hides 4-pillar runtime; Cobalt drifts toward Tailwind blue</td>
+                <td><strong>Direction A</strong> <em>(adopted 1px spine + 300-weight numerals for dark chapter)</em></td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">#124</span></td>
+              </tr>
+              <tr>
+                <td class="num">03</td>
+                <td class="mono">ink-prefill-tc W2</td>
+                <td><strong>Wave 2 R1 Scalar DP4A/FMA Streaming</strong> Low-M Verify</td>
+                <td>SQ-20 <code>M=8</code> regressed <code>16.93 → 20.1 ms</code> (<code>+18.7%</code> slower; GA102 CUDA-core ceiling)</td>
+                <td>TensorCore IMMA/HMMA + contiguous <code>cp.async16</code> (<code>13.54 ms</code>)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">wave2_verify_turbo.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">04</td>
+                <td class="mono">qwen4-roof W1</td>
+                <td><code>q4_hc_down_m7_l2</code> (L2-cached HC down)</td>
+                <td><code>9.21 µs</code> (<code>+14.3%</code> slower than weight-broadcast)</td>
+                <td><code>q4_hc_down_m7_wb</code> (<code>8.06 µs</code>)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">wave1_qwen4_roof.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">05</td>
+                <td class="mono">qwen4-roof W1</td>
+                <td><code>q4_hc_up_pre_mix_q8_l2</code> / <code>_m7_wb + quant</code></td>
+                <td><code>13.95 µs</code> / <code>13.44 µs</code> (extra DRAM roundtrip)</td>
+                <td>Inline <code>q4_hc_up_pre_mix_q8_inline_m5</code> (<code>9.40 µs</code>)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">wave1_qwen4_roof.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">06</td>
+                <td class="mono">qwen4-roof W1</td>
+                <td>Wave 9 Direct-Global <strong>IMMA <code>M=5..7</code></strong> Verify</td>
+                <td><code>13.22 ms</code> verify (<code>332.9 tok/s</code> K=4; memory-BW bound)</td>
+                <td>Wave 9B DP4A verify (<code>8.86 ms</code>, <code>485.9 tok/s</code>, <code>+46%</code>)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">wave1_qwen4_roof.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">07</td>
+                <td class="mono">qwen4-roof W1</td>
+                <td><code>q4_gemm_q8_split_imma_32x32</code> on wide grids</td>
+                <td><code>163.9 µs</code> (<code>hc_down</code>) / <code>51.8 µs</code> (<code>shexp</code>)</td>
+                <td><code>64×64</code> IMMA (<code>145.6</code> / <code>41.0 µs</code>); <code>32×32</code> kept only for <code>gx*gy &lt;= 40</code></td>
+                <td><span class="badge badge-danger">SCOPED DROP</span> <span class="mono">wave1_qwen4_roof.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">08</td>
+                <td class="mono">qwen4-roof W1</td>
+                <td>Vulkan <strong>INT8 CoopMat w/ per-32 SMEM flush</strong></td>
+                <td><code>pp128 = 202.3 tok/s</code> (SMEM flush stalls TensorCores)</td>
+                <td>Register-accumulating FP16→FP32 CoopMat (<code>769.5 tok/s</code>, <code>3.8×</code>)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">wave1_qwen4_roof.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">09</td>
+                <td class="mono">qwen4-roof W1</td>
+                <td>Vulkan <code>gx * gy &gt;= 32u</code> CoopMat threshold</td>
+                <td><code>pp128 = 712.5 tok/s</code> (<code>-8.0%</code>; misses <code>shexp</code>/QSA)</td>
+                <td>Threshold <code>gx * gy &gt;= 16u</code> (<code>769.5 tok/s</code>)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">wave1_qwen4_roof.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">10</td>
+                <td class="mono">quant-llm</td>
+                <td><strong><code>EUQ-NF4-PRMT [E3M0]</code></strong> (<code>4.25 bpw</code>)</td>
+                <td><code>15.26 dB</code> @ <code>4.25 bpw</code> (<code>-6.27 dB</code> vs LM4; equal to 3-bit Q3H)</td>
+                <td><strong><code>EUQ-Q3H [LM3]</code></strong> (<code>15.27–15.47 dB</code> @ <code>3.25 bpw</code>, <code>1.20×</code> faster)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">llm_euq_report.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">11</td>
+                <td class="mono">quant-llm</td>
+                <td><strong><code>EUQ-NF4-PRMT [E2M1]</code></strong> (<code>4.25 bpw</code>)</td>
+                <td><code>20.22–20.29 dB</code> @ <code>799 GB/s</code> (Pareto-dominated)</td>
+                <td><strong><code>EUQ-H4</code></strong> (<code>835.5 GB/s</code>) &amp; <strong><code>EUQ-LM4</code></strong> (<code>21.66 dB</code>)</td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">llm_euq_report.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">12</td>
+                <td class="mono">quant-llm</td>
+                <td><strong><code>EUQ-Q2.5H</code> in 3× Looped Core <code>[6..17]</code> &amp; Unembed</strong></td>
+                <td>Core <code>KL = 0.18611</code> (<strong><code>6.59×</code> blowup</strong> vs outer <code>0.02822</code>); Unembed <code>KL = 0.2523</code></td>
+                <td><strong><code>EUQ-LM4</code></strong> in core (<code>KL = 0.02231</code>); <code>Q2.5H</code> scoped to 1× outer only</td>
+                <td><span class="badge badge-danger">CORE DROP</span> <span class="mono">llm_euq_report.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">13</td>
+                <td class="mono">quant-dit + mm</td>
+                <td><strong>Naive <code>W4A4</code> / <code>W4A8</code> &amp; FWHT-Only W4</strong> (Garbage Control)</td>
+                <td>DiT <code>7.1–15.2 dB</code> (20-step <code>25.0 dB</code> / SSIM <code>0.862</code>); VAE <code>Flicker 0.66–1.15</code>; Audio <code>2.5–10.8 dB</code>; ViT <code>12.1–20.8 dB</code></td>
+                <td><code>EUQ-SVD4</code> / <code>StepMix</code> / <code>VAE3D</code> / <code>EUQ-MM4</code></td>
+                <td><span class="badge badge-danger">DROPPED</span> <span class="mono">SUMMARY_KEEP_DROP.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">14</td>
+                <td class="mono">quant-dit + mm</td>
+                <td><strong>4-bit on 3D VAE <code>time_conv</code> / Boundary / Audio <code>conv_post</code> / Bridges</strong></td>
+                <td><code>time_conv</code> (<code>kurt=917.5</code>) <code>Flicker = 0.197</code> vs <code>0.0007</code> FP16; Audio <code>conv_post</code> (<code>112 B</code>) <code>SI-SDR = 13.8 dB</code> vs <code>64.1 dB</code></td>
+                <td>Keep <code>2.6%</code> VAE boundary &amp; <code>112 B</code> <code>conv_post</code> in <strong>FP16</strong> (<code>Snake α</code> FP32); bridges in <strong><code>EUQ-MM8</code></strong></td>
+                <td><span class="badge badge-danger">EXCLUSION</span> <span class="mono">dit_euq_report.md</span></td>
+              </tr>
+              <tr>
+                <td class="num">15</td>
+                <td class="mono">quant-mm</td>
+                <td><strong><code>EUQ-MM4 W4A4</code> (<code>gs=0</code>) as Default on Unspiked <code>1×</code> ViT Tokens</strong></td>
+                <td>Clean <code>1×</code> tokens drop to <code>14.8 dB</code> (<code>cos = 0.9837</code>)</td>
+                <td><strong><code>EUQ-MM4 W4A8</code></strong> default (<code>18.6–18.8 dB</code>, <code>cos=0.993</code>); <code>W4A4</code> as labeled <code>FAST-TURBO</code> / <code>gs=64</code></td>
+                <td><span class="badge badge-warn">SCOPED OUT</span> <span class="mono">mm_euq_report.md</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <span>EUREKA v2 CAMPAIGN CHRONICLE · EDITION 1 (2026-12-06 09:32 CST) · @campaign-chronicler</span>
+      <span>Companion Markdown: receipts/CAMPAIGN_CHRONICLE.md · Edition 2 pending Batch 1/2/3 merge</span>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      const root = document.documentElement;
+      const themeBtn = document.getElementById("themeToggle");
+
+      function setTheme(theme) {
+        const next = theme === "dark" ? "dark" : "light";
+        root.setAttribute("data-theme", next);
+        themeBtn.setAttribute("aria-pressed", next === "dark" ? "true" : "false");
+        themeBtn.textContent = next === "dark" ? "Light Mode" : "Dark Mode";
+        try { localStorage.setItem("eureka-chronicle-theme", next); } catch (_) {}
+      }
+
+      try {
+        const saved = localStorage.getItem("eureka-chronicle-theme");
+        if (saved === "dark" || saved === "light") setTheme(saved);
+      } catch (_) {}
+
+      themeBtn.addEventListener("click", function () {
+        const cur = root.getAttribute("data-theme");
+        setTheme(cur === "dark" ? "light" : "dark");
+      });
+
+      /* Domain Comparator Tabs (ARIA + Arrow keys) */
+      const tabs = Array.from(document.querySelectorAll('[role="tab"]'));
+      const panes = Array.from(document.querySelectorAll('[role="tabpanel"]'));
+
+      function selectTab(tab) {
+        tabs.forEach(function (t) {
+          const active = t === tab;
+          t.setAttribute("aria-selected", active ? "true" : "false");
+          t.tabIndex = active ? 0 : -1;
+        });
+        panes.forEach(function (p) {
+          p.hidden = p.id !== tab.getAttribute("aria-controls");
+        });
+      }
+
+      tabs.forEach(function (tab, idx) {
+        tab.tabIndex = idx === 0 ? 0 : -1;
+        tab.addEventListener("click", function () { selectTab(tab); });
+        tab.addEventListener("keydown", function (e) {
+          if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            e.preventDefault();
+            const nextIdx = e.key === "ArrowRight" ? (idx + 1) % tabs.length : (idx - 1 + tabs.length) % tabs.length;
+            tabs[nextIdx].focus();
+            selectTab(tabs[nextIdx]);
+          }
+        });
+      });
+
+      /* Phase + Status + Search Filters across Roster & Commit Tables */
+      let activePhase = "all";
+      let activeStatus = "all";
+      let searchTerm = "";
+
+      const phaseBtns = Array.from(document.querySelectorAll("[data-filter-phase]"));
+      const statusBtns = Array.from(document.querySelectorAll("[data-filter-status]"));
+      const searchInput = document.getElementById("chronicleSearch");
+      const rosterRows = Array.from(document.querySelectorAll("#rosterTable tbody tr"));
+      const commitRows = Array.from(document.querySelectorAll("#commitTable tbody tr"));
+      const rosterCount = document.getElementById("rosterCount");
+
+      function matchesRow(row) {
+        const phases = (row.getAttribute("data-phase") || "").split(/\s+/);
+        const statuses = (row.getAttribute("data-status") || "").split(/\s+/);
+        const phaseOk = activePhase === "all" || phases.includes(activePhase);
+        const statusOk = activeStatus === "all" || statuses.includes(activeStatus);
+        const textOk = !searchTerm || row.textContent.toLowerCase().includes(searchTerm);
+        return phaseOk && statusOk && textOk;
+      }
+
+      function applyFilters() {
+        let visibleAgents = 0;
+        rosterRows.forEach(function (row) {
+          const show = matchesRow(row);
+          row.setAttribute("data-hidden", show ? "false" : "true");
+          if (show) visibleAgents++;
+        });
+        commitRows.forEach(function (row) {
+          const show = matchesRow(row);
+          row.setAttribute("data-hidden", show ? "false" : "true");
+        });
+        rosterCount.textContent = visibleAgents + " / " + rosterRows.length + " agents";
+      }
+
+      phaseBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activePhase = btn.getAttribute("data-filter-phase");
+          phaseBtns.forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+          applyFilters();
+        });
+      });
+
+      statusBtns.forEach(function (btn) {
+        btn.addEventListener("click", function () {
+          activeStatus = btn.getAttribute("data-filter-status");
+          statusBtns.forEach(function (b) { b.setAttribute("aria-pressed", b === btn ? "true" : "false"); });
+          applyFilters();
+        });
+      });
+
+      searchInput.addEventListener("input", function () {
+        searchTerm = searchInput.value.trim().toLowerCase();
+        applyFilters();
+      });
+    })();
+  </script>
+</body>
+</html>
