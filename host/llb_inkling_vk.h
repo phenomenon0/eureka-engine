@@ -571,7 +571,7 @@ static inline int ink_vk_init(InkVkCtx* vk, char* err, size_t err_cap) {
   dci.enabledExtensionCount = dev_ext_cnt;
   dci.ppEnabledExtensionNames = dev_ext_cnt ? dev_exts : NULL;
   if (vkCreateDevice(vk->phys, &dci, NULL, &vk->dev) != VK_SUCCESS) {
-    snprintf(err, err_cap, "vkCreateDevice failed on %.128s", vk->dev_name);
+    snprintf(err, err_cap, "vkCreateDevice failed on %.96s", vk->dev_name);
     ink_vk_destroy(vk);
     return -1;
   }
@@ -2096,7 +2096,7 @@ vk_done:
 
 static inline int ink_vk_hal_available(void) {
   InkVkCtx vk;
-  char err[128] = {0};
+  char err[256] = {0};
   if (ink_vk_init(&vk, err, sizeof err) != 0) return 0;
   ink_vk_destroy(&vk);
   return 1;

@@ -1747,6 +1747,7 @@ void main() {
     if (ti == 0u) coopMatStore(a0, smOut, ob, 16u, gl_CooperativeMatrixLayoutRowMajor);
     else          coopMatStore(a1, smOut, ob, 16u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
+    subgroupBarrier();
     for (uint e = lane; e < 256u; e += 32u) {
       uint r = e >> 4u, c = e & 15u;
       uint gm = by + wm * 16u + r;
@@ -1756,6 +1757,7 @@ void main() {
       }
     }
     subgroupMemoryBarrierShared();
+    subgroupBarrier();
   }
 }
 
@@ -1914,12 +1916,14 @@ void main() {
     if (ti == 0u) coopMatStore(acc0, smOut, ob, 16u, gl_CooperativeMatrixLayoutRowMajor);
     else          coopMatStore(acc1, smOut, ob, 16u, gl_CooperativeMatrixLayoutRowMajor);
     subgroupMemoryBarrierShared();
+    subgroupBarrier();
     for (uint e = lane; e < 256u; e += 32u) {
       uint gm = by + wm * 16u + (e >> 4u);
       uint gn = bx + wn * 32u + rn + (e & 15u);
       if (gm < M && gn < N) F32WBuf(pc.p2).d[gm * N + gn] = smOut[ob + e];
     }
     subgroupMemoryBarrierShared();
+    subgroupBarrier();
   }
 }
 #endif
