@@ -295,10 +295,20 @@ fn handle_connection(
         | ("POST", "/v1/creative/unload") => {
             handle_creative(&mut stream, &req, &state);
         }
-        ("GET", p) if p.starts_with("/v1/jobs/") || p.starts_with("/artifacts/") || p.starts_with("/v1/flows/") => {
+        ("GET", p)
+            if p.starts_with("/v1/jobs/")
+                || p.starts_with("/artifacts/")
+                || p.starts_with("/v1/flows/")
+                || p.starts_with("/v1/vision/") =>
+        {
             handle_creative(&mut stream, &req, &state);
         }
-        ("POST", p) if p.starts_with("/v1/jobs/") || p.starts_with("/v1/creative/") || p.starts_with("/v1/flows/") => {
+        ("POST", p)
+            if p.starts_with("/v1/jobs/")
+                || p.starts_with("/v1/creative/")
+                || p.starts_with("/v1/flows/")
+                || p.starts_with("/v1/vision/") =>
+        {
             handle_creative(&mut stream, &req, &state);
         }
 
@@ -1168,6 +1178,132 @@ fn serve_mock_creative(stream: &mut TcpStream, req: &HttpRequest) {
                 ]),
             );
         }
+        "/v1/vision/health" | "/v1/vision/models" => {
+            http::write_json(
+                stream,
+                200,
+                &JsonValue::from_pairs([
+                    ("ok", JsonValue::from(true)),
+                    ("engine", JsonValue::from("eureka-native-perception-v2")),
+                    ("backend", JsonValue::from("mock")),
+                    (
+                        "architectures",
+                        JsonValue::Array(vec![
+                            JsonValue::from("SAM3"),
+                            JsonValue::from("SAM2.1"),
+                            JsonValue::from("RT-DETR"),
+                            JsonValue::from("RF-DETR"),
+                            JsonValue::from("D-FINE"),
+                            JsonValue::from("Grounding-DINO"),
+                            JsonValue::from("OWL-v2"),
+                            JsonValue::from("YOLOv11"),
+                            JsonValue::from("YOLOv12"),
+                            JsonValue::from("Depth-Anything-V2"),
+                            JsonValue::from("Depth-Anything-V3"),
+                        ]),
+                    ),
+                    ("mock", JsonValue::from(true)),
+                ]),
+            );
+        }
+        "/v1/vision/segment" => {
+            let absent = prompt.to_ascii_lowercase().contains("unicorn");
+            let pres = if absent { 0.006 } else { 0.9965 };
+            let dets = if absent {
+                Vec::new()
+            } else {
+                vec![JsonValue::from_pairs([
+                    (
+                        "box",
+                        JsonValue::Array(vec![
+                            JsonValue::Number(19.0),
+                            JsonValue::Number(19.5),
+                            JsonValue::Number(42.5),
+                            JsonValue::Number(42.5),
+                        ]),
+                    ),
+                    ("score", JsonValue::Number(0.85)),
+                    ("iou", JsonValue::Number(0.79)),
+                ])]
+            };
+            http::write_json(
+                stream,
+                200,
+                &JsonValue::from_pairs([
+                    ("ok", JsonValue::from(true)),
+                    ("arch", JsonValue::from("SAM3")),
+                    ("presence_prob", JsonValue::Number(pres)),
+                    ("presence_passed", JsonValue::from(!absent)),
+                    ("n_dets", JsonValue::from(dets.len() as u64)),
+                    ("mask_url", JsonValue::from(if absent { "" } else { "/artifacts/mock_mask.png" })),
+                    ("detections", JsonValue::Array(dets)),
+                    ("mock", JsonValue::from(true)),
+                ]),
+            );
+        }
+        "/v1/vision/track" => {
+            let action = parsed.get_str("action").unwrap_or("start");
+            let sid = parsed.get("session_id").and_then(|v| v.as_u64()).unwrap_or(1);
+            http::write_json(
+                stream,
+                200,
+                &JsonValue::from_pairs([
+                    ("ok", JsonValue::from(true)),
+                    ("action", JsonValue::from(action)),
+                    ("session_id", JsonValue::from(sid)),
+                    ("track_id", JsonValue::from(1u64)),
+                    ("frame_idx", JsonValue::from(if action == "start" { 0u64 } else { 1u64 })),
+                    ("mem_slots", JsonValue::from(if action == "start" { 1u64 } else { 2u64 })),
+                    ("mock", JsonValue::from(true)),
+                ]),
+            );
+        }
+        "/v1/vision/detect" => {
+            let det_model = parsed.get_str("model").unwrap_or("rtdetr");
+            http::write_json(
+                stream,
+                200,
+                &JsonValue::from_pairs([
+                    ("ok", JsonValue::from(true)),
+                    ("arch", JsonValue::from(det_model)),
+                    ("n_dets", JsonValue::from(1u64)),
+                    (
+                        "detections",
+                        JsonValue::Array(vec![JsonValue::from_pairs([
+                            (
+                                "box",
+                                JsonValue::Array(vec![
+                                    JsonValue::Number(12.0),
+                                    JsonValue::Number(12.0),
+                                    JsonValue::Number(40.0),
+                                    JsonValue::Number(40.0),
+                                ]),
+                            ),
+                            ("score", JsonValue::Number(0.84)),
+                            ("class_id", JsonValue::from(0u64)),
+                        ])]),
+                    ),
+                    ("mock", JsonValue::from(true)),
+                ]),
+            );
+        }
+        "/v1/vision/depth" => {
+            http::write_json(
+                stream,
+                200,
+                &JsonValue::from_pairs([
+                    ("ok", JsonValue::from(true)),
+                    ("arch", JsonValue::from("Depth-Anything-V3")),
+                    ("width", JsonValue::from(64u64)),
+                    ("height", JsonValue::from(64u64)),
+                    ("min_depth", JsonValue::Number(1.45)),
+                    ("max_depth", JsonValue::Number(1.62)),
+                    ("has_confidence", JsonValue::from(true)),
+                    ("depth_url", JsonValue::from("/artifacts/mock_depth.png")),
+                    ("mock", JsonValue::from(true)),
+                ]),
+            );
+        }
         _ => {
             let p = Path::new(&req.path).file_name().and_then(|s| s.to_str()).unwrap_or("ok");
             http::write_json(
@@ -1189,4 +1325,67 @@ fn unix_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod vision_route_tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn call_mock(method: &str, path: &str, body: &str) -> (u16, JsonValue) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = EurekaConfig::default();
+        cfg.creative_enabled = true;
+        let hw = crate::hardware::probe_hardware();
+        let state = Arc::new(Mutex::new(EngineSupervisor::new(cfg, hw, true)));
+        let st_bg = Arc::clone(&state);
+        let handle = std::thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                handle_connection(stream, st_bg, true, "");
+            }
+        });
+        let resp = http::loopback_request(
+            port,
+            method,
+            path,
+            if body.is_empty() { None } else { Some(body.as_bytes()) },
+            None,
+            10,
+        )
+        .unwrap();
+        let _ = handle.join();
+        let val = json::parse(&String::from_utf8_lossy(&resp.body)).unwrap();
+        (resp.status, val)
+    }
+
+    #[test]
+    fn mock_server_routes_all_vision_endpoints() {
+        let (st_h, j_h) = call_mock("GET", "/v1/vision/health", "");
+        assert_eq!(st_h, 200);
+        assert_eq!(j_h.get_bool("ok"), Some(true));
+
+        let (st_ok, j_ok) = call_mock("POST", "/v1/vision/segment", r#"{"model":"sam3","prompt":"red ball"}"#);
+        assert_eq!(st_ok, 200);
+        assert_eq!(j_ok.get_bool("presence_passed"), Some(true));
+        assert_eq!(j_ok.get("n_dets").and_then(|v| v.as_u64()), Some(1));
+
+        let (st_no, j_no) = call_mock("POST", "/v1/vision/segment", r#"{"model":"sam3","prompt":"unicorn"}"#);
+        assert_eq!(st_no, 200);
+        assert_eq!(j_no.get_bool("presence_passed"), Some(false));
+        assert_eq!(j_no.get("n_dets").and_then(|v| v.as_u64()), Some(0));
+
+        let (st_tr, j_tr) = call_mock("POST", "/v1/vision/track", r#"{"action":"step","session_id":3}"#);
+        assert_eq!(st_tr, 200);
+        assert_eq!(j_tr.get("session_id").and_then(|v| v.as_u64()), Some(3));
+        assert_eq!(j_tr.get("mem_slots").and_then(|v| v.as_u64()), Some(2));
+
+        let (st_dt, j_dt) = call_mock("POST", "/v1/vision/detect", r#"{"model":"yolo11"}"#);
+        assert_eq!(st_dt, 200);
+        assert_eq!(j_dt.get_str("arch"), Some("yolo11"));
+
+        let (st_dp, j_dp) = call_mock("POST", "/v1/vision/depth", r#"{"model":"depthv3"}"#);
+        assert_eq!(st_dp, 200);
+        assert_eq!(j_dp.get_bool("has_confidence"), Some(true));
+    }
 }

@@ -25,6 +25,11 @@ typedef enum {
 } ec_p_dev_t;
 
 typedef enum {
+  EC_P_TIER_EXACT = 0, // FP32 exact reference accumulation (<= 1e-5 CPU/GPU parity)
+  EC_P_TIER_FAST  = 1, // TensorCore HMMA FP16/BF16 + INT8 IMMA/DP4A turbo tier
+} ec_p_tier_t;
+
+typedef enum {
   EC_P_ACT_NONE = 0,
   EC_P_ACT_GELU = 1,
   EC_P_ACT_SILU = 2,
@@ -46,19 +51,48 @@ typedef enum {
   EC_P_ARCH_DEPTH_ANYTHING_V3 = 11, // Depth Anything V3 (ViT + DPT + confidence)
 } ec_p_arch_t;
 
+#define EC_P_POOL_MAX 64
+
 typedef struct {
-  ec_p_dev_t dev;
-  void      *cuda_stream; // opaque cudaStream_t (NULL for CPU or default stream)
-  int        cuda_ready;
-  double     last_kernel_ms;
+  float *ptr;
+  size_t cap;
+} ec_p_pool_slot_t;
+
+typedef struct ec_p_ctx_s {
+  ec_p_dev_t       dev;
+  ec_p_tier_t      tier;
+  void            *cuda_stream; // opaque cudaStream_t (NULL for CPU or default stream)
+  int              cuda_ready;
+  int              sm_major;    // CUDA SM major version (e.g. 7=Turing, 8=Ampere/Ada, 9=Hopper, 12=Blackwell)
+  float           *arena_ptr;   // pre-allocated zero-malloc device scratch arena (CUDA Graph safe!)
+  size_t           arena_cap;   // arena capacity in floats
+  size_t           arena_top;   // bump-allocator watermark in floats
+  int              graph_capturing;
+  ec_p_pool_slot_t pool[EC_P_POOL_MAX];
+  int              pool_n;
+  double           last_kernel_ms;
 } ec_p_ctx_t;
 
 // Initialize / destroy runtime context. Returns 0 on ok, <0 if requested device unavailable.
 int         ec_p_ctx_init(ec_p_ctx_t *ctx, ec_p_dev_t dev);
 void        ec_p_ctx_free(ec_p_ctx_t *ctx);
+void        ec_p_ctx_set_tier(ec_p_ctx_t *ctx, ec_p_tier_t tier);
+int         ec_p_arena_reserve(ec_p_ctx_t *ctx, size_t min_floats);
 int         ec_p_cuda_available(void);
 void        ec_p_ctx_sync(ec_p_ctx_t *ctx);
 const char *ec_p_arch_name(ec_p_arch_t arch);
+
+// CUDA Graph capture / replay handle (zero-overhead single-launch replay on CUDA; no-op on CPU)
+typedef struct {
+  void *graph; // opaque cudaGraph_t
+  void *exec;  // opaque cudaGraphExec_t
+  int   valid;
+} ec_p_graph_t;
+
+int  ec_p_graph_begin(ec_p_ctx_t *ctx);
+int  ec_p_graph_end(ec_p_ctx_t *ctx, ec_p_graph_t *out_graph);
+int  ec_p_graph_replay(ec_p_ctx_t *ctx, const ec_p_graph_t *g);
+void ec_p_graph_free(ec_p_graph_t *g);
 
 // Probe a .safetensors archive and auto-detect the perception architecture family.
 ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st);
@@ -68,9 +102,11 @@ ec_p_arch_t ec_p_probe_safetensors(const ec_safetensors_t *st);
 // ---------------------------------------------------------------------------
 
 typedef struct {
-  float     *data;   // host ptr on CPU, device ptr on CUDA
-  size_t     count;  // element count (floats)
-  ec_p_dev_t dev;
+  float             *data;   // host ptr on CPU, device ptr on CUDA
+  size_t             count;  // element count (floats)
+  ec_p_dev_t         dev;
+  size_t             cap;    // allocated capacity in floats (for zero-malloc pool reuse)
+  struct ec_p_ctx_s *owner;  // owning context for CUDA pool return
 } ec_p_buf_t;
 
 // Weight view directly referencing mmap'd safetensors (zero host copy) + optional GPU mirror.
@@ -184,6 +220,12 @@ int ec_p_window_unpartition(
 int ec_p_rope_2d(
     ec_p_ctx_t *ctx, float *Q, float *K,
     int batch, int H_grid, int W_grid, int n_heads, int head_dim, float theta_base);
+
+// Fused QKV split [B*N, 3*D] -> Q, K, V [B*N, D] + optional 2D Axial RoPE on Q & K in 1 pass
+int ec_p_split_qkv_rope_2d(
+    ec_p_ctx_t *ctx, const float *QKV, float *Q, float *K, float *V,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim,
+    int apply_rope, float theta_base);
 
 // FlashAttention-2 Tiled Multi-Head Attention (supports batched windowed, global, and cross-attention)
 // Q: [batch, n_q, n_heads * head_dim], K/V: [batch, n_kv, n_heads * head_dim] -> O: [batch, n_q, n_heads * head_dim]
@@ -444,7 +486,16 @@ int  ec_p_cuda_memcpy_d2d(void *dst, const void *src, size_t nbytes, void *strea
 
 int ec_p_cuda_linear(
     const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias, const float *res,
-    float *Y, int M, int N, int K, ec_p_act_t act, void *stream);
+    float *Y, int M, int N, int K, ec_p_act_t act, ec_p_tier_t tier, int sm_major,
+    void *scratch_dev, size_t scratch_bytes, void *stream);
+int ec_p_cuda_split_qkv_rope_2d(
+    const float *QKV, float *Q, float *K, float *V,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim,
+    int apply_rope, float theta_base, void *stream);
+int  ec_p_cuda_graph_begin(ec_p_ctx_t *ctx);
+int  ec_p_cuda_graph_end(ec_p_ctx_t *ctx, ec_p_graph_t *out_graph);
+int  ec_p_cuda_graph_replay(ec_p_ctx_t *ctx, const ec_p_graph_t *g);
+void ec_p_cuda_graph_free(ec_p_graph_t *g);
 int ec_p_cuda_conv2d(
     const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
     float *Y, int C_in, int H_in, int W_in,

@@ -66,7 +66,7 @@ struct ec_detect_model {
   ec_p_weight_t dpt_c1_w, dpt_c1_b, dpt_c2_w, dpt_c2_b; // V3 confidence head
 };
 
-static void set_err(char *err, size_t cap, const char *msg) {
+static void det_set_err(char *err, size_t cap, const char *msg) {
   if (err && cap > 0) snprintf(err, cap, "%s", msg);
 }
 
@@ -237,13 +237,13 @@ int ec_detect_load(
   if (!ctx || !safetensors_path || !out_model) return -1;
   *out_model = NULL;
   ec_detect_model_t *m = (ec_detect_model_t *)calloc(1, sizeof *m);
-  if (!m) { set_err(err, err_cap, "detect: OOM"); return -1; }
+  if (!m) { det_set_err(err, err_cap, "detect: OOM"); return -1; }
   m->ctx = ctx;
 
   if (ec_st_open(&m->st, safetensors_path, err, err_cap) != 0) { free(m); return -1; }
   ec_p_arch_t a = ec_p_probe_safetensors(&m->st);
   if (a == EC_P_ARCH_UNKNOWN || a == EC_P_ARCH_SAM3 || a == EC_P_ARCH_SAM2) {
-    set_err(err, err_cap, "detect: unsupported or non-detector safetensors archive");
+    det_set_err(err, err_cap, "detect: unsupported or non-detector safetensors archive");
     ec_detect_free(m);
     return -1;
   }

@@ -233,14 +233,49 @@ int ec_p_cuda_available(void) {
 #endif
 }
 
+int ec_p_arena_reserve(ec_p_ctx_t *ctx, size_t min_floats) {
+  if (!ctx || min_floats == 0) return 0;
+  if (ctx->arena_cap >= min_floats) return 0;
+  if (ctx->arena_top > 0 || ctx->graph_capturing) return -1; // never relocate live pointers
+  size_t aligned = (min_floats + 63u) & ~(size_t)63u;
+  if (aligned > SIZE_MAX / sizeof(float)) return -1;
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    void *p = NULL;
+    if (ec_p_cuda_malloc(&p, aligned * sizeof(float)) != 0) return -1;
+    if (ctx->arena_ptr) ec_p_cuda_free(ctx->arena_ptr);
+    ctx->arena_ptr = (float *)p;
+    ctx->arena_cap = aligned;
+    ctx->arena_top = 0;
+    return 0;
+#else
+    return -1;
+#endif
+  }
+  float *p = (float *)malloc(aligned * sizeof(float));
+  if (!p) return -1;
+  free(ctx->arena_ptr);
+  ctx->arena_ptr = p;
+  ctx->arena_cap = aligned;
+  ctx->arena_top = 0;
+  return 0;
+}
+
+void ec_p_ctx_set_tier(ec_p_ctx_t *ctx, ec_p_tier_t tier) {
+  if (ctx) ctx->tier = tier;
+}
+
 int ec_p_ctx_init(ec_p_ctx_t *ctx, ec_p_dev_t dev) {
   if (!ctx) return -1;
   memset(ctx, 0, sizeof *ctx);
   ctx->dev = dev;
+  ctx->tier = EC_P_TIER_EXACT;
   if (dev == EC_P_DEV_CUDA) {
 #ifdef EC_PERCEPTION_CUDA
     if (ec_p_cuda_init_ctx(ctx) != 0) return -1;
     ctx->cuda_ready = 1;
+    // Pre-reserve 24 MiB (6M floats) zero-malloc scratch arena for ViT-Base/Large & CUDA Graphs
+    (void)ec_p_arena_reserve(ctx, 6u * 1024u * 1024u);
     return 0;
 #else
     return -1;
@@ -252,11 +287,97 @@ int ec_p_ctx_init(ec_p_ctx_t *ctx, ec_p_dev_t dev) {
 void ec_p_ctx_free(ec_p_ctx_t *ctx) {
   if (!ctx) return;
 #ifdef EC_PERCEPTION_CUDA
-  if (ctx->dev == EC_P_DEV_CUDA && ctx->cuda_ready) {
+  if (ctx->dev == EC_P_DEV_CUDA) {
+    ctx->cuda_ready = 0;
+    for (int i = 0; i < ctx->pool_n; i++) {
+      if (ctx->pool[i].ptr) ec_p_cuda_free(ctx->pool[i].ptr);
+    }
+    ctx->pool_n = 0;
+  }
+#endif
+  if (ctx->arena_ptr) {
+    if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+      ec_p_cuda_free(ctx->arena_ptr);
+#endif
+    } else {
+      free(ctx->arena_ptr);
+    }
+    ctx->arena_ptr = NULL;
+  }
+#ifdef EC_PERCEPTION_CUDA
+  if (ctx->dev == EC_P_DEV_CUDA && ctx->cuda_stream) {
     ec_p_cuda_free_ctx(ctx);
   }
 #endif
   memset(ctx, 0, sizeof *ctx);
+}
+
+int ec_p_graph_begin(ec_p_ctx_t *ctx) {
+  if (!ctx || ctx->dev != EC_P_DEV_CUDA) return -1;
+#ifdef EC_PERCEPTION_CUDA
+  int rc = ec_p_cuda_graph_begin(ctx);
+  if (rc == 0) ctx->graph_capturing = 1;
+  return rc;
+#else
+  return -1;
+#endif
+}
+
+int ec_p_graph_end(ec_p_ctx_t *ctx, ec_p_graph_t *out_graph) {
+  if (out_graph) memset(out_graph, 0, sizeof *out_graph);
+  if (!ctx || !out_graph || ctx->dev != EC_P_DEV_CUDA) return -1;
+#ifdef EC_PERCEPTION_CUDA
+  ctx->graph_capturing = 0;
+  return ec_p_cuda_graph_end(ctx, out_graph);
+#else
+  return -1;
+#endif
+}
+
+int ec_p_graph_replay(ec_p_ctx_t *ctx, const ec_p_graph_t *g) {
+  if (!ctx || !g || !g->valid || ctx->dev != EC_P_DEV_CUDA) return -1;
+#ifdef EC_PERCEPTION_CUDA
+  return ec_p_cuda_graph_replay(ctx, g);
+#else
+  return -1;
+#endif
+}
+
+void ec_p_graph_free(ec_p_graph_t *g) {
+  if (!g) return;
+#ifdef EC_PERCEPTION_CUDA
+  ec_p_cuda_graph_free(g);
+#endif
+  memset(g, 0, sizeof *g);
+}
+
+// Fast LIFO arena scratch handle (0 cudaMalloc/cudaFree when arena has room; safe fallback otherwise)
+typedef struct {
+  float     *data;
+  ec_p_buf_t owned;
+  int        from_arena;
+} ec_p_tmp_t;
+
+static int tmp_alloc(ec_p_ctx_t *ctx, ec_p_tmp_t *t, size_t count) {
+  memset(t, 0, sizeof *t);
+  if (count == 0) return 0;
+  size_t aligned = (count + 63u) & ~(size_t)63u;
+  if (ctx->arena_ptr && aligned <= ctx->arena_cap - ctx->arena_top) {
+    t->data = ctx->arena_ptr + ctx->arena_top;
+    ctx->arena_top += aligned;
+    t->from_arena = 1;
+    return 0;
+  }
+  if (ctx->graph_capturing) return -1; // cannot cudaMalloc during graph capture
+  if (ec_p_buf_alloc(ctx, &t->owned, count) != 0) return -1;
+  t->data = t->owned.data;
+  return 0;
+}
+
+static void tmp_free(ec_p_tmp_t *t) {
+  if (t && !t->from_arena && t->owned.data) ec_p_buf_free(&t->owned);
+  if (t) memset(t, 0, sizeof *t);
 }
 
 void ec_p_ctx_sync(ec_p_ctx_t *ctx) {
@@ -364,15 +485,39 @@ int ec_p_buf_alloc(ec_p_ctx_t *ctx, ec_p_buf_t *b, size_t count) {
   b->count = count;
   if (ctx->dev == EC_P_DEV_CUDA) {
 #ifdef EC_PERCEPTION_CUDA
+    // Best-fit reuse from per-context CUDA buffer pool (0 cudaMalloc / CUDA-Graph safe!)
+    int best = -1;
+    size_t best_cap = SIZE_MAX;
+    size_t max_ok = ctx->graph_capturing ? SIZE_MAX : (count <= SIZE_MAX / 4u - 4096u ? count * 4u + 4096u : SIZE_MAX);
+    for (int i = 0; i < ctx->pool_n; i++) {
+      size_t c = ctx->pool[i].cap;
+      if (c >= count && c <= max_ok && c < best_cap) {
+        best = i;
+        best_cap = c;
+      }
+    }
+    if (best >= 0) {
+      b->data  = ctx->pool[best].ptr;
+      b->cap   = ctx->pool[best].cap;
+      b->owner = ctx;
+      ctx->pool[best] = ctx->pool[--ctx->pool_n];
+      return 0;
+    }
+    if (ctx->graph_capturing) return -1;
+    size_t alloc_cap = (count + 255u) & ~(size_t)255u;
+    if (alloc_cap < count || alloc_cap > SIZE_MAX / sizeof(float)) alloc_cap = count;
     void *p = NULL;
-    if (ec_p_cuda_malloc(&p, count * sizeof(float)) != 0) return -1;
-    b->data = (float *)p;
+    if (ec_p_cuda_malloc(&p, alloc_cap * sizeof(float)) != 0) return -1;
+    b->data  = (float *)p;
+    b->cap   = alloc_cap;
+    b->owner = ctx;
     return 0;
 #else
     return -1;
 #endif
   }
   b->data = (float *)calloc(count, sizeof(float));
+  b->cap  = count;
   return b->data ? 0 : -1;
 }
 
@@ -383,7 +528,13 @@ void ec_p_buf_free(ec_p_buf_t *b) {
   }
   if (b->dev == EC_P_DEV_CUDA) {
 #ifdef EC_PERCEPTION_CUDA
-    ec_p_cuda_free(b->data);
+    if (b->owner && b->owner->cuda_ready && b->owner->pool_n < EC_P_POOL_MAX) {
+      b->owner->pool[b->owner->pool_n].ptr = b->data;
+      b->owner->pool[b->owner->pool_n].cap = b->cap ? b->cap : b->count;
+      b->owner->pool_n++;
+    } else if (!b->owner || !b->owner->graph_capturing) {
+      ec_p_cuda_free(b->data);
+    }
 #endif
   } else {
     free(b->data);
@@ -564,7 +715,14 @@ int ec_p_linear(
   if (!ctx || !X || !W || !Y || M <= 0 || N <= 0 || K <= 0) return -1;
   if (ctx->dev == EC_P_DEV_CUDA) {
 #ifdef EC_PERCEPTION_CUDA
-    return ec_p_cuda_linear(X, W, bias, res, Y, M, N, K, act, ctx->cuda_stream);
+    void *sc_ptr = NULL;
+    size_t sc_bytes = 0;
+    if (ctx->arena_ptr && ctx->arena_cap > ctx->arena_top) {
+      sc_ptr = (void *)(ctx->arena_ptr + ctx->arena_top);
+      sc_bytes = (ctx->arena_cap - ctx->arena_top) * sizeof(float);
+    }
+    return ec_p_cuda_linear(X, W, bias, res, Y, M, N, K, act, ctx->tier, ctx->sm_major,
+                            sc_ptr, sc_bytes, ctx->cuda_stream);
 #else
     return -1;
 #endif
@@ -1089,6 +1247,36 @@ int ec_p_rope_2d(
   return 0;
 }
 
+int ec_p_split_qkv_rope_2d(
+    ec_p_ctx_t *ctx, const float *QKV, float *Q, float *K, float *V,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim,
+    int apply_rope, float theta_base) {
+  if (!ctx || !QKV || !Q || !K || !V || batch <= 0 || H_grid <= 0 || W_grid <= 0 ||
+      n_heads <= 0 || head_dim <= 0) return -1;
+  if (apply_rope && (head_dim < 4 || (head_dim % 4) != 0)) return -1;
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_split_qkv_rope_2d(QKV, Q, K, V, batch, H_grid, W_grid, n_heads, head_dim,
+                                       apply_rope, theta_base, ctx->cuda_stream);
+#else
+    return -1;
+#endif
+  }
+  int N = H_grid * W_grid;
+  int D = n_heads * head_dim;
+  size_t tot_tok = (size_t)batch * (size_t)N;
+  for (size_t t = 0; t < tot_tok; t++) {
+    const float *r = QKV + t * (size_t)(3 * D);
+    memcpy(Q + t * (size_t)D, r + 0 * D, (size_t)D * sizeof(float));
+    memcpy(K + t * (size_t)D, r + 1 * D, (size_t)D * sizeof(float));
+    memcpy(V + t * (size_t)D, r + 2 * D, (size_t)D * sizeof(float));
+  }
+  if (apply_rope) {
+    return ec_p_rope_2d(ctx, Q, K, batch, H_grid, W_grid, n_heads, head_dim, theta_base);
+  }
+  return 0;
+}
+
 int ec_p_mha(
     ec_p_ctx_t *ctx,
     const float *Q, const float *K, const float *V, float *O,
@@ -1140,37 +1328,6 @@ int ec_p_mha(
 // 4. Shared Composite Blocks: ViT, SimpleFPN, BiFPN, CSP-PAN, Deformable DETR
 // ---------------------------------------------------------------------------
 
-// Helper: slice rows [row_off .. row_off + n_rows) of a 2D weight [N_total, K] (no allocation!)
-static ec_p_weight_t weight_row_slice(const ec_p_weight_t *w, int row_off, int n_rows, int K) {
-  ec_p_weight_t s = *w;
-  size_t esz = ec_dtype_size(w->dtype);
-  size_t byte_off = (size_t)row_off * (size_t)K * esz;
-  if (w->host_ptr) s.host_ptr = (const uint8_t *)w->host_ptr + byte_off;
-  if (w->dev_ptr)  s.dev_ptr  = (uint8_t *)w->dev_ptr + byte_off;
-  if (w->host_scale && (size_t)(row_off + n_rows) <= w->n_scale) {
-    s.host_scale = w->host_scale + row_off;
-    s.n_scale = (size_t)n_rows;
-  }
-  if (w->dev_scale && (size_t)(row_off + n_rows) <= w->n_scale) {
-    s.dev_scale = w->dev_scale + row_off;
-  }
-  s.shape[0] = n_rows;
-  s.nbytes = (size_t)n_rows * (size_t)K * esz;
-  return s;
-}
-
-static ec_p_weight_t bias_slice(const ec_p_weight_t *b, int off, int n) {
-  ec_p_weight_t s = *b;
-  if (!b->host_ptr && !b->dev_ptr) return s;
-  size_t esz = ec_dtype_size(b->dtype);
-  size_t byte_off = (size_t)off * esz;
-  if (b->host_ptr) s.host_ptr = (const uint8_t *)b->host_ptr + byte_off;
-  if (b->dev_ptr)  s.dev_ptr  = (uint8_t *)b->dev_ptr + byte_off;
-  s.shape[0] = n;
-  s.nbytes = (size_t)n * esz;
-  return s;
-}
-
 int ec_p_vit_block_forward(
     ec_p_ctx_t *ctx, const ec_p_vit_block_t *blk,
     const float *X, float *Y, int H, int W) {
@@ -1194,47 +1351,43 @@ int ec_p_vit_block_forward(
     grid_w = win;
   }
   const size_t n_att_tok = (size_t)n_batch * (size_t)seq_len;
+  const size_t arena_mark = ctx->arena_top;
 
-  ec_p_buf_t b_norm = {0}, b_in = {0}, b_q = {0}, b_k = {0}, b_v = {0}, b_o = {0}, b_unp = {0}, b_res = {0}, b_mlp = {0};
+  ec_p_tmp_t b_norm = {0}, b_in = {0}, b_qkv = {0}, b_q = {0}, b_k = {0}, b_v = {0};
+  ec_p_tmp_t b_o = {0}, b_unp = {0}, b_res = {0}, b_mlp = {0};
   int rc = -1;
-  if (ec_p_buf_alloc(ctx, &b_norm, (size_t)N * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_q,    n_att_tok * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_k,    n_att_tok * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_v,    n_att_tok * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_o,    n_att_tok * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_res,  (size_t)N * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_mlp,  (size_t)N * (size_t)blk->mlp_dim) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_norm, (size_t)N * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_qkv,  n_att_tok * (size_t)(3 * D)) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_q,    n_att_tok * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_k,    n_att_tok * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_v,    n_att_tok * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_o,    n_att_tok * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_res,  (size_t)N * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_mlp,  (size_t)N * (size_t)blk->mlp_dim) != 0) goto cleanup;
 
   // 1. LN1
   if (ec_p_layernorm(ctx, X, &blk->ln1_w, &blk->ln1_b, b_norm.data, N, D, 1e-6f) != 0) goto cleanup;
 
   const float *att_in = b_norm.data;
   if (use_win) {
-    if (ec_p_buf_alloc(ctx, &b_in, n_att_tok * (size_t)D) != 0) goto cleanup;
-    if (ec_p_buf_alloc(ctx, &b_unp, (size_t)N * (size_t)D) != 0) goto cleanup;
+    if (tmp_alloc(ctx, &b_in,  n_att_tok * (size_t)D) != 0) goto cleanup;
+    if (tmp_alloc(ctx, &b_unp, (size_t)N * (size_t)D) != 0) goto cleanup;
     if (ec_p_window_partition(ctx, b_norm.data, b_in.data, H, W, D, win, &Hp, &Wp) != 0) goto cleanup;
     att_in = b_in.data;
   }
 
-  // 2. Q, K, V projections via zero-copy slices of fused qkv_w [3*D, D]
-  ec_p_weight_t wq = weight_row_slice(&blk->qkv_w, 0 * D, D, D);
-  ec_p_weight_t wk = weight_row_slice(&blk->qkv_w, 1 * D, D, D);
-  ec_p_weight_t wv = weight_row_slice(&blk->qkv_w, 2 * D, D, D);
-  ec_p_weight_t bq = bias_slice(&blk->qkv_b, 0 * D, D);
-  ec_p_weight_t bk = bias_slice(&blk->qkv_b, 1 * D, D);
-  ec_p_weight_t bv = bias_slice(&blk->qkv_b, 2 * D, D);
-  if (ec_p_linear(ctx, att_in, &wq, &bq, NULL, b_q.data, (int)n_att_tok, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_linear(ctx, att_in, &wk, &bk, NULL, b_k.data, (int)n_att_tok, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
-  if (ec_p_linear(ctx, att_in, &wv, &bv, NULL, b_v.data, (int)n_att_tok, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
-
-  // 3. 2D Axial RoPE (window-local or global)
-  if (blk->use_rope_2d && (head_dim % 4) == 0) {
+  // 2. Single Fused QKV GEMM [n_att_tok, 3*D] + Fused Split & 2D Axial RoPE!
+  if (ec_p_linear(ctx, att_in, &blk->qkv_w, &blk->qkv_b, NULL, b_qkv.data,
+                  (int)n_att_tok, 3 * D, D, EC_P_ACT_NONE) != 0) goto cleanup;
+  {
+    int do_rope = (blk->use_rope_2d && (head_dim % 4) == 0);
     float theta = (blk->rope_theta > 0.0f) ? blk->rope_theta : 10000.0f;
-    if (ec_p_rope_2d(ctx, b_q.data, b_k.data, n_batch, grid_h, grid_w, n_heads, head_dim, theta) != 0)
+    if (ec_p_split_qkv_rope_2d(ctx, b_qkv.data, b_q.data, b_k.data, b_v.data,
+                               n_batch, grid_h, grid_w, n_heads, head_dim, do_rope, theta) != 0)
       goto cleanup;
   }
 
-  // 4. FlashAttention-2 MHA
+  // 3. FlashAttention-2 MHA
   if (ec_p_mha(ctx, b_q.data, b_k.data, b_v.data, b_o.data,
                n_batch, seq_len, seq_len, n_heads, head_dim, 0.0f, 0) != 0) goto cleanup;
 
@@ -1244,25 +1397,20 @@ int ec_p_vit_block_forward(
     o_flat = b_unp.data;
   }
 
-  // 5. Out projection + residual 1 -> b_res
+  // 4. Out projection + residual 1 -> b_res
   if (ec_p_linear(ctx, o_flat, &blk->proj_w, &blk->proj_b, X, b_res.data, N, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
 
-  // 6. LN2 -> MLP fc1(GELU) -> fc2 + residual 2 -> Y
+  // 5. LN2 -> MLP fc1(GELU) -> fc2 + residual 2 -> Y
   if (ec_p_layernorm(ctx, b_res.data, &blk->ln2_w, &blk->ln2_b, b_norm.data, N, D, 1e-6f) != 0) goto cleanup;
   if (ec_p_linear(ctx, b_norm.data, &blk->fc1_w, &blk->fc1_b, NULL, b_mlp.data, N, blk->mlp_dim, D, EC_P_ACT_GELU) != 0) goto cleanup;
   if (ec_p_linear(ctx, b_mlp.data, &blk->fc2_w, &blk->fc2_b, b_res.data, Y, N, D, blk->mlp_dim, EC_P_ACT_NONE) != 0) goto cleanup;
   rc = 0;
 
 cleanup:
-  ec_p_buf_free(&b_norm);
-  ec_p_buf_free(&b_in);
-  ec_p_buf_free(&b_q);
-  ec_p_buf_free(&b_k);
-  ec_p_buf_free(&b_v);
-  ec_p_buf_free(&b_o);
-  ec_p_buf_free(&b_unp);
-  ec_p_buf_free(&b_res);
-  ec_p_buf_free(&b_mlp);
+  tmp_free(&b_norm); tmp_free(&b_in); tmp_free(&b_qkv);
+  tmp_free(&b_q); tmp_free(&b_k); tmp_free(&b_v);
+  tmp_free(&b_o); tmp_free(&b_unp); tmp_free(&b_res); tmp_free(&b_mlp);
+  ctx->arena_top = arena_mark;
   return rc;
 }
 
@@ -1288,11 +1436,12 @@ int ec_p_simple_fpn_forward(
   int Co = fpn->C_out;
   int G = (fpn->gn_groups > 0 && (Co % fpn->gn_groups) == 0) ? fpn->gn_groups : 1;
 
-  ec_p_buf_t t0 = {0}, t1 = {0}, t2 = {0};
+  const size_t arena_mark = ctx->arena_top;
+  ec_p_tmp_t t0 = {0}, t1 = {0}, t2 = {0};
   int rc = -1;
-  if (ec_p_buf_alloc(ctx, &t0, (size_t)Co * (size_t)H0 * (size_t)W0) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &t1, (size_t)Co * (size_t)H  * (size_t)W)  != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &t2, (size_t)Co * (size_t)H2 * (size_t)W2) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &t0, (size_t)Co * (size_t)H0 * (size_t)W0) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &t1, (size_t)Co * (size_t)H  * (size_t)W)  != 0) goto cleanup;
+  if (tmp_alloc(ctx, &t2, (size_t)Co * (size_t)H2 * (size_t)W2) != 0) goto cleanup;
 
   // s0: 2x upsample via ConvTranspose2d (k=2, stride=2) + GN + GELU
   if (ec_p_conv_transpose2d(ctx, in_feat->data, &fpn->up_w, &fpn->up_b, t0.data,
@@ -1317,9 +1466,10 @@ int ec_p_simple_fpn_forward(
   rc = 0;
 
 cleanup:
-  ec_p_buf_free(&t0);
-  ec_p_buf_free(&t1);
-  ec_p_buf_free(&t2);
+  tmp_free(&t0);
+  tmp_free(&t1);
+  tmp_free(&t2);
+  ctx->arena_top = arena_mark;
   return rc;
 }
 
@@ -1340,11 +1490,12 @@ static int depthwise_sep_conv_gn(
     const ec_p_weight_t *pw_w, const ec_p_weight_t *pw_b,
     const ec_p_weight_t *gn_w, const ec_p_weight_t *gn_b,
     int C, int H, int W, int gn_groups) {
-  ec_p_buf_t tmp1 = {0}, tmp2 = {0};
+  const size_t arena_mark = ctx->arena_top;
+  ec_p_tmp_t tmp1 = {0}, tmp2 = {0};
   int rc = -1;
   size_t n = (size_t)C * (size_t)H * (size_t)W;
-  if (ec_p_buf_alloc(ctx, &tmp1, n) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &tmp2, n) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &tmp1, n) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &tmp2, n) != 0) goto cleanup;
   if (ec_p_conv2d(ctx, X, dw_w, dw_b, tmp1.data, C, H, W, C, 3, 3, 1, 1, 1, 1, 1, 1, C, EC_P_ACT_NONE) != 0)
     goto cleanup;
   if (ec_p_conv2d(ctx, tmp1.data, pw_w, pw_b, tmp2.data, C, H, W, C, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_NONE) != 0)
@@ -1354,8 +1505,9 @@ static int depthwise_sep_conv_gn(
     goto cleanup;
   rc = 0;
 cleanup:
-  ec_p_buf_free(&tmp1);
-  ec_p_buf_free(&tmp2);
+  tmp_free(&tmp1);
+  tmp_free(&tmp2);
+  ctx->arena_top = arena_mark;
   return rc;
 }
 
@@ -1369,16 +1521,17 @@ int ec_p_bifpn_forward(
   size_t n1 = (size_t)C * (size_t)in_p[1].H * (size_t)in_p[1].W;
   size_t n2 = (size_t)C * (size_t)in_p[2].H * (size_t)in_p[2].W;
 
-  ec_p_buf_t up5 = {0}, td4 = {0}, up4 = {0}, mix0 = {0}, dn3 = {0}, mix1 = {0}, dn4 = {0}, mix2 = {0};
+  const size_t arena_mark = ctx->arena_top;
+  ec_p_tmp_t up5 = {0}, td4 = {0}, up4 = {0}, mix0 = {0}, dn3 = {0}, mix1 = {0}, dn4 = {0}, mix2 = {0};
   int rc = -1;
-  if (ec_p_buf_alloc(ctx, &up5,  n1) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &td4,  n1) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &up4,  n0) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &mix0, n0) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &dn3,  n1) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &mix1, n1) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &dn4,  n2) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &mix2, n2) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &up5,  n1) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &td4,  n1) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &up4,  n0) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &mix0, n0) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &dn3,  n1) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &mix1, n1) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &dn4,  n2) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &mix2, n2) != 0) goto cleanup;
 
   // Top-down P5 -> P4_td
   if (ec_p_bilinear_resize(ctx, in_p[2].data, up5.data, C, in_p[2].H, in_p[2].W, in_p[1].H, in_p[1].W, 0) != 0)
@@ -1439,8 +1592,9 @@ int ec_p_bifpn_forward(
   rc = 0;
 
 cleanup:
-  ec_p_buf_free(&up5); ec_p_buf_free(&td4); ec_p_buf_free(&up4); ec_p_buf_free(&mix0);
-  ec_p_buf_free(&dn3); ec_p_buf_free(&mix1); ec_p_buf_free(&dn4); ec_p_buf_free(&mix2);
+  tmp_free(&up5); tmp_free(&td4); tmp_free(&up4); tmp_free(&mix0);
+  tmp_free(&dn3); tmp_free(&mix1); tmp_free(&dn4); tmp_free(&mix2);
+  ctx->arena_top = arena_mark;
   return rc;
 }
 
@@ -1460,12 +1614,13 @@ int ec_p_c3k2_forward(
   if (!ctx || !blk || !X || !Y || H <= 0 || W <= 0) return -1;
   int Ch = blk->C_h;
   size_t hw = (size_t)H * (size_t)W;
-  ec_p_buf_t split = {0}, b1 = {0}, b2 = {0}, cat = {0};
+  const size_t arena_mark = ctx->arena_top;
+  ec_p_tmp_t split = {0}, b1 = {0}, b2 = {0}, cat = {0};
   int rc = -1;
-  if (ec_p_buf_alloc(ctx, &split, (size_t)(2 * Ch) * hw) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b1,    (size_t)Ch * hw)       != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b2,    (size_t)Ch * hw)       != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &cat,   (size_t)(3 * Ch) * hw) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &split, (size_t)(2 * Ch) * hw) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b1,    (size_t)Ch * hw)       != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b2,    (size_t)Ch * hw)       != 0) goto cleanup;
+  if (tmp_alloc(ctx, &cat,   (size_t)(3 * Ch) * hw) != 0) goto cleanup;
 
   if (ec_p_conv2d(ctx, X, &blk->cv1_w, &blk->cv1_b, split.data,
                   blk->C_in, H, W, 2 * Ch, 1, 1, 1, 1, 0, 0, 1, 1, 1, EC_P_ACT_SILU) != 0) goto cleanup;
@@ -1483,7 +1638,8 @@ int ec_p_c3k2_forward(
   rc = 0;
 
 cleanup:
-  ec_p_buf_free(&split); ec_p_buf_free(&b1); ec_p_buf_free(&b2); ec_p_buf_free(&cat);
+  tmp_free(&split); tmp_free(&b1); tmp_free(&b2); tmp_free(&cat);
+  ctx->arena_top = arena_mark;
   return rc;
 }
 
@@ -1510,13 +1666,14 @@ int ec_p_ms_deform_attn_forward(
   if (nH <= 0 || (D % nH) != 0 || nP <= 0) return -1;
   const int dH = D / nH;
 
-  ec_p_buf_t b_off = {0}, b_attn = {0}, b_sampled = {0};
-  ec_p_buf_t b_hwc[4] = {{0}}, b_val[4] = {{0}};
+  const size_t arena_mark = ctx->arena_top;
+  ec_p_tmp_t b_off = {0}, b_attn = {0}, b_sampled = {0};
+  ec_p_tmp_t b_hwc[4] = {{0}}, b_val[4] = {{0}};
   int rc = -1;
 
-  if (ec_p_buf_alloc(ctx, &b_off,     (size_t)N_q * (size_t)(nH * nL * nP * 2)) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_attn,    (size_t)N_q * (size_t)(nH * nL * nP))     != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_sampled, (size_t)N_q * (size_t)D)                  != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_off,     (size_t)N_q * (size_t)(nH * nL * nP * 2)) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_attn,    (size_t)N_q * (size_t)(nH * nL * nP))     != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_sampled, (size_t)N_q * (size_t)D)                  != 0) goto cleanup;
 
   // Project offsets and attention weights from queries
   if (ec_p_linear(ctx, queries, &da->offset_w, &da->offset_b, NULL, b_off.data,
@@ -1530,8 +1687,8 @@ int ec_p_ms_deform_attn_forward(
   for (int l = 0; l < nL; l++) {
     int Hl = levels[l].H, Wl = levels[l].W;
     size_t n_tok = (size_t)Hl * (size_t)Wl;
-    if (ec_p_buf_alloc(ctx, &b_hwc[l], n_tok * (size_t)D) != 0) goto cleanup;
-    if (ec_p_buf_alloc(ctx, &b_val[l], n_tok * (size_t)D) != 0) goto cleanup;
+    if (tmp_alloc(ctx, &b_hwc[l], n_tok * (size_t)D) != 0) goto cleanup;
+    if (tmp_alloc(ctx, &b_val[l], n_tok * (size_t)D) != 0) goto cleanup;
     if (ec_p_chw_to_hwc(ctx, levels[l].data, b_hwc[l].data, D, Hl, Wl) != 0) goto cleanup;
     if (ec_p_linear(ctx, b_hwc[l].data, &da->val_w, &da->val_b, NULL, b_val[l].data,
                     (int)n_tok, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
@@ -1605,8 +1762,9 @@ int ec_p_ms_deform_attn_forward(
   rc = 0;
 
 cleanup:
-  ec_p_buf_free(&b_off); ec_p_buf_free(&b_attn); ec_p_buf_free(&b_sampled);
-  for (int l = 0; l < 4; l++) { ec_p_buf_free(&b_hwc[l]); ec_p_buf_free(&b_val[l]); }
+  tmp_free(&b_off); tmp_free(&b_attn); tmp_free(&b_sampled);
+  for (int l = 0; l < 4; l++) { tmp_free(&b_hwc[l]); tmp_free(&b_val[l]); }
+  ctx->arena_top = arena_mark;
   return rc;
 }
 
@@ -1636,14 +1794,15 @@ int ec_p_detr_decoder_layer_forward(
   if (N_img > max_kv) max_kv = N_img;
   if (N_txt > max_kv) max_kv = N_txt;
 
-  ec_p_buf_t b_q = {0}, b_k = {0}, b_v = {0}, b_o = {0}, b_tmp = {0}, b_ffn = {0};
+  const size_t arena_mark = ctx->arena_top;
+  ec_p_tmp_t b_q = {0}, b_k = {0}, b_v = {0}, b_o = {0}, b_tmp = {0}, b_ffn = {0};
   int rc = -1;
-  if (ec_p_buf_alloc(ctx, &b_q,   (size_t)N_q    * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_k,   (size_t)max_kv * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_v,   (size_t)max_kv * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_o,   (size_t)N_q    * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_tmp, (size_t)N_q    * (size_t)D) != 0) goto cleanup;
-  if (ec_p_buf_alloc(ctx, &b_ffn, (size_t)N_q    * (size_t)layer->ffn_dim) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_q,   (size_t)N_q    * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_k,   (size_t)max_kv * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_v,   (size_t)max_kv * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_o,   (size_t)N_q    * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_tmp, (size_t)N_q    * (size_t)D) != 0) goto cleanup;
+  if (tmp_alloc(ctx, &b_ffn, (size_t)N_q    * (size_t)layer->ffn_dim) != 0) goto cleanup;
 
   // 1. Query Self-Attention + Residual + LN1
   if (ec_p_linear(ctx, queries, &layer->sa_q_w, &layer->sa_q_b, NULL, b_q.data, N_q, D, D, EC_P_ACT_NONE) != 0) goto cleanup;
@@ -1685,8 +1844,9 @@ int ec_p_detr_decoder_layer_forward(
   rc = 0;
 
 cleanup:
-  ec_p_buf_free(&b_q); ec_p_buf_free(&b_k); ec_p_buf_free(&b_v);
-  ec_p_buf_free(&b_o); ec_p_buf_free(&b_tmp); ec_p_buf_free(&b_ffn);
+  tmp_free(&b_q); tmp_free(&b_k); tmp_free(&b_v);
+  tmp_free(&b_o); tmp_free(&b_tmp); tmp_free(&b_ffn);
+  ctx->arena_top = arena_mark;
   return rc;
 }
 

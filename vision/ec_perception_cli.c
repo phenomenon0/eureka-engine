@@ -14,9 +14,9 @@ static void usage(void) {
       "Usage: ec-perception-cli <command> [args]\n"
       "Commands:\n"
       "  probe        <model.safetensors>\n"
-      "  segment      <model.safetensors> <image> [--text \"...\"] [--out mask.png] [--cpu|--cuda]\n"
-      "  detect       <model.safetensors> <image> [--text \"a . b\"] [--thresh 0.3] [--iou 0.45] [--cpu|--cuda]\n"
-      "  depth        <model.safetensors> <image> [--out depth.png] [--cpu|--cuda]\n"
+      "  segment      <model.safetensors> <image> [--text \"...\"] [--out mask.png] [--cpu|--cuda] [--fast|--exact]\n"
+      "  detect       <model.safetensors> <image> [--text \"a . b\"] [--thresh 0.3] [--iou 0.45] [--cpu|--cuda] [--fast|--exact]\n"
+      "  depth        <model.safetensors> <image> [--out depth.png] [--cpu|--cuda] [--fast|--exact]\n"
       "  gen-fixtures <out_dir>\n");
 }
 
@@ -65,6 +65,7 @@ int main(int argc, char **argv) {
   const char *out_path   = NULL;
   float thresh = 0.30f, iou = 0.45f;
   ec_p_dev_t dev = ec_p_cuda_available() ? EC_P_DEV_CUDA : EC_P_DEV_CPU;
+  ec_p_tier_t tier = EC_P_TIER_FAST;
 
   for (int i = 4; i < argc; i++) {
     if (!strcmp(argv[i], "--text") && i + 1 < argc) text = argv[++i];
@@ -73,6 +74,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--iou") && i + 1 < argc) iou = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--cpu")) dev = EC_P_DEV_CPU;
     else if (!strcmp(argv[i], "--cuda")) dev = EC_P_DEV_CUDA;
+    else if (!strcmp(argv[i], "--fast")) tier = EC_P_TIER_FAST;
+    else if (!strcmp(argv[i], "--exact")) tier = EC_P_TIER_EXACT;
     else { fprintf(stderr, "unknown option: %s\n", argv[i]); return 1; }
   }
 
@@ -81,6 +84,7 @@ int main(int argc, char **argv) {
     fprintf(stderr, "failed to initialize device=%d\n", (int)dev);
     return 2;
   }
+  ec_p_ctx_set_tier(&ctx, tier);
 
   char err[256] = {0};
   int rc = 0;

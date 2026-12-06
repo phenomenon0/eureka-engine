@@ -74,7 +74,7 @@ struct ec_sam3_model {
   ec_p_weight_t mem_ln_w, mem_ln_b;
 };
 
-static void set_err(char *err, size_t cap, const char *msg) {
+static void sam3_set_err(char *err, size_t cap, const char *msg) {
   if (err && cap > 0) snprintf(err, cap, "%s", msg);
 }
 
@@ -114,7 +114,7 @@ int ec_sam3_load(
   if (!ctx || !safetensors_path || !out_model) return -1;
   *out_model = NULL;
   ec_sam3_model_t *m = (ec_sam3_model_t *)calloc(1, sizeof *m);
-  if (!m) { set_err(err, err_cap, "sam3: OOM"); return -1; }
+  if (!m) { sam3_set_err(err, err_cap, "sam3: OOM"); return -1; }
   m->ctx = ctx;
 
   if (ec_st_open(&m->st, safetensors_path, err, err_cap) != 0) {
@@ -124,7 +124,7 @@ int ec_sam3_load(
 
   ec_p_arch_t arch = ec_p_probe_safetensors(&m->st);
   if (arch != EC_P_ARCH_SAM3 && arch != EC_P_ARCH_SAM2) {
-    set_err(err, err_cap, "sam3: safetensors is not a SAM3/SAM2 checkpoint");
+    sam3_set_err(err, err_cap, "sam3: safetensors is not a SAM3/SAM2 checkpoint");
     ec_sam3_free(m);
     return -1;
   }
@@ -162,7 +162,7 @@ int ec_sam3_load(
       "memory_encoder.mask_conv.weight", NULL);
 
   if (!e_patch || !e_pos || !e_fpn || !e_qry || !e_mpix) {
-    set_err(err, err_cap, "sam3: missing required backbone/fpn/decoder tensors");
+    sam3_set_err(err, err_cap, "sam3: missing required backbone/fpn/decoder tensors");
     ec_sam3_free(m);
     return -1;
   }
@@ -172,7 +172,7 @@ int ec_sam3_load(
   int grid_hw = (int)e_pos->shape[0];
   int grid_side = (int)lrintf(sqrtf((float)grid_hw));
   if (grid_side <= 0 || grid_side * grid_side != grid_hw) {
-    set_err(err, err_cap, "sam3: invalid pos_embed grid");
+    sam3_set_err(err, err_cap, "sam3: invalid pos_embed grid");
     ec_sam3_free(m);
     return -1;
   }
@@ -204,7 +204,7 @@ int ec_sam3_load(
                  "detector.backbone.vision_backbone.pos_embed",
                  "vision_encoder.pos_embed",
                  "image_encoder.trunk.pos_embed", &m->pos_embed, 0) != 0) {
-    set_err(err, err_cap, "sam3: failed to bind patch/pos weights");
+    sam3_set_err(err, err_cap, "sam3: failed to bind patch/pos weights");
     ec_sam3_free(m);
     return -1;
   }
@@ -222,7 +222,7 @@ int ec_sam3_load(
     if (ec_st_find(&m->st, probe)) blk_pfx = blk_pfxs[p];
   }
   if (!blk_pfx) {
-    set_err(err, err_cap, "sam3: no ViT blocks found");
+    sam3_set_err(err, err_cap, "sam3: no ViT blocks found");
     ec_sam3_free(m);
     return -1;
   }
@@ -803,17 +803,17 @@ static int sam3_encode_prompts(
   if (ec_p_buf_alloc(ctx, out_tokens, (size_t)n_tot * (size_t)D) != 0) goto cleanup;
   size_t off = 0;
   if (n_txt > 0) {
-    ec_p_buf_t dst_v = { out_tokens->data + off, (size_t)n_txt * (size_t)D, ctx->dev };
+    ec_p_buf_t dst_v = { .data = out_tokens->data + off, .count = (size_t)n_txt * (size_t)D, .dev = ctx->dev };
     if (ec_p_buf_copy(ctx, &dst_v, &b_txt, dst_v.count) != 0) goto cleanup;
     off += dst_v.count;
   }
   if (n_geom > 0) {
-    ec_p_buf_t dst_v = { out_tokens->data + off, (size_t)n_geom * (size_t)D, ctx->dev };
+    ec_p_buf_t dst_v = { .data = out_tokens->data + off, .count = (size_t)n_geom * (size_t)D, .dev = ctx->dev };
     if (ec_p_buf_copy(ctx, &dst_v, &b_geom, dst_v.count) != 0) goto cleanup;
     off += dst_v.count;
   }
   if (n_ex > 0) {
-    ec_p_buf_t dst_v = { out_tokens->data + off, (size_t)n_ex * (size_t)D, ctx->dev };
+    ec_p_buf_t dst_v = { .data = out_tokens->data + off, .count = (size_t)n_ex * (size_t)D, .dev = ctx->dev };
     if (ec_p_buf_copy(ctx, &dst_v, &b_ex, dst_v.count) != 0) goto cleanup;
   }
   *out_n_tokens = n_tot;
@@ -1067,7 +1067,7 @@ static int sam3_decode_core(
     memcpy(out_best_query_host, q_init_h + (size_t)(best_q + 1) * (size_t)D, (size_t)D * sizeof(float));
   }
   if (out_best_mask_logits_host && N_obj > 0) {
-    ec_p_buf_t mv = { b_mlog_chw.data + (size_t)best_q * n_pix, n_pix, ctx->dev };
+    ec_p_buf_t mv = { .data = b_mlog_chw.data + (size_t)best_q * n_pix, .count = n_pix, .dev = ctx->dev };
     if (ec_p_buf_download(ctx, out_best_mask_logits_host, &mv, n_pix) != 0) goto cleanup;
   }
 
@@ -1100,7 +1100,7 @@ static int sam3_decode_core(
       if (!out_res->masks[k] || !out_res->mask_logits[k]) goto cleanup;
 
       const float *ml_dev = b_mlog_chw.data + (size_t)q * n_pix;
-      ec_p_buf_t mv = { (float *)ml_dev, n_pix, ctx->dev };
+      ec_p_buf_t mv = { .data = (float *)ml_dev, .count = n_pix, .dev = ctx->dev };
       if (ec_p_buf_download(ctx, out_res->mask_logits[k], &mv, n_pix) != 0) goto cleanup;
       if (ec_p_mask_upsample_binarize(ctx, ml_dev, H0, W0, out_H, out_W, mask_thresh,
                                       out_res->masks[k], &out_res->dets[k].stability) != 0) goto cleanup;
@@ -1404,10 +1404,10 @@ int ec_sam3_tracker_step(
         if (ec_p_buf_copy(ctx, &b_m_proj, &b_m_hwc, (size_t)N_img * (size_t)D) != 0) goto track_clean;
       }
       // Copy spatial memory tokens + object pointer token
-      ec_p_buf_t dv1 = { b_mem_toks.data + tok_off, (size_t)N_img * (size_t)D, ctx->dev };
+      ec_p_buf_t dv1 = { .data = b_mem_toks.data + tok_off, .count = (size_t)N_img * (size_t)D, .dev = ctx->dev };
       if (ec_p_buf_copy(ctx, &dv1, &b_m_proj, dv1.count) != 0) goto track_clean;
       tok_off += dv1.count;
-      ec_p_buf_t dv2 = { b_mem_toks.data + tok_off, (size_t)D, ctx->dev };
+      ec_p_buf_t dv2 = { .data = b_mem_toks.data + tok_off, .count = (size_t)D, .dev = ctx->dev };
       if (ec_p_buf_copy(ctx, &dv2, &s->obj_ptrs[k], (size_t)D) != 0) goto track_clean;
       tok_off += (size_t)D;
     }

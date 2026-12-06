@@ -12,6 +12,7 @@ mod http;
 mod json;
 mod server;
 mod translate;
+mod vision;
 
 use std::path::Path;
 use std::process::{Command, ExitCode};
@@ -60,6 +61,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "models" | "model" => cmd_models(rest),
         "pull" => cmd_pull(rest),
         "creative" => cmd_creative(rest),
+        "vision" => vision::cmd_vision(rest),
         "doctor" => cmd_doctor(rest),
         "config" => cmd_config(rest),
         "tray" => cmd_tray(rest),
@@ -460,6 +462,7 @@ fn print_help() {
            models     Browse hardware-fit catalog, inspect local GGUFs, or pull from Hugging Face\n\
            pull       Download a model into the shared Hugging Face cache\n\
            creative   Generate local image, video, 3D mesh/splat, or 48 kHz music\n\
+           vision     Run native SAM 3 segmentation/tracking, RT-DETR/YOLO detection, or Depth Anything\n\
            doctor     Probe GPU/VRAM/RAM, engine binaries, cache, and recommended models\n\
            config     View or initialize plain-text config.toml\n\
            tray       Launch native system tray / menu bar app\n\

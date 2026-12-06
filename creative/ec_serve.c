@@ -8,11 +8,17 @@
 //     /v1/flows/run, /v1/creative/models*, /v1/director/plan, /artifacts/<file>)
 //   - Eureka Security Parity: --api-key / EC_API_KEY auth, 127.0.0.1 loopback, --parent-fd lifecycle exit.
 
-#define _POSIX_C_SOURCE 200809L
+#ifndef _XOPEN_SOURCE
+#  define _XOPEN_SOURCE 700
+#endif
+#ifndef _POSIX_C_SOURCE
+#  define _POSIX_C_SOURCE 200809L
+#endif
 #include "ec_json.h"
 #include "ec_models.h"
 #include "ec_studio.h"
 #include "ec_wshard.h"
+#include "../vision/ec_vision_http.h"
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -34,6 +40,7 @@ static volatile sig_atomic_t g_stop = 0;
 static void on_sig(int s) { (void)s; g_stop = 1; }
 
 static char g_api_key[128] = {0};
+static char g_models_dir[512] = {0};
 
 static const char *basename_safe(const char *path) {
   const char *p = strrchr(path, '/');
@@ -1650,6 +1657,12 @@ static void *client_thread(void *arg) {
       send_json(cfd, 400, resp);
     }
     free(nouts);
+  } else if (!strncmp(path, "/v1/vision/", 11)) {
+    int vstatus = ec_vision_http_handle(
+        method, path, body, body_len,
+        info.artifact_dir, g_models_dir[0] ? g_models_dir : NULL,
+        resp, RESP_CAP);
+    send_json(cfd, vstatus, resp);
   } else {
     send_json(cfd, 404, "{\"error\":\"unknown route\"}");
   }
@@ -1684,6 +1697,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[i], "--parent-fd") && i + 1 < argc)  parent_fd = atoi(argv[++i]);
   }
   mkdir(art_dir, 0755);
+  if (models_dir && models_dir[0]) snprintf(g_models_dir, sizeof g_models_dir, "%s", models_dir);
 
   ec_studio_t *st = ec_studio_create(art_dir, models_dir, 2048);
   if (!st) { fprintf(stderr, "eureka-creative-serve: GPU init failed\n"); return 1; }
@@ -1766,6 +1780,7 @@ int main(int argc, char **argv) {
   }
 
   close(sfd);
+  ec_vision_http_shutdown();
   ec_studio_destroy(st);
   return 0;
 }

@@ -10,9 +10,19 @@
 //   5. Exact CPU FP32 vs CUDA GPU numerical parity (<= 1e-5 FP32, <= 1e-3 FP16/BF16)
 //   6. Live hardware latency benchmarks (ms/frame, FPS) when --bench is passed
 
+#if !defined(_WIN32)
+#  ifndef _XOPEN_SOURCE
+#    define _XOPEN_SOURCE 700
+#  endif
+#endif
+
 #include "ec_detect.h"
 #include "ec_perception.h"
 #include "ec_sam3.h"
+#if !defined(_WIN32)
+#  define EC_VISION_LINKED 1
+#  include "ec_vision_http.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -178,7 +188,17 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
         float *y_gpu = (float *)xmalloc((size_t)M * (size_t)N * sizeof(float));
         ec_p_buf_download(gpu, y_gpu, &dy, dy.count);
         float cg_err = max_abs_diff(y_cpu, y_gpu, dy.count);
-        CHECK(cg_err <= 1e-5f, "linear[%s] CPU vs CUDA max_err=%.2e (<= 1e-5)", dtn[di], cg_err);
+        CHECK(cg_err <= 1e-5f, "linear[%s] CPU vs CUDA EXACT max_err=%.2e (<= 1e-5)", dtn[di], cg_err);
+
+        // FAST TensorCore HMMA (F16/BF16/FP8/F32) & IMMA/DP4A (I8) parity check on odd dims
+        float tc_tol[5] = { 2e-3f, 2e-3f, 2e-2f, 2e-3f, 5e-2f };
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+        ec_p_linear(gpu, dx.data, &wg, &bg, dr.data, dy.data, M, N, K, EC_P_ACT_GELU);
+        ec_p_buf_download(gpu, y_gpu, &dy, dy.count);
+        ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+        float tc_err = max_abs_diff(y_cpu, y_gpu, dy.count);
+        CHECK(tc_err <= tc_tol[di], "linear[%s] CPU vs CUDA FAST-TC (odd) max_err=%.2e (<= %.1e)",
+              dtn[di], tc_err, tc_tol[di]);
         free(y_gpu);
         ec_p_buf_free(&dx); ec_p_buf_free(&dr); ec_p_buf_free(&dy);
         ec_p_weight_free(&wg); ec_p_weight_free(&bg);
@@ -186,6 +206,86 @@ static void test_primitives(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *tmp_di
       free(y_cpu); ec_p_weight_free(&wc); ec_p_weight_free(&bc); free(raw);
     }
     free(x_h); free(w_h); free(b_h); free(r_h); free(y_ref);
+  }
+
+  // 1A-TC. Aligned TensorCore Fast-Path (uint4 vectorized loads: M=128, N=192, K=128) + CUDA Graph Replay
+  if (gpu) {
+    const int M = 128, N = 192, K = 128;
+    float *x_h = (float *)xmalloc((size_t)M * (size_t)K * sizeof(float));
+    float *w_h = (float *)xmalloc((size_t)N * (size_t)K * sizeof(float));
+    float *b_h = (float *)xmalloc((size_t)N * sizeof(float));
+    float *r_h = (float *)xmalloc((size_t)M * (size_t)N * sizeof(float));
+    float *y_cpu = (float *)xmalloc((size_t)M * (size_t)N * sizeof(float));
+    float *y_gpu = (float *)xmalloc((size_t)M * (size_t)N * sizeof(float));
+    float *y_gr  = (float *)xmalloc((size_t)M * (size_t)N * sizeof(float));
+    ec_p_stb_fill_rand(x_h, (size_t)M * (size_t)K, 101u, 0.4f);
+    ec_p_stb_fill_rand(w_h, (size_t)N * (size_t)K, 102u, 0.25f);
+    ec_p_stb_fill_rand(b_h, (size_t)N, 103u, 0.1f);
+    ec_p_stb_fill_rand(r_h, (size_t)M * (size_t)N, 104u, 0.1f);
+    int64_t wsh[5] = { N, K, 0, 0, 0 }, bsh[5] = { N, 0, 0, 0, 0 };
+
+    ec_dtype_t adts[3] = { EC_DTYPE_F16, EC_DTYPE_BF16, EC_DTYPE_I8 };
+    const char *adtn[3] = { "F16-HMMA", "BF16-HMMA", "I8-IMMA" };
+    float atol[3] = { 2.5e-3f, 2.5e-2f, 6e-2f };
+    ec_p_buf_t dx = {0}, dr = {0}, dy = {0};
+    ec_p_buf_alloc(gpu, &dx, (size_t)M * (size_t)K);
+    ec_p_buf_alloc(gpu, &dr, (size_t)M * (size_t)N);
+    ec_p_buf_alloc(gpu, &dy, (size_t)M * (size_t)N);
+    ec_p_buf_upload(gpu, &dx, x_h, dx.count);
+    ec_p_buf_upload(gpu, &dr, r_h, dr.count);
+
+    for (int di = 0; di < 3; di++) {
+      size_t ne = (size_t)N * (size_t)K;
+      void *raw = NULL; float sc = 1.0f;
+      if (adts[di] == EC_DTYPE_F16) {
+        uint16_t *p = (uint16_t *)xmalloc(ne * 2u);
+        for (size_t i = 0; i < ne; i++) p[i] = ec_p_f32_to_f16(w_h[i]);
+        raw = p;
+      } else if (adts[di] == EC_DTYPE_BF16) {
+        uint16_t *p = (uint16_t *)xmalloc(ne * 2u);
+        for (size_t i = 0; i < ne; i++) p[i] = ec_p_f32_to_bf16(w_h[i]);
+        raw = p;
+      } else {
+        float mx = 1e-6f;
+        for (size_t i = 0; i < ne; i++) if (fabsf(w_h[i]) > mx) mx = fabsf(w_h[i]);
+        sc = mx / 127.0f;
+        int8_t *p = (int8_t *)xmalloc(ne);
+        for (size_t i = 0; i < ne; i++) p[i] = (int8_t)lrintf(w_h[i] / sc);
+        raw = p;
+      }
+      ec_p_weight_t wc, bc, wg, bg;
+      ec_p_weight_from_host(cpu, raw, adts[di], 2, wsh, NULL, 0, sc, &wc);
+      ec_p_weight_from_host(cpu, b_h, EC_DTYPE_F32, 1, bsh, NULL, 0, 1.0f, &bc);
+      ec_p_weight_from_host(gpu, raw, adts[di], 2, wsh, NULL, 0, sc, &wg);
+      ec_p_weight_from_host(gpu, b_h, EC_DTYPE_F32, 1, bsh, NULL, 0, 1.0f, &bg);
+
+      ec_p_linear(cpu, x_h, &wc, &bc, r_h, y_cpu, M, N, K, EC_P_ACT_GELU);
+      ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+      ec_p_linear(gpu, dx.data, &wg, &bg, dr.data, dy.data, M, N, K, EC_P_ACT_GELU);
+      ec_p_buf_download(gpu, y_gpu, &dy, dy.count);
+
+      // Capture & replay via CUDA Graph and assert bit-exact 0.00e+00 match vs eager
+      ec_p_graph_t gr = {0};
+      int cap_ok = (ec_p_graph_begin(gpu) == 0 &&
+                    ec_p_linear(gpu, dx.data, &wg, &bg, dr.data, dy.data, M, N, K, EC_P_ACT_GELU) == 0 &&
+                    ec_p_graph_end(gpu, &gr) == 0);
+      ec_p_buf_zero(gpu, &dy);
+      int rep_ok = (cap_ok && ec_p_graph_replay(gpu, &gr) == 0);
+      ec_p_buf_download(gpu, y_gr, &dy, dy.count);
+      ec_p_graph_free(&gr);
+      ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+
+      float e_cpu = max_abs_diff(y_cpu, y_gpu, dy.count);
+      float e_gr  = max_abs_diff(y_gpu, y_gr, dy.count);
+      CHECK(e_cpu <= atol[di] && rep_ok && e_gr == 0.0f,
+            "aligned TC [%s] parity=%.2e (<= %.1e) graph_replay_diff=%.2e",
+            adtn[di], e_cpu, atol[di], e_gr);
+      ec_p_weight_free(&wc); ec_p_weight_free(&bc);
+      ec_p_weight_free(&wg); ec_p_weight_free(&bg);
+      free(raw);
+    }
+    ec_p_buf_free(&dx); ec_p_buf_free(&dr); ec_p_buf_free(&dy);
+    free(x_h); free(w_h); free(b_h); free(r_h); free(y_cpu); free(y_gpu); free(y_gr);
   }
 
   // 1B. Conv2d, DWConv2d, ConvTranspose2d, LayerNorm, RMSNorm, GroupNorm, 2D RoPE + FlashAttn-2, DFL
@@ -604,6 +704,151 @@ static void test_detect_and_depth(ec_p_ctx_t *cpu, ec_p_ctx_t *gpu, const char *
 // Suite 5: Live RTX 3090 Latency Benchmark (ms/frame & FPS)
 // ---------------------------------------------------------------------------
 
+static void bench_vit_scale(
+    ec_p_ctx_t *gpu, const char *tag, int H, int W, int D, int MLP, int nH, int n_blocks, int win) {
+  const int N = H * W;
+  ec_p_buf_t bx = {0}, by = {0};
+  ec_p_buf_alloc(gpu, &bx, (size_t)N * (size_t)D);
+  ec_p_buf_alloc(gpu, &by, (size_t)N * (size_t)D);
+  float *x_init = (float *)xmalloc((size_t)N * (size_t)D * sizeof(float));
+  ec_p_stb_fill_rand(x_init, (size_t)N * (size_t)D, 70u, 0.5f);
+  ec_p_buf_upload(gpu, &bx, x_init, bx.count);
+
+  size_t n_qkv = (size_t)(3 * D) * (size_t)D;
+  size_t n_dd  = (size_t)D * (size_t)D;
+  size_t n_f1  = (size_t)MLP * (size_t)D;
+  size_t n_f2  = (size_t)D * (size_t)MLP;
+  float *w_qkv = (float *)xmalloc(n_qkv * sizeof(float));
+  float *w_pr  = (float *)xmalloc(n_dd  * sizeof(float));
+  float *w_fc1 = (float *)xmalloc(n_f1  * sizeof(float));
+  float *w_fc2 = (float *)xmalloc(n_f2  * sizeof(float));
+  float *w_ln  = (float *)xmalloc((size_t)D * sizeof(float));
+  ec_p_stb_fill_rand(w_qkv, n_qkv, 71u, 0.02f);
+  ec_p_stb_fill_rand(w_pr,  n_dd,  72u, 0.02f);
+  ec_p_stb_fill_rand(w_fc1, n_f1,  73u, 0.02f);
+  ec_p_stb_fill_rand(w_fc2, n_f2,  74u, 0.02f);
+  for (int i = 0; i < D; i++) w_ln[i] = 1.0f;
+
+  int64_t sh_qkv[5] = { 3 * D, D, 0, 0, 0 }, sh_dd[5] = { D, D, 0, 0, 0 };
+  int64_t sh_f1[5]  = { MLP, D, 0, 0, 0 },   sh_f2[5] = { D, MLP, 0, 0, 0 }, sh_d[5] = { D, 0, 0, 0, 0 };
+
+  // Helper to benchmark a specific weight dtype + tier + optional CUDA Graph
+  ec_dtype_t modes_dt[4]    = { EC_DTYPE_F32, EC_DTYPE_F16, EC_DTYPE_BF16, EC_DTYPE_I8 };
+  const char *modes_nm[4]   = { "EXACT-F32",  "FAST-FP16-TC", "FAST-BF16-TC", "FAST-INT8-IMMA" };
+  ec_p_tier_t modes_tr[4]   = { EC_P_TIER_EXACT, EC_P_TIER_FAST, EC_P_TIER_FAST, EC_P_TIER_FAST };
+  float *ref_host = (float *)xmalloc((size_t)N * (size_t)D * sizeof(float));
+  float *cur_host = (float *)xmalloc((size_t)N * (size_t)D * sizeof(float));
+
+  for (int mi = 0; mi < 4; mi++) {
+    // Skip EXACT-F32 on ViT-Large to keep benchmark burst snappy (< 30s lock budget)
+    if (mi == 0 && n_blocks >= 24) continue;
+    ec_dtype_t dt = modes_dt[mi];
+    ec_p_vit_block_t blk = {0};
+    blk.dim = D; blk.mlp_dim = MLP; blk.n_heads = nH;
+    blk.window_size = win; blk.use_rope_2d = 1; blk.rope_theta = 10000.0f;
+
+    void *rqkv = NULL, *rpr = NULL, *rf1 = NULL, *rf2 = NULL;
+    float sc_qkv = 1.0f, sc_pr = 1.0f, sc_f1 = 1.0f, sc_f2 = 1.0f;
+    const float *srcs[4] = { w_qkv, w_pr, w_fc1, w_fc2 };
+    size_t       lens[4] = { n_qkv, n_dd, n_f1,  n_f2 };
+    void       **dsts[4] = { &rqkv, &rpr, &rf1,  &rf2 };
+    float       *scs[4]  = { &sc_qkv, &sc_pr, &sc_f1, &sc_f2 };
+    for (int k = 0; k < 4; k++) {
+      size_t ne = lens[k];
+      if (dt == EC_DTYPE_F32) {
+        *dsts[k] = xmalloc(ne * 4u); memcpy(*dsts[k], srcs[k], ne * 4u);
+      } else if (dt == EC_DTYPE_F16) {
+        uint16_t *p = (uint16_t *)xmalloc(ne * 2u);
+        for (size_t i = 0; i < ne; i++) p[i] = ec_p_f32_to_f16(srcs[k][i]);
+        *dsts[k] = p;
+      } else if (dt == EC_DTYPE_BF16) {
+        uint16_t *p = (uint16_t *)xmalloc(ne * 2u);
+        for (size_t i = 0; i < ne; i++) p[i] = ec_p_f32_to_bf16(srcs[k][i]);
+        *dsts[k] = p;
+      } else {
+        float mx = 1e-6f;
+        for (size_t i = 0; i < ne; i++) if (fabsf(srcs[k][i]) > mx) mx = fabsf(srcs[k][i]);
+        *scs[k] = mx / 127.0f;
+        int8_t *p = (int8_t *)xmalloc(ne);
+        for (size_t i = 0; i < ne; i++) p[i] = (int8_t)lrintf(srcs[k][i] / (*scs[k]));
+        *dsts[k] = p;
+      }
+    }
+
+    ec_p_weight_from_host(gpu, w_ln, EC_DTYPE_F32, 1, sh_d,   NULL, 0, 1.0f,   &blk.ln1_w);
+    ec_p_weight_from_host(gpu, rqkv, dt,           2, sh_qkv, NULL, 0, sc_qkv, &blk.qkv_w);
+    ec_p_weight_from_host(gpu, rpr,  dt,           2, sh_dd,  NULL, 0, sc_pr,  &blk.proj_w);
+    ec_p_weight_from_host(gpu, w_ln, EC_DTYPE_F32, 1, sh_d,   NULL, 0, 1.0f,   &blk.ln2_w);
+    ec_p_weight_from_host(gpu, rf1,  dt,           2, sh_f1,  NULL, 0, sc_f1,  &blk.fc1_w);
+    ec_p_weight_from_host(gpu, rf2,  dt,           2, sh_f2,  NULL, 0, sc_f2,  &blk.fc2_w);
+
+    ec_p_ctx_set_tier(gpu, modes_tr[mi]);
+    // Warmup + single-block reference capture for parity
+    for (int i = 0; i < 3; i++) ec_p_vit_block_forward(gpu, &blk, bx.data, by.data, H, W);
+    ec_p_ctx_sync(gpu);
+    if (mi == 0) {
+      ec_p_buf_download(gpu, ref_host, &by, by.count);
+    } else if (n_blocks == 12) {
+      ec_p_buf_download(gpu, cur_host, &by, by.count);
+      float perr = max_abs_diff(ref_host, cur_host, by.count);
+      float ptol = (dt == EC_DTYPE_F16) ? 2e-3f : ((dt == EC_DTYPE_BF16) ? 2e-2f : 5e-2f);
+      CHECK(perr <= ptol, "%s %s 1-blk vs EXACT-F32 max_err=%.2e (<= %.1e)", tag, modes_nm[mi], perr, ptol);
+    }
+
+    // Eager multi-block timing (average over 5 full runs)
+    const int n_runs = 5;
+    double t0 = ec_p_now_ms();
+    for (int r = 0; r < n_runs; r++) {
+      for (int i = 0; i < n_blocks; i++) ec_p_vit_block_forward(gpu, &blk, bx.data, by.data, H, W);
+    }
+    ec_p_ctx_sync(gpu);
+    double ms_eager = (ec_p_now_ms() - t0) / n_runs;
+    printf("  [BENCH] %-12s %-14s eager : %7.3f ms/%2d-blk (%7.1f FPS, %.3f ms/blk)\n",
+           tag, modes_nm[mi], ms_eager, n_blocks, 1000.0 / ms_eager, ms_eager / n_blocks);
+
+    // CUDA Graph capture of ALL n_blocks (single launch!) + parity check + timing
+    if (modes_tr[mi] == EC_P_TIER_FAST) {
+      ec_p_graph_t gr = {0};
+      int cap_ok = (ec_p_graph_begin(gpu) == 0);
+      for (int i = 0; i < n_blocks && cap_ok; i++) {
+        if (ec_p_vit_block_forward(gpu, &blk, bx.data, by.data, H, W) != 0) cap_ok = 0;
+      }
+      if (cap_ok) cap_ok = (ec_p_graph_end(gpu, &gr) == 0);
+      if (cap_ok) {
+        ec_p_buf_download(gpu, cur_host, &by, by.count); // eager output
+        ec_p_buf_zero(gpu, &by);
+        ec_p_graph_replay(gpu, &gr);
+        ec_p_ctx_sync(gpu);
+        float *gr_host = (float *)xmalloc(by.count * sizeof(float));
+        ec_p_buf_download(gpu, gr_host, &by, by.count);
+        float gdiff = max_abs_diff(cur_host, gr_host, by.count);
+        free(gr_host);
+        CHECK(gdiff == 0.0f, "%s %s CUDA Graph (%d-blk) bit-exact replay diff=%.2e",
+              tag, modes_nm[mi], n_blocks, gdiff);
+
+        for (int w = 0; w < 3; w++) ec_p_graph_replay(gpu, &gr);
+        ec_p_ctx_sync(gpu);
+        const int g_runs = 20;
+        double tg0 = ec_p_now_ms();
+        for (int r = 0; r < g_runs; r++) ec_p_graph_replay(gpu, &gr);
+        ec_p_ctx_sync(gpu);
+        double ms_gr = (ec_p_now_ms() - tg0) / g_runs;
+        printf("  [BENCH] %-12s %-14s GRAPH : %7.3f ms/%2d-blk (%7.1f FPS, %.3f ms/blk)\n",
+               tag, modes_nm[mi], ms_gr, n_blocks, 1000.0 / ms_gr, ms_gr / n_blocks);
+      }
+      ec_p_graph_free(&gr);
+    }
+
+    ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
+    ec_p_vit_block_free(&blk);
+    free(rqkv); free(rpr); free(rf1); free(rf2);
+  }
+
+  free(ref_host); free(cur_host); free(x_init);
+  ec_p_buf_free(&bx); ec_p_buf_free(&by);
+  free(w_qkv); free(w_pr); free(w_fc1); free(w_fc2); free(w_ln);
+}
+
 static void run_benchmarks(ec_p_ctx_t *gpu, const char *tmp_dir) {
   if (!gpu) return;
   printf("\n=== Suite 5: Live GPU Latency Benchmark (ms/frame & FPS) ===\n");
@@ -612,35 +857,42 @@ static void run_benchmarks(ec_p_ctx_t *gpu, const char *tmp_dir) {
   char path[512], err[256] = {0};
   const int warmup = 5, iters = 20;
 
-  // 1. SAM 3 Image + Video Step
+  // 1. SAM 3 Image + Video Step (EXACT vs FAST TensorCore)
   {
-    snprintf(path, sizeof path, "%s/sam3_f32.safetensors", tmp_dir);
+    snprintf(path, sizeof path, "%s/sam3_f16.safetensors", tmp_dir);
     ec_sam3_model_t *m = NULL;
     if (ec_sam3_load(gpu, path, &m, err, sizeof err) == 0) {
       ec_sam3_prompt_t pr = {0};
       pr.text_prompt = "red ball"; pr.score_thresh = 0.25f; pr.presence_thresh = 0.45f;
-      for (int i = 0; i < warmup; i++) { ec_sam3_result_t r; ec_sam3_segment_image(m, scene, 64, 64, &pr, &r); ec_sam3_result_free(&r); }
-      double t0 = ec_p_now_ms();
-      for (int i = 0; i < iters; i++) { ec_sam3_result_t r; ec_sam3_segment_image(m, scene, 64, 64, &pr, &r); ec_sam3_result_free(&r); }
-      double ms = (ec_p_now_ms() - t0) / iters;
-      printf("  [BENCH] %-22s : %7.3f ms/frame  (%7.1f FPS)\n", "SAM 3 Image (mini)", ms, 1000.0 / ms);
+      for (int ti = 0; ti < 2; ti++) {
+        ec_p_ctx_set_tier(gpu, ti == 0 ? EC_P_TIER_EXACT : EC_P_TIER_FAST);
+        for (int i = 0; i < warmup; i++) { ec_sam3_result_t r; ec_sam3_segment_image(m, scene, 64, 64, &pr, &r); ec_sam3_result_free(&r); }
+        double t0 = ec_p_now_ms();
+        for (int i = 0; i < iters; i++) { ec_sam3_result_t r; ec_sam3_segment_image(m, scene, 64, 64, &pr, &r); ec_sam3_result_free(&r); }
+        double ms = (ec_p_now_ms() - t0) / iters;
+        printf("  [BENCH] %-28s : %7.3f ms/frame  (%7.1f FPS)\n",
+               ti == 0 ? "SAM 3 Image (EXACT)" : "SAM 3 Image (FAST-TC)", ms, 1000.0 / ms);
+      }
 
-      ec_sam3_tracker_t tr;
+      ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
+      ec_sam3_tracker_t tr = {0};
       ec_sam3_tracker_init(&tr, m, 0.35f);
-      ec_sam3_result_t r0; int tid = 0;
+      ec_sam3_result_t r0 = {0}; int tid = 0;
       ec_sam3_tracker_add_prompt(&tr, scene, 64, 64, &pr, &tid, &r0);
       ec_sam3_result_free(&r0);
       for (int i = 0; i < warmup; i++) { ec_sam3_result_t r; ec_sam3_tracker_step(&tr, scene, 64, 64, &r); ec_sam3_result_free(&r); }
-      t0 = ec_p_now_ms();
+      double t0 = ec_p_now_ms();
       for (int i = 0; i < iters; i++) { ec_sam3_result_t r; ec_sam3_tracker_step(&tr, scene, 64, 64, &r); ec_sam3_result_free(&r); }
-      ms = (ec_p_now_ms() - t0) / iters;
-      printf("  [BENCH] %-22s : %7.3f ms/frame  (%7.1f FPS)\n", "SAM 3 Video Step", ms, 1000.0 / ms);
+      double ms = (ec_p_now_ms() - t0) / iters;
+      printf("  [BENCH] %-28s : %7.3f ms/frame  (%7.1f FPS)\n", "SAM 3 Video Step (FAST-TC)", ms, 1000.0 / ms);
       ec_sam3_tracker_free(&tr);
+      ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
       ec_sam3_free(m);
     }
   }
 
-  // 2. All Detectors & Depth Models
+  // 2. All Detectors & Depth Models (FAST TensorCore)
+  ec_p_ctx_set_tier(gpu, EC_P_TIER_FAST);
   ec_p_arch_t arches[6] = {
     EC_P_ARCH_RTDETR, EC_P_ARCH_RFDETR, EC_P_ARCH_DFINE,
     EC_P_ARCH_GROUNDING_DINO, EC_P_ARCH_YOLOV11, EC_P_ARCH_DEPTH_ANYTHING_V3
@@ -657,62 +909,92 @@ static void run_benchmarks(ec_p_ctx_t *gpu, const char *tmp_dir) {
         double t0 = ec_p_now_ms();
         for (int i = 0; i < iters; i++) { ec_depth_result_t r; ec_depth_run(m, scene, 64, 64, &r); ec_depth_result_free(&r); }
         double ms = (ec_p_now_ms() - t0) / iters;
-        printf("  [BENCH] %-22s : %7.3f ms/frame  (%7.1f FPS)\n", ec_p_arch_name(arches[a]), ms, 1000.0 / ms);
+        printf("  [BENCH] %-28s : %7.3f ms/frame  (%7.1f FPS)\n", "Depth-Anything-V3 (FAST-TC)", ms, 1000.0 / ms);
       } else {
         for (int i = 0; i < warmup; i++) { ec_detect_result_t r; ec_detect_run(m, scene, 64, 64, "red ball . dog", 0.25f, 0.45f, 16, &r); ec_detect_result_free(&r); }
         double t0 = ec_p_now_ms();
         for (int i = 0; i < iters; i++) { ec_detect_result_t r; ec_detect_run(m, scene, 64, 64, "red ball . dog", 0.25f, 0.45f, 16, &r); ec_detect_result_free(&r); }
         double ms = (ec_p_now_ms() - t0) / iters;
-        printf("  [BENCH] %-22s : %7.3f ms/frame  (%7.1f FPS)\n", ec_p_arch_name(arches[a]), ms, 1000.0 / ms);
+        char lbl[40];
+        snprintf(lbl, sizeof lbl, "%s (FAST-TC)", ec_p_arch_name(arches[a]));
+        printf("  [BENCH] %-28s : %7.3f ms/frame  (%7.1f FPS)\n", lbl, ms, 1000.0 / ms);
       }
       ec_detect_free(m);
     }
   }
+  ec_p_ctx_set_tier(gpu, EC_P_TIER_EXACT);
 
-  // 3. Production-Scale Kernel Stress Benchmark (256x256 patch16 = 256 tokens, D=768, 12 heads, d=64 ViT block!)
-  {
-    const int H = 16, W = 16, N = H * W, D = 768, MLP = 3072, nH = 12;
-    ec_p_buf_t bx = {0}, by = {0};
-    ec_p_buf_alloc(gpu, &bx, (size_t)N * (size_t)D);
-    ec_p_buf_alloc(gpu, &by, (size_t)N * (size_t)D);
-    ec_p_buf_zero(gpu, &bx);
-    float *w_qkv = (float *)xcalloc((size_t)(3 * D) * (size_t)D, sizeof(float));
-    float *w_pr  = (float *)xcalloc((size_t)D * (size_t)D, sizeof(float));
-    float *w_fc1 = (float *)xcalloc((size_t)MLP * (size_t)D, sizeof(float));
-    float *w_fc2 = (float *)xcalloc((size_t)D * (size_t)MLP, sizeof(float));
-    float *w_ln  = (float *)xcalloc((size_t)D, sizeof(float));
-    ec_p_stb_fill_rand(w_qkv, (size_t)(3 * D) * (size_t)D, 71u, 0.02f);
-    ec_p_stb_fill_rand(w_pr,  (size_t)D * (size_t)D, 72u, 0.02f);
-    ec_p_stb_fill_rand(w_fc1, (size_t)MLP * (size_t)D, 73u, 0.02f);
-    ec_p_stb_fill_rand(w_fc2, (size_t)D * (size_t)MLP, 74u, 0.02f);
-    for (int i = 0; i < D; i++) w_ln[i] = 1.0f;
-
-    ec_p_vit_block_t blk = {0};
-    blk.dim = D; blk.mlp_dim = MLP; blk.n_heads = nH; blk.window_size = 8; blk.use_rope_2d = 1; blk.rope_theta = 10000.0f;
-    int64_t sh_qkv[5] = { 3 * D, D, 0, 0, 0 }, sh_dd[5] = { D, D, 0, 0, 0 };
-    int64_t sh_f1[5]  = { MLP, D, 0, 0, 0 },   sh_f2[5] = { D, MLP, 0, 0, 0 }, sh_d[5] = { D, 0, 0, 0, 0 };
-    ec_p_weight_from_host(gpu, w_ln,  EC_DTYPE_F32, 1, sh_d,   NULL, 0, 1.0f, &blk.ln1_w);
-    ec_p_weight_from_host(gpu, w_qkv, EC_DTYPE_F32, 2, sh_qkv, NULL, 0, 1.0f, &blk.qkv_w);
-    ec_p_weight_from_host(gpu, w_pr,  EC_DTYPE_F32, 2, sh_dd,  NULL, 0, 1.0f, &blk.proj_w);
-    ec_p_weight_from_host(gpu, w_ln,  EC_DTYPE_F32, 1, sh_d,   NULL, 0, 1.0f, &blk.ln2_w);
-    ec_p_weight_from_host(gpu, w_fc1, EC_DTYPE_F32, 2, sh_f1,  NULL, 0, 1.0f, &blk.fc1_w);
-    ec_p_weight_from_host(gpu, w_fc2, EC_DTYPE_F32, 2, sh_f2,  NULL, 0, 1.0f, &blk.fc2_w);
-
-    for (int i = 0; i < 3; i++) ec_p_vit_block_forward(gpu, &blk, bx.data, by.data, H, W);
-    ec_p_ctx_sync(gpu);
-    double t0 = ec_p_now_ms();
-    for (int i = 0; i < 12; i++) ec_p_vit_block_forward(gpu, &blk, bx.data, by.data, H, W);
-    ec_p_ctx_sync(gpu);
-    double ms12 = ec_p_now_ms() - t0;
-    printf("  [BENCH] %-22s : %7.3f ms/12-blk (%7.1f FPS, %.3f ms/blk)\n",
-           "ViT-Base (D=768,256t)", ms12, 1000.0 / ms12, ms12 / 12.0);
-
-    ec_p_vit_block_free(&blk);
-    ec_p_buf_free(&bx); ec_p_buf_free(&by);
-    free(w_qkv); free(w_pr); free(w_fc1); free(w_fc2); free(w_ln);
-  }
+  // 3. Production-Scale ViT-Base (D=768, 12h, 256t, 12 blk) & ViT-Large (D=1024, 16h, 256t, 24 blk)
+  printf("\n  --- Production-Scale ViT-Base & ViT-Large (HMMA FP16/BF16 + IMMA INT8 + CUDA Graph) ---\n");
+  bench_vit_scale(gpu, "ViT-Base",  16, 16,  768, 3072, 12, 12, 8);
+  bench_vit_scale(gpu, "ViT-Large", 16, 16, 1024, 4096, 16, 24, 8);
   free(scene);
 }
+
+#if !defined(_WIN32)
+static void test_vision_http_router(const char *tmp_dir) {
+  printf("\n=== Suite 6: Vision HTTP Router & Security Containment (/v1/vision/*) ===\n");
+  char *resp = (char *)xmalloc(65536u);
+  int st = 0;
+
+  st = ec_vision_http_handle("GET", "/v1/vision/health", "{}", 2, tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"ok\":true") && strstr(resp, "SAM3"),
+        "HTTP GET /v1/vision/health status=%d", st);
+
+  const char *seg_ok = "{\"model\":\"sam3\",\"image\":\"synthetic\",\"prompt\":\"red ball\"}";
+  st = ec_vision_http_handle("POST", "/v1/vision/segment", seg_ok, strlen(seg_ok), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"presence_passed\":true") && strstr(resp, "\"mask_url\":\"/artifacts/"),
+        "HTTP POST /v1/vision/segment present concept status=%d", st);
+
+  const char *seg_no = "{\"model\":\"sam3\",\"image\":\"synthetic\",\"prompt\":\"unicorn\"}";
+  st = ec_vision_http_handle("POST", "/v1/vision/segment", seg_no, strlen(seg_no), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"presence_passed\":false") && strstr(resp, "\"n_dets\":0"),
+        "HTTP POST /v1/vision/segment absent hallucination gate status=%d", st);
+
+  const char *tr_s = "{\"action\":\"start\",\"model\":\"sam3\",\"image\":\"synthetic\",\"prompt\":\"red ball\"}";
+  st = ec_vision_http_handle("POST", "/v1/vision/track", tr_s, strlen(tr_s), tmp_dir, NULL, resp, 65536u);
+  int sid = (int)ec_json_get_num(resp, "session_id", 0.0);
+  CHECK(st == 200 && sid > 0 && strstr(resp, "\"track_id\":1"),
+        "HTTP POST /v1/vision/track start sid=%d status=%d", sid, st);
+
+  char tr_step[256];
+  snprintf(tr_step, sizeof tr_step, "{\"action\":\"step\",\"session_id\":%d,\"image\":\"synthetic\"}", sid);
+  st = ec_vision_http_handle("POST", "/v1/vision/track", tr_step, strlen(tr_step), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"mem_slots\":2"),
+        "HTTP POST /v1/vision/track step status=%d", st);
+
+  char tr_cl[128];
+  snprintf(tr_cl, sizeof tr_cl, "{\"action\":\"close\",\"session_id\":%d}", sid);
+  st = ec_vision_http_handle("POST", "/v1/vision/track", tr_cl, strlen(tr_cl), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"closed\":true"),
+        "HTTP POST /v1/vision/track close status=%d", st);
+
+  const char *det_q = "{\"model\":\"yolo11\",\"image\":\"synthetic\",\"score_thresh\":0.2}";
+  st = ec_vision_http_handle("POST", "/v1/vision/detect", det_q, strlen(det_q), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"arch\":\"YOLOv11\""),
+        "HTTP POST /v1/vision/detect yolo11 status=%d", st);
+
+  const char *dep_q = "{\"model\":\"depthv3\",\"image\":\"synthetic\"}";
+  st = ec_vision_http_handle("POST", "/v1/vision/depth", dep_q, strlen(dep_q), tmp_dir, NULL, resp, 65536u);
+  CHECK(st == 200 && strstr(resp, "\"has_confidence\":true"),
+        "HTTP POST /v1/vision/depth depthv3 status=%d", st);
+
+  // Security: path traversal & bad model suffix & non-existent session must return 400/404 cleanly
+  const char *bad_img = "{\"model\":\"sam3\",\"image\":\"../../../../etc/passwd\"}";
+  int s1 = ec_vision_http_handle("POST", "/v1/vision/segment", bad_img, strlen(bad_img), tmp_dir, NULL, resp, 65536u);
+  const char *bad_mdl = "{\"model\":\"/etc/passwd\",\"image\":\"synthetic\"}";
+  int s2 = ec_vision_http_handle("POST", "/v1/vision/detect", bad_mdl, strlen(bad_mdl), tmp_dir, NULL, resp, 65536u);
+  const char *bad_rel = "{\"model\":\"../evil.safetensors\",\"image\":\"synthetic\"}";
+  int s3 = ec_vision_http_handle("POST", "/v1/vision/depth", bad_rel, strlen(bad_rel), tmp_dir, NULL, resp, 65536u);
+  const char *bad_sid = "{\"action\":\"step\",\"session_id\":99999}";
+  int s4 = ec_vision_http_handle("POST", "/v1/vision/track", bad_sid, strlen(bad_sid), tmp_dir, NULL, resp, 65536u);
+  CHECK(s1 == 400 && s2 == 400 && s3 == 400 && s4 == 404,
+        "HTTP security traversal/bad-session rejection (%d,%d,%d,%d)", s1, s2, s3, s4);
+
+  ec_vision_http_shutdown();
+  free(resp);
+}
+#endif
 
 int main(int argc, char **argv) {
   const char *env_tmp = getenv("TMPDIR");
@@ -744,6 +1026,9 @@ int main(int argc, char **argv) {
   test_primitives(&cpu, gpu_ptr, tmp_dir);
   test_sam3_and_video(&cpu, gpu_ptr, tmp_dir);
   test_detect_and_depth(&cpu, gpu_ptr, tmp_dir);
+#if !defined(_WIN32)
+  test_vision_http_router(tmp_dir);
+#endif
   if (do_bench && gpu_ptr) run_benchmarks(gpu_ptr, tmp_dir);
 
   if (gpu_ptr) ec_p_ctx_free(gpu_ptr);

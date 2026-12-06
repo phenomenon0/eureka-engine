@@ -66,6 +66,7 @@ pub fn run_doctor(cfg: &EurekaConfig, hw: &HardwareProfile, json_out: bool) {
     show("engine_vulkan", &bins.engine_vulkan);
     show("engine_metal", &bins.engine_metal);
     show("cudavis-cli", &bins.cudavis_cli);
+    show("perception-cli", &bins.perception_cli);
     show("gguf2pack", &bins.gguf2pack);
     show("creative-serve", &bins.creative_serve);
     println!();

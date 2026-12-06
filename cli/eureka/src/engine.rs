@@ -23,6 +23,7 @@ pub struct EngineBinaries {
     pub engine_vulkan: Option<PathBuf>,
     pub engine_metal: Option<PathBuf>,
     pub cudavis_cli: Option<PathBuf>,
+    pub perception_cli: Option<PathBuf>,
     pub gguf2pack: Option<PathBuf>,
     pub creative_serve: Option<PathBuf>,
 }
@@ -91,6 +92,7 @@ impl EngineBinaries {
             engine_vulkan: find_bin(&["engine_vulkan", "engine_vulkan.exe"]),
             engine_metal: find_bin(&["sys1mac", "engine_metal"]),
             cudavis_cli: find_bin(&["cudavis-cli", "cudavis-cli.exe"]),
+            perception_cli: find_bin(&["ec-perception-cli", "ec-perception-cli.exe"]),
             gguf2pack: find_bin(&["gguf2pack", "gguf2pack.exe"]),
             creative_serve,
         }
@@ -109,6 +111,7 @@ impl EngineBinaries {
             ("engine_vulkan", opt(&self.engine_vulkan)),
             ("engine_metal", opt(&self.engine_metal)),
             ("cudavis_cli", opt(&self.cudavis_cli)),
+            ("perception_cli", opt(&self.perception_cli)),
             ("gguf2pack", opt(&self.gguf2pack)),
             ("creative_serve", opt(&self.creative_serve)),
         ])
