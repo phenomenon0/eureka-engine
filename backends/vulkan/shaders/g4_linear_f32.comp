@@ -1,0 +1,51 @@
+// backends/vulkan/shaders/g4_linear_f32.comp — Exact FP32 Linear for Gemma-4 Vulkan 1.3 (--exact & verification)
+// Grid: ((N + 3)/4, M, 1), Local: (128, 1, 1) (4 logical 32-lane warps)
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+  uint64_t w_ptr;
+  uint64_t x_ptr;
+  uint64_t y_ptr;
+  uint     ty;
+  uint     M;
+  uint     N;
+  uint     K;
+} pc;
+
+shared float s_red[4][32];
+
+float reduce32_l0(float v, uint w, uint l) {
+  if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+  s_red[w][l] = v;
+  barrier();
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    if (l < off) s_red[w][l] += s_red[w][l + off];
+    barrier();
+  }
+  float r = s_red[w][0];
+  barrier();
+  return r;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u;
+  uint l = tid & 31u;
+  uint r = gl_WorkGroupID.x * 4u + w;
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.M) return; // workgroup-uniform
+
+  bool valid = (r < pc.N);
+  float acc = 0.0;
+  if (valid) {
+    uint64_t row = pc.w_ptr + uint64_t(r) * g4_row_bytes(pc.ty, pc.K);
+    uint64_t xr  = pc.x_ptr + uint64_t(m) * uint64_t(pc.K) * 4ul;
+    for (uint k = l; k < pc.K; k += 32u) {
+      acc = fma(g4_dequant_elem(row, pc.ty, k, pc.K), F32Buf(xr).d[k], acc);
+    }
+  }
+  float v = reduce32_l0(acc, w, l);
+  if (valid && l == 0u) {
+    st_f32_64(pc.y_ptr, uint64_t(m) * uint64_t(pc.N) + uint64_t(r), v);
+  }
+}

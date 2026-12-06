@@ -453,3 +453,388 @@ kernel void ink_mtl_loop_ctrl_apply(
   ulong idx = ulong(m) * D + d;
   out[idx] = (1.0f - tanh(af)) * cur[idx] + tanh(ag) * msg[idx];
 }
+
+// ============================================================================
+// WAVE 2 UPGRADES (Apple Silicon Metal 4 + SIMDGroup Matrix + DSpark Block-8/Tree-8)
+// ============================================================================
+
+struct InkMtlBlockQ8_1 {
+  char  qs[32];
+  float d;
+  float s;
+  uint  pad0;
+  uint  pad1;
+};
+
+struct InkMtlDsparkState {
+  int   draft_ids[8];
+  int   accepted_count;
+  int   bonus_token;
+  uint  tree_mask;
+  uint  flags;
+};
+
+// 11. Fused RMSNorm + Inline Q8_1 Quantizer (D=2304 -> 72 blocks/row): grid=(M,1,1), tg=(256,1,1)
+kernel void ink_mtl_rms_norm_q8(
+    device const float*      x    [[buffer(0)]],
+    device const float*      w    [[buffer(1)]],
+    device float*            y_f  [[buffer(2)]],
+    device InkMtlBlockQ8_1*  y_q8 [[buffer(3)]],
+    constant InkMtlParams&   p    [[buffer(4)]],
+    uint m    [[threadgroup_position_in_grid]],
+    uint tid  [[thread_index_in_threadgroup]],
+    uint sidx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  uint M = p.u0, D = p.u1, has_w = p.u2, emit_f32 = p.u3;
+  if (m >= M) return;
+  device const float* xm = x + ulong(m) * D;
+  float ss = 0.0f;
+  for (uint d = tid; d < D; d += 256u) {
+    float v = xm[d];
+    ss = fma(v, v, ss);
+  }
+  ss = simd_sum(ss);
+  threadgroup float sh[8];
+  if (lane == 0u) sh[sidx] = ss;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float tot = (sidx == 0u && lane < 8u) ? sh[lane] : 0.0f;
+  tot = simd_sum(tot);
+  if (tid == 0u) sh[0] = rsqrt(tot / float(D) + 1e-6f);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float inv = sh[0];
+
+  uint nb = D >> 5u;
+  device InkMtlBlockQ8_1* qrow = y_q8 + ulong(m) * nb;
+  device float* ym = y_f + ulong(m) * D;
+  for (uint b = sidx; b < nb; b += 8u) {
+    uint idx = b * 32u + lane;
+    float v = xm[idx] * inv * (has_w ? w[idx] : 1.0f);
+    if (emit_f32 != 0u) ym[idx] = v;
+    float amax = simd_max(abs(v));
+    float d = amax * (1.0f / 127.0f);
+    int q = (amax > 0.0f) ? clamp(int(rint(v / d)), -127, 127) : 0;
+    int sq = simd_sum(q);
+    qrow[b].qs[lane] = char(q);
+    if (lane == 0u) {
+      qrow[b].d = d;
+      qrow[b].s = d * float(sq);
+      qrow[b].pad0 = 0u;
+      qrow[b].pad1 = 0u;
+    }
+  }
+}
+
+// 12. Wave 2 Apple Silicon SIMDGroup TensorCore Prefill GEMM for Q8_ROW (32x32x32 tiles)
+//     grid=((N+31)/32, (M+31)/32, 1), tg=(128,1,1) (4 simdgroups -> 2x2 grid of 16x16!)
+kernel void ink_mtl_tc_gemm_q8row(
+    device const uchar*    W [[buffer(0)]],
+    device const float*    X [[buffer(1)]],
+    device float*          Y [[buffer(2)]],
+    constant InkMtlParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sidx [[simdgroup_index_in_threadgroup]]) {
+  uint N_total = p.u0, N = p.u1, K = p.u2, M = p.u3;
+  uint n0 = tgid.x * 32u, m0 = tgid.y * 32u;
+  uint sm = (sidx >> 1u) * 16u, sn = (sidx & 1u) * 16u;
+  threadgroup half sA[32 * 32];
+  threadgroup half sB[32 * 32];
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  device const float* scales = (device const float*)W;
+  device const char*  wbase  = (device const char*)(W + ulong(N_total) * 4ul);
+
+  for (uint k0 = 0u; k0 < K; k0 += 32u) {
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+      uint r = idx >> 5u, c = idx & 31u;
+      sA[idx] = (m0 + r < M && k0 + c < K) ? half(X[ulong(m0 + r) * K + (k0 + c)]) : half(0.0h);
+      if (n0 + r < N && k0 + c < K) {
+        float sc = scales[n0 + r];
+        sB[c * 32u + r] = half(float(wbase[ulong(n0 + r) * K + (k0 + c)]) * sc);
+      } else {
+        sB[c * 32u + r] = half(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ks = 0u; ks < 32u; ks += 8u) {
+      simdgroup_half8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, sA + (sm + 0u) * 32u + ks, 32ul);
+      simdgroup_load(a1, sA + (sm + 8u) * 32u + ks, 32ul);
+      simdgroup_load(b0, sB + ks * 32u + (sn + 0u), 32ul);
+      simdgroup_load(b1, sB + ks * 32u + (sn + 8u), 32ul);
+      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float sC[32 * 32];
+  simdgroup_store(acc00, sC + (sm + 0u) * 32u + (sn + 0u), 32ul);
+  simdgroup_store(acc01, sC + (sm + 0u) * 32u + (sn + 8u), 32ul);
+  simdgroup_store(acc10, sC + (sm + 8u) * 32u + (sn + 0u), 32ul);
+  simdgroup_store(acc11, sC + (sm + 8u) * 32u + (sn + 8u), 32ul);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = tid; idx < 1024u; idx += 128u) {
+    uint r = idx >> 5u, c = idx & 31u;
+    if (m0 + r < M && n0 + c < N) Y[ulong(m0 + r) * N + (n0 + c)] = sC[idx];
+  }
+}
+
+// 13. Wave 2 Apple Silicon SIMDGroup TensorCore Prefill GEMM for S5_K (32x32x32 tiles)
+//     grid=((N+31)/32, (M+31)/32, 1), tg=(128,1,1)
+kernel void ink_mtl_tc_gemm_s5k(
+    device const uchar*    W [[buffer(0)]],
+    device const float*    X [[buffer(1)]],
+    device float*          Y [[buffer(2)]],
+    constant InkMtlParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  tid  [[thread_index_in_threadgroup]],
+    uint  sidx [[simdgroup_index_in_threadgroup]]) {
+  uint N = p.u0, K = p.u1, M = p.u2;
+  uint n0 = tgid.x * 32u, m0 = tgid.y * 32u;
+  uint sm = (sidx >> 1u) * 16u, sn = (sidx & 1u) * 16u;
+  uint n_sb = K >> 8u;
+  threadgroup half sA[32 * 32];
+  threadgroup half sB[32 * 32];
+  simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  for (uint k0 = 0u; k0 < K; k0 += 32u) {
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+      uint r = idx >> 5u, c = idx & 31u;
+      sA[idx] = (m0 + r < M && k0 + c < K) ? half(X[ulong(m0 + r) * K + (k0 + c)]) : half(0.0h);
+      if (n0 + r < N && k0 + c < K) {
+        uint kk = k0 + c;
+        uint sb = kk >> 8u, rem = kk & 255u, g = rem >> 6u, in64 = rem & 63u;
+        device const uchar* blk = W + (ulong(n0 + r) * n_sb + sb) * 166ul;
+        float eff = ink_mtl_f16(ink_mtl_ld_u16(blk)) * (float(blk[2u + g]) * (1.0f / 255.0f));
+        device const uchar* pl = blk + 6u;
+        uchar lb = pl[g * 32u + (in64 >> 1u)];
+        uchar hb = pl[128u + g * 8u + (in64 >> 3u)];
+        uint q = (((in64 & 1u) != 0u) ? (uint(lb) >> 4u) : (uint(lb) & 15u))
+               | (((uint(hb) >> (in64 & 7u)) & 1u) << 4u);
+        sB[c * 32u + r] = half(eff * (float(q) - 15.5f));
+      } else {
+        sB[c * 32u + r] = half(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ks = 0u; ks < 32u; ks += 8u) {
+      simdgroup_half8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, sA + (sm + 0u) * 32u + ks, 32ul);
+      simdgroup_load(a1, sA + (sm + 8u) * 32u + ks, 32ul);
+      simdgroup_load(b0, sB + ks * 32u + (sn + 0u), 32ul);
+      simdgroup_load(b1, sB + ks * 32u + (sn + 8u), 32ul);
+      simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+      simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+      simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+      simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float sC[32 * 32];
+  simdgroup_store(acc00, sC + (sm + 0u) * 32u + (sn + 0u), 32ul);
+  simdgroup_store(acc01, sC + (sm + 0u) * 32u + (sn + 8u), 32ul);
+  simdgroup_store(acc10, sC + (sm + 8u) * 32u + (sn + 0u), 32ul);
+  simdgroup_store(acc11, sC + (sm + 8u) * 32u + (sn + 8u), 32ul);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = tid; idx < 1024u; idx += 128u) {
+    uint r = idx >> 5u, c = idx & 31u;
+    if (m0 + r < M && n0 + c < N) Y[ulong(m0 + r) * N + (n0 + c)] = sC[idx];
+  }
+}
+
+// 14. Wave 2 Low-M Verify (M=2..8 weight-broadcast S5_K GEMM for DSpark verification!)
+//     Reads S5_K weights ONCE per 8 draft tokens -> ~4-6x lower memory bandwidth!
+kernel void ink_mtl_low_m_verify_s5k(
+    device const uchar*    W [[buffer(0)]],
+    device const float*    X [[buffer(1)]],
+    device float*          Y [[buffer(2)]],
+    constant InkMtlParams& p [[buffer(3)]],
+    uint  gid  [[threadgroup_position_in_grid]],
+    uint  sidx [[simdgroup_index_in_threadgroup]],
+    uint  lane [[thread_index_in_simdgroup]]) {
+  uint N = p.u0, K = p.u1, M = min(p.u2, 8u);
+  uint row = gid * 4u + sidx;
+  if (row >= N) return;
+  uint n_sb = K >> 8u;
+  uint g = lane >> 3u, in64 = (lane & 7u) * 8u;
+  device const uchar* rptr = W + ulong(row) * n_sb * 166ul;
+  float acc[8] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+  for (uint s = 0u; s < n_sb; s++) {
+    device const uchar* blk = rptr + ulong(s) * 166ul;
+    float eff = ink_mtl_f16(ink_mtl_ld_u16(blk)) * (float(blk[2u + g]) * (1.0f / 255.0f));
+    device const uchar* pl = blk + 6u;
+    uint lo = ink_mtl_ld_u32(pl + g * 32u + (in64 >> 1u));
+    uchar hb = pl[128u + g * 8u + (in64 >> 3u)];
+    uint k0 = s * 256u + g * 64u + in64;
+    float wv[8];
+    for (uint i = 0u; i < 8u; i++) {
+      uint q = ((lo >> (i * 4u)) & 15u) | (((uint(hb) >> i) & 1u) << 4u);
+      wv[i] = eff * (float(q) - 15.5f);
+    }
+    for (uint m = 0u; m < M; m++) {
+      device const float* xm = X + ulong(m) * K + k0;
+      float sub = 0.0f;
+      for (uint i = 0u; i < 8u; i++) sub = fma(wv[i], xm[i], sub);
+      acc[m] += sub;
+    }
+  }
+  for (uint m = 0u; m < M; m++) {
+    float v = simd_sum(acc[m]);
+    if (lane == 0u) Y[ulong(m) * N + row] = v;
+  }
+}
+
+// 15. Wave 2 Exact FP32 MoE Router (deterministic tie-break + renorm + zero FP16 drift)
+kernel void ink_mtl_moe_route_topk8_f32(
+    device const float*    x       [[buffer(0)]],
+    device const float*    w       [[buffer(1)]],
+    device const float*    b       [[buffer(2)]],
+    device int*            top_idx [[buffer(3)]],
+    device float*          top_w   [[buffer(4)]],
+    constant InkMtlParams& p       [[buffer(5)]],
+    uint m    [[threadgroup_position_in_grid]],
+    uint sidx [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  uint M = p.u0, D = p.u1, E = min(p.u2, 128u), K_used = min(p.u3, 8u);
+  if (m >= M) return;
+  threadgroup float s_sig[128];
+  threadgroup float s_sc[128];
+  device const float* xm = x + ulong(m) * D;
+  for (uint e = sidx; e < E; e += 8u) {
+    device const float* we = w + ulong(e) * D;
+    float dp = 0.0f;
+    for (uint d = lane; d < D; d += 32u) dp = fma(xm[d], we[d], dp);
+    dp = simd_sum(dp);
+    if (lane == 0u) {
+      float sig = 1.0f / (1.0f + exp(-dp));
+      s_sig[e] = sig;
+      s_sc[e] = sig + b[e];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (sidx == 0u) {
+    float v0 = (lane < E) ? s_sc[lane] : -2e30f;
+    float v1 = (lane + 32u < E) ? s_sc[lane + 32u] : -2e30f;
+    float v2 = (lane + 64u < E) ? s_sc[lane + 64u] : -2e30f;
+    float v3 = (lane + 96u < E) ? s_sc[lane + 96u] : -2e30f;
+    float sum = 0.0f;
+    for (uint k = 0u; k < K_used; k++) {
+      float bv = v0; int bi = int(lane);
+      if (v1 > bv || (v1 == bv && int(lane + 32u) < bi)) { bv = v1; bi = int(lane + 32u); }
+      if (v2 > bv || (v2 == bv && int(lane + 64u) < bi)) { bv = v2; bi = int(lane + 64u); }
+      if (v3 > bv || (v3 == bv && int(lane + 96u) < bi)) { bv = v3; bi = int(lane + 96u); }
+      for (ushort o = 16u; o > 0u; o >>= 1u) {
+        float ov = simd_shuffle_xor(bv, o);
+        int oi = simd_shuffle_xor(bi, o);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+      }
+      if (lane == 0u) {
+        top_idx[ulong(m) * K_used + k] = bi;
+        float wt = s_sig[bi];
+        top_w[ulong(m) * K_used + k] = wt;
+        sum += wt;
+      }
+      if (bi == int(lane)) v0 = -2e30f;
+      else if (bi == int(lane + 32u)) v1 = -2e30f;
+      else if (bi == int(lane + 64u)) v2 = -2e30f;
+      else if (bi == int(lane + 96u)) v3 = -2e30f;
+    }
+    if (lane == 0u) {
+      float inv = p.f0 / max(sum, 1e-20f);
+      for (uint k = 0u; k < K_used; k++) top_w[ulong(m) * K_used + k] *= inv;
+    }
+  }
+}
+
+// 16. Wave 2 On-GPU DSpark Block-8 Draft Head Projection + Softcap(30) + Argmax
+//     grid=(K_draft, 1, 1), tg=(256,1,1) -> produces up to 8 speculative draft token IDs in VRAM!
+kernel void ink_mtl_dspark_block8_draft(
+    device const float*      hidden    [[buffer(0)]], // [K_draft, D]
+    device const uchar*      lm_s5k    [[buffer(1)]], // S5_K sliced draft head [V_draft, D]
+    device const int*        vocab_map [[buffer(2)]], // optional top-V_draft -> full vocab ID map
+    device InkMtlDsparkState* state    [[buffer(3)]],
+    constant InkMtlParams&   p         [[buffer(4)]],
+    uint pos_k [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]],
+    uint sidx  [[simdgroup_index_in_threadgroup]],
+    uint lane  [[thread_index_in_simdgroup]]) {
+  uint V = p.u0, D = p.u1, K_draft = min(p.u2, 8u), has_map = p.u3;
+  float cap = p.f0;
+  if (pos_k >= K_draft) return;
+  device const float* xm = hidden + ulong(pos_k) * D;
+  uint n_sb = D >> 8u;
+  uint g = lane >> 3u, in64 = (lane & 7u) * 8u;
+  float best_v = -3.4e38f;
+  int   best_i = 0;
+
+  for (uint r = sidx; r < V; r += 8u) {
+    device const uchar* rptr = lm_s5k + ulong(r) * n_sb * 166ul;
+    float acc = 0.0f;
+    for (uint s = 0u; s < n_sb; s++) {
+      device const uchar* blk = rptr + ulong(s) * 166ul;
+      float eff = ink_mtl_f16(ink_mtl_ld_u16(blk)) * (float(blk[2u + g]) * (1.0f / 255.0f));
+      device const uchar* pl = blk + 6u;
+      uint lo = ink_mtl_ld_u32(pl + g * 32u + (in64 >> 1u));
+      uchar hb = pl[128u + g * 8u + (in64 >> 3u)];
+      uint k0 = s * 256u + g * 64u + in64;
+      float sub = 0.0f;
+      for (uint i = 0u; i < 8u; i++) {
+        uint q = ((lo >> (i * 4u)) & 15u) | (((uint(hb) >> i) & 1u) << 4u);
+        sub = fma(float(q) - 15.5f, xm[k0 + i], sub);
+      }
+      acc = fma(eff, sub, acc);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+      if (cap > 0.0f) acc = cap * tanh(acc / cap);
+      if (acc > best_v || (acc == best_v && int(r) < best_i)) {
+        best_v = acc;
+        best_i = int(r);
+      }
+    }
+  }
+  threadgroup float sh_v[8];
+  threadgroup int   sh_i[8];
+  if (lane == 0u) { sh_v[sidx] = best_v; sh_i[sidx] = best_i; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float fv = sh_v[0]; int fi = sh_i[0];
+    for (uint i = 1u; i < 8u; i++) {
+      if (sh_v[i] > fv || (sh_v[i] == fv && sh_i[i] < fi)) { fv = sh_v[i]; fi = sh_i[i]; }
+    }
+    state->draft_ids[pos_k] = (has_map != 0u) ? vocab_map[fi] : fi;
+  }
+}
+
+// 17. Wave 2 On-GPU DSpark Tree-8 Greedy Verification & Longest-Prefix Accept
+//     grid=(1,1,1), tg=(32,1,1) -> compares target argmax[0..K_draft] vs draft_ids[0..K_draft-1]!
+kernel void ink_mtl_dspark_tree8_verify(
+    device const int*         target_argmax [[buffer(0)]], // [K_draft + 1]
+    device InkMtlDsparkState* state         [[buffer(1)]],
+    constant InkMtlParams&    p             [[buffer(2)]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  uint K_draft = min(p.u0, 8u);
+  if (lane == 0u) {
+    int acc = 0;
+    uint mask = 0u;
+    for (uint k = 0u; k < K_draft; k++) {
+      if (target_argmax[k] == state->draft_ids[k]) {
+        acc++;
+        mask |= (1u << k);
+      } else {
+        break;
+      }
+    }
+    state->accepted_count = acc;
+    state->bonus_token = target_argmax[acc];
+    state->tree_mask = mask;
+  }
+}

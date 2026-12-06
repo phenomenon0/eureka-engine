@@ -1,0 +1,259 @@
+// backends/vulkan/shaders/g4_moe.comp — Gemma-4 MoE Top-8 Router (Pure FP32) + Shared/Routed FFN Shaders
+// Compiled with -DG4_MOE_OP=0..6:
+//   0: router_f32        (Pure FP32 W[E,H] @ X[M,H]^T -> logits[M,E], Local=128)
+//   1: router_topk8      (Softmax(E<=128) -> Top-8 tie-break smaller idx -> renorm -> * down_scale[e], Local=128)
+//   2: shexp_gu_geglu_q8 (Fused M=1 Shared-MLP Gate+Up+GeGLU DP4A, Local=128)
+//   3: moe_gu_geglu_q8   (MoE Top-8 Gate+Up+GeGLU DP4A, Grid=((ff_exp+3)/4, M*k_used, 1), Local=128)
+//   4: moe_dn_reduce_q8  (MoE Top-8 Down+Weighted-Sum DP4A, Grid=((H+3)/4, M, 1), Local=128)
+//   5: moe_gu_geglu_f32  (--exact FP32 MoE Gate+Up+GeGLU, Local=128)
+//   6: moe_dn_reduce_f32 (--exact FP32 MoE Down+Weighted-Sum, Local=128)
+layout(local_size_x = 128) in;
+
+layout(push_constant) uniform PC {
+  uint64_t p0;
+  uint64_t p1;
+  uint64_t p2;
+  uint64_t p3;
+  uint64_t p4;
+  uint64_t p5; // exp_stride_bytes or extra ptr
+  uint     u0;
+  uint     u1;
+  uint     u2;
+  uint     u3;
+  uint     u4;
+  uint     u5;
+} pc; // 72 bytes <= 128B!
+
+shared float s_red[4][32];
+
+float reduce32_l0(float v, uint w, uint l) {
+  if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+  s_red[w][l] = v;
+  barrier();
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    if (l < off) s_red[w][l] += s_red[w][l + off];
+    barrier();
+  }
+  float r = s_red[w][0];
+  barrier();
+  return r;
+}
+
+#if G4_MOE_OP == 1
+shared float s_prob[128];
+shared float s_mv[128];
+shared int   s_mi[128];
+shared int   s_oids[16];
+shared float s_ows[16];
+#endif
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u;
+  uint l = tid & 31u;
+
+#if G4_MOE_OP == 0
+  // router_f32: p0=W[E,H], p1=X[M,H], p2=logits[M,E]; u0=M, u1=E, u2=H
+  uint e = gl_WorkGroupID.x * 4u + w;
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.u0) return;
+  bool valid = (e < pc.u1);
+  float acc = 0.0;
+  if (valid) {
+    uint64_t wr = pc.p0 + uint64_t(e) * uint64_t(pc.u2) * 4ul;
+    uint64_t xr = pc.p1 + uint64_t(m) * uint64_t(pc.u2) * 4ul;
+    uint nv = pc.u2 >> 2u;
+    for (uint i = l; i < nv; i += 32u) {
+      vec4 wv = Vec4Buf(wr + uint64_t(i) * 16ul).d[0];
+      vec4 xv = Vec4Buf(xr + uint64_t(i) * 16ul).d[0];
+      acc = fma(wv.x, xv.x, fma(wv.y, xv.y, fma(wv.z, xv.z, fma(wv.w, xv.w, acc))));
+    }
+  }
+  float v = reduce32_l0(acc, w, l);
+  if (valid && l == 0u) st_f32_64(pc.p2, uint64_t(m) * uint64_t(pc.u1) + uint64_t(e), v);
+
+#elif G4_MOE_OP == 1
+  // router_topk8: p0=logits[M,E], p1=down_scale[E], p2=top_ids[M,k], p3=top_w[M,k]; u0=M, u1=E(<=128), u2=k_used(<=16)
+  uint m = gl_WorkGroupID.x;
+  if (m >= pc.u0) return;
+  uint E = pc.u1, K_used = pc.u2;
+  uint64_t src = pc.p0 + uint64_t(m) * uint64_t(E) * 4ul;
+  float lv = (tid < E) ? F32Buf(src).d[tid] : -3.4e38;
+  s_mv[tid] = lv;
+  barrier();
+  for (uint off = 64u; off > 0u; off >>= 1u) {
+    if (tid < off) s_mv[tid] = max(s_mv[tid], s_mv[tid + off]);
+    barrier();
+  }
+  float mx = s_mv[0];
+  barrier();
+
+  float ev = (tid < E) ? exp(lv - mx) : 0.0;
+  s_mv[tid] = ev;
+  barrier();
+  for (uint off = 64u; off > 0u; off >>= 1u) {
+    if (tid < off) s_mv[tid] += s_mv[tid + off];
+    barrier();
+  }
+  float inv_sm = 1.0 / s_mv[0];
+  barrier();
+  s_prob[tid] = (tid < E) ? (ev * inv_sm) : -2.0;
+  barrier();
+
+  float top_sum = 0.0;
+  for (uint k = 0u; k < K_used; k++) {
+    s_mv[tid] = s_prob[tid];
+    s_mi[tid] = int(tid);
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+      if (tid < off) {
+        float ov = s_mv[tid + off];
+        int   oi = s_mi[tid + off];
+        if (ov > s_mv[tid] || (ov == s_mv[tid] && oi < s_mi[tid])) {
+          s_mv[tid] = ov;
+          s_mi[tid] = oi;
+        }
+      }
+      barrier();
+    }
+    int bi = s_mi[0];
+    float bv = s_mv[0];
+    if (tid == 0u) {
+      s_oids[k] = bi;
+      s_ows[k]  = bv;
+      s_prob[bi] = -2.0;
+    }
+    top_sum += bv;
+    barrier();
+  }
+  if (tid < K_used) {
+    float inv_top = 1.0 / max(top_sum, 6.103515625e-5);
+    int eid = s_oids[tid];
+    float ds = (pc.p1 != 0ul) ? F32Buf(pc.p1).d[eid] : 1.0;
+    I32WBuf(pc.p2 + (uint64_t(m) * uint64_t(K_used) + uint64_t(tid)) * 4ul).d[0] = eid;
+    F32WBuf(pc.p3 + (uint64_t(m) * uint64_t(K_used) + uint64_t(tid)) * 4ul).d[0] = s_ows[tid] * inv_top * ds;
+  }
+
+#elif G4_MOE_OP == 2
+  // shexp_gu_geglu_q8 (M=1): p0=w_gate, p1=w_up, p2=x_q8, p3=act_f32; u0=ty, u1=H, u2=inter
+  uint r = gl_WorkGroupID.x * 4u + w;
+  bool valid = (r < pc.u2);
+  float gp = 0.0, up = 0.0;
+  if (valid) {
+    uint64_t rb = g4_row_bytes(pc.u0, pc.u1);
+    uint64_t rg = pc.p0 + uint64_t(r) * rb;
+    uint64_t ru = pc.p1 + uint64_t(r) * rb;
+    gp = g4_w32_generic(rg, pc.u0, pc.p2, pc.u1, l);
+    up = g4_w32_generic(ru, pc.u0, pc.p2, pc.u1, l);
+  }
+  float gv = reduce32_l0(gp, w, l);
+  float uv = reduce32_l0(up, w, l);
+  if (valid && l == 0u) F32WBuf(pc.p3).d[r] = g4_gelu(gv) * uv;
+
+#elif G4_MOE_OP == 3
+  // moe_gu_geglu_q8: p0=w_gu_exps, p1=top_ids, p2=x_q8, p3=act_f32, p5=exp_stride_bytes;
+  //                  u0=ty, u1=M, u2=H, u3=ff_exp, u4=k_used
+  uint slot = gl_WorkGroupID.y;
+  uint m = slot / pc.u4;
+  if (m >= pc.u1) return;
+  uint r = gl_WorkGroupID.x * 4u + w;
+  bool valid = (r < pc.u3);
+  float gp = 0.0, up = 0.0;
+  if (valid) {
+    int e = I32Buf(pc.p1).d[slot];
+    uint64_t xq = pc.p2 + uint64_t(m) * uint64_t(pc.u2 >> 5u) * 40ul;
+    uint64_t rb = g4_row_bytes(pc.u0, pc.u2);
+    uint64_t rg = pc.p0 + uint64_t(e) * pc.p5 + uint64_t(r) * rb;
+    uint64_t ru = rg + uint64_t(pc.u3) * rb;
+    gp = (pc.u0 == G4_TY_Q5_K) ? g4_w32_q5_k(rg, xq, pc.u2, l) : g4_w32_generic(rg, pc.u0, xq, pc.u2, l);
+    up = (pc.u0 == G4_TY_Q5_K) ? g4_w32_q5_k(ru, xq, pc.u2, l) : g4_w32_generic(ru, pc.u0, xq, pc.u2, l);
+  }
+  float gv = reduce32_l0(gp, w, l);
+  float uv = reduce32_l0(up, w, l);
+  if (valid && l == 0u) {
+    st_f32_64(pc.p3, uint64_t(slot) * uint64_t(pc.u3) + uint64_t(r), g4_gelu(gv) * uv);
+  }
+
+#elif G4_MOE_OP == 4
+  // moe_dn_reduce_q8: p0=w_dn_exps, p1=top_ids, p2=top_w, p3=act_q8, p4=out, p5=exp_stride_bytes;
+  //                   u0=ty, u1=M, u2=H, u3=ff_exp, u4=k_used
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.u1) return;
+  uint r = gl_WorkGroupID.x * 4u + w;
+  bool valid = (r < pc.u2);
+  float tot = 0.0;
+  uint64_t rb = g4_row_bytes(pc.u0, pc.u3);
+  uint64_t slot_q_stride = uint64_t(pc.u3 >> 5u) * 40ul;
+  for (uint k = 0u; k < pc.u4; k++) {
+    uint slot = m * pc.u4 + k;
+    float part = 0.0;
+    float tw = 0.0;
+    if (valid) {
+      int e = I32Buf(pc.p1).d[slot];
+      tw = F32Buf(pc.p2).d[slot];
+      uint64_t row = pc.p0 + uint64_t(e) * pc.p5 + uint64_t(r) * rb;
+      uint64_t xq  = pc.p3 + uint64_t(slot) * slot_q_stride;
+      if (pc.u0 == G4_TY_Q5_1)          part = g4_w32_q5_1(row, xq, pc.u3, l);
+      else if (pc.u0 == G4_TY_Q8_SPLIT) part = g4_w32_q8_split(row, xq, pc.u3, l);
+      else                              part = g4_w32_generic(row, pc.u0, xq, pc.u3, l);
+    }
+    float v = reduce32_l0(part, w, l);
+    if (valid && l == 0u) tot = fma(tw, v, tot);
+  }
+  if (valid && l == 0u) st_f32_64(pc.p4, uint64_t(m) * uint64_t(pc.u2) + uint64_t(r), tot);
+
+#elif G4_MOE_OP == 5
+  // moe_gu_geglu_f32: p0=w_gu_exps, p1=top_ids, p2=x_f32, p3=act_f32, p5=exp_stride_bytes;
+  //                   u0=ty, u1=M, u2=H, u3=ff_exp, u4=k_used
+  uint slot = gl_WorkGroupID.y;
+  uint m = slot / pc.u4;
+  if (m >= pc.u1) return;
+  uint r = gl_WorkGroupID.x * 4u + w;
+  bool valid = (r < pc.u3);
+  float gp = 0.0, up = 0.0;
+  if (valid) {
+    int e = I32Buf(pc.p1).d[slot];
+    uint64_t xr = pc.p2 + uint64_t(m) * uint64_t(pc.u2) * 4ul;
+    uint64_t rb = g4_row_bytes(pc.u0, pc.u2);
+    uint64_t rg = pc.p0 + uint64_t(e) * pc.p5 + uint64_t(r) * rb;
+    uint64_t ru = rg + uint64_t(pc.u3) * rb;
+    for (uint k = l; k < pc.u2; k += 32u) {
+      float xv = F32Buf(xr).d[k];
+      gp = fma(g4_dequant_elem(rg, pc.u0, k, pc.u2), xv, gp);
+      up = fma(g4_dequant_elem(ru, pc.u0, k, pc.u2), xv, up);
+    }
+  }
+  float gv = reduce32_l0(gp, w, l);
+  float uv = reduce32_l0(up, w, l);
+  if (valid && l == 0u) {
+    st_f32_64(pc.p3, uint64_t(slot) * uint64_t(pc.u3) + uint64_t(r), g4_gelu(gv) * uv);
+  }
+
+#elif G4_MOE_OP == 6
+  // moe_dn_reduce_f32: p0=w_dn_exps, p1=top_ids, p2=top_w, p3=act_f32, p4=out, p5=exp_stride_bytes;
+  //                    u0=ty, u1=M, u2=H, u3=ff_exp, u4=k_used
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.u1) return;
+  uint r = gl_WorkGroupID.x * 4u + w;
+  bool valid = (r < pc.u2);
+  float tot = 0.0;
+  uint64_t rb = g4_row_bytes(pc.u0, pc.u3);
+  for (uint k = 0u; k < pc.u4; k++) {
+    uint slot = m * pc.u4 + k;
+    float part = 0.0;
+    float tw = 0.0;
+    if (valid) {
+      int e = I32Buf(pc.p1).d[slot];
+      tw = F32Buf(pc.p2).d[slot];
+      uint64_t row = pc.p0 + uint64_t(e) * pc.p5 + uint64_t(r) * rb;
+      uint64_t xr  = pc.p3 + uint64_t(slot) * uint64_t(pc.u3) * 4ul;
+      for (uint j = l; j < pc.u3; j += 32u) {
+        part = fma(g4_dequant_elem(row, pc.u0, j, pc.u3), F32Buf(xr).d[j], part);
+      }
+    }
+    float v = reduce32_l0(part, w, l);
+    if (valid && l == 0u) tot = fma(tw, v, tot);
+  }
+  if (valid && l == 0u) st_f32_64(pc.p4, uint64_t(m) * uint64_t(pc.u2) + uint64_t(r), tot);
+#endif
+}

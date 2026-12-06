@@ -103,3 +103,30 @@ export async function gguf_read_multi(readers, opts = {}) {
   }
   return base;
 }
+
+/** Detect Eureka model family & Phase C/D/E capabilities from a parsed GGUF header. */
+export function gguf_detect_arch(g) {
+  const kv = g?.kv || {};
+  const arch = kv["general.architecture"] || "unknown";
+  const k = (n) => kv[`${arch}.${n}`];
+  const isGemma4 = arch === "gemma4";
+  const isQwen4 = arch === "qwen4exp";
+  const isInkling = arch === "inkling2_loop" || arch === "inkling";
+  const isQwen35 = arch === "qwen35" || arch === "qwen35moe" || arch === "clef";
+  const headT = (g?.tensors || []).find(t => t.name === "output.weight")
+             || (g?.tensors || []).find(t => t.name === "token_embd.weight");
+  const nextn = k("nextn_predict_layers") ?? 0;
+  return {
+    arch,
+    isGemma4,
+    isQwen4,
+    isInkling,
+    isQwen35,
+    supported: isGemma4 || isQwen4 || isQwen35 || isInkling,
+    headType: headT?.type ?? null,
+    q6kBp3Eligible: Boolean(isQwen4 && headT?.type === "Q6_K"),
+    mtpMaxK: isQwen4 ? Math.min(6, Math.max(4, nextn)) : nextn,
+    slidingWindow: isGemma4 ? (k("attention.sliding_window") ?? 1024) : 0,
+    softcap: isGemma4 ? (k("final_logit_softcapping") ?? 30.0) : 0.0,
+  };
+}

@@ -8,11 +8,13 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "llb_vulkan_gemv.h"
+#include "llb_qwen4_vulkan.h"
+#include "llb_gemma4_vulkan.h"
 #include "generated/llb_vulkan_spv.h"
 #include "generated/llb_vulkan_turbo_spv.h"
 #include "generated/llb_vulkan_turbo_ext_spv.h"
 #include "../../host/llb_formats.h"
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(LLB_VULKAN_INKLING)
 #include "../../host/llb_inkling_vk.h"
 #endif
 
@@ -1751,7 +1753,7 @@ int llb_vk_mem_info(size_t *free_b, size_t *total_b) {
   return 0;
 }
 
-#ifndef _WIN32
+#if !defined(_WIN32) || defined(LLB_VULKAN_INKLING)
 // ============================================================================
 // Unified `engine_vulkan --inkling` Runtime (Vulkan 1.3 BDA + DP4A + CoopMat)
 // Wires host/llb_inkling_vk.h directly into the single engine_vulkan binary
@@ -2127,4 +2129,46 @@ int llb_inkling_vulkan_main(int argc, char **argv) {
   ink_meta_free(&meta);
   return 0;
 }
-#endif // !_WIN32
+#endif // !defined(_WIN32) || defined(LLB_VULKAN_INKLING)
+
+// ============================================================================
+// Unified `engine_vulkan` Entry Dispatcher:
+//   Single binary routes Qwen3.5 + Qwen4 (`--qwen4`) + Inkling (`--inkling`) +
+//   Gemma-4-26B-A4B (`--gemma4` or auto-detected `general.architecture == "gemma4"`).
+// ============================================================================
+extern int llb_engine_cpu_main(int argc, char **argv);
+
+int llb_vulkan_unified_main(int argc, char **argv);
+int llb_vulkan_unified_main(int argc, char **argv) {
+  int is_gemma4 = 0;
+  int is_qwen4  = 0;
+  int is_ink    = 0;
+  for (int i = 1; i < argc; i++) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--gemma4")) { is_gemma4 = 1; break; }
+    if (!strcmp(a, "--qwen4"))  { is_qwen4  = 1; break; }
+    if (!strcmp(a, "--inkling") || strstr(a, ".strata") != NULL) { is_ink = 1; break; }
+  }
+  if (!is_gemma4 && !is_qwen4 && !is_ink) {
+    for (int i = 1; i < argc; i++) {
+      const char *a = argv[i];
+      if (a[0] != '-' && strstr(a, ".gguf") != NULL) {
+        if (llb_gemma4_vk_is_gemma4(a)) { is_gemma4 = 1; break; }
+        if (llb_qwen4_vk_is_qwen4exp(a)) { is_qwen4 = 1; break; }
+      }
+    }
+  }
+  if (!is_gemma4 && !is_qwen4 && !is_ink) {
+    const char *gg = getenv("LLB_GGUF");
+    if (gg && *gg) {
+      if (llb_gemma4_vk_is_gemma4(gg)) is_gemma4 = 1;
+      else if (llb_qwen4_vk_is_qwen4exp(gg)) is_qwen4 = 1;
+    }
+  }
+  if (is_gemma4) return llb_gemma4_vulkan_main(argc, argv);
+  if (is_qwen4)  return llb_qwen4_vulkan_main(argc, argv);
+#if !defined(_WIN32) || defined(LLB_VULKAN_INKLING)
+  if (is_ink)    return llb_inkling_vulkan_main(argc, argv);
+#endif
+  return llb_engine_cpu_main(argc, argv);
+}

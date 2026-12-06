@@ -128,4 +128,12 @@ done
 (cd "$O" && clang -DBEND_METAL=1 -x objective-c -fobjc-arc -fmodules -fmodules-cache-path="$O/modules" \
   -std=c11 -O3 -ffp-contract=off sys1mac.c -x none obj/*.o -L/opt/homebrew/opt/openblas/lib -lopenblas -lpthread -lm \
   -o sys1mac)
+# Optional Metal 4 Gemma-4-26B-A4B + Inkling Wave 2 metallibs (co-built cleanly alongside sys1mac without altering pinned SHA256SUMS!)
+if [ -f "$here/llb_gemma4_metal.metal" ] && xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+  xcrun -sdk macosx metal -std=metal3.2 -O3 -c "$here/llb_gemma4_metal.metal" -o "$O/llb_gemma4_metal.air"
+  xcrun -sdk macosx metallib "$O/llb_gemma4_metal.air" -o "$O/llb_gemma4_metal.metallib"
+  xcrun -sdk macosx metal -std=metal3.2 -O3 -c "$here/llb_inkling_metal.metal" -o "$O/llb_inkling_metal.air"
+  xcrun -sdk macosx metallib "$O/llb_inkling_metal.air" -o "$O/llb_inkling_metal.metallib"
+  echo "Metal 4 Gemma-4 (--gemma4) & Inkling Wave 2 metallibs built in $O"
+fi
 shasum -a 256 "$O/sys1mac.c" "$O/sys1mac" "$O"/obj/*.o

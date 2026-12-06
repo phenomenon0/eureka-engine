@@ -15,16 +15,22 @@
 //     non-multiple-of-4 N/V shapes predicate loads/stores on `in_bounds`
 //     with zero early returns before barriers.
 //
-// Entry points (9/9 core Inkling 2 Mini ops):
-//   0: ink_wg_rms_norm     (RMSNorm eps=1e-6, D=2304)
-//   1: ink_wg_linear_q8row (Q8_ROW planar [N*4 scales + N*K int8], any N)
-//   2: ink_wg_linear_s5k   (S5_K 166B/256 sym 5-bit superblocks, any N)
-//   3: ink_wg_moe_sf4_gu   (SF4 NVFP4 Gate+Up + SiTU(4,25) fused, 128xTop-8)
-//   4: ink_wg_moe_sf4_dn   (SF4 NVFP4 Down + 8-way deterministic reduce)
-//   5: ink_wg_flash_gqa    (Flash-GQA 24:8, hd=128, 8-warp split-K + sink + gate)
-//   6: ink_wg_sconv4_seq   (ShortConv4 sequential depthwise conv + residual)
-//   7: ink_wg_moe_route    (MoE Router Top-8 / 128 Sigmoid + Bias + renorm)
-//   8: ink_wg_unembed_s5k  (S5_K Unembed + Softcap(30) partial argmax, any V)
+// Entry points (15 total — 9 Wave 1 core + 6 Wave 2 Inkling 2 Mini ops):
+//   0: ink_wg_rms_norm         (RMSNorm eps=1e-6, D=2304)
+//   1: ink_wg_linear_q8row     (Q8_ROW planar [N*4 scales + N*K int8], any N)
+//   2: ink_wg_linear_s5k       (S5_K 166B/256 sym 5-bit superblocks, any N)
+//   3: ink_wg_moe_sf4_gu       (SF4 NVFP4 Gate+Up + SiTU(4,25) fused, 128xTop-8)
+//   4: ink_wg_moe_sf4_dn       (SF4 NVFP4 Down + 8-way deterministic reduce)
+//   5: ink_wg_flash_gqa        (Flash-GQA 24:8, hd=128, 8-warp split-K + sink + gate)
+//   6: ink_wg_sconv4_seq       (ShortConv4 sequential depthwise conv + residual)
+//   7: ink_wg_moe_route        (MoE Router Top-8 / 128 Sigmoid + Bias + renorm)
+//   8: ink_wg_unembed_s5k      (S5_K Unembed + Softcap(30) partial argmax, any V)
+//   9: ink_wg_rms_norm_q8      (Wave 2: Fused RMSNorm + symmetric INT8 pack + row scale)
+//  10: ink_wg_linear_q8_vec4   (Wave 2: Vectorized Q8_ROW x packed Q8_ACT integer DP4A GEMM)
+//  11: ink_wg_linear_s5k_vec4  (Wave 2: Vectorized S5_K Low-M verify / decode GEMM)
+//  12: ink_wg_moe_sf4_vec4     (Wave 2: Vectorized SF4 NVFP4 Low-M Gate+Up + SiTU(4,25))
+//  13: ink_wg_moe_route_f32    (Wave 2: Exact FP32 MoE Router Top-8 / 128 w/ deterministic tie-break)
+//  14: ink_wg_dspark_block8_draft (Wave 2: On-GPU DSpark Block-8 / Tree-8 draft & verify)
 // ============================================================================
 
 struct InkParams {
@@ -731,5 +737,463 @@ fn ink_wg_unembed_s5k(
     }
     b_y[wg.x] = select(-3e38, u.f0 * tanh(b2 / u.f0), b2 > -1e38);
     b_i0[wg.x] = i2;
+  }
+}
+
+// ============================================================================
+// WAVE 2 OPS (9..14): Fused RMSNorm-Q8, Vec4/DP4A Q8/S5_K/SF4, Exact FP32
+//                     MoE Router, and On-GPU DSpark Block-8 Draft/Verify
+// ============================================================================
+
+// Portable 4x INT8 signed dot product (baseline WebGPU 1.0 DP4A equivalent)
+fn dp4a_i8(a: u32, b: u32) -> i32 {
+  let a0 = bitcast<i32>(a << 24u) >> 24u;
+  let a1 = bitcast<i32>(a << 16u) >> 24u;
+  let a2 = bitcast<i32>(a <<  8u) >> 24u;
+  let a3 = bitcast<i32>(a)        >> 24u;
+  let b0 = bitcast<i32>(b << 24u) >> 24u;
+  let b1 = bitcast<i32>(b << 16u) >> 24u;
+  let b2 = bitcast<i32>(b <<  8u) >> 24u;
+  let b3 = bitcast<i32>(b)        >> 24u;
+  return a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
+}
+
+// ============================================================================
+// OP 9: Wave 2 Fused RMSNorm + Dynamic Symmetric INT8 Pack (4xi8 per i32 word)
+// Bindings: b_x=x [M,D], b_a0=w [D], b_rw1=y_f32 [M,D], b_i0=y_q8 [M,D/4],
+//           b_y=row_scale [M]; u0=M, u1=D, u2=write_f32, f0=eps (1e-6)
+// Dispatch: (M, 1, 1), workgroup_size(256)
+// ============================================================================
+@compute @workgroup_size(256, 1, 1)
+fn ink_wg_rms_norm_q8(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let m = wg.x;
+  let tid = lid.x;
+  let M = u.u0;
+  let D = u.u1;
+  let write_f32 = u.u2;
+  let eps = select(1e-6, u.f0, u.f0 > 0.0);
+  if (m >= M) { return; }
+
+  let base = m * D;
+  var ss: f32 = 0.0;
+  for (var d: u32 = tid; d < D; d = d + 256u) {
+    let v = b_x[base + d];
+    ss = fma(v, v, ss);
+  }
+  sh_f[tid] = ss;
+  workgroupBarrier();
+  for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+    if (tid < s) { sh_f[tid] = sh_f[tid] + sh_f[tid + s]; }
+    workgroupBarrier();
+  }
+  let inv_rms = inverseSqrt(sh_f[0] / f32(D) + eps);
+
+  var amax: f32 = 0.0;
+  for (var d: u32 = tid; d < D; d = d + 256u) {
+    let nv = b_x[base + d] * inv_rms * b_a0[d];
+    amax = max(amax, abs(nv));
+    if (write_f32 != 0u) { b_rw1[base + d] = nv; }
+  }
+  sh_f[tid] = amax;
+  workgroupBarrier();
+  for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+    if (tid < s) { sh_f[tid] = max(sh_f[tid], sh_f[tid + s]); }
+    workgroupBarrier();
+  }
+  let row_sc = max(sh_f[0] / 127.0, 1e-12);
+  let inv_sc = 1.0 / row_sc;
+  if (tid == 0u) { b_y[m] = row_sc; }
+
+  let d4 = D >> 2u;
+  let qbase = m * d4;
+  for (var j: u32 = tid; j < d4; j = j + 256u) {
+    let k = base + j * 4u;
+    let v0 = clamp(round(b_x[k + 0u] * inv_rms * b_a0[j * 4u + 0u] * inv_sc), -127.0, 127.0);
+    let v1 = clamp(round(b_x[k + 1u] * inv_rms * b_a0[j * 4u + 1u] * inv_sc), -127.0, 127.0);
+    let v2 = clamp(round(b_x[k + 2u] * inv_rms * b_a0[j * 4u + 2u] * inv_sc), -127.0, 127.0);
+    let v3 = clamp(round(b_x[k + 3u] * inv_rms * b_a0[j * 4u + 3u] * inv_sc), -127.0, 127.0);
+    let p = (u32(i32(v0)) & 0xffu)
+          | ((u32(i32(v1)) & 0xffu) << 8u)
+          | ((u32(i32(v2)) & 0xffu) << 16u)
+          | ((u32(i32(v3)) & 0xffu) << 24u);
+    b_i0[qbase + j] = bitcast<i32>(p);
+  }
+}
+
+// ============================================================================
+// OP 10: Wave 2 Vectorized Q8_ROW x Q8_ACT DP4A Linear GEMV/Low-M GEMM
+// Bindings: b_w=W_q8row (u32), b_u1=X_q8_packed [M,K/4] (u32), b_a0=X_sc [M],
+//           b_y=Y [M,N]; u0=N, u1=K, u2=M, u3=w_byte_off, u4=add_res
+// Dispatch: ((N+3)/4, M, 1), workgroup_size(128) — 100% barrier-uniform!
+// ============================================================================
+@compute @workgroup_size(128, 1, 1)
+fn ink_wg_linear_q8_vec4(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let tid = lid.x;
+  let w = tid >> 5u;
+  let l = tid & 31u;
+  let N = u.u0;
+  let K = u.u1;
+  let M = u.u2;
+  let add_res = u.u4;
+  let row = wg.x * 4u + w;
+  let m = wg.y;
+  let in_bounds = (m < M) && (row < N);
+
+  var acc_f: f32 = 0.0;
+  if (in_bounds) {
+    let w_off = u.u3;
+    let wsc = bw_f32_al4(w_off + row * 4u);
+    let xsc = b_a0[m];
+    let qw_base = (w_off + N * 4u + row * K) >> 2u;
+    let k4 = K >> 2u;
+    let qx_base = m * k4;
+    var isum: i32 = 0;
+    for (var j: u32 = l; j < k4; j = j + 32u) {
+      isum = isum + dp4a_i8(b_w[qw_base + j], b_u1[qx_base + j]);
+    }
+    acc_f = f32(isum) * (wsc * xsc);
+  }
+
+  let base = w * 32u;
+  sh_f[base + l] = acc_f;
+  workgroupBarrier();
+  if (l < 16u) { sh_f[base + l] = sh_f[base + l] + sh_f[base + l + 16u]; }
+  workgroupBarrier();
+  if (l < 8u)  { sh_f[base + l] = sh_f[base + l] + sh_f[base + l + 8u]; }
+  workgroupBarrier();
+  if (l < 4u)  { sh_f[base + l] = sh_f[base + l] + sh_f[base + l + 4u]; }
+  workgroupBarrier();
+  if (in_bounds && l == 0u) {
+    let val = sh_f[base] + sh_f[base + 1u] + sh_f[base + 2u] + sh_f[base + 3u];
+    let dst = m * N + row;
+    b_y[dst] = select(val, b_y[dst] + val, add_res != 0u);
+  }
+}
+
+// ============================================================================
+// OP 11: Wave 2 Vectorized S5_K Low-M Verify GEMM (2x token-reuse per weight read)
+// Bindings: b_w=W_s5k (u32), b_x=X [M,K], b_y=Y [M,N]; u0=N, u1=K, u2=M, u3=w_byte_off
+// Dispatch: ((N+3)/4, (M+1)/2, 1), workgroup_size(128) — 100% barrier-uniform!
+// ============================================================================
+@compute @workgroup_size(128, 1, 1)
+fn ink_wg_linear_s5k_vec4(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let tid = lid.x;
+  let w = tid >> 5u;
+  let l = tid & 31u;
+  let N = u.u0;
+  let K = u.u1;
+  let M = u.u2;
+  let row = wg.x * 4u + w;
+  let m0 = wg.y * 2u;
+  let m1 = m0 + 1u;
+  let ok0 = (m0 < M) && (row < N);
+  let ok1 = (m1 < M) && (row < N);
+
+  var acc0: f32 = 0.0;
+  var acc1: f32 = 0.0;
+  if (ok0) {
+    let n_sb = K >> 8u;
+    let rbase = u.u3 + row * n_sb * 166u;
+    let g = l >> 3u;
+    let in64 = (l & 7u) * 8u;
+    for (var s: u32 = 0u; s < n_sb; s = s + 1u) {
+      let blk = rbase + s * 166u;
+      let d_sb = bw_f16_al2(blk);
+      let eff = d_sb * (f32(bw_u8(blk + 2u + g)) * (1.0 / 255.0));
+      let pl = blk + 6u;
+      let lo = bw_u32_al2(pl + g * 32u + (in64 >> 1u));
+      let hb = bw_u8(pl + 128u + g * 8u + (in64 >> 3u));
+      let w0 = vec4<f32>(
+        f32(((lo >>  0u) & 15u) | (((hb >> 0u) & 1u) << 4u)) - 15.5,
+        f32(((lo >>  4u) & 15u) | (((hb >> 1u) & 1u) << 4u)) - 15.5,
+        f32(((lo >>  8u) & 15u) | (((hb >> 2u) & 1u) << 4u)) - 15.5,
+        f32(((lo >> 12u) & 15u) | (((hb >> 3u) & 1u) << 4u)) - 15.5
+      );
+      let w1 = vec4<f32>(
+        f32(((lo >> 16u) & 15u) | (((hb >> 4u) & 1u) << 4u)) - 15.5,
+        f32(((lo >> 20u) & 15u) | (((hb >> 5u) & 1u) << 4u)) - 15.5,
+        f32(((lo >> 24u) & 15u) | (((hb >> 6u) & 1u) << 4u)) - 15.5,
+        f32(((lo >> 28u) & 15u) | (((hb >> 7u) & 1u) << 4u)) - 15.5
+      );
+      let k_rel = s * 256u + g * 64u + in64;
+      let k0 = m0 * K + k_rel;
+      let x0a = vec4<f32>(b_x[k0], b_x[k0 + 1u], b_x[k0 + 2u], b_x[k0 + 3u]);
+      let x0b = vec4<f32>(b_x[k0 + 4u], b_x[k0 + 5u], b_x[k0 + 6u], b_x[k0 + 7u]);
+      acc0 = fma(eff, dot(w0, x0a) + dot(w1, x0b), acc0);
+      if (ok1) {
+        let k1 = m1 * K + k_rel;
+        let x1a = vec4<f32>(b_x[k1], b_x[k1 + 1u], b_x[k1 + 2u], b_x[k1 + 3u]);
+        let x1b = vec4<f32>(b_x[k1 + 4u], b_x[k1 + 5u], b_x[k1 + 6u], b_x[k1 + 7u]);
+        acc1 = fma(eff, dot(w0, x1a) + dot(w1, x1b), acc1);
+      }
+    }
+  }
+
+  let base = w * 32u;
+  sh_f[base + l] = acc0;
+  sh_f2[base + l] = acc1;
+  workgroupBarrier();
+  if (l < 16u) {
+    sh_f[base + l]  = sh_f[base + l]  + sh_f[base + l + 16u];
+    sh_f2[base + l] = sh_f2[base + l] + sh_f2[base + l + 16u];
+  }
+  workgroupBarrier();
+  if (l < 8u) {
+    sh_f[base + l]  = sh_f[base + l]  + sh_f[base + l + 8u];
+    sh_f2[base + l] = sh_f2[base + l] + sh_f2[base + l + 8u];
+  }
+  workgroupBarrier();
+  if (l < 4u) {
+    sh_f[base + l]  = sh_f[base + l]  + sh_f[base + l + 4u];
+    sh_f2[base + l] = sh_f2[base + l] + sh_f2[base + l + 4u];
+  }
+  workgroupBarrier();
+  if (ok0 && l == 0u) {
+    b_y[m0 * N + row] = sh_f[base] + sh_f[base + 1u] + sh_f[base + 2u] + sh_f[base + 3u];
+    if (ok1) {
+      b_y[m1 * N + row] = sh_f2[base] + sh_f2[base + 1u] + sh_f2[base + 2u] + sh_f2[base + 3u];
+    }
+  }
+}
+
+// ============================================================================
+// OP 12: Wave 2 Vectorized SF4 NVFP4 MoE Gate+Up + SiTU(4,25) (2x unrolled vec4)
+// Bindings: b_w=expert_arena (u32), b_u1=exp_meta [2*128], b_i0=top_idx [M*8],
+//           b_x=x [M,2304], b_y=mact [M*8,1152]; u0=M
+// Dispatch: ((1152+3)/4, M*8, 1), workgroup_size(128) — 100% barrier-uniform!
+// ============================================================================
+@compute @workgroup_size(128, 1, 1)
+fn ink_wg_moe_sf4_vec4(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let tid = lid.x;
+  let w = tid >> 5u;
+  let l = tid & 31u;
+  let j = wg.x * 4u + w;
+  let slot = wg.y;
+  let m = slot >> 3u;
+  let in_bounds = (m < u.u0) && (j < 1152u);
+
+  var ag: f32 = 0.0;
+  var au: f32 = 0.0;
+  if (in_bounds) {
+    let eidx = u32(b_i0[slot]);
+    let body = b_u1[eidx * 2u];
+    let outer = bw_f32_al4(body) / bw_f32_al4(body + 4u);
+    let pbase = body + 16u;
+    let sbase = pbase + 2304u * 1152u;
+    let pr0 = pbase + (2u * j) * 1152u;
+    let sr0 = sbase + (2u * j) * 144u;
+    let pr1 = pbase + (2u * j + 1u) * 1152u;
+    let sr1 = sbase + (2u * j + 1u) * 144u;
+    let xm = m * 2304u;
+    for (var g: u32 = l; g < 144u; g = g + 32u) {
+      let sc0 = ink_e4m3(bw_u8(sr0 + g)) * outer;
+      let sc1 = ink_e4m3(bw_u8(sr1 + g)) * outer;
+      let w0 = (pr0 + g * 8u) >> 2u;
+      let w1 = (pr1 + g * 8u) >> 2u;
+      let pk0a = b_w[w0];
+      let pk0b = b_w[w0 + 1u];
+      let pk1a = b_w[w1];
+      let pk1b = b_w[w1 + 1u];
+      let k0 = xm + g * 16u;
+      let x0 = vec4<f32>(b_x[k0],       b_x[k0 + 1u],  b_x[k0 + 2u],  b_x[k0 + 3u]);
+      let x1 = vec4<f32>(b_x[k0 + 4u],  b_x[k0 + 5u],  b_x[k0 + 6u],  b_x[k0 + 7u]);
+      let x2 = vec4<f32>(b_x[k0 + 8u],  b_x[k0 + 9u],  b_x[k0 + 10u], b_x[k0 + 11u]);
+      let x3 = vec4<f32>(b_x[k0 + 12u], b_x[k0 + 13u], b_x[k0 + 14u], b_x[k0 + 15u]);
+      let sg0 = dot(vec4<f32>(kE2M1[pk0a & 15u], kE2M1[(pk0a >> 4u) & 15u], kE2M1[(pk0a >> 8u) & 15u], kE2M1[(pk0a >> 12u) & 15u]), x0)
+              + dot(vec4<f32>(kE2M1[(pk0a >> 16u) & 15u], kE2M1[(pk0a >> 20u) & 15u], kE2M1[(pk0a >> 24u) & 15u], kE2M1[(pk0a >> 28u) & 15u]), x1);
+      let sg1 = dot(vec4<f32>(kE2M1[pk0b & 15u], kE2M1[(pk0b >> 4u) & 15u], kE2M1[(pk0b >> 8u) & 15u], kE2M1[(pk0b >> 12u) & 15u]), x2)
+              + dot(vec4<f32>(kE2M1[(pk0b >> 16u) & 15u], kE2M1[(pk0b >> 20u) & 15u], kE2M1[(pk0b >> 24u) & 15u], kE2M1[(pk0b >> 28u) & 15u]), x3);
+      let su0 = dot(vec4<f32>(kE2M1[pk1a & 15u], kE2M1[(pk1a >> 4u) & 15u], kE2M1[(pk1a >> 8u) & 15u], kE2M1[(pk1a >> 12u) & 15u]), x0)
+              + dot(vec4<f32>(kE2M1[(pk1a >> 16u) & 15u], kE2M1[(pk1a >> 20u) & 15u], kE2M1[(pk1a >> 24u) & 15u], kE2M1[(pk1a >> 28u) & 15u]), x1);
+      let su1 = dot(vec4<f32>(kE2M1[pk1b & 15u], kE2M1[(pk1b >> 4u) & 15u], kE2M1[(pk1b >> 8u) & 15u], kE2M1[(pk1b >> 12u) & 15u]), x2)
+              + dot(vec4<f32>(kE2M1[(pk1b >> 16u) & 15u], kE2M1[(pk1b >> 20u) & 15u], kE2M1[(pk1b >> 24u) & 15u], kE2M1[(pk1b >> 28u) & 15u]), x3);
+      ag = fma(sc0, sg0 + sg1, ag);
+      au = fma(sc1, su0 + su1, au);
+    }
+  }
+  let base = w * 32u;
+  sh_f[base + l] = ag;
+  sh_f2[base + l] = au;
+  workgroupBarrier();
+  if (l < 16u) { sh_f[base + l] += sh_f[base + l + 16u]; sh_f2[base + l] += sh_f2[base + l + 16u]; }
+  workgroupBarrier();
+  if (l < 8u)  { sh_f[base + l] += sh_f[base + l + 8u];  sh_f2[base + l] += sh_f2[base + l + 8u]; }
+  workgroupBarrier();
+  if (l < 4u)  { sh_f[base + l] += sh_f[base + l + 4u];  sh_f2[base + l] += sh_f2[base + l + 4u]; }
+  workgroupBarrier();
+  if (in_bounds && l == 0u) {
+    let fg = sh_f[base]  + sh_f[base + 1u]  + sh_f[base + 2u]  + sh_f[base + 3u];
+    let fu = sh_f2[base] + sh_f2[base + 1u] + sh_f2[base + 2u] + sh_f2[base + 3u];
+    b_y[slot * 1152u + j] = ink_situ(fg, fu);
+  }
+}
+
+// ============================================================================
+// OP 13: Wave 2 Exact FP32 MoE Router Top-8 / 128 (Compensated FP32 + Bias)
+// Bindings: b_x=x [M,D], b_a0=router_w [128,D], b_a1=router_b [128],
+//           b_i0=top_idx [M*8], b_rw1=top_w [M*8]; u0=M, u1=D, f0=route_scale
+// Dispatch: (M, 1, 1), workgroup_size(256) — 100% deterministic tie-break!
+// ============================================================================
+@compute @workgroup_size(256, 1, 1)
+fn ink_wg_moe_route_f32(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let m = wg.x;
+  let tid = lid.x;
+  let w = tid >> 5u;
+  let l = tid & 31u;
+  let M = u.u0;
+  let D = u.u1;
+  if (m >= M) { return; }
+
+  let xm = m * D;
+  let sbase = w * 32u;
+  for (var it: u32 = 0u; it < 16u; it = it + 1u) {
+    let e = it * 8u + w;
+    let we = e * D;
+    // Kahan-compensated scalar-ordered FP32 dot for cross-backend router parity
+    var sum: f32 = 0.0;
+    var comp: f32 = 0.0;
+    for (var d: u32 = l; d < D; d = d + 32u) {
+      let prod = b_x[xm + d] * b_a0[we + d];
+      let y = prod - comp;
+      let t = sum + y;
+      comp = (t - sum) - y;
+      sum = t;
+    }
+    sh_f[sbase + l] = sum;
+    workgroupBarrier();
+    if (l == 0u) {
+      var tot_e: f32 = 0.0;
+      var c_e: f32 = 0.0;
+      for (var k: u32 = 0u; k < 32u; k = k + 1u) {
+        let y = sh_f[sbase + k] - c_e;
+        let t = tot_e + y;
+        c_e = (t - tot_e) - y;
+        tot_e = t;
+      }
+      let sig = 1.0 / (1.0 + exp(-tot_e));
+      sh_sig[e] = sig;
+      sh_sc[e] = sig + b_a1[e];
+    }
+    workgroupBarrier();
+  }
+
+  if (tid == 0u) {
+    var tot: f32 = 0.0;
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+      var bi: u32 = 0u;
+      var bv: f32 = -3e38;
+      for (var e: u32 = 0u; e < 128u; e = e + 1u) {
+        let sv = sh_sc[e];
+        if (sv > bv) { bv = sv; bi = e; }
+      }
+      b_i0[m * 8u + k] = i32(bi);
+      let wt = sh_sig[bi];
+      b_rw1[m * 8u + k] = wt;
+      tot = tot + wt;
+      sh_sc[bi] = -3.4e38;
+    }
+    let inv = u.f0 / (tot + 1e-20);
+    for (var k: u32 = 0u; k < 8u; k = k + 1u) {
+      b_rw1[m * 8u + k] = b_rw1[m * 8u + k] * inv;
+    }
+  }
+}
+
+// ============================================================================
+// OP 14: Wave 2 On-GPU DSpark Block-8 / Tree-8 Draft & Greedy Verify
+// Mode u0=0: Extract top-1 draft token per block slot [0..K-1] from target/draft
+//            logits [K, V] using parallel reduction -> b_i0[0..K-1], b_y[0..K-1].
+// Mode u0=1: Verify K<=8 draft tokens (b_u1[0..K-1]) against target greedy IDs
+//            (b_i0[0..K-1] + bonus at [K]) -> emits accepted count at b_i0[K+1]
+//            and accepted token stream at b_i0[K+2 .. K+2+n_acc] with zero host sync.
+// Bindings: b_x=logits [K,V], b_u1=draft_ids [K], b_y=best_val [K], b_i0=out_ids
+//           u0=mode, u1=K (<=8), u2=V
+// Dispatch: mode=0 -> (K, 1, 1), mode=1 -> (1, 1, 1), workgroup_size(256)
+// ============================================================================
+@compute @workgroup_size(256, 1, 1)
+fn ink_wg_dspark_block8_draft(
+  @builtin(workgroup_id) wg: vec3<u32>,
+  @builtin(local_invocation_id) lid: vec3<u32>
+) {
+  let tid = lid.x;
+  let mode = u.u0;
+  let K = min(u.u1, 8u);
+  let V = u.u2;
+
+  if (mode == 0u) {
+    let slot = wg.x;
+    var bv: f32 = -3.4e38;
+    var bi: i32 = 0;
+    if (slot < K) {
+      let base = slot * V;
+      for (var v: u32 = tid; v < V; v = v + 256u) {
+        let val = b_x[base + v];
+        if (val > bv) { bv = val; bi = i32(v); }
+      }
+    }
+    sh_f[tid] = bv;
+    sh_sc[tid & 127u] = 0.0;
+    workgroupBarrier();
+    // 256 -> 1 deterministic argmax (tie-break to lowest token id)
+    if (tid < 128u) {
+      let v1 = sh_f[tid + 128u];
+      sh_f2[tid] = f32(bi);
+      if (v1 > sh_f[tid]) { sh_f[tid] = v1; }
+    }
+    workgroupBarrier();
+    // Re-scan exact argmax index on lane 0 over the winning max value in sh_f[0]
+    for (var s: u32 = 64u; s > 0u; s = s >> 1u) {
+      if (tid < s) { sh_f[tid] = max(sh_f[tid], sh_f[tid + s]); }
+      workgroupBarrier();
+    }
+    let win_v = sh_f[0];
+    let hit = select(0x7fffffff, bi, bv == win_v);
+    sh_f[tid] = bitcast<f32>(hit);
+    workgroupBarrier();
+    for (var s: u32 = 128u; s > 0u; s = s >> 1u) {
+      if (tid < s) {
+        let a = bitcast<i32>(sh_f[tid]);
+        let b = bitcast<i32>(sh_f[tid + s]);
+        sh_f[tid] = bitcast<f32>(min(a, b));
+      }
+      workgroupBarrier();
+    }
+    if (tid == 0u && slot < K) {
+      b_y[slot] = win_v;
+      b_i0[slot] = bitcast<i32>(sh_f[0]);
+    }
+  } else if (tid == 0u) {
+    // Prefix accept: compare draft[k] vs target_argmax[k] for k in [0..K)
+    var n_acc: u32 = 0u;
+    var bonus: i32 = b_i0[0];
+    for (var k: u32 = 0u; k < K; k = k + 1u) {
+      let targ = b_i0[k];
+      let draf = i32(b_u1[k]);
+      if (targ == draf) {
+        b_i0[K + 2u + n_acc] = draf;
+        n_acc = n_acc + 1u;
+        bonus = b_i0[k + 1u];
+      } else {
+        bonus = targ;
+        break;
+      }
+    }
+    b_i0[K + 2u + n_acc] = bonus;
+    b_i0[K + 1u] = i32(n_acc + 1u);
   }
 }

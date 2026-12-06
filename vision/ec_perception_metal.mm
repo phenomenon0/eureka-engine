@@ -35,6 +35,10 @@ enum EcMtlPipeId {
   MTL_PIPE_ELEMWISE,
   MTL_PIPE_SPATIAL,
   MTL_PIPE_DEFORM_DFL,
+  MTL_PIPE_GEMM_W4A8,
+  MTL_PIPE_CONV3X3_TILED,
+  MTL_PIPE_FA2_SIMD,
+  MTL_PIPE_WAVE5_HEADS,
   MTL_PIPE_COUNT
 };
 
@@ -168,7 +172,8 @@ int ec_p_mtl_init_ctx(ec_p_ctx_t *ctx) {
       "ec_p_conv2d", "ec_p_conv_transpose2d",
       "ec_p_layernorm", "ec_p_rmsnorm", "ec_p_groupnorm",
       "ec_p_rope_qkv", "ec_p_fa2",
-      "ec_p_elemwise", "ec_p_spatial", "ec_p_deform_dfl"
+      "ec_p_elemwise", "ec_p_spatial", "ec_p_deform_dfl",
+      "ec_p_gemm_w4a8", "ec_p_conv3x3_tiled", "ec_p_fa2_simd", "ec_p_wave5_heads"
     };
     for (int i = 0; i < MTL_PIPE_COUNT; i++) {
       id<MTLFunction> fn = [m->lib newFunctionWithName:[NSString stringWithUTF8String:fn_names[i]]];
@@ -275,6 +280,9 @@ int ec_p_mtl_linear(
   pc.p8 = res ? 1u : 0u; pc.f0 = W->scalar_scale;
   int use_simd = (ctx->tier == EC_P_TIER_FAST && m->has_simdgroup_mat);
   MTLSize grid = MTLSizeMake((NSUInteger)((N + 31) / 32), (NSUInteger)((M + 31) / 32), 1);
+  if (W->dtype == EC_DTYPE_Q4_K && m->has_simdgroup_mat) {
+    return mtl_dispatch(m, MTL_PIPE_GEMM_W4A8, bp, NULL, NULL, &pc, grid, MTLSizeMake(128, 1, 1));
+  }
   MTLSize tgs  = use_simd ? MTLSizeMake(128, 1, 1) : MTLSizeMake(16, 16, 1);
   return mtl_dispatch(m, use_simd ? MTL_PIPE_LINEAR_SIMD : MTL_PIPE_LINEAR_F32, bp, NULL, NULL, &pc, grid, tgs);
 }
@@ -296,6 +304,12 @@ int ec_p_mtl_conv2d(
   uint32_t hb = (bias && bias->dev_ptr) ? 1u : 0u;
   pc.p9 = ((uint32_t)act & 0xfu) | (((uint32_t)W->dtype & 0xfu) << 4) | ((hb ? (uint32_t)bias->dtype : 0u) << 8) | (hb << 12);
   pc.p10 = (uint32_t)(W->dev_scale ? W->n_scale : 0u); pc.f0 = W->scalar_scale;
+  if (kH == 3 && kW == 3 && stride_h == 1 && stride_w == 1 && pad_h == 1 && pad_w == 1 &&
+      dil_h == 1 && dil_w == 1 && groups == 1 && C_in >= 16) {
+    return mtl_dispatch(m, MTL_PIPE_CONV3X3_TILED, bp, NULL, NULL, &pc,
+                        MTLSizeMake((NSUInteger)((Wo + 15) / 16), (NSUInteger)((Ho + 15) / 16), (NSUInteger)C_out),
+                        MTLSizeMake(16, 16, 1));
+  }
   size_t tot = (size_t)C_out * (size_t)Ho * (size_t)Wo;
   return mtl_dispatch(m, MTL_PIPE_CONV2D, bp, NULL, NULL, &pc, MTLSizeMake((tot + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 }
@@ -416,9 +430,11 @@ int ec_p_mtl_split_qkv_rope_2d(ec_p_ctx_t *ctx, const float *QKV, float *Q, floa
 }
 int ec_p_mtl_mha(ec_p_ctx_t *ctx, const float *Q, const float *K, const float *V, float *O, int batch, int nq, int nkv, int nH, int Dh, float scale, int causal) {
   if (Dh > 128) return -1;
+  EcMtlState *m = (EcMtlState *)ctx->hal_ctx;
   const void *bp[6] = { Q, K, V, NULL, NULL, O }; EcMtlParams pc = {0};
   pc.p0 = (uint32_t)batch; pc.p1 = (uint32_t)nq; pc.p2 = (uint32_t)nkv; pc.p3 = (uint32_t)nH; pc.p4 = (uint32_t)Dh; pc.p5 = causal ? 1u : 0u; pc.f0 = scale;
-  return mtl_dispatch((EcMtlState *)ctx->hal_ctx, MTL_PIPE_FA2, bp, NULL, NULL, &pc, MTLSizeMake((NSUInteger)((nq + 3) / 4), (NSUInteger)(batch * nH), 1), MTLSizeMake(128, 1, 1));
+  EcMtlPipeId pid = (ctx->tier == EC_P_TIER_FAST && m->has_simdgroup_mat) ? MTL_PIPE_FA2_SIMD : MTL_PIPE_FA2;
+  return mtl_dispatch(m, pid, bp, NULL, NULL, &pc, MTLSizeMake((NSUInteger)((nq + 3) / 4), (NSUInteger)(batch * nH), 1), MTLSizeMake(128, 1, 1));
 }
 int ec_p_mtl_ms_deform_sample(ec_p_ctx_t *ctx, const float *ref, const float *off, const float *aw, const float *const *vl, const int *hl, const int *wl, float *out, int Nq, int dim, int nH, int nL, int nP) {
   const void *bp[6] = { ref, off, aw, nL > 0 ? vl[0] : NULL, nL > 1 ? vl[1] : NULL, out };
@@ -444,6 +460,29 @@ int ec_p_mtl_detr_topk_select(
   const void *p_tk[6] = { enc_tok, enc_box, NULL, NULL, NULL, out_q };
   memset(&pc, 0, sizeof pc); pc.p0 = 3u; pc.p1 = (uint32_t)n_enc; pc.p2 = (uint32_t)D; pc.p3 = (uint32_t)K;
   return mtl_dispatch(m, MTL_PIPE_DEFORM_DFL, p_tk, scores_scratch, out_ref, &pc, MTLSizeMake(1, 1, 1), MTLSizeMake(256, 1, 1));
+}
+
+int ec_p_mtl_wave5_deim_refine(ec_p_ctx_t *ctx, const float *ref, const float *delta, const float *w4, float *out, int n, float scale) {
+  const void *bp[6] = { ref, delta, w4, NULL, NULL, out };
+  EcMtlParams pc = {0}; pc.p0 = 0u; pc.p1 = (uint32_t)n; pc.f0 = scale;
+  return mtl_dispatch((EcMtlState *)ctx->hal_ctx, MTL_PIPE_WAVE5_HEADS, bp, NULL, NULL, &pc, MTLSizeMake(((size_t)n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+int ec_p_mtl_wave5_yoloworld_cosine(ec_p_ctx_t *ctx, const float *q_vis, const float *t_txt, float *logits, int Nq, int Nt, int D, float scale, float bias) {
+  const void *bp[6] = { q_vis, t_txt, NULL, NULL, NULL, logits };
+  EcMtlParams pc = {0}; pc.p0 = 1u; pc.p1 = (uint32_t)Nq; pc.p2 = (uint32_t)Nt; pc.p3 = (uint32_t)D; pc.f0 = scale; pc.f1 = bias;
+  size_t tot = (size_t)Nq * (size_t)Nt;
+  return mtl_dispatch((EcMtlState *)ctx->hal_ctx, MTL_PIPE_WAVE5_HEADS, bp, NULL, NULL, &pc, MTLSizeMake((tot + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+int ec_p_mtl_wave5_depthpro_metric(ec_p_ctx_t *ctx, const float *inv_d, float *depth_m, int n, float f_scale, float shift) {
+  const void *bp[6] = { inv_d, NULL, NULL, NULL, NULL, depth_m };
+  EcMtlParams pc = {0}; pc.p0 = 2u; pc.p1 = (uint32_t)n; pc.f0 = f_scale; pc.f1 = shift;
+  return mtl_dispatch((EcMtlState *)ctx->hal_ctx, MTL_PIPE_WAVE5_HEADS, bp, NULL, NULL, &pc, MTLSizeMake(((size_t)n + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
+}
+int ec_p_mtl_wave5_bytetrack_iou(ec_p_ctx_t *ctx, const float *boxes_a, const float *boxes_b, float *cost_mat, int Na, int Nb) {
+  const void *bp[6] = { boxes_a, boxes_b, NULL, NULL, NULL, cost_mat };
+  EcMtlParams pc = {0}; pc.p0 = 3u; pc.p1 = (uint32_t)Na; pc.p2 = (uint32_t)Nb;
+  size_t tot = (size_t)Na * (size_t)Nb;
+  return mtl_dispatch((EcMtlState *)ctx->hal_ctx, MTL_PIPE_WAVE5_HEADS, bp, NULL, NULL, &pc, MTLSizeMake((tot + 255u) / 256u, 1, 1), MTLSizeMake(256, 1, 1));
 }
 
 } // extern "C"

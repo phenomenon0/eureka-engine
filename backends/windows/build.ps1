@@ -2,10 +2,12 @@
 #
 #   build\win\cpu\qwen35-cli.exe   CPU twin   (clang or MSVC cl)
 #   build\win\cpu\gguf2pack.exe    GGUF -> pack / sidecar converter
+#   build\win\cpu\eureka-repack.exe Unified .eukc v1 cartridge repacker / inspector / planner
 #   build\win\cpu\llb-tok.exe      tokenizer.bin extractor (clang, POSIX shim)
 #   build\win\cpu\engine_cpu.exe   the desktop's CPU engine, driven by llb-serve (clang, POSIX shim)
 #   build\win\cpu\engine\cpu\      the desktop contract dir (+ llb-serve.exe with -LlbServe)
-#   build\qwen35-cli-gpu.exe       CUDA (--gpu), if nvcc is on PATH; arch from nvidia-smi
+#   build\win\cuda\engine_gpu.exe  CUDA (--gpu: Qwen3.5 + Inkling + Qwen4 + Gemma-4), if nvcc is on PATH
+#   build\win\vulkan\engine_vulkan.exe Vulkan 1.3 (Qwen4 + Inkling + Gemma-4 + Qwen3.5), if Vulkan SDK is installed
 #
 # The CPU part was built and run on Windows 11 (clang 23, x86_64-pc-windows-msvc) on
 # 2026-11-16; WINDOWS-TEST-STATUS.md has the numbers. The CUDA part has not run yet.
@@ -120,13 +122,13 @@ foreach ($t in $cpuSrc) {
   Record $t.name $rc $t.what
 }
 
-# ---- the desktop CPU engine: engine_cpu.exe + llb-tok.exe over the POSIX shim -------------
+# ---- the desktop CPU engine: engine_cpu.exe + llb-tok.exe + eureka-repack.exe over the POSIX shim ---
 # engine_cpu = tools/qwen35_engine.c's forward + tools/sys1dual/dual.c's request side, the
 # stdin/stdout JSON-line protocol llb-serve drives (backends/windows/BUILD.md, "engine_cpu").
 # The POSIX sources compile unchanged against backends\windows\compat (a -I dir); the shim's
 # own implementation (compat\llbw_posix.c) is built without it. clang only: the sources use
 # GNU C (#include_next in the shim, __attribute__, _Float16, __builtin_ctzll).
-$engineNames = @('llbw_posix.o (POSIX shim)', 'llb-tok.exe', 'engine_cpu.exe')
+$engineNames = @('llbw_posix.o (POSIX shim)', 'llb-tok.exe', 'eureka-repack.exe', 'engine_cpu.exe')
 if ($Cc -ne 'clang') {
   foreach ($n in $engineNames) { Record $n 127 'needs clang (LLVM for Windows)' }
 } else {
@@ -170,6 +172,22 @@ if ($Cc -ne 'clang') {
   if ($rc -eq 0 -and -not (Test-Path $out)) { $rc = 1 }
   Record 'llb-tok.exe' $rc ''
 
+  # eureka-repack.exe: unified native .eukc v1 cartridge repacker, inspector, verifier & planner (uses POSIX shim for mmap/clock_gettime)
+  $QuantDir = Join-Path $Root 'quant'
+  $euqOut = Join-Path $CpuOut 'eureka-repack.exe'
+  if (Test-Path $euqOut) { Remove-Item $euqOut -Force }
+  $rc = 1
+  if (Test-Path $shimObj) {
+    $euqSrcs = @(
+      (Join-Path $QuantDir 'euq_cli.c'), (Join-Path $QuantDir 'euq_llm.c'),
+      (Join-Path $QuantDir 'euq_dit.c'), (Join-Path $QuantDir 'euq_mm.c')
+    )
+    $rc = Run $ClangExe (@('-std=c11', '-O2', '-ffp-contract=off', '-fno-fast-math', '-D_POSIX_C_SOURCE=200809L',
+                           '-D_CRT_SECURE_NO_WARNINGS', $nonstd, '-I', $Compat, '-I', $QuantDir) + $euqSrcs + @($shimObj) + $sysLibs + @('-o', $euqOut))
+  }
+  if ($rc -eq 0 -and -not (Test-Path $euqOut)) { $rc = 1 }
+  Record 'eureka-repack.exe' $rc 'EUQ-H4 / EUQ-MM4 / EUQ-SVD4 .eukc CLI'
+
   # engine_cpu: the request objects tools/sys1dual/build.sh links (minus qwen35_tokenizer.c, which
   # qwen35_engine.c includes), the Bend host's sampler, the GGUF loader, the driver, the shim
   $objs = @()
@@ -205,7 +223,7 @@ if ($Cc -ne 'clang') {
   # (-LlbServe PATH), else it is named as missing
   $stage = Join-Path $CpuOut 'engine\cpu'
   if (-not (Test-Path $stage)) { New-Item -ItemType Directory -Path $stage | Out-Null }
-  foreach ($n in @('engine_cpu.exe', 'gguf2pack.exe', 'llb-tok.exe')) {
+  foreach ($n in @('engine_cpu.exe', 'gguf2pack.exe', 'llb-tok.exe', 'eureka-repack.exe')) {
     $p = Join-Path $CpuOut $n
     if (Test-Path $p) { Copy-Item $p (Join-Path $stage $n) -Force }
   }
@@ -499,7 +517,7 @@ if ($NoCuda) {
       $p = Join-Path $CudaOut $n
       if (Test-Path $p) { Copy-Item $p (Join-Path $stage $n) -Force }
     }
-    foreach ($n in @('gguf2pack.exe', 'llb-tok.exe')) {
+    foreach ($n in @('gguf2pack.exe', 'llb-tok.exe', 'eureka-repack.exe')) {
       $p = Join-Path $CpuOut $n
       if (Test-Path $p) { Copy-Item $p (Join-Path $CudaOut $n) -Force; Copy-Item $p (Join-Path $stage $n) -Force }
     }
@@ -549,10 +567,11 @@ if ($NoVulkan) {
     $rtLib = Join-Path $rtDir 'lib\windows\clang_rt.builtins-x86_64.lib'
     $sysLibs = @($rtLib, '-lws2_32', '-lwinmm')
 
-    # 1. Native Vulkan LLM engine (engine_vulkan.exe)
+    # 1. Native Vulkan 1.3 Unified LLM engine (engine_vulkan.exe: Qwen4 + Inkling --inkling + Gemma-4 --gemma4 + Qwen3.5)
     $vkReq = @('-std=c11', '-O2', '-ffp-contract=off', '-fno-fast-math', '-D_POSIX_C_SOURCE=200809L',
-               '-D_CRT_SECURE_NO_WARNINGS', $nonstd, '-Wall', '-Wextra', '-Wno-unused-function', '-Wno-unused-parameter',
-               '-I', $Compat, '-I', $vkInc)
+               '-D_CRT_SECURE_NO_WARNINGS', $nonstd, '-DLLB_VULKAN_INKLING=1',
+               '-Wall', '-Wextra', '-Wno-unused-function', '-Wno-unused-parameter',
+               '-I', $Compat, '-I', $vkInc, '-I', $Root, '-I', (Join-Path $Root 'host'), '-I', (Join-Path $Root 'backends\vulkan'))
     $vkObjs = @()
     $vkUnits = @(
       (Join-Path $Tools 'sys1dual\dual.c'), (Join-Path $Tools 'metrics\metrics.c'),
@@ -561,7 +580,8 @@ if ($NoVulkan) {
       (Join-Path $Tools 'clef3\spans.c'), (Join-Path $Tools 'clef3\json.c'),
       (Join-Path $Root 'host\llb_sampler.c'), (Join-Path $WinSrc 'cblas_sgemm.c'),
       (Join-Path $WinSrc 'engine_cpu_gguf.c'), (Join-Path $Root 'backends\vulkan\llb_vulkan_gemv.c'),
-      (Join-Path $Root 'backends\vulkan\llb_qwen4_vulkan.c')
+      (Join-Path $Root 'backends\vulkan\llb_qwen4_vulkan.c'),
+      (Join-Path $Root 'backends\vulkan\llb_gemma4_vulkan.c')
     )
     foreach ($u in $vkUnits) {
       if ($rc -ne 0) { break }
@@ -570,15 +590,30 @@ if ($NoVulkan) {
       $vkObjs += $o
     }
     if ($rc -eq 0) {
-      $o = Join-Path $VkObj 'engine_vulkan.o'
-      $rc = Run $ClangExe ($vkReq + @('-DLLB_VULKAN=1', '-c', (Join-Path $WinSrc 'engine_cpu.c'), '-o', $o))
-      $vkObjs += $o
+      # Route main() through llb_vulkan_unified_main() (Qwen4 + Inkling + Gemma-4 + Qwen3.5) without modifying engine_cpu.c
+      $vkBodySrc = Join-Path $VkObj 'engine_vulkan_body.c'
+      $vkEntrySrc = Join-Path $VkObj 'llb_vk_entry.c'
+      $cpuText = [IO.File]::ReadAllText((Join-Path $WinSrc 'engine_cpu.c'))
+      $mainRx = [regex]'int\s+main\s*\(\s*int\s+argc\s*,\s*char\s*\*\*argv\s*\)'
+      $bodyText = $mainRx.Replace($cpuText, 'int llb_engine_cpu_main(int argc, char **argv)', 1)
+      if ($bodyText -ceq $cpuText) {
+        Write-Host 'engine_vulkan.exe: failed to rename main() in backends\windows\engine_cpu.c'
+        $rc = 1
+      } else {
+        [IO.File]::WriteAllText($vkBodySrc, $bodyText, (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::WriteAllText($vkEntrySrc, "int llb_vulkan_unified_main(int argc, char **argv);`nint main(int argc, char **argv) { return llb_vulkan_unified_main(argc, argv); }`n", (New-Object Text.UTF8Encoding($false)))
+        $oBody = Join-Path $VkObj 'engine_vulkan_body.o'
+        $oEntry = Join-Path $VkObj 'llb_vk_entry.o'
+        $rc = Run $ClangExe ($vkReq + @('-DLLB_VULKAN=1', '-I', $WinSrc, '-c', $vkBodySrc, '-o', $oBody))
+        if ($rc -eq 0) { $rc = Run $ClangExe ($vkReq + @('-c', $vkEntrySrc, '-o', $oEntry)) }
+        $vkObjs += @($oBody, $oEntry)
+      }
     }
     $vkExe = Join-Path $VkOut 'engine_vulkan.exe'
     if ($rc -eq 0) {
       $rc = Run $ClangExe (@('-O2', '-o', $vkExe) + $vkObjs + @($vkShimObj, $vkLib) + $sysLibs + @('-Wl,/STACK:8388608'))
     }
-    Record 'engine_vulkan.exe' $rc 'Native Vulkan 1.2+ LLM engine (AMD/Intel/NVIDIA)'
+    Record 'engine_vulkan.exe' $rc 'Native Vulkan 1.3 Unified LLM engine (Qwen4/Inkling/Gemma-4/Qwen3.5)'
 
     # 2. Native Vulkan Creative Studio server (eureka-creative-serve.exe)
     $CrSrc = Join-Path $Root 'creative'
@@ -623,7 +658,7 @@ if ($NoVulkan) {
       $p = Join-Path $VkOut $n
       if (Test-Path $p) { Copy-Item $p (Join-Path $vkStage $n) -Force }
     }
-    foreach ($n in @('gguf2pack.exe', 'llb-tok.exe')) {
+    foreach ($n in @('gguf2pack.exe', 'llb-tok.exe', 'eureka-repack.exe')) {
       $p = Join-Path $CpuOut $n
       if (Test-Path $p) { Copy-Item $p (Join-Path $vkStage $n) -Force }
     }
@@ -633,7 +668,7 @@ if ($NoVulkan) {
 }
 
 # ---- summary ----------------------------------------------------------------
-$order = @('qwen35-cli.exe', 'qwen35-cli-gpu.exe', 'gguf2pack.exe', 'llbw_posix.o (POSIX shim)', 'test_shim.exe', 'llb-tok.exe', 'engine_cpu.exe', 'engine_gpu.exe', 'engine_vulkan.exe', 'eureka-creative-serve.exe (Vulkan)')
+$order = @('qwen35-cli.exe', 'qwen35-cli-gpu.exe', 'gguf2pack.exe', 'eureka-repack.exe', 'llbw_posix.o (POSIX shim)', 'test_shim.exe', 'llb-tok.exe', 'engine_cpu.exe', 'engine_gpu.exe', 'engine_vulkan.exe', 'eureka-creative-serve.exe (Vulkan)')
 $sorted = @($results | Sort-Object { [array]::IndexOf($order, $_.name) })
 $ok = @($sorted | Where-Object { $_.ok } | ForEach-Object { $_.text })
 $bad = @($sorted | Where-Object { -not $_.ok } | ForEach-Object { $_.text })

@@ -679,3 +679,244 @@ kernel void ec_p_deform_dfl(
   }
   Out[pc.o5 + idx] = acc;
 }
+
+// ---------------------------------------------------------------------------
+// 7. Wave 5 17-Arch Parity Kernels:
+//    - ec_p_gemm_w4a8     : SIMDGroup W4A8 (EC_DTYPE_Q4_K interleaved [j|j+16<<4] +8 bias)
+//    - ec_p_conv3x3_tiled : 16x16 tiled 3x3 Conv2D with 18x18 halo cache
+//    - ec_p_fa2_simd      : SIMDGroup matrix-tiled FlashAttention-2 (Dh=64/128)
+//    - ec_p_wave5_heads   : DEIM FDR/MAL, YOLO-World cosine text-vision, Depth-Pro FOV metric depth, ByteTrack IoU
+// ---------------------------------------------------------------------------
+kernel void ec_p_gemm_w4a8(
+    device const float *X       [[buffer(0)]],
+    device const uint  *W       [[buffer(1)]],
+    device const float *Sc      [[buffer(2)]],
+    device const uint  *Bias    [[buffer(3)]],
+    device const float *Res     [[buffer(4)]],
+    device       float *Y       [[buffer(5)]],
+    constant EcMtlParams &pc    [[buffer(6)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint  tid                   [[thread_index_in_threadgroup]],
+    uint  sidx                  [[simdgroup_index_in_threadgroup]]) {
+  uint M = pc.p0, N = pc.p1, K = pc.p2, act = pc.p3;
+  uint n_sc = pc.p5, has_b = pc.p6, b_dt = pc.p7, has_res = pc.p8;
+  uint m0 = tgid.y * 32u, n0 = tgid.x * 32u;
+  uint sm = (sidx >> 1u) * 16u, sn = (sidx & 1u) * 16u;
+  uint nb = (K + 31u) >> 5u;
+  uint row_u32 = nb * 4u; // 16 bytes = 4 u32 per 32-elem block
+
+  threadgroup half sA[32 * 32];
+  threadgroup half sB[32 * 32];
+  simdgroup_float8x8 c00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+  simdgroup_float8x8 c11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+  for (uint k0 = 0u; k0 < K; k0 += 32u) {
+    uint blk = k0 >> 5u;
+    for (uint idx = tid; idx < 1024u; idx += 128u) {
+      uint r = idx >> 5u, c = idx & 31u;
+      sA[idx] = (m0 + r < M && k0 + c < K) ? half(X[pc.o0 + (m0 + r) * K + (k0 + c)]) : half(0.0h);
+      if (n0 + r < N && k0 + c < K) {
+        uint row = n0 + r;
+        float sc = (n_sc > 0u) ? Sc[pc.o2 + ((n_sc == N) ? row : (row * nb + blk))] : pc.f0;
+        uint wbase = pc.o1 + row * row_u32 + blk * 4u;
+        uint j16 = c & 15u;
+        uint word = W[wbase + (j16 >> 2u)];
+        uint by = (word >> ((j16 & 3u) * 8u)) & 0xffu;
+        int q = int((c < 16u) ? (by & 15u) : (by >> 4u)) - 8;
+        sB[c * 32u + r] = half(float(q) * sc);
+      } else {
+        sB[c * 32u + r] = half(0.0h);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint ks = 0u; ks < 32u; ks += 8u) {
+      simdgroup_half8x8 a0, a1, b0, b1;
+      simdgroup_load(a0, sA + (sm + 0u) * 32u + ks, 32ul);
+      simdgroup_load(a1, sA + (sm + 8u) * 32u + ks, 32ul);
+      simdgroup_load(b0, sB + ks * 32u + (sn + 0u), 32ul);
+      simdgroup_load(b1, sB + ks * 32u + (sn + 8u), 32ul);
+      simdgroup_multiply_accumulate(c00, a0, b0, c00);
+      simdgroup_multiply_accumulate(c01, a0, b1, c01);
+      simdgroup_multiply_accumulate(c10, a1, b0, c10);
+      simdgroup_multiply_accumulate(c11, a1, b1, c11);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  threadgroup float sC[32 * 32];
+  simdgroup_store(c00, sC + (sm + 0u) * 32u + (sn + 0u), 32ul);
+  simdgroup_store(c01, sC + (sm + 0u) * 32u + (sn + 8u), 32ul);
+  simdgroup_store(c10, sC + (sm + 8u) * 32u + (sn + 0u), 32ul);
+  simdgroup_store(c11, sC + (sm + 8u) * 32u + (sn + 8u), 32ul);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint idx = tid; idx < 1024u; idx += 128u) {
+    uint r = idx >> 5u, c = idx & 31u;
+    if (m0 + r < M && n0 + c < N) {
+      float v = sC[idx];
+      if (has_b != 0u) v += mtl_read_w(Bias, pc.o3, Sc, pc.o2, n0 + c, n0 + c, b_dt, 0u, 1.0f);
+      if (has_res != 0u) v += Res[pc.o4 + (m0 + r) * N + (n0 + c)];
+      Y[pc.o5 + (m0 + r) * N + (n0 + c)] = mtl_apply_act(v, act);
+    }
+  }
+}
+
+kernel void ec_p_conv3x3_tiled(
+    device const float *X       [[buffer(0)]],
+    device const uint  *W       [[buffer(1)]],
+    device const float *Sc      [[buffer(2)]],
+    device const uint  *Bias    [[buffer(3)]],
+    device       float *Y       [[buffer(5)]],
+    constant EcMtlParams &pc    [[buffer(6)]],
+    uint3 tgid                  [[threadgroup_position_in_grid]],
+    uint2 lid                   [[thread_position_in_threadgroup]]) {
+  uint Ci = pc.p0, Hi = pc.p1, Wi = pc.p2, Co = pc.p3, Ho = pc.p4, Wo = pc.p5;
+  uint act = pc.p9 & 0xfu, w_dt = (pc.p9 >> 4u) & 0xfu, b_dt = (pc.p9 >> 8u) & 0xfu, has_b = (pc.p9 >> 12u) & 1u;
+  uint n_sc = pc.p10;
+  uint co = tgid.z;
+  uint oh = tgid.y * 16u + lid.y;
+  uint ow = tgid.x * 16u + lid.x;
+  if (co >= Co) return;
+
+  threadgroup float sTile[18][18];
+  float acc = (has_b != 0u) ? mtl_read_w(Bias, pc.o3, Sc, pc.o2, co, co, b_dt, 0u, 1.0f) : 0.0f;
+  uint tid = lid.y * 16u + lid.x;
+
+  for (uint ci = 0u; ci < Ci; ci++) {
+    for (uint k = tid; k < 324u; k += 256u) {
+      uint ty = k / 18u, tx = k % 18u;
+      int iy = int(tgid.y * 16u) + int(ty) - 1;
+      int ix = int(tgid.x * 16u) + int(tx) - 1;
+      sTile[ty][tx] = (iy >= 0 && iy < int(Hi) && ix >= 0 && ix < int(Wi))
+                        ? X[pc.o0 + (ci * Hi + uint(iy)) * Wi + uint(ix)] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (oh < Ho && ow < Wo) {
+      uint wbase = (co * Ci + ci) * 9u;
+      for (uint kh = 0u; kh < 3u; kh++) {
+        for (uint kw = 0u; kw < 3u; kw++) {
+          float wv = mtl_read_w(W, pc.o1, Sc, pc.o2, wbase + kh * 3u + kw, co, w_dt, n_sc, pc.f0);
+          acc = fma(sTile[lid.y + kh][lid.x + kw], wv, acc);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (oh < Ho && ow < Wo) {
+    Y[pc.o5 + (co * Ho + oh) * Wo + ow] = mtl_apply_act(acc, act);
+  }
+}
+
+kernel void ec_p_fa2_simd(
+    device const float *Q       [[buffer(0)]],
+    device const float *K       [[buffer(1)]],
+    device const float *V       [[buffer(2)]],
+    device       float *O       [[buffer(5)]],
+    constant EcMtlParams &pc    [[buffer(6)]],
+    uint2 tgid                  [[threadgroup_position_in_grid]],
+    uint  lid                   [[thread_index_in_threadgroup]],
+    uint  sidx                  [[simdgroup_index_in_threadgroup]],
+    uint  lane                  [[thread_index_in_simdgroup]]) {
+  // SIMDGroup-tiled FA2 for Dh <= 128 (4 simdgroups = 4 query rows/TG, 16 KV rows/tile, zero sDot barriers!)
+  threadgroup half sK[16][128];
+  threadgroup half sV[16][128];
+  uint batch = pc.p0, n_q = pc.p1, n_kv = pc.p2, nH = pc.p3, Dh = pc.p4, causal = pc.p5;
+  uint b = tgid.y / nH, h = tgid.y % nH;
+  if (b >= batch) return;
+  uint qi = tgid.x * 4u + sidx, D_all = nH * Dh;
+  uint d0 = lane, d1 = lane + 32u, d2 = lane + 64u, d3 = lane + 96u;
+  float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f;
+  if (qi < n_q) {
+    uint qo = pc.o0 + (b * n_q + qi) * D_all + h * Dh;
+    if (d0 < Dh) q0 = Q[qo + d0]; if (d1 < Dh) q1 = Q[qo + d1];
+    if (d2 < Dh) q2 = Q[qo + d2]; if (d3 < Dh) q3 = Q[qo + d3];
+  }
+  float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f, m_i = -FLT_MAX, l_i = 0.0f;
+  uint kv_lim = causal ? min(tgid.x * 4u + 4u, n_kv) : n_kv;
+  uint my_end = causal ? min(qi + 1u, n_kv) : n_kv;
+  for (uint k0 = 0u; k0 < kv_lim; k0 += 16u) {
+    uint tl = min(16u, kv_lim - k0);
+    for (uint idx = lid; idx < tl * 128u; idx += 128u) {
+      uint j = idx >> 7u, d = idx & 127u;
+      if (d < Dh) {
+        uint ko = (b * n_kv + k0 + j) * D_all + h * Dh + d;
+        sK[j][d] = half(K[pc.o1 + ko]); sV[j][d] = half(V[pc.o2 + ko]);
+      } else { sK[j][d] = half(0.0h); sV[j][d] = half(0.0h); }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = 0u; j < tl; j++) {
+      float part = (qi < n_q && (k0 + j) < my_end)
+        ? (q0 * float(sK[j][d0]) + q1 * float(sK[j][d1]) + q2 * float(sK[j][d2]) + q3 * float(sK[j][d3])) : 0.0f;
+      float dp = simd_sum(part);
+      if (qi < n_q && (k0 + j) < my_end) {
+        float s = dp * pc.f0, m_new = max(m_i, s);
+        float alpha = exp(m_i - m_new), pv = exp(s - m_new);
+        l_i = fma(l_i, alpha, pv);
+        o0 = fma(o0, alpha, pv * float(sV[j][d0]));
+        o1 = fma(o1, alpha, pv * float(sV[j][d1]));
+        o2 = fma(o2, alpha, pv * float(sV[j][d2]));
+        o3 = fma(o3, alpha, pv * float(sV[j][d3]));
+        m_i = m_new;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (qi < n_q) {
+    float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+    uint oo = pc.o5 + (b * n_q + qi) * D_all + h * Dh;
+    if (d0 < Dh) O[oo + d0] = o0 * inv_l; if (d1 < Dh) O[oo + d1] = o1 * inv_l;
+    if (d2 < Dh) O[oo + d2] = o2 * inv_l; if (d3 < Dh) O[oo + d3] = o3 * inv_l;
+  }
+}
+
+// Wave 5 Architecture-Specific Heads (mode p0: 0=DEIM FDR refine, 1=YOLO-World cosine fusion,
+//                                              2=Depth-Pro metric inverse-depth + FOV, 3=ByteTrack IoU matrix)
+kernel void ec_p_wave5_heads(
+    device const float *A       [[buffer(0)]],
+    device const float *B       [[buffer(1)]],
+    device const float *C       [[buffer(2)]],
+    device       float *Out     [[buffer(5)]],
+    constant EcMtlParams &pc    [[buffer(6)]],
+    uint idx                    [[thread_position_in_grid]]) {
+  uint mode = pc.p0;
+  if (mode == 0u) {
+    // DEIM FDR/MAL iterative box delta refinement: out = clamp(ref + delta * scale, 0, 1)
+    uint n = pc.p1;
+    if (idx >= n) return;
+    float r = A[pc.o0 + idx], d = B[pc.o1 + idx], w = C[pc.o2 + (idx & 3u)];
+    Out[pc.o5 + idx] = clamp(fma(d, w * pc.f0, r), 0.0f, 1.0f);
+  } else if (mode == 1u) {
+    // YOLO-World open-vocab L2-normalized cosine similarity: [Nq, D] x [Nt, D]^T * logit_scale + bias
+    uint Nq = pc.p1, Nt = pc.p2, D = pc.p3;
+    if (idx >= Nq * Nt) return;
+    uint q = idx / Nt, t = idx % Nt;
+    float dp = 0.0f, nq = 1e-12f, nt = 1e-12f;
+    for (uint d = 0u; d < D; d++) {
+      float a = A[pc.o0 + q * D + d], b = B[pc.o1 + t * D + d];
+      dp = fma(a, b, dp); nq = fma(a, a, nq); nt = fma(b, b, nt);
+    }
+    Out[pc.o5 + idx] = (dp * rsqrt(nq) * rsqrt(nt)) * pc.f0 + pc.f1;
+  } else if (mode == 2u) {
+    // Depth-Pro zero-shot metric depth: depth_m = focal_px / max(canonical_inv_depth * f_scale, eps)
+    uint n = pc.p1;
+    if (idx >= n) return;
+    float inv_d = max(A[pc.o0 + idx] * pc.f0 + pc.f1, 1e-4f);
+    Out[pc.o5 + idx] = clamp(1.0f / inv_d, 0.05f, 250.0f);
+  } else if (mode == 3u) {
+    // ByteTrack 2-stage pairwise IoU cost matrix: A=[Na,4] xyxy, B=[Nb,4] xyxy -> Out[Na,Nb] = 1 - IoU
+    uint Na = pc.p1, Nb = pc.p2;
+    if (idx >= Na * Nb) return;
+    uint a = idx / Nb, b = idx % Nb;
+    float ax1 = A[pc.o0 + a * 4u + 0u], ay1 = A[pc.o0 + a * 4u + 1u];
+    float ax2 = A[pc.o0 + a * 4u + 2u], ay2 = A[pc.o0 + a * 4u + 3u];
+    float bx1 = B[pc.o1 + b * 4u + 0u], by1 = B[pc.o1 + b * 4u + 1u];
+    float bx2 = B[pc.o1 + b * 4u + 2u], by2 = B[pc.o1 + b * 4u + 3u];
+    float iw = max(0.0f, min(ax2, bx2) - max(ax1, bx1));
+    float ih = max(0.0f, min(ay2, by2) - max(ay1, by1));
+    float inter = iw * ih;
+    float areaA = max(0.0f, ax2 - ax1) * max(0.0f, ay2 - ay1);
+    float areaB = max(0.0f, bx2 - bx1) * max(0.0f, by2 - by1);
+    float iou = inter / max(areaA + areaB - inter, 1e-6f);
+    Out[pc.o5 + idx] = 1.0f - iou;
+  }
+}

@@ -2,7 +2,8 @@
 // Zero-server GGUF inference over HTTP Range (with 16 MiB coalescing + OPFS cache) or local File.slice.
 // Synthesizes Q35TOK01 tokenizer.bin directly in memory from GGUF KV metadata (SHA-256 identical to llb-tok).
 
-import { gguf_read, gguf_read_multi } from "./gguf.js";
+import { gguf_detect_arch, gguf_read, gguf_read_multi } from "./gguf.js";
+import { GEMMA4_WGSL_OPS, INKLING_WAVE2_OPS } from "./trunk_kernels.js";
 import {
   TRUNK_CAPACITIES,
   trunk_check,
@@ -67,7 +68,7 @@ export const CURATED_MODELS = [
     sizeLabel: "13.7 GiB GPU (+10.7 GiB 0-VRAM PLE)",
     sizeBytes: 14710000000,
     tier: "Flagship MoE · 16 GB+ Unified / 24 GB VRAM",
-    measured: "40 layers · HC-4 · 256 experts (top-8) · Zero-VRAM PLE",
+    measured: "40 layers · HC-4 · 256 experts (top-8) · Q6_K_BP3 + MTP K=4..6 · Zero-VRAM PLE",
     repo: "unsloth/Qwen4-35B-A3B-GGUF",
     url: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/resolve/main/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
     urls: [
@@ -76,9 +77,21 @@ export const CURATED_MODELS = [
     ],
     defaultCtx: 2048,
   },
+  {
+    id: "gemma-4-26b-a4b-q5km",
+    name: "Gemma-4 26B-A4B",
+    quant: "Q5_K_M",
+    sizeLabel: "18.0 GiB",
+    sizeBytes: 19327352832,
+    tier: "Hybrid SWA+Full MoE · 24 GB+ VRAM / 32 GB Unified",
+    measured: "30 layers · 5:1 SWA(256)+Full(512,V=K) · 128E top-8 + Shared MLP · Softcap 30",
+    repo: "bartowski/google_gemma-4-26B-A4B-it-GGUF",
+    url: "https://huggingface.co/bartowski/google_gemma-4-26B-A4B-it-GGUF/resolve/main/google_gemma-4-26B-A4B-it-Q5_K_M.gguf",
+    defaultCtx: 2048,
+  },
 ];
 
-export { TRUNK_CAPACITIES };
+export { TRUNK_CAPACITIES, INKLING_WAVE2_OPS, GEMMA4_WGSL_OPS };
 
 const CACHE_ROOT = "eureka-engine-web-v1";
 const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MiB aligned Range blocks
@@ -154,10 +167,10 @@ export async function clearOpfsCache() {
 export function buildQ35TokenizerBin(g) {
   const kv = g.kv;
   const tokens = kv["tokenizer.ggml.tokens"];
-  const merges = kv["tokenizer.ggml.merges"];
-  const types = kv["tokenizer.ggml.token_type"];
-  if (!Array.isArray(tokens) || !Array.isArray(merges) || !Array.isArray(types) || types.length !== tokens.length) {
-    throw new Error("This GGUF does not carry a complete Qwen3.5 BPE tokenizer (tokens, merges, token_type).");
+  const merges = Array.isArray(kv["tokenizer.ggml.merges"]) ? kv["tokenizer.ggml.merges"] : [];
+  const types = kv["tokenizer.ggml.token_type"] || (Array.isArray(tokens) ? new Array(tokens.length).fill(1) : null);
+  if (!Array.isArray(tokens) || !Array.isArray(types) || types.length !== tokens.length) {
+    throw new Error("This GGUF does not carry a complete tokenizer vocabulary (tokenizer.ggml.tokens / token_type).");
   }
   const enc = new TextEncoder();
   const ntok = tokens.length;
@@ -410,6 +423,7 @@ export async function inspectGguf(source, { signal = null } = {}) {
       : (Array.isArray(source.urls) && source.urls.length > 0 ? source.urls : expandShardUrls(source.url)).map((url) => makeUncached({ url }));
 
   const g = readers.length > 1 ? await gguf_read_multi(readers) : await gguf_read(readers[0]);
+  const det = gguf_detect_arch(g);
   const check = trunk_check(g);
   const kv = g.kv;
   const arch = kv["general.architecture"] || "unknown";
@@ -456,6 +470,10 @@ export async function inspectGguf(source, { signal = null } = {}) {
     pleBytes: check.ple_bytes || 0,
     pleStreamed: Boolean(check.ple_streamed),
     hcCount: check.shape.hc || 1,
+    q6kBp3Head: det.q6kBp3Eligible,
+    mtpMaxK: det.mtpMaxK,
+    softcap: det.softcap,
+    slidingWindow: det.slidingWindow,
     quantHistogram,
     kvPerToken,
     residentByCtx,
@@ -636,6 +654,22 @@ function sampleLogits(logits, { temperature = 0.7, topP = 0.9, topK = 64, repeat
 }
 
 function renderQwen35Prompt(messages, { systemPrompt = "", enableThinking = false, arch = "qwen35" } = {}) {
+  if (arch === "gemma4") {
+    let out = "";
+    const sys = systemPrompt && systemPrompt.trim() ? `${systemPrompt.trim()}\n\n` : "";
+    let usedSys = false;
+    for (const m of messages) {
+      if (m.role === "user") {
+        const prefix = (!usedSys && sys) ? sys : "";
+        usedSys = true;
+        out += `<|turn>user\n${prefix}${m.content}<turn|>\n`;
+      } else if (m.role === "assistant") {
+        out += `<|turn>model\n<|thought>\n<thought|>${m.content}<turn|>\n`;
+      }
+    }
+    out += enableThinking ? "<|turn>model\n<|thought>\n" : "<|turn>model\n<|thought>\n<thought|>";
+    return out;
+  }
   const isQ4 = arch === "qwen4exp";
   let out = "";
   if (systemPrompt && systemPrompt.trim()) {
@@ -753,6 +787,10 @@ export class EurekaWebSession {
       layers: s.n_layer,
       width: s.d,
       experts: s.nexp || 0,
+      q6kBp3Head: Boolean(s.q6k_bp3_head),
+      mtpMaxK: s.mtp_max_k || 0,
+      softcap: s.softcap || 0,
+      slidingWindow: s.sliding_window || 0,
       skipped: check.skipped.length,
       netStats,
     };
@@ -807,7 +845,7 @@ export class EurekaWebSession {
       const prefillMs = r.ms;
       this.ids = ids.slice();
 
-      const stops = new Set([e.shape.eos, 248044, 248046]);
+      const stops = new Set(e.shape.isGemma4 ? [e.shape.eos, 1, 106] : [e.shape.eos, 248044, 248046]);
       const td = new TextDecoder("utf-8", { fatal: false });
       const generated = [];
       let decodeMs = 0;

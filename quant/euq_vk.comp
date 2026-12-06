@@ -1,0 +1,624 @@
+// quant/euq_vk.comp — Vulkan 1.3 BDA + DP4A Compute Shaders for `.eukc` v1 Quantization
+// Supports EUQ-H4 (Hadamard W4A8/W4A4), EUQ-MM4 (Outlier-Split ViT), and EUQ-SVD4 (W4 + Low-Rank FP16 + StepMix +2b).
+// Subgroup-size-agnostic: wave32 fast path + barrier-uniform fallback for wave64 / Mesa Lavapipe wave8.
+// Compiled with -DEUQ_OP=0..5 via quant/euq_vk_build.py (libshaderc_shared.so.1).
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_integer_dot_product : require
+
+layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer U8Buf    { uint8_t  d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1)  buffer          I8WBuf   { int8_t   d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 1)  readonly buffer I8Buf    { int8_t   d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 2)  readonly buffer U16Buf   { uint16_t d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer U32Buf   { uint     d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          U32WBuf  { uint     d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  readonly buffer F32Buf   { float    d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4)  buffer          F32WBuf  { float    d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Uvec4Buf { uvec4    d[]; };
+
+// Matches quant/euq_llm.h EuqBlockQ8_1 (48 bytes: qs[32], d, s, pad)
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer EuqQ8Buf {
+  uint  qs[8];
+  float d;
+  float s;
+  uint  pad0;
+  uint  pad1;
+};
+layout(buffer_reference, std430, buffer_reference_align = 4) buffer EuqQ8WBuf {
+  uint  qs[8];
+  float d;
+  float s;
+  uint  pad0;
+  uint  pad1;
+};
+
+layout(push_constant) uniform PC {
+  uint64_t p0;
+  uint64_t p1;
+  uint64_t p2;
+  uint64_t p3;
+  uint64_t p4;
+  uint64_t p5;
+  uint64_t p6;
+  uint64_t p7;
+  uint     u0;
+  uint     u1;
+  uint     u2;
+  uint     u3;
+  uint     u4;
+  uint     u5;
+  uint     u6;
+  uint     u7;
+} pc; // 96 bytes <= 128B Vulkan minimum!
+
+float euq_f16(uint h) { return unpackHalf2x16(h).x; }
+uint  ld_u8(uint64_t p)  { return uint(U8Buf(p).d[0]); }
+uint  ld_u16(uint64_t p) { return uint(U16Buf(p).d[0]); }
+uint  ld_u32(uint64_t p) { return U32Buf(p).d[0]; }
+
+uint pack_i8x4(int a, int b, int c, int d) {
+  return (uint(a) & 0xffu) | ((uint(b) & 0xffu) << 8u) |
+         ((uint(c) & 0xffu) << 16u) | ((uint(d) & 0xffu) << 24u);
+}
+
+// Bit-exact Rademacher sign for EUQ-H4 / EUQ-MM4 (matches quant/euq_llm.c & quant/euq_mm.c)
+float euq_llm_rht_sign(uint k, uint seed) {
+  uint h = (k ^ seed) * 0x9E3779B1u;
+  h ^= h >> 15u;
+  h *= 0x85EBCA77u;
+  h ^= h >> 13u;
+  return ((h & 1u) != 0u) ? 1.0 : -1.0;
+}
+
+// Bit-exact Rademacher sign for EUQ-SVD4 (matches quant/euq_dit.c)
+float euq_dit_rht_sign(uint seed, uint k) {
+  uint h = seed ^ (k * 0x9E3779B1u);
+  h ^= h >> 16u;
+  h *= 0x85EBCA6Bu;
+  h ^= h >> 13u;
+  h *= 0xC2B2AE35u;
+  h ^= h >> 16u;
+  return ((h & 1u) != 0u) ? -1.0 : 1.0;
+}
+
+#if EUQ_OP == 0
+// ============================================================================
+// OP 0: EUQ-H4 Block-64/128 FWHT + Q8_1 (48B) / INT4 Activation Quantizer
+// Grid: (K / hadamard_blk, M, 1), Local: (128, 1, 1)
+// p0=X_f32 [M,K], p1=X_q8 [M,K/32] (48B EuqBlockQ8_1)
+// u0=M, u1=K, u2=hadamard_blk (0,64,128), u3=seed, u4=act_bits (8=W4A8, 4=W4A4)
+// ============================================================================
+layout(local_size_x = 128) in;
+shared float s_blk[128];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint blk = gl_WorkGroupID.x;
+  uint m   = gl_WorkGroupID.y;
+  if (m >= pc.u0) return;
+  uint B = (pc.u2 > 0u) ? pc.u2 : 64u;
+  uint base_k = blk * B;
+  if (tid < B) {
+    float v = F32Buf(pc.p0 + (uint64_t(m) * uint64_t(pc.u1) + uint64_t(base_k + tid)) * 4ul).d[0];
+    if (pc.u2 > 0u) v *= euq_llm_rht_sign(base_k + tid, pc.u3);
+    s_blk[tid] = v;
+  }
+  barrier();
+
+  if (pc.u2 > 0u) {
+    for (uint len = 1u; len < B; len <<= 1u) {
+      uint step = len << 1u;
+      if (tid < (B >> 1u)) {
+        uint grp = tid / len;
+        uint off = tid % len;
+        uint i0 = grp * step + off;
+        uint i1 = i0 + len;
+        float a = s_blk[i0], b = s_blk[i1];
+        s_blk[i0] = a + b;
+        s_blk[i1] = a - b;
+      }
+      barrier();
+    }
+    float inv_s = inversesqrt(float(B));
+    if (tid < B) s_blk[tid] *= inv_s;
+    barrier();
+  }
+
+  // Quantize each 32-elem sub-block into 48B EuqBlockQ8_1 (qmax=127 for W4A8, qmax=7 for W4A4)
+  uint n_sub = B >> 5u;
+  int qmax = (pc.u4 == 4u) ? 7 : 127;
+  if (tid < n_sub) {
+    uint sub = tid;
+    uint off = sub * 32u;
+    float amax = 0.0;
+    for (uint i = 0u; i < 32u; i++) amax = max(amax, abs(s_blk[off + i]));
+    float d = (amax > 0.0) ? (amax / float(qmax)) : 0.0;
+    float inv = (d > 0.0) ? (1.0 / d) : 0.0;
+    uint nb = pc.u1 >> 5u;
+    uint64_t dst_addr = pc.p1 + (uint64_t(m) * uint64_t(nb) + uint64_t((base_k >> 5u) + sub)) * 48ul;
+    EuqQ8WBuf dst = EuqQ8WBuf(dst_addr);
+    int sq = 0;
+    for (uint w = 0u; w < 8u; w++) {
+      int q0 = (d > 0.0) ? clamp(int(roundEven(s_blk[off + 4u * w + 0u] * inv)), -qmax, qmax) : 0;
+      int q1 = (d > 0.0) ? clamp(int(roundEven(s_blk[off + 4u * w + 1u] * inv)), -qmax, qmax) : 0;
+      int q2 = (d > 0.0) ? clamp(int(roundEven(s_blk[off + 4u * w + 2u] * inv)), -qmax, qmax) : 0;
+      int q3 = (d > 0.0) ? clamp(int(roundEven(s_blk[off + 4u * w + 3u] * inv)), -qmax, qmax) : 0;
+      dst.qs[w] = pack_i8x4(q0, q1, q2, q3);
+      sq += q0 + q1 + q2 + q3;
+    }
+    dst.d = d;
+    dst.s = d * float(sq);
+    dst.pad0 = 0u;
+    dst.pad1 = 0u;
+  }
+}
+
+#elif EUQ_OP == 1
+// ============================================================================
+// OP 1: EUQ-H4 DP4A Linear (W4A8 & W4A4, group_size=64 or 128, row-major & pair_gu)
+// Grid: ((N + 3)/4, M, 1), Local: (128, 1, 1) (4 logical 32-lane warps = 4 rows/WG)
+// p0=W_qs (plane 0), p1=W_scales (plane 1, f16), p2=X_q8 (48B blocks), p3=Y_f32 [M,N]
+// u0=M, u1=N, u2=K, u3=group_size (64 or 128), u4=flags (bit2=PAIR_GATE_UP)
+// ============================================================================
+layout(local_size_x = 128) in;
+shared float s_red[4][32];
+
+float reduce32(float v, uint w, uint l) {
+  if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+  s_red[w][l] = v;
+  barrier();
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    if (l < off) s_red[w][l] += s_red[w][l + off];
+    barrier();
+  }
+  float r = s_red[w][0];
+  barrier();
+  return r;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u;
+  uint l = tid & 31u;
+  uint r = gl_WorkGroupID.x * 4u + w;
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.u0) return;
+
+  bool valid = (r < pc.u1);
+  float acc = 0.0;
+  if (valid) {
+    uint K = pc.u2, G = pc.u3, nb = K >> 5u, ng = K / G, bpg = G >> 5u;
+    bool pair_gu = ((pc.u4 & 4u) != 0u);
+    uint64_t xrow = pc.p2 + uint64_t(m) * uint64_t(nb) * 48ul;
+    for (uint b = l; b < nb; b += 32u) {
+      uint g = b / bpg;
+      uint64_t sc_addr = pair_gu
+        ? (pc.p1 + (uint64_t(r >> 1u) * uint64_t(ng) + uint64_t(g)) * 4ul + uint64_t(r & 1u) * 2ul)
+        : (pc.p1 + (uint64_t(r) * uint64_t(ng) + uint64_t(g)) * 2ul);
+      float sc = euq_f16(ld_u16(sc_addr));
+      uint64_t q_addr;
+      if (pair_gu) {
+        uint n_st = K >> 8u;
+        uint st = b >> 3u, bi = b & 7u;
+        q_addr = pc.p0 + (uint64_t(r >> 1u) * uint64_t(n_st) + uint64_t(st)) * 256ul
+               + uint64_t(r & 1u) * 128ul + uint64_t(bi) * 16ul;
+      } else {
+        q_addr = pc.p0 + uint64_t(r) * uint64_t(K >> 1u) + uint64_t(b) * 16ul;
+      }
+      uvec4 qv = Uvec4Buf(q_addr).d[0];
+      EuqQ8Buf xb = EuqQ8Buf(xrow + uint64_t(b) * 48ul);
+      int isum = dotPacked4x8EXT(int(qv.x & 0x0f0f0f0fu), int(xb.qs[0]))
+               + dotPacked4x8EXT(int((qv.x >> 4u) & 0x0f0f0f0fu), int(xb.qs[1]))
+               + dotPacked4x8EXT(int(qv.y & 0x0f0f0f0fu), int(xb.qs[2]))
+               + dotPacked4x8EXT(int((qv.y >> 4u) & 0x0f0f0f0fu), int(xb.qs[3]))
+               + dotPacked4x8EXT(int(qv.z & 0x0f0f0f0fu), int(xb.qs[4]))
+               + dotPacked4x8EXT(int((qv.z >> 4u) & 0x0f0f0f0fu), int(xb.qs[5]))
+               + dotPacked4x8EXT(int(qv.w & 0x0f0f0f0fu), int(xb.qs[6]))
+               + dotPacked4x8EXT(int((qv.w >> 4u) & 0x0f0f0f0fu), int(xb.qs[7]));
+      acc = fma(sc, fma(xb.d, float(isum), -8.0 * xb.s), acc);
+    }
+  }
+  float res = reduce32(acc, w, l);
+  if (valid && l == 0u) {
+    F32WBuf(pc.p3 + (uint64_t(m) * uint64_t(pc.u1) + uint64_t(r)) * 4ul).d[0] = res;
+  }
+}
+
+#elif EUQ_OP == 2
+// ============================================================================
+// OP 2: EUQ-MM4 Outlier-Split Activation Prep (Gather bulk -> Block-64 FWHT -> INT8/INT4 quant)
+// Grid: (M, 1, 1), Local: (64, 1, 1)
+// p0=X [M,K], p1=chan_map (u16[K_hot+K_bulk]), p2=X_bulk_q (i8[M,K_bulk_pad]), p3=X_bulk_sc (f32[M])
+// u0=M, u1=K, u2=K_hot, u3=K_bulk, u4=K_bulk_pad, u5=hadamard_blk (0 or 64), u6=seed, u7=act_bits (8 or 4)
+// ============================================================================
+layout(local_size_x = 64) in;
+shared float s_b64[64];
+shared float s_max[64];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint m = gl_WorkGroupID.x;
+  if (m >= pc.u0) return;
+
+  uint K = pc.u1, K_hot = pc.u2, K_bulk = pc.u3, Kbp = pc.u4;
+  uint n64 = Kbp >> 6u;
+  uint64_t xrow = pc.p0 + uint64_t(m) * uint64_t(K) * 4ul;
+  uint64_t bidx_ptr = pc.p1 + uint64_t(K_hot) * 2ul;
+
+  // Pass 1: find row absmax across all rotated blocks (matches euq_mm_linear_cpu per-row act scale!)
+  float local_max = 0.0;
+  for (uint blk = 0u; blk < n64; blk++) {
+    uint k = blk * 64u + tid;
+    float v = 0.0;
+    if (k < K_bulk) {
+      uint ci = ld_u16(bidx_ptr + uint64_t(k) * 2ul);
+      v = F32Buf(xrow).d[ci];
+    }
+    if (pc.u5 == 64u) v *= euq_llm_rht_sign(k, pc.u6);
+    s_b64[tid] = v;
+    barrier();
+    if (pc.u5 == 64u) {
+      for (uint len = 1u; len < 64u; len <<= 1u) {
+        uint step = len << 1u;
+        if (tid < 32u) {
+          uint i0 = (tid / len) * step + (tid % len);
+          float a = s_b64[i0], b = s_b64[i0 + len];
+          s_b64[i0] = a + b; s_b64[i0 + len] = a - b;
+        }
+        barrier();
+      }
+      s_b64[tid] *= 0.125;
+      barrier();
+    }
+    local_max = max(local_max, abs(s_b64[tid]));
+    barrier();
+  }
+  s_max[tid] = local_max;
+  barrier();
+  for (uint off = 32u; off > 0u; off >>= 1u) {
+    if (tid < off) s_max[tid] = max(s_max[tid], s_max[tid + off]);
+    barrier();
+  }
+  int qmax = (pc.u7 == 4u) ? 7 : 127;
+  float xsc = (s_max[0] > 1e-12) ? (s_max[0] / float(qmax)) : 1.0;
+  float inv = 1.0 / xsc;
+  if (tid == 0u) F32WBuf(pc.p3).d[m] = xsc;
+  barrier();
+
+  // Pass 2: rotate and quantize into i8[M, K_bulk_pad]
+  uint64_t qout = pc.p2 + uint64_t(m) * uint64_t(Kbp);
+  for (uint blk = 0u; blk < n64; blk++) {
+    uint k = blk * 64u + tid;
+    float v = 0.0;
+    if (k < K_bulk) {
+      uint ci = ld_u16(bidx_ptr + uint64_t(k) * 2ul);
+      v = F32Buf(xrow).d[ci];
+    }
+    if (pc.u5 == 64u) v *= euq_llm_rht_sign(k, pc.u6);
+    s_b64[tid] = v;
+    barrier();
+    if (pc.u5 == 64u) {
+      for (uint len = 1u; len < 64u; len <<= 1u) {
+        uint step = len << 1u;
+        if (tid < 32u) {
+          uint i0 = (tid / len) * step + (tid % len);
+          float a = s_b64[i0], b = s_b64[i0 + len];
+          s_b64[i0] = a + b; s_b64[i0 + len] = a - b;
+        }
+        barrier();
+      }
+      s_b64[tid] *= 0.125;
+      barrier();
+    }
+    int q = clamp(int(roundEven(s_b64[tid] * inv)), -qmax, qmax);
+    I8WBuf(qout).d[k] = int8_t(q);
+    barrier();
+  }
+}
+
+#elif EUQ_OP == 3
+// ============================================================================
+// OP 3: EUQ-MM4 Outlier-Split ViT GEMM (FP16 Hot Lane + DP4A INT4 Bulk Lane + Bias)
+// Grid: ((N + 3)/4, M, 1), Local: (128, 1, 1)
+// p0=X [M,K], p1=X_bulk_q [M,Kbp], p2=X_bulk_sc [M], p3=bulk_q [N,Kbp/2],
+// p4=bulk_scales, p5=hot_w_f16 [N,K_hot], p6=chan_map [K_hot+K_bulk], p7=Y [M,N]
+// u0=M, u1=N, u2=K, u3=K_hot, u4=K_bulk_pad, u5=group_size (0 or 64)
+// ============================================================================
+layout(local_size_x = 128) in;
+shared float s_red[4][32];
+
+float reduce32(float v, uint w, uint l) {
+  if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+  s_red[w][l] = v;
+  barrier();
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    if (l < off) s_red[w][l] += s_red[w][l + off];
+    barrier();
+  }
+  float r = s_red[w][0];
+  barrier();
+  return r;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u;
+  uint l = tid & 31u;
+  uint n = gl_WorkGroupID.x * 4u + w;
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.u0) return;
+
+  bool valid = (n < pc.u1);
+  float acc = 0.0;
+  if (valid) {
+    uint K = pc.u2, K_hot = pc.u3, Kbp = pc.u4, gs = pc.u5;
+    // 1. Hot-channel FP16 side-lane
+    if (K_hot > 0u) {
+      uint64_t xrow = pc.p0 + uint64_t(m) * uint64_t(K) * 4ul;
+      uint64_t hrow = pc.p5 + uint64_t(n) * uint64_t(K_hot) * 2ul;
+      for (uint j = l; j < K_hot; j += 32u) {
+        uint ci = ld_u16(pc.p6 + uint64_t(j) * 2ul);
+        acc = fma(F32Buf(xrow).d[ci], euq_f16(ld_u16(hrow + uint64_t(j) * 2ul)), acc);
+      }
+    }
+    // 2. Bulk signed INT4 DP4A lane (2 nibbles/byte -> 8 elements per 4B u32!)
+    float xsc = F32Buf(pc.p2).d[m];
+    uint64_t xq_row = pc.p1 + uint64_t(m) * uint64_t(Kbp);
+    uint64_t wq_row = pc.p3 + uint64_t(n) * uint64_t(Kbp >> 1u);
+    uint n_g = (gs > 0u) ? (Kbp / gs) : 1u;
+    uint n8 = Kbp >> 3u;
+    for (uint i = l; i < n8; i += 32u) {
+      uint k0 = i * 8u;
+      uint wpack = ld_u32(wq_row + uint64_t(i) * 4ul);
+      // Extract 4 pairs -> 8 signed 4-bit weights packed into 2 int32x4 words!
+      int q0 = int((wpack & 0x0fu) << 28u) >> 28;
+      int q1 = int(((wpack >> 4u) & 0x0fu) << 28u) >> 28;
+      int q2 = int(((wpack >> 8u) & 0x0fu) << 28u) >> 28;
+      int q3 = int(((wpack >> 12u) & 0x0fu) << 28u) >> 28;
+      int q4 = int(((wpack >> 16u) & 0x0fu) << 28u) >> 28;
+      int q5 = int(((wpack >> 20u) & 0x0fu) << 28u) >> 28;
+      int q6 = int(((wpack >> 24u) & 0x0fu) << 28u) >> 28;
+      int q7 = int(((wpack >> 28u) & 0x0fu) << 28u) >> 28;
+      uint x0 = ld_u32(xq_row + uint64_t(k0));
+      uint x1 = ld_u32(xq_row + uint64_t(k0 + 4u));
+      int s = dotPacked4x8EXT(int(pack_i8x4(q0, q1, q2, q3)), int(x0))
+            + dotPacked4x8EXT(int(pack_i8x4(q4, q5, q6, q7)), int(x1));
+      float wsc = (gs == 0u)
+        ? F32Buf(pc.p4).d[n]
+        : F32Buf(pc.p4 + (uint64_t(n) * uint64_t(n_g) + uint64_t(k0 / gs)) * 4ul).d[0];
+      acc = fma(xsc * wsc, float(s), acc);
+    }
+  }
+  float res = reduce32(acc, w, l);
+  if (valid && l == 0u) {
+    F32WBuf(pc.p7 + (uint64_t(m) * uint64_t(pc.u1) + uint64_t(n)) * 4ul).d[0] = res;
+  }
+}
+
+#elif EUQ_OP == 4
+// ============================================================================
+// OP 4: EUQ-SVD4 Activation Prep (SmoothQuant + Block-64 FWHT + INT4/INT8 Quant + H_low = X @ V_eff^T)
+// Grid: (M, 1, 1), Local: (128, 1, 1)
+// p0=X [M,K], p1=smooth_s_inv [K_pad], p2=svd_v_f16 [R,K_pad], p3=H_low [M,R],
+// p4=X_q [M,K_pad] (i8), p5=X_sc [M * (gs==128 ? K_pad/128 : 1)]
+// u0=M, u1=K, u2=K_pad, u3=R, u4=gs (0 or 128), u5=flags, u6=seed, u7=use_w6a8 (0=INT4, 1=INT8)
+// ============================================================================
+layout(local_size_x = 128) in;
+shared float s_b128[128];
+shared float s_red[128];
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint m = gl_WorkGroupID.x;
+  if (m >= pc.u0) return;
+
+  uint K = pc.u1, K_pad = pc.u2, R = pc.u3, gs = pc.u4;
+  uint64_t xrow = pc.p0 + uint64_t(m) * uint64_t(K) * 4ul;
+
+  // 1. Low-rank FP16 projection H_low[m, r] = sum_k FP16(X[m,k]) * FP16(V_eff[r,k])
+  if (R > 0u) {
+    for (uint r = 0u; r < R; r++) {
+      uint64_t vr = pc.p2 + uint64_t(r) * uint64_t(K_pad) * 2ul;
+      float acc = 0.0;
+      for (uint k = tid; k < K; k += 128u) {
+        float xf = euq_f16(packHalf2x16(vec2(F32Buf(xrow).d[k], 0.0)) & 0xffffu);
+        acc = fma(xf, euq_f16(ld_u16(vr + uint64_t(k) * 2ul)), acc);
+      }
+      s_red[tid] = acc;
+      barrier();
+      for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] += s_red[tid + off];
+        barrier();
+      }
+      if (tid == 0u) {
+        float h = euq_f16(packHalf2x16(vec2(s_red[0], 0.0)) & 0xffffu);
+        F32WBuf(pc.p3 + (uint64_t(m) * uint64_t(R) + uint64_t(r)) * 4ul).d[0] = h;
+      }
+      barrier();
+    }
+  }
+
+  // 2. SmoothQuant + Block-64 FWHT + quantize per-128 group (or per-row)
+  uint n_kt = K_pad >> 7u;
+  int qmax = (pc.u7 != 0u) ? 127 : 7;
+  bool do_fwht = ((pc.u5 & 1u) != 0u);
+  uint64_t xq_row = pc.p4 + uint64_t(m) * uint64_t(K_pad);
+
+  float row_max = 0.0;
+  if (gs == 0u) {
+    for (uint kg = 0u; kg < n_kt; kg++) {
+      uint k = kg * 128u + tid;
+      float xf = (k < K) ? euq_f16(packHalf2x16(vec2(F32Buf(xrow).d[k], 0.0)) & 0xffffu) : 0.0;
+      float v = xf * F32Buf(pc.p1).d[k];
+      if (do_fwht) v *= euq_dit_rht_sign(pc.u6, k);
+      s_b128[tid] = v;
+      barrier();
+      if (do_fwht) {
+        uint base = (tid >= 64u) ? 64u : 0u;
+        uint lt = tid & 63u;
+        for (uint len = 1u; len < 64u; len <<= 1u) {
+          uint step = len << 1u;
+          if (lt < 32u) {
+            uint i0 = base + (lt / len) * step + (lt % len);
+            float a = s_b128[i0], b = s_b128[i0 + len];
+            s_b128[i0] = a + b; s_b128[i0 + len] = a - b;
+          }
+          barrier();
+        }
+        s_b128[tid] *= 0.125;
+        barrier();
+      }
+      row_max = max(row_max, abs(s_b128[tid]));
+      barrier();
+    }
+    s_red[tid] = row_max;
+    barrier();
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+      if (tid < off) s_red[tid] = max(s_red[tid], s_red[tid + off]);
+      barrier();
+    }
+    row_max = s_red[0];
+    if (tid == 0u) F32WBuf(pc.p5).d[m] = (row_max > 0.0) ? (row_max / float(qmax)) : 0.0;
+    barrier();
+  }
+
+  for (uint kg = 0u; kg < n_kt; kg++) {
+    uint k = kg * 128u + tid;
+    float xf = (k < K) ? euq_f16(packHalf2x16(vec2(F32Buf(xrow).d[k], 0.0)) & 0xffffu) : 0.0;
+    float v = xf * F32Buf(pc.p1).d[k];
+    if (do_fwht) v *= euq_dit_rht_sign(pc.u6, k);
+    s_b128[tid] = v;
+    barrier();
+    if (do_fwht) {
+      uint base = (tid >= 64u) ? 64u : 0u;
+      uint lt = tid & 63u;
+      for (uint len = 1u; len < 64u; len <<= 1u) {
+        uint step = len << 1u;
+        if (lt < 32u) {
+          uint i0 = base + (lt / len) * step + (lt % len);
+          float a = s_b128[i0], b = s_b128[i0 + len];
+          s_b128[i0] = a + b; s_b128[i0 + len] = a - b;
+        }
+        barrier();
+      }
+      s_b128[tid] *= 0.125;
+      barrier();
+    }
+    float xsc;
+    if (gs == 128u) {
+      s_red[tid] = abs(s_b128[tid]);
+      barrier();
+      for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] = max(s_red[tid], s_red[tid + off]);
+        barrier();
+      }
+      float gmax = s_red[0];
+      xsc = euq_f16(packHalf2x16(vec2((gmax > 0.0) ? (gmax / float(qmax)) : 0.0, 0.0)) & 0xffffu);
+      if (tid == 0u) F32WBuf(pc.p5 + (uint64_t(m) * uint64_t(n_kt) + uint64_t(kg)) * 4ul).d[0] = xsc;
+      barrier();
+    } else {
+      xsc = (row_max > 0.0) ? (row_max / float(qmax)) : 0.0;
+    }
+    int q = (xsc > 0.0) ? clamp(int(roundEven(s_b128[tid] / xsc)), -qmax, qmax) : 0;
+    I8WBuf(xq_row).d[k] = int8_t(q);
+    barrier();
+  }
+}
+
+#elif EUQ_OP == 5
+// ============================================================================
+// OP 5: EUQ-SVD4 / StepMix Swizzled W4A4 / W6A8 GEMM + Low-Rank FP16 (H_low @ U^T)
+// Grid: ((N + 3)/4, M, 1), Local: (128, 1, 1)
+// p0=q4_tiles, p1=w_scales (f16[K_pad/128,N_pad] if gs==128 else f32[N_pad]),
+// p2=step_r2_tiles (0 if base W4A4), p3=svd_u_f16 [N_pad,R], p4=H_low [M,R],
+// p5=X_q [M,K_pad], p6=X_sc, p7=Y [M,N]
+// u0=M, u1=N, u2=N_pad, u3=K_pad, u4=R, u5=gs (0 or 128), u6=use_w6a8
+// ============================================================================
+layout(local_size_x = 128) in;
+shared float s_red[4][32];
+
+float reduce32(float v, uint w, uint l) {
+  if (gl_SubgroupSize == 32u) return subgroupAdd(v);
+  s_red[w][l] = v;
+  barrier();
+  for (uint off = 16u; off > 0u; off >>= 1u) {
+    if (l < off) s_red[w][l] += s_red[w][l + off];
+    barrier();
+  }
+  float r = s_red[w][0];
+  barrier();
+  return r;
+}
+
+void main() {
+  uint tid = gl_LocalInvocationID.x;
+  uint w = tid >> 5u;
+  uint l = tid & 31u;
+  uint n = gl_WorkGroupID.x * 4u + w;
+  uint m = gl_WorkGroupID.y;
+  if (m >= pc.u0) return;
+
+  bool valid = (n < pc.u1);
+  float acc = 0.0;
+  if (valid) {
+    uint N_pad = pc.u2, K_pad = pc.u3, R = pc.u4, gs = pc.u5;
+    bool use_r2 = (pc.u6 != 0u && pc.p2 != 0ul);
+    uint n_kt = K_pad >> 7u;
+    uint nt = n >> 4u, rr = n & 15u;
+    uint64_t xq_row = pc.p5 + uint64_t(m) * uint64_t(K_pad);
+
+    // 1. Swizzled 128B tile residual branch (4 elements per lane per k-tile!)
+    for (uint kg = 0u; kg < n_kt; kg++) {
+      uint64_t q4_tile = pc.p0 + (uint64_t(nt) * uint64_t(n_kt) + uint64_t(kg)) * 1024ul;
+      uint64_t r2_tile = use_r2 ? (pc.p2 + (uint64_t(nt) * uint64_t(n_kt) + uint64_t(kg)) * 512ul) : 0ul;
+      uint j0 = l * 4u;
+      uint c16_log = j0 >> 5u;
+      uint in_c16  = j0 & 31u;
+      uint c16_phys = c16_log ^ ((rr >> 1u) & 3u);
+      uint q4_off = (rr << 6u) | (c16_phys << 4u) | (in_c16 >> 1u);
+      uint b0 = ld_u8(q4_tile + uint64_t(q4_off));
+      uint b1 = ld_u8(q4_tile + uint64_t(q4_off + 1u));
+      int q0 = int((b0 & 0x0fu) << 28u) >> 28;
+      int q1 = int(((b0 >> 4u) & 0x0fu) << 28u) >> 28;
+      int q2 = int((b1 & 0x0fu) << 28u) >> 28;
+      int q3 = int(((b1 >> 4u) & 0x0fu) << 28u) >> 28;
+      if (use_r2) {
+        uint r2_off = rr * 32u + c16_phys * 8u + (in_c16 >> 2u);
+        uint rb = ld_u8(r2_tile + uint64_t(r2_off));
+        q0 = (q0 << 2) + (int((rb >> 0u) & 3u) - 2);
+        q1 = (q1 << 2) + (int((rb >> 2u) & 3u) - 2);
+        q2 = (q2 << 2) + (int((rb >> 4u) & 3u) - 2);
+        q3 = (q3 << 2) + (int((rb >> 6u) & 3u) - 2);
+      }
+      uint x4 = ld_u32(xq_row + uint64_t(kg * 128u + j0));
+      int dot4 = dotPacked4x8EXT(int(pack_i8x4(q0, q1, q2, q3)), int(x4));
+      float d4 = (gs == 128u)
+        ? euq_f16(ld_u16(pc.p1 + (uint64_t(kg) * uint64_t(N_pad) + uint64_t(n)) * 2ul))
+        : F32Buf(pc.p1).d[n];
+      float xsc = (gs == 128u)
+        ? F32Buf(pc.p6 + (uint64_t(m) * uint64_t(n_kt) + uint64_t(kg)) * 4ul).d[0]
+        : F32Buf(pc.p6).d[m];
+      float wsc = use_r2 ? (d4 * 0.25) : d4;
+      acc = fma(wsc * xsc, float(dot4), acc);
+    }
+
+    // 2. Low-rank FP16 outlier branch: H_low[m, 0..R-1] . U[n, 0..R-1]
+    if (R > 0u) {
+      uint64_t hrow = pc.p4 + uint64_t(m) * uint64_t(R) * 4ul;
+      uint64_t urow = pc.p3 + uint64_t(n) * uint64_t(R) * 2ul;
+      for (uint r = l; r < R; r += 32u) {
+        acc = fma(F32Buf(hrow).d[r], euq_f16(ld_u16(urow + uint64_t(r) * 2ul)), acc);
+      }
+    }
+  }
+  float res = reduce32(acc, w, l);
+  if (valid && l == 0u) {
+    F32WBuf(pc.p7 + (uint64_t(m) * uint64_t(pc.u1) + uint64_t(n)) * 4ul).d[0] = res;
+  }
+}
+#endif
