@@ -23,6 +23,7 @@
 #include <time.h>
 
 #include "../ec_hal.h"
+#include "ec_av_backend.h"
 #include "ec_ops_common.h"
 
 typedef struct {
@@ -41,6 +42,31 @@ typedef struct {
 typedef struct {
   uint32_t H, W, Cin, Cout, has_bias, has_res, write_f32, write_bf16;
 } EcMetalConv3x3Args;
+
+typedef struct {
+  uint32_t N, N_pad, H, D, write_f32, write_f16;
+} EcMetalSanaArgs;
+
+typedef struct {
+  uint32_t n_tokens, n_pad, n_heads, head_dim;
+  uint32_t ndims, ax0, ax1, ax2;
+  uint32_t has_v, has_nq, has_nk;
+  float    theta_base, eps;
+} EcMetalAxialRopeArgs;
+
+typedef struct {
+  uint32_t Lq, Lkv, Lq_pad, Lkv_pad, H, D;
+  uint32_t write_f32, write_f16;
+  float    scale;
+} EcMetalAvCrossAttnArgs;
+
+typedef struct {
+  uint32_t H_sp, W_sp, C, has_w, write_f32, write_f16;
+} EcMetalDwConv3x3Args;
+
+typedef struct {
+  uint32_t rows, cols, src_is_f16, apply_gelu;
+} EcMetalQuantRowI8Args;
 
 typedef struct {
   uintptr_t      user_base; // Disjoint user-visible range [user_base, user_base + user_size)
@@ -69,6 +95,12 @@ static struct {
   id<MTLComputePipelineState> pso_fa2_bf16;
   id<MTLComputePipelineState> pso_fa2_f16;
   id<MTLComputePipelineState> pso_conv3x3;
+  id<MTLComputePipelineState> pso_sana_kv_accum;
+  id<MTLComputePipelineState> pso_sana_q_apply;
+  id<MTLComputePipelineState> pso_axial_rope;
+  id<MTLComputePipelineState> pso_av_cross_attn;
+  id<MTLComputePipelineState> pso_dwconv3x3;
+  id<MTLComputePipelineState> pso_quant_row_i8;
   id<MTLBuffer>               dummy_buf;
 
   // Deferred async command buffer batching (locked by mu)
@@ -237,8 +269,18 @@ extern "C" int ec_hal_init(void) {
       g_mtl.pso_conv3x3     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_conv2d_3x3_nhwc_bf16_tiled");
     }
 
+    // Wave 2 universal GPU A/V & multi-arch DiT kernels (all Metal tiers)
+    g_mtl.pso_sana_kv_accum = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_sana_kv_accum");
+    g_mtl.pso_sana_q_apply  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_sana_q_apply");
+    g_mtl.pso_axial_rope    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_axial_rope_qk_norm");
+    g_mtl.pso_av_cross_attn = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_av_cross_attn_f16");
+    g_mtl.pso_dwconv3x3     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_dwconv3x3_silu_f16");
+    g_mtl.pso_quant_row_i8  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quant_row_i8");
+
     if (!g_mtl.pso_gemm_bf16 || !g_mtl.pso_gemm_f16 || !g_mtl.pso_gemm_q8g64 || !g_mtl.pso_gemm_i8 ||
-        !g_mtl.pso_quant_q8g64 || !g_mtl.pso_fa2_bf16 || !g_mtl.pso_fa2_f16 || !g_mtl.pso_conv3x3) {
+        !g_mtl.pso_quant_q8g64 || !g_mtl.pso_fa2_bf16 || !g_mtl.pso_fa2_f16 || !g_mtl.pso_conv3x3 ||
+        !g_mtl.pso_sana_kv_accum || !g_mtl.pso_sana_q_apply || !g_mtl.pso_axial_rope ||
+        !g_mtl.pso_av_cross_attn || !g_mtl.pso_dwconv3x3 || !g_mtl.pso_quant_row_i8) {
       pthread_mutex_unlock(&g_mtl.mu);
       return -1;
     }
@@ -763,6 +805,245 @@ extern "C" int ec_ops_conv2d_3x3_nhwc_bf16(
     [enc setBuffer:bYb offset:oYb atIndex:5];
     [enc setBytes:&args length:sizeof(args) atIndex:6];
     dispatch_gemm_2d(enc, M, (uint32_t)Cout);
+    finish_op_locked();
+  }
+  pthread_mutex_unlock(&g_mtl.mu);
+  return 0;
+}
+
+// ===========================================================================
+// Wave 2: Native GPU Video/Audio & Multi-Arch DiT Dispatches (All Metal Tiers)
+// ===========================================================================
+extern "C" int ec_launch_rope_nd(
+    const float *q_in, const float *k_in, const float *v_in,
+    const int32_t *coords, const float *qk_norm_w_q, const float *qk_norm_w_k,
+    __half *q_out, __half *k_out, __half *v_out,
+    int n_tokens, int n_pad, int n_heads, int head_dim,
+    int ndims, const int32_t axis_dims[3], float theta_base, float eps,
+    cudaStream_t stream) {
+  (void)stream;
+  if (!q_in || !k_in || !coords || !q_out || !k_out || !axis_dims ||
+      n_tokens <= 0 || n_pad < n_tokens || n_heads <= 0 || (head_dim & 1) ||
+      head_dim <= 0 || ndims < 1 || ndims > 3) return -1;
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_mtl.mu);
+  @autoreleasepool {
+    id<MTLBuffer> bQi, bKi, bVi, bCo, bNq, bNk, bQo, bKo, bVo;
+    NSUInteger oQi, oKi, oVi, oCo, oNq, oNk, oQo, oKo, oVo;
+    if (!lookup_mtl_buf(q_in, &bQi, &oQi) || !lookup_mtl_buf(k_in, &bKi, &oKi) ||
+        !lookup_mtl_buf(v_in, &bVi, &oVi) || !lookup_mtl_buf(coords, &bCo, &oCo) ||
+        !lookup_mtl_buf(qk_norm_w_q, &bNq, &oNq) || !lookup_mtl_buf(qk_norm_w_k, &bNk, &oNk) ||
+        !lookup_mtl_buf(q_out, &bQo, &oQo) || !lookup_mtl_buf(k_out, &bKo, &oKo) ||
+        !lookup_mtl_buf(v_out, &bVo, &oVo)) {
+      pthread_mutex_unlock(&g_mtl.mu);
+      return -1;
+    }
+    EcMetalAxialRopeArgs args = {
+      (uint32_t)n_tokens, (uint32_t)n_pad, (uint32_t)n_heads, (uint32_t)head_dim,
+      (uint32_t)ndims, (uint32_t)axis_dims[0], (uint32_t)axis_dims[1], (uint32_t)axis_dims[2],
+      (v_in && v_out) ? 1u : 0u, qk_norm_w_q ? 1u : 0u, qk_norm_w_k ? 1u : 0u,
+      theta_base, eps
+    };
+    uint32_t pairs = (uint32_t)n_tokens * (uint32_t)n_heads;
+    id<MTLComputeCommandEncoder> enc = get_encoder_locked();
+    [enc setComputePipelineState:g_mtl.pso_axial_rope];
+    [enc setBuffer:bQi offset:oQi atIndex:0];
+    [enc setBuffer:bKi offset:oKi atIndex:1];
+    [enc setBuffer:bVi offset:oVi atIndex:2];
+    [enc setBuffer:bCo offset:oCo atIndex:3];
+    [enc setBuffer:bNq offset:oNq atIndex:4];
+    [enc setBuffer:bNk offset:oNk atIndex:5];
+    [enc setBuffer:bQo offset:oQo atIndex:6];
+    [enc setBuffer:bKo offset:oKo atIndex:7];
+    [enc setBuffer:bVo offset:oVo atIndex:8];
+    [enc setBytes:&args length:sizeof(args) atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake(pairs, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    finish_op_locked();
+  }
+  pthread_mutex_unlock(&g_mtl.mu);
+  return 0;
+}
+
+extern "C" int ec_backend_sana_linear_attn_f16(
+    const __half *Q_h, const __half *K_h, const __half *V_h,
+    float *kv_scratch, float *z_scratch,
+    float *O_f32, __half *O_f16,
+    int N, int N_pad, int H, int D, cudaStream_t stream) {
+  (void)stream;
+  if (!Q_h || !K_h || !V_h || !kv_scratch || !z_scratch || (!O_f32 && !O_f16) ||
+      N <= 0 || N_pad < N || H <= 0 || D <= 0 || D > 128) return -1;
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_mtl.mu);
+  @autoreleasepool {
+    id<MTLBuffer> bQ, bK, bV, bKV, bZ, bOf, bOh;
+    NSUInteger oQ, oK, oV, oKV, oZ, oOf, oOh;
+    if (!lookup_mtl_buf(Q_h, &bQ, &oQ) || !lookup_mtl_buf(K_h, &bK, &oK) ||
+        !lookup_mtl_buf(V_h, &bV, &oV) || !lookup_mtl_buf(kv_scratch, &bKV, &oKV) ||
+        !lookup_mtl_buf(z_scratch, &bZ, &oZ) || !lookup_mtl_buf(O_f32, &bOf, &oOf) ||
+        !lookup_mtl_buf(O_f16, &bOh, &oOh)) {
+      pthread_mutex_unlock(&g_mtl.mu);
+      return -1;
+    }
+    EcMetalSanaArgs args = {
+      (uint32_t)N, (uint32_t)N_pad, (uint32_t)H, (uint32_t)D,
+      O_f32 ? 1u : 0u, O_f16 ? 1u : 0u
+    };
+    uint32_t d_tiles = ((uint32_t)D + 15u) / 16u;
+    id<MTLComputeCommandEncoder> enc = get_encoder_locked();
+    [enc setComputePipelineState:g_mtl.pso_sana_kv_accum];
+    [enc setBuffer:bK offset:oK atIndex:0];
+    [enc setBuffer:bV offset:oV atIndex:1];
+    [enc setBuffer:bKV offset:oKV atIndex:2];
+    [enc setBuffer:bZ offset:oZ atIndex:3];
+    [enc setBytes:&args length:sizeof(args) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake(d_tiles, d_tiles, (uint32_t)H)
+        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+
+    [enc setComputePipelineState:g_mtl.pso_sana_q_apply];
+    [enc setBuffer:bQ offset:oQ atIndex:0];
+    [enc setBuffer:bKV offset:oKV atIndex:1];
+    [enc setBuffer:bZ offset:oZ atIndex:2];
+    [enc setBuffer:bOf offset:oOf atIndex:3];
+    [enc setBuffer:bOh offset:oOh atIndex:4];
+    [enc setBytes:&args length:sizeof(args) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake(d_tiles, ((uint32_t)N + 63u) / 64u, (uint32_t)H)
+        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    finish_op_locked();
+  }
+  pthread_mutex_unlock(&g_mtl.mu);
+  return 0;
+}
+
+extern "C" int ec_backend_dwconv3x3_silu_f16(
+    const float *x, const float *dw_w,
+    float *y_f32, __half *y_f16,
+    int H_sp, int W_sp, int C, cudaStream_t stream) {
+  (void)stream;
+  if (!x || (!y_f32 && !y_f16) || H_sp <= 0 || W_sp <= 0 || C <= 0) return -1;
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_mtl.mu);
+  @autoreleasepool {
+    id<MTLBuffer> bX, bW, bYf, bYh;
+    NSUInteger oX, oW, oYf, oYh;
+    if (!lookup_mtl_buf(x, &bX, &oX) || !lookup_mtl_buf(dw_w, &bW, &oW) ||
+        !lookup_mtl_buf(y_f32, &bYf, &oYf) || !lookup_mtl_buf(y_f16, &bYh, &oYh)) {
+      pthread_mutex_unlock(&g_mtl.mu);
+      return -1;
+    }
+    EcMetalDwConv3x3Args args = {
+      (uint32_t)H_sp, (uint32_t)W_sp, (uint32_t)C,
+      dw_w ? 1u : 0u, y_f32 ? 1u : 0u, y_f16 ? 1u : 0u
+    };
+    uint64_t total = (uint64_t)H_sp * (uint64_t)W_sp * (uint64_t)C;
+    id<MTLComputeCommandEncoder> enc = get_encoder_locked();
+    [enc setComputePipelineState:g_mtl.pso_dwconv3x3];
+    [enc setBuffer:bX offset:oX atIndex:0];
+    [enc setBuffer:bW offset:oW atIndex:1];
+    [enc setBuffer:bYf offset:oYf atIndex:2];
+    [enc setBuffer:bYh offset:oYh atIndex:3];
+    [enc setBytes:&args length:sizeof(args) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)((total + 255ULL) / 256ULL), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    finish_op_locked();
+  }
+  pthread_mutex_unlock(&g_mtl.mu);
+  return 0;
+}
+
+extern "C" int ec_backend_av_cross_attn_f16(
+    const __half *Qv_h, const __half *Kv_h, const __half *Vv_h,
+    const __half *Qa_h, const __half *Ka_h, const __half *Va_h,
+    float *Ov_f32, __half *Ov_f16,
+    float *Oa_f32, __half *Oa_f16,
+    int Lv, int La, int Lv_pad, int La_pad,
+    int H, int D, float scale, cudaStream_t stream) {
+  (void)stream;
+  if (!Qv_h || !Ka_h || !Va_h || (!Ov_f32 && !Ov_f16) ||
+      Lv <= 0 || La <= 0 || Lv_pad < Lv || La_pad < La || H <= 0 || (D != 64 && D != 128)) return -1;
+  bool do_a2v = (Qa_h && Kv_h && Vv_h && (Oa_f32 || Oa_f16));
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_mtl.mu);
+  @autoreleasepool {
+    id<MTLBuffer> bQv, bKa, bVa, bOvf, bOvh;
+    NSUInteger oQv, oKa, oVa, oOvf, oOvh;
+    if (!lookup_mtl_buf(Qv_h, &bQv, &oQv) || !lookup_mtl_buf(Ka_h, &bKa, &oKa) ||
+        !lookup_mtl_buf(Va_h, &bVa, &oVa) || !lookup_mtl_buf(Ov_f32, &bOvf, &oOvf) ||
+        !lookup_mtl_buf(Ov_f16, &bOvh, &oOvh)) {
+      pthread_mutex_unlock(&g_mtl.mu);
+      return -1;
+    }
+    id<MTLComputeCommandEncoder> enc = get_encoder_locked();
+    EcMetalAvCrossAttnArgs v_args = {
+      (uint32_t)Lv, (uint32_t)La, (uint32_t)Lv_pad, (uint32_t)La_pad,
+      (uint32_t)H, (uint32_t)D, Ov_f32 ? 1u : 0u, Ov_f16 ? 1u : 0u, scale
+    };
+    [enc setComputePipelineState:g_mtl.pso_av_cross_attn];
+    [enc setBuffer:bQv offset:oQv atIndex:0];
+    [enc setBuffer:bKa offset:oKa atIndex:1];
+    [enc setBuffer:bVa offset:oVa atIndex:2];
+    [enc setBuffer:bOvf offset:oOvf atIndex:3];
+    [enc setBuffer:bOvh offset:oOvh atIndex:4];
+    [enc setBytes:&v_args length:sizeof(v_args) atIndex:5];
+    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)Lv * (uint32_t)H, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+    if (do_a2v) {
+      id<MTLBuffer> bQa, bKv, bVv, bOaf, bOah;
+      NSUInteger oQa, oKv, oVv, oOaf, oOah;
+      if (!lookup_mtl_buf(Qa_h, &bQa, &oQa) || !lookup_mtl_buf(Kv_h, &bKv, &oKv) ||
+          !lookup_mtl_buf(Vv_h, &bVv, &oVv) || !lookup_mtl_buf(Oa_f32, &bOaf, &oOaf) ||
+          !lookup_mtl_buf(Oa_f16, &bOah, &oOah)) {
+        pthread_mutex_unlock(&g_mtl.mu);
+        return -1;
+      }
+      EcMetalAvCrossAttnArgs a_args = {
+        (uint32_t)La, (uint32_t)Lv, (uint32_t)La_pad, (uint32_t)Lv_pad,
+        (uint32_t)H, (uint32_t)D, Oa_f32 ? 1u : 0u, Oa_f16 ? 1u : 0u, scale
+      };
+      [enc setBuffer:bQa offset:oQa atIndex:0];
+      [enc setBuffer:bKv offset:oKv atIndex:1];
+      [enc setBuffer:bVv offset:oVv atIndex:2];
+      [enc setBuffer:bOaf offset:oOaf atIndex:3];
+      [enc setBuffer:bOah offset:oOah atIndex:4];
+      [enc setBytes:&a_args length:sizeof(a_args) atIndex:5];
+      [enc dispatchThreadgroups:MTLSizeMake((uint32_t)La * (uint32_t)H, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    }
+    finish_op_locked();
+  }
+  pthread_mutex_unlock(&g_mtl.mu);
+  return 0;
+}
+
+extern "C" int ec_backend_quant_row_i8(
+    const float *src_f32, const __half *src_f16,
+    int8_t *dst_i8, float *dst_sc,
+    int rows, int cols, int apply_gelu, cudaStream_t stream) {
+  (void)stream;
+  if ((!src_f32 && !src_f16) || !dst_i8 || !dst_sc || rows <= 0 || cols <= 0 || (cols & 3)) return -1;
+  if (ec_hal_init() != 0) return -1;
+  pthread_mutex_lock(&g_mtl.mu);
+  @autoreleasepool {
+    id<MTLBuffer> bSf, bSh, bDi, bDs;
+    NSUInteger oSf, oSh, oDi, oDs;
+    if (!lookup_mtl_buf(src_f32, &bSf, &oSf) || !lookup_mtl_buf(src_f16, &bSh, &oSh) ||
+        !lookup_mtl_buf(dst_i8, &bDi, &oDi) || !lookup_mtl_buf(dst_sc, &bDs, &oDs)) {
+      pthread_mutex_unlock(&g_mtl.mu);
+      return -1;
+    }
+    EcMetalQuantRowI8Args args = {
+      (uint32_t)rows, (uint32_t)cols, src_f32 ? 0u : 1u, apply_gelu ? 1u : 0u
+    };
+    id<MTLComputeCommandEncoder> enc = get_encoder_locked();
+    [enc setComputePipelineState:g_mtl.pso_quant_row_i8];
+    [enc setBuffer:bSf offset:oSf atIndex:0];
+    [enc setBuffer:bSh offset:oSh atIndex:1];
+    [enc setBuffer:bDi offset:oDi atIndex:2];
+    [enc setBuffer:bDs offset:oDs atIndex:3];
+    [enc setBytes:&args length:sizeof(args) atIndex:4];
+    [enc dispatchThreadgroups:MTLSizeMake((uint32_t)rows, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
     finish_op_locked();
   }
   pthread_mutex_unlock(&g_mtl.mu);

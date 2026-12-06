@@ -1,0 +1,462 @@
+#version 460
+// creative/backends/shaders/ec_av_ops.comp — Wave 2 Cross-Platform Vulkan 1.2 (SPIR-V 1.3)
+// Native GPU-Resident Video/Audio & Multi-Arch DiT Compute Shaders:
+//   1. OP_SANA_KV_ACCUM      : 16x16 shared-mem tiled ReLU(K)^T @ V + Z (zero float atomics!)
+//   2. OP_SANA_Q_APPLY       : 4-token vectorized ReLU(Q) @ KV / (ReLU(Q) @ Z + eps)
+//   3. OP_AXIAL_ROPE_QK_NORM : 1D/2D/3D Factorized Axial RoPE + QK-RMSNorm + [H, N_pad, D] F16 Pack
+//   4. OP_AV_CROSS_ATTN_F16  : Dual-Stream Bidirectional Video<->Audio Cross-Attention (D=64/128)
+//   5. OP_DWCONV3X3_SILU_F16 : Sana Mix-FFN 3x3 Depthwise Spatial Conv + SiLU
+//
+// Uses the exact 7-binding layout of ec_backend_vulkan.c:
+//   binding 0: UBO Params (ec_vk_params_t)
+//   binding 1: b_in0  (uint32 array, readonly)
+//   binding 2: b_in1  (uint32 array, readonly)
+//   binding 3: b_in2  (float  array, readonly)
+//   binding 4: b_in3  (float  array, readonly)
+//   binding 5: b_out0 (float  array, read_write)
+//   binding 6: b_out1 (uint32 array, read_write)
+
+layout(set = 0, binding = 0) uniform Params {
+  uint p0, p1, p2, p3;
+  uint p4, p5, p6, p7;
+  uint o0, o1, o2, o3;
+  uint o4, o5, pad0, pad1;
+  float f0, f1, f2, f3;
+} u;
+
+layout(set = 0, binding = 1) readonly  buffer In0  { uint  b_in0[];  };
+layout(set = 0, binding = 2) readonly  buffer In1  { uint  b_in1[];  };
+layout(set = 0, binding = 3) readonly  buffer In2  { float b_in2[];  };
+layout(set = 0, binding = 4) readonly  buffer In3  { float b_in3[];  };
+layout(set = 0, binding = 5)           buffer Out0 { float b_out0[]; };
+layout(set = 0, binding = 6)           buffer Out1 { uint  b_out1[]; };
+
+float f32_at_in0(uint idx) { return uintBitsToFloat(b_in0[u.o0 + idx]); }
+float silu_f(float x)      { return x / (1.0 + exp(-clamp(x, -40.0, 40.0))); }
+
+// =========================================================================
+// 1. OP_SANA_KV_ACCUM: Tiled 16x16 ReLU(K)^T @ V + Z (zero float atomics!)
+//    p0=N, p1=N_pad, p2=H, p3=D (D even, <=128)
+//    b_in0=K_h (F16x2 u32), b_in1=V_h (F16x2 u32), b_out0=KV_d (f32), b_out1=Z_d (f32 as u32)
+//    Grid: (H * n_tiles * n_tiles, 1, 1), local_size_x = 256 (16x16 tile)
+// =========================================================================
+#ifdef OP_SANA_KV_ACCUM
+layout(local_size_x = 256) in;
+shared float sk[32][17];
+shared float sv[32][17];
+void main() {
+  uint N = u.p0, N_pad = u.p1, H = u.p2, D = u.p3;
+  uint n_tiles = (D + 15u) >> 4u;
+  uint tiles_per_h = n_tiles * n_tiles;
+  uint gid = u.pad0 + gl_WorkGroupID.x;
+  if (gid >= H * tiles_per_h) return;
+
+  uint h = gid / tiles_per_h;
+  uint rem = gid - h * tiles_per_h;
+  uint dk_tile = rem / n_tiles;
+  uint dv_tile = rem - dk_tile * n_tiles;
+  uint dk0 = dk_tile * 16u;
+  uint dv0 = dv_tile * 16u;
+  uint half_d = D >> 1u;
+  uint h_base_u32 = h * N_pad * half_d;
+
+  uint lid = gl_LocalInvocationID.x;
+  uint ty = lid >> 4u; // 0..15 (dk offset)
+  uint tx = lid & 15u; // 0..15 (dv offset)
+  uint kn = lid >> 3u; // 0..31 (token offset inside BK=32 chunk)
+  uint cp = lid & 7u;  // 0..7  (pair offset inside 16-col tile)
+
+  float acc = 0.0;
+  float z_acc = 0.0;
+
+  for (uint n0 = 0u; n0 < N; n0 += 32u) {
+    uint tok = n0 + kn;
+    vec2 kv2 = vec2(0.0);
+    vec2 vv2 = vec2(0.0);
+    if (tok < N) {
+      uint row_u32 = h_base_u32 + tok * half_d;
+      if (dk0 + cp * 2u < D) {
+        kv2 = max(vec2(0.0), unpackHalf2x16(b_in0[u.o0 + row_u32 + (dk0 >> 1u) + cp]));
+      }
+      if (dv0 + cp * 2u < D) {
+        vv2 = unpackHalf2x16(b_in1[u.o1 + row_u32 + (dv0 >> 1u) + cp]);
+      }
+    }
+    sk[kn][cp * 2u]      = kv2.x;
+    sk[kn][cp * 2u + 1u] = kv2.y;
+    sv[kn][cp * 2u]      = vv2.x;
+    sv[kn][cp * 2u + 1u] = vv2.y;
+    barrier();
+
+    for (uint k = 0u; k < 32u; k++) {
+      float rk = sk[k][ty];
+      acc = fma(rk, sv[k][tx], acc);
+      if (dv_tile == 0u && tx == 0u) z_acc += rk;
+    }
+    barrier();
+  }
+
+  uint r = dk0 + ty;
+  uint c = dv0 + tx;
+  if (r < D && c < D) {
+    b_out0[u.o4 + (h * D + r) * D + c] = acc;
+  }
+  if (dv_tile == 0u && tx == 0u && r < D) {
+    b_out1[u.o5 + h * D + r] = floatBitsToUint(z_acc);
+  }
+}
+#endif
+
+// =========================================================================
+// 2. OP_SANA_Q_APPLY: 4-token vectorized ReLU(Q) @ KV / (ReLU(Q) @ Z + eps)
+//    p0=N, p1=N_pad, p2=H, p3=D (D even, <=128), p4=flags (bit0=wr_f32, bit1=wr_f16)
+//    b_in0=Q_h (F16x2 u32), b_in2=KV_d (f32), b_in3=Z_d (f32), b_out0=O_f32, b_out1=O_f16 (F16x2 u32)
+//    Grid: ((N + 3) / 4, H, 1), local_size_x = 128
+// =========================================================================
+#ifdef OP_SANA_Q_APPLY
+layout(local_size_x = 128) in;
+shared float sq[4][129];
+shared float sz[128];
+shared float so[4][128];
+void main() {
+  uint N = u.p0, N_pad = u.p1, H = u.p2, D = u.p3, fl = u.p4;
+  uint n0 = (u.pad0 + gl_WorkGroupID.x) * 4u;
+  uint h  = u.pad1 + gl_WorkGroupID.y;
+  if (n0 >= N || h >= H) return;
+
+  uint lid = gl_LocalInvocationID.x;
+  uint half_d = D >> 1u;
+  uint h_base_u32 = h * N_pad * half_d;
+
+  if (lid < half_d) {
+    for (uint m = 0u; m < 4u; m++) {
+      vec2 qv = (n0 + m < N) ? max(vec2(0.0), unpackHalf2x16(b_in0[u.o0 + h_base_u32 + (n0 + m) * half_d + lid]))
+                             : vec2(0.0);
+      sq[m][lid * 2u]      = qv.x;
+      sq[m][lid * 2u + 1u] = qv.y;
+    }
+  }
+  if (lid < D) {
+    sz[lid] = b_in3[u.o3 + h * D + lid];
+  }
+  barrier();
+
+  bool wr_f32 = (fl & 1u) != 0u;
+  bool wr_f16 = (fl & 2u) != 0u;
+  uint kv_base = u.o2 + h * D * D;
+  uint E = H * D;
+
+  if (lid < D) {
+    float num0 = 0.0, num1 = 0.0, num2 = 0.0, num3 = 0.0;
+    float den0 = 1e-6, den1 = 1e-6, den2 = 1e-6, den3 = 1e-6;
+    for (uint dk = 0u; dk < D; dk++) {
+      float kv = b_in2[kv_base + dk * D + lid];
+      float zv = sz[dk];
+      float q0 = sq[0][dk], q1 = sq[1][dk], q2 = sq[2][dk], q3 = sq[3][dk];
+      num0 = fma(q0, kv, num0); den0 = fma(q0, zv, den0);
+      num1 = fma(q1, kv, num1); den1 = fma(q1, zv, den1);
+      num2 = fma(q2, kv, num2); den2 = fma(q2, zv, den2);
+      num3 = fma(q3, kv, num3); den3 = fma(q3, zv, den3);
+    }
+    float o0 = num0 / den0, o1 = num1 / den1, o2 = num2 / den2, o3 = num3 / den3;
+    if (wr_f32) {
+      if (n0 + 0u < N) b_out0[u.o4 + (n0 + 0u) * E + h * D + lid] = o0;
+      if (n0 + 1u < N) b_out0[u.o4 + (n0 + 1u) * E + h * D + lid] = o1;
+      if (n0 + 2u < N) b_out0[u.o4 + (n0 + 2u) * E + h * D + lid] = o2;
+      if (n0 + 3u < N) b_out0[u.o4 + (n0 + 3u) * E + h * D + lid] = o3;
+    }
+    if (wr_f16) {
+      so[0][lid] = clamp(o0, -65000.0, 65000.0);
+      so[1][lid] = clamp(o1, -65000.0, 65000.0);
+      so[2][lid] = clamp(o2, -65000.0, 65000.0);
+      so[3][lid] = clamp(o3, -65000.0, 65000.0);
+    }
+  }
+  if (wr_f16) {
+    barrier();
+    if (lid < half_d) {
+      uint E_u32 = E >> 1u;
+      uint h_u32 = (h * D) >> 1u;
+      for (uint m = 0u; m < 4u; m++) {
+        if (n0 + m < N) {
+          b_out1[u.o5 + (n0 + m) * E_u32 + h_u32 + lid] = packHalf2x16(vec2(so[m][lid * 2u], so[m][lid * 2u + 1u]));
+        }
+      }
+    }
+  }
+}
+#endif
+
+// =========================================================================
+// 3. OP_AXIAL_ROPE_QK_NORM: 1D/2D/3D Factorized Axial RoPE + QK-RMSNorm + [H, N_pad, D] F16 Pack
+//    p0=N, p1=N_pad, p2=H, p3=D (even, <=128), p4=ndims (1..3),
+//    p5=ax0 | (ax1<<8) | (ax2<<16) | (has_nw<<24), p6=mode (0=Q, 1=K, 2=V)
+//    f0=theta_base, f1=eps
+//    b_in0=src(f32), b_in1=coords(i32 as u32), b_in2=norm_w(f32), b_out1=dst(F16x2 u32)
+//    Grid: (N * H, 1, 1), local_size_x = 128
+// =========================================================================
+#ifdef OP_AXIAL_ROPE_QK_NORM
+layout(local_size_x = 128) in;
+shared float sm[128];
+shared float xb[128];
+void main() {
+  uint pair = u.pad0 + gl_WorkGroupID.x;
+  uint N = u.p0, N_pad = u.p1, H = u.p2, D = u.p3, ndims = u.p4, mode = u.p6;
+  if (pair >= N * H) return;
+
+  uint lid = gl_LocalInvocationID.x;
+  uint h = pair % H;
+  uint tok = pair / H;
+  uint E = H * D;
+  uint src = tok * E + h * D;
+  uint half_d = D >> 1u;
+  uint out_base_u32 = (h * N_pad + tok) * half_d;
+
+  if (mode == 2u) {
+    if (lid < half_d) {
+      float v0 = clamp(f32_at_in0(src + 2u * lid),      -65000.0, 65000.0);
+      float v1 = clamp(f32_at_in0(src + 2u * lid + 1u), -65000.0, 65000.0);
+      b_out1[u.o5 + out_base_u32 + lid] = packHalf2x16(vec2(v0, v1));
+    }
+    return;
+  }
+
+  bool has_nw = ((u.p5 >> 24u) & 1u) != 0u;
+  float v = (lid < D) ? f32_at_in0(src + lid) : 0.0;
+  float inv = 1.0;
+  if (has_nw) {
+    sm[lid] = v * v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+      if (lid < s) sm[lid] += sm[lid + s];
+      barrier();
+    }
+    inv = inversesqrt(sm[0] / float(D) + u.f1);
+  }
+  if (lid < D) {
+    xb[lid] = has_nw ? (v * inv * b_in2[u.o2 + lid]) : v;
+  }
+  barrier();
+
+  if (lid < half_d) {
+    uint ax0 = u.p5 & 255u;
+    uint ax1 = (u.p5 >> 8u) & 255u;
+    uint ax2 = (u.p5 >> 16u) & 255u;
+    uint p0 = ax0 >> 1u, p1 = ax1 >> 1u, p2 = ax2 >> 1u;
+
+    int c0 = int(b_in1[u.o1 + tok * ndims + 0u]);
+    int c1 = (ndims >= 2u) ? int(b_in1[u.o1 + tok * ndims + 1u]) : 0;
+    int c2 = (ndims >= 3u) ? int(b_in1[u.o1 + tok * ndims + 2u]) : 0;
+
+    float log2_th = log2(max(u.f0, 1e-6));
+    float angle = 0.0;
+    if (lid < p0 && p0 > 0u) {
+      angle = float(c0) * exp2(-2.0 * float(lid) / float(ax0) * log2_th);
+    } else if (ndims >= 2u && lid < p0 + p1 && p1 > 0u) {
+      angle = float(c1) * exp2(-2.0 * float(lid - p0) / float(ax1) * log2_th);
+    } else if (ndims >= 3u && lid < p0 + p1 + p2 && p2 > 0u) {
+      angle = float(c2) * exp2(-2.0 * float(lid - p0 - p1) / float(ax2) * log2_th);
+    }
+    float cs = cos(angle), sn = sin(angle);
+    float x0 = xb[2u * lid], x1 = xb[2u * lid + 1u];
+    float o0 = clamp(x0 * cs - x1 * sn, -65000.0, 65000.0);
+    float o1 = clamp(x0 * sn + x1 * cs, -65000.0, 65000.0);
+    b_out1[u.o5 + out_base_u32 + lid] = packHalf2x16(vec2(o0, o1));
+  }
+}
+#endif
+
+// =========================================================================
+// 4. OP_AV_CROSS_ATTN_F16: GPU Cross-Attention (D=64 or 128, arbitrary Lq != Lkv)
+//    p0=Lq, p1=Lkv, p2=Lq_pad, p3=Lkv_pad, p4=H, p5=D, p6=flags (bit0=wr_f32, bit1=wr_f16), f0=scale
+//    b_in0=Q_h (F16x2 u32), b_in1=K_h (F16x2 u32), b_in2=V_h (F16x2 via floatBitsToUint),
+//    b_out0=O_f32, b_out1=O_f16 (F16x2 u32)
+//    Grid: (Lq * H, 1, 1), local_size_x = 64
+// =========================================================================
+#ifdef OP_AV_CROSS_ATTN_F16
+layout(local_size_x = 64) in;
+shared float s_red[64];
+shared float s_out[128];
+void main() {
+  uint pair = u.pad0 + gl_WorkGroupID.x;
+  uint Lq = u.p0, Lkv = u.p1, Lq_pad = u.p2, Lkv_pad = u.p3, H = u.p4, D = u.p5, fl = u.p6;
+  if (pair >= Lq * H) return;
+
+  uint lid = gl_LocalInvocationID.x;
+  uint h = pair % H;
+  uint qpos = pair / H;
+  uint half_d = D >> 1u;
+
+  uint q_row = (h * Lq_pad + qpos) * half_d;
+  vec2 qv = (D == 128u) ? unpackHalf2x16(b_in0[u.o0 + q_row + lid])
+                        : ((lid < 32u) ? unpackHalf2x16(b_in0[u.o0 + q_row + lid]) : vec2(0.0));
+  // For D=64, threads 0..31 hold 2 elements each; threads 32..63 contribute 0 cleanly!
+  float q0 = qv.x, q1 = qv.y;
+  float acc0 = 0.0, acc1 = 0.0;
+  float m_max = -1e30, l_sum = 0.0;
+
+  uint kv_h_base = h * Lkv_pad * half_d;
+  for (uint kpos = 0u; kpos < Lkv; kpos++) {
+    uint kv_row = kv_h_base + kpos * half_d;
+    vec2 kv = (lid < half_d) ? unpackHalf2x16(b_in1[u.o1 + kv_row + lid]) : vec2(0.0);
+    s_red[lid] = (lid < half_d) ? (q0 * kv.x + q1 * kv.y) : 0.0;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+      if (lid < s) s_red[lid] += s_red[lid + s];
+      barrier();
+    }
+    float sc = s_red[0] * u.f0;
+    float nm = max(m_max, sc);
+    float al = exp(m_max - nm);
+    float pv = exp(sc - nm);
+    l_sum = l_sum * al + pv;
+    m_max = nm;
+    if (lid < half_d) {
+      vec2 vv = unpackHalf2x16(floatBitsToUint(b_in2[u.o2 + kv_row + lid]));
+      acc0 = acc0 * al + pv * vv.x;
+      acc1 = acc1 * al + pv * vv.y;
+    }
+    barrier();
+  }
+
+  float inv = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
+  float y0 = acc0 * inv, y1 = acc1 * inv;
+  uint o_base = (qpos * H + h) * D;
+  if ((fl & 1u) != 0u && lid < half_d) {
+    b_out0[u.o4 + o_base + 2u * lid]      = y0;
+    b_out0[u.o4 + o_base + 2u * lid + 1u] = y1;
+  }
+  if ((fl & 2u) != 0u && lid < half_d) {
+    b_out1[u.o5 + (o_base >> 1u) + lid] = packHalf2x16(vec2(clamp(y0, -65000.0, 65000.0),
+                                                            clamp(y1, -65000.0, 65000.0)));
+  }
+}
+#endif
+
+// =========================================================================
+// 5. OP_DWCONV3X3_SILU_F16: Sana Mix-FFN 3x3 Depthwise Spatial Conv + SiLU
+//    p0=H_sp, p1=W_sp, p2=C (even), p3=flags (bit0=has_w, bit1=wr_f32, bit2=wr_f16)
+//    b_in2=x(f32), b_in3=dw_w(f32, [C,9]), b_out0=y_f32, b_out1=y_f16 (F16x2 u32)
+//    Grid: (ceil(H_sp * W_sp * (C/2) / 256), 1, 1), local_size_x = 256
+// =========================================================================
+#ifdef OP_DWCONV3X3_SILU_F16
+layout(local_size_x = 256) in;
+void main() {
+  uint H_sp = u.p0, W_sp = u.p1, C = u.p2, fl = u.p3;
+  uint half_c = C >> 1u;
+  uint tot_pairs = H_sp * W_sp * half_c;
+  uint tid = (u.pad0 + gl_WorkGroupID.x) * 256u + gl_LocalInvocationID.x;
+  if (tid >= tot_pairs) return;
+
+  uint cp = tid % half_c;
+  uint pix = tid / half_c;
+  int py = int(pix / W_sp);
+  int px = int(pix % W_sp);
+  uint c0 = cp * 2u, c1 = c0 + 1u;
+  bool has_w = (fl & 1u) != 0u;
+
+  float a0 = 0.0, a1 = 0.0;
+  for (int ky = -1; ky <= 1; ky++) {
+    int iy = py + ky;
+    if (iy < 0 || iy >= int(H_sp)) continue;
+    for (int kx = -1; kx <= 1; kx++) {
+      int ix = px + kx;
+      if (ix < 0 || ix >= int(W_sp)) continue;
+      uint kidx = uint((ky + 1) * 3 + (kx + 1));
+      float def_w = (ky == 0 && kx == 0) ? 1.0 : 0.0625;
+      float w0 = has_w ? b_in3[u.o3 + c0 * 9u + kidx] : def_w;
+      float w1 = has_w ? b_in3[u.o3 + c1 * 9u + kidx] : def_w;
+      uint base = (uint(iy) * W_sp + uint(ix)) * C;
+      a0 = fma(b_in2[u.o2 + base + c0], w0, a0);
+      a1 = fma(b_in2[u.o2 + base + c1], w1, a1);
+    }
+  }
+  float v0 = silu_f(a0), v1 = silu_f(a1);
+  if ((fl & 2u) != 0u) {
+    b_out0[u.o4 + pix * C + c0] = v0;
+    b_out0[u.o4 + pix * C + c1] = v1;
+  }
+  if ((fl & 4u) != 0u) {
+    b_out1[u.o5 + tid] = packHalf2x16(vec2(clamp(v0, -65000.0, 65000.0), clamp(v1, -65000.0, 65000.0)));
+  }
+}
+#endif
+
+// =========================================================================
+// 6. OP_QUANT_ROW_I8: Per-Row Dynamic INT8 Quantization (+ optional GELU)
+//    p0=rows, p1=cols (multiple of 4), p2=flags (bit0=src_is_f16, bit1=apply_gelu)
+//    b_in0=src_f16 (F16x2 u32), b_in2=src_f32 (float),
+//    b_out0=dst_sc (float[rows]), b_out1=dst_i8 (I8x4 u32[rows * cols/4])
+//    Grid: (rows, 1, 1), local_size_x = 128
+// =========================================================================
+#ifdef OP_QUANT_ROW_I8
+layout(local_size_x = 128) in;
+shared float s_max[128];
+
+float gelu_f(float x) {
+  float c = 0.7978845608 * (x + 0.044715 * x * x * x);
+  return 0.5 * x * (1.0 + tanh(clamp(c, -12.0, 12.0)));
+}
+
+void load_quad(uint row, uint q, uint cols, uint fl, out vec4 v) {
+  if ((fl & 1u) != 0u) {
+    uint base_u32 = row * (cols >> 1u) + q * 2u;
+    vec2 lo = unpackHalf2x16(b_in0[u.o0 + base_u32]);
+    vec2 hi = unpackHalf2x16(b_in0[u.o0 + base_u32 + 1u]);
+    v = vec4(lo.x, lo.y, hi.x, hi.y);
+  } else {
+    uint base_f32 = row * cols + q * 4u;
+    v = vec4(b_in2[u.o2 + base_f32 + 0u],
+             b_in2[u.o2 + base_f32 + 1u],
+             b_in2[u.o2 + base_f32 + 2u],
+             b_in2[u.o2 + base_f32 + 3u]);
+  }
+  if ((fl & 2u) != 0u) {
+    v = vec4(gelu_f(v.x), gelu_f(v.y), gelu_f(v.z), gelu_f(v.w));
+  }
+}
+
+uint pack_i8x4(vec4 v, float inv) {
+  int i0 = clamp(int(round(v.x * inv)), -127, 127);
+  int i1 = clamp(int(round(v.y * inv)), -127, 127);
+  int i2 = clamp(int(round(v.z * inv)), -127, 127);
+  int i3 = clamp(int(round(v.w * inv)), -127, 127);
+  return (uint(i0) & 0xFFu) |
+         ((uint(i1) & 0xFFu) << 8u) |
+         ((uint(i2) & 0xFFu) << 16u) |
+         ((uint(i3) & 0xFFu) << 24u);
+}
+
+void main() {
+  uint rows = u.p0, cols = u.p1, fl = u.p2;
+  uint row = u.pad0 + gl_WorkGroupID.x;
+  if (row >= rows) return;
+
+  uint lid = gl_LocalInvocationID.x;
+  uint quads = cols >> 2u;
+  float mx = 0.0;
+  for (uint q = lid; q < quads; q += 128u) {
+    vec4 v;
+    load_quad(row, q, cols, fl, v);
+    vec4 a = abs(v);
+    mx = max(mx, max(max(a.x, a.y), max(a.z, a.w)));
+  }
+  s_max[lid] = mx;
+  barrier();
+  for (uint s = 64u; s > 0u; s >>= 1u) {
+    if (lid < s) s_max[lid] = max(s_max[lid], s_max[lid + s]);
+    barrier();
+  }
+  float amax = s_max[0];
+  float sc   = (amax > 1e-30) ? (amax / 127.0) : 1e-30;
+  float inv  = (amax > 1e-30) ? (127.0 / amax) : 0.0;
+  if (lid == 0u) b_out0[u.o4 + row] = sc;
+
+  uint out_row = row * quads;
+  for (uint q = lid; q < quads; q += 128u) {
+    vec4 v;
+    load_quad(row, q, cols, fl, v);
+    b_out1[u.o5 + out_row + q] = pack_i8x4(v, inv);
+  }
+}
+#endif

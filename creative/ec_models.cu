@@ -381,6 +381,7 @@ struct ec_loaded_model {
 };
 
 static void free_block_w(ec_dit_block_w_t *b) {
+  ec_dit_free_block_w8a8(b);
   cudaFree(b->w_qkv); cudaFree(b->w_proj); cudaFree(b->w_fc1); cudaFree(b->w_fc2);
   cudaFree(b->qk_norm_q); cudaFree(b->qk_norm_k); cudaFree(b->dw_conv3x3);
   cudaFree(b->shift_msa); cudaFree(b->scale_msa); cudaFree(b->gate_msa);
@@ -667,6 +668,20 @@ extern "C" int ec_registry_load(ec_model_registry_t *reg, const char *id, char *
     init_mod_vecs(&m->blk_secondary, E, 0.18f); // distinct text-expert AdaLN gate
   }
 
+  // Wave 2: Automatically activate GPU-resident W8A8 INT8 linear path for FP8 checkpoints
+  // or when EC_DIT_W8A8=1 is set (CUDA TensorCore / Vulkan CoopMat INT8 / Metal simdgroup).
+  const char *env_w8a8 = getenv("EC_DIT_W8A8");
+  const int want_w8a8 = (mi->weight_dtype == EC_DTYPE_FP8_E4M3) || (env_w8a8 && atoi(env_w8a8) != 0);
+  if (want_w8a8 && (E & 3) == 0 && (F & 3) == 0) {
+    m->cfg.quant_mode = (mi->weight_dtype == EC_DTYPE_FP8_E4M3) ? EC_DIT_QUANT_FP8_W8A8 : EC_DIT_QUANT_W8A8;
+    if (ec_dit_quantize_block_w8a8(&m->cfg, &m->blk_primary, m->stream) != 0) {
+      m->cfg.quant_mode = EC_DIT_QUANT_F16;
+    } else if (m->has_secondary && ec_dit_quantize_block_w8a8(&m->cfg, &m->blk_secondary, m->stream) != 0) {
+      ec_dit_free_block_w8a8(&m->blk_primary);
+      m->cfg.quant_mode = EC_DIT_QUANT_F16;
+    }
+  }
+
   ec_dit_ws_alloc(&m->ws, &m->cfg, 128, 8);
   cudaMalloc(&m->x_d, (size_t)128 * E * 4);
   cudaMalloc(&m->coords_d, (size_t)128 * 3 * 4);
@@ -742,15 +757,19 @@ extern "C" int ec_model_forward_probe(
     if (out_route) snprintf(out_route, route_cap, "%s", t_val >= 0.5f ? "wan2.2:high_noise_expert" : "wan2.2:low_noise_expert");
     ec_dit_block_forward(&m->cfg, exp_blk, &m->ws, m->x_d, m->coords_d, tier, m->stream);
   } else if (m->info.arch == EC_ARCH_LTX25_AV) {
-    if (out_route) snprintf(out_route, route_cap, "ltx2.5:dual_stream_video+audio+av_cross_attn");
+    if (out_route) snprintf(out_route, route_cap, "ltx2.5:dual_stream_video+audio+bidir_av_cross_attn");
     ec_dit_block_forward(&m->cfg, &m->blk_primary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
     ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws_audio, m->xa_d, m->coords_d, tier, m->stream);
     const float sc = 1.0f / sqrtf((float)m->cfg.head_dim);
-    ec_launch_cross_attn(m->ws.q_h, m->ws_audio.k_h, m->ws_audio.v_h,
-                         m->ws.q_i8, m->ws_audio.k_i8, m->ws.q_sc, m->ws_audio.k_sc,
-                         m->ws.attn_f32, m->ws.attn_f16,
-                         128, 64, 128, 64, m->cfg.n_heads, m->cfg.head_dim, sc, tier, m->stream);
-    ec_launch_gemm_f16(m->ws.attn_f16, m->w_av_o, nullptr, m->x_d, m->x_d, nullptr, 128, E, E, 4, m->stream);
+    // Wave 2: True bidirectional Video<-Audio AND Audio<-Video Cross-Attention across CUDA/Vulkan/Metal
+    ec_backend_av_cross_attn_f16(
+        m->ws.q_h, m->ws.k_h, m->ws.v_h,
+        m->ws_audio.q_h, m->ws_audio.k_h, m->ws_audio.v_h,
+        m->ws.attn_f32, m->ws.attn_f16,
+        m->ws_audio.attn_f32, m->ws_audio.attn_f16,
+        128, 64, 128, 64, m->cfg.n_heads, m->cfg.head_dim, sc, m->stream);
+    ec_launch_gemm_f16(m->ws.attn_f16,       m->w_av_o, nullptr, m->x_d,  m->x_d,  nullptr, 128, E, E, 4, m->stream);
+    ec_launch_gemm_f16(m->ws_audio.attn_f16, m->w_av_o, nullptr, m->xa_d, m->xa_d, nullptr,  64, E, E, 4, m->stream);
   } else if (m->info.arch == EC_ARCH_FLUX1_MMDIT && m->has_secondary) {
     if (out_route) snprintf(out_route, route_cap, "flux1:dual+single_mmdit_3d_rope");
     ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
@@ -778,7 +797,11 @@ extern "C" int ec_model_forward_probe(
     ec_dit_block_forward(&m->cfg, &m->blk_primary,   &m->ws, m->x_d, m->coords_d, tier, m->stream);
     ec_dit_block_forward(&m->cfg, &m->blk_secondary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
   } else {
-    if (out_route) snprintf(out_route, route_cap, "%s:native_dit_forward", ec_arch_name(m->info.arch));
+    if (out_route) {
+      snprintf(out_route, route_cap, "%s:native_dit_forward%s", ec_arch_name(m->info.arch),
+               m->cfg.quant_mode == EC_DIT_QUANT_FP8_W8A8 ? "_fp8_w8a8" :
+               (m->cfg.quant_mode == EC_DIT_QUANT_W8A8 ? "_w8a8" : ""));
+    }
     ec_dit_block_forward(&m->cfg, &m->blk_primary, &m->ws, m->x_d, m->coords_d, tier, m->stream);
   }
 

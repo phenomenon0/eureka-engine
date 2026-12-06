@@ -93,6 +93,11 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "Sweeping alpine sunrise over jagged Dolomites limestone spires shrouded in translucent gold mist, razor-sharp distant mountain ridges, medium format digital landscape photograph",
     "Sana Linear-Attn + Mix-FFN · 32x DC-AE · 16 steps", "sana_1600m_linear_bf16", "", 0.0f, 1024, 1024, 16, 1600, 1
   },
+  {
+    "flux2-kontext-edit-relight", "FLUX.2-Kontext — Identity-Locked Relight & Edit", "Image Edit", "image",
+    "Relight the subject seamlessly with warm golden-hour rim light from camera left and soft cool twilight fill while preserving exact facial identity, clothing folds, and background perspective, Kodak Portra 400 color science, 85mm f/1.4",
+    "FLUX.2-Kontext Edit · UniPC 12 steps · Dynamic Time-Shift", "flux2_klein_4b_bf16", "flux2-consistence-edit-4b", 0.85f, 1024, 1024, 12, 2048, 1
+  },
   // --- Cinema Video (Wan 2.2 TI2V-5B + HunyuanVideo 3D MMDiT + CogVideoX Expert-AdaLN) ---
   {
     "cinema-video-dolly", "720p24 Cinema — 35mm Orbital Dolly", "Video", "video",
@@ -133,6 +138,16 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "cogvideox-5b-adaln-motion", "CogVideoX-5B — 3D Expert-AdaLN Fluid Physics", "Video", "video",
     "High-speed macro cinema shot of molten amber glass being spun and shaped by a master Murano glassblower, glowing incandescent reflections, smooth fluid motion continuity, 24fps",
     "CogVideoX-5B (3D Expert-AdaLN DiT) · 720x480", "cogvideox_5b_bf16", "", 0.0f, 720, 480, 28, 5001, 1
+  },
+  {
+    "wan22-flf2v-i2v-cinema", "Wan 2.2 FLF2V / I2V — Anchored Cinema Dolly Bridge", "Video FLF2V", "video",
+    "Continuous 35mm Steadicam glide bridging opening I2V anchor frame to closing target composition with physically consistent parallax, smooth specular water reflections, and zero temporal flicker, BT.709 24fps",
+    "Wan 2.2 TI2V-5B · FLF2V/I2V · DPM++ 2M 16 steps", "wan2.2_ti2v_5b_fp16", "wan22-hstoric-color-5b", 0.75f, 1280, 704, 16, 2216, 1
+  },
+  {
+    "ltx23-audio-to-video-sync", "LTX-2.3 Audio-to-Video — Synchronized Dual-Stream A/V", "Video A/V", "video",
+    "Synchronized audiovisual performance of a jazz drummer playing brushed snare and ride cymbal inside a dimly lit Tokyo vinyl lounge, drumsticks striking bronze cymbals in exact millisecond beat sync with crisp stereo room acoustics, 35mm cinema 24fps",
+    "LTX-2.3 Dual-Stream A/V · Bidir Cross-Attn · UniPC 16 steps", "ltx2_5_dual_av_bf16", "", 0.0f, 1280, 704, 16, 2308, 1
   },
   // --- 3D Assets (TRELLIS.2 1.3B + 1024px Telephoto Softbox Ref + Taubin + COLOR_0 PBR) (4) ---
   {

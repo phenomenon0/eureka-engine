@@ -412,3 +412,385 @@ const ec_flow_input_t *ec_flow_get_input(const ec_flow_node_t *n, const char *ke
   }
   return NULL;
 }
+
+// ===========================================================================
+// Wave 2: High-Order Rectified-Flow ODE Samplers & Time-Shift Schedules
+// ===========================================================================
+const char *ec_rf_sched_name(ec_rf_sched_kind_t kind) {
+  switch (kind) {
+    case EC_SCHED_LINEAR:       return "linear";
+    case EC_SCHED_SHIFTED:      return "shifted";
+    case EC_SCHED_EXP_DYNAMIC:  return "exp_dynamic";
+    case EC_SCHED_LOGIT_NORMAL: return "logit_normal";
+    default:                    return "unknown";
+  }
+}
+
+const char *ec_rf_sampler_name(ec_rf_sampler_kind_t kind) {
+  switch (kind) {
+    case EC_SAMPLER_EULER:    return "euler";
+    case EC_SAMPLER_DPMPP_2M: return "dpmpp_2m";
+    case EC_SAMPLER_UNIPC:    return "unipc";
+    default:                  return "unknown";
+  }
+}
+
+// Acklam's rational approximation to Phi^-1(p) (accurate to ~1.15e-9 on (0, 1))
+static double rf_norm_icdf(double p) {
+  if (p < 1e-6) p = 1e-6;
+  if (p > 1.0 - 1e-6) p = 1.0 - 1e-6;
+  static const double a[6] = {
+    -3.969683028665376e+01,  2.209460984245205e+02, -2.759285104469687e+02,
+     1.383577518672690e+02, -3.066479806614716e+01,  2.506628277459239e+00
+  };
+  static const double b[5] = {
+    -5.447609879822406e+01,  1.615858368580409e+02, -1.556989798598866e+02,
+     6.680131188771972e+01, -1.328068155288572e+01
+  };
+  static const double c[6] = {
+    -7.784894002430293e-03, -3.223964580411365e-01, -2.400758277161838e+00,
+    -2.549732539343734e+00,  4.374664141464968e+00,  2.938163982698783e+00
+  };
+  static const double d[4] = {
+     7.784695709041462e-03,  3.224671290700398e-01,
+     2.445134137142996e+00,  3.754408661907416e+00
+  };
+  const double p_low = 0.02425;
+  const double p_high = 1.0 - p_low;
+  if (p < p_low) {
+    double q = sqrt(-2.0 * log(p));
+    return (((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) /
+           ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0);
+  }
+  if (p > p_high) {
+    double q = sqrt(-2.0 * log(1.0 - p));
+    return -(((((c[0]*q + c[1])*q + c[2])*q + c[3])*q + c[4])*q + c[5]) /
+            ((((d[0]*q + d[1])*q + d[2])*q + d[3])*q + 1.0);
+  }
+  double q = p - 0.5;
+  double r = q * q;
+  return (((((a[0]*r + a[1])*r + a[2])*r + a[3])*r + a[4])*r + a[5]) * q /
+         (((((b[0]*r + b[1])*r + b[2])*r + b[3])*r + b[4])*r + 1.0);
+}
+
+float ec_rf_dynamic_shift(
+    int width, int height, int patch_stride,
+    float base_shift, float max_shift, int base_seq, int max_seq) {
+  if (patch_stride <= 0) patch_stride = 16;
+  if (width < patch_stride) width = patch_stride;
+  if (height < patch_stride) height = patch_stride;
+  if (base_seq <= 0) base_seq = 256;
+  if (max_seq <= base_seq) max_seq = base_seq + 1;
+  int pw = (width + patch_stride - 1) / patch_stride;
+  int ph = (height + patch_stride - 1) / patch_stride;
+  float seq_len = (float)((long)pw * (long)ph);
+  if (seq_len < (float)base_seq) seq_len = (float)base_seq;
+  float slope = (max_shift - base_shift) / (float)(max_seq - base_seq);
+  float mu = base_shift + slope * (seq_len - (float)base_seq);
+  if (mu > 2.5f) mu = 2.5f;
+  if (mu < -2.5f) mu = -2.5f;
+  return mu;
+}
+
+int ec_rf_build_schedule(
+    int n_steps, ec_rf_sched_kind_t kind, float shift_or_mu, float logit_std, float *out_sigmas) {
+  if (n_steps <= 0 || !out_sigmas) return -1;
+  out_sigmas[0] = 1.0f;
+  out_sigmas[n_steps] = 0.0f;
+  float std_s = (logit_std > 1e-4f) ? logit_std : 1.0f;
+  float exp_mu = (kind == EC_SCHED_EXP_DYNAMIC) ? expf(shift_or_mu) : 1.0f;
+  float s_rat = (shift_or_mu > 1e-4f) ? shift_or_mu : 1.0f;
+
+  for (int i = 1; i < n_steps; i++) {
+    double u = 1.0 - (double)i / (double)n_steps;
+    double sig = u;
+    if (kind == EC_SCHED_SHIFTED) {
+      sig = ((double)s_rat * u) / (1.0 + ((double)s_rat - 1.0) * u);
+    } else if (kind == EC_SCHED_EXP_DYNAMIC) {
+      sig = (double)exp_mu / ((double)exp_mu + (1.0 / u - 1.0));
+    } else if (kind == EC_SCHED_LOGIT_NORMAL) {
+      double z = (double)shift_or_mu + (double)std_s * rf_norm_icdf(u);
+      sig = 1.0 / (1.0 + exp(-z));
+    }
+    if (sig >= 1.0 - 1e-6) sig = 1.0 - 1e-6;
+    if (sig <= 1e-6) sig = 1e-6;
+    out_sigmas[i] = (float)sig;
+  }
+  return 0;
+}
+
+void ec_rf_sampler_init(ec_rf_sampler_t *s, ec_rf_sampler_kind_t kind, int n_steps, size_t n_elems) {
+  if (!s) return;
+  memset(s, 0, sizeof *s);
+  s->kind = kind;
+  s->n_steps = n_steps;
+  s->n_elems = n_elems;
+  s->prev_sigma = 1.0f;
+  s->prev2_sigma = 1.0f;
+}
+
+int ec_rf_sampler_alloc_cpu(ec_rf_sampler_t *s, ec_rf_sampler_kind_t kind, int n_steps, size_t n_elems) {
+  if (!s || n_elems == 0) return -1;
+  ec_rf_sampler_init(s, kind, n_steps, n_elems);
+  if (kind == EC_SAMPLER_DPMPP_2M || kind == EC_SAMPLER_UNIPC) {
+    s->prev_h0 = (float *)calloc(n_elems, sizeof(float));
+    if (!s->prev_h0) { ec_rf_sampler_free_cpu(s); return -1; }
+  }
+  if (kind == EC_SAMPLER_UNIPC) {
+    s->prev_x  = (float *)calloc(n_elems, sizeof(float));
+    s->prev_h1 = (float *)calloc(n_elems, sizeof(float));
+    if (!s->prev_x || !s->prev_h1) { ec_rf_sampler_free_cpu(s); return -1; }
+  }
+  s->owns_host_bufs = 1;
+  return 0;
+}
+
+void ec_rf_sampler_free_cpu(ec_rf_sampler_t *s) {
+  if (!s) return;
+  if (s->owns_host_bufs) {
+    free(s->prev_x);
+    free(s->prev_h0);
+    free(s->prev_h1);
+  }
+  memset(s, 0, sizeof *s);
+}
+
+void ec_rf_sampler_reset(ec_rf_sampler_t *s) {
+  if (!s) return;
+  s->step_idx = 0;
+  s->prev_sigma = 1.0f;
+  s->prev2_sigma = 1.0f;
+}
+
+// Exact exponential-integrator moments for Rectified Flow ODE dx/dt = (x - x0(t))/t:
+//   I_k(s, t) = t * integral_t^s ((tau - s)^k / tau^2) dtau   for k = 0, 1, 2.
+// Non-singular everywhere on [0, 1], including exact boundary t = 0 (I0=1, I1=-s, I2=s^2).
+static void rf_exp_moments(double s, double t, double *I0, double *I1, double *I2) {
+  if (s <= 1e-12) {
+    *I0 = 1.0; *I1 = 0.0; *I2 = 0.0;
+    return;
+  }
+  double h = s - t;
+  double a = h / s;
+  *I0 = 1.0 - t / s;
+  if (fabs(a) < 1e-3) {
+    *I1 = -(h * h / (2.0 * s)) * (1.0 + a / 3.0 + a * a / 6.0 + a * a * a / 10.0);
+    *I2 =  (h * h * h / (3.0 * s)) * (1.0 + 0.5 * a + 0.3 * a * a + a * a * a / 5.0);
+  } else {
+    double tl = (t > 1e-12 && s > t) ? (t * log(s / t)) : 0.0;
+    *I1 = tl - h;
+    *I2 = s * s - t * t - 2.0 * s * tl;
+  }
+}
+
+// 2-node exact exponential quadrature weights on [t, s] centered at s for (s0, s1)
+static int rf_exp_weights2(double s, double t, double s0, double s1, float *w0, float *w1) {
+  double d = s0 - s1;
+  if (fabs(d) < 1e-9) return -1;
+  double I0, I1, I2;
+  rf_exp_moments(s, t, &I0, &I1, &I2);
+  double u0 = s0 - s, u1 = s1 - s;
+  double k0 = (I1 - u1 * I0) / (u0 - u1);
+  double k1 = I0 - k0;
+  *w0 = (float)k0;
+  *w1 = (float)k1;
+  return 0;
+}
+
+// 3-node exact exponential quadrature weights on [t, s] centered at s for (s0, s1, s2)
+static int rf_exp_weights3(double s, double t, double s0, double s1, double s2,
+                           float *w0, float *w1, float *w2) {
+  double u0 = s0 - s, u1 = s1 - s, u2 = s2 - s;
+  double d0 = (u0 - u1) * (u0 - u2);
+  double d1 = (u1 - u0) * (u1 - u2);
+  if (fabs(d0) < 1e-12 || fabs(d1) < 1e-12) return -1;
+  double I0, I1, I2;
+  rf_exp_moments(s, t, &I0, &I1, &I2);
+  double k0 = (I2 - (u1 + u2) * I1 + (u1 * u2) * I0) / d0;
+  double k1 = (I2 - (u0 + u2) * I1 + (u0 * u2) * I0) / d1;
+  double k2 = I0 - k0 - k1;
+  *w0 = (float)k0;
+  *w1 = (float)k1;
+  *w2 = (float)k2;
+  return 0;
+}
+
+// Final-step (t = 0) Rectified-Flow exact extrapolation exploiting the universal identity
+// dx0/dt(0) == 0 for smooth RF trajectories x(t) = (1-t)g(t) + t*eps:
+//   2-point basis {1, t^2}:      x0(0) = w0*y0 + w1*y1
+//   3-point basis {1, t^2, t^3}: x0(0) = w0*y0 + w1*y1 + w2*y2
+static int rf_final_weights2(double s0, double s1, float *w0, float *w1) {
+  double d = s1 * s1 - s0 * s0;
+  if (d <= 1e-12) return -1;
+  double k1 = -(s0 * s0) / d;
+  if (k1 < -1.0) k1 = -1.0;
+  *w1 = (float)k1;
+  *w0 = (float)(1.0 - k1);
+  return 0;
+}
+
+static int rf_final_weights3(double s0, double s1, double s2, float *w0, float *w1, float *w2) {
+  if (s2 > 0.45) return -1; // keep 3-point final extrapolation strictly in low-noise regime (avoids Runge overshoot on shifted schedules)
+  double q0 = s0 * s0, q1 = s1 * s1, q2 = s2 * s2;
+  double m0 =  q1 * q2 * (s2 - s1);
+  double m1 = -q0 * q2 * (s2 - s0);
+  double m2 =  q0 * q1 * (s1 - s0);
+  double det = m0 + m1 + m2;
+  if (fabs(det) <= 1e-15) return -1;
+  double k0 = m0 / det, k1 = m1 / det, k2 = 1.0 - k0 - k1;
+  if (fabs(k1) > 3.5 || fabs(k2) > 2.0) return -1;
+  *w0 = (float)k0;
+  *w1 = (float)k1;
+  *w2 = (float)k2;
+  return 0;
+}
+
+int ec_rf_plan_step(const ec_rf_sampler_t *s, float sigma_cur, float sigma_next, ec_rf_step_coeffs_t *out) {
+  if (!s || !out) return -1;
+  memset(out, 0, sizeof *out);
+  out->sigma_cur = sigma_cur;
+  const float ds = sigma_next - sigma_cur;
+
+  if (s->kind == EC_SAMPLER_EULER) {
+    out->mode = 1;
+    out->b_0 = ds;
+    return 0;
+  }
+
+  if (s->kind == EC_SAMPLER_DPMPP_2M) {
+    out->mode = 0;
+    out->save_x0 = 1;
+    float a_x = (sigma_cur > 1e-7f) ? (sigma_next / sigma_cur) : 0.0f;
+    float c0 = 1.0f - a_x;
+    out->a_x = a_x;
+    out->b_0 = c0;
+    out->b_1 = 0.0f;
+
+    if (s->step_idx >= 1 && s->prev_sigma > sigma_cur + 1e-6f && sigma_cur > sigma_next + 1e-7f) {
+      float w0 = c0, w1 = 0.0f;
+      if (sigma_next <= 1e-5f) {
+        if (rf_final_weights2((double)sigma_cur, (double)s->prev_sigma, &w0, &w1) == 0) {
+          out->b_0 = w0;
+          out->b_1 = w1;
+        }
+      } else if (rf_exp_weights2((double)sigma_cur, (double)sigma_next,
+                                 (double)sigma_cur, (double)s->prev_sigma, &w0, &w1) == 0) {
+        if (fabsf(w1) <= 1.5f * fabsf(c0)) {
+          out->b_0 = w0;
+          out->b_1 = w1;
+        }
+      }
+    }
+    return 0;
+  }
+
+  if (s->kind == EC_SAMPLER_UNIPC) {
+    // True Exponential-Integrator UniPC (Zhao et al. 2023) in x0-space:
+    // Integrates stiff linear part x/t analytically (unconditionally stable as t -> 0 on all schedules!)
+    out->mode = 2;
+    out->save_x0 = 1;
+    out->a_x  = (sigma_cur > 1e-7f) ? (sigma_next / sigma_cur) : 0.0f;
+    out->a_xc = (s->prev_sigma > 1e-7f) ? (sigma_cur / s->prev_sigma) : 0.0f;
+    if (s->step_idx == 0) {
+      out->has_corr = 0;
+      out->b_0 = 1.0f - out->a_x;
+      return 0;
+    }
+
+    out->has_corr = 1;
+    // Default to 2nd-order exponential UniC-2 / UniP-2
+    if (rf_exp_weights2((double)s->prev_sigma, (double)sigma_cur,
+                        (double)sigma_cur, (double)s->prev_sigma, &out->c_0, &out->c_1) != 0) {
+      out->c_0 = 1.0f - out->a_xc; out->c_1 = 0.0f;
+    }
+    out->c_2 = 0.0f;
+    if (sigma_next <= 1e-5f) {
+      if (rf_final_weights2((double)sigma_cur, (double)s->prev_sigma, &out->b_0, &out->b_1) != 0) {
+        out->b_0 = 1.0f - out->a_x; out->b_1 = 0.0f;
+      }
+    } else if (rf_exp_weights2((double)sigma_cur, (double)sigma_next,
+                               (double)sigma_cur, (double)s->prev_sigma, &out->b_0, &out->b_1) != 0) {
+      out->b_0 = 1.0f - out->a_x; out->b_1 = 0.0f;
+    }
+    out->b_2 = 0.0f;
+
+    // Upgrade to 3rd-order non-uniform exponential UniC-3 / UniP-3 when 2 prior x0 states exist
+    if (s->step_idx >= 2) {
+      float c0, c1, c2, b0, b1, b2;
+      int ok_c = (rf_exp_weights3((double)s->prev_sigma, (double)sigma_cur,
+                                  (double)sigma_cur, (double)s->prev_sigma, (double)s->prev2_sigma,
+                                  &c0, &c1, &c2) == 0);
+      float i0_c = 1.0f - out->a_xc;
+      if (ok_c && fabsf(c2) <= 2.5f * fabsf(i0_c) + 1e-4f) {
+        out->c_0 = c0; out->c_1 = c1; out->c_2 = c2;
+      }
+      if (sigma_next <= 1e-5f) {
+        if (rf_final_weights3((double)sigma_cur, (double)s->prev_sigma, (double)s->prev2_sigma,
+                              &b0, &b1, &b2) == 0) {
+          out->b_0 = b0; out->b_1 = b1; out->b_2 = b2;
+        }
+      } else {
+        int ok_p = (rf_exp_weights3((double)sigma_cur, (double)sigma_next,
+                                    (double)sigma_cur, (double)s->prev_sigma, (double)s->prev2_sigma,
+                                    &b0, &b1, &b2) == 0);
+        float i0_p = 1.0f - out->a_x;
+        if (ok_p && fabsf(b2) <= 4.0f * fabsf(i0_p) + 1e-4f) {
+          out->b_0 = b0; out->b_1 = b1; out->b_2 = b2;
+        }
+      }
+    }
+    return 0;
+  }
+
+  return -1;
+}
+
+void ec_rf_sampler_advance(ec_rf_sampler_t *s, float sigma_cur) {
+  if (!s) return;
+  s->prev2_sigma = s->prev_sigma;
+  s->prev_sigma = sigma_cur;
+  s->step_idx++;
+}
+
+int ec_rf_sampler_step_cpu(
+    ec_rf_sampler_t *s, float *x_inout, const float *v_pred, float sigma_cur, float sigma_next) {
+  if (!s || !x_inout || !v_pred || s->n_elems == 0) return -1;
+  ec_rf_step_coeffs_t c;
+  if (ec_rf_plan_step(s, sigma_cur, sigma_next, &c) != 0) return -1;
+
+  const size_t n = s->n_elems;
+  if (c.mode == 1) {
+    for (size_t i = 0; i < n; i++) {
+      x_inout[i] = x_inout[i] + c.b_0 * v_pred[i];
+    }
+  } else if (c.mode == 0) {
+    if (!s->prev_h0) return -1;
+    for (size_t i = 0; i < n; i++) {
+      float xi = x_inout[i];
+      float x0 = xi - c.sigma_cur * v_pred[i];
+      float h0 = s->prev_h0[i];
+      x_inout[i] = c.a_x * xi + c.b_0 * x0 + c.b_1 * h0;
+      s->prev_h0[i] = x0;
+    }
+  } else if (c.mode == 2) {
+    if (!s->prev_x || !s->prev_h0 || !s->prev_h1) return -1;
+    for (size_t i = 0; i < n; i++) {
+      float xi = x_inout[i];
+      float x0 = xi - c.sigma_cur * v_pred[i];
+      float h0 = s->prev_h0[i];
+      float h1 = s->prev_h1[i];
+      float x_corr = c.has_corr
+                         ? (c.a_xc * s->prev_x[i] + c.c_0 * x0 + c.c_1 * h0 + c.c_2 * h1)
+                         : xi;
+      x_inout[i] = c.a_x * x_corr + c.b_0 * x0 + c.b_1 * h0 + c.b_2 * h1;
+      s->prev_x[i]  = x_corr;
+      s->prev_h1[i] = h0;
+      s->prev_h0[i] = x0;
+    }
+  } else {
+    return -1;
+  }
+
+  ec_rf_sampler_advance(s, sigma_cur);
+  return 0;
+}

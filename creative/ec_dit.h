@@ -7,6 +7,8 @@
 #include "ec_hal.h"
 #include "ec_kernels.cuh"
 #include "ec_types.h"
+#include "ec_flow.h"
+#include "backends/ec_av_backend.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -21,6 +23,12 @@ typedef enum {
   EC_DIT_FFN_GELU      = 0, // Standard Bias+GELU MLP
   EC_DIT_FFN_MIX_DW3X3 = 1, // Sana Mix-FFN (Up -> 3x3 Depthwise Conv + SiLU -> Down)
 } ec_dit_ffn_mode_t;
+
+typedef enum {
+  EC_DIT_QUANT_F16      = 0, // Standard FP16 TensorCore / CoopMat GEMM
+  EC_DIT_QUANT_W8A8     = 1, // Dynamic per-row INT8 activations x per-row INT8 weights
+  EC_DIT_QUANT_FP8_W8A8 = 2, // FP8_E4M3 checkpoint resident in W8A8 INT8 linear path
+} ec_dit_quant_mode_t;
 
 typedef struct {
   int32_t       dim;            // hidden size E = n_heads * head_dim
@@ -38,6 +46,7 @@ typedef struct {
   int32_t       ffn_mode;       // ec_dit_ffn_mode_t  (0=GELU, 1=Mix-FFN 3x3 DWConv+SiLU)
   int32_t       grid_h;         // optional 2D spatial height for Mix-FFN (0 -> auto sqrt)
   int32_t       grid_w;         // optional 2D spatial width  for Mix-FFN (0 -> auto N/grid_h)
+  int32_t       quant_mode;     // ec_dit_quant_mode_t (0=F16, 1=W8A8, 2=FP8_W8A8)
 } ec_dit_cfg_t;
 
 // Device weight pointers for a single DiT transformer block (F16 matrices, F32 norms/modulations)
@@ -61,6 +70,15 @@ typedef struct {
   float  *scale_mlp;
   float  *gate_mlp;
   ec_lora_t *lora_qkv; // optional hot-fused LoRA (NULL if none)
+  // Optional W8A8 per-row INT8 quantized weights + scales (NULL -> fallback to FP16)
+  int8_t *w_qkv_i8;    // [3 * E, E]
+  float  *s_qkv_w;     // [3 * E]
+  int8_t *w_proj_i8;   // [E, E]
+  float  *s_proj_w;    // [E]
+  int8_t *w_fc1_i8;    // [ffn_dim, E]
+  float  *s_fc1_w;     // [ffn_dim]
+  int8_t *w_fc2_i8;    // [E, ffn_dim]
+  float  *s_fc2_w;     // [E]
 } ec_dit_block_w_t;
 
 // Reusable device workspace for zero-malloc step execution & CUDA Graph capture
@@ -91,6 +109,8 @@ typedef struct {
   float  *mag_stats;  // [2] GPU L1 stats
   float  *lin_kv_d;   // [H, D, D] Sana O(N*D^2) linear attention KV accumulator
   float  *lin_z_d;    // [H, D]    Sana linear attention normalizer
+  int8_t *act_i8;     // [N, max(E, ffn_dim)] dynamic per-row W8A8 activations
+  float  *act_sc;     // [N] per-row W8A8 activation scales
 
   // Captured CUDA Graph for replay (plus portable replay bindings when stream capture is unsupported)
   cudaGraph_t        graph;
@@ -121,6 +141,17 @@ int ec_dit_replay_graph(ec_dit_ws_t *ws, cudaStream_t stream);
 
 // MagCache decision helper: returns 1 if step should skip DiT eval and reuse cached_res_d
 int ec_magcache_should_skip(ec_magcache_t *mc, int32_t step, float rel_delta);
+
+// Wave 2: W8A8 / FP8 DiT Quantization helpers (100% GPU-resident across CUDA, Vulkan, Metal)
+int  ec_dit_quantize_matrix_f16_to_i8(
+    const __half *src_f16, int8_t *dst_i8, float *dst_sc, int rows, int cols, cudaStream_t stream);
+int  ec_dit_quantize_block_w8a8(const ec_dit_cfg_t *cfg, ec_dit_block_w_t *w, cudaStream_t stream);
+void ec_dit_free_block_w8a8(ec_dit_block_w_t *w);
+
+// Wave 2: GPU-resident Rectified-Flow Sampler Step (Euler / DPM-Solver++ 2M / UniPC)
+int ec_dit_sampler_step_gpu(
+    ec_rf_sampler_t *s, float *x_d, const float *v_d,
+    float sigma_cur, float sigma_next, cudaStream_t stream);
 
 #ifdef __cplusplus
 }

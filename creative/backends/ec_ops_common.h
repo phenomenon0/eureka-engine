@@ -220,6 +220,7 @@ int ec_launch_gated_res(float *x, const float *h, const float *gate, int n_rows,
 }
 #endif
 
+#if !defined(EC_BACKEND_VULKAN) && !defined(EC_BACKEND_METAL)
 int ec_launch_rope_nd(
     const float *q_in, const float *k_in, const float *v_in,
     const int32_t *coords, const float *qk_norm_w_q, const float *qk_norm_w_k,
@@ -277,6 +278,7 @@ int ec_launch_rope_nd(
   ec_hal_mark_host_dirty(v_out);
   return 0;
 }
+#endif
 
 int ec_launch_lora_add(
     const __half *X, const ec_lora_t *lora,
@@ -965,22 +967,24 @@ int ec_ops_split_d_attn_bf16(
   EC_PAR_FOR_BEGIN(q, S)
     const uint16_t *qv = Q_bf + (long)q * D;
     float *acc = (float *)calloc((size_t)D, sizeof(float));
-    float m_max = -1e30f, l_sum = 0.0f;
-    for (int k = 0; k < S; k++) {
-      const uint16_t *kv = K_bf + (long)k * D;
-      float dot = 0.0f;
-      for (int d = 0; d < D; d++) dot += ec_cmn_bf16_to_f32(qv[d]) * ec_cmn_bf16_to_f32(kv[d]);
-      dot *= scale;
-      float nm = fmaxf(m_max, dot);
-      float al = expf(m_max - nm), p = expf(dot - nm);
-      l_sum = l_sum * al + p; m_max = nm;
-      const uint16_t *vv = V_bf + (long)k * D;
-      for (int d = 0; d < D; d++) acc[d] = acc[d] * al + p * ec_cmn_bf16_to_f32(vv[d]);
+    if (acc) {
+      float m_max = -1e30f, l_sum = 0.0f;
+      for (int k = 0; k < S; k++) {
+        const uint16_t *kv = K_bf + (long)k * D;
+        float dot = 0.0f;
+        for (int d = 0; d < D; d++) dot += ec_cmn_bf16_to_f32(qv[d]) * ec_cmn_bf16_to_f32(kv[d]);
+        dot *= scale;
+        float nm = fmaxf(m_max, dot);
+        float al = expf(m_max - nm), p = expf(dot - nm);
+        l_sum = l_sum * al + p; m_max = nm;
+        const uint16_t *vv = V_bf + (long)k * D;
+        for (int d = 0; d < D; d++) acc[d] = acc[d] * al + p * ec_cmn_bf16_to_f32(vv[d]);
+      }
+      float inv = 1.0f / fmaxf(l_sum, 1e-20f);
+      uint16_t *ob = O_bf + (long)q * D;
+      for (int d = 0; d < D; d++) ob[d] = ec_cmn_f32_to_bf16(acc[d] * inv);
+      free(acc);
     }
-    float inv = 1.0f / fmaxf(l_sum, 1e-20f);
-    uint16_t *ob = O_bf + (long)q * D;
-    for (int d = 0; d < D; d++) ob[d] = ec_cmn_f32_to_bf16(acc[d] * inv);
-    free(acc);
   EC_PAR_FOR_END
   ec_hal_mark_host_dirty(O_bf);
   return 0;

@@ -991,3 +991,365 @@ kernel void k_metal_fa2_f16_tiled(
     if (args.write_16)  O_f16[o_off + d1] = f32_to_f16_safe(acc1 * inv);
   }
 }
+
+// ===========================================================================
+// WAVE 2: Cross-Platform Universal GPU Video/Audio & Multi-Arch DiT Kernels
+// (Width-agnostic — runs natively on Apple9, Apple7/8, and Intel/AMD Mac!)
+// ===========================================================================
+
+struct EcSanaArgs {
+  uint N, N_pad, H, D, write_f32, write_f16;
+};
+
+struct EcAxialRopeArgs {
+  uint  n_tokens, n_pad, n_heads, head_dim;
+  uint  ndims, ax0, ax1, ax2;
+  uint  has_v, has_nq, has_nk;
+  float theta_base, eps;
+};
+
+struct EcAvCrossAttnArgs {
+  uint  Lq, Lkv, Lq_pad, Lkv_pad, H, D;
+  uint  write_f32, write_f16;
+  float scale;
+};
+
+struct EcDwConv3x3Args {
+  uint H_sp, W_sp, C, has_w, write_f32, write_f16;
+};
+
+struct EcQuantRowI8Args {
+  uint rows, cols, src_is_f16, apply_gelu;
+};
+
+// 1. Sana O(N * D^2) Pass 1: 16x16 tiled ReLU(K)^T @ V + Z (zero float atomics!)
+kernel void k_metal_sana_kv_accum(
+    device const half      *K    [[buffer(0)]],
+    device const half      *V    [[buffer(1)]],
+    device float           *KV   [[buffer(2)]],
+    device float           *Z    [[buffer(3)]],
+    constant EcSanaArgs    &args [[buffer(4)]],
+    uint3 tg_id                  [[threadgroup_position_in_grid]],
+    uint3 lid                    [[thread_position_in_threadgroup]]) {
+  threadgroup float sK[32 * 17];
+  threadgroup float sV[32 * 17];
+  const uint dk0 = tg_id.y * 16u;
+  const uint dv0 = tg_id.x * 16u;
+  const uint h   = tg_id.z;
+  if (h >= args.H) return;
+
+  const uint r = dk0 + lid.y;
+  const uint c = dv0 + lid.x;
+  const ulong h_base = ulong(h) * args.N_pad * args.D;
+
+  float acc = 0.0f;
+  float z_acc = 0.0f;
+
+  for (uint n0 = 0u; n0 < args.N; n0 += 32u) {
+    for (uint t = 0u; t < 2u; t++) {
+      uint tn  = lid.y + t * 16u;
+      uint tok = n0 + tn;
+      float kv = 0.0f, vv = 0.0f;
+      if (tok < args.N) {
+        ulong row = h_base + ulong(tok) * args.D;
+        if (dk0 + lid.x < args.D) kv = max(0.0f, float(K[row + dk0 + lid.x]));
+        if (dv0 + lid.x < args.D) vv = float(V[row + dv0 + lid.x]);
+      }
+      sK[tn * 17u + lid.x] = kv;
+      sV[tn * 17u + lid.x] = vv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 0u; k < 32u; k++) {
+      float rk = sK[k * 17u + lid.y];
+      acc = fma(rk, sV[k * 17u + lid.x], acc);
+      if (dv0 == 0u && lid.x == 0u) z_acc += rk;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if (r < args.D && c < args.D) {
+    KV[(ulong(h) * args.D + r) * args.D + c] = acc;
+  }
+  if (dv0 == 0u && lid.x == 0u && r < args.D) {
+    Z[ulong(h) * args.D + r] = z_acc;
+  }
+}
+
+// 2. Sana O(N * D^2) Pass 2: 4-token vectorized ReLU(Q) @ KV / (ReLU(Q) @ Z + 1e-6)
+kernel void k_metal_sana_q_apply(
+    device const half      *Q     [[buffer(0)]],
+    device const float     *KV    [[buffer(1)]],
+    device const float     *Z     [[buffer(2)]],
+    device float           *O_f32 [[buffer(3)]],
+    device half            *O_f16 [[buffer(4)]],
+    constant EcSanaArgs    &args  [[buffer(5)]],
+    uint3 tg_id                   [[threadgroup_position_in_grid]],
+    uint3 lid                     [[thread_position_in_threadgroup]]) {
+  threadgroup float sQ[64 * 17];
+  threadgroup float sKV[16 * 17];
+  threadgroup float sZ[16];
+  const uint n_base = tg_id.y * 64u;
+  const uint dv     = tg_id.x * 16u + lid.x;
+  const uint h      = tg_id.z;
+  if (h >= args.H || n_base >= args.N) return;
+
+  const ulong h_base  = ulong(h) * args.N_pad * args.D;
+  const ulong kv_base = ulong(h) * args.D * args.D;
+  float num[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+  float den[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+  for (uint dk0 = 0u; dk0 < args.D; dk0 += 16u) {
+    for (uint t = 0u; t < 4u; t++) {
+      uint tr = lid.y * 4u + t;
+      uint n  = n_base + tr;
+      float qv = (n < args.N && dk0 + lid.x < args.D)
+                     ? max(0.0f, float(Q[h_base + ulong(n) * args.D + dk0 + lid.x]))
+                     : 0.0f;
+      sQ[tr * 17u + lid.x] = qv;
+    }
+    sKV[lid.y * 17u + lid.x] = (dk0 + lid.y < args.D && dv < args.D)
+                                   ? KV[kv_base + ulong(dk0 + lid.y) * args.D + dv]
+                                   : 0.0f;
+    if (lid.y == 0u) {
+      sZ[lid.x] = (dk0 + lid.x < args.D) ? Z[ulong(h) * args.D + dk0 + lid.x] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k = 0u; k < 16u; k++) {
+      float kvv = sKV[k * 17u + lid.x];
+      float zv  = sZ[k];
+      for (uint t = 0u; t < 4u; t++) {
+        float qv = sQ[(lid.y * 4u + t) * 17u + k];
+        num[t] = fma(qv, kvv, num[t]);
+        den[t] = fma(qv, zv, den[t]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint t = 0u; t < 4u; t++) {
+    uint n = n_base + lid.y * 4u + t;
+    if (n < args.N && dv < args.D) {
+      float v = num[t] / (den[t] + 1e-6f);
+      ulong off = (ulong(n) * args.H + h) * args.D + dv;
+      if (args.write_f32) O_f32[off] = v;
+      if (args.write_f16) O_f16[off] = f32_to_f16_safe(v);
+    }
+  }
+}
+
+// 3. Fused 1D/2D/3D Factorized Axial RoPE + QK-RMSNorm + [H, N_pad, D] F16 Pack
+kernel void k_metal_axial_rope_qk_norm(
+    device const float       *q_in  [[buffer(0)]],
+    device const float       *k_in  [[buffer(1)]],
+    device const float       *v_in  [[buffer(2)]],
+    device const int         *coords [[buffer(3)]],
+    device const float       *nq_w  [[buffer(4)]],
+    device const float       *nk_w  [[buffer(5)]],
+    device half              *q_out [[buffer(6)]],
+    device half              *k_out [[buffer(7)]],
+    device half              *v_out [[buffer(8)]],
+    constant EcAxialRopeArgs &args  [[buffer(9)]],
+    uint pair                       [[threadgroup_position_in_grid]],
+    uint tid                        [[thread_index_in_threadgroup]]) {
+  if (pair >= args.n_tokens * args.n_heads) return;
+  threadgroup float s_sq[64];
+  threadgroup float s_sk[64];
+
+  const uint tok    = pair / args.n_heads;
+  const uint h      = pair % args.n_heads;
+  const uint E      = args.n_heads * args.head_dim;
+  const uint half_d = args.head_dim >> 1u;
+  const ulong in_b  = ulong(tok) * E + ulong(h) * args.head_dim;
+  const ulong out_b = (ulong(h) * args.n_pad + tok) * args.head_dim;
+
+  float sq = 0.0f, sk = 0.0f;
+  if (args.has_nq || args.has_nk) {
+    for (uint d = tid; d < args.head_dim; d += 64u) {
+      float qv = q_in[in_b + d];
+      float kv = k_in[in_b + d];
+      sq = fma(qv, qv, sq);
+      sk = fma(kv, kv, sk);
+    }
+  }
+  s_sq[tid] = sq;
+  s_sk[tid] = sk;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 32u) { s_sq[tid] += s_sq[tid + 32u]; s_sk[tid] += s_sk[tid + 32u]; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 16u) { s_sq[tid] += s_sq[tid + 16u]; s_sk[tid] += s_sk[tid + 16u]; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid < 8u)  { s_sq[tid] += s_sq[tid + 8u];  s_sk[tid] += s_sk[tid + 8u]; }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (tid == 0u) {
+    float tq = s_sq[0] + s_sq[1] + s_sq[2] + s_sq[3] + s_sq[4] + s_sq[5] + s_sq[6] + s_sq[7];
+    float tk = s_sk[0] + s_sk[1] + s_sk[2] + s_sk[3] + s_sk[4] + s_sk[5] + s_sk[6] + s_sk[7];
+    s_sq[0] = args.has_nq ? rsqrt(tq / float(args.head_dim) + args.eps) : 1.0f;
+    s_sk[0] = args.has_nk ? rsqrt(tk / float(args.head_dim) + args.eps) : 1.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float inv_q = s_sq[0];
+  const float inv_k = s_sk[0];
+
+  const int c0 = coords[ulong(tok) * args.ndims + 0u];
+  const int c1 = (args.ndims >= 2u) ? coords[ulong(tok) * args.ndims + 1u] : 0;
+  const int c2 = (args.ndims >= 3u) ? coords[ulong(tok) * args.ndims + 2u] : 0;
+  const uint p0 = args.ax0 >> 1u;
+  const uint p1 = args.ax1 >> 1u;
+  const uint p2 = args.ax2 >> 1u;
+
+  for (uint p = tid; p < half_d; p += 64u) {
+    uint d0 = 2u * p, d1 = d0 + 1u;
+    float q0 = q_in[in_b + d0] * inv_q * (args.has_nq ? nq_w[d0] : 1.0f);
+    float q1 = q_in[in_b + d1] * inv_q * (args.has_nq ? nq_w[d1] : 1.0f);
+    float k0 = k_in[in_b + d0] * inv_k * (args.has_nk ? nk_w[d0] : 1.0f);
+    float k1 = k_in[in_b + d1] * inv_k * (args.has_nk ? nk_w[d1] : 1.0f);
+
+    float angle = 0.0f;
+    if (p < p0 && p0 > 0u) {
+      angle = float(c0) * pow(args.theta_base, -2.0f * float(p) / float(args.ax0));
+    } else if (args.ndims >= 2u && p < p0 + p1 && p1 > 0u) {
+      angle = float(c1) * pow(args.theta_base, -2.0f * float(p - p0) / float(args.ax1));
+    } else if (args.ndims >= 3u && p < p0 + p1 + p2 && p2 > 0u) {
+      angle = float(c2) * pow(args.theta_base, -2.0f * float(p - p0 - p1) / float(args.ax2));
+    }
+    float cs = cos(angle), sn = sin(angle);
+    q_out[out_b + d0] = f32_to_f16_safe(q0 * cs - q1 * sn);
+    q_out[out_b + d1] = f32_to_f16_safe(q0 * sn + q1 * cs);
+    k_out[out_b + d0] = f32_to_f16_safe(k0 * cs - k1 * sn);
+    k_out[out_b + d1] = f32_to_f16_safe(k0 * sn + k1 * cs);
+    if (args.has_v) {
+      v_out[out_b + d0] = f32_to_f16_safe(v_in[in_b + d0]);
+      v_out[out_b + d1] = f32_to_f16_safe(v_in[in_b + d1]);
+    }
+  }
+}
+
+// 4. Dual-Stream Bidirectional A/V Cross-Attention FP16 (D=64/128, arbitrary Lq != Lkv)
+kernel void k_metal_av_cross_attn_f16(
+    device const half          *Q     [[buffer(0)]],
+    device const half          *K     [[buffer(1)]],
+    device const half          *V     [[buffer(2)]],
+    device float               *O_f32 [[buffer(3)]],
+    device half                *O_f16 [[buffer(4)]],
+    constant EcAvCrossAttnArgs &args  [[buffer(5)]],
+    uint pair                         [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]]) {
+  if (pair >= args.Lq * args.H) return;
+  threadgroup float s_red[64];
+  const uint qpos = pair / args.H;
+  const uint h    = pair % args.H;
+  const uint d0   = (args.D == 128u) ? (tid * 2u) : tid;
+  const uint d1   = d0 + 1u;
+
+  device const half *qp = Q + (ulong(h) * args.Lq_pad + qpos) * args.D;
+  float q0 = float(qp[d0]);
+  float q1 = (args.D == 128u) ? float(qp[d1]) : 0.0f;
+
+  float acc0 = 0.0f, acc1 = 0.0f, m_max = -1e30f, l_sum = 0.0f;
+  device const half *kb = K + ulong(h) * args.Lkv_pad * args.D;
+  device const half *vb = V + ulong(h) * args.Lkv_pad * args.D;
+  for (uint kpos = 0u; kpos < args.Lkv; kpos++) {
+    device const half *kp = kb + ulong(kpos) * args.D;
+    float part = q0 * float(kp[d0]);
+    if (args.D == 128u) part = fma(q1, float(kp[d1]), part);
+    s_red[tid] = part;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < 8u) {
+      s_red[tid] = s_red[tid] + s_red[tid + 8u] + s_red[tid + 16u] + s_red[tid + 24u] +
+                   s_red[tid + 32u] + s_red[tid + 40u] + s_red[tid + 48u] + s_red[tid + 56u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      s_red[0] = (s_red[0] + s_red[1] + s_red[2] + s_red[3] +
+                  s_red[4] + s_red[5] + s_red[6] + s_red[7]) * args.scale;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sc = s_red[0];
+    float nm = max(m_max, sc);
+    float al = exp(m_max - nm), p = exp(sc - nm);
+    l_sum = l_sum * al + p;
+    m_max = nm;
+    device const half *vp = vb + ulong(kpos) * args.D;
+    acc0 = acc0 * al + p * float(vp[d0]);
+    if (args.D == 128u) acc1 = acc1 * al + p * float(vp[d1]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+  ulong o_off = (ulong(qpos) * args.H + h) * args.D;
+  if (args.write_f32) O_f32[o_off + d0] = acc0 * inv;
+  if (args.write_f16) O_f16[o_off + d0] = f32_to_f16_safe(acc0 * inv);
+  if (args.D == 128u) {
+    if (args.write_f32) O_f32[o_off + d1] = acc1 * inv;
+    if (args.write_f16) O_f16[o_off + d1] = f32_to_f16_safe(acc1 * inv);
+  }
+}
+
+// 5. Sana Mix-FFN 3x3 Depthwise Spatial Conv + SiLU
+kernel void k_metal_dwconv3x3_silu_f16(
+    device const float       *x     [[buffer(0)]],
+    device const float       *dw_w  [[buffer(1)]],
+    device float             *y_f32 [[buffer(2)]],
+    device half              *y_f16 [[buffer(3)]],
+    constant EcDwConv3x3Args &args  [[buffer(4)]],
+    uint gid                        [[thread_position_in_grid]]) {
+  const ulong total = ulong(args.H_sp) * args.W_sp * args.C;
+  if (ulong(gid) >= total) return;
+  const uint c  = gid % args.C;
+  const uint sp = gid / args.C;
+  const int  iy = int(sp / args.W_sp);
+  const int  ix = int(sp % args.W_sp);
+  const ulong w_base = ulong(c) * 9ul;
+  float sum = 0.0f;
+  for (int ky = -1; ky <= 1; ky++) {
+    int yy = iy + ky;
+    if (yy < 0 || yy >= int(args.H_sp)) continue;
+    for (int kx = -1; kx <= 1; kx++) {
+      int xx = ix + kx;
+      if (xx < 0 || xx >= int(args.W_sp)) continue;
+      float xv = x[(ulong(yy) * args.W_sp + ulong(xx)) * args.C + c];
+      float def_w = (ky == 0 && kx == 0) ? 1.0f : 0.0625f;
+      float wv = args.has_w ? dw_w[w_base + ulong((ky + 1) * 3 + (kx + 1))] : def_w;
+      sum = fma(xv, wv, sum);
+    }
+  }
+  float v = ec_silu(clamp(sum, -40.0f, 40.0f));
+  if (args.write_f32) y_f32[gid] = v;
+  if (args.write_f16) y_f16[gid] = f32_to_f16_safe(v);
+}
+
+// 6. Per-Row Dynamic INT8 Quantization (+ optional in-flight GELU before quant)
+kernel void k_metal_quant_row_i8(
+    device const float       *src_f32 [[buffer(0)]],
+    device const half        *src_f16 [[buffer(1)]],
+    device char              *dst_i8  [[buffer(2)]],
+    device float             *dst_sc  [[buffer(3)]],
+    constant EcQuantRowI8Args &args   [[buffer(4)]],
+    uint row                          [[threadgroup_position_in_grid]],
+    uint tid                          [[thread_index_in_threadgroup]]) {
+  if (row >= args.rows) return;
+  threadgroup float s_max[128];
+  const ulong base = ulong(row) * args.cols;
+  float mx = 0.0f;
+  for (uint c = tid; c < args.cols; c += 128u) {
+    float v = args.src_is_f16 ? float(src_f16[base + c]) : src_f32[base + c];
+    if (args.apply_gelu) v = ec_gelu(v);
+    mx = max(mx, abs(v));
+  }
+  s_max[tid] = mx;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint s = 64u; s > 0u; s >>= 1u) {
+    if (tid < s) s_max[tid] = max(s_max[tid], s_max[tid + s]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  float amax = s_max[0];
+  float sc   = (amax > 1e-30f) ? (amax / 127.0f) : 1e-30f;
+  float inv  = (amax > 1e-30f) ? (127.0f / amax) : 0.0f;
+  if (tid == 0u) dst_sc[row] = sc;
+  for (uint c = tid; c < args.cols; c += 128u) {
+    float v = args.src_is_f16 ? float(src_f16[base + c]) : src_f32[base + c];
+    if (args.apply_gelu) v = ec_gelu(v);
+    dst_i8[base + c] = char(clamp(int(rint(v * inv)), -127, 127));
+  }
+}
