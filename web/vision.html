@@ -68,22 +68,25 @@
           <p class="vw-subtitle">Interactive C11, CUDA HMMA/IMMA, Vulkan CoopMat, Metal 4, and WebGPU WGSL inference over <code>/v1/vision/*</code>.</p>
         </div>
 
-        <form class="vw-bridge" id="vision-bridge-form" novalidate>
-          <div class="vw-bridge-status-row">
+        <details class="vw-bridge" id="vision-bridge-details" open>
+          <summary class="vw-bridge-summary">
             <span id="vision-conn-badge" class="vw-status-badge is-offline" role="status" aria-live="polite">
               <span class="vw-sq" aria-hidden="true"></span>
               <span id="vision-conn-text">OFFLINE RECEIPT MODE</span>
             </span>
             <span id="vision-conn-detail" class="vw-conn-detail mono" aria-live="polite">Verified Phase A receipts · ddea0b7</span>
-          </div>
-          <div class="vw-bridge-inputs">
-            <label class="sr-only" for="vision-endpoint">Local Eureka server endpoint</label>
-            <input id="vision-endpoint" class="input vw-endpoint-input mono" type="url" value="http://127.0.0.1:8080" placeholder="http://127.0.0.1:8080" spellcheck="false" />
-            <label class="sr-only" for="vision-token">Optional API key or Bearer token</label>
-            <input id="vision-token" class="input vw-token-input mono" type="password" placeholder="API key (optional)" autocomplete="off" />
-            <button type="submit" id="vision-connect-btn" class="btn btn-sm">Connect</button>
-          </div>
-        </form>
+            <span class="vw-bridge-toggle mono" aria-hidden="true">Server</span>
+          </summary>
+          <form class="vw-bridge-form" id="vision-bridge-form" novalidate>
+            <div class="vw-bridge-inputs">
+              <label class="sr-only" for="vision-endpoint">Local Eureka server endpoint</label>
+              <input id="vision-endpoint" class="input vw-endpoint-input mono" type="url" value="http://127.0.0.1:8080" placeholder="http://127.0.0.1:8080" spellcheck="false" />
+              <label class="sr-only" for="vision-token">Optional API key or Bearer token</label>
+              <input id="vision-token" class="input vw-token-input mono" type="password" placeholder="API key (optional)" autocomplete="off" />
+              <button type="submit" id="vision-connect-btn" class="btn btn-sm">Connect</button>
+            </div>
+          </form>
+        </details>
       </div>
     </section>
 

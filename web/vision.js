@@ -120,8 +120,8 @@
   // Normalized scene geometry for calibrated perception scenes
   const CALIBRATED_SCENE = {
     ball: { cx: 0.34, cy: 0.52, r: 0.135 },
-    cube: { x1: 0.60, y1: 0.42, x2: 0.80, y2: 0.72 },
-    cylinder: { x1: 0.47, y1: 0.22, x2: 0.59, y2: 0.42 }
+    cube: { x1: 0.62, y1: 0.42, x2: 0.82, y2: 0.72 },
+    cylinder: { x1: 0.50, y1: 0.22, x2: 0.61, y2: 0.42 }
   };
 
   // Suite 3 & 3B verified 4-frame tracking trajectories
@@ -240,7 +240,8 @@
     // Live server image overlays (fetched when mask_url / depth_url returned)
     liveMaskImg: null,
     liveDepthImg: null,
-    liveDepthPixels: null,    // { w, h, data: Uint8ClampedArray }
+    liveDepthPixels: null,    // { w, h, data: Uint8ClampedArray, minLum, maxLum }
+    liveDepthMapped: null,    // { cmap, canvas: HTMLCanvasElement }
 
     // Canvas pointer & keyboard reticle
     cursor: { x: 0.5, y: 0.5, active: false },
@@ -309,6 +310,7 @@
     hudLatency: $("vw-hud-latency"),
     hudCursor: $("vw-hud-cursor"),
 
+    bridgeDetails: $("vision-bridge-details"),
     bridgeForm: $("vision-bridge-form"),
     endpointInput: $("vision-endpoint"),
     tokenInput: $("vision-token"),
@@ -603,6 +605,34 @@
     return state.depth.colormapCanvas;
   }
 
+  function getLiveDepthMappedCanvas() {
+    const lp = state.liveDepthPixels;
+    if (!lp) return null;
+    if (state.liveDepthMapped && state.liveDepthMapped.cmap === state.depth.cmap) {
+      return state.liveDepthMapped.canvas;
+    }
+    const c = document.createElement("canvas");
+    c.width = lp.w;
+    c.height = lp.h;
+    const g = c.getContext("2d");
+    const imgData = g.createImageData(lp.w, lp.h);
+    const out = imgData.data;
+    const span = Math.max(1e-4, lp.maxLum - lp.minLum);
+    for (let i = 0; i < lp.w * lp.h; i++) {
+      const idx = i * 4;
+      const lum = (lp.data[idx] * 0.299 + lp.data[idx + 1] * 0.587 + lp.data[idx + 2] * 0.114) / 255;
+      const norm = lp.maxLum - lp.minLum > 0.01 ? (lum - lp.minLum) / span : lum;
+      const rgb = sampleDepthColor(norm, state.depth.cmap);
+      out[idx + 0] = rgb[0];
+      out[idx + 1] = rgb[1];
+      out[idx + 2] = rgb[2];
+      out[idx + 3] = 255;
+    }
+    g.putImageData(imgData, 0, 0);
+    state.liveDepthMapped = { cmap: state.depth.cmap, canvas: c };
+    return c;
+  }
+
   function queryDepthAt(nx, ny) {
     const cx = Math.max(0, Math.min(1, nx));
     const cy = Math.max(0, Math.min(1, ny));
@@ -612,12 +642,14 @@
       const py = Math.min(lp.h - 1, Math.max(0, Math.round(cy * (lp.h - 1))));
       const idx = (py * lp.w + px) * 4;
       const lum = (lp.data[idx] * 0.299 + lp.data[idx + 1] * 0.587 + lp.data[idx + 2] * 0.114) / 255;
+      const span = Math.max(1e-4, lp.maxLum - lp.minLum);
+      const norm = lp.maxLum - lp.minLum > 0.01 ? Math.max(0, Math.min(1, (lum - lp.minLum) / span)) : lum;
       const res = state.depth.lastResult;
       const minD = res && typeof res.min_depth === "number" ? res.min_depth : 0.12;
       const maxD = res && typeof res.max_depth === "number" ? res.max_depth : 4.85;
       return {
-        rel: lum,
-        metric: minD + (1 - lum) * (maxD - minD),
+        rel: norm,
+        metric: minD + (1 - norm) * (maxD - minD),
         conf: state.depth.model === "depthv3" ? 0.94 : null
       };
     }
@@ -857,9 +889,15 @@
       state.liveMaskImg = null;
       state.liveDepthImg = null;
       state.liveDepthPixels = null;
+      state.liveDepthMapped = null;
       state.track.liveSessionId = null;
       updateConnectionUI("is-offline", "OFFLINE RECEIPT MODE", "Disconnected · verified Phase A receipts (ddea0b7)");
-      runOfflineSimulation();
+      // Collapse bridge <details> by default on narrow mobile viewports so canvas sits cleanly above the fold
+    if (dom.bridgeDetails && window.innerWidth <= 720 && !paramEp) {
+      dom.bridgeDetails.open = false;
+    }
+
+    runOfflineSimulation();
       return;
     }
 
@@ -879,7 +917,12 @@
           "OFFLINE RECEIPT MODE",
           "HTTP " + res.status + " from /v1/vision/health · check API key or server"
         );
-        runOfflineSimulation();
+        // Collapse bridge <details> by default on narrow mobile viewports so canvas sits cleanly above the fold
+    if (dom.bridgeDetails && window.innerWidth <= 720 && !paramEp) {
+      dom.bridgeDetails.open = false;
+    }
+
+    runOfflineSimulation();
         return;
       }
       const data = await res.json();
@@ -907,7 +950,12 @@
         "OFFLINE RECEIPT MODE",
         "Engine unreachable at " + state.endpoint + " · using verified receipts"
       );
-      runOfflineSimulation();
+      // Collapse bridge <details> by default on narrow mobile viewports so canvas sits cleanly above the fold
+    if (dom.bridgeDetails && window.innerWidth <= 720 && !paramEp) {
+      dom.bridgeDetails.open = false;
+    }
+
+    runOfflineSimulation();
     }
   }
 
@@ -930,7 +978,15 @@
       c.height = img.naturalHeight || img.height || 64;
       const g = c.getContext("2d");
       g.drawImage(img, 0, 0);
-      return { w: c.width, h: c.height, data: g.getImageData(0, 0, c.width, c.height).data };
+      const data = g.getImageData(0, 0, c.width, c.height).data;
+      let minLum = 1, maxLum = 0;
+      for (let i = 0; i < c.width * c.height; i++) {
+        const idx = i * 4;
+        const lum = (data[idx] * 0.299 + data[idx + 1] * 0.587 + data[idx + 2] * 0.114) / 255;
+        if (lum < minLum) minLum = lum;
+        if (lum > maxLum) maxLum = lum;
+      }
+      return { w: c.width, h: c.height, data, minLum, maxLum };
     } catch (_) {
       return null;
     }
@@ -1337,7 +1393,12 @@
 
   async function runLiveInference() {
     if (!state.connected) {
-      runOfflineSimulation();
+      // Collapse bridge <details> by default on narrow mobile viewports so canvas sits cleanly above the fold
+    if (dom.bridgeDetails && window.innerWidth <= 720 && !paramEp) {
+      dom.bridgeDetails.open = false;
+    }
+
+    runOfflineSimulation();
       return;
     }
     if (state.inflightCtrl) state.inflightCtrl.abort();
@@ -1370,6 +1431,7 @@
       if (state.mode === "depth") {
         state.liveDepthImg = json.depth_url ? await loadArtifactImage(json.depth_url) : null;
         state.liveDepthPixels = extractImagePixels(state.liveDepthImg);
+        state.liveDepthMapped = null;
       }
 
       storeModeResult(json);
@@ -1379,7 +1441,12 @@
       if (err && err.name === "AbortError") return;
       state.connected = false;
       updateConnectionUI("is-offline", "OFFLINE RECEIPT MODE", "Live request failed · fell back to Offline Receipt Mode");
-      runOfflineSimulation();
+      // Collapse bridge <details> by default on narrow mobile viewports so canvas sits cleanly above the fold
+    if (dom.bridgeDetails && window.innerWidth <= 720 && !paramEp) {
+      dom.bridgeDetails.open = false;
+    }
+
+    runOfflineSimulation();
     }
   }
 
@@ -1525,12 +1592,22 @@
       if (state.detect.model === "yolo11-pose") {
         const d0 = r.detections && r.detections[0];
         const kpts = d0 && Array.isArray(d0.keypoints) ? d0.keypoints : [];
-        const chips = kpts.slice(0, 8).map((kp, i) =>
-          '<span class="vw-kpt-chip">' + COCO17_NAMES[i] + " " + Number(kp[2]).toFixed(2) + "</span>"
-        ).join("");
+        const groups = [
+          { title: "Head (0–4)", ids: [0, 1, 2, 3, 4] },
+          { title: "Torso & Arms (5–10)", ids: [5, 6, 7, 8, 9, 10] },
+          { title: "Hips & Legs (11–16)", ids: [11, 12, 13, 14, 15, 16] }
+        ];
+        const colsHtml = kpts.length >= 17
+          ? '<div class="vw-pose-grid">' + groups.map((grp) =>
+              '<div class="vw-pose-group"><div class="vw-pose-group-title">' + grp.title + '</div><div class="vw-pose-rows">' +
+              grp.ids.map((id) =>
+                '<div class="vw-pose-row"><span>' + COCO17_NAMES[id] + '</span><strong>' + Number(kpts[id][2]).toFixed(2) + '</strong></div>'
+              ).join("") + '</div></div>'
+            ).join("") + '</div>'
+          : '<div>No pose detections above threshold</div>';
         dom.detReadout.innerHTML =
           '<div class="vw-detect-readout-row"><strong>YOLOv11-Pose · 17-Keypoint COCO Skeleton</strong><span>' + kpts.length + " joints active · cv4 head</span></div>" +
-          '<div class="vw-kpt-strip">' + (chips || '<span class="vw-kpt-chip">No detections above threshold</span>') + "</div>";
+          colsHtml;
       } else if (state.detect.model === "yolo11-obb") {
         const pair = obbPolygonIoU(OFFLINE_OBB_DETS[0], OFFLINE_OBB_DETS[1]);
         const dets = r.detections || [];
@@ -1697,27 +1774,48 @@
     ctx2d.lineWidth = 1;
     ctx2d.strokeRect(Math.round(bx1) + 0.5, Math.round(by1) + 0.5, Math.round(bw), Math.round(bh));
 
-    // 3. Foreground Calibrated Red Sphere ("red ball")
+    // 3. Foreground Calibrated Red Sphere ("red ball") — crisp matte optical shading + 1px calibration arcs
     const b = CALIBRATED_SCENE.ball;
     const sx = b.cx * w;
     const sy = b.cy * h;
     const sr = b.r * h;
-    const grad = ctx2d.createRadialGradient(sx - sr * 0.3, sy - sr * 0.3, sr * 0.1, sx, sy, sr);
-    grad.addColorStop(0, "#D9574B");
-    grad.addColorStop(0.62, "#A82A24");
-    grad.addColorStop(1, "#5F1613");
+    ctx2d.save();
     ctx2d.beginPath();
     ctx2d.arc(sx, sy, sr, 0, Math.PI * 2);
-    ctx2d.fillStyle = grad;
+    ctx2d.fillStyle = pal.dark ? "#9D302A" : "#9E2B25";
     ctx2d.fill();
-    ctx2d.strokeStyle = pal.dark ? "rgba(242, 241, 236, 0.35)" : "rgba(18, 19, 18, 0.35)";
-    ctx2d.lineWidth = 1;
-    ctx2d.stroke();
+    ctx2d.clip();
 
-    // Subtle calibration meridian on sphere
+    // Crisp matte shadow terminator crescent (zero airbrush blur)
     ctx2d.beginPath();
-    ctx2d.ellipse(sx, sy, sr * 0.98, sr * 0.32, 0, 0, Math.PI * 2);
-    ctx2d.strokeStyle = "rgba(255, 255, 255, 0.22)";
+    ctx2d.arc(sx + sr * 0.24, sy + sr * 0.20, sr * 0.98, 0, Math.PI * 2);
+    ctx2d.fillStyle = pal.dark ? "#751F1B" : "#7A1E1A";
+    ctx2d.fill();
+    ctx2d.beginPath();
+    ctx2d.arc(sx - sr * 0.16, sy - sr * 0.18, sr * 0.86, 0, Math.PI * 2);
+    ctx2d.fillStyle = pal.dark ? "#B23A33" : "#B5362F";
+    ctx2d.fill();
+
+    // 1px orthographic latitude & longitude calibration arcs
+    ctx2d.strokeStyle = "rgba(247, 246, 242, 0.34)";
+    ctx2d.lineWidth = 1;
+    ctx2d.beginPath();
+    ctx2d.ellipse(sx, sy, sr, sr * 0.34, 0, 0, Math.PI * 2);
+    ctx2d.stroke();
+    ctx2d.beginPath();
+    ctx2d.ellipse(sx, sy, sr * 0.36, sr, 0, 0, Math.PI * 2);
+    ctx2d.stroke();
+    // Optical center reticle tick
+    ctx2d.beginPath();
+    ctx2d.moveTo(sx - 5, sy + 0.5); ctx2d.lineTo(sx + 5, sy + 0.5);
+    ctx2d.moveTo(sx + 0.5, sy - 5); ctx2d.lineTo(sx + 0.5, sy + 5);
+    ctx2d.stroke();
+    ctx2d.restore();
+
+    ctx2d.beginPath();
+    ctx2d.arc(sx, sy, sr, 0, Math.PI * 2);
+    ctx2d.strokeStyle = pal.dark ? "rgba(242, 241, 236, 0.45)" : "rgba(18, 19, 18, 0.42)";
+    ctx2d.lineWidth = 1;
     ctx2d.stroke();
   }
 
@@ -1762,6 +1860,7 @@
       // Draw returned detections boxes
       const rw = r.width || 64;
       const rh = r.height || 64;
+      const narrow = w < 460;
       (r.detections || []).forEach((det) => {
         const x1 = (det.box[0] / rw) * w;
         const y1 = (det.box[1] / rh) * h;
@@ -1770,10 +1869,11 @@
         ctx2d.strokeStyle = pal.accent;
         ctx2d.lineWidth = 1.5;
         ctx2d.strokeRect(Math.round(x1) + 0.5, Math.round(y1) + 0.5, Math.round(bw), Math.round(bh));
-        drawTag(
-          (state.sam3.prompt || "mask") + " · p=" + (r.presence_prob || 0).toFixed(4) + " · iou=" + (det.iou || 0).toFixed(2),
-          x1, y1, pal.accent, pal
-        );
+        const tagText = narrow
+          ? (state.sam3.prompt || "mask") + " · p=" + (r.presence_prob || 0).toFixed(4)
+          : (state.sam3.prompt || "mask") + " · p=" + (r.presence_prob || 0).toFixed(4) + " · iou=" + (det.iou || 0).toFixed(2);
+        const tagX = narrow ? 10 : Math.max(10, x1 - 16);
+        drawTag(tagText, tagX, y1, pal.accent, pal);
       });
     } else {
       // Decoupled Presence Head Hallucination Suppression Stamp (auto-measured width)
@@ -1958,11 +2058,34 @@
 
         const kpts = det.keypoints || [];
         if (kpts.length >= 17) {
+          // 1px dashed cranial reference ring & neck spine connecting head keypoints to shoulder midpoint
+          const nose = kpts[0], lEar = kpts[3], rEar = kpts[4], lSh = kpts[5], rSh = kpts[6];
+          if (nose && lSh && rSh && nose[2] >= 0.2 && lSh[2] >= 0.2 && rSh[2] >= 0.2) {
+            const nx = (nose[0] / rw) * w;
+            const ny = (nose[1] / rh) * h;
+            const smx = (((lSh[0] + rSh[0]) * 0.5) / rw) * w;
+            const smy = (((lSh[1] + rSh[1]) * 0.5) / rh) * h;
+            const earSpan = (lEar && rEar) ? Math.hypot(((rEar[0] - lEar[0]) / rw) * w, ((rEar[1] - lEar[1]) / rh) * h) : 34;
+            const headR = Math.max(12, Math.min(30, earSpan * 0.68));
+            ctx2d.save();
+            ctx2d.strokeStyle = pal.muted;
+            ctx2d.lineWidth = 1;
+            ctx2d.setLineDash([3, 3]);
+            ctx2d.beginPath();
+            ctx2d.arc(nx, ny, headR, 0, Math.PI * 2);
+            ctx2d.stroke();
+            ctx2d.beginPath();
+            ctx2d.moveTo(nx, ny + headR);
+            ctx2d.lineTo(smx, smy);
+            ctx2d.stroke();
+            ctx2d.restore();
+          }
+
           COCO17_EDGES.forEach(([a, b, grp]) => {
             const pa = kpts[a], pb = kpts[b];
             if (!pa || !pb || pa[2] < 0.2 || pb[2] < 0.2) return;
             ctx2d.strokeStyle = grp === "torso" ? pal.accent : grp === "arm" ? pal.info : grp === "leg" ? pal.warn : pal.ink;
-            ctx2d.lineWidth = 2;
+            ctx2d.lineWidth = 1.75;
             ctx2d.beginPath();
             ctx2d.moveTo((pa[0] / rw) * w, (pa[1] / rh) * h);
             ctx2d.lineTo((pb[0] / rw) * w, (pb[1] / rh) * h);
@@ -1973,7 +2096,9 @@
             const kx = Math.round((kp[0] / rw) * w);
             const ky = Math.round((kp[1] / rh) * h);
             ctx2d.fillStyle = idx < 5 ? pal.ink : idx < 11 ? pal.info : pal.accent;
-            ctx2d.fillRect(kx - 3, ky - 3, 6, 6);
+            const sz = idx < 5 ? 3 : 4;
+            const off = Math.floor(sz / 2);
+            ctx2d.fillRect(kx - off, ky - off, sz, sz);
           });
         }
       });
@@ -2070,15 +2195,16 @@
     drawCalibratedObjects(w, h, pal);
     ctx2d.restore();
 
-    // Right half: Relative Depth Colormap (or live depth PNG from server)
+    // Right half: Scientific Relative Depth Colormap (re-maps live server depth PNG luminance -> zero neon magenta)
     ctx2d.save();
     ctx2d.beginPath();
     ctx2d.rect(splitX, 0, w - splitX, h);
     ctx2d.clip();
-    if (state.connected && state.liveDepthImg) {
-      ctx2d.drawImage(state.liveDepthImg, 0, 0, w, h);
+    ctx2d.imageSmoothingEnabled = true;
+    if (state.connected && state.liveDepthPixels) {
+      const mapped = getLiveDepthMappedCanvas();
+      if (mapped) ctx2d.drawImage(mapped, 0, 0, w, h);
     } else {
-      ctx2d.imageSmoothingEnabled = true;
       ctx2d.drawImage(getDepthColormapCanvas(), 0, 0, w, h);
     }
     ctx2d.restore();
@@ -2434,7 +2560,12 @@
       }
       state.track.liveSessionId = null;
       state.track.frame = 0;
-      runOfflineSimulation();
+      // Collapse bridge <details> by default on narrow mobile viewports so canvas sits cleanly above the fold
+    if (dom.bridgeDetails && window.innerWidth <= 720 && !paramEp) {
+      dom.bridgeDetails.open = false;
+    }
+
+    runOfflineSimulation();
     });
 
     // Mode 3: Unified Detectors Controls
@@ -2607,6 +2738,11 @@
         dom.panels[k].hidden = k !== paramMode;
         dom.auxPanes[k].hidden = k !== paramMode;
       });
+    }
+
+    // Collapse bridge <details> by default on narrow mobile viewports so canvas sits cleanly above the fold
+    if (dom.bridgeDetails && window.innerWidth <= 720 && !paramEp) {
+      dom.bridgeDetails.open = false;
     }
 
     runOfflineSimulation();
