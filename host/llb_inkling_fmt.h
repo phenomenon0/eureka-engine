@@ -588,7 +588,7 @@ static inline void ink_dspark_resolve(InkModelMeta* m) {
   int64_t I = d->inter;
   int64_t Q = (int64_t)d->n_head * d->head_dim;
   int64_t KV = (int64_t)d->n_kv * d->head_dim;
-  int64_t HD = d->head_dim;
+  int64_t head_d = d->head_dim;
   int64_t R = d->markov_rank;
   int64_t J = 2 * R + 2 * H;
 
@@ -647,9 +647,9 @@ static inline void ink_dspark_resolve(InkModelMeta* m) {
     ok &= ink_dspark_check_shape(m, L->o_proj, H, Q);
     ok &= ink_dspark_check_shape(m, L->k_proj_ctx, KV, H);
     ok &= ink_dspark_check_shape(m, L->v_proj_ctx, KV, H);
-    ok &= ink_dspark_check_shape(m, L->q_norm, 1, HD);
-    ok &= ink_dspark_check_shape(m, L->k_norm, 1, HD);
-    ok &= ink_dspark_check_shape(m, L->k_norm_ctx, 1, HD);
+    ok &= ink_dspark_check_shape(m, L->q_norm, 1, head_d);
+    ok &= ink_dspark_check_shape(m, L->k_norm, 1, head_d);
+    ok &= ink_dspark_check_shape(m, L->k_norm_ctx, 1, head_d);
     ok &= ink_dspark_check_shape(m, L->gate_proj, I, H);
     ok &= ink_dspark_check_shape(m, L->up_proj, I, H);
     ok &= ink_dspark_check_shape(m, L->down_proj, H, I);

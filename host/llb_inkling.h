@@ -2118,8 +2118,8 @@ static const InkDevTensor* ink_rt_tensor_alt(const InkGpuRuntime* rt, const char
 static int ink_stream_file_to_gpu(FILE* fp, uint64_t file_off, CUdeviceptr dst, uint64_t nb) {
   if (nb == 0) return 0;
   if (ink_fseek64(fp, file_off) != 0) return -1;
-  const size_t CHUNK = 64u << 20;
-  size_t csz = (nb < CHUNK) ? (size_t)nb : CHUNK;
+  const size_t k_chunk_bytes = 64u << 20;
+  size_t csz = (nb < k_chunk_bytes) ? (size_t)nb : k_chunk_bytes;
   void* buf = NULL;
   int pinned = (cuMemHostAlloc(&buf, csz, 0) == CUDA_SUCCESS);
   if (!pinned) buf = malloc(csz);
