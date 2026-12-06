@@ -142,26 +142,26 @@ typedef struct {
 
   // Kernel function handles
   CUfunction fn_pack_q4_g64;
-  CUfunction fn_pack_screen_q4_g256;
+  CUfunction fn_pack_screen_q2_g128;
   CUfunction fn_pack_q8row;
   CUfunction fn_quant_q8_1;
   CUfunction fn_rms_norm_q8;
-  CUfunction fn_embed_norm_and_mask;
+  CUfunction fn_embed_mask_rmsnorm_q8;
+  CUfunction fn_splitk_res_rmsnorm_q8;
+  CUfunction fn_splitk_final_norm_quant;
   CUfunction fn_mix_taps_q8;
   CUfunction fn_ctx_rope_kv_write;
   CUfunction fn_rmsnorm_rope_qk;
   CUfunction fn_block_attn;
   CUfunction fn_gemm_q4_imma;
-  CUfunction fn_gemm_q4_gu_swiglu_imma;
-  CUfunction fn_splitk_add;
+  CUfunction fn_gemm_q4_gu_swiglu_q8_imma;
+  CUfunction fn_gemm_q8_qkv_imma;
   CUfunction fn_gemm_q8_imma;
-  CUfunction fn_gemm_q8_gu_swiglu_imma;
+  CUfunction fn_gemm_q8_gu_swiglu_q8_imma;
   CUfunction fn_gemm_native_tc;
   CUfunction fn_swiglu;
-  CUfunction fn_quant_h7_g256;
-  CUfunction fn_screen_q4_topk_s1;
+  CUfunction fn_screen_q2_topk_s1;
   CUfunction fn_top_cand_s2;
-  CUfunction fn_markov_preproj_quant;
   CUfunction fn_markov_preproj;
   CUfunction fn_markov_step_gru;
   CUfunction fn_markov_hidden_out_q8;
@@ -176,7 +176,7 @@ typedef struct {
   CUfunction fn_commit_kv_all48;
   CUfunction fn_commit_sconv_all48;
   CUfunction fn_snapshot_sconv_all48;
-  CUfunction fn_set_draft_anchor;
+  CUfunction fn_block8_init;
 
   // Config & dimensions
   InkDsparkConfig cfg;
@@ -447,42 +447,42 @@ static inline int ink_ds_compile_module(InkDsparkState* ds, char* err, size_t er
 load_syms:
   {
     struct { CUfunction* fn; const char* name; } syms[] = {
-      { &ds->fn_pack_q4_g64,           "ds_pack_q4_g64" },
-      { &ds->fn_pack_screen_q4_g256,   "ds_pack_screen_q4_g256" },
-      { &ds->fn_pack_q8row,            "ds_pack_q8row" },
-      { &ds->fn_quant_q8_1,            "ds_quant_q8_1" },
-      { &ds->fn_rms_norm_q8,           "ds_rms_norm_q8" },
-      { &ds->fn_embed_norm_and_mask,   "ds_embed_norm_and_mask" },
-      { &ds->fn_mix_taps_q8,           "ds_mix_taps_q8" },
-      { &ds->fn_ctx_rope_kv_write,     "ds_ctx_rope_kv_write" },
-      { &ds->fn_rmsnorm_rope_qk,       "ds_rmsnorm_rope_qk" },
-      { &ds->fn_block_attn,            "ds_block_attn" },
-      { &ds->fn_gemm_q4_imma,          "ds_gemm_q4_imma" },
-      { &ds->fn_gemm_q4_gu_swiglu_imma,"ds_gemm_q4_gu_swiglu_imma" },
-      { &ds->fn_splitk_add,            "ds_splitk_add" },
-      { &ds->fn_gemm_q8_imma,          "ds_gemm_q8_imma" },
-      { &ds->fn_gemm_q8_gu_swiglu_imma,"ds_gemm_q8_gu_swiglu_imma" },
-      { &ds->fn_gemm_native_tc,        "ds_gemm_native_tc" },
-      { &ds->fn_swiglu,                "ds_swiglu" },
-      { &ds->fn_quant_h7_g256,         "ds_quant_h7_g256" },
-      { &ds->fn_screen_q4_topk_s1,     "ds_screen_q4_topk_s1" },
-      { &ds->fn_top_cand_s2,           "ds_top_cand_s2" },
-      { &ds->fn_markov_preproj_quant,  "ds_markov_preproj_quant" },
-      { &ds->fn_markov_preproj,        "ds_markov_preproj" },
-      { &ds->fn_markov_step_gru,       "ds_markov_step_gru" },
-      { &ds->fn_markov_hidden_out_q8,  "ds_markov_hidden_out_q8" },
-      { &ds->fn_score_cand_exact,      "ds_score_cand_exact" },
-      { &ds->fn_top2_reduce,           "ds_top2_reduce" },
-      { &ds->fn_beam_init,             "ds_beam_init" },
-      { &ds->fn_beam_expand,           "ds_beam_expand" },
-      { &ds->fn_beam_finalize_tree,    "ds_beam_finalize_tree" },
-      { &ds->fn_verify_block8,         "ds_verify_block8" },
-      { &ds->fn_verify_tree16,         "ds_verify_tree16" },
-      { &ds->fn_compact_taps,          "ds_compact_taps" },
-      { &ds->fn_commit_kv_all48,       "ds_commit_kv_all48" },
-      { &ds->fn_commit_sconv_all48,    "ds_commit_sconv_all48" },
-      { &ds->fn_snapshot_sconv_all48,  "ds_snapshot_sconv_all48" },
-      { &ds->fn_set_draft_anchor,      "ds_set_draft_anchor" },
+      { &ds->fn_pack_q4_g64,             "ds_pack_q4_g64" },
+      { &ds->fn_pack_screen_q2_g128,     "ds_pack_screen_q2_g128" },
+      { &ds->fn_pack_q8row,              "ds_pack_q8row" },
+      { &ds->fn_quant_q8_1,              "ds_quant_q8_1" },
+      { &ds->fn_rms_norm_q8,             "ds_rms_norm_q8" },
+      { &ds->fn_embed_mask_rmsnorm_q8,   "ds_embed_mask_rmsnorm_q8" },
+      { &ds->fn_splitk_res_rmsnorm_q8,   "ds_splitk_res_rmsnorm_q8" },
+      { &ds->fn_splitk_final_norm_quant, "ds_splitk_final_norm_quant" },
+      { &ds->fn_mix_taps_q8,             "ds_mix_taps_q8" },
+      { &ds->fn_ctx_rope_kv_write,       "ds_ctx_rope_kv_write" },
+      { &ds->fn_rmsnorm_rope_qk,         "ds_rmsnorm_rope_qk" },
+      { &ds->fn_block_attn,              "ds_block_attn" },
+      { &ds->fn_gemm_q4_imma,            "ds_gemm_q4_imma" },
+      { &ds->fn_gemm_q4_gu_swiglu_q8_imma,"ds_gemm_q4_gu_swiglu_q8_imma" },
+      { &ds->fn_gemm_q8_qkv_imma,        "ds_gemm_q8_qkv_imma" },
+      { &ds->fn_gemm_q8_imma,            "ds_gemm_q8_imma" },
+      { &ds->fn_gemm_q8_gu_swiglu_q8_imma,"ds_gemm_q8_gu_swiglu_q8_imma" },
+      { &ds->fn_gemm_native_tc,          "ds_gemm_native_tc" },
+      { &ds->fn_swiglu,                  "ds_swiglu" },
+      { &ds->fn_screen_q2_topk_s1,       "ds_screen_q2_topk_s1" },
+      { &ds->fn_top_cand_s2,             "ds_top_cand_s2" },
+      { &ds->fn_markov_preproj,          "ds_markov_preproj" },
+      { &ds->fn_markov_step_gru,         "ds_markov_step_gru" },
+      { &ds->fn_markov_hidden_out_q8,    "ds_markov_hidden_out_q8" },
+      { &ds->fn_score_cand_exact,        "ds_score_cand_exact" },
+      { &ds->fn_top2_reduce,             "ds_top2_reduce" },
+      { &ds->fn_beam_init,               "ds_beam_init" },
+      { &ds->fn_beam_expand,             "ds_beam_expand" },
+      { &ds->fn_beam_finalize_tree,      "ds_beam_finalize_tree" },
+      { &ds->fn_verify_block8,           "ds_verify_block8" },
+      { &ds->fn_verify_tree16,           "ds_verify_tree16" },
+      { &ds->fn_compact_taps,            "ds_compact_taps" },
+      { &ds->fn_commit_kv_all48,         "ds_commit_kv_all48" },
+      { &ds->fn_commit_sconv_all48,      "ds_commit_sconv_all48" },
+      { &ds->fn_snapshot_sconv_all48,    "ds_snapshot_sconv_all48" },
+      { &ds->fn_block8_init,             "ds_block8_init" },
     };
     for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
       if (cuModuleGetFunction(syms[i].fn, ds->mod, syms[i].name) != CUDA_SUCCESS) {
@@ -496,6 +496,7 @@ load_syms:
 
 static inline void ink_dspark_free(InkDsparkState* ds) {
   if (!ds) return;
+  if (ds->stream) (void)cuStreamSynchronize(ds->stream);
   if (ds->graph_block8) { (void)cuGraphExecDestroy(ds->graph_block8); ds->graph_block8 = NULL; }
   if (ds->graph_tree16) { (void)cuGraphExecDestroy(ds->graph_tree16); ds->graph_tree16 = NULL; }
   if (ds->owns_raw_slab) ink_ds_dfree(&ds->d_raw_slab);
@@ -693,23 +694,23 @@ static inline int ink_dspark_init_ex(
     ds->layers[il].down_proj   = ink_ds_bind_t(meta, dm->layer[il].down_proj, slab, boff);
   }
 
-  // 2. Build compact 4-bit INT4 screening plane (Q4_G256: ~234 MB) from target unembed once!
+  // 2. Build compact RMS Lloyd-Max 2-bit screening plane (Q2_G128: ~117.14 MiB, 2x faster & -106 MiB VRAM!)
   {
     int V = ds->vocab_unpadded;
-    size_t q4_b = (size_t)V * (INK_DS_HIDDEN / 2);
-    size_t sc_b = (size_t)V * 9 * 2;
-    ds->d_scr_q4 = ink_ds_dalloc(q4_b);
+    size_t q2_b = (size_t)V * (INK_DS_HIDDEN / 4);
+    size_t sc_b = (size_t)V * 18 * 2;
+    ds->d_scr_q4 = ink_ds_dalloc(q2_b);
     ds->d_scr_sc = ink_ds_dalloc(sc_b);
-    ds->scr_bytes = q4_b + sc_b;
+    ds->scr_bytes = q2_b + sc_b;
     if (!ds->d_scr_q4 || !ds->d_scr_sc) {
-      snprintf(err, err_cap, "dspark: OOM allocating 4-bit screening plane (%zu B)", ds->scr_bytes);
+      snprintf(err, err_cap, "dspark: OOM allocating 2-bit screening plane (%zu B)", ds->scr_bytes);
       ink_dspark_free(ds);
       return -1;
     }
     int ufmt = ds->t_unembed.fmt, urows = ds->t_unembed.rows;
     void* ascr[] = { (void*)&ds->t_unembed.ptr, &ufmt, &urows, &V, &ds->d_scr_q4, &ds->d_scr_sc };
-    if (cuLaunchKernel(ds->fn_pack_screen_q4_g256, (unsigned)((V + 3) / 4), 1, 1, 128, 1, 1, 0, ds->stream, ascr, NULL) != CUDA_SUCCESS) {
-      snprintf(err, err_cap, "dspark: failed building 4-bit screening plane");
+    if (cuLaunchKernel(ds->fn_pack_screen_q2_g128, (unsigned)((V + 3) / 4), 1, 1, 128, 1, 1, 0, ds->stream, ascr, NULL) != CUDA_SUCCESS) {
+      snprintf(err, err_cap, "dspark: failed building 2-bit screening plane");
       ink_dspark_free(ds);
       return -1;
     }
@@ -801,13 +802,13 @@ static inline int ink_dspark_init_ex(
   ds->d_u            = ink_ds_dalloc((size_t)B * INK_DS_INTER * 4);
   ds->d_act          = ink_ds_dalloc((size_t)B * INK_DS_INTER * 4);
   ds->d_act_q8       = ink_ds_dalloc((size_t)B * (INK_DS_INTER / 32) * INK_DS_Q8_1_BYTES);
-  ds->d_splitk_buf   = ink_ds_dalloc(4ull * (size_t)B * INK_DS_HIDDEN * 4);
+  ds->d_splitk_buf   = ink_ds_dalloc(6ull * (size_t)B * INK_DS_HIDDEN * 4);
   ds->d_ctx_tmp      = ink_ds_dalloc((size_t)MB * INK_DS_HIDDEN * 4);
   ds->d_ctx_q8       = ink_ds_dalloc((size_t)MB * (INK_DS_HIDDEN / 32) * INK_DS_Q8_1_BYTES);
   ds->d_kc_tmp       = ink_ds_dalloc((size_t)MB * INK_DS_KVDIM * 4);
   ds->d_vc_tmp       = ink_ds_dalloc((size_t)MB * INK_DS_KVDIM * 4);
   ds->d_h7_q8        = ink_ds_dalloc(9ull * 8 * 8 * 4 * 8);
-  ds->d_h7_sc        = ink_ds_dalloc(8ull * 9 * 4);
+  ds->d_h7_sc        = ink_ds_dalloc(8ull * 18 * 4);
   ds->d_s1_ids       = ink_ds_dalloc(7ull * INK_DS_S1_CANDS * 4);
   ds->d_s1_vals      = ink_ds_dalloc(7ull * INK_DS_S1_CANDS * 4);
   ds->d_cand_ids     = ink_ds_dalloc(7ull * (size_t)KC * 4);
@@ -842,11 +843,32 @@ static inline int ink_dspark_init_ex(
   ds->d_commit_kv_tbl   = ink_ds_dalloc(sizeof(InkDsparkCommitKvTable));
   ds->d_commit_sconv_tbl= ink_ds_dalloc(sizeof(InkDsparkCommitSconvTable));
 
-  if (!ds->d_f_rnn || !ds->d_cur || !ds->d_splitk_buf || !ds->d_h7_q8 || !ds->d_pre_i8
-    || !ds->d_base_proj || !ds->d_cand_scores || !ds->d_tree || !ds->d_commit_sconv_tbl) {
-    snprintf(err, err_cap, "dspark: OOM allocating device working buffers");
-    ink_dspark_free(ds);
-    return -1;
+  // Airtight OOM teardown (#160 QA advisory): verify EVERY single allocated device pointer cleanly!
+  {
+    const CUdeviceptr req_ptrs[] = {
+      ds->d_f_rnn,
+      ds->d_taps[0], ds->d_taps[1], ds->d_taps[2], ds->d_taps[3],
+      ds->d_taps_compact[0], ds->d_taps_compact[1], ds->d_taps_compact[2], ds->d_taps_compact[3],
+      ds->d_cur, ds->d_h, ds->d_h_q8, ds->d_q, ds->d_k, ds->d_v, ds->d_attn_out, ds->d_attn_q8,
+      ds->d_g, ds->d_u, ds->d_act, ds->d_act_q8, ds->d_splitk_buf,
+      ds->d_ctx_tmp, ds->d_ctx_q8, ds->d_kc_tmp, ds->d_vc_tmp,
+      ds->d_h7_q8, ds->d_h7_sc, ds->d_s1_ids, ds->d_s1_vals, ds->d_cand_ids, ds->d_cand_base,
+      ds->d_pre_i8, ds->d_pre_sc, ds->d_base_proj,
+      ds->d_rnn_state, ds->d_rnn_state_next, ds->d_rnn_lat,
+      ds->d_corr_f32, ds->d_corr_q8, ds->d_cand_scores,
+      ds->d_apos, ds->d_anchor_id, ds->d_draft_ids, ds->d_top2_ids, ds->d_top2_probs,
+      ds->d_beam_prev_tok, ds->d_beam_logp, ds->d_beam_node,
+      ds->d_pool_tok, ds->d_pool_parent, ds->d_pool_depth, ds->d_pool_logp, ds->d_pool_cnt,
+      ds->d_tree, ds->d_acc_path, ds->d_emitted, ds->d_n_acc, ds->d_next_anchor,
+      ds->d_commit_kv_tbl, ds->d_commit_sconv_tbl
+    };
+    for (size_t i = 0; i < sizeof(req_ptrs) / sizeof(req_ptrs[0]); i++) {
+      if (!req_ptrs[i]) {
+        snprintf(err, err_cap, "dspark: OOM allocating device working buffer #%zu", i);
+        ink_dspark_free(ds);
+        return -1;
+      }
+    }
   }
 
   if (cuMemHostAlloc((void**)&ds->h_meta_pin, 8 * sizeof(int32_t), CU_MEMHOSTALLOC_PORTABLE) != CUDA_SUCCESS
@@ -945,39 +967,37 @@ static inline int ink_dspark_ingest_taps(InkDsparkState* ds, const CUdeviceptr t
   return cuLaunchKernel(ds->fn_mix_taps_q8, (unsigned)m_fit, 1, 1, 256, 1, 1, 0, ds->stream, af, NULL) == CUDA_SUCCESS ? 0 : -1;
 }
 
-// Internal: emit 3-layer Block-8 backbone + fused 4-bit screening + 4-pass radix Top-K_cand into stream
+// Internal: emit 3-layer fused Block-8 backbone + 2-bit IMMA screening + parallel radix Top-K + Markov pre-proj
 static inline int ink_ds_emit_backbone(InkDsparkState* ds) {
-  int B = INK_DS_BLOCK, D = INK_DS_HIDDEN;
+  int B = INK_DS_BLOCK, D = INK_DS_HIDDEN, Ni = INK_DS_INTER;
   CUdeviceptr nul = 0;
 
-  // 1. Slot 0 embed + RMSNorm, Slots 1..7 mask fill
+  // 1. FUSED: Slot 0 embed+RMSNorm / Slots 1..7 mask + Layer 0 Pre-Attn RMSNorm + Q8_1 (Block(768)!)
   {
     int efmt = ds->t_embed.fmt, erows = ds->t_embed.rows;
-    void* ae[] = { &ds->t_embed.ptr, &efmt, &erows, &ds->d_embed_norm, &ds->d_anchor_id, &ds->d_mask_embed, &ds->d_cur, &B };
-    if (cuLaunchKernel(ds->fn_embed_norm_and_mask, (unsigned)B, 1, 1, 256, 1, 1, 0, ds->stream, ae, NULL) != CUDA_SUCCESS) return -1;
+    int fast_l0 = (ds->cfg.use_q4_backbone || ds->layers[0].q_proj.fmt == INK_F_Q8ROW);
+    CUdeviceptr h_dst = fast_l0 ? nul : ds->d_h;
+    void* ae[] = { &ds->t_embed.ptr, &efmt, &erows, &ds->d_embed_norm, &ds->d_anchor_id,
+                   &ds->d_mask_embed, &ds->layers[0].in_ln, &ds->d_cur, &h_dst, &ds->d_h_q8, &B };
+    if (cuLaunchKernel(ds->fn_embed_mask_rmsnorm_q8, (unsigned)B, 1, 1, 768, 1, 1, 0, ds->stream, ae, NULL) != CUDA_SUCCESS) return -1;
   }
 
-  // 2. 3 Non-Causal Block-8 Transformer Layers (Ampere m16n8k32 IMMA / m16n8k16 HMMA)
+  // 2. 3 Non-Causal Block-8 Transformer Layers (only 8 launches/layer in Q4_G64 & Zero-Copy Q8_ROW!)
   for (int il = 0; il < 3; il++) {
-    // 2a. Pre-Attn RMSNorm + Q8_1
-    void* an1[] = { &ds->d_cur, &ds->layers[il].in_ln, &ds->d_h, &ds->d_h_q8, &B, &D };
-    if (cuLaunchKernel(ds->fn_rms_norm_q8, (unsigned)B, 1, 1, 256, 1, 1, 0, ds->stream, an1, NULL) != CUDA_SUCCESS) return -1;
+    int is_q4 = ds->cfg.use_q4_backbone;
+    int is_q8 = (!is_q4 && ds->layers[il].q_proj.fmt == INK_F_Q8ROW);
 
-    // 2b. QKV projection (1 fused launch in Q4_G64; fast Q8_ROW IMMA on SQ-20!)
-    if (ds->cfg.use_q4_backbone) {
+    // 2a. QKV projection (1 fused launch in BOTH Q4_G64 AND zero-copy SQ-20 Q8_ROW!)
+    if (is_q4) {
       int Nqkv = INK_DS_QDIM + 2 * INK_DS_KVDIM, mode2 = 2;
       void* aqkv[] = { &ds->layers[il].q4_qkv.q4, &ds->layers[il].q4_qkv.sc, &ds->d_h_q8,
                        &ds->d_q, &ds->d_k, &ds->d_v, &B, &Nqkv, &D, &mode2 };
       if (cuLaunchKernel(ds->fn_gemm_q4_imma, (unsigned)((Nqkv + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, aqkv, NULL) != CUDA_SUCCESS) return -1;
-    } else if (ds->layers[il].q_proj.fmt == INK_F_Q8ROW) {
-      int Nq = INK_DS_QDIM, Nkv = INK_DS_KVDIM, add0 = 0;
-      int rq = ds->layers[il].q_proj.rows, rk = ds->layers[il].k_proj.rows, rv = ds->layers[il].v_proj.rows;
-      void* aq[] = { &ds->layers[il].q_proj.ptr, &rq, &ds->d_h_q8, &ds->d_q, &nul, &B, &Nq, &D, &add0 };
-      void* ak[] = { &ds->layers[il].k_proj.ptr, &rk, &ds->d_h_q8, &ds->d_k, &nul, &B, &Nkv, &D, &add0 };
-      void* av[] = { &ds->layers[il].v_proj.ptr, &rv, &ds->d_h_q8, &ds->d_v, &nul, &B, &Nkv, &D, &add0 };
-      if (cuLaunchKernel(ds->fn_gemm_q8_imma, (unsigned)((Nq + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, aq, NULL) != CUDA_SUCCESS) return -1;
-      if (cuLaunchKernel(ds->fn_gemm_q8_imma, (unsigned)((Nkv + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, ak, NULL) != CUDA_SUCCESS) return -1;
-      if (cuLaunchKernel(ds->fn_gemm_q8_imma, (unsigned)((Nkv + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, av, NULL) != CUDA_SUCCESS) return -1;
+    } else if (is_q8) {
+      int Nqkv = INK_DS_QDIM + 2 * INK_DS_KVDIM;
+      void* aqkv[] = { &ds->layers[il].q_proj.ptr, &ds->layers[il].k_proj.ptr, &ds->layers[il].v_proj.ptr,
+                       &ds->d_h_q8, &ds->d_q, &ds->d_k, &ds->d_v, &B, &D };
+      if (cuLaunchKernel(ds->fn_gemm_q8_qkv_imma, (unsigned)((Nqkv + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, aqkv, NULL) != CUDA_SUCCESS) return -1;
     } else {
       int Nq = INK_DS_QDIM, Nkv = INK_DS_KVDIM, add0 = 0;
       int fq = ds->layers[il].q_proj.fmt, rq = ds->layers[il].q_proj.rows;
@@ -991,54 +1011,55 @@ static inline int ink_ds_emit_backbone(InkDsparkState* ds) {
       if (cuLaunchKernel(ds->fn_gemm_native_tc, (unsigned)((Nkv + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, av, NULL) != CUDA_SUCCESS) return -1;
     }
 
-    // 2c. Fused Q + K Per-Head RMSNorm + NeoX Half-Split RoPE
+    // 2b. Fused Q + K Per-Head RMSNorm + NeoX Half-Split RoPE
     void* arp[] = { &ds->d_q, &ds->d_k, &ds->layers[il].q_norm, &ds->layers[il].k_norm,
                     &ds->d_apos, &ds->neg_log2_theta_div_hd, &B };
     if (cuLaunchKernel(ds->fn_rmsnorm_rope_qk, INK_DS_HEADS + INK_DS_KV_HEADS, (unsigned)B, 1, 128, 1, 1, 0, ds->stream, arp, NULL) != CUDA_SUCCESS) return -1;
 
-    // 2d. Non-Causal Block-8 GQA Attention (+ inline Q8_1 quantization!)
+    // 2c. Non-Causal Block-8 GQA Attention (+ inline Q8_1 quantization; skips dead d_attn_out write on IMMA!)
     int is_swa = (int)ds->meta_cfg.is_swa[il], swa_win = ds->meta_cfg.swa_win, cap = ds->ctx_cap[il];
+    int fast_o = (is_q4 || (is_q8 && ds->layers[il].o_proj.fmt == INK_F_Q8ROW));
+    CUdeviceptr attn_f32_dst = fast_o ? nul : ds->d_attn_out;
     void* aat[] = { &ds->d_q, &ds->d_k, &ds->d_v, &ds->d_ctx_k[il], &ds->d_ctx_v[il],
-                    &ds->d_apos, &is_swa, &swa_win, &cap, &B, &ds->d_attn_out, &ds->d_attn_q8 };
+                    &ds->d_apos, &is_swa, &swa_win, &cap, &B, &attn_f32_dst, &ds->d_attn_q8 };
     if (cuLaunchKernel(ds->fn_block_attn, INK_DS_HEADS, (unsigned)B, 1, 128, 1, 1, 0, ds->stream, aat, NULL) != CUDA_SUCCESS) return -1;
 
-    // 2e. O-proj + Deterministic Split-K=2 Residual Add -> d_cur
+    // 2d. O-proj + FUSED Deterministic Split-K Residual Add + Post-Attn RMSNorm + Q8_1 (Block(768)!)
     {
-      int Ko = INK_DS_QDIM, mode1 = 1, sk2 = 2, mn = B * D;
-      if (ds->cfg.use_q4_backbone) {
+      int Ko = INK_DS_QDIM, mode1 = 1, sk_o = 2;
+      int fast_mlp = (is_q4 || (ds->layers[il].gate_proj.fmt == INK_F_Q8ROW && ds->layers[il].up_proj.fmt == INK_F_Q8ROW));
+      CUdeviceptr h_dst = fast_mlp ? nul : ds->d_h;
+      if (is_q4) {
         void* ao[] = { &ds->layers[il].q4_o.q4, &ds->layers[il].q4_o.sc, &ds->d_attn_q8,
                        &ds->d_cur, &ds->d_splitk_buf, &nul, &B, &D, &Ko, &mode1 };
-        if (cuLaunchKernel(ds->fn_gemm_q4_imma, (unsigned)((D + 15) / 16), 1, (unsigned)sk2, 128, 1, 1, 0, ds->stream, ao, NULL) != CUDA_SUCCESS) return -1;
-        void* aska[] = { &ds->d_splitk_buf, &ds->d_cur, &mn, &sk2 };
-        if (cuLaunchKernel(ds->fn_splitk_add, (unsigned)((mn + 255) / 256), 1, 1, 256, 1, 1, 0, ds->stream, aska, NULL) != CUDA_SUCCESS) return -1;
-      } else if (ds->layers[il].o_proj.fmt == INK_F_Q8ROW) {
+        if (cuLaunchKernel(ds->fn_gemm_q4_imma, (unsigned)((D + 15) / 16), 1, (unsigned)sk_o, 128, 1, 1, 0, ds->stream, ao, NULL) != CUDA_SUCCESS) return -1;
+        void* afn[] = { &ds->d_splitk_buf, &ds->d_cur, &ds->layers[il].pa_ln, &h_dst, &ds->d_h_q8, &B, &sk_o };
+        if (cuLaunchKernel(ds->fn_splitk_res_rmsnorm_q8, (unsigned)B, 1, 1, 768, 1, 1, 0, ds->stream, afn, NULL) != CUDA_SUCCESS) return -1;
+      } else if (is_q8 && ds->layers[il].o_proj.fmt == INK_F_Q8ROW) {
         int ro = ds->layers[il].o_proj.rows;
         void* ao[] = { &ds->layers[il].o_proj.ptr, &ro, &ds->d_attn_q8, &ds->d_cur, &ds->d_splitk_buf, &B, &D, &Ko, &mode1 };
-        if (cuLaunchKernel(ds->fn_gemm_q8_imma, (unsigned)((D + 15) / 16), 1, (unsigned)sk2, 128, 1, 1, 0, ds->stream, ao, NULL) != CUDA_SUCCESS) return -1;
-        void* aska[] = { &ds->d_splitk_buf, &ds->d_cur, &mn, &sk2 };
-        if (cuLaunchKernel(ds->fn_splitk_add, (unsigned)((mn + 255) / 256), 1, 1, 256, 1, 1, 0, ds->stream, aska, NULL) != CUDA_SUCCESS) return -1;
+        if (cuLaunchKernel(ds->fn_gemm_q8_imma, (unsigned)((D + 15) / 16), 1, (unsigned)sk_o, 128, 1, 1, 0, ds->stream, ao, NULL) != CUDA_SUCCESS) return -1;
+        void* afn[] = { &ds->d_splitk_buf, &ds->d_cur, &ds->layers[il].pa_ln, &h_dst, &ds->d_h_q8, &B, &sk_o };
+        if (cuLaunchKernel(ds->fn_splitk_res_rmsnorm_q8, (unsigned)B, 1, 1, 768, 1, 1, 0, ds->stream, afn, NULL) != CUDA_SUCCESS) return -1;
       } else {
         int fo = ds->layers[il].o_proj.fmt, ro = ds->layers[il].o_proj.rows;
         void* ao[] = { &ds->layers[il].o_proj.ptr, &fo, &ro, &ds->d_attn_out, &ds->d_attn_q8, &ds->d_cur, &B, &D, &Ko, &mode1 };
         if (cuLaunchKernel(ds->fn_gemm_native_tc, (unsigned)((D + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, ao, NULL) != CUDA_SUCCESS) return -1;
+        void* an2[] = { &ds->d_cur, &ds->layers[il].pa_ln, &ds->d_h, &ds->d_h_q8, &B, &D };
+        if (cuLaunchKernel(ds->fn_rms_norm_q8, (unsigned)B, 1, 1, 256, 1, 1, 0, ds->stream, an2, NULL) != CUDA_SUCCESS) return -1;
       }
     }
 
-    // 2f. Post-Attn RMSNorm + Q8_1
-    void* an2[] = { &ds->d_cur, &ds->layers[il].pa_ln, &ds->d_h, &ds->d_h_q8, &B, &D };
-    if (cuLaunchKernel(ds->fn_rms_norm_q8, (unsigned)B, 1, 1, 256, 1, 1, 0, ds->stream, an2, NULL) != CUDA_SUCCESS) return -1;
-
-    // 2g. Fused Gate + Up + SwiGLU (1 launch in Q4_G64 or native Q8_ROW!) + Q8_1 quantize of act [B, 9216]
-    int Ni = INK_DS_INTER;
-    if (ds->cfg.use_q4_backbone) {
+    // 2e. FUSED 32-Row Gate + Up + SwiGLU + Inline Q8_1 Quantize (1 launch, ZERO d_act HBM round-trip!)
+    if (is_q4) {
       void* agu[] = { &ds->layers[il].q4_gate.q4, &ds->layers[il].q4_gate.sc,
                       &ds->layers[il].q4_up.q4, &ds->layers[il].q4_up.sc,
-                      &ds->d_h_q8, &ds->d_act, &B, &Ni, &D };
-      if (cuLaunchKernel(ds->fn_gemm_q4_gu_swiglu_imma, (unsigned)((Ni + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, agu, NULL) != CUDA_SUCCESS) return -1;
+                      &ds->d_h_q8, &ds->d_act_q8, &B, &Ni, &D };
+      if (cuLaunchKernel(ds->fn_gemm_q4_gu_swiglu_q8_imma, (unsigned)((Ni + 31) / 32), 1, 1, 128, 1, 1, 0, ds->stream, agu, NULL) != CUDA_SUCCESS) return -1;
     } else if (ds->layers[il].gate_proj.fmt == INK_F_Q8ROW && ds->layers[il].up_proj.fmt == INK_F_Q8ROW) {
       void* agu[] = { &ds->layers[il].gate_proj.ptr, &ds->layers[il].up_proj.ptr,
-                      &ds->d_h_q8, &ds->d_act, &B, &Ni, &D };
-      if (cuLaunchKernel(ds->fn_gemm_q8_gu_swiglu_imma, (unsigned)((Ni + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, agu, NULL) != CUDA_SUCCESS) return -1;
+                      &ds->d_h_q8, &ds->d_act_q8, &B, &Ni, &D };
+      if (cuLaunchKernel(ds->fn_gemm_q8_gu_swiglu_q8_imma, (unsigned)((Ni + 31) / 32), 1, 1, 128, 1, 1, 0, ds->stream, agu, NULL) != CUDA_SUCCESS) return -1;
     } else {
       int add0 = 0;
       int fg = ds->layers[il].gate_proj.fmt, rg = ds->layers[il].gate_proj.rows;
@@ -1050,69 +1071,72 @@ static inline int ink_ds_emit_backbone(InkDsparkState* ds) {
       int nsw = B * Ni;
       void* asw[] = { &ds->d_g, &ds->d_u, &ds->d_act, &nsw };
       if (cuLaunchKernel(ds->fn_swiglu, (unsigned)((nsw + 255) / 256), 1, 1, 256, 1, 1, 0, ds->stream, asw, NULL) != CUDA_SUCCESS) return -1;
-    }
-    {
       int nblk = B * (Ni / 32);
       void* aqa[] = { &ds->d_act, &ds->d_act_q8, &B, &Ni };
       if (cuLaunchKernel(ds->fn_quant_q8_1, (unsigned)((nblk + 7) / 8), 1, 1, 256, 1, 1, 0, ds->stream, aqa, NULL) != CUDA_SUCCESS) return -1;
     }
 
-    // 2h. Down-proj + Deterministic Split-K=4 Residual Add -> d_cur
+    // 2f. Down-proj + FUSED Split-K=3 Residual Add + (Next-Layer Pre-Attn RMSNorm OR Final Norm+Quant!)
     {
-      int mode1 = 1, sk4 = 4, mn = B * D;
-      if (ds->cfg.use_q4_backbone) {
+      int mode1 = 1, sk_dn = 3, sk_used = 0;
+      if (is_q4) {
         void* adn[] = { &ds->layers[il].q4_down.q4, &ds->layers[il].q4_down.sc, &ds->d_act_q8,
                         &ds->d_cur, &ds->d_splitk_buf, &nul, &B, &D, &Ni, &mode1 };
-        if (cuLaunchKernel(ds->fn_gemm_q4_imma, (unsigned)((D + 15) / 16), 1, (unsigned)sk4, 128, 1, 1, 0, ds->stream, adn, NULL) != CUDA_SUCCESS) return -1;
-        void* aska[] = { &ds->d_splitk_buf, &ds->d_cur, &mn, &sk4 };
-        if (cuLaunchKernel(ds->fn_splitk_add, (unsigned)((mn + 255) / 256), 1, 1, 256, 1, 1, 0, ds->stream, aska, NULL) != CUDA_SUCCESS) return -1;
+        if (cuLaunchKernel(ds->fn_gemm_q4_imma, (unsigned)((D + 15) / 16), 1, (unsigned)sk_dn, 128, 1, 1, 0, ds->stream, adn, NULL) != CUDA_SUCCESS) return -1;
+        sk_used = sk_dn;
       } else if (ds->layers[il].down_proj.fmt == INK_F_Q8ROW) {
         int rd = ds->layers[il].down_proj.rows;
         void* adn[] = { &ds->layers[il].down_proj.ptr, &rd, &ds->d_act_q8, &ds->d_cur, &ds->d_splitk_buf, &B, &D, &Ni, &mode1 };
-        if (cuLaunchKernel(ds->fn_gemm_q8_imma, (unsigned)((D + 15) / 16), 1, (unsigned)sk4, 128, 1, 1, 0, ds->stream, adn, NULL) != CUDA_SUCCESS) return -1;
-        void* aska[] = { &ds->d_splitk_buf, &ds->d_cur, &mn, &sk4 };
-        if (cuLaunchKernel(ds->fn_splitk_add, (unsigned)((mn + 255) / 256), 1, 1, 256, 1, 1, 0, ds->stream, aska, NULL) != CUDA_SUCCESS) return -1;
+        if (cuLaunchKernel(ds->fn_gemm_q8_imma, (unsigned)((D + 15) / 16), 1, (unsigned)sk_dn, 128, 1, 1, 0, ds->stream, adn, NULL) != CUDA_SUCCESS) return -1;
+        sk_used = sk_dn;
       } else {
         int fd = ds->layers[il].down_proj.fmt, rd = ds->layers[il].down_proj.rows;
         void* adn[] = { &ds->layers[il].down_proj.ptr, &fd, &rd, &ds->d_act, &ds->d_act_q8, &ds->d_cur, &B, &D, &Ni, &mode1 };
         if (cuLaunchKernel(ds->fn_gemm_native_tc, (unsigned)((D + 15) / 16), 1, 1, 128, 1, 1, 0, ds->stream, adn, NULL) != CUDA_SUCCESS) return -1;
+        sk_used = 0;
+      }
+
+      if (il < 2) {
+        if (sk_used > 0) {
+          int fast_next = (is_q4 || ds->layers[il + 1].q_proj.fmt == INK_F_Q8ROW);
+          CUdeviceptr h_dst = fast_next ? nul : ds->d_h;
+          void* afn[] = { &ds->d_splitk_buf, &ds->d_cur, &ds->layers[il + 1].in_ln, &h_dst, &ds->d_h_q8, &B, &sk_used };
+          if (cuLaunchKernel(ds->fn_splitk_res_rmsnorm_q8, (unsigned)B, 1, 1, 768, 1, 1, 0, ds->stream, afn, NULL) != CUDA_SUCCESS) return -1;
+        } else {
+          void* an1[] = { &ds->d_cur, &ds->layers[il + 1].in_ln, &ds->d_h, &ds->d_h_q8, &B, &D };
+          if (cuLaunchKernel(ds->fn_rms_norm_q8, (unsigned)B, 1, 1, 256, 1, 1, 0, ds->stream, an1, NULL) != CUDA_SUCCESS) return -1;
+        }
+      } else {
+        // SUPER-FUSED: Split-K Add + Final RMSNorm + h7 Q2_G128 IMMA Quant + Markov Pre-Proj Quant (Block(768)!)
+        int f_cap = ds->cfg.max_ctx;
+        void* afq[] = { &ds->d_splitk_buf, &ds->d_cur, &ds->d_norm,
+                        &ds->d_f_rnn, &ds->d_apos, &f_cap,
+                        &ds->d_h7_q8, &ds->d_h7_sc, &ds->d_pre_i8, &ds->d_pre_sc, &sk_used };
+        if (cuLaunchKernel(ds->fn_splitk_final_norm_quant, 8, 1, 1, 768, 1, 1, 0, ds->stream, afq, NULL) != CUDA_SUCCESS) return -1;
       }
     }
   }
 
-  // 3. Final RMSNorm -> Fused 4-Bit INT4 Screening + Stage-1 Top-K -> 4-Pass Radix Top-K_cand!
+  // 3. Fused 2-Bit Lloyd-Max IMMA Screening (~0.145 ms!) -> Parallel-Scan Radix Top-K -> Markov Pre-Proj ONCE!
   {
-    void* anf[] = { &ds->d_cur, &ds->d_norm, &ds->d_cur, &nul, &B, &D };
-    if (cuLaunchKernel(ds->fn_rms_norm_q8, (unsigned)B, 1, 1, 256, 1, 1, 0, ds->stream, anf, NULL) != CUDA_SUCCESS) return -1;
-  }
-  {
-    CUdeviceptr h7 = ds->d_cur + (CUdeviceptr)((size_t)INK_DS_HIDDEN * 4);
-    void* aq7[] = { &h7, &ds->d_h7_q8, &ds->d_h7_sc };
-    if (cuLaunchKernel(ds->fn_quant_h7_g256, 8, 1, 1, 256, 1, 1, 0, ds->stream, aq7, NULL) != CUDA_SUCCESS) return -1;
     int V = ds->vocab_unpadded;
     void* as1[] = { &ds->d_scr_q4, &ds->d_scr_sc, &ds->d_h7_q8, &ds->d_h7_sc, &V, &ds->d_s1_ids, &ds->d_s1_vals };
-    if (cuLaunchKernel(ds->fn_screen_q4_topk_s1, INK_DS_S1_CTAS, 1, 1, 128, 1, 1, 0, ds->stream, as1, NULL) != CUDA_SUCCESS) return -1;
+    if (cuLaunchKernel(ds->fn_screen_q2_topk_s1, INK_DS_S1_CTAS, 1, 1, 128, 1, 1, 0, ds->stream, as1, NULL) != CUDA_SUCCESS) return -1;
     int nin = INK_DS_S1_CANDS, kc = ds->cfg.k_cand;
     void* as2[] = { &ds->d_s1_ids, &ds->d_s1_vals, &nin, &kc, &ds->d_cand_ids, &ds->d_cand_base };
     if (cuLaunchKernel(ds->fn_top_cand_s2, 7, 1, 1, 256, 1, 1, 0, ds->stream, as2, NULL) != CUDA_SUCCESS) return -1;
-
-    // 4. Pre-project W_rnn_proj[:, 512:5120] ONCE for f_rnn[apos-1] + all 7 hs[0..6] -> d_base_proj[7][768]!
-    int f_cap = ds->cfg.max_ctx;
-    void* apq[] = { &h7, &ds->d_f_rnn, &ds->d_apos, &f_cap, &ds->d_pre_i8, &ds->d_pre_sc };
-    if (cuLaunchKernel(ds->fn_markov_preproj_quant, 8, 1, 1, 256, 1, 1, 0, ds->stream, apq, NULL) != CUDA_SUCCESS) return -1;
     void* app[] = { &ds->t_markov_rnn_proj_exec.ptr, &ds->d_markov_rnn_proj_b, &ds->d_pre_i8, &ds->d_pre_sc, &ds->d_base_proj };
     if (cuLaunchKernel(ds->fn_markov_preproj, 192, 1, 1, 128, 1, 1, 0, ds->stream, app, NULL) != CUDA_SUCCESS) return -1;
   }
   return 0;
 }
 
-// Internal: emit 7-step Block-8 linear Markov RNN head into stream (only 4 launches/step, ~10-12 us/step!)
+// Internal: emit 7-step Block-8 linear Markov RNN head into stream
 static inline int ink_ds_emit_block8(InkDsparkState* ds) {
   if (ink_ds_emit_backbone(ds) != 0) return -1;
-  if (cuMemsetD8Async(ds->d_rnn_state, 0, INK_DS_MARKOV_RANK * 4, ds->stream) != CUDA_SUCCESS) return -1;
   {
-    void* aa[] = { &ds->d_anchor_id, &ds->d_draft_ids };
-    if (cuLaunchKernel(ds->fn_set_draft_anchor, 1, 1, 1, 32, 1, 1, 0, ds->stream, aa, NULL) != CUDA_SUCCESS) return -1;
+    void* abi[] = { &ds->d_anchor_id, &ds->d_rnn_state, &ds->d_draft_ids };
+    if (cuLaunchKernel(ds->fn_block8_init, 1, 1, 1, 256, 1, 1, 0, ds->stream, abi, NULL) != CUDA_SUCCESS) return -1;
   }
   int mw1_fmt = ds->t_markov_w1.fmt, mw1_rows = ds->t_markov_w1.rows;
   int ho_fmt  = ds->t_markov_hidden_out_w.fmt;
@@ -1136,7 +1160,7 @@ static inline int ink_ds_emit_block8(InkDsparkState* ds) {
 
     void* ah[] = { &ds->t_markov_hidden_out_w.ptr, &ho_fmt, &ds->d_markov_hidden_out_b,
                    &ds->d_rnn_lat, &hs, &ds->d_corr_f32, &ds->d_corr_q8, &nw };
-    if (cuLaunchKernel(ds->fn_markov_hidden_out_q8, 72, 1, 1, 128, 1, 1, 0, ds->stream, ah, NULL) != CUDA_SUCCESS) return -1;
+    if (cuLaunchKernel(ds->fn_markov_hidden_out_q8, 72, 1, 1, 256, 1, 1, 0, ds->stream, ah, NULL) != CUDA_SUCCESS) return -1;
 
     void* asc[] = { &ds->t_unembed.ptr, &u_fmt, &u_rows, &ds->d_corr_f32, &ds->d_corr_q8,
                     &cids, &kc, &nw, &ds->d_cand_scores };
@@ -1176,7 +1200,7 @@ static inline int ink_ds_emit_tree16(InkDsparkState* ds, int beam_w, int max_nod
 
     void* ah[] = { &ds->t_markov_hidden_out_w.ptr, &ho_fmt, &ds->d_markov_hidden_out_b,
                    &ds->d_rnn_lat, &hs, &ds->d_corr_f32, &ds->d_corr_q8, &nw };
-    if (cuLaunchKernel(ds->fn_markov_hidden_out_q8, 72, 1, 1, 128, 1, 1, 0, ds->stream, ah, NULL) != CUDA_SUCCESS) return -1;
+    if (cuLaunchKernel(ds->fn_markov_hidden_out_q8, 72, 1, 1, 256, 1, 1, 0, ds->stream, ah, NULL) != CUDA_SUCCESS) return -1;
 
     void* asc[] = { &ds->t_unembed.ptr, &u_fmt, &u_rows, &ds->d_corr_f32, &ds->d_corr_q8,
                     &cids, &kc, &nw, &ds->d_cand_scores };
@@ -1185,12 +1209,12 @@ static inline int ink_ds_emit_tree16(InkDsparkState* ds, int beam_w, int max_nod
     void* abe[] = { &ds->d_cand_scores, &cids, &ds->d_rnn_state_next, &kc, &nw, &beam_w, &depth,
                     &ds->d_rnn_state, &ds->d_beam_prev_tok, &ds->d_beam_logp, &ds->d_beam_node,
                     &ds->d_pool_tok, &ds->d_pool_parent, &ds->d_pool_depth, &ds->d_pool_logp, &ds->d_pool_cnt };
-    if (cuLaunchKernel(ds->fn_beam_expand, 1, 1, 1, 256, 1, 1, 0, ds->stream, abe, NULL) != CUDA_SUCCESS) return -1;
+    if (cuLaunchKernel(ds->fn_beam_expand, 1, 1, 1, 128, 1, 1, 0, ds->stream, abe, NULL) != CUDA_SUCCESS) return -1;
   }
 
   void* aft[] = { &ds->d_pool_tok, &ds->d_pool_parent, &ds->d_pool_depth, &ds->d_pool_logp, &ds->d_pool_cnt,
                   &max_nodes, &adaptive_moe_ratio, &ds->d_tree };
-  return cuLaunchKernel(ds->fn_beam_finalize_tree, 1, 1, 1, 32, 1, 1, 0, ds->stream, aft, NULL) == CUDA_SUCCESS ? 0 : -1;
+  return cuLaunchKernel(ds->fn_beam_finalize_tree, 1, 1, 1, 64, 1, 1, 0, ds->stream, aft, NULL) == CUDA_SUCCESS ? 0 : -1;
 }
 
 // Draft 7 linear tokens (Block-8) inside ONE zero-update CUDA Graph!
