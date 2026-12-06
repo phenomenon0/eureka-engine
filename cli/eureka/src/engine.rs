@@ -647,7 +647,16 @@ pub fn inkling_dspark_env(
             ],
         );
     }
-    // Auto mode: preserve explicit caller env if set
+    if cfg.default_tier == "exact" || !cfg.speculative {
+        return (
+            Some("--no-dspark"),
+            vec![
+                ("LLB_INKLING_DSPARK", "0".into()),
+                ("LLB_INKLING_DSPARK_TREE", "0".into()),
+            ],
+        );
+    }
+    // Auto fast mode: preserve explicit caller env if set
     let caller_ds_set = caller_dspark.map(|s| !s.is_empty()).unwrap_or(false);
     let caller_dt_set = caller_tree.map(|s| !s.is_empty()).unwrap_or(false);
     if caller_ds_set {
@@ -657,23 +666,13 @@ pub fn inkling_dspark_env(
         }
         return (None, envs);
     }
-    if cfg.default_tier == "exact" || !cfg.speculative {
-        (
-            Some("--no-dspark"),
-            vec![
-                ("LLB_INKLING_DSPARK", "0".into()),
-                ("LLB_INKLING_DSPARK_TREE", "0".into()),
-            ],
-        )
-    } else {
-        (
-            Some("--dspark"),
-            vec![
-                ("LLB_INKLING_DSPARK", "1".into()),
-                ("LLB_INKLING_DSPARK_TREE", "0".into()),
-            ],
-        )
-    }
+    (
+        Some("--dspark"),
+        vec![
+            ("LLB_INKLING_DSPARK", "1".into()),
+            ("LLB_INKLING_DSPARK_TREE", "0".into()),
+        ],
+    )
 }
 
 /// Builds `llb-serve` arguments and env pairs for Inkling 2 Mini (.strata or GGUF),
@@ -952,9 +951,10 @@ mod tests {
             ]
         );
 
-        // Exact tier -> DSpark OFF
+        // Exact tier -> DSpark ALWAYS forced OFF, even if ambient LLB_INKLING_DSPARK=1 is set!
         cfg.default_tier = "exact".into();
-        let (args_exact, env_exact) = build_inkling_launch(&cfg, model, 8192, unified, None, None);
+        let (args_exact, env_exact) =
+            build_inkling_launch(&cfg, model, 8192, unified, Some("1"), Some("1"));
         assert!(args_exact.contains(&"--no-dspark".to_string()));
         assert_eq!(
             env_exact,

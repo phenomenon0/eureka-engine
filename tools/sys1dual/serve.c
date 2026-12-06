@@ -1202,7 +1202,7 @@ static const char *sampling_keys[] = {
     "repeat_penalty", "repetition_penalty", "logit_bias", "logprobs", "top_logprobs", "n_probs", "typical_p", NULL};
 
 typedef struct {
-    int chat, stream, n, usage_chunk, ret_tokens, special, exact_req, n_stops, prefix_boundary_tokens;
+    int chat, stream, n, usage_chunk, ret_tokens, special, exact_req, n_stops, prefix_boundary_tokens, ink_init_thinking;
     char *prompt, *ids, *stops[16];
     StReq st;
     int status;
@@ -1284,6 +1284,18 @@ static const char *render_chat(const jv *body, sb *o, Req *rq) {
         }
         if (!effort_emitted)
             sb_fmt(o, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>", ink_eff);
+        const jv *agp = json_get(body, "add_generation_prompt");
+        if (!agp || agp->type != J_BOOL || agp->b) {
+            if (!strcmp(ink_eff, "0")) {
+                sb_add(o, "<|message_model|><|content_text|>");
+                rq->ink_init_thinking = 0;
+            } else {
+                sb_add(o, "<|message_model|><|content_thinking|>");
+                rq->ink_init_thinking = 1;
+            }
+        } else {
+            rq->ink_init_thinking = 0;
+        }
         return NULL;
     }
     if (qwen4_mode) {
@@ -1504,7 +1516,7 @@ typedef struct {
     const Req *r;
     char id[48];
     time_t created;
-    int nchunks, stopped, ncalls, n_eog, sig_sent;
+    int nchunks, stopped, ncalls, n_eog, sig_sent, ink_state;
     double t_eog;
     sb text, hold, content, reasoning, calls;
     LlbTcParser *tp;
@@ -1530,6 +1542,19 @@ static void stream_piece(Gen *g, const char *piece) {
         sb_add(&o, "{\"index\":0,\"text\":"), json_quote(&o, piece);
         sb_add(&o, ",\"logprobs\":null,\"finish_reason\":null}]}");
     }
+    sse(g->c, o.p);
+    g->nchunks++;
+    free(o.p);
+}
+
+static void stream_reasoning_piece(Gen *g, const char *piece) {
+    if (!piece || !*piece || !g->r->chat) return;
+    sb o = {0};
+    chunk_head(g, &o);
+    sb_add(&o, "{\"index\":0,\"delta\":{");
+    if (!g->nchunks) sb_add(&o, "\"role\":\"assistant\",");
+    sb_add(&o, "\"reasoning_content\":"), json_quote(&o, piece);
+    sb_add(&o, "},\"logprobs\":null,\"finish_reason\":null}]}");
     sse(g->c, o.p);
     g->nchunks++;
     free(o.p);
@@ -1745,7 +1770,7 @@ static void gen_free(Gen *g) {
 }
 
 static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *r) {
-    Gen g = {.c = c, .r = r, .created = time(NULL)};
+    Gen g = {.c = c, .r = r, .created = time(NULL), .ink_state = (inkling_mode && r->chat) ? r->ink_init_thinking : 0};
     snprintf(g.id, sizeof g.id, "%s-%lx%04lx", r->chat ? "chatcmpl" : "cmpl", (long)g.created, c->id & 0xffff);
     char *line = engine_line(body, r, bank);
     double t0 = now(), t1 = 0;
@@ -1788,6 +1813,17 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
 #if defined(__linux__)
                     if (s->has_sigusr1 && s->pid > 0 && !g.sig_sent) kill(s->pid, SIGUSR1), g.sig_sent = 1;
 #endif
+                } else if (inkling_mode && r->chat &&
+                           (id == 200000 || id == 200001 || id == 200002 || id == 200003 ||
+                            id == 200004 || id == 200008 || id == 200010 || id == 200028)) {
+                    // Inkling 2 Mini structural control tokens: switch channel cleanly without leaking raw tags.
+                    if (id == 200008) g.ink_state = 1;
+                    else if (id == 200004 || id == 200010) g.ink_state = 0;
+                } else if (inkling_mode && r->chat && g.ink_state == 1) {
+                    if (*piece) {
+                        sb_add(&g.reasoning, piece);
+                        if (r->stream && !c->cancelled) stream_reasoning_piece(&g, piece);
+                    }
                 } else {
                     feed_with_stops(s, &g, piece);
                 }
@@ -1829,7 +1865,10 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
     c->prompt_n = pn;
     const char *full = txt && txt->type == J_STR ? txt->str : "";
     const char *fr = (fj && fj->type == J_STR) ? fj->str : "length";
-    if (!g.stopped && !r->n_stops) {
+    if (inkling_mode && r->chat) {
+        full = g.text.p ? g.text.p : "";
+        if (g.stopped) gn = g.n_eog, t2 = g.t_eog, fr = "stop";
+    } else if (!g.stopped && !r->n_stops) {
         size_t have = g.text.p ? g.text.n : 0;
         if (r->stream && strlen(full) > have && !strncmp(full, g.text.p ? g.text.p : "", have))
             stream_piece(&g, full + have);
@@ -1859,8 +1898,11 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
             r->chat ? "chat.completion" : "text_completion", (long)g.created);
         json_quote(&o, alias);
         sb_add(&o, ",\"system_fingerprint\":\"llb-sys1\",\"choices\":[{\"index\":0,");
-        if (r->chat) sb_add(&o, "\"message\":{\"role\":\"assistant\",\"content\":"), json_quote(&o, full), sb_add(&o, "},");
-        else sb_add(&o, "\"text\":"), json_quote(&o, full), sb_addc(&o, ',');
+        if (r->chat) {
+            sb_add(&o, "\"message\":{\"role\":\"assistant\",\"content\":"), json_quote(&o, full);
+            if (g.reasoning.n) sb_add(&o, ",\"reasoning_content\":"), json_quote(&o, g.reasoning.p);
+            sb_add(&o, "},");
+        } else sb_add(&o, "\"text\":"), json_quote(&o, full), sb_addc(&o, ',');
         sb_fmt(&o, "\"logprobs\":null,\"finish_reason\":\"%s\"}],", fr);
         usage_timings(&o, pn, gn, t0, t1, t2);
         const jv *ro = json_get(fin, "readout");
@@ -3225,8 +3267,8 @@ int main(int argc, char **argv) {
             setenv("LLB_INKLING_DSPARK_TREE", "1", 1);
         } else if (exact_forced) {
             setenv("LLB_EXACT", "1", 1);
-            setenv("LLB_INKLING_DSPARK", "0", 0);
-            setenv("LLB_INKLING_DSPARK_TREE", "0", 0);
+            setenv("LLB_INKLING_DSPARK", "0", 1);
+            setenv("LLB_INKLING_DSPARK_TREE", "0", 1);
         } else {
             // Default lossless on-GPU DSpark ON in fast mode (overrideable via --no-dspark or LLB_INKLING_DSPARK=0).
             setenv("LLB_INKLING_DSPARK", "1", 0);
