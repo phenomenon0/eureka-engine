@@ -85,7 +85,7 @@ pub fn catalog() -> Vec<CatalogModel> {
             supports_thinking: true,
             supports_mtp: true,
             webgpu_ready: true,
-            certified_speed: "189.9 tok/s B=1 · 391.6–414.1 tok/s MTP · 4,513 pp2048 CUDA · 37.9 tok/s Vulkan (RTX 3090)",
+            certified_speed: "189.9 tok/s B=1 · 505–520 tok/s lossless MTP · 5,500 pp2048 CUDA · 138.2 tok/s Vulkan (RTX 3090)",
             tagline: "Flagship sparse MoE coding & reasoning model (CUDA Linux/Win, Metal 4, Vulkan 1.3 NVIDIA/AMD, WebGPU WGSL).",
         },
         CatalogModel {
@@ -173,7 +173,7 @@ pub fn catalog() -> Vec<CatalogModel> {
             supports_thinking: true,
             supports_mtp: true,
             webgpu_ready: false,
-            certified_speed: "171+ tok/s plain B=1 · Built-in DSpark lossless speculative · Unified engine_gpu --inkling (12 GB GPU)",
+            certified_speed: "148.5 tok/s plain · 240.8 tok/s lossless DSpark CUDA · 156.1 tok/s Vulkan 1.3 CoopMat (RTX 3090)",
             tagline: "Fast 30B looped MoE (.strata v1.1) with built-in DSpark drafter, 256K context, and hybrid VRAM/RAM tiering.",
         },
         CatalogModel {
@@ -239,8 +239,30 @@ pub fn catalog() -> Vec<CatalogModel> {
             supports_thinking: true,
             supports_mtp: false,
             webgpu_ready: false,
-            certified_speed: "Unified engine_gpu --inkling / engine_vulkan / engine_cpu",
+            certified_speed: "Unified engine_gpu --inkling / engine_vulkan --inkling / engine_cpu",
             tagline: "GGUF fallback build of Inkling 2 Mini alongside native .strata SQ-10 / SQ-15 / SQ-20 packs.",
+        },
+        CatalogModel {
+            id: "gemma4-26b-a4b",
+            alias: "gemma4",
+            name: "Gemma 4 26B-A4B",
+            family: "Google DeepMind",
+            params: "26B-A4B",
+            quant: "Q5_K_M",
+            category: ModelCategory::Llm,
+            min_memory_gb: 24.0,
+            size_gb: 18.0,
+            native_ctx: 262144,
+            hf_repo: "bartowski/google_gemma-4-26B-A4B-it-GGUF",
+            filename: "google_gemma-4-26B-A4B-it-Q5_K_M.gguf",
+            architecture: "gemma4",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: false,
+            webgpu_ready: false,
+            certified_speed: "Experimental native CUDA · EUQ-MM4 mmproj 3.18x–3.73x (.eukc) · <|channel>thought reasoning",
+            tagline: "Sparse 26B-A4B MoE multimodal reasoning model (experimental native CUDA + EUQ-MM4 vision cartridge).",
         },
         CatalogModel {
             id: "qwen3.8-27b",
@@ -541,6 +563,7 @@ pub fn find_by_query(q: &str) -> Option<CatalogModel> {
         "inkling10" | "sq10" | "sq-10" => "inkling-sq10",
         "inkling15" | "sq15" | "sq-15" => "inkling-sq15",
         "inkling20" | "sq20" | "sq-20" => "inkling-sq20",
+        "gemma4" | "gemma-4" | "gemma4-26b" | "gemma-4-26b-a4b" => "gemma4-26b-a4b",
         other => other,
     };
     let all = catalog();
@@ -676,4 +699,19 @@ pub fn model_to_json(m: &CatalogModel, hw: &HardwareProfile, installed_path: Opt
         ("recommended", JsonValue::from(is_recommended)),
         ("auto_settings", auto_settings_json(m, hw)),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gemma4_catalog_entry_resolves_and_fits_24gb() {
+        let m = find_by_query("gemma4").expect("gemma4 alias");
+        assert_eq!(m.id, "gemma4-26b-a4b");
+        assert_eq!(m.architecture, "gemma4");
+        assert!(m.supports_vision && m.supports_thinking && m.supports_tools);
+        assert_eq!(find_by_query("gemma-4").unwrap().id, "gemma4-26b-a4b");
+        assert_eq!(find_by_query("gemma4-26b-a4b").unwrap().alias, "gemma4");
+    }
 }

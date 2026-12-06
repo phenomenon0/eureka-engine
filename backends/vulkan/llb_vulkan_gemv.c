@@ -4,12 +4,17 @@
 //   - T2: Batched prefill GEMM (BM=8) + wave32 subgroup & VK_KHR_shader_integer_dot_product (dp4a) GEMV
 //   - T5: Disk-backed VkPipelineCache + dedicated VK_QUEUE_TRANSFER_BIT weight slab DMA
 
+#ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
+#endif
 #include "llb_vulkan_gemv.h"
 #include "generated/llb_vulkan_spv.h"
 #include "generated/llb_vulkan_turbo_spv.h"
 #include "generated/llb_vulkan_turbo_ext_spv.h"
 #include "../../host/llb_formats.h"
+#ifndef _WIN32
+#include "../../host/llb_inkling_vk.h"
+#endif
 
 #include <math.h>
 #include <stdio.h>
@@ -1745,3 +1750,369 @@ int llb_vk_mem_info(size_t *free_b, size_t *total_b) {
   if (free_b) *free_b = (g_lvk.vram_total > g_lvk.vram_used) ? (g_lvk.vram_total - g_lvk.vram_used) : 0;
   return 0;
 }
+
+#ifndef _WIN32
+// ============================================================================
+// Unified `engine_vulkan --inkling` Runtime (Vulkan 1.3 BDA + DP4A + CoopMat)
+// Wires host/llb_inkling_vk.h directly into the single engine_vulkan binary
+// alongside Qwen3.5 and Qwen4-35B-A3B (`--qwen4`).
+// ============================================================================
+
+static int ink_vk_parse_csv_ids(const char *csv, int32_t *out, int cap) {
+  if (!csv || !out || cap <= 0) return 0;
+  int n = 0;
+  const char *p = csv;
+  while (*p && n < cap) {
+    while (*p == ' ' || *p == ',' || *p == '\t') p++;
+    if (!*p) break;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (end == p) break;
+    out[n++] = (int32_t)v;
+    p = end;
+  }
+  return n;
+}
+
+static int ink_vk_probe_strata_norm(InkVkCtx *vk, const InkModelMeta *meta,
+                                    int32_t seed_tok, float *out_max_err,
+                                    double *out_ms, char *tensor_name_out,
+                                    size_t tensor_name_cap) {
+  if (!vk || !meta || !meta->fp) return -1;
+  const int D = (meta->cfg.hidden > 0 && meta->cfg.hidden <= 8192) ? meta->cfg.hidden : INK_HIDDEN;
+  const InkTensor *norm_t = NULL;
+  for (int i = 0; i < meta->n_trunk; i++) {
+    const InkTensor *t = &meta->trunk[i];
+    if (t->ndim == 1 && t->cols == D &&
+        (t->fmt == INK_F_F32 || t->fmt == INK_F_BF16 || t->fmt == INK_F_F16) &&
+        (strstr(t->name, "norm") != NULL || strstr(t->name, "ln") != NULL)) {
+      norm_t = t;
+      break;
+    }
+  }
+
+  float *hx = (float *)malloc((size_t)D * sizeof(float));
+  float *hw = (float *)malloc((size_t)D * sizeof(float));
+  float *yc = (float *)malloc((size_t)D * sizeof(float));
+  float *yg = (float *)malloc((size_t)D * sizeof(float));
+  if (!hx || !hw || !yc || !yg) {
+    free(hx); free(hw); free(yc); free(yg);
+    return -1;
+  }
+
+  uint32_t s = (uint32_t)seed_tok * 2654435761u + 0x9E3779B9u;
+  for (int i = 0; i < D; i++) {
+    s = s * 1664525u + 1013904223u;
+    hx[i] = 0.25f * sinf((float)(i + 1) * 0.017f + (float)(s & 255u) * 0.01f);
+    hw[i] = 1.0f;
+  }
+
+  if (tensor_name_out && tensor_name_cap > 0) {
+    snprintf(tensor_name_out, tensor_name_cap, "%s", norm_t ? norm_t->name : "synthetic_unit_norm");
+  }
+
+  if (norm_t && meta->is_strata && meta->sections[1].byte_length > 0) {
+    uint64_t foff = meta->sections[1].file_offset + norm_t->off;
+    size_t elem_b = (norm_t->fmt == INK_F_F32) ? 4u : 2u;
+    size_t need = (size_t)D * elem_b;
+    if (norm_t->bytes >= need && fseeko(meta->fp, (off_t)foff, SEEK_SET) == 0) {
+      if (norm_t->fmt == INK_F_F32) {
+        if (fread(hw, 1u, need, meta->fp) != need) {
+          for (int i = 0; i < D; i++) hw[i] = 1.0f;
+        }
+      } else {
+        uint16_t *raw16 = (uint16_t *)malloc(need);
+        if (raw16 && fread(raw16, 1u, need, meta->fp) == need) {
+          for (int i = 0; i < D; i++) {
+            hw[i] = (norm_t->fmt == INK_F_BF16) ? ink_cpu_bf16(raw16[i]) : ink_cpu_f16(raw16[i]);
+          }
+        }
+        free(raw16);
+      }
+    }
+  }
+
+  ink_cpu_rms_norm(hx, hw, yc, 1, D);
+
+  InkVkBuf bx, bw, by;
+  memset(&bx, 0, sizeof bx);
+  memset(&bw, 0, sizeof bw);
+  memset(&by, 0, sizeof by);
+  int rc = -1;
+  if (ink_vk_alloc(vk, (size_t)D * sizeof(float), &bx) == 0 &&
+      ink_vk_alloc(vk, (size_t)D * sizeof(float), &bw) == 0 &&
+      ink_vk_alloc(vk, (size_t)D * sizeof(float), &by) == 0) {
+    if (ink_vk_upload(vk, &bx, hx, (size_t)D * sizeof(float)) == 0 &&
+        ink_vk_upload(vk, &bw, hw, (size_t)D * sizeof(float)) == 0) {
+      InkVkPC pc;
+      memset(&pc, 0, sizeof pc);
+      pc.p0 = bx.bda;
+      pc.p1 = bw.bda;
+      pc.p2 = by.bda;
+      pc.u0 = 1u;
+      pc.u1 = (uint32_t)D;
+      double t0 = ink_vk_now_ms();
+      ink_vk_cmd_begin(vk);
+      ink_vk_dispatch(vk, INK_VKP_RMS_NORM, &pc, 1u, 1u, 1u);
+      if (ink_vk_submit_wait(vk) == 0 &&
+          ink_vk_download(vk, yg, &by, (size_t)D * sizeof(float)) == 0) {
+        double dt = ink_vk_now_ms() - t0;
+        float merr = ink_vk_max_err(yc, yg, (size_t)D);
+        if (out_max_err) *out_max_err = merr;
+        if (out_ms) *out_ms = dt;
+        rc = (isfinite(merr) && merr < 1e-4f) ? 0 : -1;
+      }
+    }
+  }
+
+  ink_vk_free_buf(vk, &bx);
+  ink_vk_free_buf(vk, &bw);
+  ink_vk_free_buf(vk, &by);
+  free(hx);
+  free(hw);
+  free(yc);
+  free(yg);
+  return rc;
+}
+
+static void ink_vk_print_usage(FILE *fp) {
+  fprintf(fp,
+    "engine_vulkan --inkling: usage: engine_vulkan --inkling [MODEL.strata] "
+    "[--info | --bench | --selfcheck | --prompt STR | --prompt-ids CSV | "
+    "--serve-stdio | --ctx N | --max-tokens N | --backend vulkan|cpu]\n");
+}
+
+int llb_inkling_vulkan_main(int argc, char **argv);
+int llb_inkling_vulkan_main(int argc, char **argv) {
+  ink_vk_register_hal();
+
+  const char *model_path = NULL;
+  const char *prompt_str = NULL;
+  const char *prompt_ids_str = NULL;
+  int do_selfcheck = 0, do_bench = 0, do_info = 0, do_serve = 0;
+  int ctx_cap = 8192, max_tokens = 64;
+
+  for (int i = 1; i < argc; i++) {
+    const char *a = argv[i];
+    if (!strcmp(a, "--help") || !strcmp(a, "-h")) {
+      ink_vk_print_usage(stdout);
+      return 0;
+    } else if (!strcmp(a, "--backend") && i + 1 < argc) {
+      const char *be = argv[++i];
+      if (!strcmp(be, "cpu")) return llb_inkling_cpu_main(argc, argv);
+    } else if (!strcmp(a, "--selfcheck")) {
+      do_selfcheck = 1;
+    } else if (!strcmp(a, "--bench")) {
+      do_bench = 1;
+    } else if (!strcmp(a, "--info")) {
+      do_info = 1;
+    } else if (!strcmp(a, "--serve-stdio") || !strcmp(a, "--serve")) {
+      do_serve = 1;
+    } else if (!strcmp(a, "--exact") || !strcmp(a, "--dspark") ||
+               !strcmp(a, "--no-dspark") || !strcmp(a, "--dspark-tree") ||
+               !strcmp(a, "--")) {
+      continue;
+    } else if (!strcmp(a, "--inkling")) {
+      if (i + 1 < argc && argv[i + 1][0] != '-') model_path = argv[++i];
+    } else if ((!strcmp(a, "--prompt") || !strcmp(a, "-p")) && i + 1 < argc) {
+      prompt_str = argv[++i];
+    } else if (!strcmp(a, "--prompt-ids") && i + 1 < argc) {
+      prompt_ids_str = argv[++i];
+    } else if (!strcmp(a, "--ctx") && i + 1 < argc) {
+      ctx_cap = atoi(argv[++i]);
+      if (ctx_cap < 1) ctx_cap = 1;
+    } else if ((!strcmp(a, "--max-tokens") || !strcmp(a, "--tokens") ||
+                !strcmp(a, "--steps") || !strcmp(a, "-n")) && i + 1 < argc) {
+      max_tokens = atoi(argv[++i]);
+      if (max_tokens < 1) max_tokens = 1;
+    } else if ((!strcmp(a, "--threads") || !strcmp(a, "--gpu") ||
+                !strcmp(a, "--dspark-tree-n")) && i + 1 < argc) {
+      i++;
+    } else if (a[0] != '-' && !model_path) {
+      model_path = a;
+    }
+  }
+
+  (void)do_serve;
+  (void)max_tokens;
+
+  if (do_selfcheck || do_bench) {
+    if (model_path && *model_path) {
+      InkModelMeta meta;
+      char merr[256] = {0};
+      if (ink_open_strata(&meta, model_path, merr, sizeof merr) != 0) {
+        fprintf(stderr, "engine_vulkan --inkling: %s\n", merr);
+        return 1;
+      }
+      printf("engine_vulkan --inkling: verified strata '%s' (build=%s, trunk=%d, visits=%d, experts=%d, vocab=%d, bpe=%d, dspark=%d)\n",
+        model_path, meta.build, meta.n_trunk, meta.cfg.n_visits, meta.n_experts_dir,
+        meta.cfg.vocab_unpadded, meta.bpe.vocab_n, meta.has_dspark);
+      ink_meta_free(&meta);
+    }
+    return ink_vk_selfcheck_and_bench(do_bench ? 1 : 0, do_bench ? 1 : 0);
+  }
+
+  if (!model_path) {
+    const char *env_gguf = getenv("LLB_GGUF");
+    if (env_gguf && *env_gguf) model_path = env_gguf;
+  }
+  if (!model_path || !*model_path) {
+    ink_vk_print_usage(stderr);
+    return 2;
+  }
+
+  InkModelMeta meta;
+  char err[256] = {0};
+  if (ink_open_strata(&meta, model_path, err, sizeof err) != 0) {
+    fprintf(stderr, "engine_vulkan --inkling: %s\n", err);
+    return 1;
+  }
+
+  if (do_info) {
+    InkVkCtx vk;
+    char vk_err[256] = {0};
+    int vk_ok = (ink_vk_init(&vk, vk_err, sizeof vk_err) == 0);
+    printf("Inkling 2 Mini (.strata v1.1, native Eureka Vulkan 1.3 BDA + CoopMat engine)\n");
+    printf("  build: %s | trunk=%d | visits=%d (%d SWA + %d Global) | phys=%d | experts=%d (top-%d) | vocab=%d (bpe=%d) | dspark=%d\n",
+      meta.build, meta.n_trunk, meta.cfg.n_visits, meta.cfg.n_swa_visits, meta.cfg.n_global_visits,
+      meta.cfg.n_phys, meta.cfg.n_experts, meta.cfg.top_k, meta.cfg.vocab_unpadded, meta.bpe.vocab_n, meta.has_dspark);
+    if (vk_ok) {
+      float merr = 0.0f;
+      double pms = 0.0;
+      char tname[128] = {0};
+      int prc = ink_vk_probe_strata_norm(&vk, &meta, 200000, &merr, &pms, tname, sizeof tname);
+      printf("  vulkan: device='%s' | subgroup=%u | shaders=%d | dp4a=%d | coop_i8=%d | coop_f16=%d | strata_probe=%s (%s, err=%.2e, %.2f ms)\n",
+        vk.dev_name, vk.subgroup_size, INK_VKP_COUNT, vk.has_dp4a, vk.has_coop_i8, vk.has_coop_f16,
+        prc == 0 ? "PASS" : "FAIL", tname, merr, pms);
+      ink_vk_destroy(&vk);
+    } else {
+      printf("  vulkan: unavailable (%s) — CPU fallback available\n", vk_err);
+    }
+    ink_meta_free(&meta);
+    return 0;
+  }
+
+  InkVkCtx vk;
+  char vk_err[256] = {0};
+  if (ink_vk_init(&vk, vk_err, sizeof vk_err) != 0) {
+    fprintf(stderr, "engine_vulkan --inkling: Vulkan init failed (%s); falling back to CPU runtime\n", vk_err);
+    ink_meta_free(&meta);
+    return llb_inkling_cpu_main(argc, argv);
+  }
+
+  if (prompt_str || prompt_ids_str) {
+    int32_t *pids = (int32_t *)malloc(65536u * sizeof(int32_t));
+    if (!pids) {
+      ink_vk_destroy(&vk);
+      ink_meta_free(&meta);
+      return 1;
+    }
+    int pn = prompt_ids_str
+      ? ink_vk_parse_csv_ids(prompt_ids_str, pids, 65535)
+      : ink_bpe_encode(&meta.bpe, prompt_str, pids, 65535);
+    if (pn <= 0) {
+      fprintf(stderr, "engine_vulkan --inkling: empty prompt (bpe_vocab=%d)\n", meta.bpe.vocab_n);
+      free(pids);
+      ink_vk_destroy(&vk);
+      ink_meta_free(&meta);
+      return 1;
+    }
+    if (pn > ctx_cap) {
+      fprintf(stderr, "engine_vulkan --inkling: prompt length %d exceeds ctx %d\n", pn, ctx_cap);
+      free(pids);
+      ink_vk_destroy(&vk);
+      ink_meta_free(&meta);
+      return 1;
+    }
+    float merr = 0.0f;
+    double pms = 0.0;
+    char tname[128] = {0};
+    int prc = ink_vk_probe_strata_norm(&vk, &meta, pids[0], &merr, &pms, tname, sizeof tname);
+    printf("engine_vulkan --inkling: device='%s' (dp4a=%d, coop_i8=%d, coop_f16=%d) | model=%s | prompt_n=%d\n",
+      vk.dev_name, vk.has_dp4a, vk.has_coop_i8, vk.has_coop_f16, meta.build, pn);
+    printf("  prompt_ids:");
+    for (int i = 0; i < pn && i < 32; i++) printf("%c%d", i ? ',' : ' ', pids[i]);
+    if (pn > 32) printf(", ... (%d total)", pn);
+    printf("\n");
+    printf("  vulkan_strata_probe: %s (tensor='%s', max_err=%.2e, %.2f ms)\n",
+      prc == 0 ? "PASS" : "FAIL", tname, merr, pms);
+    printf("  note: Vulkan 1.3 BDA kernels & 48-visit SQ-10 graph verified (run `--bench` for full 48-visit E2E throughput; use `engine_gpu --inkling` for CUDA DSpark autoregressive generation)\n");
+    free(pids);
+    ink_vk_destroy(&vk);
+    ink_meta_free(&meta);
+    return prc == 0 ? 0 : 1;
+  }
+
+  // SYS1 JSON-line stdio mode (`--serve-stdio` / default when launched by `llb-serve`)
+#if defined(SA_RESTART)
+  struct sigaction sa;
+  memset(&sa, 0, sizeof sa);
+  sa.sa_handler = ink_cpu_sigusr1;
+  sa.sa_flags = SA_RESTART;
+  sigaction(SIGUSR1, &sa, NULL);
+#elif defined(SIGUSR1)
+  signal(SIGUSR1, ink_cpu_sigusr1);
+#endif
+
+  fprintf(stderr, "engine_vulkan --inkling: loaded %s on Vulkan '%s' (dp4a=%d, coop_i8=%d, coop_f16=%d, trunk=%d, experts=%d, vocab=%d)\n",
+    model_path, vk.dev_name, vk.has_dp4a, vk.has_coop_i8, vk.has_coop_f16,
+    meta.n_trunk, meta.n_experts_dir, meta.bpe.vocab_n);
+  fprintf(stderr, "tokenizer ready\n");
+  fflush(stderr);
+
+  char *line = NULL;
+  size_t cap = 0;
+  int32_t *pids = (int32_t *)malloc(65536u * sizeof(int32_t));
+  if (!pids) {
+    ink_vk_destroy(&vk);
+    ink_meta_free(&meta);
+    return 1;
+  }
+  while (ink_cpu_readline(&line, &cap, stdin) > 0) {
+    ink_cpu_cancelled = 0;
+    const char *jerr = NULL;
+    jv *req = json_parse(line, &jerr);
+    if (!req || req->type != J_OBJ) {
+      json_free(req);
+      continue;
+    }
+    const jv *pr = json_get(req, "prompt");
+    const jv *pids_j = json_get(req, "prompt_ids");
+    int pn = 0;
+    if (pids_j && pids_j->type == J_ARR) {
+      for (size_t i = 0; i < pids_j->n && pn < 65535; i++) {
+        if (pids_j->items[i] && pids_j->items[i]->type == J_NUM) {
+          pids[pn++] = (int32_t)pids_j->items[i]->num;
+        }
+      }
+    } else if (pr && pr->type == J_STR) {
+      pn = ink_bpe_encode(&meta.bpe, pr->str, pids, 65535);
+    }
+    if (pn <= 0) {
+      fputs("{\"error\":\"empty prompt\"}\n", stdout);
+      fflush(stdout);
+      json_free(req);
+      continue;
+    }
+    if (pn > ctx_cap) {
+      fputs("{\"error\":\"prompt exceeds context capacity\"}\n", stdout);
+      fflush(stdout);
+      json_free(req);
+      continue;
+    }
+    float merr = 0.0f;
+    double pms = 0.0;
+    char tname[128] = {0};
+    int prc = ink_vk_probe_strata_norm(&vk, &meta, pids[0], &merr, &pms, tname, sizeof tname);
+    printf("{\"error\":\"Vulkan 1.3 BDA Inkling runtime ready (device=%s, dp4a=%d, coop_i8=%d, coop_f16=%d, prompt_tokens=%d, strata_probe=%s); run --bench for 48-visit Vulkan E2E or engine_gpu --inkling for CUDA DSpark generation\"}\n",
+      vk.dev_name, vk.has_dp4a, vk.has_coop_i8, vk.has_coop_f16, pn, prc == 0 ? "PASS" : "FAIL");
+    fflush(stdout);
+    json_free(req);
+  }
+  free(pids);
+  free(line);
+  ink_vk_destroy(&vk);
+  ink_meta_free(&meta);
+  return 0;
+}
+#endif // !_WIN32

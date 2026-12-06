@@ -27,6 +27,7 @@ pub struct EngineBinaries {
     pub cudavis_cli: Option<PathBuf>,
     pub perception_cli: Option<PathBuf>,
     pub gguf2pack: Option<PathBuf>,
+    pub eureka_repack: Option<PathBuf>,
     pub creative_serve: Option<PathBuf>,
 }
 
@@ -34,11 +35,21 @@ impl EngineBinaries {
     pub fn discover(cfg: &EurekaConfig) -> Self {
         let mut search_dirs: Vec<PathBuf> = Vec::new();
         if !cfg.engine_dir.is_empty() {
-            search_dirs.push(PathBuf::from(&cfg.engine_dir));
+            let d = PathBuf::from(&cfg.engine_dir);
+            search_dirs.push(d.clone());
+            search_dirs.push(d.join("cuda"));
+            search_dirs.push(d.join("metal"));
+            search_dirs.push(d.join("vulkan"));
+            search_dirs.push(d.join("cpu"));
         }
         if let Ok(env_d) = std::env::var("EUREKA_ENGINE_DIR") {
             if !env_d.is_empty() {
-                search_dirs.push(PathBuf::from(env_d));
+                let d = PathBuf::from(env_d);
+                search_dirs.push(d.clone());
+                search_dirs.push(d.join("cuda"));
+                search_dirs.push(d.join("metal"));
+                search_dirs.push(d.join("vulkan"));
+                search_dirs.push(d.join("cpu"));
             }
         }
         if let Ok(exe) = std::env::current_exe() {
@@ -97,6 +108,7 @@ impl EngineBinaries {
             cudavis_cli: find_bin(&["cudavis-cli", "cudavis-cli.exe"]),
             perception_cli: find_bin(&["ec-perception-cli", "ec-perception-cli.exe"]),
             gguf2pack: find_bin(&["gguf2pack", "gguf2pack.exe"]),
+            eureka_repack: find_bin(&["eureka-repack", "eureka-repack.exe"]),
             creative_serve,
         }
     }
@@ -117,6 +129,7 @@ impl EngineBinaries {
             ("cudavis_cli", opt(&self.cudavis_cli)),
             ("perception_cli", opt(&self.perception_cli)),
             ("gguf2pack", opt(&self.gguf2pack)),
+            ("eureka_repack", opt(&self.eureka_repack)),
             ("creative_serve", opt(&self.creative_serve)),
         ])
     }
@@ -412,6 +425,10 @@ impl EngineSupervisor {
             for a in ink_args {
                 cmd.arg(a);
             }
+        } else if is_gemma4_arch(&arch) {
+            for a in build_gemma4_launch(ctx) {
+                cmd.arg(a);
+            }
         } else {
             // Prepare tiny sidecar once in ~/.cache/eureka/sidecars/
             let sidecar = ensure_sidecar(&model_path, &self.bins)?;
@@ -611,6 +628,22 @@ pub fn is_inkling_arch(arch: &str) -> bool {
     matches!(arch, "inkling" | "inkling2" | "inkling2_loop")
 }
 
+pub fn is_gemma4_arch(arch: &str) -> bool {
+    arch == "gemma4" || arch.starts_with("gemma4_")
+}
+
+pub fn build_gemma4_launch(ctx: u32) -> Vec<String> {
+    vec![
+        "--gemma4".to_string(),
+        "--template".to_string(),
+        "gemma4".to_string(),
+        "--".to_string(),
+        "--gemma4".to_string(),
+        "--ctx".to_string(),
+        ctx.to_string(),
+    ]
+}
+
 /// Computes `(llb_serve_flag, env_vars)` for Inkling 2 Mini's lossless on-GPU DSpark drafter.
 /// Fast tier defaults DSpark ON (`LLB_INKLING_DSPARK=1`), `--exact` forces OFF (`0`),
 /// `--dspark-tree` enables Tree-16 W=4 (`LLB_INKLING_DSPARK=1`, `LLB_INKLING_DSPARK_TREE=1`),
@@ -708,6 +741,9 @@ pub fn build_inkling_launch(
     }
     args.push("--ctx".to_string());
     args.push(ctx.to_string());
+    if bin_name.contains("vulkan") {
+        args.push("--serve-stdio".to_string());
+    }
     (args, envs)
 }
 
@@ -878,6 +914,7 @@ mod tests {
             cudavis_cli: None,
             perception_cli: None,
             gguf2pack: None,
+            eureka_repack: None,
             creative_serve: None,
         }
     }
@@ -1011,5 +1048,30 @@ mod tests {
         assert_eq!(catalog::find_by_query("inkling-sq15").unwrap().filename, "Inkling-2-Mini-SQ-15.strata");
         assert_eq!(catalog::find_by_query("inkling-sq20").unwrap().filename, "Inkling-2-Mini-SQ-20.strata");
         assert_eq!(catalog::find_by_query("inkling-gguf").unwrap().filename, "Inkling-2-Mini-Q4_K_M.gguf");
+    }
+
+    #[test]
+    fn gemma4_and_vulkan_inkling_launch_args() {
+        assert!(is_gemma4_arch("gemma4"));
+        assert!(is_gemma4_arch("gemma4_moe"));
+        assert!(!is_gemma4_arch("qwen4exp"));
+        let g4 = build_gemma4_launch(16384);
+        assert_eq!(
+            g4,
+            vec!["--gemma4", "--template", "gemma4", "--", "--gemma4", "--ctx", "16384"]
+        );
+
+        let cfg = EurekaConfig::default();
+        let model = Path::new("/models/Inkling-2-Mini-SQ-10.strata");
+        let vk_bin = Path::new("/opt/eureka/vulkan/engine_vulkan");
+        let (vk_args, _) = build_inkling_launch(&cfg, model, 8192, vk_bin, None, None);
+        assert!(vk_args.ends_with(&[
+            "--".to_string(),
+            "--inkling".to_string(),
+            "/models/Inkling-2-Mini-SQ-10.strata".to_string(),
+            "--ctx".to_string(),
+            "8192".to_string(),
+            "--serve-stdio".to_string(),
+        ]));
     }
 }

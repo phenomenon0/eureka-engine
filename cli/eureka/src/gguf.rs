@@ -83,7 +83,17 @@ impl GgufInfo {
     pub fn eureka_native_supported(&self) -> bool {
         matches!(
             self.architecture.as_str(),
-            "qwen35" | "qwen35moe" | "qwen4exp" | "qwen4" | "inkling" | "inkling2" | "inkling2_loop" | "clef" | "clip"
+            "qwen35"
+                | "qwen35moe"
+                | "qwen4exp"
+                | "qwen4"
+                | "inkling"
+                | "inkling2"
+                | "inkling2_loop"
+                | "gemma4"
+                | "gemma4_moe"
+                | "clef"
+                | "clip"
         )
     }
 

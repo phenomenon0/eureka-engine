@@ -71,13 +71,14 @@ pub fn run_doctor(cfg: &EurekaConfig, hw: &HardwareProfile, json_out: bool) {
     show("cudavis-cli", &bins.cudavis_cli);
     show("perception-cli", &bins.perception_cli);
     show("gguf2pack", &bins.gguf2pack);
+    show("eureka-repack", &bins.eureka_repack);
     show("creative-serve", &bins.creative_serve);
     println!();
 
     println!("Configuration & Shared Cache");
     println!("  Config file      : {}", config_file_path().display());
     println!("  Hugging Face hub : {}", cfg.hf_cache_dir);
-    println!("  Local models     : {} model file(s) (.gguf/.strata) discovered across shared caches", locals.len());
+    println!("  Local models     : {} model file(s) (.gguf/.strata/.eukc) discovered across shared caches", locals.len());
     println!("  Default endpoint : http://{}:{}/v1 (idle unload: {}s)", cfg.host, cfg.port, cfg.idle_unload_seconds);
     println!();
 
@@ -134,4 +135,79 @@ pub fn run_creative_cli(
         Err(_) => println!("{}", String::from_utf8_lossy(&resp.body)),
     }
     Ok(())
+}
+
+pub fn stage_status_json(cfg: &EurekaConfig, hw: &HardwareProfile, port: u16) -> JsonValue {
+    let bins = EngineBinaries::discover(cfg);
+    let url = format!("http://{}:{}/stage.html", cfg.host, port);
+    JsonValue::from_pairs([
+        ("stage_url", JsonValue::from(url)),
+        ("api_base", JsonValue::from(format!("http://{}:{}/v1", cfg.host, port))),
+        ("backend", JsonValue::from(hw.backend.as_str())),
+        ("gpu", JsonValue::from(hw.gpu_name.as_str())),
+        ("modalities", JsonValue::from_pairs([
+            ("llm", JsonValue::Array(vec![
+                JsonValue::from("qwen4-35b-a3b"),
+                JsonValue::from("inkling-2-mini-sq10"),
+                JsonValue::from("gemma4-26b-a4b"),
+                JsonValue::from("qwen3.5"),
+            ])),
+            ("vision_paradigms", JsonValue::from(17u64)),
+            ("creative_architectures", JsonValue::from(28u64)),
+            ("quant_format", JsonValue::from("eukc-v1")),
+        ])),
+        ("binaries", bins.to_json()),
+    ])
+}
+
+pub fn run_stage(cfg: &EurekaConfig, hw: &HardwareProfile, port: u16, json_out: bool) {
+    let status = stage_status_json(cfg, hw, port);
+    if json_out {
+        println!("{}", status.to_json_pretty());
+        return;
+    }
+    let bins = EngineBinaries::discover(cfg);
+    let mark = |p: &Option<std::path::PathBuf>| if p.is_some() { "OK" } else { "--" };
+    println!("Eureka Multimodal Dev Stage — Unified Local Stack");
+    println!("─────────────────────────────────────────────────────────────────");
+    println!("  Dev Stage URL    : http://{}:{}/stage.html", cfg.host, port);
+    println!("  OpenAI / API     : http://{}:{}/v1", cfg.host, port);
+    println!("  Accelerator      : {} [{}]", hw.gpu_name, hw.backend.to_uppercase());
+    println!("  Modalities       : LLM (Qwen4 · Inkling · Gemma-4) · 17 Vision · 28 Creative · .eukc Quantizer");
+    println!();
+    println!("  Runtime Readiness:");
+    println!("    [{}] engine_gpu            (CUDA LLM: Qwen4 MTP, Inkling DSpark, Gemma-4)", mark(&bins.engine_gpu));
+    println!("    [{}] engine_vulkan         (Vulkan 1.3 CoopMat: Inkling + Qwen4 + Qwen3.5)", mark(&bins.engine_vulkan));
+    println!("    [{}] llb-serve             (Unified OpenAI + CORS + Gemma-4/Inkling/Qwen4 router)", mark(&bins.llb_serve));
+    println!("    [{}] eureka-creative-serve (28 Creative architectures + 17 Vision endpoints)", mark(&bins.creative_serve));
+    println!("    [{}] eureka-repack         (Native .eukc v1 EUQ-MM4 / EUQ-SVD4 / LoopMix CLI)", mark(&bins.eureka_repack));
+    println!();
+    println!("  Start the server with: eureka serve --port {}", port);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_status_reports_all_modalities_and_binaries() {
+        let cfg = EurekaConfig::default();
+        let hw = HardwareProfile {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            cpu_cores: 16,
+            ram_gb: 32.0,
+            gpu_name: "RTX 3090".into(),
+            vram_gb: 24.0,
+            unified_memory: false,
+            backend: "cuda".into(),
+            driver_version: "580".into(),
+            compute_cap: "8.6".into(),
+        };
+        let st = stage_status_json(&cfg, &hw, 8080);
+        assert_eq!(st.get_str("stage_url"), Some("http://127.0.0.1:8080/stage.html"));
+        assert_eq!(st.get("modalities").and_then(|m| m.get("vision_paradigms")).and_then(|v| v.as_u64()), Some(17));
+        assert_eq!(st.get("modalities").and_then(|m| m.get("creative_architectures")).and_then(|v| v.as_u64()), Some(28));
+        assert!(st.get("binaries").and_then(|b| b.get("eureka_repack")).is_some());
+    }
 }

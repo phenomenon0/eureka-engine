@@ -10,6 +10,7 @@ mod gguf;
 mod hardware;
 mod http;
 mod json;
+mod repack;
 mod server;
 mod translate;
 mod vision;
@@ -62,6 +63,8 @@ fn run(args: &[String]) -> Result<(), String> {
         "pull" => cmd_pull(rest),
         "creative" => cmd_creative(rest),
         "vision" => vision::cmd_vision(rest),
+        "repack" => repack::cmd_repack(rest),
+        "stage" => cmd_stage(rest),
         "doctor" => cmd_doctor(rest),
         "config" => cmd_config(rest),
         "tray" => cmd_tray(rest),
@@ -430,6 +433,39 @@ fn cmd_doctor(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_stage(args: &[String]) -> Result<(), String> {
+    let cfg = EurekaConfig::load();
+    let hw = probe_hardware();
+    let mut port = cfg.port;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "Usage: eureka stage [--port <PORT>] [--json]\n\n\
+                     Show Multimodal Dev Stage URL, API endpoints, and native binary readiness\n\
+                     (engine_gpu, engine_vulkan, llb-serve, eureka-creative-serve, eureka-repack)."
+                );
+                return Ok(());
+            }
+            "--json" => json_out = true,
+            "--port" => {
+                i += 1;
+                port = args
+                    .get(i)
+                    .ok_or("--port requires a value")?
+                    .parse()
+                    .map_err(|_| "invalid port")?;
+            }
+            other => return Err(format!("unknown stage flag '{other}'")),
+        }
+        i += 1;
+    }
+    doctor::run_stage(&cfg, &hw, port, json_out);
+    Ok(())
+}
+
 fn cmd_config(args: &[String]) -> Result<(), String> {
     let sub = args.first().map(|s| s.as_str()).unwrap_or("show");
     match sub {
@@ -475,20 +511,24 @@ fn print_help() {
          COMMANDS:\n\
            serve      Start unified local server (Web UI + OpenAI + Anthropic + Decision + Creative)\n\
            cli        Interactive terminal chat or single-shot prompt (`-p`)\n\
-           models     Browse hardware-fit catalog, inspect local GGUFs, or pull from Hugging Face\n\
+           models     Browse hardware-fit catalog (Qwen4, Inkling, Gemma-4, Creative), inspect or pull\n\
            pull       Download a model into the shared Hugging Face cache\n\
-           creative   Generate local image, video, 3D mesh/splat, or 48 kHz music\n\
-           vision     Run native SAM 3 segmentation/tracking, RT-DETR/YOLO detection, or Depth Anything\n\
-           doctor     Probe GPU/VRAM/RAM, engine binaries, cache, and recommended models\n\
+           creative   Generate local image, video, 3D mesh/splat, or 48 kHz music (28 architectures)\n\
+           vision     Run all 17 perception paradigms (SAM 3, ByteTrack+SAM3, DEIM, YOLO-World, Depth-Pro)\n\
+           repack     Native .eukc v1 repacker, inspector & CRC32C verifier (EUQ-MM4 / EUQ-SVD4 / LoopMix)\n\
+           stage      Inspect Multimodal Dev Stage readiness & local endpoints\n\
+           doctor     Probe GPU/VRAM/RAM, engine binaries (CUDA/Vulkan/Creative/Repack), cache, and models\n\
            config     View or initialize plain-text config.toml\n\
            tray       Launch native system tray / menu bar app\n\
            version    Print version and detected accelerator\n\n\
          EXAMPLES:\n\
            eureka doctor\n\
+           eureka stage\n\
            eureka models recommend\n\
            eureka serve\n\
-           eureka cli -m qwen4 -p \"Explain Gated DeltaNet in 3 sentences\"\n\
-           eureka creative image \"ceramic espresso cup on warm limestone, 50mm\" --model flux2",
+           eureka cli -m gemma4 -p \"Explain sparse MoE routing in 3 sentences\"\n\
+           eureka repack inspect mmproj.eukc --json\n\
+           eureka vision detect scene.png --model yolo-world --prompt \"person . drone\"",
         env!("CARGO_PKG_VERSION")
     );
 }

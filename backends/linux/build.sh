@@ -84,9 +84,14 @@ for u in tools/sys1dual/dual.c tools/metrics/metrics.c tools/metrics/tokstream.c
 done
 "$CC" -O2 -o "$OUT/cpu/engine_cpu" "${objs[@]}" -lopenblas -lpthread -lm -ldl -Wl,--disable-new-dtags,-rpath,'$ORIGIN'
 
-step "3. gguf2pack + llb-tok (this engine tree: one pack contract)"
+step "3. gguf2pack + llb-tok + eureka-repack (this engine tree: one pack & .eukc contract)"
 "$CC" -std=c11 -O2 -Wall -D_GNU_SOURCE -o "$OUT/gguf2pack" "$SRC/tools/gguf2pack.c"
 "$CC" -O2 -o "$OUT/llb-tok" "$SRC/tools/llb/llb-tok.c"
+if [ -f "$SRC/quant/euq_cli.c" ]; then
+  "$CC" -std=c11 -O2 -ffp-contract=off -fno-fast-math -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror \
+    -I"$SRC/quant" "$SRC/quant/euq_cli.c" "$SRC/quant/euq_llm.c" "$SRC/quant/euq_dit.c" "$SRC/quant/euq_mm.c" \
+    -lm -o "$OUT/eureka-repack"
+fi
 
 step "4. cudavis-cli (VITC_NO_CUBLAS, cudart static; Turing sm_75 + Ampere/Ada/Hopper/Blackwell)"
 v=$OUT/vision; mkdir -p "$v"
@@ -148,6 +153,7 @@ fi
 step "6. stage $DEST/{cuda,vulkan,cpu} (unified single-engine binaries: zero duplicate engine_inkling bloat; portable NVRTC SONAME staging)"
 rm -rf "$DEST"; mkdir -p "$DEST/cuda" "$DEST/cpu"
 cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$DEST/cuda/"
+[ -x "$OUT/eureka-repack" ] && install -m 0755 "$OUT/eureka-repack" "$DEST/cuda/eureka-repack"
 # Unified engine_gpu natively serves Qwen3.5, Qwen4 (MTP+PLE), and Inkling 2 Mini (.strata + DSpark via --inkling).
 cp "$OUT/gpu/engine_gpu" "$DEST/cuda/engine_gpu"
 [ -x "$OUT/creative/eureka-creative-serve" ] && install -m 0755 "$OUT/creative/eureka-creative-serve" "$DEST/cuda/eureka-creative-serve"
@@ -204,10 +210,12 @@ cp "$v/cudavis-cli" "$DEST/cuda/"
 rm -f "$DEST/cuda/"*.gpu
 
 cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$OUT/cpu/engine_cpu" "$DEST/cpu/"
+[ -x "$OUT/eureka-repack" ] && install -m 0755 "$OUT/eureka-repack" "$DEST/cpu/eureka-repack"
 [ -x "$OUT/perception/cpu/ec-perception-cli" ] && install -m 0755 "$OUT/perception/cpu/ec-perception-cli" "$DEST/cpu/ec-perception-cli"
 if [ -x "$OUT/vulkan/engine_vulkan" ]; then
   mkdir -p "$DEST/vulkan"
   cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$OUT/vulkan/engine_vulkan" "$DEST/vulkan/"
+  [ -x "$OUT/eureka-repack" ] && install -m 0755 "$OUT/eureka-repack" "$DEST/vulkan/eureka-repack"
   [ -x "$OUT/creative-vulkan/eureka-creative-serve" ] && install -m 0755 "$OUT/creative-vulkan/eureka-creative-serve" "$DEST/vulkan/eureka-creative-serve"
   if [ -x "$OUT/perception/vulkan/ec-perception-cli" ]; then
     install -m 0755 "$OUT/perception/vulkan/ec-perception-cli" "$DEST/vulkan/ec-perception-cli"
@@ -248,8 +256,10 @@ for req_bin in \
   "$DEST/cuda/llb-serve" \
   "$DEST/cuda/gguf2pack" \
   "$DEST/cuda/llb-tok" \
+  "$DEST/cuda/eureka-repack" \
   "$DEST/cpu/engine_cpu" \
-  "$DEST/cpu/llb-serve"; do
+  "$DEST/cpu/llb-serve" \
+  "$DEST/cpu/eureka-repack"; do
   [ -x "$req_bin" ] || { echo "error: missing required staged binary: $req_bin" >&2; exit 1; }
 done
 for opt_bin in \
@@ -258,6 +268,7 @@ for opt_bin in \
   "$DEST/cpu/ec-perception-cli" \
   "$DEST/vulkan/engine_vulkan" \
   "$DEST/vulkan/llb-serve" \
+  "$DEST/vulkan/eureka-repack" \
   "$DEST/vulkan/eureka-creative-serve" \
   "$DEST/vulkan/ec-perception-cli"; do
   if [ -x "$opt_bin" ]; then

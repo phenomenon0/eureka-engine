@@ -126,7 +126,16 @@ static int port = 8080, chat_default_n = 256, drain_s = 120, keepalive_s = 30, k
 static int structured_on, engine_grammar_req, think_default = 1, metrics_base, parent_fd = -1;
 static int qwen4_mode; // auto-detected from GGUF general.architecture == "qwen4exp" or --qwen4
 static int inkling_mode; // auto-detected from .strata magic/extension, GGUF inkling arch, --inkling, or --template inkling
+static int gemma4_mode; // auto-detected from GGUF general.architecture == "gemma4" or --gemma4 / --template gemma4
+static const char *backend_kind = "cpu"; // detected from --engine path: cuda | vulkan | metal | cpu
 static int dspark_mode = -1; // -1=auto (ON in fast, OFF in exact), 0=--no-dspark, 1=--dspark (Block-8), 2=--dspark-tree (Tree-16)
+
+static const char *arch_name(void) {
+    if (inkling_mode) return "inkling";
+    if (qwen4_mode) return "qwen4";
+    if (gemma4_mode) return "gemma4";
+    return "qwen35";
+}
 static int decide_path = -1, prefill_fast, prefix_cache, exact_forced; // decide_path -1 = auto-fast when GGUF supports it
 static int n_slots = 1, n_banks = 1, native_batch, native_cont;
 static long affinity_min = 256;
@@ -183,7 +192,7 @@ static pthread_mutex_t tel_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     double tok_per_sec, ttft_ms, prompt_tok_per_sec, spec_accept_rate, vision_last_ms, vis_last_t;
     int kv_used, kv_cap, vis_resident, last_exact, decide_ok, nohead_seen;
-    int dspark_enabled, dspark_tree;
+    int dspark_enabled, dspark_tree, mtp_enabled, mtp_k;
     double dspark_alpha;
     long dspark_drafted, dspark_accepted;
     char kv_dtype[24];
@@ -352,8 +361,9 @@ static void *engine_err(void *p) {
                 tel.kv_dtype[k] = 0;
             }
             pthread_mutex_unlock(&tel_lock);
-        } else if (strstr(line, "engine_gpu --inkling:") || strstr(line, "engine_vulkan --inkling:") || strstr(line, "engine_cpu --inkling:")) {
-            a.s->has_sigusr1 = 1; // unified Inkling runtime installs SIGUSR1 cancel handler
+        } else if (strstr(line, "engine_gpu --inkling:") || strstr(line, "engine_vulkan --inkling:") || strstr(line, "engine_cpu --inkling:") ||
+                   strstr(line, "engine_gpu --gemma4:") || strstr(line, "engine_vulkan --gemma4:") || strstr(line, "engine_cpu --gemma4:")) {
+            a.s->has_sigusr1 = 1; // unified Inkling / Gemma-4 runtime installs SIGUSR1 cancel handler
             if (strstr(line, "dspark=1") || strstr(line, "dspark=on")) {
                 pthread_mutex_lock(&tel_lock);
                 tel.dspark_enabled = 1;
@@ -542,9 +552,46 @@ static int gg_is_inkling(const char *path) {
     fclose(f);
     return hit;
 }
+static int gg_is_gemma4(const char *path) {
+    FILE *f = path ? fopen(path, "rb") : NULL;
+    if (!f) return 0;
+    uint32_t magic = 0, ver = 0;
+    uint64_t nt = 0, nkv = 0, n = 0;
+    if (gg_rd(f, &magic, 4) || magic != 0x46554747u || gg_rd(f, &ver, 4) || gg_rd(f, &nt, 8) || gg_rd(f, &nkv, 8)) {
+        fclose(f);
+        return 0;
+    }
+    int hit = 0;
+    for (uint64_t i = 0; i < nkv && i < 128; i++) {
+        char k[64];
+        uint32_t t = 0;
+        if (gg_rd(f, &n, 8)) break;
+        if (n < sizeof k) {
+            if (gg_rd(f, k, n)) break;
+            k[n] = 0;
+        } else {
+            if (gg_skip(f, n)) break;
+            k[0] = 0;
+        }
+        if (gg_rd(f, &t, 4)) break;
+        if (!strcmp(k, "general.architecture") && t == 8) {
+            char v[32];
+            uint64_t vn = 0;
+            if (!gg_rd(f, &vn, 8) && vn < sizeof v && !gg_rd(f, v, vn)) {
+                v[vn] = 0;
+                hit = !strncmp(v, "gemma4", 6);
+            }
+            break;
+        }
+        if (gg_skip_val(f, t)) break;
+    }
+    fclose(f);
+    return hit;
+}
 static int fast_unsupported(const char *path, char *why, size_t wn) {
     if (gg_is_qwen4exp(path)) return 0; // native Eureka qwen4exp CUDA runtime handles fast & exact natively
     if (inkling_mode || gg_is_inkling(path)) return 0; // native Eureka Inkling 2 Mini (.strata/GGUF) handles fast & exact natively
+    if (gemma4_mode || gg_is_gemma4(path)) return 0; // native Eureka Gemma-4 CUDA runtime handles fast & exact natively
     static const char *gemm[] = {"ffn_gate", "ffn_up", "ffn_down", "attn_qkv", "attn_gate", "ssm_alpha",
                                  "ssm_beta", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output"};
     FILE *f = path ? fopen(path, "rb") : NULL;
@@ -604,7 +651,7 @@ static void engine_start(Slot *s, char **argv) {
         close_extra_fds();
         setenv("LLB_SYS1", "1", 1);
         setenv("LLB_SYS1_STREAM", "1", 1);
-        setenv("LLB_GEN_EOG", inkling_mode ? "200006,199999" : "248046,248044", 0);
+        setenv("LLB_GEN_EOG", inkling_mode ? "200006,199999" : (gemma4_mode ? "106,1" : "248046,248044"), 0);
         unsetenv("LLB_SPEC"), unsetenv("LLB_MTP"), unsetenv("LLB_DUMP_HIDDEN");
         if (decide_path > 0) {
             setenv("LLB_PREFILL", "fast", 1), setenv("LLB_PREFIX_CACHE", "1", 1);
@@ -1298,6 +1345,52 @@ static const char *render_chat(const jv *body, sb *o, Req *rq) {
         }
         return NULL;
     }
+    if (gemma4_mode) {
+        // Official Gemma-4 chat template:
+        //   [<|turn>system\n[<|think|>\n]...<turn|>\n]
+        //   <|turn>user\n...<turn|>\n
+        //   <|turn>model\n[<|channel>thought\n...<channel|>]...<turn|>\n
+        size_t start_i = 0;
+        int has_sys = (ms->n > 0 && !strcmp(json_get(ms->items[0], "role")->str, "system"));
+        if (thinking || has_sys) {
+            sb_add(o, "<|turn>system\n");
+            if (thinking) sb_add(o, "<|think|>\n");
+            if (has_sys) {
+                sb tmp = {0};
+                if (mm_render_content(json_get(ms->items[0], "content"), 0, 1, &mmc, &rq->media, &tmp, &rq->mme))
+                    return free(tmp.p), rq->status = rq->mme.status, rq->mme.msg;
+                char *content = trim(tmp.p ? tmp.p : "");
+                sb_add(o, content);
+                free(content), free(tmp.p);
+                start_i = 1;
+            }
+            sb_add(o, "<turn|>\n");
+        }
+        for (size_t i = start_i; i < ms->n; i++) {
+            const char *role = json_get(ms->items[i], "role")->str;
+            sb tmp = {0};
+            if (mm_render_content(json_get(ms->items[i], "content"), (int)i, !strcmp(role, "system"), &mmc, &rq->media, &tmp, &rq->mme))
+                return free(tmp.p), rq->status = rq->mme.status, rq->mme.msg;
+            char *content = trim(tmp.p ? tmp.p : "");
+            if (!strcmp(role, "assistant")) {
+                const jv *rc = json_get(ms->items[i], "reasoning_content");
+                sb_add(o, "<|turn>model\n");
+                if (rc && rc->type == J_STR && *rc->str) {
+                    sb_add(o, "<|channel>thought\n"), sb_add(o, rc->str), sb_add(o, "<channel|>");
+                }
+                sb_add(o, content), sb_add(o, "<turn|>\n");
+            } else {
+                sb_add(o, "<|turn>user\n"), sb_add(o, content), sb_add(o, "<turn|>\n");
+            }
+            free(content), free(tmp.p);
+        }
+        const jv *agp = json_get(body, "add_generation_prompt");
+        if (!agp || agp->type != J_BOOL || agp->b) {
+            sb_add(o, "<|turn>model\n");
+            if (!thinking) sb_add(o, "<|channel>thought\n<channel|>");
+        }
+        return NULL;
+    }
     if (qwen4_mode) {
         // Official Qwen4 encoding_qwen4.py protocol: reasoning effort system turn + tight <think>...</think>
         sb_fmt(o, "<|im_start|>system\nReasoning effort is set to %s.<|im_end|>\n", q4_effort);
@@ -1517,6 +1610,8 @@ typedef struct {
     char id[48];
     time_t created;
     int nchunks, stopped, ncalls, n_eog, sig_sent, ink_state;
+    int gemma4_ch, gemma4_hdr_n;
+    char gemma4_hdr[32];
     double t_eog;
     sb text, hold, content, reasoning, calls;
     LlbTcParser *tp;
@@ -1769,6 +1864,98 @@ static void gen_free(Gen *g) {
     if (g->tp) llb_tcp_free(g->tp);
 }
 
+// Gemma-4 channel parser: splits `<|channel>thought\n...<channel|>` cleanly into reasoning_content vs content.
+static void gemma4_feed_token(Slot *s, Gen *g, int id, const char *piece) {
+    if (id == 100) { // <|channel>
+        g->gemma4_ch = 1;
+        g->gemma4_hdr_n = 0;
+        g->gemma4_hdr[0] = 0;
+        return;
+    }
+    if (id == 101) { // <channel|>
+        g->gemma4_ch = 0;
+        g->gemma4_hdr_n = 0;
+        g->gemma4_hdr[0] = 0;
+        return;
+    }
+    if (id == 105) return; // <|turn>
+    const char *p = piece ? piece : "";
+    while (*p && !g->stopped) {
+        if (g->gemma4_ch == 0) {
+            const char *m = strstr(p, "<|channel>");
+            if (m) {
+                if (m > p) {
+                    char *seg = strndup(p, (size_t)(m - p));
+                    if (seg) { feed_with_stops(s, g, seg); free(seg); }
+                }
+                g->gemma4_ch = 1;
+                g->gemma4_hdr_n = 0;
+                g->gemma4_hdr[0] = 0;
+                p = m + 10;
+            } else {
+                feed_with_stops(s, g, p);
+                break;
+            }
+        } else if (g->gemma4_ch == 1) {
+            const char *nl = strchr(p, '\n');
+            const char *ec = strstr(p, "<channel|>");
+            if (ec && (!nl || ec < nl)) {
+                g->gemma4_ch = 0;
+                g->gemma4_hdr_n = 0;
+                g->gemma4_hdr[0] = 0;
+                p = ec + 10;
+            } else if (nl) {
+                size_t seg_n = (size_t)(nl - p);
+                size_t avail = (sizeof g->gemma4_hdr - 1u) - (size_t)g->gemma4_hdr_n;
+                if (seg_n > avail) seg_n = avail;
+                if (seg_n > 0) {
+                    memcpy(g->gemma4_hdr + g->gemma4_hdr_n, p, seg_n);
+                    g->gemma4_hdr_n += (int)seg_n;
+                    g->gemma4_hdr[g->gemma4_hdr_n] = 0;
+                }
+                g->gemma4_ch = !strcmp(g->gemma4_hdr, "thought") ? 2 : 0;
+                g->gemma4_hdr_n = 0;
+                g->gemma4_hdr[0] = 0;
+                p = nl + 1;
+            } else {
+                size_t plen = strlen(p);
+                size_t avail = (sizeof g->gemma4_hdr - 1u) - (size_t)g->gemma4_hdr_n;
+                if (plen > avail) {
+                    // Malformed channel tag: flush as normal text
+                    if (g->gemma4_hdr_n > 0) feed_with_stops(s, g, g->gemma4_hdr);
+                    g->gemma4_ch = 0;
+                    g->gemma4_hdr_n = 0;
+                    g->gemma4_hdr[0] = 0;
+                    feed_with_stops(s, g, p);
+                } else {
+                    memcpy(g->gemma4_hdr + g->gemma4_hdr_n, p, plen);
+                    g->gemma4_hdr_n += (int)plen;
+                    g->gemma4_hdr[g->gemma4_hdr_n] = 0;
+                }
+                break;
+            }
+        } else {
+            const char *ec = strstr(p, "<channel|>");
+            if (ec) {
+                if (ec > p) {
+                    char *seg = strndup(p, (size_t)(ec - p));
+                    if (seg) {
+                        sb_add(&g->reasoning, seg);
+                        if (g->r->stream && !g->c->cancelled) stream_reasoning_piece(g, seg);
+                        free(seg);
+                    }
+                }
+                g->gemma4_ch = 0;
+                p = ec + 10;
+            } else {
+                sb_add(&g->reasoning, p);
+                if (g->r->stream && !g->c->cancelled) stream_reasoning_piece(g, p);
+                break;
+            }
+        }
+    }
+}
+
 static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *r) {
     Gen g = {.c = c, .r = r, .created = time(NULL), .ink_state = (inkling_mode && r->chat) ? r->ink_init_thinking : 0};
     snprintf(g.id, sizeof g.id, "%s-%lx%04lx", r->chat ? "chatcmpl" : "cmpl", (long)g.created, c->id & 0xffff);
@@ -1807,12 +1994,16 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
                 int id = (int)tk->num;
                 const jv *tx = json_get(v, "text");
                 const char *piece = tx && tx->type == J_STR ? tx->str : "";
-                int is_eog = inkling_mode ? (id == 200006 || id == 199999) : (id == ST_EOG_A || id == ST_EOG_B);
+                int is_eog = inkling_mode ? (id == 200006 || id == 199999)
+                           : gemma4_mode  ? (id == 106 || id == 1)
+                                          : (id == ST_EOG_A || id == ST_EOG_B);
                 if (is_eog) {
                     g.stopped = 1, g.t_eog = now(), g.n_eog = r->st.on ? c->gen_n : c->gen_n - 1;
 #if defined(__linux__)
                     if (s->has_sigusr1 && s->pid > 0 && !g.sig_sent) kill(s->pid, SIGUSR1), g.sig_sent = 1;
 #endif
+                } else if (gemma4_mode && r->chat) {
+                    gemma4_feed_token(s, &g, id, piece);
                 } else if (inkling_mode && r->chat &&
                            (id == 200000 || id == 200001 || id == 200002 || id == 200003 ||
                             id == 200004 || id == 200008 || id == 200010 || id == 200028)) {
@@ -1865,7 +2056,7 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
     c->prompt_n = pn;
     const char *full = txt && txt->type == J_STR ? txt->str : "";
     const char *fr = (fj && fj->type == J_STR) ? fj->str : "length";
-    if (inkling_mode && r->chat) {
+    if ((inkling_mode || gemma4_mode) && r->chat) {
         full = g.text.p ? g.text.p : "";
         if (g.stopped) gn = g.n_eog, t2 = g.t_eog, fr = "stop";
     } else if (!g.stopped && !r->n_stops) {
@@ -2671,7 +2862,8 @@ static void build_telemetry_json(sb *o, const char *status_str) {
     double vram = query_vram_used_mb();
     int vres = tel.vis_resident && (vis_idle_s <= 0 || (now() - tel.vis_last_t) < vis_idle_s + 0.5);
     const char *m = (!tel.last_exact && (decide_path > 0 || prefill_fast)) ? "fast" : "exact";
-    sb_fmt(o, "{\"status\":\"%s\",\"model\":", status_str);
+    sb_fmt(o, "{\"status\":\"%s\",\"backend\":\"%s\",\"architecture\":\"%s\",\"model\":",
+           status_str, backend_kind, arch_name());
     json_quote(o, alias ? alias : "");
     sb_fmt(o, ",\"mode\":\"%s\",\"tok_per_sec\":%.2f,\"ttft_ms\":%.2f,\"prompt_tok_per_sec\":%.2f,"
               "\"kv_used\":%d,\"kv_cap\":%d,\"kv_dtype\":",
@@ -2680,11 +2872,13 @@ static void build_telemetry_json(sb *o, const char *status_str) {
     sb_fmt(o, ",\"prefix_cache_hits\":%ld,\"prefix_cache_misses\":%ld,\"spec_accept_rate\":%.4f,"
               "\"dspark_enabled\":%s,\"dspark_tree\":%s,\"dspark_alpha\":%.3f,"
               "\"dspark_accepted\":%ld,\"dspark_drafted\":%ld,"
+              "\"mtp_enabled\":%s,\"mtp_k\":%d,"
               "\"decide\":%s,\"vision_resident\":%s,\"vision_last_ms\":%.2f,\"vram_used_mb\":%.1f,"
               "\"cowrie_enabled\":%s,\"cowrie_shani\":%s,\"cowrie_state_dir\":",
            tel.pfx_hits, tel.pfx_misses, tel.spec_accept_rate,
            tel.dspark_enabled ? "true" : "false", tel.dspark_tree ? "true" : "false", tel.dspark_alpha,
            tel.dspark_accepted, tel.dspark_drafted,
+           tel.mtp_enabled ? "true" : "false", tel.mtp_k,
            tel.decide_ok ? "true" : "false",
            vres ? "true" : "false", tel.vision_last_ms, vram,
            tel.cowrie_enabled ? "true" : "false", tel.cowrie_shani ? "true" : "false");
@@ -2788,9 +2982,20 @@ static void route(Conn *c, const char *body) {
     }
     if (!strcmp(p, "/v1/models") || !strcmp(p, "/models")) {
         if (!get) return err_reply(c, 405, "invalid_request_error", "use GET");
+        pthread_mutex_lock(&tel_lock);
+        int ds_en = tel.dspark_enabled, ds_tr = tel.dspark_tree;
+        int mtp_en = tel.mtp_enabled, mtp_k = tel.mtp_k;
+        pthread_mutex_unlock(&tel_lock);
         sb o = {0};
         sb_add(&o, "{\"object\":\"list\",\"data\":[{\"id\":"), json_quote(&o, alias);
-        sb_fmt(&o, ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"llama-bend\"}]}", (long)t_start);
+        sb_fmt(&o,
+               ",\"object\":\"model\",\"created\":%ld,\"owned_by\":\"eureka\","
+               "\"backend\":\"%s\",\"architecture\":\"%s\","
+               "\"dspark_enabled\":%s,\"dspark_tree\":%s,"
+               "\"mtp_enabled\":%s,\"mtp_k\":%d}]}",
+               (long)t_start, backend_kind, arch_name(),
+               ds_en ? "true" : "false", ds_tr ? "true" : "false",
+               mtp_en ? "true" : "false", mtp_k);
         json_reply(c, 200, o.p), free(o.p);
         return;
     }
@@ -2992,10 +3197,14 @@ static void *conn_main(void *arg) {
         int clr = parse_content_length(buf, &len);
         if (clr == 1) { err_reply(c, 400, "invalid_request_error", "invalid Content-Length (duplicate, non-numeric, or trailing garbage)"); goto done; }
         if (clr == 2) { err_reply(c, 413, "invalid_request_error", "body too large"); goto done; }
-        if ((!cors || strcmp(cors, "none")) && header_val(buf, "Origin", v, sizeof v)) {
-            if (!origin_ok(v)) forbid = 1;
-            else if (cors && !strcmp(cors, "*")) snprintf(c->cors, sizeof c->cors, "Access-Control-Allow-Origin: *\r\n");
-            else snprintf(c->cors, sizeof c->cors, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", v);
+        if (!cors || strcmp(cors, "none")) {
+            if (header_val(buf, "Origin", v, sizeof v)) {
+                if (!origin_ok(v)) forbid = 1;
+                else if (!cors || !strcmp(cors, "*")) snprintf(c->cors, sizeof c->cors, "Access-Control-Allow-Origin: *\r\n");
+                else snprintf(c->cors, sizeof c->cors, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", v);
+            } else {
+                snprintf(c->cors, sizeof c->cors, "Access-Control-Allow-Origin: *\r\n");
+            }
             header_val(buf, "Access-Control-Request-Headers", c->acrh, sizeof c->acrh);
             for (char *q = c->acrh; *q; q++)
                 if (!(*q == '-' || *q == ',' || *q == ' ' || (*q >= '0' && *q <= '9') || ((*q | 32) >= 'a' && (*q | 32) <= 'z'))) *q = '_';
@@ -3091,7 +3300,7 @@ static void usage(const char *a0) {
     fprintf(stderr,
         "usage: %s [--decide-path | --exact | --canon] [--prefill exact|fast] [--prefix-cache] [--host H] [--port P] [--alias NAME]\n"
         "          [--api-key KEY | --api-key-env VAR] [--reasoning on|off] [--engine-grammar | --structured TOK.BIN]\n"
-        "          [--inkling] [--dspark | --no-dspark | --dspark-tree] [--qwen4] [--template NAME]\n"
+        "          [--inkling] [--dspark | --no-dspark | --dspark-tree] [--qwen4] [--gemma4] [--template NAME]\n"
         "          [--parent-fd FD] [--mmproj PATH | --vis-tower CUDAVIS_CLI --vis-mmproj PATH] [--vis-idle-seconds S]\n"
         "          [--parallel N] [--banks B] [--native-batch N [--native-cont]] [--head PATH] [--heads SPEC] [--discipline strict|normal]\n"
         "          [--tts DIR] [--ear DIR [--ear-llm-cpu]] [--whisper BIN --whisper-model PATH] --engine PATH [-- ENGINE ARGS...]\n", a0);
@@ -3115,6 +3324,7 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--ear-llm-cpu")) { ear_llm_cpu = 1; continue; }
         if (!strcmp(a, "--vis-preload")) { vis_preload = 1; continue; }
         if (!strcmp(a, "--qwen4")) { qwen4_mode = 1; continue; }
+        if (!strcmp(a, "--gemma4")) { gemma4_mode = 1; continue; }
         if (!strcmp(a, "--inkling")) { inkling_mode = 1; continue; }
         if (!strcmp(a, "--dspark")) { dspark_mode = 1; continue; }
         if (!strcmp(a, "--no-dspark")) { dspark_mode = 0; continue; }
@@ -3141,7 +3351,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--template")) {
             const char *tv = argv[++i];
             if (!strcmp(tv, "inkling")) inkling_mode = 1;
-        } // qwen3.5 / inkling template selector
+            else if (!strcmp(tv, "gemma4")) gemma4_mode = 1;
+            else if (!strcmp(tv, "qwen4")) qwen4_mode = 1;
+        } // qwen3.5 / qwen4 / inkling / gemma4 template selector
         else if (!strcmp(a, "--chat-max-tokens")) chat_default_n = atoi(argv[++i]);
         else if (!strcmp(a, "--drain-seconds")) drain_s = atoi(argv[++i]);
         else if (!strcmp(a, "--parallel") || !strcmp(a, "-np")) n_slots = atoi(argv[++i]);
@@ -3252,9 +3464,19 @@ int main(int argc, char **argv) {
     if (!getenv("LLB_GGUF")) fprintf(stderr, "serve: LLB_GGUF is unset (the engine will refuse)\n"), exit(2);
     for (int i = 0; i < ean; i++) {
         if (!strcmp(eargs[i], "--inkling") || path_ends_with_ci(eargs[i], ".strata")) inkling_mode = 1;
+        if (!strcmp(eargs[i], "--gemma4")) gemma4_mode = 1;
+        if (!strcmp(eargs[i], "--qwen4")) qwen4_mode = 1;
     }
     if (!inkling_mode && gg_is_inkling(getenv("LLB_GGUF"))) inkling_mode = 1;
     if (!qwen4_mode && !inkling_mode && gg_is_qwen4exp(getenv("LLB_GGUF"))) qwen4_mode = 1;
+    if (!gemma4_mode && !qwen4_mode && !inkling_mode && gg_is_gemma4(getenv("LLB_GGUF"))) gemma4_mode = 1;
+
+    if (strstr(engine, "vulkan")) backend_kind = "vulkan";
+    else if (strstr(engine, "metal") || strstr(engine, "sys1mac")) backend_kind = "metal";
+    else if (strstr(engine, "gpu") || strstr(engine, "cuda") || strstr(engine, "llb-engine")) backend_kind = "cuda";
+    else backend_kind = "cpu";
+
+    int is_vk_or_cpu = (!strcmp(backend_kind, "vulkan") || !strcmp(backend_kind, "cpu"));
     if (inkling_mode || dspark_mode >= 0) {
         if (dspark_mode == 0) {
             setenv("LLB_INKLING_DSPARK", "0", 1);
@@ -3265,12 +3487,12 @@ int main(int argc, char **argv) {
         } else if (dspark_mode == 2) {
             setenv("LLB_INKLING_DSPARK", "1", 1);
             setenv("LLB_INKLING_DSPARK_TREE", "1", 1);
-        } else if (exact_forced) {
-            setenv("LLB_EXACT", "1", 1);
+        } else if (exact_forced || is_vk_or_cpu) {
+            if (exact_forced) setenv("LLB_EXACT", "1", 1);
             setenv("LLB_INKLING_DSPARK", "0", 1);
             setenv("LLB_INKLING_DSPARK_TREE", "0", 1);
         } else {
-            // Default lossless on-GPU DSpark ON in fast mode (overrideable via --no-dspark or LLB_INKLING_DSPARK=0).
+            // Default lossless on-GPU DSpark ON in fast mode on CUDA (overrideable via --no-dspark or LLB_INKLING_DSPARK=0).
             setenv("LLB_INKLING_DSPARK", "1", 0);
             setenv("LLB_INKLING_DSPARK_TREE", "0", 0);
         }
@@ -3287,6 +3509,10 @@ int main(int argc, char **argv) {
             // Default lossless Top-8 Native MTP K=4 in fast mode (overrideable via --mtp-k 0 or LLB_Q4_MTP_K=0).
             setenv("LLB_Q4_MTP_K", "4", 0);
         }
+        const char *mk = getenv("LLB_Q4_MTP_K");
+        int kv = (mk && *mk) ? atoi(mk) : 0;
+        tel.mtp_k = kv > 0 ? kv : 0;
+        tel.mtp_enabled = (!is_vk_or_cpu && tel.mtp_k > 0) ? 1 : 0;
     }
 
     const char *mpe = getenv("LLB_METRICS_PORT");
@@ -3312,7 +3538,8 @@ int main(int argc, char **argv) {
         alias = s ? s + 1 : g;
     }
     char *defargs[] = {"--threads", "16", "--", getenv("SYS1_SIDECAR"), "0", "--steps", "4096"};
-    char *inkargs[] = {"--inkling", (char *)getenv("LLB_GGUF"), "--ctx", "8192"};
+    char *inkargs[] = {"--inkling", (char *)getenv("LLB_GGUF"), "--ctx", "8192", "--serve-stdio"};
+    char *g4args[]  = {"--gemma4", "--ctx", "8192"};
 #ifdef __APPLE__
     char *q4args[]  = {"--serve", "--ctx", "8192"};
     char q4_metal_path[512];
@@ -3330,8 +3557,9 @@ int main(int argc, char **argv) {
     char *q4args[]  = {"--qwen4", "--ctx", "8192"};
 #endif
     if (!eargs) {
-        if (inkling_mode) { eargs = inkargs; ean = 4; }
+        if (inkling_mode) { eargs = inkargs; ean = 5; }
         else if (qwen4_mode) { eargs = q4args; ean = 3; }
+        else if (gemma4_mode) { eargs = g4args; ean = 3; }
         else {
             if (!defargs[3]) fprintf(stderr, "serve: no engine args and SYS1_SIDECAR unset\n"), exit(2);
             eargs = defargs, ean = 7;
@@ -3401,8 +3629,8 @@ int main(int argc, char **argv) {
     if (vis_tower && vis_preload) { pthread_mutex_lock(&vis_lock); vis_daemon_start_locked(); pthread_mutex_unlock(&vis_lock); }
     whisper_start();
     see_cfg_init(), hear_cfg_init();
-    logf_("listening on http://%s:%d model=%s engine=%s slots=%d mode=%s%s%s",
-          host, port, alias, engine, n_slots, (decide_path > 0 || prefill_fast) ? "fast" : "exact",
+    logf_("listening on http://%s:%d model=%s backend=%s arch=%s engine=%s slots=%d mode=%s%s%s",
+          host, port, alias, backend_kind, arch_name(), engine, n_slots, (decide_path > 0 || prefill_fast) ? "fast" : "exact",
           structured_on ? " structured=on" : "",
           inkling_mode ? (tel.dspark_enabled ? (tel.dspark_tree ? " dspark=tree16" : " dspark=block8") : " dspark=off") : "");
 

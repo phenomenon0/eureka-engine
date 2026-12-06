@@ -1,5 +1,7 @@
-//! `eureka vision` — Unified Native Perception CLI (SAM 3/2.1, Video Tracking,
-//! RT-DETR/RF-DETR/D-FINE, Grounding-DINO/OWL-v2, YOLOv11/12, Depth Anything V2/V3).
+//! `eureka vision` — Unified Native Perception CLI across all 17 paradigms:
+//! SAM 3 / SAM 2.1, ByteTrack+SAM3 Hybrid Video Tracking,
+//! RT-DETR / RF-DETR / D-FINE / DEIM, Grounding-DINO / OWL-v2 / YOLO-World,
+//! YOLOv11 / YOLOv12 / YOLOv11-Pose / YOLOv11-OBB, Depth Anything V2/V3 / Depth-Pro.
 
 use std::collections::BTreeMap;
 use std::process::Command;
@@ -22,28 +24,42 @@ pub struct VisionRequest {
 pub fn print_vision_help() {
     println!(
         "Usage: eureka vision <COMMAND> [OPTIONS]\n\n\
-         Commands:\n\
-           health                           Query native perception server health & architectures\n\
+         Commands (17 Native Perception Paradigms):\n\
+           health                           Query native perception server health & all 17 architectures\n\
            segment [IMAGE] [OPTIONS]        SAM 3 / SAM 2.1 concept, point, or box segmentation\n\
-           track <ACTION> [IMAGE] [OPTIONS] SAM 3 streaming video tracker (start|step|close|list)\n\
-           detect  [IMAGE] [OPTIONS]        Unified detector (rtdetr|rfdetr|dfine|gdino|owlv2|yolo11|yolo12)\n\
-           depth   [IMAGE] [OPTIONS]        Dense monocular depth (depthv2|depthv3)\n\
+           track <ACTION> [IMAGE] [OPTIONS] ByteTrack+SAM3 hybrid / SAM 3 video tracker (start|step|close|list)\n\
+           detect  [IMAGE] [OPTIONS]        Unified detector (deim|yolo-world|rtdetr|rfdetr|dfine|gdino|owlv2|yolo11|yolo12|yolo11-pose|yolo11-obb)\n\
+           depth   [IMAGE] [OPTIONS]        Monocular & metric depth (depth-pro|depthv3|depthv2)\n\
            probe   <MODEL.safetensors>      Inspect & auto-detect safetensors vision schema\n\n\
          Common Options:\n\
            -m, --model <ALIAS|PATH>         Model alias or .safetensors path (default per command)\n\
-           -p, --prompt, --text <TEXT>      Open-vocabulary concept / detection prompt\n\
+           -p, --prompt, --text <TEXT>      Open-vocabulary concept / detection prompt (YOLO-World, GroundingDINO, SAM 3)\n\
            --score <0..1>                   Detection score threshold (default: 0.25)\n\
            --presence <0..1>                SAM 3 presence hallucination gate (default: 0.45)\n\
            --iou <0..1>                     NMS IoU threshold (default: 0.45)\n\
            --max-dets <N>                   Maximum detections to return (default: 32)\n\
            --point <X,Y[,LABEL]>            SAM 3 point prompt (label: 1=fg, 0=bg)\n\
            --box <X1,Y1,X2,Y2>              SAM 3 box prompt\n\
+           --focal-px <FLOAT>               Optional camera focal length in pixels (Depth-Pro metric depth)\n\
+           --tracker <sam3|bytetrack-sam3>  Video tracker backend (default: sam3; bytetrack-sam3 for hybrid Re-ID)\n\
            --session <ID>                   Video tracker session ID (for `track step|close`)\n\
            --occluded                       Mark synthetic test frame as occluded\n\
            --out <PATH>                     Output PNG path (for `--local` mode)\n\
            --port <PORT>                    Eureka daemon port (default: config port)\n\
            --local                          Run directly via local `ec-perception-cli` binary"
     );
+}
+
+pub fn normalize_vision_model(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "yoloworld" | "yolo-world" | "yolo_world" => "yolo_world".into(),
+        "depthpro" | "depth-pro" | "depth_pro" => "depth_pro".into(),
+        "bytetrack+sam3" | "bytetrack-sam3" | "bytetrack_sam3" | "bytetrack" => "bytetrack_sam3".into(),
+        "yolo11-obb" | "yolo11_obb" | "obb" => "yolo11_obb".into(),
+        "yolo11-pose" | "yolo11_pose" | "pose" => "yolo11_pose".into(),
+        "deim" => "deim".into(),
+        _ => raw.to_string(),
+    }
 }
 
 fn parse_point(spec: &str) -> Result<(f64, f64, i64), String> {
@@ -159,6 +175,7 @@ pub fn build_vision_request(args: &[String], default_port: u16) -> Result<Vision
             let mut max_dets: Option<u64> = None;
             let mut point: Option<(f64, f64, i64)> = None;
             let mut bbox: Option<(f64, f64, f64, f64)> = None;
+            let mut focal_px: Option<f64> = None;
             let mut out_path: Option<String> = None;
             let mut exact = false;
 
@@ -223,6 +240,18 @@ pub fn build_vision_request(args: &[String], default_port: u16) -> Result<Vision
                         i += 1;
                         bbox = Some(parse_box(rest.get(i).ok_or("--box requires X1,Y1,X2,Y2")?)?);
                     }
+                    "--focal-px" => {
+                        i += 1;
+                        let v: f64 = rest
+                            .get(i)
+                            .ok_or("--focal-px requires a positive number")?
+                            .parse()
+                            .map_err(|_| "invalid --focal-px")?;
+                        if !v.is_finite() || v <= 0.0 {
+                            return Err("--focal-px must be finite and > 0".into());
+                        }
+                        focal_px = Some(v);
+                    }
                     "--out" => {
                         i += 1;
                         out_path = Some(rest.get(i).ok_or("--out requires a path")?.clone());
@@ -257,7 +286,7 @@ pub fn build_vision_request(args: &[String], default_port: u16) -> Result<Vision
                 "detect" => "rtdetr",
                 _ => "depthv3",
             };
-            let mdl = model.unwrap_or_else(|| def_model.to_string());
+            let mdl = normalize_vision_model(&model.unwrap_or_else(|| def_model.to_string()));
 
             let mut local_args = Vec::new();
             if local {
@@ -314,6 +343,9 @@ pub fn build_vision_request(args: &[String], default_port: u16) -> Result<Vision
                 map.insert("box_x2".into(), JsonValue::Number(x2));
                 map.insert("box_y2".into(), JsonValue::Number(y2));
             }
+            if let Some(fp) = focal_px {
+                map.insert("focal_px".into(), JsonValue::Number(fp));
+            }
 
             Ok(VisionRequest {
                 method: "POST".into(),
@@ -345,9 +377,9 @@ pub fn build_vision_request(args: &[String], default_port: u16) -> Result<Vision
             let mut i = 1;
             while i < rest.len() {
                 match rest[i].as_str() {
-                    "-m" | "--model" => {
+                    "-m" | "--model" | "--tracker" => {
                         i += 1;
-                        model = rest.get(i).ok_or("--model requires a value")?.clone();
+                        model = normalize_vision_model(rest.get(i).ok_or("--model/--tracker requires a value")?);
                     }
                     "-p" | "--prompt" | "--text" => {
                         i += 1;
@@ -564,5 +596,30 @@ mod tests {
         let p = build_vision_request(&svec(&["probe", "/tmp/sam3.safetensors"]), 8090).unwrap();
         assert!(p.local);
         assert_eq!(p.local_args, vec!["probe", "/tmp/sam3.safetensors"]);
+    }
+
+    #[test]
+    fn supports_all_new_17_perception_paradigms() {
+        let deim = build_vision_request(&svec(&["detect", "frame.png", "--model", "deim", "--score", "0.3"]), 8090).unwrap();
+        assert_eq!(deim.body.unwrap().get_str("model"), Some("deim"));
+
+        let yw = build_vision_request(&svec(&["detect", "frame.png", "--model", "YOLO-World", "--prompt", "person . drone"]), 8090).unwrap();
+        let ywb = yw.body.unwrap();
+        assert_eq!(ywb.get_str("model"), Some("yolo_world"));
+        assert_eq!(ywb.get_str("prompt"), Some("person . drone"));
+
+        let obb = build_vision_request(&svec(&["detect", "--model", "yolo11-obb"]), 8090).unwrap();
+        assert_eq!(obb.body.unwrap().get_str("model"), Some("yolo11_obb"));
+
+        let pose = build_vision_request(&svec(&["detect", "--model", "yolo11-pose"]), 8090).unwrap();
+        assert_eq!(pose.body.unwrap().get_str("model"), Some("yolo11_pose"));
+
+        let dpro = build_vision_request(&svec(&["depth", "scene.png", "--model", "depth-pro", "--focal-px", "720.5"]), 8090).unwrap();
+        let dpb = dpro.body.unwrap();
+        assert_eq!(dpb.get_str("model"), Some("depth_pro"));
+        assert_eq!(dpb.get("focal_px").and_then(|v| v.as_f64()), Some(720.5));
+
+        let bt = build_vision_request(&svec(&["track", "start", "frame0.png", "--tracker", "ByteTrack+SAM3"]), 8090).unwrap();
+        assert_eq!(bt.body.unwrap().get_str("model"), Some("bytetrack_sam3"));
     }
 }

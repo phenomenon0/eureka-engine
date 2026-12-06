@@ -1209,6 +1209,12 @@ fn serve_mock_creative(stream: &mut TcpStream, req: &HttpRequest) {
                             JsonValue::from("YOLOv12"),
                             JsonValue::from("Depth-Anything-V2"),
                             JsonValue::from("Depth-Anything-V3"),
+                            JsonValue::from("YOLOv11-Pose"),
+                            JsonValue::from("YOLOv11-OBB"),
+                            JsonValue::from("DEIM"),
+                            JsonValue::from("YOLO-World"),
+                            JsonValue::from("Depth-Pro"),
+                            JsonValue::from("ByteTrack+SAM3"),
                         ]),
                     ),
                     ("mock", JsonValue::from(true)),
@@ -1297,16 +1303,24 @@ fn serve_mock_creative(stream: &mut TcpStream, req: &HttpRequest) {
             );
         }
         "/v1/vision/depth" => {
+            let depth_model = parsed.get_str("model").unwrap_or("depthv3");
+            let is_pro = depth_model.eq_ignore_ascii_case("depth_pro")
+                || depth_model.eq_ignore_ascii_case("depth-pro")
+                || depth_model.eq_ignore_ascii_case("depthpro");
+            let focal = parsed.get("focal_px").and_then(|v| v.as_f64()).unwrap_or(712.4);
             http::write_json(
                 stream,
                 200,
                 &JsonValue::from_pairs([
                     ("ok", JsonValue::from(true)),
-                    ("arch", JsonValue::from("Depth-Anything-V3")),
+                    ("arch", JsonValue::from(if is_pro { "Depth-Pro" } else { "Depth-Anything-V3" })),
                     ("width", JsonValue::from(64u64)),
                     ("height", JsonValue::from(64u64)),
                     ("min_depth", JsonValue::Number(1.45)),
                     ("max_depth", JsonValue::Number(1.62)),
+                    ("metric", JsonValue::from(is_pro)),
+                    ("focal_px", JsonValue::Number(focal)),
+                    ("fov_deg", JsonValue::Number(53.1)),
                     ("has_confidence", JsonValue::from(true)),
                     ("depth_url", JsonValue::from("/artifacts/mock_depth.png")),
                     ("mock", JsonValue::from(true)),
@@ -1411,5 +1425,18 @@ mod vision_route_tests {
         assert_eq!(timings.get_bool("dspark_enabled"), Some(true));
         assert!(timings.get("dspark_alpha").and_then(|v| v.as_f64()).unwrap_or(0.0) > 1.0);
         assert!(timings.get("predicted_per_second").and_then(|v| v.as_f64()).unwrap_or(0.0) > 100.0);
+    }
+
+    #[test]
+    fn mock_server_advertises_all_17_vision_paradigms_and_depth_pro() {
+        let (st_h, j_h) = call_mock("GET", "/v1/vision/health", "");
+        assert_eq!(st_h, 200);
+        let archs = j_h.get("architectures").and_then(|v| v.as_array()).unwrap();
+        assert_eq!(archs.len(), 17);
+        let (st_dp, j_dp) = call_mock("POST", "/v1/vision/depth", r#"{"model":"depth_pro","focal_px":800.0}"#);
+        assert_eq!(st_dp, 200);
+        assert_eq!(j_dp.get_str("arch"), Some("Depth-Pro"));
+        assert_eq!(j_dp.get_bool("metric"), Some(true));
+        assert_eq!(j_dp.get("focal_px").and_then(|v| v.as_f64()), Some(800.0));
     }
 }
