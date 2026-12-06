@@ -4,6 +4,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "ec_bpe.h"
+#include "ec_json.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -57,26 +58,6 @@ static uint64_t fnv1a_bytes(const char *s, size_t n) {
   return h;
 }
 
-static int utf8_encode_cp(uint32_t cp, char out[4]) {
-  if (cp < 0x80) { out[0] = (char)cp; return 1; }
-  if (cp < 0x800) {
-    out[0] = (char)(0xC0 | (cp >> 6));
-    out[1] = (char)(0x80 | (cp & 0x3F));
-    return 2;
-  }
-  if (cp < 0x10000) {
-    out[0] = (char)(0xE0 | (cp >> 12));
-    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[2] = (char)(0x80 | (cp & 0x3F));
-    return 3;
-  }
-  out[0] = (char)(0xF0 | (cp >> 18));
-  out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-  out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-  out[3] = (char)(0x80 | (cp & 0x3F));
-  return 4;
-}
-
 static void init_gpt2_byte_table(ec_bpe_t *t) {
   int direct[256] = {0};
   for (int b = '!'; b <= '~'; b++) direct[b] = 1;
@@ -85,7 +66,7 @@ static void init_gpt2_byte_table(ec_bpe_t *t) {
   uint32_t extra = 256;
   for (int b = 0; b < 256; b++) {
     uint32_t cp = direct[b] ? (uint32_t)b : extra++;
-    t->byte_to_len[b] = (uint8_t)utf8_encode_cp(cp, t->byte_to_utf8[b]);
+    t->byte_to_len[b] = (uint8_t)ec_utf8_encode_cp(cp, t->byte_to_utf8[b]);
   }
 }
 
@@ -93,7 +74,9 @@ static uint32_t pool_append(char **pool, size_t *len, size_t *cap, const char *s
   if (*len + n + 1 > *cap) {
     size_t nc = (*cap == 0) ? (1ULL << 20) : (*cap * 2);
     while (nc < *len + n + 1) nc *= 2;
-    *pool = (char *)realloc(*pool, nc);
+    char *np = (char *)realloc(*pool, nc);
+    if (!np) return UINT32_MAX;
+    *pool = np;
     *cap = nc;
   }
   uint32_t off = (uint32_t)*len;
@@ -106,6 +89,7 @@ static uint32_t pool_append(char **pool, size_t *len, size_t *cap, const char *s
 static void vocab_put(ec_bpe_t *t, const char *s, size_t n, int32_t id) {
   if (n > 65535) return;
   uint32_t off = pool_append(&t->vocab_pool, &t->vocab_pool_len, &t->vocab_pool_cap, s, n);
+  if (off == UINT32_MAX) return;
   uint32_t idx = (uint32_t)(fnv1a_bytes(s, n) & t->vocab_mask);
   while (t->vocab_tab[idx].id != -1) {
     if (t->vocab_tab[idx].len == n && memcmp(t->vocab_pool + t->vocab_tab[idx].off, s, n) == 0) {
@@ -133,6 +117,7 @@ static int32_t vocab_get(const ec_bpe_t *t, const char *s, size_t n) {
 static void merge_put(ec_bpe_t *t, const char *s, size_t n, int32_t rank) {
   if (n > 65535) return;
   uint32_t off = pool_append(&t->merge_pool, &t->merge_pool_len, &t->merge_pool_cap, s, n);
+  if (off == UINT32_MAX) return;
   uint32_t idx = (uint32_t)(fnv1a_bytes(s, n) & t->merge_mask);
   while (t->merge_tab[idx].rank != -1) {
     idx = (idx + 1) & t->merge_mask;
@@ -159,62 +144,6 @@ static int32_t merge_get(const ec_bpe_t *t, const char *a, size_t la, const char
   return -1;
 }
 
-static int hex_val(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-// Parse a JSON string starting at *pp (which points to opening '"') into out[cap].
-// Handles \uXXXX (including UTF-16 surrogate pairs) and standard JSON escapes.
-static int parse_json_str(const char **pp, char *out, size_t cap, size_t *out_len) {
-  const char *p = *pp;
-  if (*p != '"') return -1;
-  p++;
-  size_t n = 0;
-  while (*p && *p != '"') {
-    if (*p == '\\') {
-      p++;
-      if (!*p) return -1;
-      char c = *p++;
-      if (c == 'n') { if (n + 1 < cap) out[n++] = '\n'; }
-      else if (c == 'r') { if (n + 1 < cap) out[n++] = '\r'; }
-      else if (c == 't') { if (n + 1 < cap) out[n++] = '\t'; }
-      else if (c == 'b') { if (n + 1 < cap) out[n++] = '\b'; }
-      else if (c == 'f') { if (n + 1 < cap) out[n++] = '\f'; }
-      else if (c == '"' || c == '\\' || c == '/') { if (n + 1 < cap) out[n++] = c; }
-      else if (c == 'u') {
-        if (!p[0] || !p[1] || !p[2] || !p[3]) return -1;
-        uint32_t cp = (uint32_t)((hex_val(p[0]) << 12) | (hex_val(p[1]) << 8) | (hex_val(p[2]) << 4) | hex_val(p[3]));
-        p += 4;
-        if (cp >= 0xD800 && cp <= 0xDBFF && p[0] == '\\' && p[1] == 'u') {
-          p += 2;
-          uint32_t lo = (uint32_t)((hex_val(p[0]) << 12) | (hex_val(p[1]) << 8) | (hex_val(p[2]) << 4) | hex_val(p[3]));
-          p += 4;
-          cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-        }
-        char u[4];
-        int ul = utf8_encode_cp(cp, u);
-        if (n + (size_t)ul < cap) { memcpy(out + n, u, (size_t)ul); n += (size_t)ul; }
-      }
-    } else {
-      if (n + 1 < cap) out[n++] = *p;
-      p++;
-    }
-  }
-  if (*p != '"') return -1;
-  out[n] = '\0';
-  if (out_len) *out_len = n;
-  *pp = p + 1;
-  return 0;
-}
-
-static const char *skip_ws(const char *p) {
-  while (*p && (*p == ' ' || *p == '\n' || *p == '\r' || *p == '\t')) p++;
-  return p;
-}
-
 static int cmp_special_desc(const void *a, const void *b) {
   return ((const ec_special_t *)b)->len - ((const ec_special_t *)a)->len;
 }
@@ -232,17 +161,18 @@ ec_bpe_t *ec_bpe_load(const char *path) {
   fclose(fp);
 
   ec_bpe_t *t = (ec_bpe_t *)calloc(1, sizeof *t);
+  if (!t) { free(js); return NULL; }
   init_gpt2_byte_table(t);
   t->pad_id = 151643;
   // Scale open-addressing hash tables for large tokenizers (e.g. Gemma-3: 262K vocab, 515K merges!)
   uint32_t vcap = (sz > 16 * 1024 * 1024) ? (1U << 20) : (1U << 19);
   t->vocab_mask = vcap - 1;
   t->vocab_tab = (ec_vocab_slot_t *)malloc(vcap * sizeof(ec_vocab_slot_t));
-  for (uint32_t i = 0; i < vcap; i++) t->vocab_tab[i].id = -1;
-
   uint32_t mcap = (sz > 16 * 1024 * 1024) ? (1U << 21) : (1U << 19);
   t->merge_mask = mcap - 1;
   t->merge_tab = (ec_merge_slot_t *)malloc(mcap * sizeof(ec_merge_slot_t));
+  if (!t->vocab_tab || !t->merge_tab) { ec_bpe_free(t); free(js); return NULL; }
+  for (uint32_t i = 0; i < vcap; i++) t->vocab_tab[i].id = -1;
   for (uint32_t i = 0; i < mcap; i++) t->merge_tab[i].rank = -1;
 
   // 1. Parse "added_tokens": [ { "id": ..., "content": ... }, ... ]
@@ -252,7 +182,7 @@ ec_bpe_t *ec_bpe_load(const char *path) {
     if (ap) {
       ap++;
       while (*ap && *ap != ']') {
-        ap = skip_ws(ap);
+        ec_json_skip_ws(&ap, NULL);
         if (*ap != '{') { ap++; continue; }
         const char *end = strchr(ap, '}');
         if (!end) break;
@@ -263,12 +193,15 @@ ec_bpe_t *ec_bpe_load(const char *path) {
           int32_t id = idp ? (int32_t)strtol(idp + 1, NULL, 10) : -1;
           cp = strchr(cp, ':');
           if (cp) {
-            cp = skip_ws(cp + 1);
+            cp++;
             char sbuf[128]; size_t slen = 0;
-            if (parse_json_str(&cp, sbuf, sizeof sbuf, &slen) == 0 && id >= 0 && slen > 0 && slen < 63) {
+            if (ec_json_read_str_len(&cp, NULL, sbuf, sizeof sbuf, &slen) == 0 && id >= 0 && slen > 0 && slen < 63) {
               if (t->n_specials == t->cap_specials) {
-                t->cap_specials = t->cap_specials ? t->cap_specials * 2 : 64;
-                t->specials = (ec_special_t *)realloc(t->specials, (size_t)t->cap_specials * sizeof(ec_special_t));
+                int ncap = t->cap_specials ? t->cap_specials * 2 : 64;
+                ec_special_t *ns = (ec_special_t *)realloc(t->specials, (size_t)ncap * sizeof(ec_special_t));
+                if (!ns) { ec_bpe_free(t); free(js); return NULL; }
+                t->specials = ns;
+                t->cap_specials = ncap;
               }
               memcpy(t->specials[t->n_specials].text, sbuf, slen + 1);
               t->specials[t->n_specials].len = (int)slen;
@@ -294,13 +227,14 @@ ec_bpe_t *ec_bpe_load(const char *path) {
       vp++;
       char key[512]; size_t klen = 0;
       while (*vp) {
-        vp = skip_ws(vp);
+        ec_json_skip_ws(&vp, NULL);
         if (*vp == '}') { vp++; break; }
         if (*vp == ',') { vp++; continue; }
-        if (parse_json_str(&vp, key, sizeof key, &klen) != 0) break;
-        vp = skip_ws(vp);
+        if (ec_json_read_str_len(&vp, NULL, key, sizeof key, &klen) != 0) break;
+        ec_json_skip_ws(&vp, NULL);
         if (*vp != ':') break;
-        vp = skip_ws(vp + 1);
+        vp++;
+        ec_json_skip_ws(&vp, NULL);
         char *ep = NULL;
         long id = strtol(vp, &ep, 10);
         if (!ep || ep == vp) break;
@@ -320,21 +254,21 @@ ec_bpe_t *ec_bpe_load(const char *path) {
       char s1[256], s2[256], comb[512];
       size_t l1 = 0, l2 = 0;
       while (*mg) {
-        mg = skip_ws(mg);
+        ec_json_skip_ws(&mg, NULL);
         if (*mg == ']') break;
         if (*mg == ',') { mg++; continue; }
         if (*mg == '"') {
-          if (parse_json_str(&mg, comb, sizeof comb, &l1) != 0) break;
+          if (ec_json_read_str_len(&mg, NULL, comb, sizeof comb, &l1) != 0) break;
           char *sp = (char *)memchr(comb, ' ', l1);
           if (sp) *sp = '\x1F';
           merge_put(t, comb, l1, rank++);
         } else if (*mg == '[') {
-          mg = skip_ws(mg + 1);
-          if (parse_json_str(&mg, s1, sizeof s1, &l1) != 0) break;
-          mg = skip_ws(mg);
-          if (*mg == ',') mg = skip_ws(mg + 1);
-          if (parse_json_str(&mg, s2, sizeof s2, &l2) != 0) break;
-          mg = skip_ws(mg);
+          mg++;
+          if (ec_json_read_str_len(&mg, NULL, s1, sizeof s1, &l1) != 0) break;
+          ec_json_skip_ws(&mg, NULL);
+          if (*mg == ',') mg++;
+          if (ec_json_read_str_len(&mg, NULL, s2, sizeof s2, &l2) != 0) break;
+          ec_json_skip_ws(&mg, NULL);
           if (*mg == ']') mg++;
           if (l1 + 1 + l2 < sizeof comb) {
             memcpy(comb, s1, l1);
@@ -365,6 +299,39 @@ void ec_bpe_free(ec_bpe_t *t) {
   free(t);
 }
 
+// Shared greedy lowest-rank BPE merge loop (used by GPT-2 BPE and Gemma-3 SP BPE)
+static int bpe_merge_loop(
+    const ec_bpe_t *t, char **syms, size_t *slens, int n,
+    char *arena, size_t *arena_used, size_t arena_cap) {
+  while (n > 1) {
+    int best_i = -1;
+    int32_t best_rank = 0x7fffffff;
+    for (int i = 0; i + 1 < n; i++) {
+      int32_t r = merge_get(t, syms[i], slens[i], syms[i + 1], slens[i + 1]);
+      if (r >= 0 && r < best_rank) {
+        best_rank = r;
+        best_i = i;
+      }
+    }
+    if (best_i < 0) break;
+    size_t nl = slens[best_i] + slens[best_i + 1];
+    if (*arena_used + nl + 1 > arena_cap) break;
+    char *merged = arena + *arena_used;
+    memcpy(merged, syms[best_i], slens[best_i]);
+    memcpy(merged + slens[best_i], syms[best_i + 1], slens[best_i + 1]);
+    merged[nl] = '\0';
+    *arena_used += nl + 1;
+    syms[best_i] = merged;
+    slens[best_i] = nl;
+    for (int j = best_i + 1; j + 1 < n; j++) {
+      syms[j] = syms[j + 1];
+      slens[j] = slens[j + 1];
+    }
+    n--;
+  }
+  return n;
+}
+
 // Run GPT-2 byte-level BPE on a single pre-tokenized chunk [s, s+len)
 static int bpe_encode_chunk(const ec_bpe_t *t, const char *s, size_t len, int32_t *out, int max_out) {
   if (len == 0 || max_out <= 0) return 0;
@@ -389,33 +356,7 @@ static int bpe_encode_chunk(const ec_bpe_t *t, const char *s, size_t len, int32_
     n++;
   }
 
-  // Greedy lowest-rank BPE merge loop
-  while (n > 1) {
-    int best_i = -1;
-    int32_t best_rank = 0x7fffffff;
-    for (int i = 0; i + 1 < n; i++) {
-      int32_t r = merge_get(t, syms[i], slens[i], syms[i + 1], slens[i + 1]);
-      if (r >= 0 && r < best_rank) {
-        best_rank = r;
-        best_i = i;
-      }
-    }
-    if (best_i < 0) break;
-    size_t nl = slens[best_i] + slens[best_i + 1];
-    if (arena_used + nl + 1 > sizeof arena) break;
-    char *merged = arena + arena_used;
-    memcpy(merged, syms[best_i], slens[best_i]);
-    memcpy(merged + slens[best_i], syms[best_i + 1], slens[best_i + 1]);
-    merged[nl] = '\0';
-    arena_used += nl + 1;
-    syms[best_i] = merged;
-    slens[best_i] = nl;
-    for (int j = best_i + 1; j + 1 < n; j++) {
-      syms[j] = syms[j + 1];
-      slens[j] = slens[j + 1];
-    }
-    n--;
-  }
+  n = bpe_merge_loop(t, syms, slens, n, arena, &arena_used, sizeof arena);
 
   int written = 0;
   for (int i = 0; i < n && written < max_out; i++) {
@@ -705,33 +646,7 @@ int ec_bpe_encode_gemma3(
     pos = nxt;
   }
 
-  // Standard greedy lowest-rank BPE merge loop
-  while (n > 1) {
-    int best_i = -1;
-    int32_t best_rank = 0x7fffffff;
-    for (int i = 0; i + 1 < n; i++) {
-      int32_t r = merge_get(tok, syms[i], slens[i], syms[i + 1], slens[i + 1]);
-      if (r >= 0 && r < best_rank) {
-        best_rank = r;
-        best_i = i;
-      }
-    }
-    if (best_i < 0) break;
-    size_t nl = slens[best_i] + slens[best_i + 1];
-    if (arena_used + nl + 1 > arena_cap) break;
-    char *merged = arena + arena_used;
-    memcpy(merged, syms[best_i], slens[best_i]);
-    memcpy(merged + slens[best_i], syms[best_i + 1], slens[best_i + 1]);
-    merged[nl] = '\0';
-    arena_used += nl + 1;
-    syms[best_i] = merged;
-    slens[best_i] = nl;
-    for (int j = best_i + 1; j + 1 < n; j++) {
-      syms[j] = syms[j + 1];
-      slens[j] = slens[j + 1];
-    }
-    n--;
-  }
+  n = bpe_merge_loop(tok, syms, slens, n, arena, &arena_used, arena_cap);
 
   int32_t unk_id = vocab_get(tok, "<unk>", 5);
   if (unk_id < 0) unk_id = 3;

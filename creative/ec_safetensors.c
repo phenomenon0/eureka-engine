@@ -3,7 +3,9 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "ec_safetensors.h"
+#include "ec_json.h"
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,84 +45,18 @@ static const char *dtype_str(ec_dtype_t dt) {
   }
 }
 
-typedef struct {
-  const char *p;
-  const char *end;
-} js_cur_t;
-
-static void skip_ws(js_cur_t *c) {
-  while (c->p < c->end && (*c->p == ' ' || *c->p == '\t' || *c->p == '\n' || *c->p == '\r')) c->p++;
-}
-
-static int parse_str(js_cur_t *c, char *buf, size_t cap) {
-  skip_ws(c);
-  if (c->p >= c->end || *c->p != '"') return -1;
-  c->p++;
-  size_t n = 0;
-  while (c->p < c->end && *c->p != '"') {
-    char ch = *c->p++;
-    if (ch == '\\') {
-      if (c->p >= c->end) return -1;
-      ch = *c->p++;
-    }
-    if (buf && n + 1 < cap) buf[n++] = ch;
-  }
-  if (c->p >= c->end || *c->p != '"') return -1;
-  c->p++;
-  if (buf && cap > 0) buf[n] = '\0';
-  return 0;
-}
-
-static int parse_u64(js_cur_t *c, uint64_t *out) {
-  skip_ws(c);
-  if (c->p >= c->end || *c->p < '0' || *c->p > '9') return -1;
+static int parse_u64(const char **pp, const char *end, uint64_t *out) {
+  ec_json_skip_ws(pp, end);
+  const char *p = *pp;
+  if (p >= end || *p < '0' || *p > '9') return -1;
   uint64_t v = 0;
-  while (c->p < c->end && *c->p >= '0' && *c->p <= '9') {
-    uint64_t d = (uint64_t)(*c->p++ - '0');
+  while (p < end && *p >= '0' && *p <= '9') {
+    uint64_t d = (uint64_t)(*p++ - '0');
     if (v > (UINT64_MAX - d) / 10ULL) return -1;
     v = v * 10ULL + d;
   }
+  *pp = p;
   *out = v;
-  return 0;
-}
-
-static int skip_val(js_cur_t *c, int depth) {
-  if (depth > 16) return -1;
-  skip_ws(c);
-  if (c->p >= c->end) return -1;
-  if (*c->p == '"') return parse_str(c, NULL, 0);
-  if (*c->p == '{') {
-    c->p++;
-    skip_ws(c);
-    if (c->p < c->end && *c->p == '}') { c->p++; return 0; }
-    while (c->p < c->end) {
-      if (parse_str(c, NULL, 0)) return -1;
-      skip_ws(c);
-      if (c->p >= c->end || *c->p != ':') return -1;
-      c->p++;
-      if (skip_val(c, depth + 1)) return -1;
-      skip_ws(c);
-      if (c->p < c->end && *c->p == ',') { c->p++; continue; }
-      if (c->p < c->end && *c->p == '}') { c->p++; return 0; }
-      return -1;
-    }
-    return -1;
-  }
-  if (*c->p == '[') {
-    c->p++;
-    skip_ws(c);
-    if (c->p < c->end && *c->p == ']') { c->p++; return 0; }
-    while (c->p < c->end) {
-      if (skip_val(c, depth + 1)) return -1;
-      skip_ws(c);
-      if (c->p < c->end && *c->p == ',') { c->p++; continue; }
-      if (c->p < c->end && *c->p == ']') { c->p++; return 0; }
-      return -1;
-    }
-    return -1;
-  }
-  while (c->p < c->end && *c->p != ',' && *c->p != '}' && *c->p != ']' && *c->p != ' ' && *c->p != '\n' && *c->p != '\r' && *c->p != '\t')
-    c->p++;
   return 0;
 }
 
@@ -149,84 +85,85 @@ int ec_st_open(ec_safetensors_t *st, const char *path, char *err, size_t err_cap
   st->entries = (ec_st_entry_t *)calloc(EC_ST_MAX_TENSORS, sizeof(ec_st_entry_t));
   if (!st->entries) { ec_st_close(st); set_err(err, err_cap, "st: OOM"); return -1; }
 
-  js_cur_t c = { (const char *)st->map_base + 8, (const char *)st->map_base + 8 + hdr_len };
-  skip_ws(&c);
-  if (c.p >= c.end || *c.p != '{') { ec_st_close(st); set_err(err, err_cap, "st: bad JSON root"); return -1; }
-  c.p++;
-  skip_ws(&c);
-  if (c.p < c.end && *c.p == '}') return 0;
+  const char *p = (const char *)st->map_base + 8;
+  const char *end = p + hdr_len;
+  ec_json_skip_ws(&p, end);
+  if (p >= end || *p != '{') { ec_st_close(st); set_err(err, err_cap, "st: bad JSON root"); return -1; }
+  p++;
+  ec_json_skip_ws(&p, end);
+  if (p < end && *p == '}') return 0;
 
-  while (c.p < c.end) {
+  while (p < end) {
     char key[160];
-    if (parse_str(&c, key, sizeof key)) { ec_st_close(st); set_err(err, err_cap, "st: bad key"); return -1; }
-    skip_ws(&c);
-    if (c.p >= c.end || *c.p != ':') { ec_st_close(st); set_err(err, err_cap, "st: expected colon"); return -1; }
-    c.p++;
+    if (ec_json_read_str(&p, end, key, sizeof key)) { ec_st_close(st); set_err(err, err_cap, "st: bad key"); return -1; }
+    ec_json_skip_ws(&p, end);
+    if (p >= end || *p != ':') { ec_st_close(st); set_err(err, err_cap, "st: expected colon"); return -1; }
+    p++;
     if (!strcmp(key, "__metadata__")) {
-      if (skip_val(&c, 0)) { ec_st_close(st); set_err(err, err_cap, "st: bad metadata"); return -1; }
+      if (ec_json_skip_val(&p, end, 0)) { ec_st_close(st); set_err(err, err_cap, "st: bad metadata"); return -1; }
     } else {
       if (st->n_tensors >= EC_ST_MAX_TENSORS) { ec_st_close(st); set_err(err, err_cap, "st: too many tensors"); return -1; }
       ec_st_entry_t *e = &st->entries[st->n_tensors];
       memset(e, 0, sizeof *e);
       snprintf(e->name, sizeof e->name, "%s", key);
 
-      skip_ws(&c);
-      if (c.p >= c.end || *c.p != '{') { ec_st_close(st); set_err(err, err_cap, "st: bad entry obj"); return -1; }
-      c.p++;
+      ec_json_skip_ws(&p, end);
+      if (p >= end || *p != '{') { ec_st_close(st); set_err(err, err_cap, "st: bad entry obj"); return -1; }
+      p++;
       int got_dt = 0, got_sh = 0, got_off = 0;
       uint64_t off_a = 0, off_b = 0;
-      while (c.p < c.end) {
+      while (p < end) {
         char fkey[32];
-        if (parse_str(&c, fkey, sizeof fkey)) { ec_st_close(st); set_err(err, err_cap, "st: bad field key"); return -1; }
-        skip_ws(&c);
-        if (c.p >= c.end || *c.p != ':') { ec_st_close(st); set_err(err, err_cap, "st: field colon"); return -1; }
-        c.p++;
+        if (ec_json_read_str(&p, end, fkey, sizeof fkey)) { ec_st_close(st); set_err(err, err_cap, "st: bad field key"); return -1; }
+        ec_json_skip_ws(&p, end);
+        if (p >= end || *p != ':') { ec_st_close(st); set_err(err, err_cap, "st: field colon"); return -1; }
+        p++;
         if (!strcmp(fkey, "dtype")) {
           char dts[16];
-          if (parse_str(&c, dts, sizeof dts) || parse_dtype(dts, &e->dtype)) {
+          if (ec_json_read_str(&p, end, dts, sizeof dts) || parse_dtype(dts, &e->dtype)) {
             ec_st_close(st); set_err(err, err_cap, "st: unsupported dtype"); return -1;
           }
           got_dt = 1;
         } else if (!strcmp(fkey, "shape")) {
-          skip_ws(&c);
-          if (c.p >= c.end || *c.p != '[') { ec_st_close(st); set_err(err, err_cap, "st: bad shape"); return -1; }
-          c.p++;
-          skip_ws(&c);
+          ec_json_skip_ws(&p, end);
+          if (p >= end || *p != '[') { ec_st_close(st); set_err(err, err_cap, "st: bad shape"); return -1; }
+          p++;
+          ec_json_skip_ws(&p, end);
           e->rank = 0;
-          if (c.p < c.end && *c.p == ']') { c.p++; }
+          if (p < end && *p == ']') { p++; }
           else {
-            while (c.p < c.end) {
+            while (p < end) {
               uint64_t dim = 0;
-              if (parse_u64(&c, &dim) || e->rank >= 5 || dim > INT32_MAX) {
+              if (parse_u64(&p, end, &dim) || e->rank >= 5 || dim > INT32_MAX) {
                 ec_st_close(st); set_err(err, err_cap, "st: shape dim invalid"); return -1;
               }
               e->shape[e->rank++] = (int64_t)dim;
-              skip_ws(&c);
-              if (c.p < c.end && *c.p == ',') { c.p++; continue; }
-              if (c.p < c.end && *c.p == ']') { c.p++; break; }
+              ec_json_skip_ws(&p, end);
+              if (p < end && *p == ',') { p++; continue; }
+              if (p < end && *p == ']') { p++; break; }
               ec_st_close(st); set_err(err, err_cap, "st: shape syntax"); return -1;
             }
           }
           got_sh = 1;
         } else if (!strcmp(fkey, "data_offsets")) {
-          skip_ws(&c);
-          if (c.p >= c.end || *c.p != '[') { ec_st_close(st); set_err(err, err_cap, "st: offsets"); return -1; }
-          c.p++;
-          if (parse_u64(&c, &off_a)) { ec_st_close(st); set_err(err, err_cap, "st: off0"); return -1; }
-          skip_ws(&c);
-          if (c.p >= c.end || *c.p != ',') { ec_st_close(st); set_err(err, err_cap, "st: off comma"); return -1; }
-          c.p++;
-          if (parse_u64(&c, &off_b)) { ec_st_close(st); set_err(err, err_cap, "st: off1"); return -1; }
-          skip_ws(&c);
-          if (c.p >= c.end || *c.p != ']') { ec_st_close(st); set_err(err, err_cap, "st: off end"); return -1; }
-          c.p++;
+          ec_json_skip_ws(&p, end);
+          if (p >= end || *p != '[') { ec_st_close(st); set_err(err, err_cap, "st: offsets"); return -1; }
+          p++;
+          if (parse_u64(&p, end, &off_a)) { ec_st_close(st); set_err(err, err_cap, "st: off0"); return -1; }
+          ec_json_skip_ws(&p, end);
+          if (p >= end || *p != ',') { ec_st_close(st); set_err(err, err_cap, "st: off comma"); return -1; }
+          p++;
+          if (parse_u64(&p, end, &off_b)) { ec_st_close(st); set_err(err, err_cap, "st: off1"); return -1; }
+          ec_json_skip_ws(&p, end);
+          if (p >= end || *p != ']') { ec_st_close(st); set_err(err, err_cap, "st: off end"); return -1; }
+          p++;
           got_off = 1;
         } else {
-          if (skip_val(&c, 0)) { ec_st_close(st); set_err(err, err_cap, "st: skip field"); return -1; }
+          if (ec_json_skip_val(&p, end, 0)) { ec_st_close(st); set_err(err, err_cap, "st: skip field"); return -1; }
         }
-        skip_ws(&c);
-        if (c.p < c.end && *c.p == ',') { c.p++; continue; }
-        if (c.p < c.end && *c.p == '}') { c.p++; break; }
+        ec_json_skip_ws(&p, end);
+        if (p < end && *p == ',') { p++; continue; }
+        if (p < end && *p == '}') { p++; break; }
         ec_st_close(st); set_err(err, err_cap, "st: entry close"); return -1;
       }
 
@@ -250,9 +187,9 @@ int ec_st_open(ec_safetensors_t *st, const char *path, char *err, size_t err_cap
       st->n_tensors++;
     }
 
-    skip_ws(&c);
-    if (c.p < c.end && *c.p == ',') { c.p++; continue; }
-    if (c.p < c.end && *c.p == '}') { c.p++; break; }
+    ec_json_skip_ws(&p, end);
+    if (p < end && *p == ',') { p++; continue; }
+    if (p < end && *p == '}') { p++; break; }
     ec_st_close(st); set_err(err, err_cap, "st: root syntax"); return -1;
   }
   return 0;
@@ -278,30 +215,67 @@ void ec_st_close(ec_safetensors_t *st) {
   memset(st, 0, sizeof *st);
 }
 
+static int st_hdr_appendf(char **buf, size_t *pos, size_t *cap, const char *fmt, ...) {
+  for (;;) {
+    va_list ap;
+    va_start(ap, fmt);
+    int need = vsnprintf(*buf + *pos, *cap - *pos, fmt, ap);
+    va_end(ap);
+    if (need < 0) return -1;
+    if ((size_t)need < *cap - *pos) {
+      *pos += (size_t)need;
+      return 0;
+    }
+    size_t req = *pos + (size_t)need + 1;
+    size_t nc = *cap ? *cap : 4096;
+    while (nc < req) {
+      if (nc > (SIZE_MAX >> 1)) return -1;
+      nc *= 2;
+    }
+    char *nb = (char *)realloc(*buf, nc);
+    if (!nb) return -1;
+    *buf = nb;
+    *cap = nc;
+  }
+}
+
 int ec_st_write_simple(
     const char *path,
     const char *const *names, const ec_dtype_t *dtypes,
     const int32_t *ranks, const int64_t shapes[][5],
     const void *const *datas, const uint64_t *nbytes,
     uint32_t n_tensors) {
+  if (!path || (n_tensors > 0 && (!names || !dtypes || !ranks || !shapes || !datas || !nbytes)))
+    return -1;
   size_t cap = 4096 + (size_t)n_tensors * 256;
   char *hdr = (char *)malloc(cap);
   if (!hdr) return -1;
   size_t pos = 0;
-  pos += (size_t)snprintf(hdr + pos, cap - pos, "{");
+  if (st_hdr_appendf(&hdr, &pos, &cap, "{") != 0) { free(hdr); return -1; }
   uint64_t off = 0;
   for (uint32_t i = 0; i < n_tensors; i++) {
-    pos += (size_t)snprintf(hdr + pos, cap - pos, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
-                            i ? "," : "", names[i], dtype_str(dtypes[i]));
+    if (!names[i] || ranks[i] < 0 || ranks[i] > 5 || nbytes[i] > UINT64_MAX - off) {
+      free(hdr); return -1;
+    }
+    char ename[512];
+    ec_json_esc(names[i], ename, sizeof ename);
+    if (st_hdr_appendf(&hdr, &pos, &cap, "%s\"%s\":{\"dtype\":\"%s\",\"shape\":[",
+                       i ? "," : "", ename, dtype_str(dtypes[i])) != 0) {
+      free(hdr); return -1;
+    }
     for (int32_t d = 0; d < ranks[i]; d++) {
-      pos += (size_t)snprintf(hdr + pos, cap - pos, "%s%lld", d ? "," : "", (long long)shapes[i][d]);
+      if (st_hdr_appendf(&hdr, &pos, &cap, "%s%lld", d ? "," : "", (long long)shapes[i][d]) != 0) {
+        free(hdr); return -1;
+      }
     }
     uint64_t end = off + nbytes[i];
-    pos += (size_t)snprintf(hdr + pos, cap - pos, "],\"data_offsets\":[%llu,%llu]}",
-                            (unsigned long long)off, (unsigned long long)end);
+    if (st_hdr_appendf(&hdr, &pos, &cap, "],\"data_offsets\":[%llu,%llu]}",
+                       (unsigned long long)off, (unsigned long long)end) != 0) {
+      free(hdr); return -1;
+    }
     off = end;
   }
-  pos += (size_t)snprintf(hdr + pos, cap - pos, "}");
+  if (st_hdr_appendf(&hdr, &pos, &cap, "}") != 0) { free(hdr); return -1; }
 
   FILE *f = fopen(path, "wb");
   if (!f) { free(hdr); return -1; }

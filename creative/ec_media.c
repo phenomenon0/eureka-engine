@@ -415,7 +415,9 @@ static double measure_k_weighted_lufs(const float *pcm_lr, int n_samples, int sr
   int blk = sr / 10; // 100ms hop blocks for gated loudness approximation
   if (blk < 64) blk = 64;
   int n_blk = (n_samples + blk - 1) / blk;
+  if (n_blk <= 0) return -70.0;
   double *blk_e = (double *)calloc((size_t)n_blk, sizeof(double));
+  if (!blk_e) return -70.0;
   for (int i = 0; i < n_samples; i++) {
     double l = bq_tick(&rlb, 0, bq_tick(&pre, 0, (double)pcm_lr[i * 2 + 0]));
     double r = bq_tick(&rlb, 1, bq_tick(&pre, 1, (double)pcm_lr[i * 2 + 1]));

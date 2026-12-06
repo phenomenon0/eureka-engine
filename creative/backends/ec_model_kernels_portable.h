@@ -6,6 +6,7 @@
 #pragma once
 #ifndef __CUDACC__
 
+#include "../ec_dit_common.cuh"
 #include "../ec_hal.h"
 #include "../ec_ops.h"
 #include <math.h>
@@ -16,17 +17,8 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
-int ec_vk_k_flux2_pack_qkv_rope(const float *qkv, int row_stride, const float *q_norm_w, const float *k_norm_w,
-    const float *rope_cos, const float *rope_sin, __half *Q_out, __half *K_out, __half *V_out,
-    int n_tok, int tok_off, int n_pad, int H, int D, float eps);
 int ec_vk_k_flux2_single_cat_q8g64(const float *attn_out, const float *lin1, int8_t *dst_q8, float *dst_sc,
     int N_tot, int E, int F);
-int ec_vk_k_nhwc_gn_stats(const float *x_nhwc, float *stats64, int M, int C);
-int ec_vk_k_nhwc_gn_apply_bf16(const float *x_nhwc, const float *stats64, const float *gamma, const float *beta,
-    uint16_t *y_bf16, int M, int C, float eps, int apply_silu);
-int ec_vk_k_upsample2x_nhwc_bf16(const float *x_nhwc, uint16_t *y_bf16, int H, int W, int C);
-int ec_vk_k_vae_mid_attn(const void *Q, const void *K, const void *V, uint16_t *O_bf16,
-    int S, int C, float scale, int is_bf16);
 int ec_vk_k_qwen3_qk_rope(const float *q_in, const float *k_in, const float *v_in,
     const float *q_norm_w, const float *k_norm_w, float *q_out, float *k_out, float *v_out,
     int L, int Hq, int Hkv, int D, float theta, float eps);
@@ -41,13 +33,9 @@ int ec_vk_flux2_swiglu_bf16(const float *in2h, uint16_t *out_h, int rows, int H)
 #endif
 #endif
 
-static inline float ecp_bf16_to_f32(uint16_t b) { return __uint_as_float(((uint32_t)b) << 16); }
-static inline uint16_t ecp_f32_to_bf16(float f) {
-  uint32_t u = __float_as_uint(f);
-  u += 0x7fffu + ((u >> 16) & 1u);
-  return (uint16_t)(u >> 16);
-}
-static inline float ecp_silu(float x) { return x / (1.0f + expf(-x)); }
+#define ecp_bf16_to_f32 ec_bf16_to_f32_h
+#define ecp_f32_to_bf16 ec_f32_to_bf16_h
+#define ecp_silu        ec_silu_h
 
 // --- 1. Shared Transformer Norms (route to ec_ops_*) ---
 static inline void ec_port_k_rmsnorm_bf16(
@@ -65,33 +53,6 @@ static inline void ec_port_k_as_rmsnorm_adaln(
     cudaStream_t s, const float *x, const float *w, const float *scale, const float *shift,
     float *y_f32, uint16_t *y_bf16, int rows, int dim, float eps) {
   ec_ops_rmsnorm_adaln(x, w, scale, shift, y_f32, y_bf16, rows, dim, eps, s);
-}
-
-static inline void ec_port_k_tr_layernorm(
-    cudaStream_t s, const float *x, const float *w, const float *b,
-    const float *adaln_scale, const float *adaln_shift,
-    float *y_f32, uint16_t *y_bf16, int rows, int dim, float eps, int apply_silu) {
-  ec_hal_sync_all_for_cpu(s);
-  EC_PAR_FOR_BEGIN(r, rows)
-    const float *xr = x + (long)r * dim;
-    float s1 = 0.0f, s2 = 0.0f;
-    for (int c = 0; c < dim; c++) { float v = xr[c]; s1 += v; s2 += v * v; }
-    float mean = s1 / (float)dim;
-    float var = fmaxf(0.0f, s2 / (float)dim - mean * mean);
-    float inv = rsqrtf(var + eps);
-    float *yf = y_f32 ? (y_f32 + (long)r * dim) : NULL;
-    uint16_t *yb = y_bf16 ? (y_bf16 + (long)r * dim) : NULL;
-    for (int c = 0; c < dim; c++) {
-      float v = (xr[c] - mean) * inv;
-      if (w) v = v * w[c] + b[c];
-      if (adaln_scale) v = v * (1.0f + adaln_scale[c]) + adaln_shift[c];
-      if (apply_silu) v = ecp_silu(v);
-      if (yf) yf[c] = v;
-      if (yb) yb[c] = ecp_f32_to_bf16(v);
-    }
-  EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(y_f32);
-  ec_hal_mark_host_dirty(y_bf16);
 }
 
 static inline void ec_port_k_wn_rmsnorm(
@@ -213,48 +174,6 @@ static inline void ec_port_k_qwen3_gqa_attn(
   ec_hal_mark_host_dirty(O_bf16);
 }
 
-static inline void ec_port_k_flux2_pack_qkv_rope(
-    cudaStream_t s, const float *qkv, int row_stride,
-    const float *q_norm_w, const float *k_norm_w,
-    const float *rope_cos, const float *rope_sin,
-    __half *Q_out, __half *K_out, __half *V_out,
-    int n_tok, int tok_off, int n_pad, int H, int D, float eps) {
-#ifdef EC_BACKEND_VULKAN
-  if (ec_vk_k_flux2_pack_qkv_rope(qkv, row_stride, q_norm_w, k_norm_w, rope_cos, rope_sin,
-                                  Q_out, K_out, V_out, n_tok, tok_off, n_pad, H, D, eps) == 0) return;
-#endif
-  ec_hal_sync_all_for_cpu(s);
-  const int E = H * D;
-  EC_PAR_FOR_BEGIN(pair, (long)n_tok * H)
-    int h = (int)(pair % H), t = (int)(pair / H);
-    const float *base = qkv + (long)t * row_stride;
-    const float *qs = base + h * D, *ks = base + E + h * D, *vs = base + 2 * E + h * D;
-    float sq = 0.0f, sk = 0.0f;
-    for (int d = 0; d < D; d++) { sq += qs[d] * qs[d]; sk += ks[d] * ks[d]; }
-    float inv_q = rsqrtf(sq / (float)D + eps), inv_k = rsqrtf(sk / (float)D + eps);
-    int gtok = tok_off + t;
-    const float *rc = rope_cos + (long)gtok * (D >> 1);
-    const float *rs = rope_sin + (long)gtok * (D >> 1);
-    long out_base = ((long)h * n_pad + gtok) * D;
-    __half *qo = Q_out + out_base, *ko = K_out + out_base, *vo = V_out + out_base;
-    for (int p = 0; p < (D >> 1); p++) {
-      int d0 = 2 * p, d1 = d0 + 1;
-      float q0 = qs[d0] * inv_q * q_norm_w[d0], q1 = qs[d1] * inv_q * q_norm_w[d1];
-      float k0 = ks[d0] * inv_k * k_norm_w[d0], k1 = ks[d1] * inv_k * k_norm_w[d1];
-      float cs = rc[p], sn = rs[p];
-      qo[d0] = __float2half_rn(fmaxf(-65000.0f, fminf(65000.0f, q0 * cs - q1 * sn)));
-      qo[d1] = __float2half_rn(fmaxf(-65000.0f, fminf(65000.0f, q0 * sn + q1 * cs)));
-      ko[d0] = __float2half_rn(fmaxf(-65000.0f, fminf(65000.0f, k0 * cs - k1 * sn)));
-      ko[d1] = __float2half_rn(fmaxf(-65000.0f, fminf(65000.0f, k0 * sn + k1 * cs)));
-      vo[d0] = __float2half_rn(fmaxf(-65000.0f, fminf(65000.0f, vs[d0])));
-      vo[d1] = __float2half_rn(fmaxf(-65000.0f, fminf(65000.0f, vs[d1])));
-    }
-  EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(Q_out);
-  ec_hal_mark_host_dirty(K_out);
-  ec_hal_mark_host_dirty(V_out);
-}
-
 static inline void ec_port_k_flux2_pack_qkv_rope_bf16(
     cudaStream_t s, const float *qkv, int row_stride,
     const float *q_norm_w, const float *k_norm_w,
@@ -333,65 +252,6 @@ static inline void ec_port_k_flux2_single_cat_q8g64(
   EC_PAR_FOR_END
   ec_hal_mark_host_dirty(dst_q8);
   ec_hal_mark_host_dirty(dst_sc);
-}
-
-static inline void ec_port_k_vae_mid_attn(
-    cudaStream_t s, const float *Q, const float *K, const float *V,
-    uint16_t *O_bf16, int S, int C, float scale) {
-#ifdef EC_BACKEND_VULKAN
-  if (ec_vk_k_vae_mid_attn(Q, K, V, O_bf16, S, C, scale, 0) == 0) return;
-#endif
-  ec_hal_sync_all_for_cpu(s);
-  EC_PAR_FOR_BEGIN(q, S)
-    const float *qv = Q + (long)q * C;
-    float acc[512] = {0};
-    float m_max = -1e30f, l_sum = 0.0f;
-    for (int k = 0; k < S; k++) {
-      const float *kv = K + (long)k * C;
-      float dot = 0.0f;
-      for (int c = 0; c < C; c++) dot += qv[c] * kv[c];
-      float sc = dot * scale;
-      float nm = fmaxf(m_max, sc);
-      float al = expf(m_max - nm), p = expf(sc - nm);
-      l_sum = l_sum * al + p; m_max = nm;
-      const float *vv = V + (long)k * C;
-      for (int c = 0; c < C; c++) acc[c] = acc[c] * al + p * vv[c];
-    }
-    float inv = 1.0f / fmaxf(l_sum, 1e-20f);
-    uint16_t *out = O_bf16 + (long)q * C;
-    for (int c = 0; c < C; c++) out[c] = ecp_f32_to_bf16(acc[c] * inv);
-  EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(O_bf16);
-}
-
-static inline void ec_port_k_vae_mid_attn_tc_d512(
-    cudaStream_t s, const uint16_t *Q_bf, const uint16_t *K_bf, const uint16_t *V_bf,
-    uint16_t *O_bf, int S, float scale) {
-#ifdef EC_BACKEND_VULKAN
-  if (ec_vk_k_vae_mid_attn(Q_bf, K_bf, V_bf, O_bf, S, 512, scale, 1) == 0) return;
-#endif
-  ec_hal_sync_all_for_cpu(s);
-  EC_PAR_FOR_BEGIN(q, S)
-    const uint16_t *qv = Q_bf + (long)q * 512;
-    float qf[512], acc[512];
-    for (int c = 0; c < 512; c++) { qf[c] = ecp_bf16_to_f32(qv[c]); acc[c] = 0.0f; }
-    float m_max = -1e30f, l_sum = 0.0f;
-    for (int k = 0; k < S; k++) {
-      const uint16_t *kv = K_bf + (long)k * 512;
-      float dot = 0.0f;
-      for (int c = 0; c < 512; c++) dot += qf[c] * ecp_bf16_to_f32(kv[c]);
-      float sc = dot * scale;
-      float nm = fmaxf(m_max, sc);
-      float al = expf(m_max - nm), p = expf(sc - nm);
-      l_sum = l_sum * al + p; m_max = nm;
-      const uint16_t *vv = V_bf + (long)k * 512;
-      for (int c = 0; c < 512; c++) acc[c] = acc[c] * al + p * ecp_bf16_to_f32(vv[c]);
-    }
-    float inv = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
-    uint16_t *out = O_bf + (long)q * 512;
-    for (int c = 0; c < 512; c++) out[c] = ecp_f32_to_bf16(acc[c] * inv);
-  EC_PAR_FOR_END
-  ec_hal_mark_host_dirty(O_bf);
 }
 
 // --- 3. ACE-Step 1.5 Per-Head RoPE & GQA ---

@@ -2,7 +2,9 @@
 // and stamps llb_req_token() on every newline, so an engine that prints one
 // token id per line gets true per-token clocks without an engine change.
 // Line-buffered: the engine's "id\n" reaches the cookie as it is printed.
+#ifndef _GNU_SOURCE
 #define _GNU_SOURCE
+#endif
 #include "metrics.h"
 #include <stdio.h>
 #include <stdlib.h>

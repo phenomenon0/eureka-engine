@@ -179,6 +179,30 @@ int ec_launch_kv_ring_append(
     const __half *chunk_k, const __half *chunk_v,
     int chunk_tokens, cudaStream_t stream);
 
+// ---------------------------------------------------------------------------
+// 9. BF16/FP8 Weight Ingestion, Tensor-Core im2col Conv2D, Cross-Attn & RF Schedule
+//    (Consolidated from ec_kernels_v2.cu)
+// ---------------------------------------------------------------------------
+int ec_launch_bf16_to_f16(const uint16_t *src_bf16, __half *dst_f16, size_t n, cudaStream_t stream);
+
+int ec_launch_fp8_to_f16(const uint8_t *src_fp8, __half *dst_f16, size_t n, float scale, cudaStream_t stream);
+
+int ec_launch_conv2d_tc(
+    const float *x, const __half *w_f16, const float *bias,
+    __half *col_f16, float *y_rowmajor_tmp, float *y,
+    int Cin, int Cout, int H, int W, int Kh, int Kw, int stride, int pad,
+    cudaStream_t stream);
+
+int ec_launch_cross_attn(
+    const __half *Q, const __half *K, const __half *V,
+    int8_t *q_i8, int8_t *k_i8, float *q_sc, float *k_sc,
+    float *O, __half *O_f16,
+    int n_q, int n_kv, int n_q_pad, int n_kv_pad,
+    int n_heads, int head_dim, float scale, ec_tier_t tier,
+    cudaStream_t stream);
+
+void ec_rf_shifted_schedule(int n_steps, float shift, float *out_ts);
+
 #ifdef __cplusplus
 }
 #endif

@@ -4,6 +4,7 @@
 
 #define _POSIX_C_SOURCE 200809L
 #include "ec_unigram.h"
+#include "ec_json.h"
 #include <ctype.h>
 #include <math.h>
 #include <stdio.h>
@@ -36,93 +37,6 @@ static inline uint64_t ug_fnv1a(const char *s, size_t n) {
     h *= 1099511628211ULL;
   }
   return h ? h : 1;
-}
-
-static int hex_val(char c) {
-  if (c >= '0' && c <= '9') return c - '0';
-  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-  return -1;
-}
-
-static size_t encode_utf8(uint32_t cp, char *out) {
-  if (cp < 0x80) { out[0] = (char)cp; return 1; }
-  if (cp < 0x800) {
-    out[0] = (char)(0xC0 | (cp >> 6));
-    out[1] = (char)(0x80 | (cp & 0x3F));
-    return 2;
-  }
-  if (cp < 0x10000) {
-    out[0] = (char)(0xE0 | (cp >> 12));
-    out[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
-    out[2] = (char)(0x80 | (cp & 0x3F));
-    return 3;
-  }
-  out[0] = (char)(0xF0 | (cp >> 18));
-  out[1] = (char)(0x80 | ((cp >> 12) & 0x3F));
-  out[2] = (char)(0x80 | ((cp >> 6) & 0x3F));
-  out[3] = (char)(0x80 | (cp & 0x3F));
-  return 4;
-}
-
-// Parse JSON string starting at *p (which points at opening '"'). Advances *p past closing '"'.
-static int parse_json_str(const char **p, const char *end, char *out, size_t cap, size_t *out_len) {
-  const char *s = *p;
-  if (s >= end || *s != '"') return -1;
-  s++;
-  size_t n = 0;
-  while (s < end && *s != '"') {
-    char c = *s++;
-    if (c == '\\') {
-      if (s >= end) return -1;
-      char e = *s++;
-      if (e == '"' || e == '\\' || e == '/') { if (n + 1 < cap) out[n++] = e; }
-      else if (e == 'b') { if (n + 1 < cap) out[n++] = '\b'; }
-      else if (e == 'f') { if (n + 1 < cap) out[n++] = '\f'; }
-      else if (e == 'n') { if (n + 1 < cap) out[n++] = '\n'; }
-      else if (e == 'r') { if (n + 1 < cap) out[n++] = '\r'; }
-      else if (e == 't') { if (n + 1 < cap) out[n++] = '\t'; }
-      else if (e == 'u') {
-        if (s + 4 > end) return -1;
-        uint32_t cp = 0;
-        for (int i = 0; i < 4; i++) {
-          int hv = hex_val(s[i]);
-          if (hv < 0) return -1;
-          cp = (cp << 4) | (uint32_t)hv;
-        }
-        s += 4;
-        // Handle UTF-16 surrogate pair
-        if (cp >= 0xD800 && cp <= 0xDBFF && s + 6 <= end && s[0] == '\\' && s[1] == 'u') {
-          uint32_t lo = 0;
-          int ok = 1;
-          for (int i = 0; i < 4; i++) {
-            int hv = hex_val(s[2 + i]);
-            if (hv < 0) { ok = 0; break; }
-            lo = (lo << 4) | (uint32_t)hv;
-          }
-          if (ok && lo >= 0xDC00 && lo <= 0xDFFF) {
-            cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
-            s += 6;
-          }
-        }
-        char u8[4];
-        size_t ul = encode_utf8(cp, u8);
-        if (n + ul < cap) { memcpy(out + n, u8, ul); n += ul; }
-      }
-    } else {
-      if (n + 1 < cap) out[n++] = c;
-    }
-  }
-  if (s >= end || *s != '"') return -1;
-  s++;
-  out[n] = '\0';
-  *out_len = n;
-  *p = s;
-  return 0;
-}
-
-static inline void skip_ws(const char **p, const char *end) {
-  while (*p < end && (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r')) (*p)++;
 }
 
 static void ug_insert(ec_unigram_t *ug, uint32_t off, uint16_t len, int32_t id, float score) {
@@ -186,52 +100,55 @@ ec_unigram_t *ec_unigram_load(const char *tokenizer_json_path) {
   p++; // inside vocab array
 
   ec_unigram_t *ug = (ec_unigram_t *)calloc(1, sizeof *ug);
+  if (!ug) { free(buf); return NULL; }
   ug->unk_id = 2; // official google/umt5-xxl: <pad>=0, </s>=1, <unk>=2
   ug->eos_id = 1;
   for (int b = 0; b < 256; b++) ug->byte_ids[b] = -1;
   size_t table_cap = 1 << 20; // 1,048,576 slots (~25% load factor for 256k vocab!)
   ug->table_mask = table_cap - 1;
   ug->table = (ug_slot_t *)malloc(table_cap * sizeof(ug_slot_t));
-  for (size_t i = 0; i < table_cap; i++) ug->table[i].id = -1;
-
   size_t arena_cap = 8 * 1024 * 1024;
   ug->arena = (char *)malloc(arena_cap);
+  if (!ug->table || !ug->arena) { ec_unigram_free(ug); free(buf); return NULL; }
+  for (size_t i = 0; i < table_cap; i++) ug->table[i].id = -1;
   ug->arena_len = 0;
 
   char piece[512];
   int32_t id = 0;
   while (p < end) {
-    skip_ws(&p, end);
+    ec_json_skip_ws(&p, end);
     if (p >= end || *p == ']') break;
     if (*p == ',') { p++; continue; }
     if (*p != '[') break;
     p++;
-    skip_ws(&p, end);
     size_t plen = 0;
-    if (parse_json_str(&p, end, piece, sizeof piece, &plen) != 0) break;
-    skip_ws(&p, end);
+    if (ec_json_read_str_len(&p, end, piece, sizeof piece, &plen) != 0) break;
+    ec_json_skip_ws(&p, end);
     if (p < end && *p == ',') p++;
-    skip_ws(&p, end);
+    ec_json_skip_ws(&p, end);
     char *num_end = NULL;
     float score = strtof(p, &num_end);
     if (!num_end || num_end == p) break;
     p = num_end;
-    skip_ws(&p, end);
+    ec_json_skip_ws(&p, end);
     if (p < end && *p == ']') p++;
 
     // Detect <unk> & SentencePiece <0xXX> UTF-8 byte fallback tokens!
     if (plen == 5 && memcmp(piece, "<unk>", 5) == 0) {
       ug->unk_id = id;
     } else if (plen == 6 && piece[0] == '<' && piece[1] == '0' && piece[2] == 'x' && piece[5] == '>') {
-      int hi = hex_val(piece[3]), lo = hex_val(piece[4]);
+      int hi = ec_hex_val(piece[3]), lo = ec_hex_val(piece[4]);
       if (hi >= 0 && lo >= 0) ug->byte_ids[(hi << 4) | lo] = id;
     }
 
     // Skip special/control tokens 0..2 from matching raw text, insert all valid pieces
     if (id >= 3 && plen > 0 && plen < 256 && !(plen == 6 && piece[0] == '<' && piece[1] == '0' && piece[2] == 'x' && piece[5] == '>')) {
       if (ug->arena_len + plen + 1 > arena_cap) {
-        arena_cap *= 2;
-        ug->arena = (char *)realloc(ug->arena, arena_cap);
+        size_t ncap = arena_cap * 2;
+        char *na = (char *)realloc(ug->arena, ncap);
+        if (!na) { ec_unigram_free(ug); free(buf); return NULL; }
+        ug->arena = na;
+        arena_cap = ncap;
       }
       uint32_t off = (uint32_t)ug->arena_len;
       memcpy(ug->arena + off, piece, plen);
@@ -268,6 +185,7 @@ int ec_unigram_encode(const ec_unigram_t *ug, const char *text, int32_t *out_ids
   // 1. Whitespace normalize (collapse runs of whitespace to single ' ', trim ends)
   size_t raw_len = strlen(text);
   char *norm = (char *)malloc(raw_len * 3 + 8);
+  if (!norm) return -1;
   size_t nl = 0;
   int in_ws = 1;
   for (size_t i = 0; i < raw_len; i++) {
@@ -302,6 +220,10 @@ int ec_unigram_encode(const ec_unigram_t *ug, const char *text, int32_t *out_ids
   double *dp   = (double *)malloc((nl + 1) * sizeof(double));
   int    *prev = (int *)malloc((nl + 1) * sizeof(int));
   int32_t *tok = (int32_t *)malloc((nl + 1) * sizeof(int32_t));
+  if (!dp || !prev || !tok) {
+    free(dp); free(prev); free(tok); free(norm);
+    return -1;
+  }
   for (size_t i = 0; i <= nl; i++) { dp[i] = -1e30; prev[i] = -1; tok[i] = ug->unk_id; }
   dp[0] = 0.0;
 
@@ -335,6 +257,10 @@ int ec_unigram_encode(const ec_unigram_t *ug, const char *text, int32_t *out_ids
 
   // 3. Backtrack & reverse (with exact SentencePiece <0xXX> UTF-8 byte-fallback for unknown codepoints!)
   int32_t *rev = (int32_t *)malloc((nl * 4 + 4) * sizeof(int32_t));
+  if (!rev) {
+    free(dp); free(prev); free(tok); free(norm);
+    return -1;
+  }
   int count = 0;
   int cur = (int)nl;
   while (cur > 0 && prev[cur] >= 0) {

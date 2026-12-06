@@ -98,8 +98,8 @@ void clef_head_open(Head *h, const char *path) {
             continue;
         }
         for (int j=0; j<h->nt; j++) if (!strcmp(name,h->t[j].name)) clef_fail("duplicate head tensor");
-        int bb,el;
-        if (!gg_type(type,&bb,&el) || n%el || nd>2 || ne[0]%el || h->nt==161) clef_fail("invalid head layout");
+        int bb=0,el=0;
+        if (!gg_type(type,&bb,&el) || el<=0 || n%el || nd>2 || ne[0]%el || h->nt==161) clef_fail("invalid head layout");
         if (strcmp(name,"output.weight") && type!=0 && type!=8 && type!=30) clef_fail("head requires F32, Q8_0 or BF16");
         h->t[h->nt++]=(Tensor){
             name,(int)ne[1],(int)ne[0],(int)type,off,n/el*bb,NULL

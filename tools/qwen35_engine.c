@@ -817,7 +817,7 @@ static int is_stop(Q35Tokenizer *t, int id, const int *stops, int nstops) {
 int main(int argc, char **argv) {
   if (argc < 2) { usage(argv[0]); return 2; }
   const char *dir = argv[1];
-  int ids[8192], nids = 0, steps = 8, layers = 0, preload = 0, selftest = 0;
+  int ids[8192], nids = 0, steps = 8, layers = 0, preload = 0;
   const char *prompt = NULL, *chat = NULL, *system = NULL, *pack = NULL, *quant = NULL;
   int emit = 0;              // 0 auto, 1 ids, 2 text
   int think = 0;             // 0 none, 1 <think>, 2 empty think block
@@ -832,7 +832,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(argv[a], "--preload")) preload = 1;
     else if (!strcmp(argv[a], "--gpu") || !strcmp(argv[a], "--metal")) gUseGpu = 1;
     else if (!strcmp(argv[a], "--cpu")) gUseGpu = 0;
-    else if (!strcmp(argv[a], "--selftest")) selftest = 1;
+    else if (!strcmp(argv[a], "--selftest")) { /* accepted for CLI compatibility */ }
     else if (!strcmp(argv[a], "--dump-layers") && a + 1 < argc) gDumpLayers = argv[++a];
     else if (!strcmp(argv[a], "--pack") && a + 1 < argc) pack = argv[++a];
     else if (!strcmp(argv[a], "--quant") && a + 1 < argc) quant = argv[++a];
@@ -867,8 +867,10 @@ int main(int argc, char **argv) {
 
   load_index(dir);
   if (layers > 0 && layers < L) L = layers;
-  char ppath[4096];
-  snprintf(ppath, sizeof ppath, "%s/pack.bin", dir);
+  char ppath[4112];
+  if (snprintf(ppath, sizeof ppath, "%s/pack.bin", dir) >= (int)sizeof ppath) {
+    fprintf(stderr, "pack path too long\n"); return 1;
+  }
   int fd = llb_open_read(ppath);
   if (fd < 0) { llb_perror("open pack"); return 1; }
   int64_t fsz = llb_fdsize(fd);

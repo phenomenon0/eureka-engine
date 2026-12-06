@@ -19,7 +19,30 @@ struct ec_mp4_writer {
   int    frames_written;
 };
 
+static int nvenc_is_safe_codec(const char *s) {
+  if (!s || !s[0]) return 0;
+  size_t n = 0;
+  for (const char *p = s; *p; p++) {
+    char c = *p;
+    int ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+             (c >= '0' && c <= '9') || c == '_' || c == '-';
+    if (!ok || ++n > 63) return 0;
+  }
+  return 1;
+}
+
+#ifdef _WIN32
+static int nvenc_is_safe_win_path(const char *s) {
+  if (!s || !s[0]) return 0;
+  for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+    if (*p < 0x20u || strchr("\"&|;<>^%!`$()", (char)*p)) return 0;
+  }
+  return 1;
+}
+#endif
+
 static int probe_encoder_works(const char *enc) {
+  if (!nvenc_is_safe_codec(enc)) return 0;
   char cmd[320];
 #ifdef _WIN32
   snprintf(cmd, sizeof cmd,
@@ -91,21 +114,25 @@ static ec_mp4_writer_t *spawn_ffmpeg(
     const char *out_mp4, const char *audio_wav,
     uint32_t w, uint32_t h, uint32_t fps, const char *vcodec) {
 #ifdef _WIN32
+  if (!nvenc_is_safe_codec(vcodec) || !nvenc_is_safe_win_path(out_mp4)) return NULL;
+  if (audio_wav && audio_wav[0] && !nvenc_is_safe_win_path(audio_wav)) return NULL;
   char cmd[2048];
   char audio_in[512] = "";
   char audio_enc[128] = "";
   if (audio_wav && audio_wav[0]) {
-    snprintf(audio_in, sizeof audio_in, "-i \"%s\" ", audio_wav);
+    int an = snprintf(audio_in, sizeof audio_in, "-i \"%s\" ", audio_wav);
+    if (an < 0 || (size_t)an >= sizeof audio_in) return NULL;
     snprintf(audio_enc, sizeof audio_enc, "-c:a aac -b:a 256k -shortest ");
   }
   const char *vopts = (!strcmp(vcodec, "h264_nvenc") || !strcmp(vcodec, "hevc_nvenc") || !strcmp(vcodec, "av1_nvenc"))
     ? "-preset p5 -tune hq -rc vbr -cq 19 -spatial-aq 1 -aq-strength 8 -temporal-aq 1 -rc-lookahead 12"
     : (!strcmp(vcodec, "libsvtav1") ? "-preset 8 -crf 24" : "-preset fast -crf 18");
-  snprintf(cmd, sizeof cmd,
+  int cn = snprintf(cmd, sizeof cmd,
            "ffmpeg -y -loglevel error -f rawvideo -pix_fmt rgb24 -s %ux%u -r %u -i pipe:0 "
            "%s-c:v %s %s -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709 -color_trc bt709 "
            "%s-movflags +faststart \"%s\" >NUL 2>&1",
            w, h, fps, audio_in, vcodec, vopts, audio_enc, out_mp4);
+  if (cn < 0 || (size_t)cn >= sizeof cmd) return NULL;
   FILE *fp = _popen(cmd, "wb");
   if (!fp) return NULL;
   ec_mp4_writer_t *wr = (ec_mp4_writer_t *)calloc(1, sizeof *wr);

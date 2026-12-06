@@ -3,6 +3,7 @@
 // Supports: FLUX.2, Wan 2.2 TI2V-5B, ACE-Step 1.5 Turbo, TRELLIS.2 1.3B.
 
 #include "ec_lora.h"
+#include "ec_dit_common.cuh"
 #include "ec_safetensors.h"
 #include "ec_hal.h"
 #include <math.h>
@@ -18,23 +19,9 @@ static const float NF4_LUT[16] = {
    0.44070983f,  0.56261700f,  0.72295684f,  1.00000000f
 };
 
-static inline float fp8_e4m3fn_to_f32_host(uint8_t byte) {
-  int s = (byte >> 7) & 1;
-  int e = (byte >> 3) & 15;
-  int m = byte & 7;
-  if (e == 15 && m == 7) return 0.0f; // NaN -> 0
-  float v = (e == 0) ? ldexpf((float)m, -9) : ldexpf(1.0f + (float)m * 0.125f, e - 7);
-  return s ? -v : v;
-}
-
 // ===========================================================================
 // 1. GPU Fusion Kernels: LoRA, DoRA, LoHa (Hadamard), LoKr (Kronecker)
 // ===========================================================================
-static __device__ __forceinline__ uint16_t dev_f32_to_bf16(float v) {
-  uint32_t out_b = __float_as_uint(v);
-  out_b += 0x7FFFU + ((out_b >> 16) & 1U);
-  return (uint16_t)(out_b >> 16);
-}
 
 // Standard LoRA / QLoRA-dequantized fusion: W += scale * (B[out_sub, R] @ A[R, in_dim])
 __global__ void k_lora_fuse_bf16(
@@ -49,8 +36,8 @@ __global__ void k_lora_fuse_bf16(
   float acc = 0.0f;
   for (int k = 0; k < rank; k++) acc += brow[k] * A_f32[(long)k * in_dim + c];
   const long widx = (long)(row_off + r) * in_dim + c;
-  float wv = __uint_as_float(((uint32_t)W_bf16[widx]) << 16) + scale * acc;
-  W_bf16[widx] = dev_f32_to_bf16(wv);
+  float wv = ec_bf16_to_f32_d(W_bf16[widx]) + scale * acc;
+  W_bf16[widx] = ec_f32_to_bf16_d(wv);
 }
 
 // DoRA (Weight-Decomposed Low-Rank Adaptation, ICML 2024):
@@ -64,23 +51,23 @@ __global__ void k_dora_rescale_rows_bf16(
   uint16_t *row = W_bf16 + (long)(row_off + r) * in_dim;
   float ss = 0.0f;
   for (int c = threadIdx.x; c < in_dim; c += blockDim.x) {
-    float v = __uint_as_float(((uint32_t)row[c]) << 16);
+    float v = ec_bf16_to_f32_d(row[c]);
     ss += v * v;
   }
   __shared__ float sm[32];
-  for (int off = 16; off > 0; off >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, off);
+  ss = ec_warp_sum_d(ss);
   if ((threadIdx.x & 31) == 0) sm[threadIdx.x >> 5] = ss;
   __syncthreads();
   if (threadIdx.x < 32) {
     float v = (threadIdx.x < (blockDim.x >> 5)) ? sm[threadIdx.x] : 0.0f;
-    for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off);
+    v = ec_warp_sum_d(v);
     if (threadIdx.x == 0) sm[0] = mag_f32[r] * rsqrtf(v + 1e-12f);
   }
   __syncthreads();
   float ratio = sm[0];
   for (int c = threadIdx.x; c < in_dim; c += blockDim.x) {
-    float v = __uint_as_float(((uint32_t)row[c]) << 16);
-    row[c] = dev_f32_to_bf16(v * ratio);
+    float v = ec_bf16_to_f32_d(row[c]);
+    row[c] = ec_f32_to_bf16_d(v * ratio);
   }
 }
 #else
@@ -91,13 +78,13 @@ static void host_dora_rescale_rows_bf16(
     uint16_t *row = W_bf16 + (long)(row_off + r) * in_dim;
     float ss = 0.0f;
     for (int c = 0; c < in_dim; c++) {
-      float v = __uint_as_float(((uint32_t)row[c]) << 16);
+      float v = ec_bf16_to_f32_h(row[c]);
       ss += v * v;
     }
     float ratio = mag_f32[r] * rsqrtf(ss + 1e-12f);
     for (int c = 0; c < in_dim; c++) {
-      float v = __uint_as_float(((uint32_t)row[c]) << 16);
-      row[c] = dev_f32_to_bf16(v * ratio);
+      float v = ec_bf16_to_f32_h(row[c]);
+      row[c] = ec_f32_to_bf16_h(v * ratio);
     }
   EC_PAR_FOR_END
   ec_hal_mark_host_dirty(W_bf16);
@@ -119,8 +106,8 @@ __global__ void k_loha_fuse_bf16(
   for (int k = 0; k < rank1; k++) a1 += W1a[(long)r * rank1 + k] * W1b[(long)k * in_dim + c];
   for (int k = 0; k < rank2; k++) a2 += W2a[(long)r * rank2 + k] * W2b[(long)k * in_dim + c];
   const long widx = (long)(row_off + r) * in_dim + c;
-  float wv = __uint_as_float(((uint32_t)W_bf16[widx]) << 16) + scale * (a1 * a2);
-  W_bf16[widx] = dev_f32_to_bf16(wv);
+  float wv = ec_bf16_to_f32_d(W_bf16[widx]) + scale * (a1 * a2);
+  W_bf16[widx] = ec_f32_to_bf16_d(wv);
 }
 
 // LoKr (Kronecker Product Low-Rank Adaptation, LyCORIS & ACE-Step 1.5!):
@@ -138,8 +125,8 @@ __global__ void k_lokr_fuse_bf16(
   int c1 = c / n2, c2 = c % n2;
   float delta = W1[(long)r1 * n1 + c1] * W2[(long)r2 * n2 + c2];
   const long widx = (long)(row_off + r) * in_dim + c;
-  float wv = __uint_as_float(((uint32_t)W_bf16[widx]) << 16) + scale * delta;
-  W_bf16[widx] = dev_f32_to_bf16(wv);
+  float wv = ec_bf16_to_f32_d(W_bf16[widx]) + scale * delta;
+  W_bf16[widx] = ec_f32_to_bf16_d(wv);
 }
 
 // ===========================================================================
@@ -154,7 +141,7 @@ static float *entry_to_host_f32_ex(
   const void *src = ec_st_ptr(st, e);
 
   // Check for companion scale / QLoRA NF4 absmax tensor!
-  char k_sc[256];
+  char k_sc[320];
   const ec_st_entry_t *e_absmax = NULL;
   const ec_st_entry_t *e_scale  = NULL;
   snprintf(k_sc, sizeof k_sc, "%s.absmax", e->name);
@@ -219,25 +206,10 @@ static float *entry_to_host_f32_ex(
     memcpy(dst, src, n * sizeof(float));
   } else if (e->dtype == EC_DTYPE_BF16) {
     const uint16_t *p = (const uint16_t *)src;
-    for (size_t i = 0; i < n; i++) {
-      uint32_t u = ((uint32_t)p[i]) << 16;
-      memcpy(&dst[i], &u, 4);
-    }
+    for (size_t i = 0; i < n; i++) dst[i] = ec_bf16_to_f32_h(p[i]);
   } else if (e->dtype == EC_DTYPE_F16) {
     const uint16_t *p = (const uint16_t *)src;
-    for (size_t i = 0; i < n; i++) {
-      uint16_t h = p[i];
-      uint32_t s = (uint32_t)(h >> 15) << 31;
-      uint32_t exp = (h >> 10) & 0x1F;
-      uint32_t man = h & 0x3FF;
-      uint32_t u = 0;
-      if (exp == 0) {
-        if (man == 0) u = s;
-        else { float v = (float)man * (1.0f / 16777216.0f); memcpy(&u, &v, 4); u |= s; }
-      } else if (exp == 31) u = s | 0x7F800000U | (man << 13);
-      else u = s | ((exp + 112) << 23) | (man << 13);
-      memcpy(&dst[i], &u, 4);
-    }
+    for (size_t i = 0; i < n; i++) dst[i] = ec_f16_to_f32_h(p[i]);
   } else if (e->dtype == EC_DTYPE_FP8_E4M3) {
     const uint8_t *p = (const uint8_t *)src;
     float sc_scalar = 1.0f;
@@ -247,7 +219,7 @@ static float *entry_to_host_f32_ex(
     size_t blk = (sc_vec && sc_n > 1) ? ((n + sc_n - 1) / sc_n) : n;
     for (size_t i = 0; i < n; i++) {
       float sc = (sc_vec && sc_n > 1) ? sc_vec[i / blk < sc_n ? i / blk : sc_n - 1] : sc_scalar;
-      dst[i] = fp8_e4m3fn_to_f32_host(p[i]) * sc;
+      dst[i] = ec_fp8_e4m3_to_f32_h(p[i]) * sc;
     }
     free(sc_vec);
     if (fmt_tag && fmt_cap > 0) snprintf(fmt_tag, fmt_cap, "qlora_fp8");
@@ -273,7 +245,7 @@ static float *entry_to_host_f32_ex(
 }
 
 static float read_alpha_or_default(const ec_safetensors_t *st, const char *prefix, const char *alt, float def_alpha) {
-  char kal[256];
+  char kal[384];
   snprintf(kal, sizeof kal, "%s%s.alpha", prefix, alt);
   const ec_st_entry_t *e = ec_st_find(st, kal);
   if (!e) return def_alpha;
@@ -300,7 +272,7 @@ static int apply_one_pair(
   const char *a_sufs[] = { ".lora_A.weight", ".lora_down.weight", ".lora_A.default.weight" };
   const char *b_sufs[] = { ".lora_B.weight", ".lora_up.weight",   ".lora_B.default.weight" };
 
-  char ka[256], kb[256], km[256], alt[256];
+  char ka[384], kb[384], km[384], alt[256];
 
   for (size_t pi = 0; pi < sizeof prefixes / sizeof prefixes[0]; pi++) {
     snprintf(alt, sizeof alt, "%s", base_key);
@@ -387,7 +359,7 @@ static int apply_one_pair(
 
     // --- Path B: LoHa (Hadamard Product: hada_w1_a/b * hada_w2_a/b) ---
     {
-      char k1a[256], k1b[256], k2a[256], k2b[256];
+      char k1a[384], k1b[384], k2a[384], k2b[384];
       snprintf(k1a, sizeof k1a, "%s%s.hada_w1_a", prefixes[pi], alt);
       snprintf(k1b, sizeof k1b, "%s%s.hada_w1_b", prefixes[pi], alt);
       snprintf(k2a, sizeof k2a, "%s%s.hada_w2_a", prefixes[pi], alt);
@@ -434,7 +406,7 @@ static int apply_one_pair(
 
     // --- Path C: LoKr (Kronecker Product: lokr_w1 * lokr_w2 or low-rank lokr_w2_a @ lokr_w2_b!) ---
     {
-      char k1[256], k2[256], k2a[256], k2b[256];
+      char k1[384], k2[384], k2a[384], k2b[384];
       snprintf(k1,  sizeof k1,  "%s%s.lokr_w1",   prefixes[pi], alt);
       snprintf(k2,  sizeof k2,  "%s%s.lokr_w2",   prefixes[pi], alt);
       snprintf(k2a, sizeof k2a, "%s%s.lokr_w2_a", prefixes[pi], alt);
@@ -458,12 +430,14 @@ static int apply_one_pair(
           float *hb = entry_to_host_f32_ex(st, e2b, NULL, NULL, 0);
           if (ha && hb && (int)e2b->shape[0] == rk) {
             h2 = (float *)calloc((size_t)m2 * n2, sizeof(float));
-            for (int r = 0; r < m2; r++)
-              for (int c = 0; c < n2; c++) {
-                float s = 0.0f;
-                for (int kk = 0; kk < rk; kk++) s += ha[(long)r * rk + kk] * hb[(long)kk * n2 + c];
-                h2[(long)r * n2 + c] = s;
-              }
+            if (h2) {
+              for (int r = 0; r < m2; r++)
+                for (int c = 0; c < n2; c++) {
+                  float s = 0.0f;
+                  for (int kk = 0; kk < rk; kk++) s += ha[(long)r * rk + kk] * hb[(long)kk * n2 + c];
+                  h2[(long)r * n2 + c] = s;
+                }
+            }
           }
           free(ha); free(hb);
         }

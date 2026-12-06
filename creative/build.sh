@@ -78,14 +78,14 @@ if [ "$EC_BACKEND" = "cuda" ]; then
         -gencode arch=compute_90,code=sm_90
         -gencode arch=compute_120,code=[sm_120,compute_120])
 
-  for kf in ec_kernels ec_kernels_v2 ec_ops "${PORTABLE_CUS[@]}" "${CUDA_FRONTIER_CUS[@]}" ec_studio ec_bench; do
+  for kf in ec_kernels ec_ops "${PORTABLE_CUS[@]}" "${CUDA_FRONTIER_CUS[@]}" ec_studio ec_bench; do
     run_job "$NVCC" -O3 -std=c++17 -DEC_BACKEND_CUDA=1 "${GENC[@]}" -I"$SRC" \
       -c "$SRC/${kf}.cu" -o "$OUT/obj/${kf}.o"
   done
   wait_jobs
 
   GPU_OBJS=(
-    "$OUT/obj/ec_kernels.o" "$OUT/obj/ec_kernels_v2.o" "$OUT/obj/ec_ops.o"
+    "$OUT/obj/ec_kernels.o" "$OUT/obj/ec_ops.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
     "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_zimage.o" "$OUT/obj/ec_acestep.o"
     "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_idol.o" "$OUT/obj/ec_wan22.o" "$OUT/obj/ec_ltx2.o"

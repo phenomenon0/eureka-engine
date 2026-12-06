@@ -443,7 +443,8 @@ extern "C" int ec_studio_gen_image_v8(
     int H = (req->height >= 512) ? req->height : 1024;
     if (req->tile_upscale) {
       W = (W * 3) / 2; H = (H * 3) / 2;
-      if (W > 1536) W = 1536; if (H > 1536) H = 1536;
+      if (W > 1536) W = 1536;
+      if (H > 1536) H = 1536;
     }
     ec_zimage_req_t zreq = {};
     zreq.prompt = req->prompt;
@@ -469,7 +470,7 @@ extern "C" int ec_studio_gen_image_v8(
       h ^= ((uint64_t)div_bits * 0x9E3779B97F4A7C15ULL) ^ ((uint64_t)sh_bits * 0xBF58476D1CE4E5B9ULL);
     }
     uint32_t tag32 = next_artifact_hash32(st, h);
-    snprintf(res->file_main, sizeof res->file_main, "%s/zimage_%u_%08x.png", st->artifact_dir, req->seed, tag32);
+    st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "zimage_%u_%08x.png", req->seed, tag32);
 
     fx_cb_bridge_t bridge = { cb, cb_ctx };
     ec_zimage_res_t zres = {};
@@ -560,8 +561,7 @@ extern "C" int ec_studio_gen_image_v8(
     if (mask_gray) tag ^= 0xA1B2C3D4ULL;
     if (req->tile_upscale) tag ^= 0x20002000ULL;
     uint32_t tag32 = next_artifact_hash32(st, tag);
-    snprintf(res->file_main, sizeof res->file_main, "%s/flux2_%u_%08x.png",
-             st->artifact_dir, req->seed, tag32);
+    st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "flux2_%u_%08x.png", req->seed, tag32);
 
     fx_cb_bridge_t bridge = { cb, cb_ctx };
     ec_flux2_res_t fres = {};
@@ -627,8 +627,8 @@ extern "C" int ec_studio_gen_3d_v8(
 
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ 0x49444F4C3344ULL ^ (uint64_t)req->num_gaussians;
     uint32_t tag32 = next_artifact_hash32(st, tag);
-    snprintf(res->file_main, sizeof res->file_main, "%s/idol_%u_%08x.glb", st->artifact_dir, req->seed, tag32);
-    snprintf(res->file_aux,  sizeof res->file_aux,  "%s/idol_%u_%08x.ply", st->artifact_dir, req->seed, tag32);
+    st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "idol_%u_%08x.glb", req->seed, tag32);
+    st_artifact_path(res->file_aux,  sizeof res->file_aux,  st->artifact_dir, "idol_%u_%08x.ply", req->seed, tag32);
 
     fx_cb_bridge_t bridge = { cb, cb_ctx };
     double ref_ms = 0.0;
@@ -637,7 +637,7 @@ extern "C" int ec_studio_gen_3d_v8(
       snprintf(hero_prompt, sizeof hero_prompt,
           "Single isolated 3D turntable product cutout of %s, three-quarter front-elevated view, 100mm telephoto lens with zero distortion, full object floating cleanly centered with 18%% empty margin on all four sides, even shadowless neutral softbox lighting, flat solid uniform neutral medium-gray #888888 void background with zero gradient and zero cast shadows, crisp true material albedo, no studio wall, no table, no floor, no horizon, no props, no text",
           (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
-      snprintf(ref_png, sizeof ref_png, "%s/idol_%u_%08x_ref.png", st->artifact_dir, req->seed, tag32);
+      st_artifact_path(ref_png, sizeof ref_png, st->artifact_dir, "idol_%u_%08x_ref.png", req->seed, tag32);
       int rc_ref = -1;
       if (st->zimage && ec_zimage_is_ready(st->zimage)) {
         ec_zimage_req_t zreq = {};
@@ -724,10 +724,8 @@ extern "C" int ec_studio_gen_3d_v8(
 
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ ((uint64_t)n_loaded * 0x9E3779B9ULL);
     uint32_t tag32 = next_artifact_hash32(st, tag);
-    snprintf(res->file_main, sizeof res->file_main, "%s/trellis2_%u_%08x.glb",
-             st->artifact_dir, req->seed, tag32);
-    snprintf(res->file_aux, sizeof res->file_aux, "%s/trellis2_%u_%08x.ply",
-             st->artifact_dir, req->seed, tag32);
+    st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "trellis2_%u_%08x.glb", req->seed, tag32);
+    st_artifact_path(res->file_aux,  sizeof res->file_aux,  st->artifact_dir, "trellis2_%u_%08x.ply", req->seed, tag32);
 
     fx_cb_bridge_t bridge = { cb, cb_ctx };
     double ref_ms = 0.0;
@@ -737,8 +735,7 @@ extern "C" int ec_studio_gen_3d_v8(
       snprintf(hero_prompt, sizeof hero_prompt,
           "Single isolated 3D turntable product cutout of %s, three-quarter front-elevated view, 100mm telephoto lens with zero distortion, full object floating cleanly centered with 18%% empty margin on all four sides, even shadowless neutral softbox lighting, flat solid uniform neutral medium-gray #888888 void background with zero gradient and zero cast shadows, crisp true material albedo, no studio wall, no table, no floor, no horizon, no props, no text",
           (req->prompt && req->prompt[0]) ? req->prompt : "sculptural matte-white porcelain teapot with bamboo handle");
-      snprintf(ref_png, sizeof ref_png, "%s/trellis2_%u_%08x_ref.png",
-               st->artifact_dir, req->seed, tag32);
+      st_artifact_path(ref_png, sizeof ref_png, st->artifact_dir, "trellis2_%u_%08x_ref.png", req->seed, tag32);
       int rc_ref = -1;
       if (st->zimage && ec_zimage_is_ready(st->zimage)) {
         ec_zimage_req_t zreq = {};
@@ -830,8 +827,7 @@ extern "C" int ec_studio_gen_music_v8(
     tag = hash_mix_str(tag, ckpt_path);
     tag = hash_mix_str(tag, req->lyrics);
     uint32_t tag32 = next_artifact_hash32(st, tag);
-    snprintf(res->file_main, sizeof res->file_main, "%s/acestep_%u_%08x_master.wav",
-             st->artifact_dir, req->seed, tag32);
+    st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "acestep_%u_%08x_master.wav", req->seed, tag32);
 
     float *src_pcm = NULL; int src_samples = 0;
     char apath[512] = {0};
@@ -905,7 +901,7 @@ extern "C" int ec_studio_gen_music_v8(
       float *pcm = NULL; int ns = 0;
       if (ec_load_wav_stereo_f32(res->file_main, 44100, &pcm, &ns) == 0 && pcm && ns > 0) {
         char pfx[240];
-        snprintf(pfx, sizeof pfx, "%s/music_%u_v8", st->artifact_dir, req->seed);
+        st_artifact_path(pfx, sizeof pfx, st->artifact_dir, "music_%u_v8", req->seed);
         for (int i = 0; i < 8; i++) { res->stem_files[i][0] = '\0'; res->stem_names[i][0] = '\0'; }
         ec_audio_split_stems(pcm, ns, 44100, req->stem_mode, pfx, res->stem_files, res->stem_names, &res->n_stems);
         free(pcm);
@@ -938,14 +934,10 @@ extern "C" int ec_studio_gen_video_v8(
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ 0x4C54583233ULL;
     tag ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ (uint64_t)F;
     uint32_t tag32 = next_artifact_hash32(st, tag);
-    snprintf(res->file_mp4, sizeof res->file_mp4, "%s/ltx23_%u_%08x%s.mp4",
-             st->artifact_dir, req->seed, tag32, req->with_audio ? "_av" : "");
-    snprintf(res->file_aux, sizeof res->file_aux, "%s/ltx23_%u_%08x_kf0.png",
-             st->artifact_dir, req->seed, tag32);
-    snprintf(res->file_last, sizeof res->file_last, "%s/ltx23_%u_%08x_last.png",
-             st->artifact_dir, req->seed, tag32);
-    snprintf(res->stem_files[0], sizeof res->stem_files[0], "%s/ltx23_%u_%08x_48k.wav",
-             st->artifact_dir, req->seed, tag32);
+    st_artifact_path(res->file_mp4, sizeof res->file_mp4, st->artifact_dir, "ltx23_%u_%08x%s.mp4", req->seed, tag32, req->with_audio ? "_av" : "");
+    st_artifact_path(res->file_aux, sizeof res->file_aux, st->artifact_dir, "ltx23_%u_%08x_kf0.png", req->seed, tag32);
+    st_artifact_path(res->file_last, sizeof res->file_last, st->artifact_dir, "ltx23_%u_%08x_last.png", req->seed, tag32);
+    st_artifact_path(res->stem_files[0], sizeof res->stem_files[0], st->artifact_dir, "ltx23_%u_%08x_48k.wav", req->seed, tag32);
     snprintf(res->file_main, sizeof res->file_main, "%s", res->file_mp4);
 
     ec_ltx2_req_t lreq = {};
@@ -986,7 +978,8 @@ extern "C" int ec_studio_gen_video_v8(
     if (H > 1024) H = 1024;
     int req_f = (req->n_frames >= 5) ? req->n_frames : 49;
     int F_lat = (req_f - 1) / 4 + 1;
-    if (F_lat < 2) F_lat = 2; if (F_lat > 31) F_lat = 31;
+    if (F_lat < 2) F_lat = 2;
+    if (F_lat > 31) F_lat = 31;
     int actual_f = 1 + 4 * (F_lat - 1);
     int afps = (req->fps >= 8 && req->fps <= 60) ? req->fps : 24;
     int asteps = (req->steps >= 4 && req->steps <= 50) ? req->steps : 30;
@@ -1031,7 +1024,8 @@ extern "C" int ec_studio_gen_video_v8(
           if (zw >= zh) { zh = ((H * 1024 / W + 15) & ~15); zw = 1024; }
           else          { zw = ((W * 1024 / H + 15) & ~15); zh = 1024; }
         }
-        if (zw < 512) zw = 512; if (zh < 512) zh = 512;
+        if (zw < 512) zw = 512;
+        if (zh < 512) zh = 512;
         zreq.prompt = hp; zreq.seed = req->seed; zreq.width = zw; zreq.height = zh; zreq.steps = 8; zreq.shift = 3.0f;
         ec_zimage_res_t zres = {};
         pthread_mutex_lock(&st->gpu_mu);
@@ -1058,12 +1052,9 @@ extern "C" int ec_studio_gen_video_v8(
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ (start_rgb ? 0x1111ULL : 0ULL) ^ (end_rgb ? 0x2222ULL : 0ULL);
     tag ^= ((uint64_t)W << 32) ^ ((uint64_t)H << 16) ^ (uint64_t)actual_f;
     uint32_t tag32 = next_artifact_hash32(st, tag);
-    snprintf(res->file_mp4, sizeof res->file_mp4, "%s/wan22_%u_%08x%s.mp4",
-             st->artifact_dir, req->seed, tag32, req->with_audio ? "_av" : "");
-    snprintf(res->file_aux, sizeof res->file_aux, "%s/wan22_%u_%08x_kf0.png",
-             st->artifact_dir, req->seed, tag32);
-    snprintf(res->file_last, sizeof res->file_last, "%s/wan22_%u_%08x_last.png",
-             st->artifact_dir, req->seed, tag32);
+    st_artifact_path(res->file_mp4, sizeof res->file_mp4, st->artifact_dir, "wan22_%u_%08x%s.mp4", req->seed, tag32, req->with_audio ? "_av" : "");
+    st_artifact_path(res->file_aux, sizeof res->file_aux, st->artifact_dir, "wan22_%u_%08x_kf0.png", req->seed, tag32);
+    st_artifact_path(res->file_last, sizeof res->file_last, st->artifact_dir, "wan22_%u_%08x_last.png", req->seed, tag32);
     snprintf(res->file_main, sizeof res->file_main, "%s", res->file_mp4);
 
     ec_wan22_req_t wreq = {};
@@ -1139,9 +1130,12 @@ extern "C" int ec_studio_gen_image(
     int steps, ec_tier_t tier, ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
   memset(res, 0, sizeof *res);
   if (!st || !st->initialized) return -1;
-  if (width < 64) width = 256; if (width > 1024) width = 512;
-  if (height < 64) height = 256; if (height > 1024) height = 512;
-  if (steps < 2) steps = 8; if (steps > 40) steps = 20;
+  if (width < 64) width = 256;
+  if (width > 1024) width = 512;
+  if (height < 64) height = 256;
+  if (height > 1024) height = 512;
+  if (steps < 2) steps = 8;
+  if (steps > 40) steps = 20;
 
   double t0 = st_now_ms();
   const int N = 256, E = st->dit_cfg.dim;
@@ -1235,12 +1229,13 @@ extern "C" int ec_studio_gen_image(
         float nx = (float)x / width * 2.0f - 1.0f, ny = (float)y / height * 2.0f - 1.0f;
         float glow = expf(-1.6f * (nx * nx + ny * ny));
         float out = 0.12f + 0.78f * (0.65f * (0.5f + 0.5f * sinf(v * 2.2f + hue_shift + c * 2.094f + glow * 2.5f)) + 0.35f * glow);
-        if (out < 0.0f) out = 0.0f; if (out > 1.0f) out = 1.0f;
+        if (out < 0.0f) out = 0.0f;
+        if (out > 1.0f) out = 1.0f;
         rgb[((size_t)y * width + x) * 3u + c] = (uint8_t)(out * 255.0f);
       }
     }
   }
-  snprintf(res->file_main, sizeof res->file_main, "%s/image_%u.png", st->artifact_dir, seed);
+  st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "image_%u.png", seed);
   int rc = ec_export_png(res->file_main, rgb, (uint32_t)width, (uint32_t)height);
   free(rgb);
   res->width = width; res->height = height;
@@ -1281,7 +1276,8 @@ extern "C" int ec_studio_gen_3d(
     ec_tier_t tier, ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
   memset(res, 0, sizeof *res);
   if (!st || !st->initialized) return -1;
-  if (grid_res < 12) grid_res = 20; if (grid_res > 32) grid_res = 32;
+  if (grid_res < 12) grid_res = 20;
+  if (grid_res > 32) grid_res = 32;
   if (cb && cb(0, 3, 0, "ovoxel_hash", cb_ctx) != 0) { res->cancelled = 1; return 0; }
 
   double t0 = st_now_ms();
@@ -1352,8 +1348,8 @@ extern "C" int ec_studio_gen_3d(
   ec_mesh_t mesh; ec_splat3d_t splat;
   ec_ovoxel_build_mesh(coords_h, fout_h, n_act, Cout, grid_res, &mesh);
   ec_ovoxel_build_splats(coords_h, fout_h, n_act, Cout, grid_res, &splat);
-  snprintf(res->file_main, sizeof res->file_main, "%s/asset3d_%u.glb", st->artifact_dir, seed);
-  snprintf(res->file_aux,  sizeof res->file_aux,  "%s/asset3d_%u.ply", st->artifact_dir, seed);
+  st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "asset3d_%u.glb", seed);
+  st_artifact_path(res->file_aux,  sizeof res->file_aux,  st->artifact_dir, "asset3d_%u.ply", seed);
   int rc = ec_export_glb(res->file_main, &mesh) | ec_export_splat_ply(res->file_aux, &splat);
   res->n_verts = (int)mesh.n_verts; res->n_tris = (int)mesh.n_tris; res->n_splats = (int)splat.n_splats;
   res->steps_run = 1;
@@ -1388,7 +1384,8 @@ extern "C" int ec_studio_gen_music(
   memset(res, 0, sizeof *res);
   if (!st || !st->initialized) return -1;
   if (bpm < 60 || bpm > 200) bpm = 120;
-  if (duration_sec < 1.0f) duration_sec = 3.0f; if (duration_sec > 15.0f) duration_sec = 8.0f;
+  if (duration_sec < 1.0f) duration_sec = 3.0f;
+  if (duration_sec > 15.0f) duration_sec = 8.0f;
 
   double t0 = st_now_ms();
   uint64_t rs = hash_prompt_seed(prompt, seed);
@@ -1474,12 +1471,12 @@ extern "C" int ec_studio_gen_music(
       master[2*i] += (float)L; master[2*i+1] += (float)R;
     }
     ec_audio_t sa = { stem_buf, NF, SR, 2 };
-    snprintf(res->stem_files[si], sizeof res->stem_files[si], "%s/music_%u_stem_%s.wav", st->artifact_dir, seed, stem_names[si]);
+    st_artifact_path(res->stem_files[si], sizeof res->stem_files[si], st->artifact_dir, "music_%u_stem_%s.wav", seed, stem_names[si]);
     rc |= ec_export_wav(res->stem_files[si], &sa);
   }
   for (uint32_t i = 0; i < NF * 2u; i++) master[i] = tanhf(master[i]);
   ec_audio_t ma = { master, NF, SR, 2 };
-  snprintf(res->file_main, sizeof res->file_main, "%s/music_%u_master.wav", st->artifact_dir, seed);
+  st_artifact_path(res->file_main, sizeof res->file_main, st->artifact_dir, "music_%u_master.wav", seed);
   rc |= ec_export_wav(res->file_main, &ma);
   free(master); free(stem_buf);
   res->frames = (int)NF;
@@ -1514,9 +1511,12 @@ extern "C" int ec_studio_gen_video(
     int fps, int with_audio, ec_tier_t tier, ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
   memset(res, 0, sizeof *res);
   if (!st || !st->initialized) return -1;
-  if (n_frames < 8) n_frames = 24; if (n_frames > 120) n_frames = 48;
-  if (width < 128) width = 320; width &= ~1;
-  if (height < 128) height = 180; height &= ~1;
+  if (n_frames < 8) n_frames = 24;
+  if (n_frames > 120) n_frames = 48;
+  if (width < 128) width = 320;
+  width &= ~1;
+  if (height < 128) height = 180;
+  height &= ~1;
   if (fps < 8 || fps > 60) fps = 24;
 
   // Optional LTX-2.5 joint synced stereo audio track first
@@ -1578,10 +1578,9 @@ extern "C" int ec_studio_gen_video(
   if (res->cancelled) return 0;
 
   if (cb) cb(5, 6, 0, "nvenc_mux_mp4", cb_ctx);
-  snprintf(res->file_mp4, sizeof res->file_mp4, "%s/video_%u%s.mp4",
-           st->artifact_dir, seed, with_audio ? "_av" : "");
-  snprintf(res->file_aux, sizeof res->file_aux, "%s/video_%u_kf0.png", st->artifact_dir, seed);
-  snprintf(res->file_last, sizeof res->file_last, "%s/video_%u_last.png", st->artifact_dir, seed);
+  st_artifact_path(res->file_mp4, sizeof res->file_mp4, st->artifact_dir, "video_%u%s.mp4", seed, with_audio ? "_av" : "");
+  st_artifact_path(res->file_aux, sizeof res->file_aux, st->artifact_dir, "video_%u_kf0.png", seed);
+  st_artifact_path(res->file_last, sizeof res->file_last, st->artifact_dir, "video_%u_last.png", seed);
   snprintf(res->file_main, sizeof res->file_main, "%s", res->file_mp4);
 
   ec_mp4_writer_t *mp4 = ec_mp4_open(res->file_mp4, wav_path[0] ? wav_path : NULL,
@@ -1623,7 +1622,8 @@ extern "C" int ec_studio_realtime_burst(
     const char *shm_name, ec_progress_cb_t cb, void *cb_ctx, ec_studio_result_t *res) {
   memset(res, 0, sizeof *res);
   if (!st || !st->initialized) return -1;
-  if (n_frames < 4) n_frames = 30; if (n_frames > 120) n_frames = 60;
+  if (n_frames < 4) n_frames = 30;
+  if (n_frames > 120) n_frames = 60;
   (void)prompt;
 
   const uint32_t W = 640, H = 360;
@@ -1863,7 +1863,7 @@ static int studio_dag_cb(
       pthread_mutex_lock(&fc->st->gpu_mu);
       const ec_storage_asset_t *a = ec_storage_find(&fc->st->vault, EC_ASSET_CHECKPOINT, in_ck->str_val);
       pthread_mutex_unlock(&fc->st->gpu_mu);
-      snprintf(val->checkpoint, sizeof val->checkpoint, "%s", a ? a->path : in_ck->str_val);
+      st_str_copy(val->checkpoint, sizeof val->checkpoint, a ? a->path : in_ck->str_val);
       if (strstr(in_ck->str_val, "acestep") || strstr(in_ck->str_val, "ace_step")) snprintf(val->modality, sizeof val->modality, "music");
       else if (strstr(in_ck->str_val, "wan2.2") || strstr(in_ck->str_val, "wan22")) snprintf(val->modality, sizeof val->modality, "video");
       else if (strstr(in_ck->str_val, "trellis")) snprintf(val->modality, sizeof val->modality, "3d");
@@ -1883,7 +1883,7 @@ static int studio_dag_cb(
       pthread_mutex_unlock(&fc->st->gpu_mu);
       const char *lp = a ? a->path : in_ln->str_val;
       if (lp[0]) {
-        snprintf(val->loras[val->n_loras].path, sizeof val->loras[val->n_loras].path, "%s", lp);
+        st_str_copy(val->loras[val->n_loras].path, sizeof val->loras[val->n_loras].path, lp);
         val->loras[val->n_loras].strength = str;
         val->n_loras++;
       }
@@ -1893,16 +1893,16 @@ static int studio_dag_cb(
   if (!strcmp(ct, "LoadImage")) {
     const ec_flow_input_t *in_im = ec_flow_get_input(nd, "image");
     if (in_im && in_im->kind == EC_VAL_STRING && in_im->str_val[0]) {
-      if (in_im->str_val[0] == '/') snprintf(val->image_path, sizeof val->image_path, "%s", in_im->str_val);
-      else snprintf(val->image_path, sizeof val->image_path, "%s/%s", fc->st->artifact_dir, flow_bname(in_im->str_val));
+      if (in_im->str_val[0] == '/') st_str_copy(val->image_path, sizeof val->image_path, in_im->str_val);
+      else st_artifact_path(val->image_path, sizeof val->image_path, fc->st->artifact_dir, "%s", flow_bname(in_im->str_val));
     }
     return 0;
   }
   if (!strcmp(ct, "LoadAudio")) {
     const ec_flow_input_t *in_au = ec_flow_get_input(nd, "audio");
     if (in_au && in_au->kind == EC_VAL_STRING && in_au->str_val[0]) {
-      if (in_au->str_val[0] == '/') snprintf(val->audio_path, sizeof val->audio_path, "%s", in_au->str_val);
-      else snprintf(val->audio_path, sizeof val->audio_path, "%s/%s", fc->st->artifact_dir, flow_bname(in_au->str_val));
+      if (in_au->str_val[0] == '/') st_str_copy(val->audio_path, sizeof val->audio_path, in_au->str_val);
+      else st_artifact_path(val->audio_path, sizeof val->audio_path, fc->st->artifact_dir, "%s", flow_bname(in_au->str_val));
     }
     return 0;
   }
@@ -1912,8 +1912,8 @@ static int studio_dag_cb(
     if (dn && dn->kind == EC_VAL_NUMBER) val->denoise = (float)dn->num_val;
     const ec_flow_input_t *mk = ec_flow_get_input(nd, "mask");
     if (mk && mk->kind == EC_VAL_STRING && mk->str_val[0]) {
-      if (mk->str_val[0] == '/') snprintf(val->mask_path, sizeof val->mask_path, "%s", mk->str_val);
-      else snprintf(val->mask_path, sizeof val->mask_path, "%s/%s", fc->st->artifact_dir, flow_bname(mk->str_val));
+      if (mk->str_val[0] == '/') st_str_copy(val->mask_path, sizeof val->mask_path, mk->str_val);
+      else st_artifact_path(val->mask_path, sizeof val->mask_path, fc->st->artifact_dir, "%s", flow_bname(mk->str_val));
     }
     return 0;
   }
@@ -1923,7 +1923,7 @@ static int studio_dag_cb(
     else if (!strcmp(ct, "AceStepExtend")) snprintf(val->audio_mode, sizeof val->audio_mode, "extend");
     else {
       const ec_flow_input_t *am = ec_flow_get_input(nd, "audio_mode");
-      snprintf(val->audio_mode, sizeof val->audio_mode, "%s", (am && am->kind == EC_VAL_STRING && am->str_val[0]) ? am->str_val : "cover");
+      st_str_copy(val->audio_mode, sizeof val->audio_mode, (am && am->kind == EC_VAL_STRING && am->str_val[0]) ? am->str_val : "cover");
     }
     const ec_flow_input_t *dn = ec_flow_get_input(nd, "denoise");
     if (dn && dn->kind == EC_VAL_NUMBER) val->denoise = (float)dn->num_val;
@@ -1942,8 +1942,10 @@ static int studio_dag_cb(
     if (sv && sv->image_path[0]) snprintf(val->image_path, sizeof val->image_path, "%s", sv->image_path);
     if (ev && ev->image_path[0]) snprintf(val->end_image_path, sizeof val->end_image_path, "%s", ev->image_path);
     const ec_flow_input_t *cm = ec_flow_get_input(nd, "camera_motion");
-    if (cm && cm->kind == EC_VAL_STRING && cm->str_val[0]) snprintf(val->camera_motion, sizeof val->camera_motion, "%s", cm->str_val);
-    if (val->width <= 0) val->width = 832; if (val->height <= 0) val->height = 480; if (val->frames <= 0) val->frames = 17;
+    if (cm && cm->kind == EC_VAL_STRING && cm->str_val[0]) st_str_copy(val->camera_motion, sizeof val->camera_motion, cm->str_val);
+    if (val->width <= 0) val->width = 832;
+    if (val->height <= 0) val->height = 480;
+    if (val->frames <= 0) val->frames = 17;
     return 0;
   }
 
@@ -1961,9 +1963,9 @@ static int studio_dag_cb(
   if (!strcmp(ct, "TextEncodeAceStepAudio") || !strcmp(ct, "TextEncodeAceStepAudio1.5")) {
     snprintf(val->modality, sizeof val->modality, "music");
     const ec_flow_input_t *in_ks = ec_flow_get_input(nd, "key_scale");
-    if (in_ks && in_ks->kind == EC_VAL_STRING && in_ks->str_val[0]) snprintf(val->key_scale, sizeof val->key_scale, "%s", in_ks->str_val);
+    if (in_ks && in_ks->kind == EC_VAL_STRING && in_ks->str_val[0]) st_str_copy(val->key_scale, sizeof val->key_scale, in_ks->str_val);
     const ec_flow_input_t *in_vm = ec_flow_get_input(nd, "vocal_mode");
-    if (in_vm && in_vm->kind == EC_VAL_STRING && in_vm->str_val[0]) snprintf(val->vocal_mode, sizeof val->vocal_mode, "%s", in_vm->str_val);
+    if (in_vm && in_vm->kind == EC_VAL_STRING && in_vm->str_val[0]) st_str_copy(val->vocal_mode, sizeof val->vocal_mode, in_vm->str_val);
     const ec_flow_input_t *in_sm = ec_flow_get_input(nd, "stem_mode");
     if (in_sm && in_sm->kind == EC_VAL_NUMBER) { val->stem_mode = (int)in_sm->num_val; val->stem_mode_set = 1; }
     else if (in_sm && in_sm->kind == EC_VAL_STRING) {
@@ -2230,7 +2232,7 @@ static int studio_dag_cb(
     int grayscale    = !strcmp(ct, "ImageGrayscale") ? 1 : (ec_flow_get_input(nd, "grayscale") ? (int)ec_flow_get_input(nd, "grayscale")->num_val : 0);
     int invert       = !strcmp(ct, "ImageInvert") ? 1 : (ec_flow_get_input(nd, "invert") ? (int)ec_flow_get_input(nd, "invert")->num_val : 0);
     char dst[256];
-    snprintf(dst, sizeof dst, "%s/flow_fx_%s_%04x.png", fc->st->artifact_dir, nd->id, (unsigned)(tag & 0xFFFFu));
+    st_artifact_path(dst, sizeof dst, fc->st->artifact_dir, "flow_fx_%s_%04x.png", nd->id, (unsigned)(tag & 0xFFFFu));
     if (ec_png_postprocess_grade(val->image_path, dst, contrast, warmth, saturation, vignette, sharpen, grayscale, invert) == 0) {
       snprintf(val->image_path, sizeof val->image_path, "%s", dst);
       snprintf(fc->res->file_main, sizeof fc->res->file_main, "%s", dst);
@@ -2246,7 +2248,7 @@ static int studio_dag_cb(
       char safe_pre[48];
       st_sanitize_prefix(pre, safe_pre, sizeof safe_pre, "EurekaFlow");
       char dst[256];
-      snprintf(dst, sizeof dst, "%s/%s_%s_%04x.png", fc->st->artifact_dir, safe_pre, nd->id, (unsigned)(tag & 0xFFFFu));
+      st_artifact_path(dst, sizeof dst, fc->st->artifact_dir, "%s_%s_%04x.png", safe_pre, nd->id, (unsigned)(tag & 0xFFFFu));
       if (fc->api_json && ec_png_inject_comfy_metadata(val->image_path, dst, fc->api_json, NULL) == 0) {
         snprintf(val->image_path, sizeof val->image_path, "%s", dst);
       }
@@ -2557,36 +2559,43 @@ extern "C" int ec_studio_storage_rescan(ec_studio_t *st) {
 }
 
 extern "C" int ec_studio_loras_json(ec_studio_t *st, char *buf, size_t cap) {
-  if (!st || !st->initialized || !buf) return -1;
+  if (!st || !st->initialized || !buf || cap < 32) return -1;
   pthread_mutex_lock(&st->gpu_mu);
-  int n = snprintf(buf, cap, "{\"loras\":[");
+  size_t n = 0;
+  int w = snprintf(buf, cap, "{\"loras\":[");
+  if (w > 0) n = ((size_t)w < cap) ? (size_t)w : (cap - 1);
   int cnt = 0;
-  for (int i = 0; i < st->vault.n_assets && (size_t)n < cap - 320; i++) {
+  for (int i = 0; i < st->vault.n_assets && n + 320 < cap; i++) {
     const ec_storage_asset_t *a = &st->vault.assets[i];
     if (a->kind != EC_ASSET_LORA) continue;
     int pairs = 0, rank = 0;
     char arch[64] = "lora", fmt[32] = "lora";
     ec_lora_inspect_ex(a->path, &pairs, &rank, arch, sizeof arch, fmt, sizeof fmt);
-    n += snprintf(buf + n, cap - (size_t)n,
+    w = snprintf(buf + n, cap - n,
         "%s{\"id\":\"%s\",\"name\":\"%s\",\"path\":\"%s\",\"root\":\"%s\","
         "\"bytes\":%llu,\"is_network\":%s,\"pairs\":%d,\"rank\":%d,\"arch\":\"%s\",\"format\":\"%s\"}",
         cnt ? "," : "", a->id, a->name, a->path, a->root_label,
         (unsigned long long)a->bytes, a->is_network ? "true" : "false", pairs, rank, arch, fmt);
+    if (w < 0 || (size_t)w >= cap - n) { buf[n] = '\0'; break; }
+    n += (size_t)w;
     cnt++;
   }
-  n += snprintf(buf + n, cap - (size_t)n, "],\"count\":%d}", cnt);
+  w = snprintf(buf + n, cap - n, "],\"count\":%d}", cnt);
+  if (w > 0) n += ((size_t)w < cap - n) ? (size_t)w : (cap - n - 1);
   pthread_mutex_unlock(&st->gpu_mu);
-  return n;
+  return (int)n;
 }
 
 extern "C" int ec_studio_checkpoints_json(ec_studio_t *st, char *buf, size_t cap) {
-  if (!st || !st->initialized || !buf) return -1;
+  if (!st || !st->initialized || !buf || cap < 32) return -1;
   pthread_mutex_lock(&st->gpu_mu);
-  int n = snprintf(buf, cap, "{\"checkpoints\":[");
+  size_t n = 0;
+  int w = snprintf(buf, cap, "{\"checkpoints\":[");
+  if (w > 0) n = ((size_t)w < cap) ? (size_t)w : (cap - 1);
   int cnt = 0;
   char seen_ids[64][128];
   int n_seen = 0;
-  for (int i = 0; i < st->vault.n_assets && (size_t)n < cap - 420; i++) {
+  for (int i = 0; i < st->vault.n_assets && n + 420 < cap; i++) {
     const ec_storage_asset_t *a = &st->vault.assets[i];
     if (a->kind != EC_ASSET_CHECKPOINT) continue;
     int dup = 0;
@@ -2599,18 +2608,21 @@ extern "C" int ec_studio_checkpoints_json(ec_studio_t *st, char *buf, size_t cap
     float rec_cfg = 1.0f;
     if (!inspect_supported_ckpt(a->path, a->name, &fam, &mod, &var, &rec_steps, &rec_cfg, &supports_neg)) continue;
     if (n_seen < 64) snprintf(seen_ids[n_seen++], sizeof seen_ids[0], "%s", a->id);
-    n += snprintf(buf + n, cap - (size_t)n,
+    w = snprintf(buf + n, cap - n,
         "%s{\"id\":\"%s\",\"name\":\"%s\",\"path\":\"%s\",\"root\":\"%s\","
         "\"bytes\":%llu,\"is_network\":%s,\"family\":\"%s\",\"modality\":\"%s\","
         "\"variant\":\"%s\",\"rec_steps\":%d,\"rec_cfg\":%.1f,\"supports_neg\":%s}",
         cnt ? "," : "", a->id, a->name, a->path, a->root_label,
         (unsigned long long)a->bytes, a->is_network ? "true" : "false",
         fam, mod, var, rec_steps, rec_cfg, supports_neg ? "true" : "false");
+    if (w < 0 || (size_t)w >= cap - n) { buf[n] = '\0'; break; }
+    n += (size_t)w;
     cnt++;
   }
-  n += snprintf(buf + n, cap - (size_t)n, "],\"count\":%d}", cnt);
+  w = snprintf(buf + n, cap - n, "],\"count\":%d}", cnt);
+  if (w > 0) n += ((size_t)w < cap - n) ? (size_t)w : (cap - n - 1);
   pthread_mutex_unlock(&st->gpu_mu);
-  return n;
+  return (int)n;
 }
 
 // ===========================================================================
@@ -2709,7 +2721,7 @@ extern "C" int ec_studio_import_comfy_ex(
       grc = ec_studio_gen_music_ex(st, run_prompt, info.extracted_lyrics, info.seed, bpm, dur, EC_TIER_FAST, 1, NULL, NULL, &r);
       if (grc == 0) {
         const char *bn = strrchr(r.file_main, '/');
-        snprintf(artifact_url, sizeof artifact_url, "/artifacts/%s", bn ? bn + 1 : r.file_main);
+        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : r.file_main);
       }
     } else if (strcmp(info.modality, "video") == 0) {
       int vw = (info.width >= 640 && info.width <= 1280) ? info.width : 832;
@@ -2720,13 +2732,13 @@ extern "C" int ec_studio_import_comfy_ex(
       grc = ec_studio_gen_video_ex(st, run_prompt, info.seed, vf, vw, vh, 16, vs, 1, EC_TIER_FAST, 1, NULL, NULL, &r);
       if (grc == 0) {
         const char *bn = strrchr(r.file_mp4, '/');
-        snprintf(artifact_url, sizeof artifact_url, "/artifacts/%s", bn ? bn + 1 : r.file_mp4);
+        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : r.file_mp4);
       }
     } else if (strcmp(info.modality, "3d") == 0) {
       grc = ec_studio_gen_3d_ex(st, run_prompt, info.seed, 64, EC_TIER_FAST, 1, NULL, NULL, &r);
       if (grc == 0) {
         const char *bn = strrchr(r.file_main, '/');
-        snprintf(artifact_url, sizeof artifact_url, "/artifacts/%s", bn ? bn + 1 : r.file_main);
+        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : r.file_main);
       }
     } else if (info.extracted_prompt[0]) {
       ec_studio_lora_t loras[4] = {};
@@ -2748,7 +2760,7 @@ extern "C" int ec_studio_import_comfy_ex(
           nl > 0 ? loras : NULL, nl, NULL, NULL, &r);
       if (grc == 0) {
         const char *bn = strrchr(r.file_main, '/');
-        snprintf(artifact_url, sizeof artifact_url, "/artifacts/%s", bn ? bn + 1 : r.file_main);
+        st_artifact_path(artifact_url, sizeof artifact_url, "/artifacts", "%s", bn ? bn + 1 : r.file_main);
       }
     }
     if (grc == 0) {

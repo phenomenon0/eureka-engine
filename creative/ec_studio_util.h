@@ -3,28 +3,33 @@
 
 #pragma once
 
+#include "ec_dit_common.cuh"
 #include "ec_hal.h"
+#include "ec_json.h"
 #include "ec_lora.h"
 #include "ec_safetensors.h"
 #include "ec_storage.h"
 #include "ec_studio.h"
 
+#include <limits.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
 #include <unistd.h>
 
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
+
 // ===========================================================================
 // 1. Timing Helpers
 // ===========================================================================
-static inline double st_now_ms(void) {
-  struct timespec ts;
-  clock_gettime(CLOCK_MONOTONIC, &ts);
-  return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
-}
+static inline double st_now_ms(void) { return ec_now_ms(); }
 
 static inline double st_elapsed_ms(const struct timespec *ts0, const struct timespec *ts1) {
   return ((double)(ts1->tv_sec - ts0->tv_sec) * 1000.0) +
@@ -83,16 +88,28 @@ static inline int ci_substr(const char *hay, const char *needle) {
 }
 
 static inline void st_json_esc(const char *src, char *dst, size_t cap) {
-  size_t ej = 0;
-  for (size_t i = 0; src && src[i] && ej + 2 < cap; i++) {
-    unsigned char c = (unsigned char)src[i];
-    if (c == '"' || c == '\\') { dst[ej++] = '\\'; dst[ej++] = (char)c; }
-    else if (c == '\n') { dst[ej++] = '\\'; dst[ej++] = 'n'; }
-    else if (c == '\r') { dst[ej++] = '\\'; dst[ej++] = 'r'; }
-    else if (c == '\t') { dst[ej++] = '\\'; dst[ej++] = 't'; }
-    else if (c >= 0x20) dst[ej++] = (char)c;
-  }
-  dst[ej] = '\0';
+  ec_json_esc(src, dst, cap);
+}
+
+static inline void st_str_copy(char *dst, size_t cap, const char *src) {
+  if (!dst || cap == 0) return;
+  if (!src) { dst[0] = '\0'; return; }
+  size_t n = strlen(src);
+  if (n >= cap) n = cap - 1;
+  memcpy(dst, src, n);
+  dst[n] = '\0';
+}
+
+static inline void st_artifact_path(char *dst, size_t cap, const char *dir, const char *fmt, ...) {
+  if (!dst || cap == 0) return;
+  size_t dlen = dir ? strlen(dir) : 0;
+  if (dlen + 2 >= cap) { dst[0] = '\0'; return; }
+  if (dlen > 0) memcpy(dst, dir, dlen);
+  dst[dlen] = '/';
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(dst + dlen + 1, cap - dlen - 1, fmt, ap);
+  va_end(ap);
 }
 
 static inline const char *flow_bname(const char *p) {
@@ -128,23 +145,45 @@ static inline const char *st_detect_upload_ext(const char *ext) {
 }
 
 static inline int st_resolve_media_path(const char *artifact_dir, const char *raw, char *out, size_t cap) {
+  if (!out || cap == 0) return -1;
   out[0] = '\0';
-  if (!raw || !raw[0]) return -1;
+  if (!artifact_dir || !artifact_dir[0] || !raw || !raw[0]) return -1;
+  for (const unsigned char *p = (const unsigned char *)raw; *p; p++) {
+    if (*p < 0x20u || *p == '\\') return -1;
+  }
+  if (strstr(raw, "..")) return -1;
+  char cand[PATH_MAX];
+  int n = -1;
   if (!strncmp(raw, "/artifacts/", 11)) {
     const char *bn = raw + 11;
-    if (strstr(bn, "..") || strchr(bn, '/')) return -1;
-    snprintf(out, cap, "%s/%s", artifact_dir, bn);
-    return access(out, R_OK) == 0 ? 0 : -1;
+    if (!bn[0] || strchr(bn, '/')) return -1;
+    n = snprintf(cand, sizeof cand, "%s/%s", artifact_dir, bn);
+  } else if (raw[0] == '/') {
+    n = snprintf(cand, sizeof cand, "%s", raw);
+  } else {
+    if (strchr(raw, '/')) return -1;
+    n = snprintf(cand, sizeof cand, "%s/%s", artifact_dir, raw);
   }
-  if (raw[0] == '/') {
-    snprintf(out, cap, "%s", raw);
-    return access(out, R_OK) == 0 ? 0 : -1;
-  }
-  if (!strstr(raw, "..") && !strchr(raw, '/')) {
-    snprintf(out, cap, "%s/%s", artifact_dir, raw);
-    return access(out, R_OK) == 0 ? 0 : -1;
-  }
-  return -1;
+  if (n <= 0 || (size_t)n >= sizeof cand) return -1;
+#ifndef _WIN32
+  char real_dir[PATH_MAX], real_cand[PATH_MAX];
+  if (!realpath(artifact_dir, real_dir) || !realpath(cand, real_cand)) return -1;
+  size_t dlen = strlen(real_dir);
+  while (dlen > 1 && real_dir[dlen - 1] == '/') dlen--;
+  if (strncmp(real_cand, real_dir, dlen) != 0 || real_cand[dlen] != '/') return -1;
+  if (access(real_cand, R_OK) != 0) return -1;
+  size_t clen = strlen(real_cand);
+  if (clen >= cap) return -1;
+  memcpy(out, real_cand, clen + 1);
+  return 0;
+#else
+  size_t dlen = strlen(artifact_dir);
+  if (strncmp(cand, artifact_dir, dlen) != 0 || (cand[dlen] != '/' && cand[dlen] != '\\')) return -1;
+  if (access(cand, R_OK) != 0) return -1;
+  if ((size_t)n >= cap) return -1;
+  memcpy(out, cand, (size_t)n + 1);
+  return 0;
+#endif
 }
 
 static inline int st_resolve_lora_stack(
@@ -168,7 +207,7 @@ static inline int st_query_gpu_device_info(
     char *gpu_name, size_t name_cap, int *sm_major, int *sm_minor, double *vram_total_gb) {
   cudaDeviceProp prop;
   if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) return -1;
-  if (gpu_name && name_cap > 0) snprintf(gpu_name, name_cap, "%s", prop.name);
+  if (gpu_name && name_cap > 0) st_str_copy(gpu_name, name_cap, prop.name);
   if (sm_major) *sm_major = prop.major;
   if (sm_minor) *sm_minor = prop.minor;
   if (vram_total_gb) *vram_total_gb = (double)prop.totalGlobalMem / (1024.0 * 1024.0 * 1024.0);

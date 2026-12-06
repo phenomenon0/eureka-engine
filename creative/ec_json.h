@@ -48,11 +48,40 @@ static inline void ec_json_skip_ws(const char **pp, const char *end) {
   *pp = p;
 }
 
+static inline int ec_hex_val(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static inline int ec_utf8_encode_cp(uint32_t cp, char out[4]) {
+  if (cp < 0x80u) { out[0] = (char)cp; return 1; }
+  if (cp < 0x800u) {
+    out[0] = (char)(0xC0u | (cp >> 6));
+    out[1] = (char)(0x80u | (cp & 0x3Fu));
+    return 2;
+  }
+  if (cp < 0x10000u) {
+    out[0] = (char)(0xE0u | (cp >> 12));
+    out[1] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+    out[2] = (char)(0x80u | (cp & 0x3Fu));
+    return 3;
+  }
+  out[0] = (char)(0xF0u | (cp >> 18));
+  out[1] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+  out[2] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+  out[3] = (char)(0x80u | (cp & 0x3Fu));
+  return 4;
+}
+
 // Read a JSON string literal starting at *pp (skipping leading whitespace).
-// Unescapes standard RFC-8259 escapes (\n, \r, \t, \b, \f, \", \\, \/).
+// Unescapes standard RFC-8259 escapes including \uXXXX and UTF-16 surrogate pairs.
 // If out == NULL or cap == 0, validates and skips without writing.
+// If out_len != NULL, receives decoded byte length written to out.
 // Returns 0 on success, -1 on syntax error.
-static inline int ec_json_read_str(const char **pp, const char *end, char *out, size_t cap) {
+static inline int ec_json_read_str_len(
+    const char **pp, const char *end, char *out, size_t cap, size_t *out_len) {
   ec_json_skip_ws(pp, end);
   const char *p = *pp;
   if ((end && p >= end) || *p != '"') return -1;
@@ -63,6 +92,36 @@ static inline int ec_json_read_str(const char **pp, const char *end, char *out, 
     if (ch == '\\') {
       if ((end && p >= end) || !*p) return -1;
       char esc = *p++;
+      if (esc == 'u') {
+        uint32_t cp = 0;
+        for (int i = 0; i < 4; i++) {
+          if ((end && p >= end) || !*p) return -1;
+          int hv = ec_hex_val(*p++);
+          if (hv < 0) return -1;
+          cp = (cp << 4) | (uint32_t)hv;
+        }
+        if (cp >= 0xD800u && cp <= 0xDBFFu &&
+            (!end || p + 6 <= end) && p[0] == '\\' && p[1] == 'u') {
+          uint32_t lo = 0;
+          int ok = 1;
+          for (int i = 0; i < 4; i++) {
+            int hv = ec_hex_val(p[2 + i]);
+            if (hv < 0) { ok = 0; break; }
+            lo = (lo << 4) | (uint32_t)hv;
+          }
+          if (ok && lo >= 0xDC00u && lo <= 0xDFFFu) {
+            cp = 0x10000u + (((cp - 0xD800u) << 10) | (lo - 0xDC00u));
+            p += 6;
+          }
+        }
+        char u8[4];
+        int ul = ec_utf8_encode_cp(cp, u8);
+        if (out && n + (size_t)ul < cap) {
+          memcpy(out + n, u8, (size_t)ul);
+          n += (size_t)ul;
+        }
+        continue;
+      }
       switch (esc) {
         case 'n':  ch = '\n'; break;
         case 'r':  ch = '\r'; break;
@@ -80,8 +139,13 @@ static inline int ec_json_read_str(const char **pp, const char *end, char *out, 
   if ((end && p >= end) || *p != '"') return -1;
   p++;
   if (out && cap > 0) out[n] = '\0';
+  if (out_len) *out_len = n;
   *pp = p;
   return 0;
+}
+
+static inline int ec_json_read_str(const char **pp, const char *end, char *out, size_t cap) {
+  return ec_json_read_str_len(pp, end, out, cap, NULL);
 }
 
 static inline int ec_json_read_num(const char **pp, const char *end, double *out) {
@@ -201,10 +265,6 @@ static inline const char *ec_json_find_key(
     if (ec_json_skip_val(&p, obj_e, 0) != 0) break;
   }
   return NULL;
-}
-
-static inline int ec_json_has_key(const char *json, const char *key) {
-  return ec_json_find_key(json, NULL, key, NULL) != NULL ? 1 : 0;
 }
 
 // Return raw JSON value slice [out_s, out_s + out_len) for a direct child key.

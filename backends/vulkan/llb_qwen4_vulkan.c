@@ -367,7 +367,7 @@ static int q4_vk_create_buf(Q4VkCtx* vk, uint64_t size, VkBufferUsageFlags usage
                             VkMemoryPropertyFlags req, VkMemoryPropertyFlags pref,
                             VkBuffer* out_buf, VkDeviceMemory* out_mem, VkDeviceAddress* out_bda) {
   if (size < 64) size = 64;
-  VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+  VkBufferCreateInfo bci = { .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
   bci.size = size;
   bci.usage = usage;
   bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -378,9 +378,9 @@ static int q4_vk_create_buf(Q4VkCtx* vk, uint64_t size, VkBufferUsageFlags usage
   uint32_t mt = q4_vk_find_mem_type(vk, mr.memoryTypeBits, req, pref);
   if (mt == UINT32_MAX) { vkDestroyBuffer(vk->dev, *out_buf, NULL); *out_buf = VK_NULL_HANDLE; return -1; }
 
-  VkMemoryAllocateFlagsInfo afi = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
+  VkMemoryAllocateFlagsInfo afi = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO };
   afi.flags = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
-  VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+  VkMemoryAllocateInfo mai = { .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
   mai.pNext = afi.flags ? &afi : NULL;
   mai.allocationSize = mr.size;
   mai.memoryTypeIndex = mt;
@@ -392,7 +392,7 @@ static int q4_vk_create_buf(Q4VkCtx* vk, uint64_t size, VkBufferUsageFlags usage
     *out_buf = VK_NULL_HANDLE; *out_mem = VK_NULL_HANDLE; return -1;
   }
   if (out_bda) {
-    VkBufferDeviceAddressInfo bdi = { VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+    VkBufferDeviceAddressInfo bdi = { .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
     bdi.buffer = *out_buf;
     *out_bda = vkGetBufferDeviceAddress(vk->dev, &bdi);
   }
@@ -441,14 +441,14 @@ static int q4_vk_alloc_dev(Q4VkCtx* vk, uint64_t bytes, Q4VkAlloc* out) {
 static void q4_vk_cmd_begin(Q4VkCtx* vk) {
   if (vk->cmd_open) return;
   vkResetCommandBuffer(vk->cmd, 0);
-  VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+  VkCommandBufferBeginInfo bi = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
   bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
   vkBeginCommandBuffer(vk->cmd, &bi);
   vk->cmd_open = 1;
 }
 
 static void q4_vk_barrier(Q4VkCtx* vk) {
-  VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+  VkMemoryBarrier mb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER };
   mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
   vkCmdPipelineBarrier(vk->cmd,
@@ -462,7 +462,7 @@ static int q4_vk_submit_wait(Q4VkCtx* vk) {
   if (vkEndCommandBuffer(vk->cmd) != VK_SUCCESS) return -1;
   vk->cmd_open = 0;
   vkResetFences(vk->dev, 1, &vk->fence);
-  VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+  VkSubmitInfo si = { .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO };
   si.commandBufferCount = 1;
   si.pCommandBuffers = &vk->cmd;
   if (vkQueueSubmit(vk->queue, 1, &si, vk->fence) != VK_SUCCESS) return -1;
@@ -510,8 +510,8 @@ static uint64_t q4_vk_query_free_vram(Q4VkCtx* vk) {
   for (int i = 0; i < vk->n_slabs; i++) used += vk->slabs[i].cap;
   uint64_t est = (vk->vram_budget > used) ? (vk->vram_budget - used) : 0;
   if (vk->has_mem_budget) {
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT bud = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
-    VkPhysicalDeviceMemoryProperties2 mp2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &bud };
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT bud = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT };
+    VkPhysicalDeviceMemoryProperties2 mp2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, .pNext = &bud };
     vkGetPhysicalDeviceMemoryProperties2(vk->phys, &mp2);
     uint64_t avail = 0;
     for (uint32_t i = 0; i < mp2.memoryProperties.memoryHeapCount; i++) {
@@ -546,10 +546,10 @@ static void q4_vk_cache_path(const Q4VkCtx* vk, char* out, size_t cap) {
 
 static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
   memset(vk, 0, sizeof *vk);
-  VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
+  VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
   ai.pApplicationName = "eureka-qwen4-vulkan";
   ai.apiVersion = VK_API_VERSION_1_3;
-  VkInstanceCreateInfo ici = { VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+  VkInstanceCreateInfo ici = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
   ici.pApplicationInfo = &ai;
   if (vkCreateInstance(&ici, NULL, &vk->inst) != VK_SUCCESS) {
     snprintf(err, err_cap, "vkCreateInstance(1.3) failed"); return -1;
@@ -577,8 +577,8 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
   if (best < 0) { snprintf(err, err_cap, "no matching Vulkan device (filter='%s')", want ? want : ""); return -1; }
   vk->phys = devs[best];
 
-  VkPhysicalDeviceSubgroupProperties sgp = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
-  VkPhysicalDeviceProperties2 p2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &sgp };
+  VkPhysicalDeviceSubgroupProperties sgp = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+  VkPhysicalDeviceProperties2 p2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sgp };
   vkGetPhysicalDeviceProperties2(vk->phys, &p2);
   snprintf(vk->dev_name, sizeof vk->dev_name, "%s", p2.properties.deviceName);
   vk->api_ver = p2.properties.apiVersion;
@@ -605,9 +605,9 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
   }
 
   // Probe required Vulkan 1.2 + 1.3 features
-  VkPhysicalDeviceVulkan13Features f13_q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
-  VkPhysicalDeviceVulkan12Features f12_q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13_q };
-  VkPhysicalDeviceFeatures2 f2_q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12_q };
+  VkPhysicalDeviceVulkan13Features f13_q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+  VkPhysicalDeviceVulkan12Features f12_q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13_q };
+  VkPhysicalDeviceFeatures2 f2_q = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f12_q };
   vkGetPhysicalDeviceFeatures2(vk->phys, &f2_q);
   if (!f12_q.bufferDeviceAddress || !f2_q.features.shaderInt64) {
     snprintf(err, err_cap, "Vulkan device '%s' lacks bufferDeviceAddress/shaderInt64", vk->dev_name); return -1;
@@ -626,25 +626,25 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
   if (vk->qfam == UINT32_MAX) { snprintf(err, err_cap, "no compute queue family"); return -1; }
 
   float prio = 1.0f;
-  VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
+  VkDeviceQueueCreateInfo qci = { .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
   qci.queueFamilyIndex = vk->qfam;
   qci.queueCount = 1;
   qci.pQueuePriorities = &prio;
 
-  VkPhysicalDeviceVulkan13Features f13 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
+  VkPhysicalDeviceVulkan13Features f13 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES };
   f13.shaderIntegerDotProduct = f13_q.shaderIntegerDotProduct;
-  VkPhysicalDeviceVulkan12Features f12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13 };
+  VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f13 };
   f12.bufferDeviceAddress = VK_TRUE;
   f12.shaderInt8 = f12_q.shaderInt8;
   f12.shaderFloat16 = f12_q.shaderFloat16;
   f12.storageBuffer8BitAccess = f12_q.storageBuffer8BitAccess;
-  VkPhysicalDevice16BitStorageFeatures f16s = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, &f12 };
+  VkPhysicalDevice16BitStorageFeatures f16s = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES, .pNext = &f12 };
   f16s.storageBuffer16BitAccess = VK_TRUE;
-  VkPhysicalDeviceFeatures2 f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f16s };
+  VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f16s };
   f2.features.shaderInt64 = VK_TRUE;
   f2.features.shaderInt16 = f2_q.features.shaderInt16;
 
-  VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+  VkDeviceCreateInfo dci = { .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
   dci.pNext = &f2;
   dci.queueCreateInfoCount = 1;
   dci.pQueueCreateInfos = &qci;
@@ -653,21 +653,21 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
   }
   vkGetDeviceQueue(vk->dev, vk->qfam, 0, &vk->queue);
 
-  VkCommandPoolCreateInfo cpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+  VkCommandPoolCreateInfo cpci = { .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
   cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
   cpci.queueFamilyIndex = vk->qfam;
   vkCreateCommandPool(vk->dev, &cpci, NULL, &vk->cmd_pool);
-  VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+  VkCommandBufferAllocateInfo cbai = { .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
   cbai.commandPool = vk->cmd_pool;
   cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
   cbai.commandBufferCount = 1;
   vkAllocateCommandBuffers(vk->dev, &cbai, &vk->cmd);
-  VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+  VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
   vkCreateFence(vk->dev, &fci, NULL, &vk->fence);
 
   // One shared empty pipeline layout with 128-byte push constants!
   VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 128 };
-  VkPipelineLayoutCreateInfo plci = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+  VkPipelineLayoutCreateInfo plci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
   plci.pushConstantRangeCount = 1;
   plci.pPushConstantRanges = &pcr;
   vkCreatePipelineLayout(vk->dev, &plci, NULL, &vk->layout);
@@ -689,7 +689,7 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
       fclose(cf);
     }
   }
-  VkPipelineCacheCreateInfo pcci = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+  VkPipelineCacheCreateInfo pcci = { .sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
   pcci.initialDataSize = csz;
   pcci.pInitialData = cdata;
   vkCreatePipelineCache(vk->dev, &pcci, NULL, &vk->pcache);
@@ -723,14 +723,14 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
     { q4_vk_spv_router_argmax, sizeof q4_vk_spv_router_argmax, "router_argmax" },
   };
   for (int i = 0; i < Q4P_COUNT; i++) {
-    VkShaderModuleCreateInfo smci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     smci.codeSize = spvs[i].bytes;
     smci.pCode = spvs[i].spv;
     VkShaderModule sm = VK_NULL_HANDLE;
     if (vkCreateShaderModule(vk->dev, &smci, NULL, &sm) != VK_SUCCESS) {
       snprintf(err, err_cap, "vkCreateShaderModule(%s) failed", spvs[i].name); return -1;
     }
-    VkComputePipelineCreateInfo cp = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    VkComputePipelineCreateInfo cp = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     cp.stage.module = sm;

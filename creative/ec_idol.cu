@@ -7,52 +7,19 @@
 #include "ec_media.h"
 #include "ec_ops.h"
 #include "ec_safetensors.h"
-#include "ec_dit_common.cuh"
+#include "ec_dit_blocks.cuh"
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#define id_now_ms ec_now_ms
+#define id_now_ms        ec_now_ms
 #define id_f32_to_bf16_d ec_f32_to_bf16_d
 #define id_f32_to_bf16_h ec_f32_to_bf16_h
 #define id_bf16_to_f32_h ec_bf16_to_f32_h
-#define id_silu ec_silu_d
-#define id_warp_sum ec_warp_sum_d
-static __device__ __forceinline__ float id_gelu_tanh(float x) {
-  return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
-}
+#define id_warp_sum      ec_warp_sum_d
 
 // ===========================================================================
-// 1. Common GPU Utility & Norm Kernels
+// 1. Idol-Specific GPU Kernels (common norm/activation/elementwise/DINO-RoPE live in ec_ops.cu)
 // ===========================================================================
-__global__ void k_id_f32_to_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = id_f32_to_bf16_d(src[i]);
-}
-__global__ void k_id_add_inplace(float *dst, const float *src, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] += src[i];
-}
-__global__ void k_id_add_scaled_vec(float *dst, const float *src, const float *scale, int rows, int dim) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  long tot = (long)rows * dim;
-  if (i < tot) dst[i] += src[i] * scale[i % dim];
-}
-__global__ void k_id_add_vec(const float *a, const float *b, float *out, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = a[i] + b[i];
-}
-__global__ void k_id_silu_mul_bf16(const float *gate, const float *up, uint16_t *out, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = id_f32_to_bf16_d(id_silu(gate[i]) * up[i]);
-}
-__global__ void k_id_gelu_tanh_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = id_f32_to_bf16_d(id_gelu_tanh(src[i]));
-}
-__global__ void k_id_silu_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = id_f32_to_bf16_d(id_silu(src[i]));
-}
 __global__ void k_id_fill_row_bias(float *dst, const float *b1, const float *b2, int rows, int dim) {
   long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
   long tot = (long)rows * dim;
@@ -63,89 +30,6 @@ __global__ void k_id_cfg_euler(float *x, const float *vp, const float *vn, long 
   if (i >= n) return;
   float v = (cfg > 0.0f && vn) ? ((1.0f + cfg) * vp[i] - cfg * vn[i]) : vp[i];
   x[i] -= v * dt;
-}
-
-__global__ void k_id_layernorm(
-    const float *__restrict__ x,
-    const float *__restrict__ w, const float *__restrict__ b,
-    const float *__restrict__ adaln_scale, const float *__restrict__ adaln_shift,
-    float *__restrict__ y_f32, uint16_t *__restrict__ y_bf16,
-    int rows, int dim, float eps) {
-  int r = blockIdx.x;
-  if (r >= rows) return;
-  const float *xr = x + (long)r * dim;
-  float s1 = 0.0f, s2 = 0.0f;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x) { float v = xr[c]; s1 += v; s2 += v * v; }
-  __shared__ float sm1[32], sm2[32];
-  s1 = id_warp_sum(s1); s2 = id_warp_sum(s2);
-  if ((threadIdx.x & 31) == 0) { sm1[threadIdx.x >> 5] = s1; sm2[threadIdx.x >> 5] = s2; }
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    int nw = blockDim.x >> 5;
-    float a = (threadIdx.x < nw) ? sm1[threadIdx.x] : 0.0f;
-    float bb = (threadIdx.x < nw) ? sm2[threadIdx.x] : 0.0f;
-    a = id_warp_sum(a); bb = id_warp_sum(bb);
-    if (threadIdx.x == 0) {
-      float mean = a / (float)dim;
-      float var = bb / (float)dim - mean * mean;
-      sm1[0] = mean;
-      sm2[0] = rsqrtf((var > 0.0f ? var : 0.0f) + eps);
-    }
-  }
-  __syncthreads();
-  float mean = sm1[0], inv = sm2[0];
-  float *yf = y_f32 ? (y_f32 + (long)r * dim) : NULL;
-  uint16_t *yb = y_bf16 ? (y_bf16 + (long)r * dim) : NULL;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-    float v = (xr[c] - mean) * inv;
-    if (w) v = v * w[c] + b[c];
-    if (adaln_scale) v = v * (1.0f + adaln_scale[c]) + adaln_shift[c];
-    if (yf) yf[c] = v;
-    if (yb) yb[c] = id_f32_to_bf16_d(v);
-  }
-}
-
-// ===========================================================================
-// 2. DINOv3-ViT-H+/16 RoPE Attention Unpack (H=20, D=64, grid_hw=64, n_prefix=5)
-// ===========================================================================
-__global__ void k_id_dino_qkv_rope(
-    const float *__restrict__ q_in, const float *__restrict__ k_in, const float *__restrict__ v_in,
-    uint16_t *__restrict__ Q, uint16_t *__restrict__ K, uint16_t *__restrict__ V,
-    int N, int N_pad, int H, int n_prefix, int grid_hw) {
-  int idx = (int)(((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-  int lane = threadIdx.x & 31; // D=64 -> 32 pairs
-  if (idx >= N * H) return;
-  int tok = idx / H;
-  int h = idx % H;
-  const float *qs = q_in + ((long)tok * H + h) * 64;
-  const float *ks = k_in + ((long)tok * H + h) * 64;
-  const float *vs = v_in + ((long)tok * H + h) * 64;
-  uint16_t *qo = Q + ((long)h * N_pad + tok) * 64;
-  uint16_t *ko = K + ((long)h * N_pad + tok) * 64;
-  uint16_t *vo = V + ((long)h * N_pad + tok) * 64;
-
-  float q0 = qs[lane], q1 = qs[lane + 32];
-  float k0 = ks[lane], k1 = ks[lane + 32];
-  if (tok >= n_prefix) {
-    int p = tok - n_prefix;
-    int py = p / grid_hw, px = p % grid_hw;
-    float cy = 2.0f * (((float)py + 0.5f) / (float)grid_hw) - 1.0f;
-    float cx = 2.0f * (((float)px + 0.5f) / (float)grid_hw) - 1.0f;
-    int fi = lane & 15;
-    float coord = (lane < 16) ? cy : cx;
-    double inv_f = 1.0 / pow(100.0, (double)(4 * fi) / 64.0);
-    double ang = 6.28318530717958647692 * (double)coord * inv_f;
-    float cs = (float)cos(ang), sn = (float)sin(ang);
-    qo[lane]      = id_f32_to_bf16_d(q0 * cs - q1 * sn);
-    qo[lane + 32] = id_f32_to_bf16_d(q1 * cs + q0 * sn);
-    ko[lane]      = id_f32_to_bf16_d(k0 * cs - k1 * sn);
-    ko[lane + 32] = id_f32_to_bf16_d(k1 * cs + k0 * sn);
-  } else {
-    qo[lane] = id_f32_to_bf16_d(q0); qo[lane + 32] = id_f32_to_bf16_d(q1);
-    ko[lane] = id_f32_to_bf16_d(k0); ko[lane + 32] = id_f32_to_bf16_d(k1);
-  }
-  vo[lane]      = id_f32_to_bf16_d(vs[lane]);
-  vo[lane + 32] = id_f32_to_bf16_d(vs[lane + 32]);
 }
 
 // ===========================================================================
@@ -297,66 +181,30 @@ __global__ void k_id_pcd_pos_embed(
 }
 
 // ===========================================================================
-// 4. Safetensors Upload Helpers (GPU F32->BF16 conversion for fast NVMe load!)
+// 4. Safetensors Upload Helpers (via shared ec_dit_common.cuh + GPU F32->BF16 staging)
 // ===========================================================================
 static int id_load_f32_host(const ec_safetensors_t *st, const char *name, float **out, size_t *out_n) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e) { fprintf(stderr, "[idol] missing tensor: %s\n", name); return -1; }
-  size_t esz = (e->dtype == EC_DTYPE_F32) ? 4 : 2;
-  size_t n = e->nbytes / esz;
-  float *buf = (float *)malloc(n * 4);
-  if (!buf) return -1;
-  const void *p = ec_st_ptr(st, e);
-  if (e->dtype == EC_DTYPE_F32) memcpy(buf, p, n * 4);
-  else if (e->dtype == EC_DTYPE_BF16) {
-    const uint16_t *s = (const uint16_t *)p;
-    for (size_t i = 0; i < n; i++) buf[i] = id_bf16_to_f32_h(s[i]);
-  } else { free(buf); return -1; }
-  *out = buf;
-  if (out_n) *out_n = n;
-  return 0;
+  return ec_st_read_host_f32_ex(st, name, out, out_n, "idol");
 }
 
 static float *id_upload_f32(const ec_safetensors_t *st, const char *name, cudaStream_t s) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (!e) { fprintf(stderr, "[idol] missing f32 tensor: %s\n", name); return NULL; }
-  if (e->dtype == EC_DTYPE_F32) {
-    float *d = NULL;
-    if (cudaMalloc(&d, e->nbytes) != cudaSuccess) return NULL;
-    cudaMemcpyAsync(d, ec_st_ptr(st, e), e->nbytes, cudaMemcpyHostToDevice, s);
-    return d;
-  }
-  float *h = NULL; size_t n = 0;
-  if (id_load_f32_host(st, name, &h, &n) != 0) return NULL;
-  float *d = NULL;
-  if (cudaMalloc(&d, n * 4) != cudaSuccess) { free(h); return NULL; }
-  cudaMemcpy(d, h, n * 4, cudaMemcpyHostToDevice);
-  free(h);
-  return d;
+  return ec_st_upload_f32_stream_ex(st, name, s, "idol");
 }
 
 static uint16_t *id_upload_bf16(const ec_safetensors_t *st, const char *name, float *stage_f32_d, size_t stage_cap, cudaStream_t s) {
   const ec_st_entry_t *e = ec_st_find(st, name);
   if (!e) { fprintf(stderr, "[idol] missing bf16 tensor: %s\n", name); return NULL; }
-  size_t esz = (e->dtype == EC_DTYPE_F32) ? 4 : 2;
-  size_t n = e->nbytes / esz;
-  uint16_t *d = NULL;
-  if (cudaMalloc(&d, n * 2) != cudaSuccess) return NULL;
-  if (e->dtype == EC_DTYPE_BF16) {
-    cudaMemcpyAsync(d, ec_st_ptr(st, e), n * 2, cudaMemcpyHostToDevice, s);
-  } else if (e->dtype == EC_DTYPE_F32 && stage_f32_d && n <= stage_cap) {
-    cudaMemcpyAsync(stage_f32_d, ec_st_ptr(st, e), n * 4, cudaMemcpyHostToDevice, s);
-    k_id_f32_to_bf16<<<(int)((n + 255) / 256), 256, 0, s>>>(stage_f32_d, d, (long)n);
-  } else {
-    float *h = NULL; size_t hn = 0;
-    if (id_load_f32_host(st, name, &h, &hn) != 0) { cudaFree(d); return NULL; }
-    uint16_t *b = (uint16_t *)malloc(hn * 2);
-    for (size_t i = 0; i < hn; i++) b[i] = id_f32_to_bf16_h(h[i]);
-    free(h);
-    cudaMemcpy(d, b, hn * 2, cudaMemcpyHostToDevice);
-    free(b);
+  if (e->dtype == EC_DTYPE_F32 && stage_f32_d) {
+    size_t n = e->nbytes / 4;
+    if (n <= stage_cap) {
+      uint16_t *d = NULL;
+      if (cudaMalloc(&d, n * 2) != cudaSuccess) return NULL;
+      cudaMemcpyAsync(stage_f32_d, ec_st_ptr(st, e), n * 4, cudaMemcpyHostToDevice, s);
+      ec_ops_f32_to_bf16(stage_f32_d, d, (long)n, s);
+      return d;
+    }
   }
-  return d;
+  return ec_st_upload_bf16_ex(st, name, s, "idol");
 }
 
 // ===========================================================================
@@ -963,14 +811,10 @@ static int run_dinov3_vith16plus(
     snprintf(key, sizeof key, "layer.%d.attention.o_proj.bias", l);   float *ob = id_upload_f32(st, key, s);
     snprintf(key, sizeof key, "layer.%d.layer_scale1.lambda1", l);    float *ls1 = id_upload_f32(st, key, s);
 
-    k_id_layernorm<<<N, 256, 0, s>>>(x_d, n1w, n1b, NULL, NULL, NULL, h_bf, N, C, 1e-5f);
-    ec_ops_gemm_bf16(h_bf, qw, qb,   q_d, NULL, N, C, C, s);
-    ec_ops_gemm_bf16(h_bf, kw, NULL, k_d, NULL, N, C, C, s); // key_bias=false!
-    ec_ops_gemm_bf16(h_bf, vw, vb,   v_d, NULL, N, C, C, s);
-    k_id_dino_qkv_rope<<<(int)(((long)N * H * 32 + 255) / 256), 256, 0, s>>>(q_d, k_d, v_d, Q_d, K_d, V_d, N, N_pad, H, 5, 64);
-    ec_ops_fa2_bf16(Q_d, K_d, V_d, NULL, ao_bf, N, N, N_pad, N_pad, H, H, 64, 1.0f / 8.0f, 0, s);
-    ec_ops_gemm_bf16(ao_bf, ow, ob, tmp_d, NULL, N, C, C, s);
-    k_id_add_scaled_vec<<<(int)(((long)N * C + 255) / 256), 256, 0, s>>>(x_d, tmp_d, ls1, N, C);
+    ec_dit_dino_attn_block_bf16(
+        x_d, n1w, n1b, NULL, NULL, qw, qb, kw, NULL, vw, vb, ow, ob, ls1,
+        h_bf, q_d, k_d, v_d, Q_d, K_d, V_d, ao_bf, tmp_d,
+        N, N_pad, H, C, 5, 64, 1e-5f, s);
     cudaStreamSynchronize(s);
     cudaFree(n1w); cudaFree(n1b); cudaFree(qw); cudaFree(qb); cudaFree(kw);
     cudaFree(vw); cudaFree(vb); cudaFree(ow); cudaFree(ob); cudaFree(ls1);
@@ -985,12 +829,9 @@ static int run_dinov3_vith16plus(
     snprintf(key, sizeof key, "layer.%d.mlp.down_proj.bias", l);   float *db = id_upload_f32(st, key, s);
     snprintf(key, sizeof key, "layer.%d.layer_scale2.lambda1", l); float *ls2 = id_upload_f32(st, key, s);
 
-    k_id_layernorm<<<N, 256, 0, s>>>(x_d, n2w, n2b, NULL, NULL, NULL, h_bf, N, C, 1e-5f);
-    ec_ops_gemm_bf16(h_bf, gw, gb, gate_d, NULL, N, I, C, s);
-    ec_ops_gemm_bf16(h_bf, uw, ub, up_d,   NULL, N, I, C, s);
-    k_id_silu_mul_bf16<<<(int)(((long)N * I + 255) / 256), 256, 0, s>>>(gate_d, up_d, mlp_bf, (long)N * I);
-    ec_ops_gemm_bf16(mlp_bf, dw, db, tmp_d, NULL, N, C, I, s);
-    k_id_add_scaled_vec<<<(int)(((long)N * C + 255) / 256), 256, 0, s>>>(x_d, tmp_d, ls2, N, C);
+    ec_dit_mlp_swiglu_bf16(
+        x_d, n2w, n2b, 0, NULL, NULL, ls2, gw, gb, uw, ub, dw, db,
+        h_bf, gate_d, up_d, mlp_bf, tmp_d, N, C, I, 1e-5f, s);
     cudaStreamSynchronize(s);
     cudaFree(n2w); cudaFree(n2b); cudaFree(gw); cudaFree(gb); cudaFree(uw); cudaFree(ub);
     cudaFree(dw); cudaFree(db); cudaFree(ls2);
@@ -1000,8 +841,8 @@ static int run_dinov3_vith16plus(
   {
     float *fnw = id_upload_f32(st, "norm.weight", s);
     float *fnb = id_upload_f32(st, "norm.bias", s);
-    k_id_layernorm<<<N, 256, 0, s>>>(x_d, fnw, fnb, NULL, NULL, tmp_d, NULL, N, C, 1e-5f);
-    k_id_layernorm<<<N, 256, 0, s>>>(tmp_d, NULL, NULL, NULL, NULL, out_feat1_d, NULL, N, C, 1e-5f);
+    ec_ops_layernorm_adaln(x_d, fnw, fnb, NULL, NULL, tmp_d, NULL, N, C, 1e-5f, s);
+    ec_ops_layernorm_adaln(tmp_d, NULL, NULL, NULL, NULL, out_feat1_d, NULL, N, C, 1e-5f, s);
     cudaStreamSynchronize(s);
     cudaFree(fnw); cudaFree(fnb);
   }
@@ -1055,22 +896,22 @@ static void run_unified_block(
   const int C = 1024;
   int L_pad = (L + 63) & ~63;
   // 1. RePo 3D RoPE offsets: LN(x) -> SiLU(gate)*content -> final_map [L, 48]
-  k_id_layernorm<<<L, 256, 0, s>>>(x_d, repo->norm_w, repo->norm_b, NULL, NULL, NULL, ws->h_bf, L, C, 1e-5f);
+  ec_ops_layernorm_adaln(x_d, repo->norm_w, repo->norm_b, NULL, NULL, NULL, ws->h_bf, L, C, 1e-5f, s);
   ec_ops_gemm_bf16(ws->h_bf, repo->gate_w,    NULL, ws->rg_d, NULL, L, 128, C, s);
   ec_ops_gemm_bf16(ws->h_bf, repo->content_w, NULL, ws->rc_d, NULL, L, 128, C, s);
-  k_id_silu_mul_bf16<<<(int)(((long)L * 128 + 255) / 256), 256, 0, s>>>(ws->rg_d, ws->rc_d, ws->rm_bf, (long)L * 128);
+  ec_ops_silu_mul_bf16(ws->rg_d, ws->rc_d, ws->rm_bf, (long)L * 128, s);
   ec_ops_gemm_bf16(ws->rm_bf, repo->final_w, NULL, ws->delta_d, NULL, L, 48, 128, s);
 
   // 2. Norm1 + Self-Attention
   const float *shift_msa = NULL, *scale_msa = NULL, *gate_msa = NULL;
   const float *shift_mlp = NULL, *scale_mlp = NULL, *gate_mlp = NULL;
   if (blk->modulated) {
-    k_id_add_vec<<<(6144 + 255) / 256, 256, 0, s>>>(t_mod_d, blk->shift_table, ws->mod_d, 6144);
+    ec_ops_add_vec(t_mod_d, blk->shift_table, ws->mod_d, 6144, s);
     shift_msa = ws->mod_d;        scale_msa = ws->mod_d + 1024; gate_msa = ws->mod_d + 2048;
     shift_mlp = ws->mod_d + 3072; scale_mlp = ws->mod_d + 4096; gate_mlp = ws->mod_d + 5120;
-    k_id_layernorm<<<L, 256, 0, s>>>(x_d, NULL, NULL, scale_msa, shift_msa, NULL, ws->h_bf, L, C, 1e-6f);
+    ec_ops_layernorm_adaln(x_d, NULL, NULL, scale_msa, shift_msa, NULL, ws->h_bf, L, C, 1e-6f, s);
   } else {
-    k_id_layernorm<<<L, 256, 0, s>>>(x_d, blk->norm1_w, blk->norm1_b, NULL, NULL, NULL, ws->h_bf, L, C, 1e-6f);
+    ec_ops_layernorm_adaln(x_d, blk->norm1_w, blk->norm1_b, NULL, NULL, NULL, ws->h_bf, L, C, 1e-6f, s);
   }
   ec_ops_gemm_bf16(ws->h_bf, blk->qkv_w, blk->qkv_b, ws->qkv_d, NULL, L, 3072, C, s);
   k_id_repo_qknorm_unpack<<<(int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s>>>(
@@ -1078,48 +919,23 @@ static void run_unified_block(
       blk->q_norm, blk->k_norm, ws->Q_d, ws->K_d, ws->V_d, L, L_pad);
   ec_ops_fa2_bf16(ws->Q_d, ws->K_d, ws->V_d, NULL, ws->ao_bf, L, L, L_pad, L_pad, 16, 16, 64, 1.0f / 8.0f, 0, s);
   ec_ops_gemm_bf16(ws->ao_bf, blk->out_w, blk->out_b, ws->tmp_d, NULL, L, C, C, s);
-  if (blk->modulated)
-    k_id_add_scaled_vec<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(x_d, ws->tmp_d, gate_msa, L, C);
-  else
-    k_id_add_inplace<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(x_d, ws->tmp_d, (long)L * C);
+  if (blk->modulated) ec_ops_add_scaled_vec(x_d, ws->tmp_d, gate_msa, L, C, s);
+  else                ec_ops_add_inplace(x_d, ws->tmp_d, (long)L * C, s);
 
   // 3. Norm2 + FFN (GELU-tanh)
-  if (blk->modulated)
-    k_id_layernorm<<<L, 256, 0, s>>>(x_d, NULL, NULL, scale_mlp, shift_mlp, NULL, ws->h_bf, L, C, 1e-6f);
-  else
-    k_id_layernorm<<<L, 256, 0, s>>>(x_d, blk->norm2_w, blk->norm2_b, NULL, NULL, NULL, ws->h_bf, L, C, 1e-6f);
-  ec_ops_gemm_bf16(ws->h_bf, blk->mlp0_w, blk->mlp0_b, ws->mlp_d, NULL, L, 4096, C, s);
-  k_id_gelu_tanh_bf16<<<(int)(((long)L * 4096 + 255) / 256), 256, 0, s>>>(ws->mlp_d, ws->mlp_bf, (long)L * 4096);
-  ec_ops_gemm_bf16(ws->mlp_bf, blk->mlp2_w, blk->mlp2_b, ws->tmp_d, NULL, L, C, 4096, s);
-  if (blk->modulated)
-    k_id_add_scaled_vec<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(x_d, ws->tmp_d, gate_mlp, L, C);
-  else
-    k_id_add_inplace<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(x_d, ws->tmp_d, (long)L * C);
+  ec_dit_mlp_gelu_bf16(
+      x_d, blk->modulated ? NULL : blk->norm2_w, blk->modulated ? NULL : blk->norm2_b,
+      scale_mlp, shift_mlp, gate_mlp, blk->mlp0_w, blk->mlp0_b, blk->mlp2_w, blk->mlp2_b,
+      ws->h_bf, ws->mlp_d, ws->mlp_bf, ws->tmp_d, L, C, 4096, 1e-6f, 0, s);
 }
 
 static void fill_sinusoidal_256(float scalar, float max_period, int two_pi, uint16_t out_bf[256]) {
-  const double lp = log((double)max_period);
-  for (int i = 0; i < 128; i++) {
-    double freq = exp(-lp * (double)i / 128.0);
-    double arg = (double)scalar * freq;
-    if (two_pi) arg *= 6.28318530717958647692;
-    out_bf[i]       = id_f32_to_bf16_h((float)cos(arg));
-    out_bf[i + 128] = id_f32_to_bf16_h((float)sin(arg));
-  }
+  double t_sc = (double)scalar * (two_pi ? 6.28318530717958647692 : 1.0);
+  ec_sinusoidal_t_emb_bf16(t_sc, (double)max_period, 256, out_bf);
 }
 
-static uint64_t id_rng_next(uint64_t *st) {
-  uint64_t z = (*st += 0x9E3779B97F4A7C15ULL);
-  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
-  z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
-  return z ^ (z >> 31);
-}
-static float id_rng_u01(uint64_t *st) { return (float)((id_rng_next(st) >> 40) * (1.0 / 16777216.0)); }
-static float id_rng_randn(uint64_t *st) {
-  float u1 = id_rng_u01(st); if (u1 < 1e-7f) u1 = 1e-7f;
-  float u2 = id_rng_u01(st);
-  return sqrtf(-2.0f * logf(u1)) * cosf(6.28318530717958647692f * u2);
-}
+static float id_rng_u01(uint64_t *st) { return (float)((ec_sm64(st) >> 40) * (1.0 / 16777216.0)); }
+#define id_rng_randn ec_randn
 
 static int run_idol_flow(
     ec_idol_t *id, const float *feat1_d, const float *feat2_d,
@@ -1182,11 +998,11 @@ static int run_idol_flow(
 
   // 1. Precompute invariant pos_emb [8192, 1024] & context_refiner(cond_pos / cond_neg) ONCE!
   k_id_pcd_pos_embed<<<(int)(((long)LZ * C + 255) / 256), 256, 0, s>>>(d->pos_pe, pos_emb_d, LZ, 0, 0);
-  k_id_f32_to_bf16<<<(int)(((long)LC * 1280 + 255) / 256), 256, 0, s>>>(feat1_d, f1_bf, (long)LC * 1280);
-  k_id_f32_to_bf16<<<(int)(((long)LC * 128  + 255) / 256), 256, 0, s>>>(feat2_d, f2_bf, (long)LC * 128);
+  ec_ops_f32_to_bf16(feat1_d, f1_bf, (long)LC * 1280, s);
+  ec_ops_f32_to_bf16(feat2_d, f2_bf, (long)LC * 128, s);
   ec_ops_gemm_bf16(f1_bf, d->c1_w, d->c1_b, h_cpos_d, NULL, LC, C, 1280, s);
   ec_ops_gemm_bf16(f2_bf, d->c2_w, d->c2_b, ws.tmp_d, NULL, LC, C, 128, s);
-  k_id_add_inplace<<<(int)(((long)LC * C + 255) / 256), 256, 0, s>>>(h_cpos_d, ws.tmp_d, (long)LC * C);
+  ec_ops_add_inplace(h_cpos_d, ws.tmp_d, (long)LC * C, s);
   for (int i = 0; i < 2; i++) run_unified_block(h_cpos_d, LC, NULL, &d->ctx_ref[i], &d->ctx_repo[i], &ws, s);
 
   if (cfg > 0.0f) {
@@ -1230,23 +1046,23 @@ static int run_idol_flow(
     fill_sinusoidal_256(1000.0f * t_cur, 10000.0f, 0, ts_h);
     cudaMemcpyAsync(t_in_bf, ts_h, 256 * 2, cudaMemcpyHostToDevice, s);
     ec_ops_gemm_bf16(t_in_bf, d->t0_w, d->t0_b, ws.tmp_d, NULL, 1, C, 256, s);
-    k_id_silu_bf16<<<(C + 255) / 256, 256, 0, s>>>(ws.tmp_d, t_mid_bf, C);
+    ec_ops_silu_f32_to_bf16(ws.tmp_d, t_mid_bf, C, s);
     ec_ops_gemm_bf16(t_mid_bf, d->t2_w, d->t2_b, t_emb_d, NULL, 1, C, C, s);
-    k_id_silu_bf16<<<(C + 255) / 256, 256, 0, s>>>(t_emb_d, t_mid_bf, C);
+    ec_ops_silu_f32_to_bf16(t_emb_d, t_mid_bf, C, s);
     ec_ops_gemm_bf16(t_mid_bf, d->adaln_w, d->adaln_b, t_mod_d, NULL, 1, 6144, C, s);
     // final shift & scale = final_shift[0..1023] + t_emb, final_shift[1024..2047] + t_emb
-    k_id_add_vec<<<(C + 255) / 256, 256, 0, s>>>(d->final_shift,        t_emb_d, fshift_d,        C);
-    k_id_add_vec<<<(C + 255) / 256, 256, 0, s>>>(d->final_shift + 1024, t_emb_d, fshift_d + 1024, C);
+    ec_ops_add_vec(d->final_shift,        t_emb_d, fshift_d,        C, s);
+    ec_ops_add_vec(d->final_shift + 1024, t_emb_d, fshift_d + 1024, C, s);
 
     // Refine h_x (noise_refiner) and h_cam (cam_refiner) ONCE per step (identical for cond & uncond!)
-    k_id_f32_to_bf16<<<(LZ * 16 + 255) / 256, 256, 0, s>>>(z_d, z_bf, LZ * 16);
+    ec_ops_f32_to_bf16(z_d, z_bf, LZ * 16, s);
     ec_ops_gemm_bf16(z_bf, d->in_w, d->in_b, h_x_d, NULL, LZ, C, 16, s);
-    k_id_add_inplace<<<(int)(((long)LZ * C + 255) / 256), 256, 0, s>>>(h_x_d, pos_emb_d, (long)LZ * C);
+    ec_ops_add_inplace(h_x_d, pos_emb_d, (long)LZ * C, s);
     for (int i = 0; i < 2; i++) run_unified_block(h_x_d, LZ, t_mod_d, &d->noise_ref[i], &d->noise_repo[i], &ws, s);
 
-    k_id_f32_to_bf16<<<1, 32, 0, s>>>(cam_d, cam_bf, 5);
+    ec_ops_f32_to_bf16(cam_d, cam_bf, 5, s);
     ec_ops_gemm_bf16(cam_bf, d->cam0_w, d->cam0_b, ws.tmp_d, NULL, 1, C, 5, s);
-    k_id_gelu_tanh_bf16<<<(C + 255) / 256, 256, 0, s>>>(ws.tmp_d, t_mid_bf, C);
+    ec_ops_gelu_tanh_bf16(ws.tmp_d, t_mid_bf, C, s);
     ec_ops_gemm_bf16(t_mid_bf, d->cam2_w, d->cam2_b, h_cam_d, NULL, 1, C, C, s);
 
     // Joint pass(es): p=0 cond, p=1 uncond (if cfg > 0)
@@ -1259,9 +1075,9 @@ static int run_idol_flow(
         run_unified_block(h_joint_d, LTOT, t_mod_d, &d->blocks[b], &d->blk_repo[b], &ws, s);
       }
       // Output heads (exact dit.py:112-121: shift = chunk[0], scale = chunk[1])
-      k_id_layernorm<<<LZ, 256, 0, s>>>(h_joint_d, NULL, NULL, fshift_d + 1024, fshift_d, NULL, ws.h_bf, LZ, C, 1e-5f);
+      ec_ops_layernorm_adaln(h_joint_d, NULL, NULL, fshift_d + 1024, fshift_d, NULL, ws.h_bf, LZ, C, 1e-5f, s);
       ec_ops_gemm_bf16(ws.h_bf, d->out_w, d->out_b, pass == 0 ? vz_p : vz_n, NULL, LZ, 16, C, s);
-      k_id_layernorm<<<1, 256, 0, s>>>(h_joint_d + (long)(LZ + LC) * C, NULL, NULL, fshift_d + 1024, fshift_d, NULL, t_mid_bf, 1, C, 1e-5f);
+      ec_ops_layernorm_adaln(h_joint_d + (long)(LZ + LC) * C, NULL, NULL, fshift_d + 1024, fshift_d, NULL, t_mid_bf, 1, C, 1e-5f, s);
       ec_ops_gemm_bf16(t_mid_bf, d->cam_out_w, d->cam_out_b, pass == 0 ? vc_p : vc_n, NULL, 1, 5, C, s);
     }
 
@@ -1310,7 +1126,7 @@ static int run_idol_octree_sample(
       cudaMalloc(&kv_tmp, (size_t)S * 2048 * 4) != cudaSuccess) {
     cudaFree(lat_bf); cudaFree(kv_tmp); return -1;
   }
-  k_id_f32_to_bf16<<<(S * 16 + 255) / 256, 256, 0, s>>>(latent_d, lat_bf, S * 16);
+  ec_ops_f32_to_bf16(latent_d, lat_bf, S * 16, s);
   for (int b = 0; b < 4; b++) {
     if (cudaMalloc(&Kc[b], (size_t)16 * S * 64 * 2) != cudaSuccess ||
         cudaMalloc(&Vc[b], (size_t)16 * S * 64 * 2) != cudaSuccess) {
@@ -1365,19 +1181,19 @@ static int run_idol_octree_sample(
         coords_h[i*3+2] = ((float)cur_xyz[i*3+2] + 0.5f) * inv_res;
       }
       cudaMemcpyAsync(coords_d, coords_h, (size_t)cur_n * 3 * 4, cudaMemcpyHostToDevice, s);
-      k_id_f32_to_bf16<<<(cur_n * 3 + 255) / 256, 256, 0, s>>>(coords_d, coords_bf, cur_n * 3);
+      ec_ops_f32_to_bf16(coords_d, coords_bf, cur_n * 3, s);
       ec_ops_gemm_bf16(coords_bf, o->in_w, o->in_b, tmp_d, NULL, cur_n, C, 3, s);
       k_id_pcd_pos_embed<<<(int)(((long)cur_n * C + 255) / 256), 256, 0, s>>>(coords_d, tmp_d, cur_n, 1, 1);
-      k_id_f32_to_bf16<<<(int)(((long)cur_n * C + 255) / 256), 256, 0, s>>>(tmp_d, h_bf, (long)cur_n * C);
+      ec_ops_f32_to_bf16(tmp_d, h_bf, (long)cur_n * C, s);
       ec_ops_gemm_bf16(h_bf, o->inp_w, o->inp_b, x_d, NULL, cur_n, C, C, s);
 
       uint16_t ls_h[256];
       fill_sinusoidal_256((float)(1 << l), 1024.0f, 1, ls_h);
       cudaMemcpyAsync(lin_bf, ls_h, 256 * 2, cudaMemcpyHostToDevice, s);
       ec_ops_gemm_bf16(lin_bf, o->l0_w, o->l0_b, tmp_d, NULL, 1, C, 256, s);
-      k_id_silu_bf16<<<(C + 255) / 256, 256, 0, s>>>(tmp_d, lmid_bf, C);
+      ec_ops_silu_f32_to_bf16(tmp_d, lmid_bf, C, s);
       ec_ops_gemm_bf16(lmid_bf, o->l2_w, o->l2_b, tmp_d, NULL, 1, C, C, s);
-      k_id_silu_bf16<<<(C + 255) / 256, 256, 0, s>>>(tmp_d, lmid_bf, C);
+      ec_ops_silu_f32_to_bf16(tmp_d, lmid_bf, C, s);
       ec_ops_gemm_bf16(lmid_bf, o->adaln_w, o->adaln_b, lmod_d, NULL, 1, 6144, C, s);
 
       int np_pad = (cur_n + 63) & ~63;
@@ -1385,20 +1201,18 @@ static int run_idol_octree_sample(
       const float *sh2 = lmod_d + 3072, *sc2 = lmod_d + 4096, *gt2 = lmod_d + 5120;
       for (int b = 0; b < 4; b++) {
         const id_oct_blk_t *B = &o->blocks[b];
-        k_id_layernorm<<<cur_n, 256, 0, s>>>(x_d, NULL, NULL, sc1, sh1, NULL, h_bf, cur_n, C, 1e-6f);
+        ec_ops_layernorm_adaln(x_d, NULL, NULL, sc1, sh1, NULL, h_bf, cur_n, C, 1e-6f, s);
         ec_ops_gemm_bf16(h_bf, B->ca_q_w, B->ca_q_b, q_d, NULL, cur_n, C, C, s);
         k_id_dec_cross_q<<<(int)(((long)cur_n * 16 * 32 + 255) / 256), 256, 0, s>>>(q_d, B->ca_qn, Q_d, cur_n, np_pad);
         ec_ops_fa2_bf16(Q_d, Kc[b], Vc[b], NULL, ao_bf, cur_n, S, np_pad, S, 16, 16, 64, 1.0f / 8.0f, 0, s);
         ec_ops_gemm_bf16(ao_bf, B->ca_out_w, B->ca_out_b, tmp_d, NULL, cur_n, C, C, s);
-        k_id_add_scaled_vec<<<(int)(((long)cur_n * C + 255) / 256), 256, 0, s>>>(x_d, tmp_d, gt1, cur_n, C);
+        ec_ops_add_scaled_vec(x_d, tmp_d, gt1, cur_n, C, s);
 
-        k_id_layernorm<<<cur_n, 256, 0, s>>>(x_d, NULL, NULL, sc2, sh2, NULL, h_bf, cur_n, C, 1e-6f);
-        ec_ops_gemm_bf16(h_bf, B->mlp0_w, B->mlp0_b, mlp_d, NULL, cur_n, 4096, C, s);
-        k_id_gelu_tanh_bf16<<<(int)(((long)cur_n * 4096 + 255) / 256), 256, 0, s>>>(mlp_d, mlp_bf, (long)cur_n * 4096);
-        ec_ops_gemm_bf16(mlp_bf, B->mlp2_w, B->mlp2_b, tmp_d, NULL, cur_n, C, 4096, s);
-        k_id_add_scaled_vec<<<(int)(((long)cur_n * C + 255) / 256), 256, 0, s>>>(x_d, tmp_d, gt2, cur_n, C);
+        ec_dit_mlp_gelu_bf16(
+            x_d, NULL, NULL, sc2, sh2, gt2, B->mlp0_w, B->mlp0_b, B->mlp2_w, B->mlp2_b,
+            h_bf, mlp_d, mlp_bf, tmp_d, cur_n, C, 4096, 1e-6f, 0, s);
       }
-      k_id_layernorm<<<cur_n, 256, 0, s>>>(x_d, NULL, NULL, NULL, NULL, NULL, h_bf, cur_n, C, 1e-5f);
+      ec_ops_layernorm_adaln(x_d, NULL, NULL, NULL, NULL, NULL, h_bf, cur_n, C, 1e-5f, s);
       ec_ops_gemm_bf16(h_bf, o->out_w, o->out_b, logits_d, NULL, cur_n, 8, C, s);
       cudaMemcpyAsync(logits_h, logits_d, (size_t)cur_n * 8 * 4, cudaMemcpyDeviceToHost, s);
       cudaStreamSynchronize(s);
@@ -1511,44 +1325,42 @@ static int run_idol_gs_decode(
   cudaMemsetAsync(Q_d, 0, (size_t)16 * L_pad * 64 * 2, s);
   cudaMemsetAsync(K_d, 0, (size_t)16 * L_pad * 64 * 2, s);
   cudaMemsetAsync(V_d, 0, (size_t)16 * L_pad * 64 * 2, s);
-  k_id_f32_to_bf16<<<(S * 16 + 255) / 256, 256, 0, s>>>(latent_d, lat_bf, S * 16);
+  ec_ops_f32_to_bf16(latent_d, lat_bf, S * 16, s);
 
   cudaMemcpyAsync(anc_d, anchors_h, (size_t)L * 3 * 4, cudaMemcpyHostToDevice, s);
-  k_id_f32_to_bf16<<<(L * 3 + 255) / 256, 256, 0, s>>>(anc_d, anc_bf, L * 3);
+  ec_ops_f32_to_bf16(anc_d, anc_bf, L * 3, s);
   ec_ops_gemm_bf16(anc_bf, g->in_w, g->in_b, tmp_d, NULL, L, C, 3, s);
   k_id_pcd_pos_embed<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(anc_d, tmp_d, L, 1, 1);
-  k_id_f32_to_bf16<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(tmp_d, h_bf, (long)L * C);
+  ec_ops_f32_to_bf16(tmp_d, h_bf, (long)L * C, s);
   ec_ops_gemm_bf16(h_bf, g->inp_w, g->inp_b, x_d, NULL, L, C, C, s);
 
   for (int b = 0; b < 16; b++) {
     const id_gs_blk_t *B = &g->blocks[b];
     // 1. Self-attention (norm1 no affine)
-    k_id_layernorm<<<L, 256, 0, s>>>(x_d, NULL, NULL, NULL, NULL, NULL, h_bf, L, C, 1e-6f);
+    ec_ops_layernorm_adaln(x_d, NULL, NULL, NULL, NULL, NULL, h_bf, L, C, 1e-6f, s);
     ec_ops_gemm_bf16(h_bf, B->sa_qkv_w, B->sa_qkv_b, qkv_d, NULL, L, 3072, C, s);
     k_id_dec_self_qkv<<<(int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s>>>(qkv_d, B->sa_qn, B->sa_kn, Q_d, K_d, V_d, L, L_pad);
     ec_ops_fa2_bf16(Q_d, K_d, V_d, NULL, ao_bf, L, L, L_pad, L_pad, 16, 16, 64, 1.0f / 8.0f, 0, s);
     ec_ops_gemm_bf16(ao_bf, B->sa_out_w, B->sa_out_b, tmp_d, NULL, L, C, C, s);
-    k_id_add_inplace<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(x_d, tmp_d, (long)L * C);
+    ec_ops_add_inplace(x_d, tmp_d, (long)L * C, s);
 
     // 2. Cross-attention (norm2 AFFINE!)
-    k_id_layernorm<<<L, 256, 0, s>>>(x_d, B->norm2_w, B->norm2_b, NULL, NULL, NULL, h_bf, L, C, 1e-6f);
+    ec_ops_layernorm_adaln(x_d, B->norm2_w, B->norm2_b, NULL, NULL, NULL, h_bf, L, C, 1e-6f, s);
     ec_ops_gemm_bf16(h_bf, B->ca_q_w, B->ca_q_b, tmp_d, NULL, L, C, C, s);
     k_id_dec_cross_q<<<(int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s>>>(tmp_d, B->ca_qn, Q_d, L, L_pad);
     ec_ops_gemm_bf16(lat_bf, B->ca_kv_w, B->ca_kv_b, kv_tmp, NULL, S, 2048, 16, s);
     k_id_dec_cross_kv<<<(S * 16 * 32 + 255) / 256, 256, 0, s>>>(kv_tmp, B->ca_kn, Kc_d, Vc_d, S);
     ec_ops_fa2_bf16(Q_d, Kc_d, Vc_d, NULL, ao_bf, L, S, L_pad, S, 16, 16, 64, 1.0f / 8.0f, 0, s);
     ec_ops_gemm_bf16(ao_bf, B->ca_out_w, B->ca_out_b, tmp_d, NULL, L, C, C, s);
-    k_id_add_inplace<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(x_d, tmp_d, (long)L * C);
+    ec_ops_add_inplace(x_d, tmp_d, (long)L * C, s);
 
     // 3. FFN (norm3 no affine)
-    k_id_layernorm<<<L, 256, 0, s>>>(x_d, NULL, NULL, NULL, NULL, NULL, h_bf, L, C, 1e-6f);
-    ec_ops_gemm_bf16(h_bf, B->mlp0_w, B->mlp0_b, mlp_d, NULL, L, 4096, C, s);
-    k_id_gelu_tanh_bf16<<<(int)(((long)L * 4096 + 255) / 256), 256, 0, s>>>(mlp_d, mlp_bf, (long)L * 4096);
-    ec_ops_gemm_bf16(mlp_bf, B->mlp2_w, B->mlp2_b, tmp_d, NULL, L, C, 4096, s);
-    k_id_add_inplace<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(x_d, tmp_d, (long)L * C);
+    ec_dit_mlp_gelu_bf16(
+        x_d, NULL, NULL, NULL, NULL, NULL, B->mlp0_w, B->mlp0_b, B->mlp2_w, B->mlp2_b,
+        h_bf, mlp_d, mlp_bf, tmp_d, L, C, 4096, 1e-6f, 0, s);
   }
 
-  k_id_layernorm<<<L, 256, 0, s>>>(x_d, NULL, NULL, NULL, NULL, NULL, h_bf, L, C, 1e-5f);
+  ec_ops_layernorm_adaln(x_d, NULL, NULL, NULL, NULL, NULL, h_bf, L, C, 1e-5f, s);
   ec_ops_gemm_bf16(h_bf, g->out_w, g->out_b, feat_d, NULL, L, 480, C, s);
 
   {

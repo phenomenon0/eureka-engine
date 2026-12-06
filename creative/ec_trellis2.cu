@@ -14,23 +14,18 @@
 #include "ec_ops.h"
 #include "ec_safetensors.h"
 #include "ec_hal.h"
-#include "ec_dit_common.cuh"
+#include "ec_dit_blocks.cuh"
 #include "backends/ec_model_kernels_portable.h"
 
-#define tr_now_ms ec_now_ms
-#define tr_f32_to_bf16 ec_f32_to_bf16_d
+#define tr_now_ms        ec_now_ms
+#define tr_f32_to_bf16   ec_f32_to_bf16_d
 #define tr_bf16_to_f32_h ec_bf16_to_f32_h
 #define tr_f32_to_bf16_h ec_f32_to_bf16_h
-#define tr_f16_to_f32_h ec_f16_to_f32_h
-#define tr_silu ec_silu_d
-#define tr_warp_sum ec_warp_sum_d
-static __device__ __forceinline__ float tr_gelu_erf(float x) {
-  return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
-}
-static __device__ __forceinline__ float tr_gelu_tanh(float x) {
-  float c = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-  return 0.5f * x * (1.0f + tanhf(c));
-}
+#define tr_f16_to_f32_h  ec_f16_to_f32_h
+#define tr_silu          ec_silu_d
+#define tr_warp_sum      ec_warp_sum_d
+#define tr_randn         ec_randn
+
 // ===========================================================================
 // 1. Unified High-Throughput BF16 TensorCore GEMM (via shared ec_ops.cu)
 // ===========================================================================
@@ -40,126 +35,7 @@ static void tr_gemm(
   ec_ops_gemm_bf16(X, W, bias, Y_f32, Y_bf16, M, N, K, s);
 }
 
-// ===========================================================================
-// 2. Common Norm / Activation / Attention Kernels
-// ===========================================================================
-__global__ void k_tr_f32_to_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = tr_f32_to_bf16(src[i]);
-}
-__global__ void k_tr_add_inplace(float *dst, const float *src, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] += src[i];
-}
-__global__ void k_tr_add_scaled(float *dst, const float *src, const float *scale, int rows, int dim) {
-  long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  long tot = (long)rows * dim;
-  if (idx >= tot) return;
-  dst[idx] += src[idx] * scale[idx % dim];
-}
-__global__ void k_tr_add_vec(const float *a, const float *b, float *out, int n) {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) out[i] = a[i] + b[i];
-}
-__global__ void k_tr_gelu_erf_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = tr_f32_to_bf16(tr_gelu_erf(src[i]));
-}
-__global__ void k_tr_gelu_tanh_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = tr_f32_to_bf16(tr_gelu_tanh(src[i]));
-}
-
-// Unified LayerNorm (optional affine w/b, optional AdaLN scale/shift, optional SiLU)
-#ifdef __CUDACC__
-__global__ void k_tr_layernorm(
-    const float *__restrict__ x,
-    const float *__restrict__ w, const float *__restrict__ b,
-    const float *__restrict__ adaln_scale, const float *__restrict__ adaln_shift,
-    float *__restrict__ y_f32, uint16_t *__restrict__ y_bf16,
-    int rows, int dim, float eps, int apply_silu) {
-  int r = blockIdx.x;
-  if (r >= rows) return;
-  const float *xr = x + (long)r * dim;
-  float s1 = 0.0f, s2 = 0.0f;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x) { float v = xr[c]; s1 += v; s2 += v * v; }
-  __shared__ float sm1[32], sm2[32];
-  s1 = tr_warp_sum(s1); s2 = tr_warp_sum(s2);
-  if ((threadIdx.x & 31) == 0) { sm1[threadIdx.x >> 5] = s1; sm2[threadIdx.x >> 5] = s2; }
-  __syncthreads();
-  if (threadIdx.x < 32) {
-    int nw = blockDim.x >> 5;
-    float a = (threadIdx.x < nw) ? sm1[threadIdx.x] : 0.0f;
-    float bb = (threadIdx.x < nw) ? sm2[threadIdx.x] : 0.0f;
-    a = tr_warp_sum(a); bb = tr_warp_sum(bb);
-    if (threadIdx.x == 0) {
-      float mean = a / (float)dim;
-      float var = bb / (float)dim - mean * mean;
-      if (var < 0.0f) var = 0.0f;
-      sm1[0] = mean;
-      sm2[0] = rsqrtf(var + eps);
-    }
-  }
-  __syncthreads();
-  float mean = sm1[0], inv = sm2[0];
-  float *yf = y_f32 ? (y_f32 + (long)r * dim) : NULL;
-  uint16_t *yb = y_bf16 ? (y_bf16 + (long)r * dim) : NULL;
-  for (int c = threadIdx.x; c < dim; c += blockDim.x) {
-    float v = (xr[c] - mean) * inv;
-    if (w) v = v * w[c] + b[c];
-    if (adaln_scale) v = v * (1.0f + adaln_scale[c]) + adaln_shift[c];
-    if (apply_silu) v = tr_silu(v);
-    if (yf) yf[c] = v;
-    if (yb) yb[c] = tr_f32_to_bf16(v);
-  }
-}
-#endif
-
-// ===========================================================================
-// 3. DINOv3-ViT-L/16 Attention Kernels (H=16, D=64, 2D RoPE -> BF16 for TensorCore FA2!)
-// ===========================================================================
-// Unpack qkv[N, 3, 16, 64] -> Q, K, V [16, N, 64] BF16, applying DINOv3 2D RoPE to patch tokens [5..1028]
-__global__ void k_dino_unpack_rope(
-    const float *__restrict__ qkv,
-    uint16_t *__restrict__ Q, uint16_t *__restrict__ K, uint16_t *__restrict__ V,
-    int N, int H, int D, int n_prefix, int grid_hw) {
-  int idx = (int)(((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5);
-  int lane = threadIdx.x & 31; // D = 64 -> half = 32, 1 thread per half pair!
-  if (idx >= N * H) return;
-  int tok = idx / H;
-  int h = idx % H;
-  const float *base = qkv + (long)tok * (3 * H * D);
-  const float *qs = base + (0 * H + h) * D;
-  const float *ks = base + (1 * H + h) * D;
-  const float *vs = base + (2 * H + h) * D;
-  uint16_t *qo = Q + ((long)h * N + tok) * D;
-  uint16_t *ko = K + ((long)h * N + tok) * D;
-  uint16_t *vo = V + ((long)h * N + tok) * D;
-
-  float q0 = qs[lane], q1 = qs[lane + 32];
-  float k0 = ks[lane], k1 = ks[lane + 32];
-  if (tok >= n_prefix) {
-    int p = tok - n_prefix;
-    int py = p / grid_hw;
-    int px = p % grid_hw;
-    float cy = 2.0f * (((float)py + 0.5f) / (float)grid_hw) - 1.0f;
-    float cx = 2.0f * (((float)px + 0.5f) / (float)grid_hw) - 1.0f;
-    int freq_idx = lane & 15; // 0..15: y axis, 16..31: x axis
-    float coord = (lane < 16) ? cy : cx;
-    double inv_f = 1.0 / pow(100.0, (double)(4 * freq_idx) / 64.0);
-    double ang = 6.28318530717958647692 * (double)coord * inv_f;
-    float cs = (float)cos(ang), sn = (float)sin(ang);
-    qo[lane]      = tr_f32_to_bf16(q0 * cs - q1 * sn);
-    qo[lane + 32] = tr_f32_to_bf16(q1 * cs + q0 * sn);
-    ko[lane]      = tr_f32_to_bf16(k0 * cs - k1 * sn);
-    ko[lane + 32] = tr_f32_to_bf16(k1 * cs + k0 * sn);
-  } else {
-    qo[lane] = tr_f32_to_bf16(q0); qo[lane + 32] = tr_f32_to_bf16(q1);
-    ko[lane] = tr_f32_to_bf16(k0); ko[lane + 32] = tr_f32_to_bf16(k1);
-  }
-  vo[lane] = tr_f32_to_bf16(vs[lane]);
-  vo[lane + 32] = tr_f32_to_bf16(vs[lane + 32]);
-}
+// Common Norm / Activation / Elementwise / DINOv3 2D RoPE kernels live in shared ec_ops.cu & ec_dit_blocks.cuh.
 
 // ===========================================================================
 // 4. TRELLIS.2 SparseStructureFlowModel Kernels (3D RoPE, MultiHeadRMSNorm -> BF16 FA2)
@@ -341,14 +217,8 @@ static uint16_t *tr_upload_bf16(const ec_safetensors_t *st, const char *name) {
   return ec_st_upload_bf16_ex(st, name, 0, "trellis2");
 }
 
-// Read-only zero-copy safetensors mmap bind on Apple Silicon Unified Memory; falls back to tr_upload_bf16 elsewhere
 static uint16_t *tr_upload_bf16_ro(const ec_safetensors_t *st, const char *name) {
-  const ec_st_entry_t *e = ec_st_find(st, name);
-  if (e && e->dtype == EC_DTYPE_BF16) {
-    void *mapped = ec_hal_mmap_bind(ec_st_ptr(st, e), e->nbytes);
-    if (mapped) return (uint16_t *)mapped;
-  }
-  return tr_upload_bf16(st, name);
+  return ec_st_upload_bf16_ro_ex(st, name, 0, "trellis2");
 }
 
 // Transpose Conv3d weight [Cout, Cin, 3, 3, 3] -> [Cout, 27 * Cin] BF16 (row oc, col k*Cin + ic)
@@ -357,6 +227,7 @@ static uint16_t *tr_upload_conv3d_bf16(const ec_safetensors_t *st, const char *n
   size_t n = 0;
   if (st_load_f32_host(st, name, &h, &n) != 0) return NULL;
   uint16_t *wt = (uint16_t *)malloc((size_t)Cout * 27 * Cin * 2);
+  if (!wt) { free(h); return NULL; }
   for (int oc = 0; oc < Cout; oc++) {
     for (int ic = 0; ic < Cin; ic++) {
       for (int k = 0; k < 27; k++) {
@@ -583,7 +454,7 @@ static int run_dinov3_vitl16(
     double *out_ms) {
   double t0 = tr_now_ms();
   const ec_safetensors_t *st = &tr->dino_st;
-  const int S = 512, P = 16, G = 32, NP = 1024, N = 1029, DIM = 1024, H = 16, D = 64, FFN = 4096;
+  const int S = 512, P = 16, G = 32, NP = 1024, N = 1029, DIM = 1024, H = 16, FFN = 4096;
   const size_t cond_bytes = (size_t)N * DIM * 2;
 
   // Persistent cross-restart Cowrie v2 SHA-NI StatePage lookup for DINOv3-ViT-L/16 (2.11 MB -> ~0.93 ms vs ~900 ms!)
@@ -831,8 +702,10 @@ static int run_dinov3_vitl16(
           for (int x = 0; x < img_w; x++) {
             if (!bg_mask[y * img_w + x]) {
               fg_cnt++;
-              if (x < bx0) bx0 = x; if (x > bx1) bx1 = x;
-              if (y < by0) by0 = y; if (y > by1) by1 = y;
+              if (x < bx0) bx0 = x;
+              if (x > bx1) bx1 = x;
+              if (y < by0) by0 = y;
+              if (y > by1) by1 = y;
             }
           }
         }
@@ -975,19 +848,13 @@ static int run_dinov3_vitl16(
     snprintf(k, sizeof k, "blocks.%d.mlp.fc2.bias", l);     float *fc2b  = tr_upload_f32(st, k);
     snprintf(k, sizeof k, "blocks.%d.gamma_2", l);          float *g2    = tr_upload_f32(st, k);
 
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, x_d, n1w, n1b, NULL, NULL, NULL, xn_bf16, N, DIM, 1e-5f, 0);
-    tr_gemm(xn_bf16, qkv_w, NULL, qkv_d, NULL, N, 3 * DIM, DIM, tr->stream);
-    int nw = N * H;
-    EC_LAUNCH_1D(k_dino_unpack_rope, (nw + 7) / 8, 256, tr->stream, qkv_d, Q_d, K_d, V_d, N, H, D, 5, G);
-    ec_ops_fa2_bf16(Q_d, K_d, V_d, NULL, ao_bf16, N, N, N, N, H, H, D, 1.0f / sqrtf((float)D), 0, tr->stream);
-    tr_gemm(ao_bf16, pr_w, pr_b, tmp_d, NULL, N, DIM, DIM, tr->stream);
-    EC_LAUNCH_1D(k_tr_add_scaled, ((long)N * DIM + 255) / 256, 256, tr->stream, x_d, tmp_d, g1, N, DIM);
-
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, x_d, n2w, n2b, NULL, NULL, NULL, xn_bf16, N, DIM, 1e-5f, 0);
-    tr_gemm(xn_bf16, fc1w, fc1b, fc1_d, NULL, N, FFN, DIM, tr->stream);
-    EC_LAUNCH_1D(k_tr_gelu_erf_bf16, ((long)N * FFN + 255) / 256, 256, tr->stream, fc1_d, mlp_bf16, (long)N * FFN);
-    tr_gemm(mlp_bf16, fc2w, fc2b, tmp_d, NULL, N, DIM, FFN, tr->stream);
-    EC_LAUNCH_1D(k_tr_add_scaled, ((long)N * DIM + 255) / 256, 256, tr->stream, x_d, tmp_d, g2, N, DIM);
+    ec_dit_dino_attn_block_bf16(
+        x_d, n1w, n1b, qkv_w, NULL, NULL, NULL, NULL, NULL, NULL, NULL,
+        pr_w, pr_b, g1, xn_bf16, qkv_d, NULL, NULL, Q_d, K_d, V_d, ao_bf16, tmp_d,
+        N, N, H, DIM, 5, G, 1e-5f, tr->stream);
+    ec_dit_mlp_gelu_bf16(
+        x_d, n2w, n2b, NULL, NULL, g2, fc1w, fc1b, fc2w, fc2b,
+        xn_bf16, fc1_d, mlp_bf16, tmp_d, N, DIM, FFN, 1e-5f, 1, tr->stream);
 
     cudaStreamSynchronize(tr->stream);
     cudaFree(n1w); cudaFree(n1b); cudaFree(qkv_w); cudaFree(pr_w); cudaFree(pr_b); cudaFree(g1);
@@ -995,7 +862,7 @@ static int run_dinov3_vitl16(
   }
 
   // Exact TRELLIS.2 DinoV3FeatureExtractor output: affine-free F.layer_norm(hidden_states, [1024], eps=1e-5)
-  EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, x_d, NULL, NULL, NULL, NULL, NULL, out_cond_bf16_d, N, DIM, 1e-5f, 0);
+  ec_ops_layernorm_adaln(x_d, NULL, NULL, NULL, NULL, NULL, out_cond_bf16_d, N, DIM, 1e-5f, tr->stream);
   cudaStreamSynchronize(tr->stream);
 
   // Persist 16 KB SHA-NI Cowrie StatePage for DINOv3 vision conditioning across restarts & rerolls
@@ -1019,18 +886,6 @@ static int run_dinov3_vitl16(
 // ===========================================================================
 // 9. Stage 2: Native CUDA 30-Block SparseStructureFlowModel (12-Step Flow Euler CFG)
 // ===========================================================================
-static uint64_t tr_splitmix64(uint64_t *s) {
-  uint64_t z = (*s += 0x9e3779b97f4a7c15ULL);
-  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
-  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
-  return z ^ (z >> 31);
-}
-static float tr_randn(uint64_t *rng) {
-  double u1 = ((double)(tr_splitmix64(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-  double u2 = ((double)(tr_splitmix64(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
-  return (float)(sqrt(-2.0 * log(u1)) * cos(6.28318530717958647692 * u2));
-}
-
 typedef struct {
   uint16_t *x8_bf16, *xn_bf16, *Q_b, *K_b, *V_b, *ao_bf16, *mlp_bf16;
   uint16_t *t_f_d, *t_hb_d;
@@ -1040,13 +895,7 @@ typedef struct {
 static void compute_ss_t_mod(ec_trellis2_t *tr, float t_val, ss_work_t *W, float *out_mod9216_d) {
   const tr_ss_flow_res_t *f = &tr->flow;
   uint16_t fb_h[256];
-  double scaled = (double)t_val * 1000.0;
-  for (int i = 0; i < 128; i++) {
-    double fr = exp(-log(10000.0) * (double)i / 128.0);
-    double a = scaled * fr;
-    fb_h[i]       = tr_f32_to_bf16_h((float)cos(a));
-    fb_h[128 + i] = tr_f32_to_bf16_h((float)sin(a));
-  }
+  ec_sinusoidal_t_emb_bf16((double)t_val * 1000.0, 10000.0, 256, fb_h);
   cudaMemcpyAsync(W->t_f_d, fb_h, 256 * 2, cudaMemcpyHostToDevice, tr->stream);
   tr_gemm(W->t_f_d, f->t0_w, f->t0_b, W->t_hf_d, NULL, 1, 1536, 256, tr->stream);
   ec_ops_silu_f32_to_bf16(W->t_hf_d, W->t_hb_d, 1536, tr->stream);
@@ -1064,14 +913,12 @@ static void ss_flow_forward(
   const float scale = 1.0f / sqrtf(128.0f);
 
   compute_ss_t_mod(tr, t_val, W, W->mod_d);
-  EC_LAUNCH_1D(k_tr_f32_to_bf16, (N * 8 + 255) / 256, 256, tr->stream, xt_d, W->x8_bf16, N * 8);
+  ec_ops_f32_to_bf16(xt_d, W->x8_bf16, N * 8, tr->stream);
   tr_gemm(W->x8_bf16, f->in_w, f->in_b, W->x_d, NULL, N, DIM, 8, tr->stream);
-
-  int nw_sa = N * H;
 
   for (int l = 0; l < 30; l++) {
     const tr_ss_block_t *B = &f->blocks[l];
-    EC_LAUNCH_1D(k_tr_add_vec, (9216 + 255) / 256, 256, tr->stream, B->modulation, W->mod_d, W->mod_blk_d, 9216);
+    ec_ops_add_vec(B->modulation, W->mod_d, W->mod_blk_d, 9216, tr->stream);
     const float *shift_msa = W->mod_blk_d + 0 * DIM;
     const float *scale_msa = W->mod_blk_d + 1 * DIM;
     const float *gate_msa  = W->mod_blk_d + 2 * DIM;
@@ -1080,31 +927,29 @@ static void ss_flow_forward(
     const float *gate_mlp  = W->mod_blk_d + 5 * DIM;
 
     // 1. Self-Attention (AdaLN -> to_qkv -> MultiHeadRMSNorm + 3D RoPE -> TensorCore BF16 FA2 -> gated residual)
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, W->x_d, NULL, NULL, scale_msa, shift_msa, NULL, W->xn_bf16, N, DIM, 1e-6f, 0);
+    ec_ops_layernorm_adaln(W->x_d, NULL, NULL, scale_msa, shift_msa, NULL, W->xn_bf16, N, DIM, 1e-6f, tr->stream);
     tr_gemm(W->xn_bf16, B->sa_qkv_w, B->sa_qkv_b, W->qkv_d, NULL, N, 3 * DIM, DIM, tr->stream);
-    EC_DISPATCH_PORT(k_ss_self_qkv_rope, (nw_sa + 7) / 8, 256, 0, tr->stream, W->qkv_d, B->sa_qn, B->sa_kn, W->Q_b, W->K_b, W->V_b, N, H, 16);
+    EC_DISPATCH_PORT(k_ss_self_qkv_rope, (N * H + 7) / 8, 256, 0, tr->stream, W->qkv_d, B->sa_qn, B->sa_kn, W->Q_b, W->K_b, W->V_b, N, H, 16);
     ec_ops_fa2_bf16(W->Q_b, W->K_b, W->V_b, NULL, W->ao_bf16, N, N, N, N, H, H, 128, scale, 0, tr->stream);
     tr_gemm(W->ao_bf16, B->sa_out_w, B->sa_out_b, W->tmp_d, NULL, N, DIM, DIM, tr->stream);
-    EC_LAUNCH_1D(k_tr_add_scaled, ((long)N * DIM + 255) / 256, 256, tr->stream, W->x_d, W->tmp_d, gate_msa, N, DIM);
+    ec_ops_add_scaled_vec(W->x_d, W->tmp_d, gate_msa, N, DIM, tr->stream);
 
     // 2. Cross-Attention (affine norm2 -> to_q + MultiHeadRMSNorm -> TensorCore BF16 FA2 -> residual)
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, W->x_d, B->norm2_w, B->norm2_b, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-6f, 0);
+    ec_ops_layernorm_adaln(W->x_d, B->norm2_w, B->norm2_b, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-6f, tr->stream);
     tr_gemm(W->xn_bf16, B->ca_q_w, B->ca_q_b, W->qkv_d, NULL, N, DIM, DIM, tr->stream);
-    EC_DISPATCH_PORT(k_ss_cross_q_norm, (nw_sa + 7) / 8, 256, 0, tr->stream, W->qkv_d, B->ca_qn, W->Q_b, N, H);
+    EC_DISPATCH_PORT(k_ss_cross_q_norm, (N * H + 7) / 8, 256, 0, tr->stream, W->qkv_d, B->ca_qn, W->Q_b, N, H);
     ec_ops_fa2_bf16(W->Q_b, ck_cache[l], cv_cache[l], NULL, W->ao_bf16, N, Lkv, N, Lkv, H, H, 128, scale, 0, tr->stream);
     tr_gemm(W->ao_bf16, B->ca_out_w, B->ca_out_b, W->tmp_d, NULL, N, DIM, DIM, tr->stream);
-    EC_LAUNCH_1D(k_tr_add_inplace, ((long)N * DIM + 255) / 256, 256, tr->stream, W->x_d, W->tmp_d, (long)N * DIM);
+    ec_ops_add_inplace(W->x_d, W->tmp_d, (long)N * DIM, tr->stream);
 
     // 3. MLP (AdaLN -> 1536->8192 GELU(tanh) -> 8192->1536 -> gated residual)
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, W->x_d, NULL, NULL, scale_mlp, shift_mlp, NULL, W->xn_bf16, N, DIM, 1e-6f, 0);
-    tr_gemm(W->xn_bf16, B->mlp0_w, B->mlp0_b, W->fc0_d, NULL, N, FFN, DIM, tr->stream);
-    EC_LAUNCH_1D(k_tr_gelu_tanh_bf16, ((long)N * FFN + 255) / 256, 256, tr->stream, W->fc0_d, W->mlp_bf16, (long)N * FFN);
-    tr_gemm(W->mlp_bf16, B->mlp2_w, B->mlp2_b, W->tmp_d, NULL, N, DIM, FFN, tr->stream);
-    EC_LAUNCH_1D(k_tr_add_scaled, ((long)N * DIM + 255) / 256, 256, tr->stream, W->x_d, W->tmp_d, gate_mlp, N, DIM);
+    ec_dit_mlp_gelu_bf16(
+        W->x_d, NULL, NULL, scale_mlp, shift_mlp, gate_mlp, B->mlp0_w, B->mlp0_b, B->mlp2_w, B->mlp2_b,
+        W->xn_bf16, W->fc0_d, W->mlp_bf16, W->tmp_d, N, DIM, FFN, 1e-6f, 0, tr->stream);
   }
 
   // Output Layer: F.layer_norm(no affine, eps=1e-5) -> out_layer (1536 -> 8)
-  EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, W->x_d, NULL, NULL, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-5f, 0);
+  ec_ops_layernorm_adaln(W->x_d, NULL, NULL, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-5f, tr->stream);
   tr_gemm(W->xn_bf16, f->out_w, f->out_b, out_v_d, NULL, N, 8, DIM, tr->stream);
 }
 
@@ -1129,19 +974,18 @@ static int run_ss_flow(
   uint16_t *ck_pos[4][30] = {{0}}, *cv_pos[4][30] = {{0}}, *ck_neg[30] = {0}, *cv_neg[30] = {0};
   float *kv_tmp = NULL;
   cudaMalloc(&kv_tmp, (size_t)Lkv * 2 * DIM * 4);
-  int nw_kv = Lkv * H;
   for (int l = 0; l < 30; l++) {
     const tr_ss_block_t *B = &tr->flow.blocks[l];
     for (int v = 0; v < n_views; v++) {
       cudaMalloc(&ck_pos[v][l], (size_t)Lkv * DIM * 2);
       cudaMalloc(&cv_pos[v][l], (size_t)Lkv * DIM * 2);
       tr_gemm(view_conds_d[v], B->ca_kv_w, B->ca_kv_b, kv_tmp, NULL, Lkv, 2 * DIM, 1024, tr->stream);
-      EC_DISPATCH_PORT(k_ss_cross_kv_norm, (nw_kv + 7) / 8, 256, 0, tr->stream, kv_tmp, B->ca_kn, ck_pos[v][l], cv_pos[v][l], Lkv, H);
+      EC_DISPATCH_PORT(k_ss_cross_kv_norm, (Lkv * H + 7) / 8, 256, 0, tr->stream, kv_tmp, B->ca_kn, ck_pos[v][l], cv_pos[v][l], Lkv, H);
     }
     cudaMalloc(&ck_neg[l], (size_t)Lkv * DIM * 2);
     cudaMalloc(&cv_neg[l], (size_t)Lkv * DIM * 2);
     tr_gemm(neg_bf16_d, B->ca_kv_w, B->ca_kv_b, kv_tmp, NULL, Lkv, 2 * DIM, 1024, tr->stream);
-    EC_DISPATCH_PORT(k_ss_cross_kv_norm, (nw_kv + 7) / 8, 256, 0, tr->stream, kv_tmp, B->ca_kn, ck_neg[l], cv_neg[l], Lkv, H);
+    EC_DISPATCH_PORT(k_ss_cross_kv_norm, (Lkv * H + 7) / 8, 256, 0, tr->stream, kv_tmp, B->ca_kn, ck_neg[l], cv_neg[l], Lkv, H);
   }
   cudaFree(kv_tmp);
   cudaFree(neg_bf16_d);
@@ -1244,11 +1088,11 @@ static void run_res3d(
     ec_trellis2_t *tr, float *x_d, float *buf_a, float *buf_b,
     const tr_res3d_t *r, int R, int C, uint16_t *col_scratch, size_t col_cap_elems) {
   int V = R * R * R;
-  EC_DISPATCH_PORT(k_tr_layernorm, V, 256, 0, tr->stream, x_d, r->n1_w, r->n1_b, NULL, NULL, buf_a, NULL, V, C, 1e-5f, 1);
+  ec_ops_layernorm_adaln_ex(x_d, r->n1_w, r->n1_b, NULL, NULL, buf_a, NULL, V, C, 1e-5f, 1, tr->stream);
   run_conv3d_k3(tr, buf_a, buf_b, r->c1_w, r->c1_b, R, C, C, col_scratch, col_cap_elems);
-  EC_DISPATCH_PORT(k_tr_layernorm, V, 256, 0, tr->stream, buf_b, r->n2_w, r->n2_b, NULL, NULL, buf_a, NULL, V, C, 1e-5f, 1);
+  ec_ops_layernorm_adaln_ex(buf_b, r->n2_w, r->n2_b, NULL, NULL, buf_a, NULL, V, C, 1e-5f, 1, tr->stream);
   run_conv3d_k3(tr, buf_a, buf_b, r->c2_w, r->c2_b, R, C, C, col_scratch, col_cap_elems);
-  EC_LAUNCH_1D(k_tr_add_inplace, ((long)V * C + 255) / 256, 256, tr->stream, x_d, buf_b, (long)V * C);
+  ec_ops_add_inplace(x_d, buf_b, (long)V * C, tr->stream);
 }
 
 static int run_ss_decoder(
@@ -1307,7 +1151,7 @@ static int run_ss_decoder(
 
   // Out Layer: ChannelLayerNorm32(32) -> SiLU -> Conv3d(32 -> 1)
   cudaMalloc(&out64, 262144L * 4);
-  EC_DISPATCH_PORT(k_tr_layernorm, 262144, 64, 0, tr->stream, x64, d->out_nw, d->out_nb, NULL, NULL, a64, NULL, 262144, 32, 1e-5f, 1);
+  ec_ops_layernorm_adaln_ex(x64, d->out_nw, d->out_nb, NULL, NULL, a64, NULL, 262144, 32, 1e-5f, 1, tr->stream);
   cudaFree(x64);
   run_conv3d_k3(tr, a64, out64, d->out_w, d->out_b, 64, 32, 1, col, COL_CAP);
   cudaFree(a64);
@@ -1409,7 +1253,8 @@ static int extract_surface_nets_64(
           float va = val[a], vb = val[b];
           if ((va > 0.0f) == (vb > 0.0f)) continue;
           float t = va / (va - vb);
-          if (t < 0.0f) t = 0.0f; if (t > 1.0f) t = 1.0f;
+          if (t < 0.0f) t = 0.0f;
+          if (t > 1.0f) t = 1.0f;
           float ax = (float)(a & 1), ay = (float)((a >> 1) & 1), az = (float)((a >> 2) & 1);
           float bx = (float)(b & 1), by = (float)((b >> 1) & 1), bz = (float)((b >> 2) & 1);
           sx += ax + t * (bx - ax);
@@ -1431,10 +1276,13 @@ static int extract_surface_nets_64(
         nx /= nl; ny /= nl; nz /= nl;
 
         if (n_verts >= vcap) {
-          vcap *= 2;
-          pos = (float *)realloc(pos, (size_t)vcap * 3 * 4);
-          nrm = (float *)realloc(nrm, (size_t)vcap * 3 * 4);
-          uvs = (float *)realloc(uvs, (size_t)vcap * 2 * 4);
+          uint32_t ncap = vcap * 2;
+          if (ec_safe_realloc((void **)&pos, (size_t)ncap * 3 * 4) != 0 ||
+              ec_safe_realloc((void **)&nrm, (size_t)ncap * 3 * 4) != 0 ||
+              ec_safe_realloc((void **)&uvs, (size_t)ncap * 2 * 4) != 0) {
+            free(pad); free(cell_vid); free(pos); free(nrm); free(uvs); return -1;
+          }
+          vcap = ncap;
         }
         cell_vid[(x * C + y) * C + z] = (int32_t)n_verts;
         // Map grid coords [1..65] -> normalized [-0.5, 0.5] in glTF Y-up convention!
@@ -1458,11 +1306,13 @@ static int extract_surface_nets_64(
   // Pass 2: emit 1 dual quad (2 tris) for every interior grid edge with a sign change
   uint32_t tcap = 65536, n_tris = 0;
   uint32_t *idx = (uint32_t *)malloc((size_t)tcap * 3 * sizeof(uint32_t));
+  int quad_oom = (idx == NULL);
   auto emit_quad = [&](int32_t v0, int32_t v1, int32_t v2, int32_t v3, int flip) {
-    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return;
+    if (quad_oom || v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return;
     if (n_tris + 2 > tcap) {
-      tcap *= 2;
-      idx = (uint32_t *)realloc(idx, (size_t)tcap * 3 * sizeof(uint32_t));
+      uint32_t ncap = tcap * 2;
+      if (ec_safe_realloc((void **)&idx, (size_t)ncap * 3 * sizeof(uint32_t)) != 0) { quad_oom = 1; return; }
+      tcap = ncap;
     }
     if (!flip) {
       idx[n_tris * 3 + 0] = v0; idx[n_tris * 3 + 1] = v1; idx[n_tris * 3 + 2] = v2; n_tris++;
@@ -1478,7 +1328,7 @@ static int extract_surface_nets_64(
       for (int z = 1; z < C; z++) {
         int s0 = pad[(x * P + y) * P + z] > 0.0f;
         // Edge along +X: (x,y,z) -> (x+1,y,z), dual cells around (y-1..y, z-1..z) at cell x
-        if (x < C) {
+        {
           int sx = pad[((x + 1) * P + y) * P + z] > 0.0f;
           if (s0 != sx) {
             int32_t c0 = cell_vid[(x * C + (y - 1)) * C + (z - 1)];
@@ -1489,7 +1339,7 @@ static int extract_surface_nets_64(
           }
         }
         // Edge along +Y
-        if (y < C) {
+        {
           int sy = pad[(x * P + (y + 1)) * P + z] > 0.0f;
           if (s0 != sy) {
             int32_t c0 = cell_vid[((x - 1) * C + y) * C + (z - 1)];
@@ -1500,7 +1350,7 @@ static int extract_surface_nets_64(
           }
         }
         // Edge along +Z
-        if (z < C) {
+        {
           int sz = pad[(x * P + y) * P + (z + 1)] > 0.0f;
           if (s0 != sz) {
             int32_t c0 = cell_vid[((x - 1) * C + (y - 1)) * C + z];
@@ -1516,7 +1366,7 @@ static int extract_surface_nets_64(
   free(pad);
   free(cell_vid);
 
-  if (n_verts == 0 || n_tris == 0) {
+  if (quad_oom || n_verts == 0 || n_tris == 0) {
     free(pos); free(nrm); free(uvs); free(idx);
     return -1;
   }
@@ -1594,8 +1444,10 @@ static int extract_surface_nets_64(
         const uint8_t *p = ref_rgb + ((long)y * ref_w + x) * 3;
         float dr = p[0] - bgr, dg = p[1] - bgg, db = p[2] - bgb;
         if (sqrtf(dr * dr + dg * dg + db * db) > 22.0f) {
-          if (x < fx0) fx0 = x; if (x > fx1) fx1 = x;
-          if (y < fy0) fy0 = y; if (y > fy1) fy1 = y;
+          if (x < fx0) fx0 = x;
+          if (x > fx1) fx1 = x;
+          if (y < fy0) fy0 = y;
+          if (y > fy1) fy1 = y;
           avg_fg[0] += p[0]; avg_fg[1] += p[1]; avg_fg[2] += p[2]; fg_cnt++;
         }
       }
@@ -1610,7 +1462,8 @@ static int extract_surface_nets_64(
     for (uint32_t v = 0; v < n_verts; v++) {
       for (int a = 0; a < 3; a++) {
         float c = pos[v * 3 + a];
-        if (c < mmin[a]) mmin[a] = c; if (c > mmax[a]) mmax[a] = c;
+        if (c < mmin[a]) mmin[a] = c;
+        if (c > mmax[a]) mmax[a] = c;
       }
     }
     float sx = fmaxf(1e-4f, mmax[0] - mmin[0]);
@@ -1621,7 +1474,8 @@ static int extract_surface_nets_64(
     float pmin_u = 1e9f, pmax_u = -1e9f;
     for (uint32_t v = 0; v < n_verts; v++) {
       float ux = pos[v * 3 + 0] * cosA + pos[v * 3 + 2] * sinA;
-      if (ux < pmin_u) pmin_u = ux; if (ux > pmax_u) pmax_u = ux;
+      if (ux < pmin_u) pmin_u = ux;
+      if (ux > pmax_u) pmax_u = ux;
     }
     float su = fmaxf(1e-4f, pmax_u - pmin_u);
 
@@ -1634,8 +1488,10 @@ static int extract_surface_nets_64(
       float v_in = 0.04f + 0.92f * wv;
       int px = fx0 + (int)(u_in * (float)(fx1 - fx0));
       int py = fy0 + (int)(v_in * (float)(fy1 - fy0));
-      if (px < 0) px = 0; if (px >= ref_w) px = ref_w - 1;
-      if (py < 0) py = 0; if (py >= ref_h) py = ref_h - 1;
+      if (px < 0) px = 0;
+      if (px >= ref_w) px = ref_w - 1;
+      if (py < 0) py = 0;
+      if (py >= ref_h) py = ref_h - 1;
       // 3x3 foreground-weighted sample
       float sr = 0, sg = 0, sb = 0, sw = 0;
       for (int dy = -2; dy <= 2; dy += 2) {
@@ -1818,11 +1674,6 @@ __global__ void k_slat_self_qkv_rope(
 }
 #endif
 
-__global__ void k_tr_silu_bf16(const float *src, uint16_t *dst, long n) {
-  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) dst[i] = tr_f32_to_bf16(tr_silu(src[i]));
-}
-
 __global__ void k_tr_unnorm_ch(const float *in, float *out, const float *mean_d, const float *std_d, int N, int C) {
   long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
   long tot = (long)N * C;
@@ -2001,10 +1852,9 @@ static void slat_flow_forward_one(
       xt_d, concat_cond_d, W->x8_bf16, N, out_ch, in_ch);
   tr_gemm(W->x8_bf16, f->in_w, f->in_b, W->x_d, NULL, N, DIM, in_ch, tr->stream);
 
-  int nw_sa = N * H;
   for (int l = 0; l < 30; l++) {
     const tr_ss_block_t *B = &f->blocks[l];
-    EC_LAUNCH_1D(k_tr_add_vec, (9216 + 255) / 256, 256, tr->stream, B->modulation, W->mod_d, W->mod_blk_d, 9216);
+    ec_ops_add_vec(B->modulation, W->mod_d, W->mod_blk_d, 9216, tr->stream);
     const float *shift_msa = W->mod_blk_d + 0 * DIM;
     const float *scale_msa = W->mod_blk_d + 1 * DIM;
     const float *gate_msa  = W->mod_blk_d + 2 * DIM;
@@ -2012,29 +1862,27 @@ static void slat_flow_forward_one(
     const float *scale_mlp = W->mod_blk_d + 4 * DIM;
     const float *gate_mlp  = W->mod_blk_d + 5 * DIM;
 
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, W->x_d, NULL, NULL, scale_msa, shift_msa, NULL, W->xn_bf16, N, DIM, 1e-6f, 0);
+    ec_ops_layernorm_adaln(W->x_d, NULL, NULL, scale_msa, shift_msa, NULL, W->xn_bf16, N, DIM, 1e-6f, tr->stream);
     tr_gemm(W->xn_bf16, B->sa_qkv_w, B->sa_qkv_b, W->qkv_d, NULL, N, 3 * DIM, DIM, tr->stream);
-    EC_DISPATCH_PORT(k_slat_self_qkv_rope, (nw_sa + 7) / 8, 256, 0, tr->stream,
+    EC_DISPATCH_PORT(k_slat_self_qkv_rope, (N * H + 7) / 8, 256, 0, tr->stream,
         W->qkv_d, B->sa_qn, B->sa_kn, coords_d, W->Q_b, W->K_b, W->V_b, N, H);
     ec_ops_fa2_bf16(W->Q_b, W->K_b, W->V_b, NULL, W->ao_bf16, N, N, N, N, H, H, 128, scale, 0, tr->stream);
     tr_gemm(W->ao_bf16, B->sa_out_w, B->sa_out_b, W->tmp_d, NULL, N, DIM, DIM, tr->stream);
-    EC_LAUNCH_1D(k_tr_add_scaled, ((long)N * DIM + 255) / 256, 256, tr->stream, W->x_d, W->tmp_d, gate_msa, N, DIM);
+    ec_ops_add_scaled_vec(W->x_d, W->tmp_d, gate_msa, N, DIM, tr->stream);
 
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, W->x_d, B->norm2_w, B->norm2_b, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-6f, 0);
+    ec_ops_layernorm_adaln(W->x_d, B->norm2_w, B->norm2_b, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-6f, tr->stream);
     tr_gemm(W->xn_bf16, B->ca_q_w, B->ca_q_b, W->qkv_d, NULL, N, DIM, DIM, tr->stream);
-    EC_DISPATCH_PORT(k_ss_cross_q_norm, (nw_sa + 7) / 8, 256, 0, tr->stream, W->qkv_d, B->ca_qn, W->Q_b, N, H);
+    EC_DISPATCH_PORT(k_ss_cross_q_norm, (N * H + 7) / 8, 256, 0, tr->stream, W->qkv_d, B->ca_qn, W->Q_b, N, H);
     ec_ops_fa2_bf16(W->Q_b, ck_cache[l], cv_cache[l], NULL, W->ao_bf16, N, Lkv, N, Lkv, H, H, 128, scale, 0, tr->stream);
     tr_gemm(W->ao_bf16, B->ca_out_w, B->ca_out_b, W->tmp_d, NULL, N, DIM, DIM, tr->stream);
-    EC_LAUNCH_1D(k_tr_add_inplace, ((long)N * DIM + 255) / 256, 256, tr->stream, W->x_d, W->tmp_d, (long)N * DIM);
+    ec_ops_add_inplace(W->x_d, W->tmp_d, (long)N * DIM, tr->stream);
 
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, W->x_d, NULL, NULL, scale_mlp, shift_mlp, NULL, W->xn_bf16, N, DIM, 1e-6f, 0);
-    tr_gemm(W->xn_bf16, B->mlp0_w, B->mlp0_b, W->fc0_d, NULL, N, FFN, DIM, tr->stream);
-    EC_LAUNCH_1D(k_tr_gelu_tanh_bf16, ((long)N * FFN + 255) / 256, 256, tr->stream, W->fc0_d, W->mlp_bf16, (long)N * FFN);
-    tr_gemm(W->mlp_bf16, B->mlp2_w, B->mlp2_b, W->tmp_d, NULL, N, DIM, FFN, tr->stream);
-    EC_LAUNCH_1D(k_tr_add_scaled, ((long)N * DIM + 255) / 256, 256, tr->stream, W->x_d, W->tmp_d, gate_mlp, N, DIM);
+    ec_dit_mlp_gelu_bf16(
+        W->x_d, NULL, NULL, scale_mlp, shift_mlp, gate_mlp, B->mlp0_w, B->mlp0_b, B->mlp2_w, B->mlp2_b,
+        W->xn_bf16, W->fc0_d, W->mlp_bf16, W->tmp_d, N, DIM, FFN, 1e-6f, 0, tr->stream);
   }
 
-  EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, W->x_d, NULL, NULL, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-5f, 0);
+  ec_ops_layernorm_adaln(W->x_d, NULL, NULL, NULL, NULL, NULL, W->xn_bf16, N, DIM, 1e-5f, tr->stream);
   tr_gemm(W->xn_bf16, f->out_w, f->out_b, out_v_d, NULL, N, out_ch, DIM, tr->stream);
 }
 
@@ -2064,20 +1912,19 @@ static int run_slat_flow_generic(
   uint16_t *ck_pos[4][30] = {{0}}, *cv_pos[4][30] = {{0}}, *ck_neg[30] = {0}, *cv_neg[30] = {0};
   float *kv_tmp = NULL;
   cudaMalloc(&kv_tmp, (size_t)Lkv * 2 * DIM * 4);
-  int nw_kv = Lkv * H;
   for (int l = 0; l < 30; l++) {
     const tr_ss_block_t *B = &f.blocks[l];
     for (int v = 0; v < n_views; v++) {
       cudaMalloc(&ck_pos[v][l], (size_t)Lkv * DIM * 2);
       cudaMalloc(&cv_pos[v][l], (size_t)Lkv * DIM * 2);
       tr_gemm(view_conds_d[v], B->ca_kv_w, B->ca_kv_b, kv_tmp, NULL, Lkv, 2 * DIM, 1024, tr->stream);
-      EC_DISPATCH_PORT(k_ss_cross_kv_norm, (nw_kv + 7) / 8, 256, 0, tr->stream, kv_tmp, B->ca_kn, ck_pos[v][l], cv_pos[v][l], Lkv, H);
+      EC_DISPATCH_PORT(k_ss_cross_kv_norm, (Lkv * H + 7) / 8, 256, 0, tr->stream, kv_tmp, B->ca_kn, ck_pos[v][l], cv_pos[v][l], Lkv, H);
     }
     if (need_neg) {
       cudaMalloc(&ck_neg[l], (size_t)Lkv * DIM * 2);
       cudaMalloc(&cv_neg[l], (size_t)Lkv * DIM * 2);
       tr_gemm(neg_bf16_d, B->ca_kv_w, B->ca_kv_b, kv_tmp, NULL, Lkv, 2 * DIM, 1024, tr->stream);
-      EC_DISPATCH_PORT(k_ss_cross_kv_norm, (nw_kv + 7) / 8, 256, 0, tr->stream, kv_tmp, B->ca_kn, ck_neg[l], cv_neg[l], Lkv, H);
+      EC_DISPATCH_PORT(k_ss_cross_kv_norm, (Lkv * H + 7) / 8, 256, 0, tr->stream, kv_tmp, B->ca_kn, ck_neg[l], cv_neg[l], Lkv, H);
     }
   }
   cudaFree(kv_tmp);
@@ -2227,7 +2074,7 @@ static int run_sparse_unet_decoder(
   uint16_t *in_b = NULL;
   cudaMalloc(&x_d,  (size_t)N0 * CH[0] * 4);
   cudaMalloc(&in_b, (size_t)N0 * 32 * 2);
-  EC_LAUNCH_1D(k_tr_f32_to_bf16, ((long)N0 * 32 + 255) / 256, 256, tr->stream, slat_d, in_b, (long)N0 * 32);
+  ec_ops_f32_to_bf16(slat_d, in_b, (long)N0 * 32, tr->stream);
   {
     uint16_t *fw = tr_upload_bf16(dec_st, "from_latent.weight");
     float    *fb = tr_upload_f32(dec_st,  "from_latent.bias");
@@ -2272,11 +2119,11 @@ static int run_sparse_unet_decoder(
         free(cur_coords_h); return -1;
       }
       run_sp_conv3d_k3(tr, x_d, nb_d, h_d, cw, cb, N, Cin, Cin, col_d, COL_CAP);
-      EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, h_d, nw, nb, NULL, NULL, NULL, hb_d, N, Cin, 1e-6f, 0);
+      ec_ops_layernorm_adaln(h_d, nw, nb, NULL, NULL, NULL, hb_d, N, Cin, 1e-6f, tr->stream);
       tr_gemm(hb_d, m0w, m0b, fc_d, NULL, N, 4 * Cin, Cin, tr->stream);
-      EC_LAUNCH_1D(k_tr_silu_bf16, ((long)N * 4 * Cin + 255) / 256, 256, tr->stream, fc_d, fcb_d, (long)N * 4 * Cin);
+      ec_ops_silu_f32_to_bf16(fc_d, fcb_d, (long)N * 4 * Cin, tr->stream);
       tr_gemm(fcb_d, m2w, m2b, h_d, NULL, N, Cin, 4 * Cin, tr->stream);
-      EC_LAUNCH_1D(k_tr_add_inplace, ((long)N * Cin + 255) / 256, 256, tr->stream, x_d, h_d, (long)N * Cin);
+      ec_ops_add_inplace(x_d, h_d, (long)N * Cin, tr->stream);
       cudaStreamSynchronize(tr->stream);
       cudaFree(cw); cudaFree(cb); cudaFree(nw); cudaFree(nb);
       cudaFree(m0w); cudaFree(m0b); cudaFree(m2w); cudaFree(m2b);
@@ -2290,7 +2137,7 @@ static int run_sparse_unet_decoder(
       snprintf(k, sizeof k, "blocks.%d.%d.to_subdiv.bias", s, uj);   float    *sb = tr_upload_f32(dec_st, k);
       float *sub_d = NULL;
       cudaMalloc(&sub_d, (size_t)N * 8 * 4);
-      EC_LAUNCH_1D(k_tr_f32_to_bf16, ((long)N * Cin + 255) / 256, 256, tr->stream, x_d, hb_d, (long)N * Cin);
+      ec_ops_f32_to_bf16(x_d, hb_d, (long)N * Cin, tr->stream);
       tr_gemm(hb_d, sw, sb, sub_d, NULL, N, 8, Cin, tr->stream);
       float *sub_h = (float *)malloc((size_t)N * 8 * 4);
       cudaMemcpyAsync(sub_h, sub_d, (size_t)N * 8 * 4, cudaMemcpyDeviceToHost, tr->stream);
@@ -2344,7 +2191,7 @@ static int run_sparse_unet_decoder(
     snprintf(k, sizeof k, "blocks.%d.%d.norm1.bias", s, uj);   float    *n1b = tr_upload_f32(dec_st, k);
     snprintf(k, sizeof k, "blocks.%d.%d.conv1.weight", s, uj); uint16_t *c1w = tr_upload_bf16(dec_st, k);
     snprintf(k, sizeof k, "blocks.%d.%d.conv1.bias", s, uj);   float    *c1b = tr_upload_f32(dec_st, k);
-    EC_DISPATCH_PORT(k_tr_layernorm, N, 256, 0, tr->stream, x_d, n1w, n1b, NULL, NULL, h_d, NULL, N, Cin, 1e-6f, 1);
+    ec_ops_layernorm_adaln_ex(x_d, n1w, n1b, NULL, NULL, h_d, NULL, N, Cin, 1e-6f, 1, tr->stream);
     float *h8_d = NULL;
     cudaMalloc(&h8_d, (size_t)N * (8 * Cout) * 4);
     run_sp_conv3d_k3(tr, h_d, nb_d, h8_d, c1w, c1b, N, Cin, 8 * Cout, col_d, COL_CAP);
@@ -2376,7 +2223,7 @@ static int run_sparse_unet_decoder(
     // norm2 (no affine, eps=1e-6) + SiLU -> conv2(Cout -> Cout) + C2S skip(x_d)
     cudaMalloc(&h_n2_d, (size_t)N_next * Cout * 4);
     cudaMalloc(&h_c2_d, (size_t)N_next * Cout * 4);
-    EC_DISPATCH_PORT(k_tr_layernorm, N_next, 256, 0, tr->stream, h_up_d, NULL, NULL, NULL, NULL, h_n2_d, NULL, N_next, Cout, 1e-6f, 1);
+    ec_ops_layernorm_adaln_ex(h_up_d, NULL, NULL, NULL, NULL, h_n2_d, NULL, N_next, Cout, 1e-6f, 1, tr->stream);
     cudaFree(h_up_d);
 
     snprintf(k, sizeof k, "blocks.%d.%d.conv2.weight", s, uj); uint16_t *c2w = tr_upload_bf16(dec_st, k);
@@ -2398,7 +2245,7 @@ static int run_sparse_unet_decoder(
   float *out_d = NULL;
   cudaMalloc(&xn_b,  (size_t)N * 64 * 2);
   cudaMalloc(&out_d, (size_t)N * out_ch * 4);
-  EC_DISPATCH_PORT(k_tr_layernorm, N, 64, 0, tr->stream, x_d, NULL, NULL, NULL, NULL, NULL, xn_b, N, 64, 1e-5f, 0);
+  ec_ops_layernorm_adaln(x_d, NULL, NULL, NULL, NULL, NULL, xn_b, N, 64, 1e-5f, tr->stream);
   cudaFree(x_d);
   {
     uint16_t *ow = tr_upload_bf16(dec_st, "output_layer.weight");
@@ -2486,9 +2333,12 @@ static int extract_trellis2_ovoxel_pbr(
       }
       if (!valid) continue;
       if (n_tris + 2 > tcap) {
-        tcap *= 2;
-        raw_idx = (uint32_t *)realloc(raw_idx, (size_t)tcap * 3 * sizeof(uint32_t));
-        quad_v  = (uint32_t *)realloc(quad_v,  (size_t)(tcap / 2 + 1) * 4 * sizeof(uint32_t));
+        uint32_t ncap = tcap * 2;
+        if (ec_safe_realloc((void **)&raw_idx, (size_t)ncap * 3 * sizeof(uint32_t)) != 0 ||
+            ec_safe_realloc((void **)&quad_v,  (size_t)(ncap / 2 + 1) * 4 * sizeof(uint32_t)) != 0) {
+          free(hkeys); free(hvals); free(sw); free(raw_idx); free(quad_v); return -1;
+        }
+        tcap = ncap;
       }
       quad_v[n_quads*4+0] = (uint32_t)qv[0];
       quad_v[n_quads*4+1] = (uint32_t)qv[1];

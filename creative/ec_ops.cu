@@ -9,92 +9,28 @@
 //   3. Zero-sync GPU-resident SiLU + Wan 2.2 FasterCache CFG/Euler + TRELLIS.2 x0-rescale Euler
 
 #include "ec_ops.h"
-#include <cuda_bf16.h>
+#include "ec_ptx_common.cuh"
 #include <float.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
 
-// ===========================================================================
-// Low-level PTX Ampere+ Intrinsics (sm_80 .. sm_120)
-// ===========================================================================
-
-static __device__ __forceinline__ void ops_mma_bf16(
-    float d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
-
-static __device__ __forceinline__ void ops_cp_async_16(
-    void *smem_ptr, const void *gmem_ptr, int pred) {
-  uint32_t smem_addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  int src_bytes = pred ? 16 : 0;
-  asm volatile(
-      "cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
-      :: "r"(smem_addr), "l"(gmem_ptr), "r"(src_bytes) : "memory");
-}
-
-static __device__ __forceinline__ void ops_cp_async_commit(void) {
-  asm volatile("cp.async.commit_group;\n" ::: "memory");
-}
-
-template <int N>
-static __device__ __forceinline__ void ops_cp_async_wait(void) {
-  asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
-}
-
-static __device__ __forceinline__ void ops_ldmatrix_x4(uint32_t r[4], const void *smem_ptr) {
-  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-               : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
-}
-
-static __device__ __forceinline__ void ops_ldmatrix_x2_trans(uint32_t &r0, uint32_t &r1, const void *smem_ptr) {
-  uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
-  asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n"
-               : "=r"(r0), "=r"(r1) : "r"(addr));
-}
-
-// Bank-conflict-free 64-byte row XOR swizzle (4 x 16B chunks/row): exact for ldmatrix.x4 & cp.async.16!
-static __device__ __forceinline__ int ops_swiz64_b(int r, int c16) {
-  return (r << 6) | ((c16 ^ ((r >> 1) & 3)) << 4);
-}
-static __device__ __forceinline__ int ops_swiz32_bf16(int r, int c8) {
-  return (r << 5) | ((c8 ^ ((r >> 1) & 3)) << 3);
-}
-
-static __device__ __forceinline__ uint16_t ops_f32_to_bf16(float f) {
-  __nv_bfloat16 b = __float2bfloat16_rn(f);
-  uint16_t u;
-  memcpy(&u, &b, 2);
-  return u;
-}
-
-static __device__ __forceinline__ uint32_t ops_pack_bf16x2(float lo, float hi) {
-  __nv_bfloat162 b = __floats2bfloat162_rn(lo, hi);
-  uint32_t u;
-  memcpy(&u, &b, 4);
-  return u;
-}
-
-static __device__ __forceinline__ float ops_bf16_to_f32(uint16_t b) {
-  return __uint_as_float(((uint32_t)b) << 16);
-}
-
-static __device__ __forceinline__ float ops_warp_sum_f(float v) {
-  #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  return v;
-}
-
-static __device__ __forceinline__ double ops_warp_sum_d(double v) {
-  #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
-  return v;
-}
+// Shared PTX aliases (implemented once in ec_ptx_common.cuh)
+#define ops_mma_bf16          ec_mma_bf16
+#define ops_mma_s8            ec_mma_s8
+#define ops_cp_async_16       ec_cp_async_16
+#define ops_cp_async_commit   ec_cp_async_commit
+#define ops_cp_async_wait     ec_cp_async_wait
+#define ops_ldmatrix_x4       ec_ldmatrix_x4
+#define ops_ldmatrix_x2_trans ec_ldmatrix_x2_trans
+#define ops_swiz64_b          ec_swiz64_b
+#define ops_swiz32_bf16       ec_swiz32_h
+#define ops_f32_to_bf16       ec_f32_to_bf16_rn
+#define ops_pack_bf16x2       ec_pack_bf16x2
+#define ops_bf16_to_f32       ec_bf16_to_f32_rn
+#define ops_warp_sum_f        ec_warp_sum_f
+#define ops_warp_sum_d        ec_warp_sum_d64
+#define ops_warp_max_f        ec_warp_max_f
 
 // ===========================================================================
 // 1A. Tier A: Fast Vectorized BF16 GEMV (M <= 4, 16B aligned, K % 8 == 0)
@@ -1015,15 +951,6 @@ extern "C" int ec_ops_trellis_cfg_euler(
 // 4. v15 Group-Scaled Q8_G64 INT8 TensorCore GEMM (PTX m16n8k32, 130+ TOPS)
 //    & Implicit-GEMM NHWC 3x3 BF16 TensorCore Conv2D (Zero im2col, Zero Transpose)
 // ===========================================================================
-
-static __device__ __forceinline__ void ops_mma_s8(
-    int32_t d[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
-  asm volatile(
-      "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
-      "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-      : "+r"(d[0]), "+r"(d[1]), "+r"(d[2]), "+r"(d[3])
-      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 
 static __device__ __forceinline__ uint32_t ops_pack_s8x4(float v0, float v1, float v2, float v3, float inv) {
   int q0 = __float2int_rn(fminf(127.0f, fmaxf(-127.0f, v0 * inv)));
@@ -2032,27 +1959,23 @@ __global__ void k_ops_layernorm_adaln(
     const float *__restrict__ x, const float *__restrict__ w, const float *__restrict__ b,
     const float *__restrict__ scale, const float *__restrict__ shift,
     float *__restrict__ y_f32, uint16_t *__restrict__ y_bf16,
-    int rows, int dim, float eps) {
+    int rows, int dim, float eps, int apply_silu) {
   int r = blockIdx.x;
   if (r >= rows) return;
   const float *xr = x + (long)r * dim;
   float s1 = 0.0f, s2 = 0.0f;
   for (int c = threadIdx.x; c < dim; c += blockDim.x) { float v = xr[c]; s1 += v; s2 += v * v; }
   __shared__ float sm1[32], sm2[32];
-  for (int off = 16; off > 0; off >>= 1) {
-    s1 += __shfl_xor_sync(0xffffffffu, s1, off);
-    s2 += __shfl_xor_sync(0xffffffffu, s2, off);
-  }
+  s1 = ops_warp_sum_f(s1);
+  s2 = ops_warp_sum_f(s2);
   if ((threadIdx.x & 31) == 0) { sm1[threadIdx.x >> 5] = s1; sm2[threadIdx.x >> 5] = s2; }
   __syncthreads();
   if (threadIdx.x < 32) {
     int nw = blockDim.x >> 5;
     float a = (threadIdx.x < nw) ? sm1[threadIdx.x] : 0.0f;
     float q = (threadIdx.x < nw) ? sm2[threadIdx.x] : 0.0f;
-    for (int off = 16; off > 0; off >>= 1) {
-      a += __shfl_xor_sync(0xffffffffu, a, off);
-      q += __shfl_xor_sync(0xffffffffu, q, off);
-    }
+    a = ops_warp_sum_f(a);
+    q = ops_warp_sum_f(q);
     if (threadIdx.x == 0) {
       float mean = a / (float)dim;
       float var = q / (float)dim - mean * mean;
@@ -2071,6 +1994,7 @@ __global__ void k_ops_layernorm_adaln(
     if (b) v += b[c];
     if (scale) v = v * (1.0f + scale[c]);
     if (shift) v += shift[c];
+    if (apply_silu) v = ec_ptx_silu(v);
     if (yf) yf[c] = v;
     if (yb) yb[c] = ops_f32_to_bf16(v);
   }
@@ -2084,12 +2008,18 @@ extern "C" int ec_ops_rmsnorm_adaln(
   return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
+extern "C" int ec_ops_layernorm_adaln_ex(
+    const float *x, const float *w, const float *b, const float *scale, const float *shift,
+    float *y_f32, uint16_t *y_bf16, int rows, int dim, float eps, int apply_silu, cudaStream_t stream) {
+  if (!x || rows <= 0 || dim <= 0) return -1;
+  k_ops_layernorm_adaln<<<rows, 256, 0, stream>>>(x, w, b, scale, shift, y_f32, y_bf16, rows, dim, eps, apply_silu);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 extern "C" int ec_ops_layernorm_adaln(
     const float *x, const float *w, const float *b, const float *scale, const float *shift,
     float *y_f32, uint16_t *y_bf16, int rows, int dim, float eps, cudaStream_t stream) {
-  if (!x || rows <= 0 || dim <= 0) return -1;
-  k_ops_layernorm_adaln<<<rows, 256, 0, stream>>>(x, w, b, scale, shift, y_f32, y_bf16, rows, dim, eps);
-  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+  return ec_ops_layernorm_adaln_ex(x, w, b, scale, shift, y_f32, y_bf16, rows, dim, eps, 0, stream);
 }
 
 // ===========================================================================
@@ -2509,13 +2439,16 @@ __global__ void __launch_bounds__(256, 2) k_ops_sage_attn_bf16_d128_bm128(
     __syncthreads();
   }
 
+  const int ldm_r = lane & 15;
   int cur = 0;
   for (int kb = kb_start; kb < kb_end; kb += 64) {
     const int nxt = cur ^ 1;
     const int8_t *curK   = sK[cur];
     const float  *curKsc = sKsc[cur];
+    const int k_next = kb + 64;
+    const int has_next = (k_next < kb_end);
 
-    // 1. Issue async load of V_bf16[kb] in background while computing INT8 Q @ K^T + softmax!
+    // 1. Issue async load of V_bf16[kb..kb+64] while computing first 32-col Q@K^T + softmax!
     #pragma unroll
     for (int i = 0; i < 4; i++) {
       const int idx = tid + i * 256;
@@ -2525,110 +2458,112 @@ __global__ void __launch_bounds__(256, 2) k_ops_sage_attn_bf16_d128_bm128(
     }
     ops_cp_async_commit();
 
-    // 2+3a. INT8 TensorCore Q @ K^T + immediate per-token dequant (saves 24 regs -> 0 spills at 2 CTAs/SM!)
-    float s[8][4];
-    float mx0 = -INFINITY, mx1 = -INFINITY;
-    #pragma unroll
-    for (int np = 0; np < 4; np++) {
-      const int nt0 = 2 * np, nt1 = nt0 + 1;
-      int32_t si0[4] = {0, 0, 0, 0};
-      int32_t si1[4] = {0, 0, 0, 0};
-      const int b_row = (nt0 + (mat_id >> 1)) * 8 + r_in_m;
-      const int c_off = (mat_id & 1) * 16;
+    // 2. Process 64 KV columns in two 32-col half-passes -> halves s[4][4] & pa[2][4] regs (0 B spills at 2 CTAs/SM!)
+    #pragma unroll 1
+    for (int hp = 0; hp < 2; hp++) {
+      const int nt_base = hp * 4;
+      float s[4][4];
+      float mx0 = -INFINITY, mx1 = -INFINITY;
       #pragma unroll
-      for (int kc = 0; kc < KC; kc++) {
-        uint32_t kb_f[4];
-        ops_ldmatrix_x4(kb_f, curK + b_row * LK_B + kc * 32 + c_off);
-        ops_mma_s8(si0, qa[kc], kb_f[0], kb_f[1]);
-        ops_mma_s8(si1, qa[kc], kb_f[2], kb_f[3]);
+      for (int np = 0; np < 2; np++) {
+        const int nt0 = nt_base + 2 * np, nt1 = nt0 + 1;
+        int32_t si0[4] = {0, 0, 0, 0};
+        int32_t si1[4] = {0, 0, 0, 0};
+        const int b_row = (nt0 + (mat_id >> 1)) * 8 + r_in_m;
+        const int c_off = (mat_id & 1) * 16;
+        #pragma unroll
+        for (int kc = 0; kc < KC; kc++) {
+          uint32_t kb_f[4];
+          ops_ldmatrix_x4(kb_f, curK + b_row * LK_B + kc * 32 + c_off);
+          ops_mma_s8(si0, qa[kc], kb_f[0], kb_f[1]);
+          ops_mma_s8(si1, qa[kc], kb_f[2], kb_f[3]);
+        }
+        const int kb0 = nt0 * 8 + 2 * t;
+        const float ks00 = curKsc[kb0], ks01 = curKsc[kb0 + 1];
+        const int ki00 = kb + kb0, ki01 = ki00 + 1;
+        s[2 * np][0] = (ki00 >= wlo0 && ki00 <= whi0) ? ((float)si0[0] * (qs0 * ks00)) : -INFINITY;
+        s[2 * np][1] = (ki01 >= wlo0 && ki01 <= whi0) ? ((float)si0[1] * (qs0 * ks01)) : -INFINITY;
+        s[2 * np][2] = (ki00 >= wlo1 && ki00 <= whi1) ? ((float)si0[2] * (qs1 * ks00)) : -INFINITY;
+        s[2 * np][3] = (ki01 >= wlo1 && ki01 <= whi1) ? ((float)si0[3] * (qs1 * ks01)) : -INFINITY;
+        mx0 = fmaxf(mx0, fmaxf(s[2 * np][0], s[2 * np][1]));
+        mx1 = fmaxf(mx1, fmaxf(s[2 * np][2], s[2 * np][3]));
+
+        const int kb1 = nt1 * 8 + 2 * t;
+        const float ks10 = curKsc[kb1], ks11 = curKsc[kb1 + 1];
+        const int ki10 = kb + kb1, ki11 = ki10 + 1;
+        s[2 * np + 1][0] = (ki10 >= wlo0 && ki10 <= whi0) ? ((float)si1[0] * (qs0 * ks10)) : -INFINITY;
+        s[2 * np + 1][1] = (ki11 >= wlo0 && ki11 <= whi0) ? ((float)si1[1] * (qs0 * ks11)) : -INFINITY;
+        s[2 * np + 1][2] = (ki10 >= wlo1 && ki10 <= whi1) ? ((float)si1[2] * (qs1 * ks10)) : -INFINITY;
+        s[2 * np + 1][3] = (ki11 >= wlo1 && ki11 <= whi1) ? ((float)si1[3] * (qs1 * ks11)) : -INFINITY;
+        mx0 = fmaxf(mx0, fmaxf(s[2 * np + 1][0], s[2 * np + 1][1]));
+        mx1 = fmaxf(mx1, fmaxf(s[2 * np + 1][2], s[2 * np + 1][3]));
       }
-      const int kb0 = nt0 * 8 + 2 * t;
-      const float ks00 = curKsc[kb0], ks01 = curKsc[kb0 + 1];
-      const int ki00 = kb + kb0, ki01 = ki00 + 1;
-      s[nt0][0] = (ki00 >= wlo0 && ki00 <= whi0) ? ((float)si0[0] * (qs0 * ks00)) : -INFINITY;
-      s[nt0][1] = (ki01 >= wlo0 && ki01 <= whi0) ? ((float)si0[1] * (qs0 * ks01)) : -INFINITY;
-      s[nt0][2] = (ki00 >= wlo1 && ki00 <= whi1) ? ((float)si0[2] * (qs1 * ks00)) : -INFINITY;
-      s[nt0][3] = (ki01 >= wlo1 && ki01 <= whi1) ? ((float)si0[3] * (qs1 * ks01)) : -INFINITY;
-      mx0 = fmaxf(mx0, fmaxf(s[nt0][0], s[nt0][1]));
-      mx1 = fmaxf(mx1, fmaxf(s[nt0][2], s[nt0][3]));
+      mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
+      mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
+      mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
+      mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
 
-      const int kb1 = nt1 * 8 + 2 * t;
-      const float ks10 = curKsc[kb1], ks11 = curKsc[kb1 + 1];
-      const int ki10 = kb + kb1, ki11 = ki10 + 1;
-      s[nt1][0] = (ki10 >= wlo0 && ki10 <= whi0) ? ((float)si1[0] * (qs0 * ks10)) : -INFINITY;
-      s[nt1][1] = (ki11 >= wlo0 && ki11 <= whi0) ? ((float)si1[1] * (qs0 * ks11)) : -INFINITY;
-      s[nt1][2] = (ki10 >= wlo1 && ki10 <= whi1) ? ((float)si1[2] * (qs1 * ks10)) : -INFINITY;
-      s[nt1][3] = (ki11 >= wlo1 && ki11 <= whi1) ? ((float)si1[3] * (qs1 * ks11)) : -INFINITY;
-      mx0 = fmaxf(mx0, fmaxf(s[nt1][0], s[nt1][1]));
-      mx1 = fmaxf(mx1, fmaxf(s[nt1][2], s[nt1][3]));
-    }
-    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 1));
-    mx0 = fmaxf(mx0, __shfl_xor_sync(0xffffffffu, mx0, 2));
-    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 1));
-    mx1 = fmaxf(mx1, __shfl_xor_sync(0xffffffffu, mx1, 2));
-
-    const float Mn0 = fmaxf(M0, mx0), Mn1 = fmaxf(M1, mx1);
-    const float ms0 = (Mn0 > -1e30f) ? exp2f(M0 - Mn0) : 0.0f;
-    const float ms1 = (Mn1 > -1e30f) ? exp2f(M1 - Mn1) : 0.0f;
-    float sum0 = 0.0f, sum1 = 0.0f;
-    #pragma unroll
-    for (int nt = 0; nt < 8; nt++) {
+      const float Mn0 = fmaxf(M0, mx0), Mn1 = fmaxf(M1, mx1);
+      const float ms0 = (Mn0 > -1e30f) ? exp2f(M0 - Mn0) : 0.0f;
+      const float ms1 = (Mn1 > -1e30f) ? exp2f(M1 - Mn1) : 0.0f;
+      uint32_t pa[2][4];
+      float sum0 = 0.0f, sum1 = 0.0f;
       #pragma unroll
-      for (int j = 0; j < 2; j++) {
-        s[nt][j]     = (s[nt][j]     > -1e30f) ? exp2f(s[nt][j]     - Mn0) : 0.0f;
-        s[nt][2 + j] = (s[nt][2 + j] > -1e30f) ? exp2f(s[nt][2 + j] - Mn1) : 0.0f;
-        sum0 += s[nt][j];
-        sum1 += s[nt][2 + j];
+      for (int kc = 0; kc < 2; kc++) {
+        const int n0 = 2 * kc, n1 = n0 + 1;
+        const float p00 = (s[n0][0] > -1e30f) ? exp2f(s[n0][0] - Mn0) : 0.0f;
+        const float p01 = (s[n0][1] > -1e30f) ? exp2f(s[n0][1] - Mn0) : 0.0f;
+        const float p02 = (s[n0][2] > -1e30f) ? exp2f(s[n0][2] - Mn1) : 0.0f;
+        const float p03 = (s[n0][3] > -1e30f) ? exp2f(s[n0][3] - Mn1) : 0.0f;
+        const float p10 = (s[n1][0] > -1e30f) ? exp2f(s[n1][0] - Mn0) : 0.0f;
+        const float p11 = (s[n1][1] > -1e30f) ? exp2f(s[n1][1] - Mn0) : 0.0f;
+        const float p12 = (s[n1][2] > -1e30f) ? exp2f(s[n1][2] - Mn1) : 0.0f;
+        const float p13 = (s[n1][3] > -1e30f) ? exp2f(s[n1][3] - Mn1) : 0.0f;
+        sum0 += p00 + p01 + p10 + p11;
+        sum1 += p02 + p03 + p12 + p13;
+        pa[kc][0] = ops_pack_bf16x2(p00, p01);
+        pa[kc][1] = ops_pack_bf16x2(p02, p03);
+        pa[kc][2] = ops_pack_bf16x2(p10, p11);
+        pa[kc][3] = ops_pack_bf16x2(p12, p13);
       }
-    }
-    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
-    sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
-    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
-    sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
+      sum0 += __shfl_xor_sync(0xffffffffu, sum0, 1);
+      sum0 += __shfl_xor_sync(0xffffffffu, sum0, 2);
+      sum1 += __shfl_xor_sync(0xffffffffu, sum1, 1);
+      sum1 += __shfl_xor_sync(0xffffffffu, sum1, 2);
 
-    l0 = l0 * ms0 + sum0; l1 = l1 * ms1 + sum1;
-    M0 = Mn0; M1 = Mn1;
-    #pragma unroll
-    for (int dt = 0; dt < DT; dt++) {
-      o[dt][0] *= ms0; o[dt][1] *= ms0;
-      o[dt][2] *= ms1; o[dt][3] *= ms1;
-    }
-
-    // 4. Wait for V_bf16[kb] to arrive
-    ops_cp_async_wait<0>();
-    __syncthreads();
-
-    // 5. Issue async load of K_i8[kb+64] while computing P @ V!
-    const int k_next = kb + 64;
-    const int has_next = (k_next < kb_end);
-    if (has_next) {
-      #pragma unroll
-      for (int i = 0; i < 2; i++) {
-        const int idx = tid + i * 256;
-        const int r = idx >> 3, c = (idx & 7) * 16;
-        const int pk = (k_next + r < Lkv);
-        ops_cp_async_16(sK[nxt] + r * LK_B + c, pk ? (kg + (long)(k_next + r) * D + c) : kg, pk);
-      }
-      if (tid < 64) sKsc[nxt][tid] = (k_next + tid < Lkv) ? ksh[k_next + tid] : 0.0f;
-      ops_cp_async_commit();
-    }
-
-    // 6. P @ V via hardware ldmatrix.m8n8.x2.trans + BF16 TC
-    const int ldm_r = lane & 15;
-    #pragma unroll
-    for (int kc = 0; kc < 4; kc++) {
-      const uint32_t pa[4] = {
-        ops_pack_bf16x2(s[2 * kc][0],     s[2 * kc][1]),
-        ops_pack_bf16x2(s[2 * kc][2],     s[2 * kc][3]),
-        ops_pack_bf16x2(s[2 * kc + 1][0], s[2 * kc + 1][1]),
-        ops_pack_bf16x2(s[2 * kc + 1][2], s[2 * kc + 1][3]),
-      };
-      const uint16_t *v_row = sV + (kc * 16 + ldm_r) * LV;
+      l0 = l0 * ms0 + sum0; l1 = l1 * ms1 + sum1;
+      M0 = Mn0; M1 = Mn1;
       #pragma unroll
       for (int dt = 0; dt < DT; dt++) {
-        uint32_t vb0, vb1;
-        ops_ldmatrix_x2_trans(vb0, vb1, v_row + dt * 8);
-        ops_mma_bf16(o[dt], pa, vb0, vb1);
+        o[dt][0] *= ms0; o[dt][1] *= ms0;
+        o[dt][2] *= ms1; o[dt][3] *= ms1;
+      }
+
+      if (hp == 0) {
+        ops_cp_async_wait<0>();
+        __syncthreads();
+        if (has_next) {
+          #pragma unroll
+          for (int i = 0; i < 2; i++) {
+            const int idx = tid + i * 256;
+            const int r = idx >> 3, c = (idx & 7) * 16;
+            const int pk = (k_next + r < Lkv);
+            ops_cp_async_16(sK[nxt] + r * LK_B + c, pk ? (kg + (long)(k_next + r) * D + c) : kg, pk);
+          }
+          if (tid < 64) sKsc[nxt][tid] = (k_next + tid < Lkv) ? ksh[k_next + tid] : 0.0f;
+          ops_cp_async_commit();
+        }
+      }
+
+      #pragma unroll
+      for (int kc = 0; kc < 2; kc++) {
+        const uint16_t *v_row = sV + ((hp * 2 + kc) * 16 + ldm_r) * LV;
+        #pragma unroll
+        for (int dt = 0; dt < DT; dt++) {
+          uint32_t vb0, vb1;
+          ops_ldmatrix_x2_trans(vb0, vb1, v_row + dt * 8);
+          ops_mma_bf16(o[dt], pa[kc], vb0, vb1);
+        }
       }
     }
 
@@ -2974,12 +2909,6 @@ extern "C" int ec_ops_split_d_attn_bf16(
 // 8. v19 Per-Row/Per-Channel W8A8 INT8 TensorCore GEMM (3-Stage cp.async, 225+ TOPS!)
 //    + Single-Pass Register-Cached Fused AdaLN/RMSNorm/F32/BF16 -> INT8 Row Quantizers
 // ===========================================================================
-
-static __device__ __forceinline__ float ops_warp_max_f(float v) {
-  #pragma unroll
-  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
-  return v;
-}
 
 __global__ void __launch_bounds__(256) k_ops_quantize_bf16_i8_row(
     const uint16_t *__restrict__ src, int8_t *__restrict__ dst, float *__restrict__ sc,
@@ -3718,5 +3647,133 @@ extern "C" int ec_ops_rf_sde_step(
     float sigma, float sigma_next, float c_keep, float gamma, uint32_t eta_seed, cudaStream_t stream) {
   long n_pairs = (n + 1) / 2;
   k_ops_rf_sde_step<<<(int)((n_pairs + 255) / 256), 256, 0, stream>>>(xt, vt, n, sigma, sigma_next, c_keep, gamma, eta_seed);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+// ===========================================================================
+// 10. Shared Elementwise Tensor, Activation & DINOv3 2D RoPE Kernels
+// ===========================================================================
+__global__ void k_ops_f32_to_bf16(const float *__restrict__ src, uint16_t *__restrict__ dst, long n) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = ops_f32_to_bf16(src[i]);
+}
+__global__ void k_ops_bf16_to_f32(const uint16_t *__restrict__ src, float *__restrict__ dst, long n) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = ops_bf16_to_f32(src[i]);
+}
+__global__ void k_ops_add_inplace(float *__restrict__ dst, const float *__restrict__ src, long n) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] += src[i];
+}
+__global__ void k_ops_add_scaled_vec(
+    float *__restrict__ dst, const float *__restrict__ src, const float *__restrict__ scale, int rows, int dim) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < (long)rows * dim) dst[i] += src[i] * scale[i % dim];
+}
+__global__ void k_ops_add_vec(const float *__restrict__ a, const float *__restrict__ b, float *__restrict__ out, int n) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = a[i] + b[i];
+}
+__global__ void k_ops_silu_mul_bf16(
+    const float *__restrict__ gate, const float *__restrict__ up, uint16_t *__restrict__ out, long n) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) out[i] = ops_f32_to_bf16(ec_ptx_silu(gate[i]) * up[i]);
+}
+__global__ void k_ops_gelu_tanh_bf16(const float *__restrict__ src, uint16_t *__restrict__ dst, long n) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = ops_f32_to_bf16(ec_ptx_gelu_tanh(src[i]));
+}
+__global__ void k_ops_gelu_erf_bf16(const float *__restrict__ src, uint16_t *__restrict__ dst, long n) {
+  long i = (long)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) dst[i] = ops_f32_to_bf16(ec_ptx_gelu_erf(src[i]));
+}
+
+// Unified DINOv3 2D RoPE unpack (D=64): supports interleaved [N,3,H,64] or split [N,H,64] -> [H,N_pad,64] BF16
+__global__ void k_ops_dino_qkv_rope_bf16(
+    const float *__restrict__ q_in, const float *__restrict__ k_in, const float *__restrict__ v_in, int interleaved,
+    uint16_t *__restrict__ Q, uint16_t *__restrict__ K, uint16_t *__restrict__ V,
+    int N, int N_pad, int H, int n_prefix, int grid_hw) {
+  int idx = (int)(((long)blockIdx.x * blockDim.x + threadIdx.x) >> 5);
+  int lane = threadIdx.x & 31;
+  if (idx >= N * H) return;
+  int tok = idx / H, h = idx % H;
+  const float *qs, *ks, *vs;
+  if (interleaved) {
+    const float *base = q_in + (long)tok * (3 * H * 64);
+    qs = base + h * 64;
+    ks = base + (H + h) * 64;
+    vs = base + (2 * H + h) * 64;
+  } else {
+    long off = ((long)tok * H + h) * 64;
+    qs = q_in + off; ks = k_in + off; vs = v_in + off;
+  }
+  long ooff = ((long)h * N_pad + tok) * 64;
+  uint16_t *qo = Q + ooff, *ko = K + ooff, *vo = V + ooff;
+  float q0 = qs[lane], q1 = qs[lane + 32], k0 = ks[lane], k1 = ks[lane + 32];
+  if (tok >= n_prefix) {
+    int p = tok - n_prefix;
+    float cy = 2.0f * (((float)(p / grid_hw) + 0.5f) / (float)grid_hw) - 1.0f;
+    float cx = 2.0f * (((float)(p % grid_hw) + 0.5f) / (float)grid_hw) - 1.0f;
+    float coord = (lane < 16) ? cy : cx;
+    double ang = 6.28318530717958647692 * (double)coord / pow(100.0, (double)(4 * (lane & 15)) / 64.0);
+    float cs = (float)cos(ang), sn = (float)sin(ang);
+    qo[lane] = ops_f32_to_bf16(q0 * cs - q1 * sn); qo[lane + 32] = ops_f32_to_bf16(q1 * cs + q0 * sn);
+    ko[lane] = ops_f32_to_bf16(k0 * cs - k1 * sn); ko[lane + 32] = ops_f32_to_bf16(k1 * cs + k0 * sn);
+  } else {
+    qo[lane] = ops_f32_to_bf16(q0); qo[lane + 32] = ops_f32_to_bf16(q1);
+    ko[lane] = ops_f32_to_bf16(k0); ko[lane + 32] = ops_f32_to_bf16(k1);
+  }
+  vo[lane] = ops_f32_to_bf16(vs[lane]); vo[lane + 32] = ops_f32_to_bf16(vs[lane + 32]);
+}
+
+extern "C" int ec_ops_f32_to_bf16(const float *src, uint16_t *dst, long n, cudaStream_t stream) {
+  if (!src || !dst || n <= 0) return -1;
+  k_ops_f32_to_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+extern "C" int ec_ops_bf16_to_f32(const uint16_t *src, float *dst, long n, cudaStream_t stream) {
+  if (!src || !dst || n <= 0) return -1;
+  k_ops_bf16_to_f32<<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+extern "C" int ec_ops_add_inplace(float *dst, const float *src, long n, cudaStream_t stream) {
+  if (!dst || !src || n <= 0) return -1;
+  k_ops_add_inplace<<<(int)((n + 255) / 256), 256, 0, stream>>>(dst, src, n);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+extern "C" int ec_ops_add_scaled_vec(float *dst, const float *src, const float *scale, int rows, int dim, cudaStream_t stream) {
+  long tot = (long)rows * dim;
+  if (!dst || !src || !scale || tot <= 0) return -1;
+  k_ops_add_scaled_vec<<<(int)((tot + 255) / 256), 256, 0, stream>>>(dst, src, scale, rows, dim);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+extern "C" int ec_ops_add_vec(const float *a, const float *b, float *out, int n, cudaStream_t stream) {
+  if (!a || !b || !out || n <= 0) return -1;
+  k_ops_add_vec<<<(n + 255) / 256, 256, 0, stream>>>(a, b, out, n);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+extern "C" int ec_ops_silu_mul_bf16(const float *gate, const float *up, uint16_t *out, long n, cudaStream_t stream) {
+  if (!gate || !up || !out || n <= 0) return -1;
+  k_ops_silu_mul_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(gate, up, out, n);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+extern "C" int ec_ops_gelu_tanh_bf16(const float *src, uint16_t *dst, long n, cudaStream_t stream) {
+  if (!src || !dst || n <= 0) return -1;
+  k_ops_gelu_tanh_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+extern "C" int ec_ops_gelu_erf_bf16(const float *src, uint16_t *dst, long n, cudaStream_t stream) {
+  if (!src || !dst || n <= 0) return -1;
+  k_ops_gelu_erf_bf16<<<(int)((n + 255) / 256), 256, 0, stream>>>(src, dst, n);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+extern "C" int ec_ops_dino_qkv_rope_bf16(
+    const float *q_in, const float *k_in, const float *v_in, int interleaved,
+    uint16_t *Q, uint16_t *K, uint16_t *V,
+    int N, int N_pad, int H, int n_prefix, int grid_hw, cudaStream_t stream) {
+  if (!q_in || !Q || !K || !V || N <= 0 || H <= 0 || grid_hw <= 0) return -1;
+  int nw = N * H;
+  k_ops_dino_qkv_rope_bf16<<<(nw + 7) / 8, 256, 0, stream>>>(
+      q_in, k_in, v_in, interleaved, Q, K, V, N, N_pad, H, n_prefix, grid_hw);
   return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }

@@ -190,6 +190,28 @@ int ec_ops_rf_sde_step(
     float sigma, float sigma_next, float c_keep, float gamma, uint32_t eta_seed,
     cudaStream_t stream);
 
+// 10. Shared Elementwise Tensor, Activation, LayerNorm-SiLU & DINOv3 2D RoPE Primitives
+//     (Deduplicated across TRELLIS.2, Idol, FLUX.2, Wan 2.2, LTX-2, ACE-Step, Z-Image & Vision)
+int ec_ops_f32_to_bf16(const float *src, uint16_t *dst, long n, cudaStream_t stream);
+int ec_ops_bf16_to_f32(const uint16_t *src, float *dst, long n, cudaStream_t stream);
+int ec_ops_add_inplace(float *dst, const float *src, long n, cudaStream_t stream);
+int ec_ops_add_scaled_vec(float *dst, const float *src, const float *scale, int rows, int dim, cudaStream_t stream);
+int ec_ops_add_vec(const float *a, const float *b, float *out, int n, cudaStream_t stream);
+int ec_ops_silu_mul_bf16(const float *gate, const float *up, uint16_t *out, long n, cudaStream_t stream);
+int ec_ops_gelu_tanh_bf16(const float *src, uint16_t *dst, long n, cudaStream_t stream);
+int ec_ops_gelu_erf_bf16(const float *src, uint16_t *dst, long n, cudaStream_t stream);
+int ec_ops_layernorm_adaln_ex(
+    const float *x, const float *w, const float *b,
+    const float *scale, const float *shift,
+    float *y_f32, uint16_t *y_bf16,
+    int rows, int dim, float eps, int apply_silu, cudaStream_t stream);
+// DINOv3 2D RoPE (D=64): interleaved=1 expects q_in=[N, 3, H, 64] (k_in/v_in ignored);
+// interleaved=0 expects split q_in/k_in/v_in=[N, H, 64]. Writes [H, N_pad, 64] BF16.
+int ec_ops_dino_qkv_rope_bf16(
+    const float *q_in, const float *k_in, const float *v_in, int interleaved,
+    uint16_t *Q, uint16_t *K, uint16_t *V,
+    int N, int N_pad, int H, int n_prefix, int grid_hw, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif
