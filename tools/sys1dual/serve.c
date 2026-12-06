@@ -125,6 +125,8 @@ static const char *host = "127.0.0.1", *alias, *api_key, *cors = NULL;
 static int port = 8080, chat_default_n = 256, drain_s = 120, keepalive_s = 30, keepalive_max = 1000;
 static int structured_on, engine_grammar_req, think_default = 1, metrics_base, parent_fd = -1;
 static int qwen4_mode; // auto-detected from GGUF general.architecture == "qwen4exp" or --qwen4
+static int inkling_mode; // auto-detected from .strata magic/extension, GGUF inkling arch, --inkling, or --template inkling
+static int dspark_mode = -1; // -1=auto (ON in fast, OFF in exact), 0=--no-dspark, 1=--dspark (Block-8), 2=--dspark-tree (Tree-16)
 static int decide_path = -1, prefill_fast, prefix_cache, exact_forced; // decide_path -1 = auto-fast when GGUF supports it
 static int n_slots = 1, n_banks = 1, native_batch, native_cont;
 static long affinity_min = 256;
@@ -181,6 +183,9 @@ static pthread_mutex_t tel_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct {
     double tok_per_sec, ttft_ms, prompt_tok_per_sec, spec_accept_rate, vision_last_ms, vis_last_t;
     int kv_used, kv_cap, vis_resident, last_exact, decide_ok, nohead_seen;
+    int dspark_enabled, dspark_tree;
+    double dspark_alpha;
+    long dspark_drafted, dspark_accepted;
     char kv_dtype[24];
     long pfx_hits, pfx_misses;
     double vram_mb, vram_t;
@@ -347,6 +352,14 @@ static void *engine_err(void *p) {
                 tel.kv_dtype[k] = 0;
             }
             pthread_mutex_unlock(&tel_lock);
+        } else if (strstr(line, "engine_gpu --inkling:") || strstr(line, "engine_vulkan --inkling:") || strstr(line, "engine_cpu --inkling:")) {
+            a.s->has_sigusr1 = 1; // unified Inkling runtime installs SIGUSR1 cancel handler
+            if (strstr(line, "dspark=1") || strstr(line, "dspark=on")) {
+                pthread_mutex_lock(&tel_lock);
+                tel.dspark_enabled = 1;
+                if (strstr(line, "tree=1") || strstr(line, "tree16")) tel.dspark_tree = 1;
+                pthread_mutex_unlock(&tel_lock);
+            }
         } else if (!strncmp(line, "spec_auto:", 10)) {
             const char *dr = strstr(line, "drafted="), *ac = strstr(line, "accepted=");
             if (dr && ac) {
@@ -355,6 +368,25 @@ static void *engine_err(void *p) {
                 tel.spec_accept_rate = d > 0 ? (double)acc / (double)d : 0.0;
                 pthread_mutex_unlock(&tel_lock);
             }
+        } else if (strstr(line, "dspark:") || strstr(line, "dspark_alpha=")) {
+            const char *dr = strstr(line, "drafted="), *ac = strstr(line, "accepted=");
+            const char *al = strstr(line, "dspark_alpha=");
+            if (!al) al = strstr(line, "alpha=");
+            pthread_mutex_lock(&tel_lock);
+            if (dr && ac) {
+                unsigned long long d = strtoull(dr + 8, NULL, 10), acc = strtoull(ac + 9, NULL, 10);
+                tel.dspark_drafted = (long)d;
+                tel.dspark_accepted = (long)acc;
+                if (d > 0) tel.spec_accept_rate = (double)acc / (double)d;
+            }
+            if (al) {
+                const char *v = strchr(al, '=');
+                if (v) {
+                    double av = strtod(v + 1, NULL);
+                    if (isfinite(av) && av >= 0.0) tel.dspark_alpha = av;
+                }
+            }
+            pthread_mutex_unlock(&tel_lock);
         } else if (strstr(line, "cowrie: loaded ")) {
             const char *sh = strstr(line, "HW-SHA256=");
             const char *sd = strstr(line, "state_dir=");
@@ -461,8 +493,58 @@ static int gg_is_qwen4exp(const char *path) {
     fclose(f);
     return hit;
 }
+static int path_ends_with_ci(const char *path, const char *suf) {
+    if (!path || !suf) return 0;
+    size_t pl = strlen(path), sl = strlen(suf);
+    return pl >= sl && !strcasecmp(path + pl - sl, suf);
+}
+static int gg_is_inkling(const char *path) {
+    if (!path || !*path) return 0;
+    if (path_ends_with_ci(path, ".strata")) return 1;
+    FILE *f = fopen(path, "rb");
+    if (!f) return 0;
+    char hdr8[8] = {0};
+    if (fread(hdr8, 1, 8, f) >= 6 && memcmp(hdr8, "STRATA", 6) == 0) {
+        fclose(f);
+        return 1; // Strata .strata v1.1 container
+    }
+    fseek(f, 0, SEEK_SET);
+    uint32_t magic = 0, ver = 0;
+    uint64_t nt = 0, nkv = 0, n = 0;
+    if (gg_rd(f, &magic, 4) || magic != 0x46554747u || gg_rd(f, &ver, 4) || gg_rd(f, &nt, 8) || gg_rd(f, &nkv, 8)) {
+        fclose(f);
+        return 0;
+    }
+    int hit = 0;
+    for (uint64_t i = 0; i < nkv && i < 128; i++) {
+        char k[64];
+        uint32_t t = 0;
+        if (gg_rd(f, &n, 8)) break;
+        if (n < sizeof k) {
+            if (gg_rd(f, k, n)) break;
+            k[n] = 0;
+        } else {
+            if (gg_skip(f, n)) break;
+            k[0] = 0;
+        }
+        if (gg_rd(f, &t, 4)) break;
+        if (!strcmp(k, "general.architecture") && t == 8) {
+            char v[32];
+            uint64_t vn = 0;
+            if (!gg_rd(f, &vn, 8) && vn < sizeof v && !gg_rd(f, v, vn)) {
+                v[vn] = 0;
+                hit = !strcmp(v, "inkling") || !strcmp(v, "inkling2") || !strcmp(v, "inkling2_loop");
+            }
+            break;
+        }
+        if (gg_skip_val(f, t)) break;
+    }
+    fclose(f);
+    return hit;
+}
 static int fast_unsupported(const char *path, char *why, size_t wn) {
     if (gg_is_qwen4exp(path)) return 0; // native Eureka qwen4exp CUDA runtime handles fast & exact natively
+    if (inkling_mode || gg_is_inkling(path)) return 0; // native Eureka Inkling 2 Mini (.strata/GGUF) handles fast & exact natively
     static const char *gemm[] = {"ffn_gate", "ffn_up", "ffn_down", "attn_qkv", "attn_gate", "ssm_alpha",
                                  "ssm_beta", "ssm_out", "attn_q", "attn_k", "attn_v", "attn_output"};
     FILE *f = path ? fopen(path, "rb") : NULL;
@@ -522,7 +604,7 @@ static void engine_start(Slot *s, char **argv) {
         close_extra_fds();
         setenv("LLB_SYS1", "1", 1);
         setenv("LLB_SYS1_STREAM", "1", 1);
-        setenv("LLB_GEN_EOG", "248046,248044", 0);
+        setenv("LLB_GEN_EOG", inkling_mode ? "200006,199999" : "248046,248044", 0);
         unsetenv("LLB_SPEC"), unsetenv("LLB_MTP"), unsetenv("LLB_DUMP_HIDDEN");
         if (decide_path > 0) {
             setenv("LLB_PREFILL", "fast", 1), setenv("LLB_PREFIX_CACHE", "1", 1);
@@ -549,6 +631,7 @@ static void engine_start(Slot *s, char **argv) {
     s->out = fdopen(out[0], "r");
     setvbuf(s->out, NULL, _IONBF, 0);
     ErrArg *a = malloc(sizeof *a);
+    if (!a) perror("malloc"), exit(1);
     *a = (ErrArg){s, fdopen(err[0], "r")};
     pthread_create(&s->err_thread, NULL, engine_err, a);
 }
@@ -701,9 +784,18 @@ static void *sidecar_err(void *p) {
 
 static void spawn_err_reader(int err_fd, const char *pfx, const char *needle, atomic_int *rdy, atomic_int *dead) {
     void **a = malloc(5 * sizeof *a);
-    a[0] = fdopen(err_fd, "r"), a[1] = (void *)pfx, a[2] = (void *)needle, a[3] = rdy, a[4] = dead;
+    if (!a) { close(err_fd); return; }
+    a[0] = fdopen(err_fd, "r");
+    a[1] = (void *)pfx;
+    a[2] = (void *)needle;
+    a[3] = rdy;
+    a[4] = dead;
     pthread_t t;
-    pthread_create(&t, NULL, sidecar_err, a);
+    if (pthread_create(&t, NULL, sidecar_err, a)) {
+        if (a[0]) fclose((FILE *)a[0]);
+        free(a);
+        return;
+    }
     pthread_detach(t);
 }
 
@@ -1073,14 +1165,23 @@ static void err_reply(Conn *c, int status, const char *type, const char *msg) { 
 
 static int req_is_fast(int exact_req) { return !exact_req && (decide_path > 0 || prefill_fast); }
 
+static const char *dspark_header_str(int exact_req) {
+    if (!inkling_mode) return "";
+    pthread_mutex_lock(&tel_lock);
+    int de = tel.dspark_enabled, dt = tel.dspark_tree;
+    pthread_mutex_unlock(&tel_lock);
+    if (exact_req || !de) return "X-LLB-DSpark: off\r\n";
+    return dt ? "X-LLB-DSpark: tree16\r\n" : "X-LLB-DSpark: block8\r\n";
+}
+
 static void sse_open(Conn *c, int exact_req, int has_gram) {
     char h[1024];
     const char *m = req_is_fast(exact_req) ? "fast" : "exact";
     snprintf(h, sizeof h,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n"
         "Connection: close\r\nX-Accel-Buffering: no\r\nX-LLB-Sampler: w1-sampler\r\nServer: llb-serve\r\n"
-        "X-LLB-Prefill: %s\r\nX-LLB-Mode: %s\r\n%s%s%s\r\n",
-        m, m, has_gram ? "X-LLB-Tool-Grammar: on\r\n" : "", c->xh, c->cors);
+        "X-LLB-Prefill: %s\r\nX-LLB-Mode: %s\r\n%s%s%s%s\r\n",
+        m, m, dspark_header_str(exact_req), has_gram ? "X-LLB-Tool-Grammar: on\r\n" : "", c->xh, c->cors);
     c->status = 200, c->close = 1;
     if (send_all(c->fd, h, strlen(h))) c->broken = 1;
     c->bytes += (long)strlen(h);
@@ -1142,6 +1243,49 @@ static const char *render_chat(const jv *body, sb *o, Req *rq) {
         if (!strcmp(r->str, "system") && i) return "System message must be at the beginning.";
     }
     if (last_user < 0) return "No user query found in messages.";
+    if (inkling_mode) {
+        // Official Inkling 2 Mini (.strata v1.1) chat template:
+        //   <|message_system|><|content_text|>...<|end_message|>
+        //   <|message_system|><|content_text|>Thinking effort level: {num}<|end_message|>
+        //   <|message_user|><|content_text|>...<|end_message|>
+        //   <|message_model|>[<|content_thinking|>...<|end_message|>]<|content_text|>...<|end_message|><|content_model_end_sampling|>
+        const char *ink_eff = thinking ? "0.9" : "0";
+        if (re && re->type == J_STR) {
+            if (!strcmp(re->str, "none") || !strcmp(re->str, "off")) ink_eff = "0";
+            else if (!strcmp(re->str, "minimal")) ink_eff = "0.1";
+            else if (!strcmp(re->str, "low")) ink_eff = "0.2";
+            else if (!strcmp(re->str, "medium")) ink_eff = "0.7";
+            else if (!strcmp(re->str, "high")) ink_eff = "0.9";
+            else if (!strcmp(re->str, "xhigh") || !strcmp(re->str, "max")) ink_eff = "0.99";
+        }
+        int effort_emitted = 0;
+        for (size_t i = 0; i < ms->n; i++) {
+            const char *role = json_get(ms->items[i], "role")->str;
+            if (!effort_emitted && strcmp(role, "system") != 0) {
+                sb_fmt(o, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>", ink_eff);
+                effort_emitted = 1;
+            }
+            sb tmp = {0};
+            if (mm_render_content(json_get(ms->items[i], "content"), (int)i, !strcmp(role, "system"), &mmc, &rq->media, &tmp, &rq->mme))
+                return free(tmp.p), rq->status = rq->mme.status, rq->mme.msg;
+            char *content = trim(tmp.p ? tmp.p : "");
+            if (!strcmp(role, "system")) {
+                sb_add(o, "<|message_system|><|content_text|>"), sb_add(o, content), sb_add(o, "<|end_message|>");
+            } else if (!strcmp(role, "user")) {
+                sb_add(o, "<|message_user|><|content_text|>"), sb_add(o, content), sb_add(o, "<|end_message|>");
+            } else {
+                const jv *rc = json_get(ms->items[i], "reasoning_content");
+                if (rc && rc->type == J_STR && *rc->str) {
+                    sb_add(o, "<|message_model|><|content_thinking|>"), sb_add(o, rc->str), sb_add(o, "<|end_message|>");
+                }
+                sb_add(o, "<|message_model|><|content_text|>"), sb_add(o, content), sb_add(o, "<|end_message|><|content_model_end_sampling|>");
+            }
+            free(content), free(tmp.p);
+        }
+        if (!effort_emitted)
+            sb_fmt(o, "<|message_system|><|content_text|>Thinking effort level: %s<|end_message|>", ink_eff);
+        return NULL;
+    }
     if (qwen4_mode) {
         // Official Qwen4 encoding_qwen4.py protocol: reasoning effort system turn + tight <think>...</think>
         sb_fmt(o, "<|im_start|>system\nReasoning effort is set to %s.<|im_end|>\n", q4_effort);
@@ -1396,14 +1540,30 @@ static void usage_timings(sb *o, int pn, int gn, double t0, double t1, double t2
     sb_fmt(o, "\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d},", pn, gn, pn + gn);
     sb_fmt(o,
         "\"timings\":{\"prompt_n\":%d,\"prompt_ms\":%.3f,\"prompt_per_token_ms\":%.3f,\"prompt_per_second\":%.3f,"
-        "\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_token_ms\":%.3f,\"predicted_per_second\":%.3f}",
+        "\"predicted_n\":%d,\"predicted_ms\":%.3f,\"predicted_per_token_ms\":%.3f,\"predicted_per_second\":%.3f",
         pn, pm, pn ? pm / pn : 0, pm > 0 ? pn * 1000 / pm : 0, gn, gm, gn > 1 ? gm / (gn - 1) : 0,
         gn > 1 && gm > 0 ? (gn - 1) * 1000 / gm : 0);
+    if (inkling_mode) {
+        pthread_mutex_lock(&tel_lock);
+        int de = tel.dspark_enabled, dt = tel.dspark_tree;
+        double da = tel.dspark_alpha, ar = tel.spec_accept_rate;
+        long dacc = tel.dspark_accepted, ddr = tel.dspark_drafted;
+        pthread_mutex_unlock(&tel_lock);
+        sb_fmt(o,
+            ",\"dspark_enabled\":%s,\"dspark_tree\":%s,\"dspark_alpha\":%.3f,"
+            "\"dspark_accept_rate\":%.4f,\"dspark_accepted\":%ld,\"dspark_drafted\":%ld",
+            de ? "true" : "false", dt ? "true" : "false", da, ar, dacc, ddr);
+    }
+    sb_addc(o, '}');
 }
 
 static void record_gen_telemetry(int pn, int gn, double t0, double t1, double t2, const jv *fin, int exact_req) {
     double pm = (t1 - t0) * 1000.0, gm = (t2 - t1) * 1000.0;
     const jv *ct = fin ? json_get(fin, "cached_tokens") : NULL;
+    const jv *da = fin ? json_get(fin, "dspark_alpha") : NULL;
+    const jv *dd = fin ? json_get(fin, "dspark_drafted") : NULL;
+    const jv *dac = fin ? json_get(fin, "dspark_accepted") : NULL;
+    const jv *sar = fin ? json_get(fin, "spec_accept_rate") : NULL;
     int cached = (ct && ct->type == J_NUM) ? (int)ct->num : 0;
     pthread_mutex_lock(&tel_lock);
     tel.ttft_ms = pm > 0 ? pm : 0.0;
@@ -1413,6 +1573,11 @@ static void record_gen_telemetry(int pn, int gn, double t0, double t1, double t2
     tel.kv_used = pn + gn;
     tel.last_exact = !req_is_fast(exact_req);
     if (cached > 0) tel.pfx_hits++; else tel.pfx_misses++;
+    if (da && da->type == J_NUM && isfinite(da->num) && da->num >= 0.0) tel.dspark_alpha = da->num;
+    if (dd && dd->type == J_NUM && isfinite(dd->num) && dd->num >= 0.0) tel.dspark_drafted = (long)dd->num;
+    if (dac && dac->type == J_NUM && isfinite(dac->num) && dac->num >= 0.0) tel.dspark_accepted = (long)dac->num;
+    if (sar && sar->type == J_NUM && isfinite(sar->num) && sar->num >= 0.0) tel.spec_accept_rate = sar->num;
+    else if (tel.dspark_drafted > 0) tel.spec_accept_rate = (double)tel.dspark_accepted / (double)tel.dspark_drafted;
     pthread_mutex_unlock(&tel_lock);
 }
 
@@ -1516,8 +1681,8 @@ static void flush_stops_hold(Gen *g) {
 
 static void gen_headers(const Req *r, char *hdr, size_t cap) {
     const char *m = req_is_fast(r->exact_req) ? "fast" : "exact";
-    snprintf(hdr, cap, "X-LLB-Sampler: w1-sampler\r\nX-LLB-Prefill: %s\r\nX-LLB-Mode: %s\r\n%s",
-             m, m, r->st.gbnf ? "X-LLB-Tool-Grammar: on\r\n" : "");
+    snprintf(hdr, cap, "X-LLB-Sampler: w1-sampler\r\nX-LLB-Prefill: %s\r\nX-LLB-Mode: %s\r\n%s%s",
+             m, m, dspark_header_str(r->exact_req), r->st.gbnf ? "X-LLB-Tool-Grammar: on\r\n" : "");
 }
 
 static void st_finish(Gen *g, const jv *fin, double t0, double t1, double t2) {
@@ -1538,9 +1703,11 @@ static void st_finish(Gen *g, const jv *fin, double t0, double t1, double t2) {
         usage_timings(&o, pn, gn, t0, t1, t2);
         sb_addc(&o, '}'), sse(c, o.p);
         if (r->usage_chunk) {
-            free(o.p), o = (sb){0}, chunk_head(g, &o);
-            sb_fmt(&o, "],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}", pn, gn, pn + gn);
-            sse(c, o.p);
+            sb u = {0};
+            chunk_head(g, &u);
+            sb_fmt(&u, "],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}", pn, gn, pn + gn);
+            sse(c, u.p);
+            free(u.p);
         }
         sse(c, "[DONE]");
     } else {
@@ -1615,7 +1782,8 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
                 int id = (int)tk->num;
                 const jv *tx = json_get(v, "text");
                 const char *piece = tx && tx->type == J_STR ? tx->str : "";
-                if (id == ST_EOG_A || id == ST_EOG_B) {
+                int is_eog = inkling_mode ? (id == 200006 || id == 199999) : (id == ST_EOG_A || id == ST_EOG_B);
+                if (is_eog) {
                     g.stopped = 1, g.t_eog = now(), g.n_eog = r->st.on ? c->gen_n : c->gen_n - 1;
 #if defined(__linux__)
                     if (s->has_sigusr1 && s->pid > 0 && !g.sig_sent) kill(s->pid, SIGUSR1), g.sig_sent = 1;
@@ -1679,9 +1847,11 @@ static void run_generate(Slot *s, int bank, Conn *c, const jv *body, const Req *
         usage_timings(&o, pn, gn, t0, t1, t2);
         sb_addc(&o, '}'), sse(c, o.p);
         if (r->usage_chunk) {
-            free(o.p), o = (sb){0}, chunk_head(&g, &o);
-            sb_fmt(&o, "],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}", pn, gn, pn + gn);
-            sse(c, o.p);
+            sb u = {0};
+            chunk_head(&g, &u);
+            sb_fmt(&u, "],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}", pn, gn, pn + gn);
+            sse(c, u.p);
+            free(u.p);
         }
         sse(c, "[DONE]");
     } else {
@@ -2074,6 +2244,7 @@ static int batch_run(Conn *c, Item *it, int n, int kind, int stream, long *pn) {
                     sb g = {0};
                     sb_add(&g, "{\"decide_batch\":[");
                     int k = 0, *gi = calloc(256, sizeof *gi);
+                    if (!gi) { free(g.p); s->dead = 1; break; }
                     for (grp_end = i; grp_end < n && k < (native_cont ? 256 : native_batch); grp_end++) {
                         if (it[grp_end].status) continue;
                         gi[k] = grp_end;
@@ -2465,9 +2636,14 @@ static void build_telemetry_json(sb *o, const char *status_str) {
            m, tel.tok_per_sec, tel.ttft_ms, tel.prompt_tok_per_sec, tel.kv_used, tel.kv_cap);
     json_quote(o, tel.kv_dtype);
     sb_fmt(o, ",\"prefix_cache_hits\":%ld,\"prefix_cache_misses\":%ld,\"spec_accept_rate\":%.4f,"
+              "\"dspark_enabled\":%s,\"dspark_tree\":%s,\"dspark_alpha\":%.3f,"
+              "\"dspark_accepted\":%ld,\"dspark_drafted\":%ld,"
               "\"decide\":%s,\"vision_resident\":%s,\"vision_last_ms\":%.2f,\"vram_used_mb\":%.1f,"
               "\"cowrie_enabled\":%s,\"cowrie_shani\":%s,\"cowrie_state_dir\":",
-           tel.pfx_hits, tel.pfx_misses, tel.spec_accept_rate, tel.decide_ok ? "true" : "false",
+           tel.pfx_hits, tel.pfx_misses, tel.spec_accept_rate,
+           tel.dspark_enabled ? "true" : "false", tel.dspark_tree ? "true" : "false", tel.dspark_alpha,
+           tel.dspark_accepted, tel.dspark_drafted,
+           tel.decide_ok ? "true" : "false",
            vres ? "true" : "false", tel.vision_last_ms, vram,
            tel.cowrie_enabled ? "true" : "false", tel.cowrie_shani ? "true" : "false");
     json_quote(o, tel.cowrie_state_dir);
@@ -2790,6 +2966,10 @@ static void *conn_main(void *arg) {
             goto done;
         }
         body = malloc((size_t)len + 1);
+        if (!body) {
+            err_reply(c, 503, "server_error", "out of memory reading request body");
+            goto done;
+        }
         memcpy(body, buf + hn, have);
         got -= hn + have;
         memmove(buf, buf + hn + have, got);
@@ -2869,6 +3049,7 @@ static void usage(const char *a0) {
     fprintf(stderr,
         "usage: %s [--decide-path | --exact | --canon] [--prefill exact|fast] [--prefix-cache] [--host H] [--port P] [--alias NAME]\n"
         "          [--api-key KEY | --api-key-env VAR] [--reasoning on|off] [--engine-grammar | --structured TOK.BIN]\n"
+        "          [--inkling] [--dspark | --no-dspark | --dspark-tree] [--qwen4] [--template NAME]\n"
         "          [--parent-fd FD] [--mmproj PATH | --vis-tower CUDAVIS_CLI --vis-mmproj PATH] [--vis-idle-seconds S]\n"
         "          [--parallel N] [--banks B] [--native-batch N [--native-cont]] [--head PATH] [--heads SPEC] [--discipline strict|normal]\n"
         "          [--tts DIR] [--ear DIR [--ear-llm-cpu]] [--whisper BIN --whisper-model PATH] --engine PATH [-- ENGINE ARGS...]\n", a0);
@@ -2892,6 +3073,10 @@ int main(int argc, char **argv) {
         if (!strcmp(a, "--ear-llm-cpu")) { ear_llm_cpu = 1; continue; }
         if (!strcmp(a, "--vis-preload")) { vis_preload = 1; continue; }
         if (!strcmp(a, "--qwen4")) { qwen4_mode = 1; continue; }
+        if (!strcmp(a, "--inkling")) { inkling_mode = 1; continue; }
+        if (!strcmp(a, "--dspark")) { dspark_mode = 1; continue; }
+        if (!strcmp(a, "--no-dspark")) { dspark_mode = 0; continue; }
+        if (!strcmp(a, "--dspark-tree")) { dspark_mode = 2; continue; }
 #ifdef LLB_HAS_SPEAK_ROUTE
         if (!strcmp(a, "--speak-gpu")) { speak_cpu = 0; continue; }
 #endif
@@ -2911,7 +3096,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(a, "--api-key-env")) api_key = getenv(argv[++i]);
         else if (!strcmp(a, "--parent-fd")) parent_fd = atoi(argv[++i]);
         else if (!strcmp(a, "--reasoning")) think_default = strcmp(argv[++i], "off") != 0;
-        else if (!strcmp(a, "--template")) { ++i; } // qwen3.5 / inkling template selector
+        else if (!strcmp(a, "--template")) {
+            const char *tv = argv[++i];
+            if (!strcmp(tv, "inkling")) inkling_mode = 1;
+        } // qwen3.5 / inkling template selector
         else if (!strcmp(a, "--chat-max-tokens")) chat_default_n = atoi(argv[++i]);
         else if (!strcmp(a, "--drain-seconds")) drain_s = atoi(argv[++i]);
         else if (!strcmp(a, "--parallel") || !strcmp(a, "-np")) n_slots = atoi(argv[++i]);
@@ -3005,8 +3193,50 @@ int main(int argc, char **argv) {
     if (native_cont) setenv("LLB_BATCH_OOO", "1", 1); else unsetenv("LLB_BATCH_OOO");
     if (native_batch > 1) { char nb[16]; snprintf(nb, sizeof nb, "%d", native_batch); setenv("LLB_BATCH", nb, 1); }
     else unsetenv("LLB_BATCH");
+    if (!getenv("LLB_GGUF")) {
+        for (int i = 0; i < ean; i++) {
+            if (!strcmp(eargs[i], "--inkling") && i + 1 < ean && eargs[i + 1][0] != '-') {
+                setenv("LLB_GGUF", eargs[i + 1], 1);
+                inkling_mode = 1;
+                break;
+            }
+            if (eargs[i][0] != '-' && path_ends_with_ci(eargs[i], ".strata")) {
+                setenv("LLB_GGUF", eargs[i], 1);
+                inkling_mode = 1;
+                break;
+            }
+        }
+    }
     if (!getenv("LLB_GGUF")) fprintf(stderr, "serve: LLB_GGUF is unset (the engine will refuse)\n"), exit(2);
-    if (!qwen4_mode && gg_is_qwen4exp(getenv("LLB_GGUF"))) qwen4_mode = 1;
+    for (int i = 0; i < ean; i++) {
+        if (!strcmp(eargs[i], "--inkling") || path_ends_with_ci(eargs[i], ".strata")) inkling_mode = 1;
+    }
+    if (!inkling_mode && gg_is_inkling(getenv("LLB_GGUF"))) inkling_mode = 1;
+    if (!qwen4_mode && !inkling_mode && gg_is_qwen4exp(getenv("LLB_GGUF"))) qwen4_mode = 1;
+    if (inkling_mode || dspark_mode >= 0) {
+        if (dspark_mode == 0) {
+            setenv("LLB_INKLING_DSPARK", "0", 1);
+            setenv("LLB_INKLING_DSPARK_TREE", "0", 1);
+        } else if (dspark_mode == 1) {
+            setenv("LLB_INKLING_DSPARK", "1", 1);
+            setenv("LLB_INKLING_DSPARK_TREE", "0", 1);
+        } else if (dspark_mode == 2) {
+            setenv("LLB_INKLING_DSPARK", "1", 1);
+            setenv("LLB_INKLING_DSPARK_TREE", "1", 1);
+        } else if (exact_forced) {
+            setenv("LLB_EXACT", "1", 1);
+            setenv("LLB_INKLING_DSPARK", "0", 0);
+            setenv("LLB_INKLING_DSPARK_TREE", "0", 0);
+        } else {
+            // Default lossless on-GPU DSpark ON in fast mode (overrideable via --no-dspark or LLB_INKLING_DSPARK=0).
+            setenv("LLB_INKLING_DSPARK", "1", 0);
+            setenv("LLB_INKLING_DSPARK_TREE", "0", 0);
+        }
+        const char *ds_env = getenv("LLB_INKLING_DSPARK");
+        const char *dt_env = getenv("LLB_INKLING_DSPARK_TREE");
+        tel.dspark_enabled = (ds_env && strcmp(ds_env, "0") != 0 && strcmp(ds_env, "off") != 0);
+        tel.dspark_tree = tel.dspark_enabled && (dt_env && strcmp(dt_env, "0") != 0 && strcmp(dt_env, "off") != 0);
+    }
     if (qwen4_mode) {
         if (exact_forced) {
             setenv("LLB_EXACT", "1", 1);
@@ -3040,6 +3270,7 @@ int main(int argc, char **argv) {
         alias = s ? s + 1 : g;
     }
     char *defargs[] = {"--threads", "16", "--", getenv("SYS1_SIDECAR"), "0", "--steps", "4096"};
+    char *inkargs[] = {"--inkling", (char *)getenv("LLB_GGUF"), "--ctx", "8192"};
 #ifdef __APPLE__
     char *q4args[]  = {"--serve", "--ctx", "8192"};
     char q4_metal_path[512];
@@ -3057,14 +3288,15 @@ int main(int argc, char **argv) {
     char *q4args[]  = {"--qwen4", "--ctx", "8192"};
 #endif
     if (!eargs) {
-        if (qwen4_mode) { eargs = q4args; ean = 3; }
+        if (inkling_mode) { eargs = inkargs; ean = 4; }
+        else if (qwen4_mode) { eargs = q4args; ean = 3; }
         else {
             if (!defargs[3]) fprintf(stderr, "serve: no engine args and SYS1_SIDECAR unset\n"), exit(2);
             eargs = defargs, ean = 7;
         }
     }
     for (int i = 0; i + 1 < ean; i++)
-        if (!strcmp(eargs[i], "--steps") && atoi(eargs[i + 1]) > 0) tel.kv_cap = atoi(eargs[i + 1]);
+        if ((!strcmp(eargs[i], "--steps") || !strcmp(eargs[i], "--ctx")) && atoi(eargs[i + 1]) > 0) tel.kv_cap = atoi(eargs[i + 1]);
     const char *kvt = getenv("LLB_KV_TYPE");
     if (kvt && *kvt) snprintf(tel.kv_dtype, sizeof tel.kv_dtype, "%s", kvt);
     else if (getenv("LLB_KV_Q8") && atoi(getenv("LLB_KV_Q8")) == 1) snprintf(tel.kv_dtype, sizeof tel.kv_dtype, "q8_0");
@@ -3127,9 +3359,10 @@ int main(int argc, char **argv) {
     if (vis_tower && vis_preload) { pthread_mutex_lock(&vis_lock); vis_daemon_start_locked(); pthread_mutex_unlock(&vis_lock); }
     whisper_start();
     see_cfg_init(), hear_cfg_init();
-    logf_("listening on http://%s:%d model=%s engine=%s slots=%d mode=%s%s",
+    logf_("listening on http://%s:%d model=%s engine=%s slots=%d mode=%s%s%s",
           host, port, alias, engine, n_slots, (decide_path > 0 || prefill_fast) ? "fast" : "exact",
-          structured_on ? " structured=on" : "");
+          structured_on ? " structured=on" : "",
+          inkling_mode ? (tel.dspark_enabled ? (tel.dspark_tree ? " dspark=tree16" : " dspark=block8") : " dspark=off") : "");
 
     while (!stopping) {
         struct pollfd pf[2] = {{.fd = ls, .events = POLLIN}, {.fd = wake[0], .events = POLLIN}};

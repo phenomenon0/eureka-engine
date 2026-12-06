@@ -17,6 +17,8 @@ pub struct EurekaConfig {
     pub kv_type: String,      // "f16" | "q8_0" | "f32"
     pub prefix_cache: bool,
     pub speculative: bool,
+    pub dspark: Option<bool>, // None = auto (ON in fast, OFF in exact)
+    pub dspark_tree: bool,
     pub vision_resident: bool,
     pub creative_enabled: bool,
     pub creative_evict_llm: bool,
@@ -47,6 +49,8 @@ impl Default for EurekaConfig {
             kv_type: "f16".to_string(),
             prefix_cache: true,
             speculative: true,
+            dspark: None,
+            dspark_tree: false,
             vision_resident: true,
             creative_enabled: true,
             creative_evict_llm: true,
@@ -203,6 +207,14 @@ impl EurekaConfig {
                 "engine.kv_type" | "kv_type" => cfg.kv_type = unquote(val),
                 "engine.prefix_cache" => cfg.prefix_cache = parse_bool(val),
                 "engine.speculative" => cfg.speculative = parse_bool(val),
+                "engine.dspark" => {
+                    let lv = unquote(val).to_ascii_lowercase();
+                    cfg.dspark = match lv.as_str() {
+                        "auto" | "" => None,
+                        _ => Some(parse_bool(&lv)),
+                    };
+                }
+                "engine.dspark_tree" => cfg.dspark_tree = parse_bool(val),
                 "engine.vision_resident" => cfg.vision_resident = parse_bool(val),
                 "engine.default_model" => cfg.default_model = unquote(val),
                 "creative.enabled" => cfg.creative_enabled = parse_bool(val),
@@ -237,6 +249,8 @@ default_ctx = {ctx}
 kv_type = "{kv}"
 prefix_cache = {prefix_cache}
 speculative = {spec}
+dspark = "{dspark}"
+dspark_tree = {dspark_tree}
 vision_resident = {vis}
 default_model = "{default_model}"
 
@@ -262,6 +276,12 @@ artifacts_dir = "{artifacts_dir}"
             kv = esc_toml(&self.kv_type),
             prefix_cache = self.prefix_cache,
             spec = self.speculative,
+            dspark = match self.dspark {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "auto",
+            },
+            dspark_tree = self.dspark_tree,
             vis = self.vision_resident,
             default_model = esc_toml(&self.default_model),
             creative_enabled = self.creative_enabled,
@@ -285,6 +305,14 @@ artifacts_dir = "{artifacts_dir}"
             ("kv_type", JsonValue::from(self.kv_type.as_str())),
             ("prefix_cache", JsonValue::from(self.prefix_cache)),
             ("speculative", JsonValue::from(self.speculative)),
+            (
+                "dspark",
+                match self.dspark {
+                    Some(b) => JsonValue::from(b),
+                    None => JsonValue::from("auto"),
+                },
+            ),
+            ("dspark_tree", JsonValue::from(self.dspark_tree)),
             ("vision_resident", JsonValue::from(self.vision_resident)),
             ("creative_enabled", JsonValue::from(self.creative_enabled)),
             ("creative_evict_llm", JsonValue::from(self.creative_evict_llm)),
@@ -311,6 +339,14 @@ artifacts_dir = "{artifacts_dir}"
         if let Some(s) = v.get_str("kv_type") { self.kv_type = s.to_string(); }
         if let Some(b) = v.get_bool("prefix_cache") { self.prefix_cache = b; }
         if let Some(b) = v.get_bool("speculative") { self.speculative = b; }
+        if let Some(b) = v.get_bool("dspark") {
+            self.dspark = Some(b);
+        } else if let Some(s) = v.get_str("dspark") {
+            if s.eq_ignore_ascii_case("auto") {
+                self.dspark = None;
+            }
+        }
+        if let Some(b) = v.get_bool("dspark_tree") { self.dspark_tree = b; }
         if let Some(b) = v.get_bool("vision_resident") { self.vision_resident = b; }
         if let Some(b) = v.get_bool("creative_enabled") { self.creative_enabled = b; }
         if let Some(b) = v.get_bool("creative_evict_llm") { self.creative_evict_llm = b; }

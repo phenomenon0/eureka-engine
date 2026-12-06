@@ -19,9 +19,11 @@ use crate::json::JsonValue;
 pub struct EngineBinaries {
     pub llb_serve: Option<PathBuf>,
     pub engine_gpu: Option<PathBuf>,
-    pub engine_inkling: Option<PathBuf>,
     pub engine_vulkan: Option<PathBuf>,
+    pub engine_cpu: Option<PathBuf>,
     pub engine_metal: Option<PathBuf>,
+    /// Legacy standalone binary retained ONLY as last-resort backwards-compat fallback when unified `engine_gpu` is absent.
+    pub engine_inkling: Option<PathBuf>,
     pub cudavis_cli: Option<PathBuf>,
     pub perception_cli: Option<PathBuf>,
     pub gguf2pack: Option<PathBuf>,
@@ -88,9 +90,10 @@ impl EngineBinaries {
         Self {
             llb_serve: find_bin(&["llb-serve", "llb-serve.exe"]),
             engine_gpu: find_bin(&["engine_gpu", "llb-engine", "engine_gpu.exe"]),
-            engine_inkling: find_bin(&["engine_inkling_gpu", "engine_inkling"]),
             engine_vulkan: find_bin(&["engine_vulkan", "engine_vulkan.exe"]),
+            engine_cpu: find_bin(&["engine_cpu", "engine_cpu.exe"]),
             engine_metal: find_bin(&["sys1mac", "engine_metal"]),
+            engine_inkling: find_bin(&["engine_inkling_gpu", "engine_inkling"]),
             cudavis_cli: find_bin(&["cudavis-cli", "cudavis-cli.exe"]),
             perception_cli: find_bin(&["ec-perception-cli", "ec-perception-cli.exe"]),
             gguf2pack: find_bin(&["gguf2pack", "gguf2pack.exe"]),
@@ -107,9 +110,10 @@ impl EngineBinaries {
         JsonValue::from_pairs([
             ("llb_serve", opt(&self.llb_serve)),
             ("engine_gpu", opt(&self.engine_gpu)),
-            ("engine_inkling", opt(&self.engine_inkling)),
             ("engine_vulkan", opt(&self.engine_vulkan)),
+            ("engine_cpu", opt(&self.engine_cpu)),
             ("engine_metal", opt(&self.engine_metal)),
+            ("engine_inkling_legacy", opt(&self.engine_inkling)),
             ("cudavis_cli", opt(&self.cudavis_cli)),
             ("perception_cli", opt(&self.perception_cli)),
             ("gguf2pack", opt(&self.gguf2pack)),
@@ -278,11 +282,17 @@ impl EngineSupervisor {
 
         if self.mock_mode {
             let id = model_req.unwrap_or_else(|| "qwen4-35b-a3b".to_string());
+            let is_ink = id.to_ascii_lowercase().contains("inkling")
+                || id.to_ascii_lowercase().ends_with(".strata");
             let ctx = ctx_override.unwrap_or(32768);
             self.llm = Some(ManagedLlm {
                 model_id: id.clone(),
-                model_path: PathBuf::from(format!("/mock/{id}.gguf")),
-                architecture: "qwen4exp".to_string(),
+                model_path: PathBuf::from(if is_ink {
+                    format!("/mock/{id}.strata")
+                } else {
+                    format!("/mock/{id}.gguf")
+                }),
+                architecture: if is_ink { "inkling" } else { "qwen4exp" }.to_string(),
                 port: 0,
                 ctx_size: ctx,
                 child: None,
@@ -293,11 +303,20 @@ impl EngineSupervisor {
             return Ok((0, id, true));
         }
 
-        // Resolve local GGUF file
+        // Resolve local GGUF or .strata file
         let locals = cache::scan_local_models(&self.cfg);
-        let (model_id, model_path) = resolve_gguf_target(model_req.as_deref(), &locals, &self.cfg)?;
+        let (model_id, model_path) =
+            resolve_gguf_target(model_req.as_deref(), &locals, &self.cfg, &self.hw)?;
         let info = gguf::inspect_gguf(&model_path).ok();
-        let arch = info.as_ref().map(|i| i.architecture.clone()).unwrap_or_else(|| "qwen35".into());
+        let is_strata_ext = model_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.eq_ignore_ascii_case("strata"))
+            .unwrap_or(false);
+        let arch = info
+            .as_ref()
+            .map(|i| i.architecture.clone())
+            .unwrap_or_else(|| if is_strata_ext { "inkling" } else { "qwen35" }.into());
         let file_gb = info
             .as_ref()
             .map(|i| (i.file_bytes as f64) / 1_073_741_824.0)
@@ -376,12 +395,23 @@ impl EngineSupervisor {
                 .arg("--qwen4")
                 .arg("--ctx")
                 .arg(ctx.to_string());
-        } else if arch == "inkling" {
-            cmd.arg("--template")
-                .arg("inkling")
-                .arg("--")
-                .arg("--ctx")
-                .arg(ctx.to_string());
+        } else if is_inkling_arch(&arch) || is_strata_ext {
+            let caller_ds = std::env::var("LLB_INKLING_DSPARK").ok();
+            let caller_dt = std::env::var("LLB_INKLING_DSPARK_TREE").ok();
+            let (ink_args, ink_envs) = build_inkling_launch(
+                &self.cfg,
+                &model_path,
+                ctx,
+                &engine_bin,
+                caller_ds.as_deref(),
+                caller_dt.as_deref(),
+            );
+            for (k, v) in ink_envs {
+                cmd.env(k, v);
+            }
+            for a in ink_args {
+                cmd.arg(a);
+            }
         } else {
             // Prepare tiny sidecar once in ~/.cache/eureka/sidecars/
             let sidecar = ensure_sidecar(&model_path, &self.bins)?;
@@ -507,6 +537,15 @@ impl EngineSupervisor {
             Some(l) => {
                 let idle_s = l.last_used.elapsed().as_secs();
                 let rem = idle_limit.saturating_sub(idle_s);
+                let is_ink = is_inkling_arch(&l.architecture);
+                let (dspark_on, dspark_tree) = if is_ink {
+                    let (_, envs) = inkling_dspark_env(&self.cfg, None, None);
+                    let ds = envs.iter().any(|(k, v)| *k == "LLB_INKLING_DSPARK" && v != "0");
+                    let dt = envs.iter().any(|(k, v)| *k == "LLB_INKLING_DSPARK_TREE" && v != "0");
+                    (ds, dt)
+                } else {
+                    (false, false)
+                };
                 JsonValue::from_pairs([
                     ("loaded", JsonValue::from(true)),
                     ("model_id", JsonValue::from(l.model_id.as_str())),
@@ -514,6 +553,8 @@ impl EngineSupervisor {
                     ("ctx_size", JsonValue::from(l.ctx_size)),
                     ("port", JsonValue::from(l.port as u64)),
                     ("mock", JsonValue::from(l.mock)),
+                    ("dspark_enabled", JsonValue::from(dspark_on)),
+                    ("dspark_tree", JsonValue::from(dspark_tree)),
                     ("uptime_seconds", JsonValue::from(l.loaded_at.elapsed().as_secs())),
                     ("idle_seconds", JsonValue::from(idle_s)),
                     ("unload_in_seconds", JsonValue::from(rem)),
@@ -566,16 +607,161 @@ impl Drop for EngineSupervisor {
     }
 }
 
-fn pick_engine_binary(bins: &EngineBinaries, hw: &HardwareProfile, arch: &str) -> Option<PathBuf> {
-    if arch == "inkling" {
-        if let Some(ref b) = bins.engine_inkling {
-            return Some(b.clone());
+pub fn is_inkling_arch(arch: &str) -> bool {
+    matches!(arch, "inkling" | "inkling2" | "inkling2_loop")
+}
+
+/// Computes `(llb_serve_flag, env_vars)` for Inkling 2 Mini's lossless on-GPU DSpark drafter.
+/// Fast tier defaults DSpark ON (`LLB_INKLING_DSPARK=1`), `--exact` forces OFF (`0`),
+/// `--dspark-tree` enables Tree-16 W=4 (`LLB_INKLING_DSPARK=1`, `LLB_INKLING_DSPARK_TREE=1`),
+/// and an explicit caller `LLB_INKLING_DSPARK` env var is preserved when no CLI override is set.
+pub fn inkling_dspark_env(
+    cfg: &EurekaConfig,
+    caller_dspark: Option<&str>,
+    caller_tree: Option<&str>,
+) -> (Option<&'static str>, Vec<(&'static str, String)>) {
+    if cfg.dspark == Some(false) {
+        return (
+            Some("--no-dspark"),
+            vec![
+                ("LLB_INKLING_DSPARK", "0".into()),
+                ("LLB_INKLING_DSPARK_TREE", "0".into()),
+            ],
+        );
+    }
+    if cfg.dspark_tree {
+        return (
+            Some("--dspark-tree"),
+            vec![
+                ("LLB_INKLING_DSPARK", "1".into()),
+                ("LLB_INKLING_DSPARK_TREE", "1".into()),
+            ],
+        );
+    }
+    if cfg.dspark == Some(true) {
+        return (
+            Some("--dspark"),
+            vec![
+                ("LLB_INKLING_DSPARK", "1".into()),
+                ("LLB_INKLING_DSPARK_TREE", "0".into()),
+            ],
+        );
+    }
+    // Auto mode: preserve explicit caller env if set
+    let caller_ds_set = caller_dspark.map(|s| !s.is_empty()).unwrap_or(false);
+    let caller_dt_set = caller_tree.map(|s| !s.is_empty()).unwrap_or(false);
+    if caller_ds_set {
+        let mut envs = Vec::new();
+        if !caller_dt_set {
+            envs.push(("LLB_INKLING_DSPARK_TREE", "0".into()));
         }
+        return (None, envs);
+    }
+    if cfg.default_tier == "exact" || !cfg.speculative {
+        (
+            Some("--no-dspark"),
+            vec![
+                ("LLB_INKLING_DSPARK", "0".into()),
+                ("LLB_INKLING_DSPARK_TREE", "0".into()),
+            ],
+        )
+    } else {
+        (
+            Some("--dspark"),
+            vec![
+                ("LLB_INKLING_DSPARK", "1".into()),
+                ("LLB_INKLING_DSPARK_TREE", "0".into()),
+            ],
+        )
+    }
+}
+
+/// Builds `llb-serve` arguments and env pairs for Inkling 2 Mini (.strata or GGUF),
+/// routing to unified `engine_gpu --inkling` / `engine_vulkan --inkling` / `engine_cpu --inkling`
+/// (while retaining compatibility with any legacy standalone `engine_inkling_gpu` binary).
+pub fn build_inkling_launch(
+    cfg: &EurekaConfig,
+    model_path: &Path,
+    ctx: u32,
+    engine_bin: &Path,
+    caller_dspark: Option<&str>,
+    caller_tree: Option<&str>,
+) -> (Vec<String>, Vec<(&'static str, String)>) {
+    let mut args = vec![
+        "--inkling".to_string(),
+        "--template".to_string(),
+        "inkling".to_string(),
+    ];
+    let (flag, envs) = inkling_dspark_env(cfg, caller_dspark, caller_tree);
+    if let Some(f) = flag {
+        args.push(f.to_string());
+    }
+    args.push("--".to_string());
+    let bin_name = engine_bin
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let is_legacy_inkling = bin_name.starts_with("engine_inkling");
+    if !is_legacy_inkling {
+        args.push("--inkling".to_string());
+        args.push(model_path.to_string_lossy().into_owned());
+    }
+    args.push("--ctx".to_string());
+    args.push(ctx.to_string());
+    (args, envs)
+}
+
+/// Unified single-engine binary picker: prefers unified `engine_gpu` (`--inkling`) over legacy
+/// `engine_inkling_gpu`, with clean fallback to `engine_vulkan` / `engine_cpu` / legacy.
+pub fn pick_engine_binary(bins: &EngineBinaries, hw: &HardwareProfile, arch: &str) -> Option<PathBuf> {
+    if is_inkling_arch(arch) {
+        let unified = match hw.backend.as_str() {
+            "metal" => bins
+                .engine_metal
+                .clone()
+                .or_else(|| bins.engine_gpu.clone())
+                .or_else(|| bins.engine_vulkan.clone())
+                .or_else(|| bins.engine_cpu.clone()),
+            "vulkan" => bins
+                .engine_vulkan
+                .clone()
+                .or_else(|| bins.engine_gpu.clone())
+                .or_else(|| bins.engine_cpu.clone()),
+            "cpu" => bins
+                .engine_cpu
+                .clone()
+                .or_else(|| bins.engine_gpu.clone())
+                .or_else(|| bins.engine_vulkan.clone()),
+            _ => bins
+                .engine_gpu
+                .clone()
+                .or_else(|| bins.engine_vulkan.clone())
+                .or_else(|| bins.engine_cpu.clone()),
+        };
+        return unified.or_else(|| bins.engine_inkling.clone());
     }
     match hw.backend.as_str() {
-        "metal" => bins.engine_metal.clone().or_else(|| bins.engine_gpu.clone()),
-        "vulkan" => bins.engine_vulkan.clone().or_else(|| bins.engine_gpu.clone()),
-        _ => bins.engine_gpu.clone().or_else(|| bins.engine_vulkan.clone()),
+        "metal" => bins
+            .engine_metal
+            .clone()
+            .or_else(|| bins.engine_gpu.clone())
+            .or_else(|| bins.engine_cpu.clone()),
+        "vulkan" => bins
+            .engine_vulkan
+            .clone()
+            .or_else(|| bins.engine_gpu.clone())
+            .or_else(|| bins.engine_cpu.clone()),
+        "cpu" => bins
+            .engine_cpu
+            .clone()
+            .or_else(|| bins.engine_gpu.clone())
+            .or_else(|| bins.engine_vulkan.clone()),
+        _ => bins
+            .engine_gpu
+            .clone()
+            .or_else(|| bins.engine_vulkan.clone())
+            .or_else(|| bins.engine_cpu.clone()),
     }
 }
 
@@ -583,19 +769,33 @@ fn resolve_gguf_target(
     requested: Option<&str>,
     locals: &[cache::LocalModel],
     cfg: &EurekaConfig,
+    hw: &HardwareProfile,
 ) -> Result<(String, PathBuf), String> {
     if let Some(req) = requested {
         let p = Path::new(req);
         if p.is_file() {
-            let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("local-gguf").to_string();
+            let id = p.file_stem().and_then(|s| s.to_str()).unwrap_or("local-model").to_string();
             return Ok((id, p.to_path_buf()));
         }
-        // Check catalog alias/id
-        if let Some(cat) = catalog::find_by_query(req) {
+        // Check VRAM-aware catalog alias/id (e.g. `inkling` -> SQ-20 on 24 GB / SQ-15 on 16 GB / SQ-10 on 12 GB)
+        if let Some(cat) = catalog::find_by_query_for_hw(req, hw) {
             if let Some(hit) = cache::match_catalog_installed(&cat, locals, cfg) {
                 let hp = PathBuf::from(&hit);
                 if hp.is_file() {
                     return Ok((cat.id.to_string(), hp));
+                }
+            }
+            // If user asked for generic `inkling`, fall back to any installed Inkling .strata / GGUF tier
+            if req.trim().eq_ignore_ascii_case("inkling") {
+                for fallback_alias in ["inkling-sq20", "inkling-sq15", "inkling-sq10", "inkling-gguf"] {
+                    if let Some(alt) = catalog::find_by_query(fallback_alias) {
+                        if let Some(hit) = cache::match_catalog_installed(&alt, locals, cfg) {
+                            let hp = PathBuf::from(&hit);
+                            if hp.is_file() {
+                                return Ok((alt.id.to_string(), hp));
+                            }
+                        }
+                    }
                 }
             }
             return Err(format!(
@@ -603,7 +803,7 @@ fn resolve_gguf_target(
                 cat.id, cat.alias
             ));
         }
-        // Substring match against local scanned GGUFs
+        // Substring match against local scanned models (.gguf / .strata)
         let rl = req.to_ascii_lowercase();
         if let Some(l) = locals.iter().find(|m| m.id.to_ascii_lowercase().contains(&rl)) {
             return Ok((l.id.clone(), l.path.clone()));
@@ -614,7 +814,7 @@ fn resolve_gguf_target(
     if let Some(first) = locals.first() {
         Ok((first.id.clone(), first.path.clone()))
     } else {
-        Err("no local GGUF models installed yet. Run `eureka models pull 4b` or pass `--model <path>`.".into())
+        Err("no local models (.gguf/.strata) installed yet. Run `eureka models pull 4b` or pass `--model <path>`.".into())
     }
 }
 
@@ -647,4 +847,169 @@ fn pick_free_loopback_port() -> Result<u16, String> {
     let l = TcpListener::bind("127.0.0.1:0").map_err(|e| format!("bind ephemeral port: {e}"))?;
     let port = l.local_addr().map_err(|e| e.to_string())?.port();
     Ok(port)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fake_hw(backend: &str, vram_gb: f64) -> HardwareProfile {
+        HardwareProfile {
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            cpu_cores: 16,
+            ram_gb: 64.0,
+            gpu_name: "Test GPU".into(),
+            vram_gb,
+            unified_memory: false,
+            backend: backend.into(),
+            driver_version: "560".into(),
+            compute_cap: "8.6".into(),
+        }
+    }
+
+    fn empty_bins() -> EngineBinaries {
+        EngineBinaries {
+            llb_serve: None,
+            engine_gpu: None,
+            engine_vulkan: None,
+            engine_cpu: None,
+            engine_metal: None,
+            engine_inkling: None,
+            cudavis_cli: None,
+            perception_cli: None,
+            gguf2pack: None,
+            creative_serve: None,
+        }
+    }
+
+    #[test]
+    fn inkling_prefers_unified_engine_gpu_over_legacy_binary() {
+        let mut bins = empty_bins();
+        bins.engine_gpu = Some(PathBuf::from("/opt/eureka/cuda/engine_gpu"));
+        bins.engine_vulkan = Some(PathBuf::from("/opt/eureka/vulkan/engine_vulkan"));
+        bins.engine_cpu = Some(PathBuf::from("/opt/eureka/cpu/engine_cpu"));
+        bins.engine_inkling = Some(PathBuf::from("/opt/eureka/legacy/engine_inkling_gpu"));
+
+        let hw_cuda = fake_hw("cuda", 24.0);
+        assert_eq!(
+            pick_engine_binary(&bins, &hw_cuda, "inkling"),
+            Some(PathBuf::from("/opt/eureka/cuda/engine_gpu"))
+        );
+
+        let hw_vk = fake_hw("vulkan", 16.0);
+        assert_eq!(
+            pick_engine_binary(&bins, &hw_vk, "inkling"),
+            Some(PathBuf::from("/opt/eureka/vulkan/engine_vulkan"))
+        );
+
+        let hw_cpu = fake_hw("cpu", 0.0);
+        assert_eq!(
+            pick_engine_binary(&bins, &hw_cpu, "inkling"),
+            Some(PathBuf::from("/opt/eureka/cpu/engine_cpu"))
+        );
+
+        // Falls back to engine_vulkan then engine_cpu then legacy engine_inkling_gpu only when unified engines are absent
+        bins.engine_gpu = None;
+        assert_eq!(
+            pick_engine_binary(&bins, &hw_cuda, "inkling"),
+            Some(PathBuf::from("/opt/eureka/vulkan/engine_vulkan"))
+        );
+        bins.engine_vulkan = None;
+        assert_eq!(
+            pick_engine_binary(&bins, &hw_cuda, "inkling"),
+            Some(PathBuf::from("/opt/eureka/cpu/engine_cpu"))
+        );
+        bins.engine_cpu = None;
+        assert_eq!(
+            pick_engine_binary(&bins, &hw_cuda, "inkling"),
+            Some(PathBuf::from("/opt/eureka/legacy/engine_inkling_gpu"))
+        );
+    }
+
+    #[test]
+    fn inkling_dspark_flags_and_env_defaults() {
+        let mut cfg = EurekaConfig::default();
+        let model = Path::new("/models/Inkling-2-Mini-SQ-10.strata");
+        let unified = Path::new("/opt/eureka/cuda/engine_gpu");
+
+        // Fast mode default -> DSpark ON (Block-8) + unified `--inkling MODEL.strata`
+        let (args_fast, env_fast) = build_inkling_launch(&cfg, model, 16384, unified, None, None);
+        assert!(args_fast.contains(&"--dspark".to_string()));
+        assert!(args_fast.contains(&"--inkling".to_string()));
+        assert!(args_fast.ends_with(&[
+            "--".to_string(),
+            "--inkling".to_string(),
+            "/models/Inkling-2-Mini-SQ-10.strata".to_string(),
+            "--ctx".to_string(),
+            "16384".to_string(),
+        ]));
+        assert_eq!(
+            env_fast,
+            vec![
+                ("LLB_INKLING_DSPARK", "1".to_string()),
+                ("LLB_INKLING_DSPARK_TREE", "0".to_string()),
+            ]
+        );
+
+        // Exact tier -> DSpark OFF
+        cfg.default_tier = "exact".into();
+        let (args_exact, env_exact) = build_inkling_launch(&cfg, model, 8192, unified, None, None);
+        assert!(args_exact.contains(&"--no-dspark".to_string()));
+        assert_eq!(
+            env_exact,
+            vec![
+                ("LLB_INKLING_DSPARK", "0".to_string()),
+                ("LLB_INKLING_DSPARK_TREE", "0".to_string()),
+            ]
+        );
+
+        // Explicit --dspark-tree -> Tree-16 ON
+        cfg.default_tier = "fast".into();
+        cfg.dspark = Some(true);
+        cfg.dspark_tree = true;
+        let (args_tree, env_tree) = build_inkling_launch(&cfg, model, 8192, unified, None, None);
+        assert!(args_tree.contains(&"--dspark-tree".to_string()));
+        assert_eq!(
+            env_tree,
+            vec![
+                ("LLB_INKLING_DSPARK", "1".to_string()),
+                ("LLB_INKLING_DSPARK_TREE", "1".to_string()),
+            ]
+        );
+
+        // Explicit --no-dspark -> forced OFF even in fast mode
+        cfg.dspark = Some(false);
+        cfg.dspark_tree = false;
+        let (args_off, env_off) = build_inkling_launch(&cfg, model, 8192, unified, None, None);
+        assert!(args_off.contains(&"--no-dspark".to_string()));
+        assert_eq!(env_off[0], ("LLB_INKLING_DSPARK", "0".to_string()));
+
+        // Caller env override preserved when config is auto
+        cfg.dspark = None;
+        let (args_caller, env_caller) =
+            build_inkling_launch(&cfg, model, 8192, unified, Some("0"), None);
+        assert!(!args_caller.contains(&"--dspark".to_string()));
+        assert!(!args_caller.contains(&"--no-dspark".to_string()));
+        assert!(!env_caller.iter().any(|(k, _)| *k == "LLB_INKLING_DSPARK"));
+
+        // Legacy standalone engine_inkling_gpu omits redundant inner `--inkling MODEL`
+        let legacy = Path::new("/opt/eureka/legacy/engine_inkling_gpu");
+        let (args_leg, _) = build_inkling_launch(&cfg, model, 8192, legacy, None, None);
+        assert!(args_leg.ends_with(&["--".to_string(), "--ctx".to_string(), "8192".to_string()]));
+    }
+
+    #[test]
+    fn inkling_catalog_resolves_by_vram_tier() {
+        let hw12 = fake_hw("cuda", 12.0);
+        let hw16 = fake_hw("cuda", 16.0);
+        let hw24 = fake_hw("cuda", 24.0);
+        assert_eq!(catalog::find_by_query_for_hw("inkling", &hw12).unwrap().alias, "inkling-sq10");
+        assert_eq!(catalog::find_by_query_for_hw("inkling", &hw16).unwrap().alias, "inkling-sq15");
+        assert_eq!(catalog::find_by_query_for_hw("inkling", &hw24).unwrap().alias, "inkling-sq20");
+        assert_eq!(catalog::find_by_query("inkling-sq10").unwrap().filename, "Inkling-2-Mini-SQ-10.strata");
+        assert_eq!(catalog::find_by_query("inkling-sq15").unwrap().filename, "Inkling-2-Mini-SQ-15.strata");
+        assert_eq!(catalog::find_by_query("inkling-sq20").unwrap().filename, "Inkling-2-Mini-SQ-20.strata");
+        assert_eq!(catalog::find_by_query("inkling-gguf").unwrap().filename, "Inkling-2-Mini-Q4_K_M.gguf");
+    }
 }

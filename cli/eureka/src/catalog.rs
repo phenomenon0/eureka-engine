@@ -155,11 +155,77 @@ pub fn catalog() -> Vec<CatalogModel> {
             tagline: "Instant-start micro model and speculative draft engine — also runs zero-install in the browser.",
         },
         CatalogModel {
-            id: "inkling-2-mini",
-            alias: "inkling",
-            name: "Inkling 2 Mini",
+            id: "inkling-2-mini-sq10",
+            alias: "inkling-sq10",
+            name: "Inkling 2 Mini SQ-10",
             family: "Thinking Machines Lab",
-            params: "26B-A3B",
+            params: "30B-A3.8B",
+            quant: "SQ-10",
+            category: ModelCategory::Llm,
+            min_memory_gb: 12.0,
+            size_gb: 10.47,
+            native_ctx: 262144,
+            hf_repo: "strata-engine/Inkling-2-Mini-Strata",
+            filename: "Inkling-2-Mini-SQ-10.strata",
+            architecture: "inkling",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: true,
+            webgpu_ready: false,
+            certified_speed: "171+ tok/s plain B=1 · Built-in DSpark lossless speculative · Unified engine_gpu --inkling (12 GB GPU)",
+            tagline: "Fast 30B looped MoE (.strata v1.1) with built-in DSpark drafter, 256K context, and hybrid VRAM/RAM tiering.",
+        },
+        CatalogModel {
+            id: "inkling-2-mini-sq15",
+            alias: "inkling-sq15",
+            name: "Inkling 2 Mini SQ-15",
+            family: "Thinking Machines Lab",
+            params: "30B-A3.8B",
+            quant: "SQ-15",
+            category: ModelCategory::Llm,
+            min_memory_gb: 16.0,
+            size_gb: 14.35,
+            native_ctx: 262144,
+            hf_repo: "strata-engine/Inkling-2-Mini-Strata",
+            filename: "Inkling-2-Mini-SQ-15.strata",
+            architecture: "inkling",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: true,
+            webgpu_ready: false,
+            certified_speed: "129+ tok/s plain B=1 · Built-in DSpark lossless speculative · Unified engine_gpu --inkling (16 GB GPU)",
+            tagline: "High-precision 30B looped MoE (.strata v1.1, 96.7% top-1 parity) with built-in DSpark and 256K context.",
+        },
+        CatalogModel {
+            id: "inkling-2-mini-sq20",
+            alias: "inkling-sq20",
+            name: "Inkling 2 Mini SQ-20",
+            family: "Thinking Machines Lab",
+            params: "30B-A3.8B",
+            quant: "SQ-20",
+            category: ModelCategory::Llm,
+            min_memory_gb: 24.0,
+            size_gb: 19.35,
+            native_ctx: 262144,
+            hf_repo: "strata-engine/Inkling-2-Mini-Strata",
+            filename: "Inkling-2-Mini-SQ-20.strata",
+            architecture: "inkling",
+            supports_vision: true,
+            supports_tools: true,
+            supports_thinking: true,
+            supports_mtp: true,
+            webgpu_ready: false,
+            certified_speed: "105+ tok/s plain B=1 · 100.00% lossless + Built-in DSpark · Unified engine_gpu --inkling (24 GB GPU)",
+            tagline: "100.00% bit-exact lossless 30B looped MoE (.strata v1.1) with built-in DSpark speculative decoding for 24 GB+ GPUs.",
+        },
+        CatalogModel {
+            id: "inkling-2-mini",
+            alias: "inkling-gguf",
+            name: "Inkling 2 Mini (GGUF)",
+            family: "Thinking Machines Lab",
+            params: "30B-A3.8B",
             quant: "Q4_K_M",
             category: ModelCategory::Llm,
             min_memory_gb: 24.0,
@@ -173,8 +239,8 @@ pub fn catalog() -> Vec<CatalogModel> {
             supports_thinking: true,
             supports_mtp: false,
             webgpu_ready: false,
-            certified_speed: "Native CUDA & CPU kernels in Eureka Engine",
-            tagline: "Multimodal sparse agent model with vision, tool use, and adjustable reasoning effort.",
+            certified_speed: "Unified engine_gpu --inkling / engine_vulkan / engine_cpu",
+            tagline: "GGUF fallback build of Inkling 2 Mini alongside native .strata SQ-10 / SQ-15 / SQ-20 packs.",
         },
         CatalogModel {
             id: "qwen3.8-27b",
@@ -470,13 +536,45 @@ pub fn catalog() -> Vec<CatalogModel> {
 
 pub fn find_by_query(q: &str) -> Option<CatalogModel> {
     let ql = q.trim().to_ascii_lowercase();
-    catalog().into_iter().find(|m| {
-        m.id.eq_ignore_ascii_case(&ql)
-            || m.alias.eq_ignore_ascii_case(&ql)
-            || m.hf_repo.eq_ignore_ascii_case(&ql)
-            || m.filename.eq_ignore_ascii_case(&ql)
-            || ql.contains(&m.id.to_ascii_lowercase())
-    })
+    let canonical = match ql.as_str() {
+        "inkling" => "inkling-sq10",
+        "inkling10" | "sq10" | "sq-10" => "inkling-sq10",
+        "inkling15" | "sq15" | "sq-15" => "inkling-sq15",
+        "inkling20" | "sq20" | "sq-20" => "inkling-sq20",
+        other => other,
+    };
+    let all = catalog();
+    all.iter()
+        .find(|m| {
+            m.id.eq_ignore_ascii_case(canonical)
+                || m.alias.eq_ignore_ascii_case(canonical)
+                || m.filename.eq_ignore_ascii_case(canonical)
+        })
+        .or_else(|| {
+            all.iter().find(|m| {
+                m.hf_repo.eq_ignore_ascii_case(canonical)
+                    || canonical.contains(&m.id.to_ascii_lowercase())
+            })
+        })
+        .cloned()
+}
+
+/// VRAM-aware catalog resolver: maps `inkling` to `inkling-sq20` (>=22 GB), `inkling-sq15` (>=15.5 GB),
+/// or `inkling-sq10` (12 GB / hybrid), while delegating all explicit queries to `find_by_query`.
+pub fn find_by_query_for_hw(q: &str, hw: &HardwareProfile) -> Option<CatalogModel> {
+    let ql = q.trim().to_ascii_lowercase();
+    if ql == "inkling" {
+        let mem = hw.effective_ai_memory_gb();
+        let target = if mem >= 22.0 {
+            "inkling-sq20"
+        } else if mem >= 15.5 {
+            "inkling-sq15"
+        } else {
+            "inkling-sq10"
+        };
+        return find_by_query(target);
+    }
+    find_by_query(q)
 }
 
 pub fn auto_settings_json(m: &CatalogModel, hw: &HardwareProfile) -> JsonValue {

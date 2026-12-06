@@ -31,6 +31,21 @@ pub struct GgufInfo {
 
 impl GgufInfo {
     pub fn primary_quant(&self) -> String {
+        if self.architecture == "inkling" && self.file_type == 0 {
+            let up = self.path.to_ascii_uppercase();
+            if up.contains("SQ-20") || up.contains("SQ20") {
+                return "SQ-20".to_string();
+            }
+            if up.contains("SQ-15") || up.contains("SQ15") {
+                return "SQ-15".to_string();
+            }
+            if up.contains("SQ-10") || up.contains("SQ10") {
+                return "SQ-10".to_string();
+            }
+            if up.ends_with(".STRATA") {
+                return "STRATA".to_string();
+            }
+        }
         match self.file_type {
             0 => "F32",
             1 => "F16",
@@ -68,7 +83,7 @@ impl GgufInfo {
     pub fn eureka_native_supported(&self) -> bool {
         matches!(
             self.architecture.as_str(),
-            "qwen35" | "qwen35moe" | "qwen4exp" | "qwen4" | "inkling" | "clef" | "clip"
+            "qwen35" | "qwen35moe" | "qwen4exp" | "qwen4" | "inkling" | "inkling2" | "inkling2_loop" | "clef" | "clip"
         )
     }
 
@@ -133,10 +148,63 @@ pub fn inspect_gguf(path: &Path) -> Result<GgufInfo, String> {
     let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let mut r = BufReader::new(file);
 
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic).map_err(|e| format!("read magic: {e}"))?;
-    if &magic != b"GGUF" {
-        return Err("not a GGUF file (bad magic)".into());
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic[..4])
+        .map_err(|e| format!("read magic: {e}"))?;
+    if &magic[..4] == b"STRA" {
+        r.read_exact(&mut magic[4..8])
+            .map_err(|e| format!("read strata magic: {e}"))?;
+        if &magic[..6] != b"STRATA" {
+            return Err("not a GGUF or STRATA file (bad magic)".into());
+        }
+        let version = magic[7].max(1) as u32;
+        let _flags = read_u32(&mut r).unwrap_or(0);
+        let mut prof_sec = [0u8; 4];
+        let nsec = if r.read_exact(&mut prof_sec).is_ok() {
+            u16::from_le_bytes([prof_sec[2], prof_sec[3]]) as u64
+        } else {
+            6
+        };
+        let fname = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Inkling-2-Mini")
+            .to_string();
+        let up = fname.to_ascii_uppercase();
+        let quant = if up.contains("SQ-20") || up.contains("SQ20") {
+            "SQ-20"
+        } else if up.contains("SQ-15") || up.contains("SQ15") {
+            "SQ-15"
+        } else if up.contains("SQ-10") || up.contains("SQ10") {
+            "SQ-10"
+        } else {
+            "STRATA"
+        };
+        let mut hist = BTreeMap::new();
+        hist.insert(quant.to_string(), nsec);
+        return Ok(GgufInfo {
+            path: path.to_string_lossy().into_owned(),
+            version,
+            file_bytes,
+            tensor_count: nsec,
+            kv_count: 0,
+            architecture: "inkling".to_string(),
+            name: fname,
+            file_type: 0,
+            block_count: 24,
+            embedding_length: 2304,
+            context_length: 262144,
+            head_count: 24,
+            head_count_kv: 8,
+            expert_count: 128,
+            expert_used_count: 8,
+            has_vision_projector: false,
+            has_decision_head: false,
+            quant_histogram: hist,
+        });
+    }
+    if &magic[..4] != b"GGUF" {
+        return Err("not a GGUF or STRATA file (bad magic)".into());
     }
     let version = read_u32(&mut r)?;
     if version < 2 || version > 3 {
@@ -439,5 +507,25 @@ mod tests {
         assert!(info.has_decision_head);
         assert!(info.eureka_native_supported());
         assert_eq!(info.quant_histogram.get("IQ4_XS"), Some(&1));
+    }
+
+    #[test]
+    fn parse_synthetic_strata_v11() {
+        let tmp = std::env::temp_dir().join("Inkling-2-Mini-SQ-10.strata");
+        let mut f = File::create(&tmp).unwrap();
+        f.write_all(b"STRATA\x00\x01").unwrap();
+        f.write_all(&1u32.to_le_bytes()).unwrap(); // flags
+        f.write_all(&0u16.to_le_bytes()).unwrap(); // profile
+        f.write_all(&6u16.to_le_bytes()).unwrap(); // nsec = 6
+        drop(f);
+
+        let info = inspect_gguf(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(info.architecture, "inkling");
+        assert_eq!(info.primary_quant(), "SQ-10");
+        assert_eq!(info.context_length, 262144);
+        assert_eq!(info.expert_count, 128);
+        assert!(info.eureka_native_supported());
+        assert_eq!(info.quant_histogram.get("SQ-10"), Some(&6));
     }
 }

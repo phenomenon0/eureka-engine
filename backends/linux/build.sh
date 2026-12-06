@@ -145,9 +145,10 @@ if [ -f "$SRC/backends/vulkan/build.sh" ] && (pkg-config --exists vulkan 2>/dev/
   SRC="$SRC" OUT="$OUT/vulkan" CC="$CC" bash "$SRC/backends/vulkan/build.sh"
 fi
 
-step "6. stage $DEST/{cuda,vulkan,cpu} (no host-specific *.gpu blobs; portable NVRTC SONAME staging)"
+step "6. stage $DEST/{cuda,vulkan,cpu} (unified single-engine binaries: zero duplicate engine_inkling bloat; portable NVRTC SONAME staging)"
 rm -rf "$DEST"; mkdir -p "$DEST/cuda" "$DEST/cpu"
 cp "$s/llb-serve" "$OUT/gguf2pack" "$OUT/llb-tok" "$DEST/cuda/"
+# Unified engine_gpu natively serves Qwen3.5, Qwen4 (MTP+PLE), and Inkling 2 Mini (.strata + DSpark via --inkling).
 cp "$OUT/gpu/engine_gpu" "$DEST/cuda/engine_gpu"
 [ -x "$OUT/creative/eureka-creative-serve" ] && install -m 0755 "$OUT/creative/eureka-creative-serve" "$DEST/cuda/eureka-creative-serve"
 
@@ -240,4 +241,36 @@ if [ -n "$COWRIE_SO" ] && [ -f "$COWRIE_SO" ]; then
 else
   echo "warning: libcowrie_core.so not found (set COWRIE_LIB or COWRIE_DIR); StatePages will be disabled in bundle" >&2
 fi
+
+step "6c. verify unified single-engine staging (zero separate engine_inkling bloat)"
+for req_bin in \
+  "$DEST/cuda/engine_gpu" \
+  "$DEST/cuda/llb-serve" \
+  "$DEST/cuda/gguf2pack" \
+  "$DEST/cuda/llb-tok" \
+  "$DEST/cpu/engine_cpu" \
+  "$DEST/cpu/llb-serve"; do
+  [ -x "$req_bin" ] || { echo "error: missing required staged binary: $req_bin" >&2; exit 1; }
+done
+for opt_bin in \
+  "$DEST/cuda/eureka-creative-serve" \
+  "$DEST/cuda/ec-perception-cli" \
+  "$DEST/cpu/ec-perception-cli" \
+  "$DEST/vulkan/engine_vulkan" \
+  "$DEST/vulkan/llb-serve" \
+  "$DEST/vulkan/eureka-creative-serve" \
+  "$DEST/vulkan/ec-perception-cli"; do
+  if [ -x "$opt_bin" ]; then
+    echo "  [staged] $opt_bin"
+  fi
+done
+# Guard against legacy standalone Inkling binary bloat re-entering any staged backend dir
+for d in "$DEST/cuda" "$DEST/vulkan" "$DEST/cpu"; do
+  for legacy in engine_inkling_gpu engine_inkling; do
+    if [ -e "$d/$legacy" ]; then
+      echo "error: legacy duplicate binary $d/$legacy must not be staged (use unified engine_gpu/engine_vulkan/engine_cpu --inkling)" >&2
+      exit 1
+    fi
+  done
+done
 ls -la "$DEST"/*

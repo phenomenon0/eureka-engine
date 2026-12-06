@@ -71,9 +71,12 @@ fn walk_ggufs(dir: &Path, source: &str, depth: usize, out: &mut BTreeMap<PathBuf
         if fname == ".locks" || fname == "blobs" || fname.starts_with('.') {
             continue;
         }
+        let lower_name = fname.to_ascii_lowercase();
+        let is_gguf = lower_name.ends_with(".gguf");
+        let is_strata = lower_name.ends_with(".strata");
         if path.is_dir() {
             walk_ggufs(&path, source, depth + 1, out);
-        } else if fname.to_ascii_lowercase().ends_with(".gguf") {
+        } else if is_gguf || is_strata {
             let canon = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
             if out.contains_key(&canon) {
                 continue;
@@ -82,8 +85,8 @@ fn walk_ggufs(dir: &Path, source: &str, depth: usize, out: &mut BTreeMap<PathBuf
             if size_bytes < 1024 {
                 continue;
             }
-            // Skip tiny projector files from top-level chat list (tracked separately)
-            if fname.to_ascii_lowercase().starts_with("mmproj") {
+            // Skip vision projector / vision shard files from top-level chat list (tracked separately)
+            if lower_name.starts_with("mmproj") || lower_name.ends_with("-vision.strata") {
                 continue;
             }
             let (arch, quant, dec) = match gguf::inspect_gguf(&canon) {
@@ -91,9 +94,17 @@ fn walk_ggufs(dir: &Path, source: &str, depth: usize, out: &mut BTreeMap<PathBuf
                     let q = info.primary_quant();
                     (info.architecture, q, info.has_decision_head)
                 }
-                Err(_) => ("unknown".to_string(), "GGUF".to_string(), false),
+                Err(_) => (
+                    if is_strata { "inkling" } else { "unknown" }.to_string(),
+                    if is_strata { "STRATA" } else { "GGUF" }.to_string(),
+                    false,
+                ),
             };
-            let id = fname.trim_end_matches(".gguf").to_string();
+            let id = if is_strata {
+                fname.strip_suffix(".strata").or_else(|| fname.strip_suffix(".STRATA")).unwrap_or(&fname).to_string()
+            } else {
+                fname.strip_suffix(".gguf").or_else(|| fname.strip_suffix(".GGUF")).unwrap_or(&fname).to_string()
+            };
             out.insert(
                 canon,
                 LocalModel {
@@ -111,17 +122,32 @@ fn walk_ggufs(dir: &Path, source: &str, depth: usize, out: &mut BTreeMap<PathBuf
 }
 
 pub fn match_catalog_installed(model: &CatalogModel, locals: &[LocalModel], cfg: &EurekaConfig) -> Option<String> {
-    let target_fn = model.filename.to_ascii_lowercase();
+    let target_fn = Path::new(model.filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(model.filename)
+        .to_ascii_lowercase();
+    let is_single_file = target_fn.ends_with(".gguf") || target_fn.ends_with(".strata");
     for l in locals {
         let lf = l.path.file_name().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        if lf == target_fn || lf.contains(&model.id.to_ascii_lowercase()) {
+        if lf == target_fn || (!is_single_file && lf.contains(&model.id.to_ascii_lowercase())) {
             return Some(l.path.to_string_lossy().into_owned());
         }
     }
     // Check HF repo snapshot folder match
     let hf_dir = PathBuf::from(&cfg.hf_cache_dir)
         .join(format!("models--{}", model.hf_repo.replace('/', "--")));
-    if hf_dir.exists() {
+    if is_single_file {
+        let snap_root = hf_dir.join("snapshots");
+        if let Ok(rd) = fs::read_dir(&snap_root) {
+            for ent in rd.flatten() {
+                let cand = ent.path().join(model.filename);
+                if cand.is_file() {
+                    return Some(cand.to_string_lossy().into_owned());
+                }
+            }
+        }
+    } else if hf_dir.exists() {
         return Some(hf_dir.to_string_lossy().into_owned());
     }
     // Check creative model directory match
@@ -135,11 +161,19 @@ pub fn match_catalog_installed(model: &CatalogModel, locals: &[LocalModel], cfg:
 }
 
 pub fn find_mmproj_near(model_path: &Path, cfg: &EurekaConfig) -> Option<PathBuf> {
+    let is_strata = model_path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case("strata"))
+        .unwrap_or(false);
     if let Some(parent) = model_path.parent() {
         if let Ok(entries) = fs::read_dir(parent) {
             for e in entries.flatten() {
                 let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                if name.starts_with("mmproj") && name.ends_with(".gguf") {
+                if is_strata && name.ends_with("-vision.strata") {
+                    return Some(e.path());
+                }
+                if !is_strata && name.starts_with("mmproj") && name.ends_with(".gguf") {
                     return Some(e.path());
                 }
             }
@@ -149,7 +183,11 @@ pub fn find_mmproj_near(model_path: &Path, cfg: &EurekaConfig) -> Option<PathBuf
     let fallback = PathBuf::from(&cfg.models_dir).join("mmproj");
     if let Ok(entries) = fs::read_dir(&fallback) {
         for e in entries.flatten() {
-            if e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(".gguf") {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            if is_strata && name.ends_with("-vision.strata") {
+                return Some(e.path());
+            }
+            if !is_strata && name.ends_with(".gguf") {
                 return Some(e.path());
             }
         }
@@ -277,6 +315,13 @@ pub fn pull_catalog_model(cfg: &EurekaConfig, m: &CatalogModel) -> Result<PathBu
         if m.filename.ends_with("-00001-of-00002.gguf") {
             let shard2 = m.filename.replace("-00001-of-00002.gguf", "-00002-of-00002.gguf");
             let _ = pull_hf_file(cfg, m.hf_repo, &shard2)?;
+        }
+        // Auto-pull companion tokenizer/config for Inkling 2 Mini .strata packs
+        // (real .strata v1.1 omits tokenizer_json from Sec 0; runtime loads sibling tokenizer.json).
+        if m.architecture == "inkling" && lower.ends_with(".strata") {
+            for extra in ["tokenizer.json", "tokenizer_config.json", "config.json"] {
+                let _ = pull_hf_file(cfg, m.hf_repo, extra);
+            }
         }
         // Companion config/tokenizer/voice files for Kokoro & Phonon
         if m.alias == "phonon" {

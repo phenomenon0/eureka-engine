@@ -932,11 +932,11 @@ fn handle_model_pull(
         http::write_error(stream, 400, "missing 'model' or 'hf_repo'");
         return;
     }
-    let (cfg, is_mock) = {
+    let (cfg, hw, is_mock) = {
         let st = state.lock().unwrap();
-        (st.cfg.clone(), st.mock_mode)
+        (st.cfg.clone(), st.hw.clone(), st.mock_mode)
     };
-    let cat_match = catalog::find_by_query(query);
+    let cat_match = catalog::find_by_query_for_hw(query, &hw);
     let (repo, filename, label) = if let Some(ref cat) = cat_match {
         (cat.hf_repo.to_string(), cat.filename.to_string(), format!("{} ({})", cat.name, cat.alias))
     } else {
@@ -1027,10 +1027,19 @@ fn build_mock_chat_response(req: &JsonValue, model: &str) -> JsonValue {
         ),
         (
             "timings",
-            JsonValue::from_pairs([
-                ("prompt_ms", JsonValue::from(14.2)),
-                ("predicted_per_second", JsonValue::from(181.6)),
-            ]),
+            if model.to_ascii_lowercase().contains("inkling") {
+                JsonValue::from_pairs([
+                    ("prompt_ms", JsonValue::from(11.4)),
+                    ("predicted_per_second", JsonValue::from(248.5)),
+                    ("dspark_enabled", JsonValue::from(true)),
+                    ("dspark_alpha", JsonValue::from(3.2)),
+                ])
+            } else {
+                JsonValue::from_pairs([
+                    ("prompt_ms", JsonValue::from(14.2)),
+                    ("predicted_per_second", JsonValue::from(181.6)),
+                ])
+            },
         ),
     ])
 }
@@ -1387,5 +1396,20 @@ mod vision_route_tests {
         let (st_dp, j_dp) = call_mock("POST", "/v1/vision/depth", r#"{"model":"depthv3"}"#);
         assert_eq!(st_dp, 200);
         assert_eq!(j_dp.get_bool("has_confidence"), Some(true));
+    }
+
+    #[test]
+    fn mock_server_routes_inkling_strata_with_dspark_timings() {
+        let (st, j) = call_mock(
+            "POST",
+            "/v1/chat/completions",
+            r#"{"model":"inkling-2-mini-sq10","messages":[{"role":"user","content":"Hello Inkling"}]}"#,
+        );
+        assert_eq!(st, 200);
+        assert_eq!(j.get_str("model"), Some("inkling-2-mini-sq10"));
+        let timings = j.get("timings").unwrap();
+        assert_eq!(timings.get_bool("dspark_enabled"), Some(true));
+        assert!(timings.get("dspark_alpha").and_then(|v| v.as_f64()).unwrap_or(0.0) > 1.0);
+        assert!(timings.get("predicted_per_second").and_then(|v| v.as_f64()).unwrap_or(0.0) > 100.0);
     }
 }

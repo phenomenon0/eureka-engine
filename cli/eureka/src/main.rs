@@ -89,7 +89,10 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                        -c, --ctx-size <N>         Context tokens (0 = hardware auto-fit)\n\
                        --idle-timeout <SECS>      Unload idle models after N seconds (default: {idle})\n\
                        --api-key <KEY>            Require Bearer / x-api-key on /v1/*\n\
-                       --exact                    Use bit-exact oracle tier instead of Fast tier\n\
+                       --exact                    Use bit-exact oracle tier instead of Fast tier (disables DSpark/MTP)\n\
+                       --dspark                   Enable Inkling 2 Mini lossless on-GPU DSpark Block-8 drafter (default in fast mode)\n\
+                       --no-dspark                Disable Inkling 2 Mini DSpark speculative decoding\n\
+                       --dspark-tree              Enable Inkling 2 Mini DSpark Tree-16 (W=4) adaptive beam drafter\n\
                        --no-webui                 Disable built-in browser chat & Creative Studio UI\n\
                        --no-creative              Disable Creative Studio pipelines\n\
                        --config <PATH>            Load a custom config.toml\n\
@@ -142,6 +145,18 @@ fn cmd_serve(args: &[String]) -> Result<(), String> {
                 cfg.api_key = args.get(i).ok_or("--api-key requires a value")?.clone();
             }
             "--exact" => cfg.default_tier = "exact".into(),
+            "--dspark" => {
+                cfg.dspark = Some(true);
+                cfg.dspark_tree = false;
+            }
+            "--no-dspark" => {
+                cfg.dspark = Some(false);
+                cfg.dspark_tree = false;
+            }
+            "--dspark-tree" => {
+                cfg.dspark = Some(true);
+                cfg.dspark_tree = true;
+            }
             "--no-webui" => no_webui = true,
             "--no-creative" => cfg.creative_enabled = false,
             "--mock-engine" => mock_mode = true,
@@ -335,7 +350,7 @@ fn cmd_models(args: &[String]) -> Result<(), String> {
         }
         "pull" => cmd_pull(&args[1..]),
         "inspect" => {
-            let p = args.get(1).ok_or("usage: eureka models inspect <file.gguf>")?;
+            let p = args.get(1).ok_or("usage: eureka models inspect <file.gguf|file.strata>")?;
             let info = gguf::inspect_gguf(Path::new(p))?;
             println!("{}", info.to_json().to_json_pretty());
             Ok(())
@@ -351,7 +366,8 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
         .first()
         .ok_or("usage: eureka pull <alias|id|org/repo[:filename]>")?;
     let cfg = EurekaConfig::load();
-    let dest = if let Some(cat) = catalog::find_by_query(target) {
+    let hw = probe_hardware();
+    let dest = if let Some(cat) = catalog::find_by_query_for_hw(target, &hw) {
         println!(
             "Pulling {} ({}) from {} into shared Hugging Face cache ({})...",
             cat.name, cat.alias, cat.hf_repo, cfg.hf_cache_dir

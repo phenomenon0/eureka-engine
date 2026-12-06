@@ -62,9 +62,12 @@ pub fn run_doctor(cfg: &EurekaConfig, hw: &HardwareProfile, json_out: bool) {
     };
     show("llb-serve", &bins.llb_serve);
     show("engine_gpu", &bins.engine_gpu);
-    show("engine_inkling", &bins.engine_inkling);
     show("engine_vulkan", &bins.engine_vulkan);
+    show("engine_cpu", &bins.engine_cpu);
     show("engine_metal", &bins.engine_metal);
+    if bins.engine_inkling.is_some() {
+        show("engine_inkling (legacy)", &bins.engine_inkling);
+    }
     show("cudavis-cli", &bins.cudavis_cli);
     show("perception-cli", &bins.perception_cli);
     show("gguf2pack", &bins.gguf2pack);
@@ -74,7 +77,7 @@ pub fn run_doctor(cfg: &EurekaConfig, hw: &HardwareProfile, json_out: bool) {
     println!("Configuration & Shared Cache");
     println!("  Config file      : {}", config_file_path().display());
     println!("  Hugging Face hub : {}", cfg.hf_cache_dir);
-    println!("  Local models     : {} GGUF file(s) discovered across shared caches", locals.len());
+    println!("  Local models     : {} model file(s) (.gguf/.strata) discovered across shared caches", locals.len());
     println!("  Default endpoint : http://{}:{}/v1 (idle unload: {}s)", cfg.host, cfg.port, cfg.idle_unload_seconds);
     println!();
 
