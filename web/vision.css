@@ -222,6 +222,48 @@
   border-radius: var(--r, 2px);
 }
 
+.vw-bridge-ports {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.vw-port-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  font-size: 10.5px;
+  font-weight: 400;
+  color: var(--ink-muted, #555753);
+  background: var(--surface-2, #EEECE5);
+  border: 1px solid var(--rule, #D9D6CE);
+  border-radius: var(--r, 2px);
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.vw-port-chip:hover {
+  color: var(--ink, #121312);
+  border-color: var(--rule-strong, #BDB9AE);
+}
+
+.vw-stage-jump {
+  margin-left: auto;
+  color: var(--accent, #0B6654);
+  border-color: var(--accent, #0B6654);
+  background: var(--vw-ok-bg);
+  font-weight: 500;
+}
+
+.vw-stage-jump:hover {
+  color: var(--accent, #0B6654);
+  border-color: var(--accent, #0B6654);
+}
+
 /* Mode Tab Strip */
 .vw-modebar {
   background: var(--surface, #FFFFFF);
@@ -289,6 +331,19 @@
   gap: 6px;
   flex-shrink: 0;
   padding: 6px 0;
+  flex-wrap: wrap;
+}
+
+.vw-scene-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.vw-scene-btn.is-active {
+  background: var(--vw-ok-bg);
+  color: var(--ok, #0B6654);
+  border-color: var(--ok, #0B6654);
 }
 
 .vw-upload-btn {
@@ -584,7 +639,64 @@
   border-color: var(--danger, #A12622);
 }
 
-/* Aux 3: Detector Paradigm Readout */
+/* Aux 3: Detector Class Filter Chips & Paradigm Readout */
+.vw-class-bar-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  margin-bottom: 7px;
+}
+
+.vw-sub-note {
+  font-size: 11px;
+  color: var(--ink-muted, #555753);
+}
+
+.vw-class-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.vw-class-chip {
+  appearance: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 9px;
+  border: 1px solid var(--rule-strong, #BDB9AE);
+  border-radius: var(--r, 2px);
+  background: var(--surface, #FFFFFF);
+  color: var(--ink-muted, #555753);
+  font-family: var(--font-mono, monospace);
+  font-size: 11px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.vw-class-chip[aria-pressed="true"] {
+  background: var(--vw-ok-bg);
+  border-color: var(--ok, #0B6654);
+  color: var(--ok, #0B6654);
+  font-weight: 500;
+}
+
+.vw-class-chip[aria-pressed="false"] {
+  opacity: 0.56;
+  text-decoration: line-through;
+}
+
+.vw-class-chip-dot {
+  width: 6px;
+  height: 6px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
 .vw-detect-readout {
   font-size: 11.5px;
   line-height: 1.55;
@@ -592,6 +704,94 @@
   display: flex;
   flex-direction: column;
   gap: 6px;
+}
+
+/* Live Detection & Geometry Telemetry Table (Hover-Synced to Canvas) */
+.vw-det-table-panel {
+  background: var(--surface, #FFFFFF);
+  border: 1px solid var(--rule, #D9D6CE);
+  border-radius: var(--r, 2px);
+  overflow: hidden;
+}
+
+.vw-det-table-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 10px 14px;
+  background: var(--surface-2, #EEECE5);
+  border-bottom: 1px solid var(--rule, #D9D6CE);
+}
+
+.vw-det-table-head h2 {
+  margin: 0 0 2px;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: 0.06em;
+}
+
+.vw-det-table-wrap {
+  border: 0;
+  border-radius: 0;
+  max-height: 236px;
+  overflow: auto;
+}
+
+.vw-det-table {
+  margin: 0;
+  font-size: 12px;
+}
+
+.vw-det-table th {
+  font-size: 10.5px;
+  padding: 7px 11px;
+}
+
+.vw-det-table td {
+  padding: 7px 11px;
+  vertical-align: middle;
+}
+
+.vw-det-table tbody tr.is-highlighted td {
+  background: var(--vw-ok-bg);
+}
+
+.vw-det-row-btn {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ink, #121312);
+  cursor: pointer;
+  text-align: left;
+}
+
+.vw-det-row-btn:hover,
+.vw-det-table tbody tr.is-highlighted .vw-det-row-btn {
+  color: var(--accent, #0B6654);
+}
+
+.vw-det-swatch {
+  width: 7px;
+  height: 7px;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.vw-det-empty {
+  padding: 16px 14px;
+  font-family: var(--font-mono, monospace);
+  font-size: 11.5px;
+  color: var(--ink-muted, #555753);
 }
 
 .vw-detect-readout-row {
@@ -786,11 +986,63 @@
   gap: 5px;
 }
 
+.vw-paradigm-grid-3 {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.vw-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.vw-query-chip {
+  appearance: none;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--rule, #D9D6CE);
+  border-radius: var(--r, 2px);
+  background: var(--surface-2, #EEECE5);
+  color: var(--ink-muted, #555753);
+  font-size: 10.5px;
+  cursor: pointer;
+  max-width: 100%;
+}
+
+.vw-query-chip:hover {
+  color: var(--ink, #121312);
+  border-color: var(--rule-strong, #BDB9AE);
+}
+
+.vw-query-chip.is-active {
+  background: var(--vw-ok-bg);
+  color: var(--ok, #0B6654);
+  border-color: var(--ok, #0B6654);
+  font-weight: 500;
+}
+
+.vw-intrinsics-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  padding: 7px 10px;
+  background: var(--surface-2, #EEECE5);
+  border: 1px solid var(--rule, #D9D6CE);
+  border-radius: var(--r, 2px);
+  font-size: 11.5px;
+  color: var(--ink-muted, #555753);
+}
+
+.vw-intrinsics-strip strong {
+  color: var(--ink, #121312);
+}
+
 .vw-det-btn {
   width: 100%;
   justify-content: flex-start;
-  padding: 0 9px;
-  font-size: 12px;
+  padding: 0 8px;
+  font-size: 11.5px;
   font-family: var(--font-mono, monospace);
   min-width: 0;
 }
@@ -799,6 +1051,7 @@
 .vw-tool-btn,
 .vw-frame-btn,
 .vw-scenario-btn,
+.vw-track-engine-btn,
 .vw-det-btn,
 .vw-depth-btn,
 .vw-cmap-btn {
@@ -809,9 +1062,12 @@
 .vw-tool-btn.is-active,
 .vw-frame-btn.is-active,
 .vw-scenario-btn.is-active,
+.vw-track-engine-btn.is-active,
 .vw-det-btn.is-active,
 .vw-depth-btn.is-active,
-.vw-cmap-btn.is-active {
+.vw-cmap-btn.is-active,
+#sam3-contour-toggle.is-active,
+#track-vel-toggle.is-active {
   background: var(--vw-ok-bg);
   color: var(--ok, #0B6654);
   border-color: var(--ok, #0B6654);
@@ -1339,6 +1595,14 @@
 
   .vw-sliders-2 {
     grid-template-columns: 1fr;
+  }
+
+  .vw-paradigm-grid-3 {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .vw-stage-jump {
+    margin-left: 0;
   }
 
   .vw-insp-bar {

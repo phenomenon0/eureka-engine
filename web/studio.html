@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Studio — WebGPU Chat, GGUF Inspector &amp; Local Bridge — Eureka Engine v2</title>
-  <meta name="description" content="Run GGUF models directly in browser WebGPU, inspect GGUF headers and VRAM fit, bridge to local Eureka Engine v2 (LLM, 20 Creative architectures, 45 recipes, SAM 3 Vision), and review Phase A hardware proofs." />
+  <meta name="description" content="Run GGUF models directly in browser WebGPU, inspect GGUF headers and VRAM fit, bridge to local Eureka Engine v2 (LLM, 28 Creative architectures, 55 recipes, 17 Perception paradigms), and review Phase C/D hardware proofs." />
   <link rel="canonical" href="https://omenworks.dev/eureka-engine/studio.html" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -38,6 +38,7 @@
           <a href="./index.html" data-nav="home">Home</a>
           <a href="./models.html" data-nav="models">Models</a>
           <a href="./vision.html" data-nav="vision">Vision</a>
+          <a href="./stage.html" data-nav="stage">Dev Stage</a>
           <a href="./studio.html" data-nav="studio" class="active" aria-current="page">Studio</a>
           <a href="./docs.html" data-nav="docs">Docs</a>
           <a href="./app/" data-nav="app">WebGPU App</a>
@@ -52,6 +53,7 @@
       <a href="./index.html" data-nav="home">Home</a>
       <a href="./models.html" data-nav="models">Models</a>
       <a href="./vision.html" data-nav="vision">Vision</a>
+      <a href="./stage.html" data-nav="stage">Stage</a>
       <a href="./studio.html" data-nav="studio" class="active" aria-current="page">Studio</a>
       <a href="./docs.html" data-nav="docs">Docs</a>
       <a href="./app/" data-nav="app">App</a>
@@ -377,7 +379,7 @@
           <div class="rail-section">
             <h2 class="section-kicker"><span>01 · Endpoint</span><span>Explicit Probe</span></h2>
             <div class="field-label"><label for="bridge-url">Engine Base URL</label></div>
-            <input class="input mono-input" id="bridge-url" type="url" value="http://127.0.0.1:8080" />
+            <input class="input mono-input" id="bridge-url" type="url" value="http://127.0.0.1:8099" />
             <div class="field-label field-spacer"><label for="bridge-key">Bearer Key (Optional)</label></div>
             <input class="input mono-input" id="bridge-key" type="password" placeholder="Leave blank if unauthenticated" />
 
@@ -385,13 +387,13 @@
               <button class="btn-primary" id="bridge-connect-btn" type="button" style="flex: 1;">Probe &amp; Connect</button>
             </div>
             <div class="btn-row field-spacer-sm">
-              <button class="btn-secondary btn-sm" id="bridge-port-8080" type="button" style="flex: 1;">:8080 Creative+Vision</button>
-              <button class="btn-secondary btn-sm" id="bridge-port-9932" type="button" style="flex: 1;">:9932 Unified</button>
-              <button class="btn-secondary btn-sm" id="bridge-port-34279" type="button">:34279</button>
+              <button class="btn-secondary btn-sm" id="bridge-port-8080" type="button" style="flex: 1;">:8099 Creative</button>
+              <button class="btn-secondary btn-sm" id="bridge-port-9932" type="button" style="flex: 1;">:8080 LLM</button>
+              <button class="btn-secondary btn-sm" id="bridge-port-34279" type="button">:9932</button>
             </div>
 
             <div id="bridge-info" class="bridge-status-note">
-              Offline mode — zero unsolicited network calls on load. Start <code>eureka serve</code> or <code>eureka-creative-serve</code> and click Probe &amp; Connect (or pass <code>?endpoint=</code>).
+              Offline mode — zero unsolicited network calls on load. Start <code>llb-serve</code> (:8080) or <code>eureka-creative-serve</code> (:8099) and click Probe &amp; Connect (or open <a href="./stage.html" style="text-decoration:underline;color:var(--accent);">Dev Stage</a>).
             </div>
           </div>
 
@@ -416,17 +418,17 @@
               </div>
             </div>
             <div id="bridge-vision-summary" class="rail-note field-spacer-sm">
-              Connect to read live backend, 13 perception architectures, active SAM 3 sessions, and all 45 studio recipes.
+              Connect to read live backend, 17 perception paradigms, active ByteTrack+SAM 3 sessions, and all 55 studio recipes.
             </div>
           </div>
 
           <div class="rail-section panel-recess">
             <h2 class="section-kicker"><span>03 · Native Quickstart</span><span>Apache-2.0</span></h2>
-            <p class="rail-note">Start native Creative + SAM 3 Vision server (CUDA or Vulkan):</p>
+            <p class="rail-note">Start native Creative + 17-Paradigm Vision server (CUDA or Vulkan):</p>
             <pre class="code-block">EC_BACKEND=vulkan bash creative/build.sh /var/tmp/ec-vk
-/var/tmp/ec-vk/eureka-creative-serve --port 8080</pre>
+/var/tmp/ec-vk/eureka-creative-serve --port 8099</pre>
             <p class="rail-note field-spacer-sm">Or unified LLM + Creative + Vision daemon:</p>
-            <pre class="code-block">eureka serve --port 9932</pre>
+            <pre class="code-block">eureka serve --port 8080</pre>
           </div>
         </aside>
 
@@ -464,11 +466,11 @@
           <div id="bridge-image-panel" style="display: none;">
             <div class="field-label">
               <label for="bridge-recipe-select">Load Built-In Recipe (/v1/creative/recipes)</label>
-              <span id="bridge-recipe-count">Probe server to load 45 recipes</span>
+              <span id="bridge-recipe-count">Probe server to load 55 recipes</span>
             </div>
             <div class="btn-row field-spacer-sm">
               <select class="select mono-input" id="bridge-recipe-select" style="flex: 1;">
-                <option value="">Connect and probe to populate all 45 live recipes…</option>
+                <option value="">Connect and probe to populate all 55 live recipes…</option>
               </select>
               <button class="btn-secondary btn-sm" id="bridge-apply-recipe" type="button" disabled>Apply Recipe</button>
             </div>
@@ -530,44 +532,44 @@
     </section>
 
     <!-- ═══════════════════════════════════════════════════════════════════════
-         04 · PHASE A v2 HARDWARE PROOFS & ARCHITECTURE
+         04 · PHASE C/D v2 HARDWARE PROOFS & ARCHITECTURE
          ═══════════════════════════════════════════════════════════════════════ -->
     <section class="view" id="view-proofs" role="tabpanel" aria-labelledby="tab-btn-proofs">
       <div class="page-head">
         <div>
-          <h1 class="page-title">Phase A v2 Hardware Proofs &amp; 5-Backend Architecture</h1>
-          <p class="page-sub">Falsifiable RTX 3090, Vulkan 1.3 CoopMat/BDA, Metal 4, WebGPU, and CPU receipts anchored to integrated commit <code>a8aad55</code> / ledger <code>ddea0b7</code>.</p>
+          <h1 class="page-title">Verified Hardware Proofs &amp; 5-Backend Architecture</h1>
+          <p class="page-sub">Falsifiable RTX 3090, Vulkan 1.3 CoopMat/BDA, Metal 4, WebGPU, and CPU receipts anchored to <code>experimental @ 407ff53</code> (42 signed commits, 1,904/1,904 0-spill builds).</p>
         </div>
-        <a class="btn-primary" href="./models.html">Open Full Spec Matrix →</a>
+        <a class="btn-primary" href="./stage.html">Open Multimodal Dev Stage →</a>
       </div>
 
       <div class="proof-ledger-bar">
         <div class="kpi-plate">
           <div class="kpi-label">RTX 3090 · Qwen4-35B-A3B</div>
-          <div class="kpi-value">189.9 / 391.6</div>
-          <div class="kpi-note">Pure B=1 / lossless Top-8 MTP K=4 tok/s · 414.1 opt-in relaxed · 4,513 pp2048</div>
+          <div class="kpi-value">214.9 / 519.7</div>
+          <div class="kpi-note">B=1 / lossless Top-8 MTP K=6 tok/s · 5,512 pp2048 · 138.2 Vulkan 1.3</div>
         </div>
         <div class="kpi-plate">
           <div class="kpi-label">Inkling 2 Mini · CUDA / Vulkan</div>
-          <div class="kpi-value">171.3 / 80.8</div>
-          <div class="kpi-note">SQ-10 CUDA Graph (12.35x, 1,600.1 pp512) · Vulkan 1.3 VkGraph · 42/42 0 B spills</div>
+          <div class="kpi-value">240.8 / 156.5</div>
+          <div class="kpi-note">DSpark CUDA (148.5 plain) · Vulkan 1.3 CoopMat · 4,824 pp1024 · 832/832 exact</div>
         </div>
         <div class="kpi-plate">
-          <div class="kpi-label">SAM 3 &amp; 13-Arch Perception</div>
-          <div class="kpi-value">490.2 / 365.9</div>
-          <div class="kpi-note">ViT-B INT8 FPS CUDA / Vulkan CoopMat · 1,212 FPS SAM 3 E2E · Presence 0.9965/0.0060</div>
+          <div class="kpi-label">17-Paradigm Detection &amp; SAM 3</div>
+          <div class="kpi-value">1,058 / 671</div>
+          <div class="kpi-note">FPS ViT-B W4A8 / 640px YOLO (7.91×) · 1.30 ms 1024px SAM 3 (25.3×/34.9×)</div>
         </div>
         <div class="kpi-plate">
-          <div class="kpi-label">Binary Diet (3 Prune Passes)</div>
-          <div class="kpi-value">-1.75 / -2.29</div>
-          <div class="kpi-note">MiB ELF / .nv_fatbin shrink after +20 Creative &amp; +13 Vision archs · 0 sanitizer errors</div>
+          <div class="kpi-label">Creative W5 &amp; .eukc v1 Quant</div>
+          <div class="kpi-value">7.27× / 345 T</div>
+          <div class="kpi-note">HD Image 10.28 ms · CausVid 1,317 FPS (6.16×) · EUQ-SVD4 345 TOPS · 1,904 0-spill</div>
         </div>
       </div>
 
       <!-- Inline 1px Swiss 5-Backend x 4-Pillar Architecture Schematic -->
       <div class="panel schematic-box fiducials">
         <div class="section-kicker">
-          <span>Unified 4-Pillar · 5-Backend Native Architecture (Phase A v2)</span>
+          <span>Unified 4-Pillar · 5-Backend Native Architecture (Phase C/D v2)</span>
           <span>C11 + PTX + SPIR-V 1.3 + MSL + WGSL · Apache-2.0</span>
         </div>
         <svg viewBox="0 0 1160 256" class="arch-svg" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Eureka Engine v2 4-pillar 5-backend unified architecture schematic">
@@ -579,8 +581,8 @@
           <text x="22" y="90" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11">/v1/systemone · /v1/decide</text>
           <text x="22" y="114" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11">/v1/creative/{archs,recipes}</text>
           <text x="22" y="138" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11">/v1/{images,videos,3d,audio}</text>
-          <text x="22" y="162" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11">/v1/vision/{segment,track,detect}</text>
-          <text x="22" y="196" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Sans, sans-serif" font-size="11.5">eureka CLI · realpath() + const-time auth</text>
+          <text x="22" y="162" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11">/v1/vision/{detect,segment,track,depth}</text>
+          <text x="22" y="196" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Sans, sans-serif" font-size="11.5">eureka CLI + repack (.eukc) + Dev Stage</text>
           <text x="22" y="218" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Sans, sans-serif" font-size="11.5">Zero Python · Zero PyTorch · Zero ONNX</text>
 
           <!-- Connectors 1 -> 2 -->
@@ -593,19 +595,19 @@
 
           <!-- Column 2: 3 Native Runtime Pillars (+ WebGPU) -->
           <rect x="337" y="14" width="446" height="68" rx="2" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
-          <text x="351" y="35" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="0.06em">02A · LLMs &amp; REASONING (BEND + C11)</text>
-          <text x="351" y="54" fill="currentColor" font-family="IBM Plex Sans, sans-serif" font-size="12">Qwen4 (189.9 B=1 · 391.6 MTP) · Inkling 2 Mini (171.3 CUDA / 80.8 VK)</text>
-          <text x="351" y="71" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Mono, monospace" font-size="10">Qwen3.5/3.6/3.8 · .strata SQ-10/15/20 · 21 GGUF quants · Cowrie</text>
+          <text x="351" y="35" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="0.06em">02A · LLMs &amp; MOE (CUDA · VULKAN · .eukc)</text>
+          <text x="351" y="54" fill="currentColor" font-family="IBM Plex Sans, sans-serif" font-size="12">Qwen4 (505–520 MTP) · Inkling (240.8 DSpark / 156.5 Vk) · Gemma-4 (exp)</text>
+          <text x="351" y="71" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Mono, monospace" font-size="10">.strata · .eukc EUQ-H4/LoopMix/MM4 (3.73x) · 21 GGUF quants</text>
 
           <rect x="337" y="94" width="446" height="68" rx="2" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
-          <text x="351" y="115" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="0.06em">02B · CREATIVE STUDIO (20 HF ARCHS · 45 RECIPES)</text>
-          <text x="351" y="134" fill="currentColor" font-family="IBM Plex Sans, sans-serif" font-size="12">FLUX.1/2 · Z-Image · SD3.5 · Sana · Wan 2.2 · LTX-2.5 · ACE-Step</text>
-          <text x="351" y="151" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Mono, monospace" font-size="10">Snake 352x · iSTFT 1,929x · 3D VAE 429x · UniPC · W8A8 1.99x</text>
+          <text x="351" y="115" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="0.06em">02B · CREATIVE STUDIO (28 HF ARCHS · 55 RECIPES)</text>
+          <text x="351" y="134" fill="currentColor" font-family="IBM Plex Sans, sans-serif" font-size="12">Z-Image · FLUX-Kontext · CausVid · FramePack · LTX-2.3 · ACE-Step</text>
+          <text x="351" y="151" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Mono, monospace" font-size="10">7.27x Image · 6.16x CausVid 1,317 FPS · 5.15x Sparge · 345 TOPS SVD4</text>
 
           <rect x="337" y="174" width="446" height="68" rx="2" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
-          <text x="351" y="195" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="0.06em">02C · NATIVE PERCEPTION (SAM 3 + 12 MODELS)</text>
-          <text x="351" y="214" fill="currentColor" font-family="IBM Plex Sans, sans-serif" font-size="12">SAM 3 Presence + Tracker · RT/RF-DETR · D-FINE · YOLO11 Pose/OBB</text>
-          <text x="351" y="231" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Mono, monospace" font-size="10">Grounding-DINO · OWL-v2 · Depth V2/V3 · 490 CUDA / 366 VK FPS</text>
+          <text x="351" y="195" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="0.06em">02C · DETECTION &amp; SAM 3 (17 PARADIGMS)</text>
+          <text x="351" y="214" fill="currentColor" font-family="IBM Plex Sans, sans-serif" font-size="12">YOLO-World · DEIM · RT-DETR · Pose/OBB · SAM 3 · ByteTrack · Depth-Pro</text>
+          <text x="351" y="231" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Mono, monospace" font-size="10">671 FPS YOLO · 1,058 FPS ViT-B W4A8 · 1.30 ms SAM 3 FA2 (25x/35x)</text>
 
           <!-- Connectors 2 -> 3 -->
           <line x1="783" y1="50" x2="823" y2="50" stroke="currentColor" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3 3"/>
@@ -619,55 +621,55 @@
           <rect x="826" y="14" width="326" height="228" rx="2" stroke="currentColor" stroke-opacity="0.28" stroke-width="1"/>
           <rect x="1147" y="237" width="5" height="5" fill="var(--accent)"/>
           <text x="840" y="38" fill="var(--accent)" font-family="IBM Plex Mono, monospace" font-size="10.5" letter-spacing="0.06em">03 · 5-BACKEND HARDWARE HAL</text>
-          <text x="840" y="68" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11.5">CUDA PTX    · sm_75..120 (0 B spills)</text>
+          <text x="840" y="68" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11.5">CUDA PTX    · sm_75..120 (1,904 0-spill)</text>
           <text x="840" y="98" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11.5">Vulkan 1.3  · CoopMat / BDA / SPIR-V</text>
           <text x="840" y="128" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11.5">Metal 4 MSL · Apple Silicon SIMD</text>
           <text x="840" y="158" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11.5">WebGPU WGSL · Dawn/Tint Verified</text>
           <text x="840" y="188" fill="currentColor" font-family="IBM Plex Mono, monospace" font-size="11.5">CPU SIMD    · AVX2/FMA &amp; ARM64 NEON</text>
-          <text x="840" y="220" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Sans, sans-serif" font-size="11.5">0 memcheck · 0 ASan/UBSan · 0 leaks</text>
+          <text x="840" y="220" fill="currentColor" fill-opacity="0.72" font-family="IBM Plex Sans, sans-serif" font-size="11.5">0 memcheck · 0 ASan/UBSan · 6/6 QA closed</text>
         </svg>
       </div>
 
       <div class="two-col">
         <div class="panel panel-pad">
-          <div class="section-kicker"><span>LLM &amp; Perception Hardware Receipts</span><span>RTX 3090 / Cross-Platform</span></div>
+          <div class="section-kicker"><span>LLM &amp; 17-Paradigm Perception Receipts</span><span>RTX 3090 / Cross-Platform</span></div>
           <div class="table-scroll">
             <table class="kv-table">
               <thead>
                 <tr><th>Workload &amp; Scope</th><th>Backend</th><th class="num">Verified Receipt</th></tr>
               </thead>
               <tbody>
-                <tr><td><strong>Qwen4-35B-A3B (Pure B=1)</strong></td><td>CUDA UD-IQ4_XS</td><td class="num">189.9 tok/s (1.62x llama.cpp)</td></tr>
-                <tr><td><strong>Qwen4-35B-A3B (Lossless MTP K=4)</strong></td><td>CUDA Top-8 MTP</td><td class="num">391.6 tok/s (414.1 opt-in)</td></tr>
-                <tr><td><strong>Qwen4-35B-A3B (Prefill pp2048)</strong></td><td>CUDA / Metal 4</td><td class="num">4,513 / 3,667 tok/s</td></tr>
-                <tr><td><strong>Inkling 2 Mini SQ-10 (48-visit)</strong></td><td>CUDA / Vulkan Graph</td><td class="num">171.3 / 80.8 tok/s (12.35x)</td></tr>
-                <tr><td><strong>Inkling 2 Mini SQ-15 / SQ-20</strong></td><td>CUDA Graph</td><td class="num">128.7 / 104.95 tok/s</td></tr>
-                <tr><td><strong>SAM 3 Image / Video Step E2E</strong></td><td>CUDA Graph</td><td class="num">1,212 / 802 FPS (0.825 / 1.247 ms)</td></tr>
-                <tr><td><strong>ViT-Base INT8 (12 blk, bit-exact)</strong></td><td>CUDA / Vulkan CoopMat</td><td class="num">490.2 / 365.9 FPS</td></tr>
-                <tr><td><strong>ViT-Large INT8 (24 blk, bit-exact)</strong></td><td>CUDA / Vulkan CoopMat</td><td class="num">190.9 / 146.4 FPS</td></tr>
-                <tr><td><strong>RT-DETR / Depth-V3 / YOLOv11</strong></td><td>CUDA E2E</td><td class="num">1,687 / 1,241 / 691 FPS</td></tr>
+                <tr><td><strong>Qwen4-35B-A3B (B=1 / Lossless MTP)</strong></td><td>CUDA UD-IQ4_XS</td><td class="num">214.9 / 505–520 tok/s</td></tr>
+                <tr><td><strong>Qwen4-35B-A3B (pp2048 / Vulkan)</strong></td><td>CUDA / Vulkan 1.3</td><td class="num">5,512 / 138.2 tok/s</td></tr>
+                <tr><td><strong>Inkling 2 Mini (Plain / DSpark)</strong></td><td>CUDA SQ-10/20</td><td class="num">148.5 / 240.8 tok/s</td></tr>
+                <tr><td><strong>Inkling 2 Mini (Vulkan / pp1024)</strong></td><td>Vulkan / CUDA TC</td><td class="num">156.5 / 4,824 tok/s</td></tr>
+                <tr><td><strong>Gemma-4-26B-A4B (experimental)</strong></td><td>CUDA + EUQ-MM4</td><td class="num">3.73x mmproj (305 MiB)</td></tr>
+                <tr><td><strong>640px YOLO Spine (Implicit-GEMM)</strong></td><td>CUDA / Vulkan</td><td class="num">671.4 (7.91x) / 400.8 FPS</td></tr>
+                <tr><td><strong>ViT-B / ViT-L W4A8 (cp.async)</strong></td><td>CUDA / Vulkan</td><td class="num">1,058.4 / 388.3 FPS</td></tr>
+                <tr><td><strong>1024px SAM 3 FA2 (HMMA/CoopMat)</strong></td><td>CUDA / Vulkan</td><td class="num">1.30 ms (25.3x) / 2.72 ms (34.9x)</td></tr>
+                <tr><td><strong>DEIM / ByteTrack+SAM3 / Depth-Pro</strong></td><td>171/171 PASS</td><td class="num">1,541 / 802 FPS · Metric FOV</td></tr>
               </tbody>
             </table>
           </div>
         </div>
 
         <div class="panel panel-pad">
-          <div class="section-kicker"><span>Creative Studio v2 Kernel Receipts</span><span>20 HF Archs · 45 Recipes</span></div>
+          <div class="section-kicker"><span>Creative Wave 5 &amp; .eukc v1 Receipts</span><span>28 HF Archs · 55 Recipes</span></div>
           <div class="table-scroll">
             <table class="kv-table">
               <thead>
                 <tr><th>Kernel / Pipeline</th><th>Precision / Parity</th><th class="num">CUDA / Vulkan Gain</th></tr>
               </thead>
               <tbody>
-                <tr><td><strong>Fused Conv1D + Snake Vocoder</strong></td><td>cos=1.000000</td><td class="num">352x / 280x (17.9→0.05 ms)</td></tr>
-                <tr><td><strong>Zero-Atomic iSTFT OLA</strong></td><td>cos=1.000000</td><td class="num">1,929x / 1,627x (41.3→0.02 ms)</td></tr>
-                <tr><td><strong>Tiled 3D Causal Video VAE</strong></td><td>cos=1.000000</td><td class="num">429x / 322x (27.0→0.06 ms)</td></tr>
-                <tr><td><strong>ACE-Step 1D RoPE</strong></td><td>CUDA Graph</td><td class="num">22.9x (0.418→0.018 ms)</td></tr>
-                <tr><td><strong>Wan 2.2 3D RoPE + QK-Norm</strong></td><td>3D Video DiT</td><td class="num">15.1x CUDA</td></tr>
-                <tr><td><strong>Sana Linear Attn vs FA2</strong></td><td>O(N) Mix-FFN</td><td class="num">5.89x CUDA / 4.02x VK</td></tr>
-                <tr><td><strong>Bidir A/V Cross-Attn (V↔A)</strong></td><td>LTX-2.3/2.5</td><td class="num">0.02 ms CUDA / 0.19 ms VK</td></tr>
-                <tr><td><strong>W8A8 / FP8 DiT + TeaCache</strong></td><td>PSNR 63.2 dB</td><td class="num">1.99x W8A8 · 1.51x TeaCache</td></tr>
-                <tr><td><strong>DPM++ 2M &amp; UniPC RF Samplers</strong></td><td>&lt;= 1.8e-7 diff</td><td class="num">+1.9 to +14.1 dB (2x fewer steps)</td></tr>
+                <tr><td><strong>HD Image Gen (TaylorSeer-2)</strong></td><td>W4A8 · cos=1.000</td><td class="num">10.28 ms (7.27x / 5.78x Vk)</td></tr>
+                <tr><td><strong>CausVid 4-Step Streaming Video</strong></td><td>KV-Ring · 2.66ms 1st</td><td class="num">12.15 ms (6.16x · 1,317 FPS)</td></tr>
+                <tr><td><strong>SpargeAttn / SageAttn-2</strong></td><td>cos=0.99998</td><td class="num">5.15x CUDA / 2.70x Vk</td></tr>
+                <tr><td><strong>W4A8 DiT GEMM &amp; TAEF1 Preview</strong></td><td>3.56x VRAM · 0/255</td><td class="num">0.30 ms (2.02x) · 0.12 ms</td></tr>
+                <tr><td><strong>.eukc EUQ-SVD4 DiT Quant</strong></td><td>m16n8k64.s4</td><td class="num">344.7 TOPS core (5.96x)</td></tr>
+                <tr><td><strong>.eukc EUQ-H4 / LoopMix LLM</strong></td><td>98.2% BF16 roof</td><td class="num">835.5 GB/s · 9.93x less KL</td></tr>
+                <tr><td><strong>.eukc EUQ-MM4 Multimodal</strong></td><td>SAM 3 IoU 1.000</td><td class="num">3.50–3.73x mmproj (204 TOPS)</td></tr>
+                <tr><td><strong>GPU iSTFT OLA / Snake / 3D VAE</strong></td><td>cos=1.000000</td><td class="num">1,929x / 352x / 429x</td></tr>
+                <tr><td><strong>Phase C Zero-Spill &amp; QA Gates</strong></td><td>1,904/1,904 ptxas</td><td class="num">0 B spills · 0 sanitizer errs</td></tr>
               </tbody>
             </table>
           </div>
@@ -687,8 +689,10 @@
         <a href="./index.html">Home</a>
         <a href="./models.html">Models</a>
         <a href="./vision.html">Vision</a>
+        <a href="./stage.html">Dev Stage</a>
         <a href="./studio.html">Studio</a>
         <a href="./docs.html">Docs</a>
+        <a href="./docs.html#chronicle">Chronicle</a>
         <a href="./app/">WebGPU App</a>
         <a href="https://omenworks.dev/">OmenWorks</a>
         <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>

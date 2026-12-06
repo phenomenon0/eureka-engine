@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>SAM 3 &amp; Perception Workbench · Eureka Engine v2</title>
-  <meta name="description" content="Interactive native SAM 3 concept segmentation, multi-object video occlusion tracking, 10-paradigm unified object detection (Pose 17-kpt, OBB), and Depth Anything V2/V3 workbench over /v1/vision/*." />
+  <title>Detection, SAM 3 &amp; 17-Paradigm Perception Workbench · Eureka Engine v2</title>
+  <meta name="description" content="First-class native detection and SAM 3 perception workbench: 17 architectures (YOLO-World, GroundingDINO, DEIM, RT-DETR, YOLOv11/12/26, Pose, OBB, SAM 3, ByteTrack+SAM3, Depth-Pro, Depth-V3) over /v1/vision/*." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -38,6 +38,7 @@
           <a href="./index.html" data-nav="home">Home</a>
           <a href="./models.html" data-nav="models">Models</a>
           <a href="./vision.html" data-nav="vision" class="active" aria-current="page">Vision</a>
+          <a href="./stage.html" data-nav="stage">Dev Stage</a>
           <a href="./studio.html" data-nav="studio">Studio</a>
           <a href="./docs.html" data-nav="docs">Docs</a>
           <a href="./app/" data-nav="app">WebGPU App</a>
@@ -52,6 +53,7 @@
       <a href="./index.html" data-nav="home">Home</a>
       <a href="./models.html" data-nav="models">Models</a>
       <a href="./vision.html" data-nav="vision" class="active" aria-current="page">Vision</a>
+      <a href="./stage.html" data-nav="stage">Stage</a>
       <a href="./studio.html" data-nav="studio">Studio</a>
       <a href="./docs.html" data-nav="docs">Docs</a>
       <a href="./app/" data-nav="app">App</a>
@@ -63,52 +65,62 @@
     <section class="vw-header" aria-labelledby="vw-title">
       <div class="container-wide vw-header-grid">
         <div class="vw-title-block">
-          <div class="vw-eyebrow mono">03 · NATIVE PERCEPTION SUITE · ZERO PYTHON · 5 BACKENDS</div>
-          <h1 id="vw-title">SAM 3 &amp; 13-Architecture Workbench</h1>
-          <p class="vw-subtitle">Interactive C11, CUDA HMMA/IMMA, Vulkan CoopMat, Metal 4, and WebGPU WGSL inference over <code>/v1/vision/*</code>.</p>
+          <div class="vw-eyebrow mono">03 · NATIVE PERCEPTION STUDIO · 17 PARADIGMS · ZERO PYTHON · 5 BACKENDS</div>
+          <h1 id="vw-title">Detection, SAM 3 &amp; Perception Workbench</h1>
+          <p class="vw-subtitle">Open-vocab detection, real-time DETR/YOLO/Pose/OBB, SAM 3 Presence Gate, ByteTrack+SAM 3 tracking, and Depth-Pro metric FOV over <code>/v1/vision/*</code>.</p>
         </div>
 
         <details class="vw-bridge" id="vision-bridge-details" open>
           <summary class="vw-bridge-summary">
             <span id="vision-conn-badge" class="vw-status-badge is-offline" role="status" aria-live="polite">
               <span class="vw-sq" aria-hidden="true"></span>
-              <span id="vision-conn-text">OFFLINE RECEIPT MODE</span>
+              <span id="vision-conn-text">OFFLINE FIXTURE PREVIEW</span>
             </span>
-            <span id="vision-conn-detail" class="vw-conn-detail mono" aria-live="polite">Verified Phase A receipts · ddea0b7</span>
+            <span id="vision-conn-detail" class="vw-conn-detail mono" aria-live="polite">Phase C RTX 3090 receipts · b5a168a · :8099 ready</span>
             <span class="vw-bridge-toggle mono" aria-hidden="true">Server</span>
           </summary>
           <form class="vw-bridge-form" id="vision-bridge-form" novalidate>
             <div class="vw-bridge-inputs">
-              <label class="sr-only" for="vision-endpoint">Local Eureka server endpoint</label>
-              <input id="vision-endpoint" class="input vw-endpoint-input mono" type="url" value="http://127.0.0.1:8080" placeholder="http://127.0.0.1:8080" spellcheck="false" />
+              <label class="sr-only" for="vision-endpoint">Local Eureka vision server endpoint</label>
+              <input id="vision-endpoint" class="input vw-endpoint-input mono" type="url" value="http://127.0.0.1:8099" placeholder="http://127.0.0.1:8099" spellcheck="false" />
               <label class="sr-only" for="vision-token">Optional API key or Bearer token</label>
               <input id="vision-token" class="input vw-token-input mono" type="password" placeholder="API key (optional)" autocomplete="off" />
               <button type="submit" id="vision-connect-btn" class="btn btn-sm">Connect</button>
+            </div>
+            <div class="vw-bridge-ports" role="group" aria-label="Quick local server ports">
+              <button type="button" class="vw-port-chip mono" data-port-preset="http://127.0.0.1:8099">:8099 Creative/Vision</button>
+              <button type="button" class="vw-port-chip mono" data-port-preset="http://127.0.0.1:8080">:8080 Alt</button>
+              <button type="button" class="vw-port-chip mono" data-port-preset="http://127.0.0.1:9932">:9932 Unified</button>
+              <a class="vw-port-chip mono vw-stage-jump" href="./stage.html">Chain in Dev Stage →</a>
             </div>
           </form>
         </details>
       </div>
     </section>
 
-    <!-- 4-Mode ARIA Tab Strip + File Upload Trigger -->
+    <!-- 4-Mode ARIA Tab Strip + Scene Selector + Upload Trigger -->
     <div class="vw-modebar">
       <div class="container-wide vw-modebar-inner">
         <div class="tablist vw-tablist" role="tablist" aria-label="Perception workbench modes">
-          <button type="button" role="tab" id="tab-segment" class="tab-btn" aria-selected="true" aria-controls="panel-segment" data-mode="segment">
-            <span class="vw-tab-idx mono">01</span> SAM 3 Segmenter
+          <button type="button" role="tab" id="tab-detect" class="tab-btn" aria-selected="true" aria-controls="panel-detect" data-mode="detect">
+            <span class="vw-tab-idx mono">01</span> Detect
+          </button>
+          <button type="button" role="tab" id="tab-segment" class="tab-btn" aria-selected="false" aria-controls="panel-segment" data-mode="segment" tabindex="-1">
+            <span class="vw-tab-idx mono">02</span> SAM 3 Segment
           </button>
           <button type="button" role="tab" id="tab-track" class="tab-btn" aria-selected="false" aria-controls="panel-track" data-mode="track" tabindex="-1">
-            <span class="vw-tab-idx mono">02</span> Video Tracker
-          </button>
-          <button type="button" role="tab" id="tab-detect" class="tab-btn" aria-selected="false" aria-controls="panel-detect" data-mode="detect" tabindex="-1">
-            <span class="vw-tab-idx mono">03</span> Unified Detectors
+            <span class="vw-tab-idx mono">03</span> Track
           </button>
           <button type="button" role="tab" id="tab-depth" class="tab-btn" aria-selected="false" aria-controls="panel-depth" data-mode="depth" tabindex="-1">
-            <span class="vw-tab-idx mono">04</span> Depth V2 / V3
+            <span class="vw-tab-idx mono">04</span> Depth
           </button>
         </div>
 
         <div class="vw-upload-bar">
+          <div class="vw-scene-switch" role="group" aria-label="Calibrated fixture scene">
+            <button type="button" class="btn btn-sm vw-scene-btn is-active" data-scene="urban" aria-pressed="true">Site Scene</button>
+            <button type="button" class="btn btn-sm vw-scene-btn" data-scene="lab" aria-pressed="false">Optical Lab</button>
+          </div>
           <input id="vision-file-input" class="sr-only" type="file" accept=".png,.ppm,.pgm,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" />
           <label for="vision-file-input" class="btn btn-sm vw-upload-btn" id="vision-upload-label">
             <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -116,7 +128,7 @@
             </svg>
             <span>Upload PNG / PPM</span>
           </label>
-          <button type="button" id="vision-reset-image" class="btn btn-sm btn-ghost" hidden>Use Calibrated Scene</button>
+          <button type="button" id="vision-reset-image" class="btn btn-sm btn-ghost" hidden>Use Fixture</button>
         </div>
       </div>
     </div>
@@ -124,103 +136,199 @@
     <!-- Main 2-Column Interactive Workbench Deck -->
     <section class="vw-deck-section" aria-label="Interactive perception stage and inspector">
       <div class="container-wide vw-deck">
-        <!-- Left Column: HiDPI Interactive Canvas Stage -->
+        <!-- Left Column: HiDPI Interactive Canvas Stage + Live Synced Telemetry Table -->
         <div class="vw-stage-col">
           <div class="fiducial-frame vw-viewport-frame">
             <div class="vw-viewport-inner">
-            <div class="vw-canvas-bar mono">
-              <span id="vw-hud-arch" class="vw-hud-item">SAM3 · PE-Core ViT</span>
-              <span id="vw-hud-dims" class="vw-hud-item">Scene 640×400</span>
-              <span id="vw-hud-latency" class="vw-hud-item">0.825 ms · 1,212 FPS</span>
-              <span id="vw-hud-cursor" class="vw-hud-item vw-hud-cursor">x: 0.500 y: 0.500</span>
-            </div>
-
-            <div class="vw-canvas-wrap" id="vw-canvas-wrap">
-              <canvas id="vision-canvas" tabindex="0" role="application" aria-label="Interactive perception viewport canvas. Click to place prompts, drag to draw boxes, or use Arrow keys and Enter."></canvas>
-            </div>
-            <div class="vw-canvas-caption mono" id="vw-canvas-caption" aria-live="polite">
-              Click canvas to place prompt point · drag in Box mode · keyboard Arrows + Enter
-            </div>
-
-            <!-- Mode-Specific Auxiliary Stage Footer -->
-            <div class="vw-stage-footer">
-              <!-- Aux 1: SAM 3 Decoupled Presence Head Gate -->
-              <div id="aux-segment" class="vw-aux-pane">
-                <div class="vw-presence-head">
-                  <div class="vw-presence-meta">
-                    <span class="vw-aux-label mono">DECOUPLED PRESENCE HEAD</span>
-                    <span id="sam3-presence-status" class="vw-gate-tag is-pass mono">PASSED · MASK RENDERED</span>
-                  </div>
-                  <div class="vw-presence-nums mono">
-                    <span>prob: <strong id="sam3-presence-value">0.9965</strong></span>
-                    <span class="vw-sep" aria-hidden="true">/</span>
-                    <span>gate: <span id="sam3-presence-gate-read">0.45</span></span>
-                  </div>
-                </div>
-                <div class="vw-meter-track" aria-hidden="true">
-                  <div id="sam3-presence-bar" class="vw-meter-fill" style="width: 99.65%;"></div>
-                  <div id="sam3-presence-marker" class="vw-meter-thresh" style="left: 45%;"></div>
-                </div>
-                <div class="vw-prompt-summary mono" id="sam3-prompt-summary">
-                  Active prompts: text="red ball" · 0 points · 0 boxes · COCO RLE 28 runs · 18 polygon vertices
-                </div>
+              <div class="vw-canvas-bar mono">
+                <span id="vw-hud-arch" class="vw-hud-item">YOLO-World · CUDA W4A8</span>
+                <span id="vw-hud-dims" class="vw-hud-item">Fixture 640×400</span>
+                <span id="vw-hud-latency" class="vw-hud-item">1.489 ms · 671 FPS</span>
+                <span id="vw-hud-cursor" class="vw-hud-item vw-hud-cursor">x: 0.500 y: 0.500</span>
               </div>
 
-              <!-- Aux 2: 4-Frame Video Tracker Timeline & Memory Bank -->
-              <div id="aux-track" class="vw-aux-pane" hidden>
-                <div class="vw-track-timeline">
-                  <div class="vw-track-scrubber-row">
-                    <label for="track-scrubber" class="vw-aux-label mono">4-FRAME TIMELINE</label>
-                    <input id="track-scrubber" class="vw-range" type="range" min="0" max="3" step="1" value="0" aria-label="Video tracker frame scrubber" />
-                    <button type="button" id="track-play-btn" class="btn btn-sm">Play</button>
-                  </div>
-                  <div class="vw-frame-buttons" role="group" aria-label="Video timeline frames">
-                    <button type="button" class="btn btn-sm vw-frame-btn is-active" data-track-frame="0">F0 · Init</button>
-                    <button type="button" class="btn btn-sm vw-frame-btn" data-track-frame="1">F1 · Motion</button>
-                    <button type="button" class="btn btn-sm vw-frame-btn" data-track-frame="2">F2 · Occluded</button>
-                    <button type="button" class="btn btn-sm vw-frame-btn" data-track-frame="3">F3 · Re-ID</button>
-                  </div>
-                </div>
-                <div id="track-memory-bank" class="vw-mem-bank mono" aria-live="polite"></div>
+              <div class="vw-canvas-wrap" id="vw-canvas-wrap">
+                <canvas id="vision-canvas" tabindex="0" role="application" aria-label="Interactive perception viewport canvas. Hover detections to inspect, click to place SAM 3 prompts, drag to draw boxes, or use Arrow keys and Enter."></canvas>
+              </div>
+              <div class="vw-canvas-caption mono" id="vw-canvas-caption" aria-live="polite">
+                Hover boxes or table rows to cross-highlight · adjust Confidence and NMS IoU sliders live
               </div>
 
-              <!-- Aux 3: Detector Paradigm Readout (Pose 17-kpt / OBB Polygon IoU / DETR) -->
-              <div id="aux-detect" class="vw-aux-pane" hidden>
-                <div id="detect-special-readout" class="vw-detect-readout mono" aria-live="polite"></div>
-              </div>
-
-              <!-- Aux 4: Depth Split Curtain Slider + Pixel Depth Inspector -->
-              <div id="aux-depth" class="vw-aux-pane" hidden>
-                <div class="vw-depth-curtain-row">
-                  <label for="depth-split-slider" class="vw-aux-label mono">CURTAIN · RGB ↔ DEPTH</label>
-                  <input id="depth-split-slider" class="vw-range" type="range" min="0" max="100" step="1" value="52" aria-label="Split curtain position between RGB and Depth colormap" />
-                  <span id="depth-split-val" class="mono vw-range-val">52%</span>
+              <!-- Mode-Specific Auxiliary Stage Footer -->
+              <div class="vw-stage-footer">
+                <!-- Aux 1: Detect Class Filter Chips + Paradigm Readout -->
+                <div id="aux-detect" class="vw-aux-pane">
+                  <div class="vw-class-bar-head">
+                    <span class="vw-aux-label mono">PER-CLASS FILTER TOGGLES</span>
+                    <span id="detect-nms-summary" class="mono vw-sub-note">NMS IoU 0.45 · 1 overlap suppressed</span>
+                  </div>
+                  <div id="detect-class-filters" class="vw-class-chips" role="group" aria-label="Toggle detected classes on canvas"></div>
+                  <div id="detect-special-readout" class="vw-detect-readout mono" aria-live="polite"></div>
                 </div>
-                <div class="vw-depth-inspector-row">
-                  <div id="depth-probe-readout" class="vw-depth-probe mono" aria-live="polite"></div>
-                  <div class="vw-depth-scale" aria-hidden="true">
-                    <span class="mono">Far 0.00</span>
-                    <span id="depth-scale-bar" class="vw-depth-ramp is-teal-ochre"></span>
-                    <span class="mono">Near 1.00</span>
+
+                <!-- Aux 2: SAM 3 Decoupled Presence Head Gate -->
+                <div id="aux-segment" class="vw-aux-pane" hidden>
+                  <div class="vw-presence-head">
+                    <div class="vw-presence-meta">
+                      <span class="vw-aux-label mono">DECOUPLED PRESENCE HEAD</span>
+                      <span id="sam3-presence-status" class="vw-gate-tag is-pass mono">PASSED · MASK RENDERED</span>
+                    </div>
+                    <div class="vw-presence-nums mono">
+                      <span>prob: <strong id="sam3-presence-value">0.9965</strong></span>
+                      <span class="vw-sep" aria-hidden="true">/</span>
+                      <span>gate: <span id="sam3-presence-gate-read">0.45</span></span>
+                    </div>
+                  </div>
+                  <div class="vw-meter-track" aria-hidden="true">
+                    <div id="sam3-presence-bar" class="vw-meter-fill" style="width: 99.65%;"></div>
+                    <div id="sam3-presence-marker" class="vw-meter-thresh" style="left: 45%;"></div>
+                  </div>
+                  <div class="vw-prompt-summary mono" id="sam3-prompt-summary">
+                    Active prompts: text="red ball" · 0 points · 0 boxes · mask alpha 38% · contour ON
+                  </div>
+                </div>
+
+                <!-- Aux 3: ByteTrack + SAM 3 Hybrid Timeline & Memory Bank -->
+                <div id="aux-track" class="vw-aux-pane" hidden>
+                  <div class="vw-track-timeline">
+                    <div class="vw-track-scrubber-row">
+                      <label for="track-scrubber" class="vw-aux-label mono">MULTI-FRAME TIMELINE</label>
+                      <input id="track-scrubber" class="vw-range" type="range" min="0" max="3" step="1" value="0" aria-label="Video tracker frame scrubber" />
+                      <button type="button" id="track-play-btn" class="btn btn-sm">Play</button>
+                    </div>
+                    <div class="vw-frame-buttons" role="group" aria-label="Video timeline frames">
+                      <button type="button" class="btn btn-sm vw-frame-btn is-active" data-track-frame="0">F0 · Init</button>
+                      <button type="button" class="btn btn-sm vw-frame-btn" data-track-frame="1">F1 · Motion</button>
+                      <button type="button" class="btn btn-sm vw-frame-btn" data-track-frame="2">F2 · Occluded</button>
+                      <button type="button" class="btn btn-sm vw-frame-btn" data-track-frame="3">F3 · Re-ID</button>
+                    </div>
+                  </div>
+                  <div id="track-memory-bank" class="vw-mem-bank mono" aria-live="polite"></div>
+                </div>
+
+                <!-- Aux 4: Depth Split Curtain Slider + Focal/FOV + Pixel Metric Probe -->
+                <div id="aux-depth" class="vw-aux-pane" hidden>
+                  <div class="vw-depth-curtain-row">
+                    <label for="depth-split-slider" class="vw-aux-label mono">CURTAIN · RGB ↔ DEPTH</label>
+                    <input id="depth-split-slider" class="vw-range" type="range" min="0" max="100" step="1" value="52" aria-label="Split curtain position between RGB and Depth colormap" />
+                    <span id="depth-split-val" class="mono vw-range-val">52%</span>
+                  </div>
+                  <div class="vw-depth-inspector-row">
+                    <div id="depth-probe-readout" class="vw-depth-probe mono" aria-live="polite"></div>
+                    <div class="vw-depth-scale" aria-hidden="true">
+                      <span class="mono">Far</span>
+                      <span id="depth-scale-bar" class="vw-depth-ramp is-teal-ochre"></span>
+                      <span class="mono">Near</span>
+                    </div>
                   </div>
                 </div>
               </div>
-            </div>
             </div>
           </div>
+
+          <!-- Live Detection / Box / Track Telemetry Table (Hover-Synced to Canvas) -->
+          <section class="vw-det-table-panel" aria-labelledby="vw-det-table-heading">
+            <div class="vw-det-table-head">
+              <div>
+                <h2 id="vw-det-table-heading" class="vw-aux-label mono">LIVE DETECTION &amp; GEOMETRY TELEMETRY</h2>
+                <span id="vw-det-table-meta" class="mono vw-sub-note">Hover or focus any row to isolate box on canvas</span>
+              </div>
+              <span id="vw-det-table-count" class="mono vw-sub-tag">0 items</span>
+            </div>
+            <div class="table-wrap vw-det-table-wrap">
+              <table class="spec-table vw-det-table">
+                <thead>
+                  <tr>
+                    <th scope="col">#</th>
+                    <th scope="col">Label / Track</th>
+                    <th scope="col" class="num">Score</th>
+                    <th scope="col">Coordinates / Geometry</th>
+                    <th scope="col" class="num">Metric / Meta</th>
+                  </tr>
+                </thead>
+                <tbody id="vw-det-table-body"></tbody>
+              </table>
+            </div>
+          </section>
         </div>
 
-        <!-- Right Column: Active Mode Controls + Telemetry + Live CLI/cURL/JSON Inspector -->
+        <!-- Right Column: Active Mode Controls + Telemetry + Instant Code Drawer -->
         <div class="vw-side-col">
           <!-- Mode Controls Panel -->
           <div class="vw-panel">
-            <!-- Panel 1: SAM 3 Concept & Point/Box Segmenter -->
-            <section role="tabpanel" id="panel-segment" aria-labelledby="tab-segment" class="vw-control-pane">
+            <!-- Panel 1: First-Class Detection Studio (12 Detector Paradigms) -->
+            <section role="tabpanel" id="panel-detect" aria-labelledby="tab-detect" class="vw-control-pane">
               <div class="vw-panel-head">
-                <span class="vw-aux-label mono">01 · SAM 3 CONCEPT &amp; GEOMETRY</span>
+                <span class="vw-aux-label mono">01 · DETECTION STUDIO (12 MODELS)</span>
+                <span id="detect-paradigm-badge" class="mono vw-sub-tag">yolo-world</span>
+              </div>
+
+              <div class="vw-field">
+                <span class="vw-label">Open-Vocabulary Detection</span>
+                <div class="vw-paradigm-grid" role="group" aria-label="Open-vocabulary detector models">
+                  <button type="button" class="btn btn-sm vw-det-btn is-active" data-detect-model="yolo-world">YOLO-World</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="gdino">GroundingDINO</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="owlv2">OWL-v2</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="sam3">SAM 3 DETR</button>
+                </div>
+              </div>
+
+              <div class="vw-field">
+                <span class="vw-label">Real-Time Closed-Vocab (DETR &amp; YOLO Spine)</span>
+                <div class="vw-paradigm-grid vw-paradigm-grid-3" role="group" aria-label="Closed-vocabulary detector models">
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="deim">DEIM</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="rtdetr">RT-DETR</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="rfdetr">RF-DETR</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="dfine">D-FINE</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo11">YOLOv11</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo12">YOLOv12 / 26</button>
+                </div>
+              </div>
+
+              <div class="vw-field">
+                <span class="vw-label">Structured Geometry Heads</span>
+                <div class="vw-paradigm-grid" role="group" aria-label="Structured geometry detector models">
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo11-obb">YOLOv11-OBB (Rotated)</button>
+                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo11-pose">YOLOv11-Pose (17-kpt)</button>
+                </div>
+              </div>
+
+              <div class="vw-field">
+                <label for="detect-prompt" class="vw-label">Open-Vocab Text Query (dot-separated)</label>
+                <input id="detect-prompt" class="input mono" type="text" value="person . car . drone . helmet" placeholder="person . car . drone . helmet" />
+                <div class="vw-chip-row" role="group" aria-label="Quick open-vocabulary query presets">
+                  <button type="button" class="vw-query-chip mono is-active" data-query-chip="person . car . drone . helmet">person . car . drone . helmet</button>
+                  <button type="button" class="vw-query-chip mono" data-query-chip="person . helmet">person . helmet</button>
+                  <button type="button" class="vw-query-chip mono" data-query-chip="car . drone">car . drone</button>
+                  <button type="button" class="vw-query-chip mono" data-query-chip="red ball . steel cube . cylinder">red ball . steel cube</button>
+                </div>
+              </div>
+
+              <div class="vw-sliders-2">
+                <div class="vw-field">
+                  <div class="vw-slider-head">
+                    <label for="detect-score-thresh" class="vw-label">Confidence</label>
+                    <span id="detect-score-thresh-val" class="mono vw-val">0.30</span>
+                  </div>
+                  <input id="detect-score-thresh" class="vw-range" type="range" min="0.05" max="0.95" step="0.05" value="0.30" />
+                </div>
+                <div class="vw-field">
+                  <div class="vw-slider-head">
+                    <label for="detect-iou-thresh" class="vw-label">NMS IoU</label>
+                    <span id="detect-iou-thresh-val" class="mono vw-val">0.45</span>
+                  </div>
+                  <input id="detect-iou-thresh" class="vw-range" type="range" min="0.10" max="0.90" step="0.05" value="0.45" />
+                </div>
+              </div>
+            </section>
+
+            <!-- Panel 2: SAM 3 Concept & Point/Box Segmenter -->
+            <section role="tabpanel" id="panel-segment" aria-labelledby="tab-segment" class="vw-control-pane" hidden>
+              <div class="vw-panel-head">
+                <span class="vw-aux-label mono">02 · SAM 3 CONCEPT &amp; GEOMETRY</span>
                 <label class="sr-only" for="sam3-model">SAM model alias</label>
                 <select id="sam3-model" class="select vw-compact-select mono">
-                  <option value="sam3" selected>sam3 (FP32/Graph)</option>
+                  <option value="sam3" selected>sam3 (1.30 ms FA2)</option>
                   <option value="sam3_f16">sam3_f16 (FP16-TC)</option>
                   <option value="sam2">sam2 (SAM 2.1)</option>
                 </select>
@@ -228,24 +336,25 @@
 
               <div class="vw-field">
                 <label for="sam3-prompt" class="vw-label">Open-Vocabulary Concept Prompt</label>
-                <input id="sam3-prompt" class="input mono" type="text" value="red ball" placeholder="e.g. red ball, unicorn, steel cube" />
+                <input id="sam3-prompt" class="input mono" type="text" value="red ball" placeholder="e.g. red ball, unicorn, drone, helmet" />
               </div>
 
               <div class="vw-field">
-                <span class="vw-label">Presence Head Hallucination Gate Presets</span>
+                <span class="vw-label">Presence Score Gate Presets</span>
                 <div class="vw-preset-row" role="group" aria-label="SAM 3 concept presets">
                   <button type="button" class="btn btn-sm vw-preset-btn is-active" data-sam3-preset="red ball">red ball · 0.9965</button>
                   <button type="button" class="btn btn-sm vw-preset-btn" data-sam3-preset="unicorn">unicorn · 0.0060</button>
-                  <button type="button" class="btn btn-sm vw-preset-btn" data-sam3-preset="steel cube">steel cube · 0.9412</button>
+                  <button type="button" class="btn btn-sm vw-preset-btn" data-sam3-preset="drone">drone · 0.9620</button>
                 </div>
               </div>
 
               <div class="vw-field">
-                <span class="vw-label">Interactive Canvas Tool</span>
+                <span class="vw-label">Interactive Canvas Tool &amp; Overlay</span>
                 <div class="vw-tool-row" role="group" aria-label="Canvas prompt tool">
                   <button type="button" class="btn btn-sm vw-tool-btn is-active" data-canvas-tool="point-pos">+FG Point</button>
                   <button type="button" class="btn btn-sm vw-tool-btn" data-canvas-tool="point-neg">-BG Point</button>
                   <button type="button" class="btn btn-sm vw-tool-btn" data-canvas-tool="box">Drag Box</button>
+                  <button type="button" id="sam3-contour-toggle" class="btn btn-sm is-active" aria-pressed="true">Contour</button>
                   <button type="button" id="sam3-clear-prompts" class="btn btn-sm btn-ghost">Clear</button>
                 </div>
               </div>
@@ -260,123 +369,104 @@
                 </div>
                 <div class="vw-field">
                   <div class="vw-slider-head">
-                    <label for="sam3-score-thresh" class="vw-label">Score Thresh</label>
-                    <span id="sam3-score-thresh-val" class="mono vw-val">0.25</span>
+                    <label for="sam3-mask-alpha" class="vw-label">Mask Alpha</label>
+                    <span id="sam3-mask-alpha-val" class="mono vw-val">38%</span>
                   </div>
-                  <input id="sam3-score-thresh" class="vw-range" type="range" min="0.05" max="0.95" step="0.05" value="0.25" />
+                  <input id="sam3-mask-alpha" class="vw-range" type="range" min="10" max="85" step="2" value="38" />
                 </div>
+              </div>
+
+              <div class="vw-field">
+                <div class="vw-slider-head">
+                  <label for="sam3-score-thresh" class="vw-label">Mask Score Threshold</label>
+                  <span id="sam3-score-thresh-val" class="mono vw-val">0.25</span>
+                </div>
+                <input id="sam3-score-thresh" class="vw-range" type="range" min="0.05" max="0.95" step="0.05" value="0.25" />
               </div>
             </section>
 
-            <!-- Panel 2: SAM 3 Multi-Object Video Tracker -->
+            <!-- Panel 3: ByteTrack + SAM 3 Hybrid Video Tracker -->
             <section role="tabpanel" id="panel-track" aria-labelledby="tab-track" class="vw-control-pane" hidden>
               <div class="vw-panel-head">
-                <span class="vw-aux-label mono">02 · STREAMING VIDEO MEMORY TRACKER</span>
-                <span id="track-parity-tag" class="mono vw-sub-tag">parity &lt;= 1e-5</span>
+                <span class="vw-aux-label mono">03 · BYTETRACK + SAM 3 HYBRID TRACKER</span>
+                <span id="track-parity-tag" class="mono vw-sub-tag">0 ID switches</span>
+              </div>
+
+              <div class="vw-field">
+                <span class="vw-label">Tracker Architecture</span>
+                <div class="vw-preset-row" role="group" aria-label="Tracker engine architecture">
+                  <button type="button" class="btn btn-sm vw-track-engine-btn is-active" data-track-engine="bytetrack+sam3">ByteTrack + SAM 3 Hybrid</button>
+                  <button type="button" class="btn btn-sm vw-track-engine-btn" data-track-engine="sam3">SAM 3 Memory Only</button>
+                </div>
               </div>
 
               <div class="vw-field">
                 <span class="vw-label">Occlusion Scenario</span>
                 <div class="vw-preset-row" role="group" aria-label="Tracker occlusion scenario">
-                  <button type="button" class="btn btn-sm vw-scenario-btn is-active" data-track-scenario="multi">Multi-ID Partial Occlusion (2 IDs)</button>
+                  <button type="button" class="btn btn-sm vw-scenario-btn is-active" data-track-scenario="multi">Multi-ID Occlusion (3 IDs)</button>
                   <button type="button" class="btn btn-sm vw-scenario-btn" data-track-scenario="single">Single-ID Full Occlusion</button>
                 </div>
               </div>
 
               <div class="vw-field">
                 <label for="track-prompt" class="vw-label">Tracked Concept Prompt</label>
-                <input id="track-prompt" class="input mono" type="text" value="red ball" />
+                <input id="track-prompt" class="input mono" type="text" value="person . car . drone" />
               </div>
 
               <div class="vw-field">
-                <span class="vw-label">Session Controls (8-Slot LRU Table)</span>
+                <span class="vw-label">Session Controls &amp; Trajectory Overlay</span>
                 <div class="vw-tool-row">
                   <button type="button" id="track-start-btn" class="btn btn-sm">Start F0</button>
                   <button type="button" id="track-step-btn" class="btn btn-sm">Step Next</button>
-                  <button type="button" id="track-close-btn" class="btn btn-sm btn-ghost">Close Session</button>
+                  <button type="button" id="track-vel-toggle" class="btn btn-sm is-active" aria-pressed="true">Velocity Vectors</button>
+                  <button type="button" id="track-close-btn" class="btn btn-sm btn-ghost">Close</button>
                 </div>
               </div>
 
               <div id="track-session-meta" class="vw-meta-note mono">
-                Frame 0/3 · ID #1 (mem=1) &amp; ID #2 (mem=1) initialized · Frame-3 parity: 2.86e-06 Vulkan / 3.58e-06 CUDA
+                Frame 0/3 · ByteTrack 2-stage Kalman+IoU + SAM 3 Mask Re-ID initialized.
               </div>
             </section>
 
-            <!-- Panel 3: Unified Detectors (10 Paradigms) -->
-            <section role="tabpanel" id="panel-detect" aria-labelledby="tab-detect" class="vw-control-pane" hidden>
-              <div class="vw-panel-head">
-                <span class="vw-aux-label mono">03 · UNIFIED DETECTORS (10 PARADIGMS)</span>
-                <span id="detect-paradigm-badge" class="mono vw-sub-tag">rtdetr</span>
-              </div>
-
-              <div class="vw-field">
-                <span class="vw-label">Architecture Paradigm</span>
-                <div class="vw-paradigm-grid" role="group" aria-label="Detector architecture paradigms">
-                  <button type="button" class="btn btn-sm vw-det-btn is-active" data-detect-model="rtdetr">RT-DETR</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="rfdetr">RF-DETR</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="dfine">D-FINE</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="gdino">Grounding-DINO</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="owlv2">OWL-v2</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo11">YOLOv11</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo12">YOLOv12</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo11-pose">YOLOv11-Pose</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="yolo11-obb">YOLOv11-OBB</button>
-                  <button type="button" class="btn btn-sm vw-det-btn" data-detect-model="sam3">SAM 3 DETR</button>
-                </div>
-              </div>
-
-              <div class="vw-field">
-                <label for="detect-prompt" class="vw-label">Class / Open-Vocab Prompt</label>
-                <input id="detect-prompt" class="input mono" type="text" value="red ball . person . vehicle" />
-              </div>
-
-              <div class="vw-sliders-2">
-                <div class="vw-field">
-                  <div class="vw-slider-head">
-                    <label for="detect-score-thresh" class="vw-label">Score Thresh</label>
-                    <span id="detect-score-thresh-val" class="mono vw-val">0.25</span>
-                  </div>
-                  <input id="detect-score-thresh" class="vw-range" type="range" min="0.05" max="0.95" step="0.05" value="0.25" />
-                </div>
-                <div class="vw-field">
-                  <div class="vw-slider-head">
-                    <label for="detect-iou-thresh" class="vw-label">NMS IoU</label>
-                    <span id="detect-iou-thresh-val" class="mono vw-val">0.45</span>
-                  </div>
-                  <input id="detect-iou-thresh" class="vw-range" type="range" min="0.10" max="0.90" step="0.05" value="0.45" />
-                </div>
-              </div>
-            </section>
-
-            <!-- Panel 4: Depth Anything V2 / V3 -->
+            <!-- Panel 4: Depth-Pro Metric FOV + Depth Anything V3 / V2 -->
             <section role="tabpanel" id="panel-depth" aria-labelledby="tab-depth" class="vw-control-pane" hidden>
               <div class="vw-panel-head">
-                <span class="vw-aux-label mono">04 · MONOCULAR DEPTH ESTIMATION</span>
-                <span id="depth-conf-tag" class="mono vw-sub-tag">confidence: on</span>
+                <span class="vw-aux-label mono">04 · METRIC &amp; MONOCULAR DEPTH</span>
+                <span id="depth-conf-tag" class="mono vw-sub-tag">focal_px + fov_deg</span>
               </div>
 
               <div class="vw-field">
-                <span class="vw-label">Depth Architecture</span>
+                <span class="vw-label">Depth Architecture (Teal-Ochre Scientific LUT)</span>
                 <div class="vw-preset-row" role="group" aria-label="Depth architecture">
-                  <button type="button" class="btn btn-sm vw-depth-btn is-active" data-depth-model="depthv3">Depth Anything V3 · 1,241 FPS</button>
-                  <button type="button" class="btn btn-sm vw-depth-btn" data-depth-model="depthv2">Depth Anything V2 · ViT-DPT</button>
+                  <button type="button" class="btn btn-sm vw-depth-btn is-active" data-depth-model="depth-pro">Depth-Pro (Metric + FOV)</button>
+                  <button type="button" class="btn btn-sm vw-depth-btn" data-depth-model="depthv3">Depth-V3 (+Conf)</button>
+                  <button type="button" class="btn btn-sm vw-depth-btn" data-depth-model="depthv2">Depth-V2</button>
+                </div>
+              </div>
+
+              <div class="vw-field" id="depth-pro-fov-box">
+                <span class="vw-label">Depth-Pro Camera Intrinsics Head</span>
+                <div class="vw-intrinsics-strip mono">
+                  <span>focal_px: <strong id="depth-focal-px">612.4 px</strong></span>
+                  <span>fov_deg: <strong id="depth-fov-deg">55.2°</strong></span>
+                  <span>scale: <strong>metric (m)</strong></span>
                 </div>
               </div>
 
               <div class="vw-field">
-                <span class="vw-label">Scientific Colormap</span>
+                <span class="vw-label">Scientific Colormap (Zero Magenta)</span>
                 <div class="vw-preset-row" role="group" aria-label="Depth colormap">
-                  <button type="button" class="btn btn-sm vw-cmap-btn is-active" data-depth-cmap="teal-ochre">Teal-Ochre</button>
+                  <button type="button" class="btn btn-sm vw-cmap-btn is-active" data-depth-cmap="teal-ochre">Teal-Ochre LUT</button>
                   <button type="button" class="btn btn-sm vw-cmap-btn" data-depth-cmap="slate-ivory">Slate-Ivory</button>
                 </div>
               </div>
 
               <div class="vw-field">
-                <span class="vw-label">Quick Pixel Depth Probes</span>
+                <span class="vw-label">Quick Metric Distance Probes</span>
                 <div class="vw-tool-row" role="group" aria-label="Quick depth probe targets">
-                  <button type="button" class="btn btn-sm" data-depth-probe="near">Near Sphere</button>
-                  <button type="button" class="btn btn-sm" data-depth-probe="mid">Mid Cube</button>
-                  <button type="button" class="btn btn-sm" data-depth-probe="far">Far Plane</button>
+                  <button type="button" class="btn btn-sm" data-depth-probe="near">Foreground (~1.4m)</button>
+                  <button type="button" class="btn btn-sm" data-depth-probe="mid">Mid-Ground (~3.8m)</button>
+                  <button type="button" class="btn btn-sm" data-depth-probe="far">Background (~9.2m)</button>
                 </div>
               </div>
             </section>
@@ -391,30 +481,32 @@
           <!-- 4-Cell Flat Telemetry Ledger -->
           <div class="vw-telemetry" aria-label="Live inference telemetry">
             <div class="vw-stat">
-              <span id="vw-stat-1-lbl" class="vw-stat-lbl mono">PRESENCE PROB</span>
-              <span id="vw-stat-1-val" class="vw-stat-val mono">0.9965</span>
+              <span id="vw-stat-1-lbl" class="vw-stat-lbl mono">ARCHITECTURE</span>
+              <span id="vw-stat-1-val" class="vw-stat-val mono">YOLO-World</span>
             </div>
             <div class="vw-stat">
               <span id="vw-stat-2-lbl" class="vw-stat-lbl mono">DETECTIONS</span>
-              <span id="vw-stat-2-val" class="vw-stat-val mono">1 mask</span>
+              <span id="vw-stat-2-val" class="vw-stat-val mono">4 boxes</span>
             </div>
             <div class="vw-stat">
               <span id="vw-stat-3-lbl" class="vw-stat-lbl mono">LATENCY / FPS</span>
-              <span id="vw-stat-3-val" class="vw-stat-val mono">0.825 ms</span>
+              <span id="vw-stat-3-val" class="vw-stat-val mono">1.489 ms</span>
             </div>
             <div class="vw-stat">
-              <span id="vw-stat-4-lbl" class="vw-stat-lbl mono">MASK / PARITY</span>
-              <span id="vw-stat-4-val" class="vw-stat-val mono">0.00e+00</span>
+              <span id="vw-stat-4-lbl" class="vw-stat-lbl mono">PARITY / GATE</span>
+              <span id="vw-stat-4-val" class="vw-stat-val mono">7.91× CUDA</span>
             </div>
           </div>
 
-          <!-- Live CLI, cURL & JSON Response Inspector -->
+          <!-- Live Synced Code Drawer: CLI / cURL / Python / JS fetch / JSON -->
           <div class="vw-inspector">
             <div class="code-bar vw-insp-bar">
-              <div class="vw-insp-tabs" role="tablist" aria-label="Command and response format">
-                <button type="button" role="tab" id="insp-tab-cli" class="vw-insp-tab" aria-selected="true" data-insp-tab="cli">eureka CLI</button>
-                <button type="button" role="tab" id="insp-tab-curl" class="vw-insp-tab" aria-selected="false" data-insp-tab="curl" tabindex="-1">cURL HTTP</button>
-                <button type="button" role="tab" id="insp-tab-json" class="vw-insp-tab" aria-selected="false" data-insp-tab="json" tabindex="-1">JSON Response</button>
+              <div class="vw-insp-tabs" role="tablist" aria-label="Export code and response format">
+                <button type="button" role="tab" id="insp-tab-cli" class="vw-insp-tab" aria-selected="true" data-insp-tab="cli">CLI</button>
+                <button type="button" role="tab" id="insp-tab-curl" class="vw-insp-tab" aria-selected="false" data-insp-tab="curl" tabindex="-1">cURL</button>
+                <button type="button" role="tab" id="insp-tab-python" class="vw-insp-tab" aria-selected="false" data-insp-tab="python" tabindex="-1">Python</button>
+                <button type="button" role="tab" id="insp-tab-js" class="vw-insp-tab" aria-selected="false" data-insp-tab="js" tabindex="-1">JS fetch</button>
+                <button type="button" role="tab" id="insp-tab-json" class="vw-insp-tab" aria-selected="false" data-insp-tab="json" tabindex="-1">JSON</button>
               </div>
               <button type="button" id="insp-copy-btn" class="btn btn-sm">Copy</button>
             </div>
@@ -424,24 +516,24 @@
       </div>
     </section>
 
-    <!-- Paired RTX 3090 Hardware Proof Strip & 5-Backend Parity Matrix -->
+    <!-- Paired Phase C RTX 3090 Hardware Proof Strip & 5-Backend Parity Matrix -->
     <section class="section vw-proofs" id="hardware-proofs" aria-labelledby="proofs-title">
       <div class="container-wide">
         <div class="vw-section-head">
           <div>
-            <div class="vw-eyebrow mono">04 · PAIRED RTX 3090 (sm_86) &amp; CROSS-PLATFORM RECEIPTS</div>
-            <h2 id="proofs-title">Measured Throughput &amp; 5-Backend Parity</h2>
+            <div class="vw-eyebrow mono">04 · VERIFIED PHASE C RTX 3090 (sm_86) &amp; CROSS-PLATFORM RECEIPTS</div>
+            <h2 id="proofs-title">Full-Resolution Throughput &amp; 17-Paradigm Parity</h2>
           </div>
-          <p class="vw-section-note mono">Receipt ledger: <code>feat/eureka-v2-frontier-swarm @ ddea0b7</code> · 140/140 perception tests PASS</p>
+          <p class="vw-section-note mono">Receipt: <code>experimental @ b5a168a</code> · 171/171 perception tests · 336/336 0 B spills</p>
         </div>
 
         <div class="vw-proof-grid">
-          <!-- Left: Paired ViT-B / ViT-L CUDA vs Vulkan CoopMat Throughput Bars -->
+          <!-- Left: Paired Phase C Full-Resolution CUDA vs Vulkan CoopMat Throughput Bars -->
           <div class="vw-proof-panel">
             <div class="vw-proof-panel-head">
-              <span class="vw-aux-label mono">BACKBONE THROUGHPUT · RTX 3090 (BIT-EXACT GRAPH REPLAY)</span>
+              <span class="vw-aux-label mono">PHASE C BACKBONE &amp; FULL-RES KERNELS · 1× RTX 3090</span>
               <span class="vw-bar-legend mono">
-                <span class="vw-legend-key"><span class="vw-sq is-accent" aria-hidden="true"></span>CUDA HMMA/IMMA</span>
+                <span class="vw-legend-key"><span class="vw-sq is-accent" aria-hidden="true"></span>CUDA TC / W4A8</span>
                 <span class="vw-legend-key"><span class="vw-sq is-muted" aria-hidden="true"></span>Vulkan [CoopMat]</span>
               </span>
             </div>
@@ -449,96 +541,95 @@
             <div class="vw-bar-list">
               <div class="vw-bar-row">
                 <div class="vw-bar-top">
-                  <span class="vw-bar-name">ViT-Base (12 blk) · INT8-IMMA</span>
-                  <span class="vw-bar-nums mono">CUDA <strong>490.2 FPS</strong> (2.04 ms · 10.3×) · Vk <strong>365.9 FPS</strong> (2.73 ms · 2.99×)</span>
+                  <span class="vw-bar-name">ViT-Base (12 blk) · 3-Stage cp.async W4A8</span>
+                  <span class="vw-bar-nums mono">CUDA <strong>1,058.4 FPS</strong> (0.945 ms · 2.17×) · Vk <strong>517.9 FPS</strong> (1.931 ms)</span>
                 </div>
                 <div class="vw-bar-pair" aria-hidden="true">
                   <div class="vw-bar-track"><div class="vw-bar-fill is-cuda" style="width: 100%;"></div></div>
-                  <div class="vw-bar-track"><div class="vw-bar-fill is-vk" style="width: 74.6%;"></div></div>
+                  <div class="vw-bar-track"><div class="vw-bar-fill is-vk" style="width: 48.9%;"></div></div>
                 </div>
               </div>
 
               <div class="vw-bar-row">
                 <div class="vw-bar-top">
-                  <span class="vw-bar-name">ViT-Base (12 blk) · FP16 TensorCore</span>
-                  <span class="vw-bar-nums mono">CUDA <strong>400.1 FPS</strong> (2.50 ms · 8.4×) · Vk <strong>296.4 FPS</strong> (3.37 ms)</span>
+                  <span class="vw-bar-name">640px YOLO 3-Stage Spine · Implicit-GEMM TC Conv</span>
+                  <span class="vw-bar-nums mono">CUDA <strong>671.4 FPS</strong> (1.489 ms · 7.91×) · Vk <strong>400.8 FPS</strong> (2.495 ms · 2.79×)</span>
                 </div>
                 <div class="vw-bar-pair" aria-hidden="true">
-                  <div class="vw-bar-track"><div class="vw-bar-fill is-cuda" style="width: 81.6%;"></div></div>
-                  <div class="vw-bar-track"><div class="vw-bar-fill is-vk" style="width: 60.5%;"></div></div>
+                  <div class="vw-bar-track"><div class="vw-bar-fill is-cuda" style="width: 63.4%;"></div></div>
+                  <div class="vw-bar-track"><div class="vw-bar-fill is-vk" style="width: 37.9%;"></div></div>
                 </div>
               </div>
 
               <div class="vw-bar-row">
                 <div class="vw-bar-top">
-                  <span class="vw-bar-name">ViT-Large (24 blk) · INT8-IMMA</span>
-                  <span class="vw-bar-nums mono">CUDA <strong>190.9 FPS</strong> (5.24 ms) · Vk <strong>146.4 FPS</strong> (6.83 ms · 3.64×)</span>
+                  <span class="vw-bar-name">1024px SAM 3 Global Attention · HMMA FA2</span>
+                  <span class="vw-bar-nums mono">CUDA <strong>1.30 ms</strong> (25.25× vs 32.98 ms) · Vk <strong>2.72 ms</strong> (34.87× vs 94.90 ms)</span>
                 </div>
                 <div class="vw-bar-pair" aria-hidden="true">
-                  <div class="vw-bar-track"><div class="vw-bar-fill is-cuda" style="width: 38.9%;"></div></div>
-                  <div class="vw-bar-track"><div class="vw-bar-fill is-vk" style="width: 29.9%;"></div></div>
+                  <div class="vw-bar-track"><div class="vw-bar-fill is-cuda" style="width: 72.7%;"></div></div>
+                  <div class="vw-bar-track"><div class="vw-bar-fill is-vk" style="width: 34.7%;"></div></div>
                 </div>
               </div>
 
               <div class="vw-bar-row">
                 <div class="vw-bar-top">
-                  <span class="vw-bar-name">ViT-Large (24 blk) · BF16 / FP16</span>
-                  <span class="vw-bar-nums mono">CUDA BF16 <strong>141.0 FPS</strong> (7.09 ms) · Vk FP16 <strong>111.6 FPS</strong> (8.96 ms)</span>
+                  <span class="vw-bar-name">ViT-Large (24 blk) · W4A8 TensorCore</span>
+                  <span class="vw-bar-nums mono">CUDA <strong>388.3 FPS</strong> (2.575 ms · 2.04×) · Vk INT8 <strong>146.4 FPS</strong> (6.83 ms)</span>
                 </div>
                 <div class="vw-bar-pair" aria-hidden="true">
-                  <div class="vw-bar-track"><div class="vw-bar-fill is-cuda" style="width: 28.8%;"></div></div>
-                  <div class="vw-bar-track"><div class="vw-bar-fill is-vk" style="width: 22.8%;"></div></div>
+                  <div class="vw-bar-track"><div class="vw-bar-fill is-cuda" style="width: 36.7%;"></div></div>
+                  <div class="vw-bar-track"><div class="vw-bar-fill is-vk" style="width: 13.8%;"></div></div>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- Right: E2E Perception Model Latencies Table -->
+          <!-- Right: All 17 Perception Paradigms Receipt Summary Table -->
           <div class="vw-proof-panel">
             <div class="vw-proof-panel-head">
-              <span class="vw-aux-label mono">END-TO-END MODEL RECEIPTS · CUDA sm_86</span>
-              <span class="mono vw-sub-tag">0.00e+00 Graph Replay</span>
+              <span class="vw-aux-label mono">17 PERCEPTION PARADIGMS · VERIFIED GATES</span>
+              <span class="mono vw-sub-tag">0.00e+00 Whole-Model Graph</span>
             </div>
             <div class="table-wrap">
               <table class="spec-table vw-receipt-table">
                 <thead>
                   <tr>
-                    <th scope="col">Model / Pipeline</th>
-                    <th scope="col">Latency</th>
-                    <th scope="col">Throughput</th>
-                    <th scope="col">Verified Gate</th>
+                    <th scope="col">Paradigm Group</th>
+                    <th scope="col">Verified Speed</th>
+                    <th scope="col">Gate &amp; Parity</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
-                    <td class="nowrap"><strong>SAM 3 Image</strong></td>
-                    <td class="mono nowrap">0.825 ms</td>
-                    <td class="mono nowrap">1,212 FPS</td>
-                    <td class="mono">Presence 0.9965 vs 0.0060</td>
+                    <td><strong>YOLO-World · GroundingDINO · OWL-v2</strong></td>
+                    <td class="mono nowrap">671–916 FPS</td>
+                    <td class="mono">RepVL-PAN open-vocab text</td>
                   </tr>
                   <tr>
-                    <td class="nowrap"><strong>SAM 3 Video Step</strong></td>
-                    <td class="mono nowrap">1.247 ms</td>
-                    <td class="mono nowrap">802 FPS</td>
-                    <td class="mono">F3 parity 2.86e-06 Vk / 3.58e-06 CU</td>
+                    <td><strong>DEIM · RT-DETR · RF-DETR · D-FINE</strong></td>
+                    <td class="mono nowrap">1,404–1,687 FPS</td>
+                    <td class="mono">Dense-matching + FDR &lt;= 1e-4</td>
                   </tr>
                   <tr>
-                    <td class="nowrap"><strong>RT-DETR</strong></td>
-                    <td class="mono nowrap">0.593 ms</td>
-                    <td class="mono nowrap">1,687 FPS</td>
-                    <td class="mono">max_err &lt;= 1e-4 vs CPU</td>
-                  </tr>
-                  <tr>
-                    <td class="nowrap"><strong>YOLOv11 (+Pose / OBB)</strong></td>
-                    <td class="mono nowrap">1.448 ms</td>
-                    <td class="mono nowrap">691 FPS</td>
+                    <td><strong>YOLOv11 · YOLOv12 · Pose · OBB</strong></td>
+                    <td class="mono nowrap">671.4 FPS (7.91×)</td>
                     <td class="mono">17-kpt + rotated polygon NMS</td>
                   </tr>
                   <tr>
-                    <td class="nowrap"><strong>Depth Anything V3</strong></td>
-                    <td class="mono nowrap">0.806 ms</td>
-                    <td class="mono nowrap">1,241 FPS</td>
-                    <td class="mono">ViT + DPT + confidence PNG</td>
+                    <td><strong>SAM 3 &amp; SAM 2.1 (1024px FA2)</strong></td>
+                    <td class="mono nowrap">1.30 ms (25.3×/34.9×)</td>
+                    <td class="mono">Presence 0.9965 vs 0.0060</td>
+                  </tr>
+                  <tr>
+                    <td><strong>ByteTrack + SAM 3 Hybrid</strong></td>
+                    <td class="mono nowrap">802 FPS step</td>
+                    <td class="mono">2-stage Kalman + Re-ID 0 switches</td>
+                  </tr>
+                  <tr>
+                    <td><strong>Depth-Pro · Depth-V3 · Depth-V2</strong></td>
+                    <td class="mono nowrap">1,241 FPS (V3)</td>
+                    <td class="mono">Metric focal_px/fov_deg · 0 magenta</td>
                   </tr>
                 </tbody>
               </table>
@@ -558,22 +649,22 @@
                 <tr>
                   <th scope="col">Backend</th>
                   <th scope="col">Compute Path &amp; Kernels</th>
-                  <th scope="col">Peak ViT-B / ViT-L</th>
+                  <th scope="col">Phase C Peak Throughput</th>
                   <th scope="col">Verification Status</th>
                 </tr>
               </thead>
               <tbody>
                 <tr>
                   <td><strong>CUDA sm_75..120</strong></td>
-                  <td class="mono">HMMA FP16/BF16, IMMA INT8, CUDA Graph Replay, bitmask NMS</td>
-                  <td class="mono">490.2 FPS / 190.9 FPS</td>
-                  <td class="mono">140/140 PASS · 0 B spills · 0 memcheck</td>
+                  <td class="mono">Implicit-GEMM TC Conv, HMMA FA2, 3-stage cp.async W4A8, CUDA Graph</td>
+                  <td class="mono">671.4 FPS YOLO · 1,058.4 FPS ViT-B</td>
+                  <td class="mono">171/171 PASS · 336/336 0 B spills · 0 memcheck</td>
                 </tr>
                 <tr>
                   <td><strong>Vulkan 1.3 [CoopMat]</strong></td>
-                  <td class="mono">SPIR-V 1.3 VK_KHR_cooperative_matrix + Tier-0 fallback</td>
-                  <td class="mono">365.9 FPS / 146.4 FPS</td>
-                  <td class="mono">140/140 PASS · RTX 3090 + Lavapipe ASan</td>
+                  <td class="mono">20 bit-identical SPIR-V 1.3 shaders + VK_KHR_cooperative_matrix</td>
+                  <td class="mono">400.8 FPS YOLO · 517.9 FPS ViT-B · 34.9× FA2</td>
+                  <td class="mono">171/171 PASS · RTX 3090 + Lavapipe ASan</td>
                 </tr>
                 <tr>
                   <td><strong>Metal 4 MSL</strong></td>
@@ -591,7 +682,7 @@
                   <td><strong>CPU Reference</strong></td>
                   <td class="mono">Zero-dependency ISO C11 FP32 (<code>ec_perception.c</code>)</td>
                   <td class="mono">Bit-stable oracle</td>
-                  <td class="mono">Exact parity reference (&lt;= 1e-5 / 1e-4)</td>
+                  <td class="mono">11,057/11,057 Valgrind frees · 0 leaks</td>
                 </tr>
               </tbody>
             </table>
@@ -609,19 +700,19 @@
         </div>
         <div class="vw-membrane-grid">
           <div class="vw-membrane-item">
-            <div class="vw-big-num">13</div>
-            <div class="vw-membrane-title">Auto-Detected Architectures</div>
-            <p class="vw-membrane-desc">Single C11 safetensors probe routes SAM 3, SAM 2.1, RT-DETR, RF-DETR, D-FINE, Grounding-DINO, OWL-v2, YOLOv11/12, Pose, OBB, and Depth V2/V3 with zero runtime glue.</p>
+            <div class="vw-big-num">17</div>
+            <div class="vw-membrane-title">Auto-Detected Perception Paradigms</div>
+            <p class="vw-membrane-desc">Single C11 safetensors probe routes YOLO-World, GroundingDINO, OWL-v2, DEIM, RT/RF-DETR, D-FINE, YOLOv11/12/Pose/OBB, SAM 3/2.1, ByteTrack+SAM 3, and Depth-Pro/V3/V2.</p>
           </div>
           <div class="vw-membrane-item">
             <div class="vw-big-num">0 B</div>
-            <div class="vw-membrane-title">Path Escape &amp; Memory Leaks</div>
-            <p class="vw-membrane-desc">Strict <code>realpath()</code> containment inside artifacts and models directories, constant-time API key checks, finite numeric clamping, and 0 ASan/UBSan/Valgrind findings.</p>
+            <div class="vw-membrane-title">Kernel Spills &amp; Path Escapes</div>
+            <p class="vw-membrane-desc">336/336 CUDA builds with 0 B stack/STL/LDL spills, strict <code>realpath()</code> containment, constant-time API auth, and 0 ASan/UBSan/Valgrind/compute-sanitizer findings.</p>
           </div>
           <div class="vw-membrane-item">
-            <div class="vw-big-num">8</div>
-            <div class="vw-membrane-title">LRU Streaming Video Sessions</div>
-            <p class="vw-membrane-desc">Mutex-guarded <code>/v1/vision/track</code> session table with multi-ID memory persistence, occlusion gating, automatic LRU eviction, and clean PNG mask/depth artifact export.</p>
+            <div class="vw-big-num">25×–35×</div>
+            <div class="vw-membrane-title">1024px SAM 3 &amp; Hybrid Tracking</div>
+            <p class="vw-membrane-desc">HMMA/CoopMat FlashAttention-2 accelerates 1024px SAM 3 to 1.30 ms CUDA (25.25×) and 2.72 ms Vulkan (34.87×), backed by 8-slot LRU ByteTrack+SAM 3 sessions.</p>
           </div>
         </div>
       </div>
@@ -639,8 +730,10 @@
         <a href="./index.html">Home</a>
         <a href="./models.html">Models</a>
         <a href="./vision.html">Vision</a>
+        <a href="./stage.html">Dev Stage</a>
         <a href="./studio.html">Studio</a>
         <a href="./docs.html">Docs</a>
+        <a href="./docs.html#chronicle">Chronicle</a>
         <a href="./app/">WebGPU App</a>
         <a href="https://omenworks.dev/">OmenWorks</a>
         <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>

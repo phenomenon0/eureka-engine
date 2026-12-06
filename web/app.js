@@ -676,11 +676,11 @@ async function probeLocalBridge() {
     anyOk = true;
     lastVisionHealth = rVision.value;
     const be = String(rVision.value.backend || "cpu").toUpperCase();
-    const nArch = Array.isArray(rVision.value.architectures) ? rVision.value.architectures.length : 13;
+    const nArch = Array.isArray(rVision.value.architectures) ? rVision.value.architectures.length : 17;
     const sess = `${rVision.value.active_track_sessions ?? 0}/${rVision.value.max_track_sessions ?? 8}`;
     vBadge.className = "badge ok";
     vBadge.textContent = `${be} · ${nArch} archs`;
-    vSum.textContent = `Vision LIVE (${be}): ${nArch} architectures (SAM 3, RT/RF-DETR, YOLOv11-Pose/OBB, Depth V2/V3) · tracker sessions ${sess}.`;
+    vSum.textContent = `Vision LIVE (${be}): ${nArch} paradigms (YOLO-World, DEIM, SAM 3, ByteTrack+SAM3, Depth-Pro/V3) · tracker sessions ${sess}.`;
     $("bridge-open-vision-wb").href = `./vision.html?endpoint=${encodeURIComponent(base)}`;
     summaryParts.push(`Vision ${be} (${nArch})`);
   } else {
@@ -737,9 +737,9 @@ async function probeLocalBridge() {
 }
 
 function initBridge() {
-  $("bridge-port-8080").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:8080"; });
-  $("bridge-port-9932").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:9932"; });
-  $("bridge-port-34279").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:34279"; });
+  $("bridge-port-8080").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:8099"; });
+  $("bridge-port-9932").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:8080"; });
+  $("bridge-port-34279").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:9932"; });
 
   $("bridge-mode-chat").addEventListener("click", () => setBridgeMode("chat"));
   $("bridge-mode-image").addEventListener("click", () => setBridgeMode("image"));
