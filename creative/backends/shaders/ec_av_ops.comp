@@ -276,7 +276,6 @@ void main() {
 #ifdef OP_AV_CROSS_ATTN_F16
 layout(local_size_x = 64) in;
 shared float s_red[64];
-shared float s_out[128];
 void main() {
   uint pair = u.pad0 + gl_WorkGroupID.x;
   uint Lq = u.p0, Lkv = u.p1, Lq_pad = u.p2, Lkv_pad = u.p3, H = u.p4, D = u.p5, fl = u.p6;
@@ -458,5 +457,146 @@ void main() {
     load_quad(row, q, cols, fl, v);
     b_out1[u.o5 + out_row + q] = pack_i8x4(v, inv);
   }
+}
+#endif
+
+// =========================================================================
+// 7. OP_CAUSAL_CONV1D_SNAKE: Fused 1D Causal/Dilated Conv + Bias + Snake
+//    p0=Cin, p1=Cout, p2=T, p3=K, p4=dilation, p5=flags (bit0=has_bias, bit1=has_snake)
+//    b_in0=x[Cin,T] (f32 via u32), b_in1=w[Cout,Cin,K] (f32 via u32),
+//    b_in2=bias[Cout], b_in3=snake_alpha[Cout], b_out0=y[Cout,T]
+//    Grid: (ceil(T/128), Cout, 1), local_size_x = 128
+// =========================================================================
+#ifdef OP_CAUSAL_CONV1D_SNAKE
+layout(local_size_x = 128) in;
+void main() {
+  uint Cin = u.p0, Cout = u.p1, T = u.p2, K = u.p3, dil = u.p4, fl = u.p5;
+  uint t  = (u.pad0 + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+  uint oc = u.pad1 + gl_WorkGroupID.y;
+  if (t >= T || oc >= Cout) return;
+
+  float acc = ((fl & 1u) != 0u) ? b_in2[u.o2 + oc] : 0.0;
+  uint w_oc = oc * Cin * K;
+  for (uint ic = 0u; ic < Cin; ic++) {
+    uint x_ic = ic * T;
+    uint w_ic = w_oc + ic * K;
+    for (uint k = 0u; k < K; k++) {
+      int t_in = int(t) - int((K - 1u - k) * dil);
+      if (t_in >= 0) {
+        float xv = uintBitsToFloat(b_in0[u.o0 + x_ic + uint(t_in)]);
+        float wv = uintBitsToFloat(b_in1[u.o1 + w_ic + k]);
+        acc = fma(xv, wv, acc);
+      }
+    }
+  }
+  if ((fl & 2u) != 0u) {
+    float a = b_in3[u.o3 + oc];
+    if (abs(a) > 1e-6) {
+      float s = sin(a * acc);
+      acc += (s * s) / a;
+    }
+  }
+  b_out0[u.o4 + oc * T + t] = acc;
+}
+#endif
+
+// =========================================================================
+// 8. OP_ISTFT_OVERLAP_ADD: Zero-Atomic Gather iSTFT + Hann Overlap-Add
+//    p0=n_frames, p1=n_fft, p2=hop, p3=out_len
+//    b_in0=spec_re[F, n_bins] (f32 via u32), b_in1=spec_im[F, n_bins] (f32 via u32),
+//    b_in2=window[n_fft], b_out0=wav_out[out_len]
+//    Grid: (ceil(out_len/128), 1, 1), local_size_x = 128
+// =========================================================================
+#ifdef OP_ISTFT_OVERLAP_ADD
+layout(local_size_x = 128) in;
+void main() {
+  uint n_frames = u.p0, n_fft = u.p1, hop = u.p2, out_len = u.p3;
+  uint s = (u.pad0 + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+  if (s >= out_len) return;
+
+  uint half_n = n_fft >> 1u;
+  uint n_bins = half_n + 1u;
+  float inv_n = 1.0 / float(n_fft);
+  const float TWO_PI = 6.2831853071795864769;
+
+  int f_start = (s >= n_fft) ? int((s - n_fft) / hop + 1u) : 0;
+  int f_end   = min(int(n_frames) - 1, int(s / hop));
+
+  float num = 0.0;
+  float den = 0.0;
+  for (int f = f_start; f <= f_end; f++) {
+    uint n = s - uint(f) * hop;
+    if (n >= n_fft) continue;
+    uint f_off = uint(f) * n_bins;
+    float dc = uintBitsToFloat(b_in0[u.o0 + f_off]);
+    float nyq = uintBitsToFloat(b_in0[u.o0 + f_off + half_n]);
+    float xval = dc + (((n & 1u) != 0u) ? -nyq : nyq);
+    float base_ang = TWO_PI * float(n) * inv_n;
+    for (uint k = 1u; k < half_n; k++) {
+      float ang = base_ang * float(k);
+      float re = uintBitsToFloat(b_in0[u.o0 + f_off + k]);
+      float im = uintBitsToFloat(b_in1[u.o1 + f_off + k]);
+      xval += 2.0 * (re * cos(ang) - im * sin(ang));
+    }
+    xval *= inv_n;
+    float w = b_in2[u.o2 + n];
+    num = fma(w, xval, num);
+    den = fma(w, w, den);
+  }
+  b_out0[u.o4 + s] = (den > 1e-8) ? (num / den) : num;
+}
+#endif
+
+// =========================================================================
+// 9. OP_CAUSAL_CONV3D_TILED: GPU Tiled 3D Causal Video VAE Conv (Kt x 3 x 3)
+//    p0=Cin, p1=Cout, p2=T, p3=H, p4=W, p5=Kt, p6=flags (bit0=has_bias, bit1=apply_silu)
+//    b_in0=x[Cin,T,H,W] (f32 via u32), b_in1=w[Cout,Cin,Kt,3,3] (f32 via u32),
+//    b_in2=bias[Cout], b_out0=y[Cout,T,H,W]
+//    Grid: (ceil(T*H*W/128), Cout, 1), local_size_x = 128
+// =========================================================================
+#ifdef OP_CAUSAL_CONV3D_TILED
+layout(local_size_x = 128) in;
+void main() {
+  uint Cin = u.p0, Cout = u.p1, T = u.p2, H = u.p3, W = u.p4, Kt = u.p5, fl = u.p6;
+  uint sp_tot = T * H * W;
+  uint idx = (u.pad0 + gl_WorkGroupID.x) * 128u + gl_LocalInvocationID.x;
+  uint oc  = u.pad1 + gl_WorkGroupID.y;
+  if (idx >= sp_tot || oc >= Cout) return;
+
+  uint hw = H * W;
+  uint ot = idx / hw;
+  uint rem = idx - ot * hw;
+  int oy = int(rem / W);
+  int ox = int(rem % W);
+
+  float acc = ((fl & 1u) != 0u) ? b_in2[u.o2 + oc] : 0.0;
+  uint k_vol = Kt * 9u;
+  uint w_oc = oc * Cin * k_vol;
+
+  for (uint ic = 0u; ic < Cin; ic++) {
+    uint x_ic = ic * sp_tot;
+    uint w_ic = w_oc + ic * k_vol;
+    for (uint kt = 0u; kt < Kt; kt++) {
+      int it = int(ot) - int(Kt - 1u - kt);
+      if (it < 0) continue;
+      uint x_t = x_ic + uint(it) * hw;
+      uint w_t = w_ic + kt * 9u;
+      for (int ky = -1; ky <= 1; ky++) {
+        int iy = oy + ky;
+        if (iy < 0 || iy >= int(H)) continue;
+        uint x_y = x_t + uint(iy) * W;
+        uint w_y = w_t + uint(ky + 1) * 3u;
+        for (int kx = -1; kx <= 1; kx++) {
+          int ix = ox + kx;
+          if (ix < 0 || ix >= int(W)) continue;
+          float xv = uintBitsToFloat(b_in0[u.o0 + x_y + uint(ix)]);
+          float wv = uintBitsToFloat(b_in1[u.o1 + w_y + uint(kx + 1)]);
+          acc = fma(xv, wv, acc);
+        }
+      }
+    }
+  }
+  if ((fl & 2u) != 0u) acc = silu_f(acc);
+  b_out0[u.o4 + oc * sp_tot + idx] = acc;
 }
 #endif

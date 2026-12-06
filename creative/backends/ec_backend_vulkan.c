@@ -76,6 +76,9 @@ typedef enum {
   VK_PIPE_AV_CROSS_ATTN_F16,
   VK_PIPE_DWCONV3X3_SILU_F16,
   VK_PIPE_QUANT_ROW_I8,
+  VK_PIPE_CAUSAL_CONV1D_SNAKE,
+  VK_PIPE_ISTFT_OVERLAP_ADD,
+  VK_PIPE_CAUSAL_CONV3D_TILED,
   // T4 runtime-probed VK_KHR_cooperative_matrix (SPIR-V 1.6)
   VK_PIPE_COOP_GEMM_BF16,
   VK_PIPE_COOP_GEMM_F16,
@@ -896,6 +899,9 @@ static int vk_ensure_pipe_locked(ec_vk_pipe_id_t pid) {
     [VK_PIPE_AV_CROSS_ATTN_F16]   = { ec_spv_av_cross_attn_f16,       sizeof ec_spv_av_cross_attn_f16,       "main",                    0 },
     [VK_PIPE_DWCONV3X3_SILU_F16]  = { ec_spv_dwconv3x3_silu_f16,      sizeof ec_spv_dwconv3x3_silu_f16,      "main",                    0 },
     [VK_PIPE_QUANT_ROW_I8]        = { ec_spv_quant_row_i8,            sizeof ec_spv_quant_row_i8,            "main",                    0 },
+    [VK_PIPE_CAUSAL_CONV1D_SNAKE] = { ec_spv_causal_conv1d_snake,     sizeof ec_spv_causal_conv1d_snake,     "main",                    0 },
+    [VK_PIPE_ISTFT_OVERLAP_ADD]   = { ec_spv_istft_overlap_add,       sizeof ec_spv_istft_overlap_add,       "main",                    0 },
+    [VK_PIPE_CAUSAL_CONV3D_TILED] = { ec_spv_causal_conv3d_tiled,     sizeof ec_spv_causal_conv3d_tiled,     "main",                    0 },
     // T4 Cooperative Matrix shaders (GLSL -> SPIR-V 1.6, entry "main", wave32)
     [VK_PIPE_COOP_GEMM_BF16]      = { ec_spv_coop_gemm_bf16,          sizeof ec_spv_coop_gemm_bf16,          "main",                    1 },
     [VK_PIPE_COOP_GEMM_F16]       = { ec_spv_coop_gemm_f16,           sizeof ec_spv_coop_gemm_f16,           "main",                    1 },
@@ -1055,7 +1061,7 @@ cudaError_t ec_hal_get_device_props(cudaDeviceProp *prop, int device) {
   if (ec_hal_init() != 0 || !prop) return cudaErrorNotSupported;
   memset(prop, 0, sizeof *prop);
   const char *cm_tag = (g_vk.has_coop_bf16 || g_vk.has_coop_f16 || g_vk.has_coop_i8) ? "+CoopMat" : "";
-  snprintf(prop->name, sizeof prop->name, "%s (Vulkan%s%s)", g_vk.props.deviceName,
+  snprintf(prop->name, sizeof prop->name, "%.200s (Vulkan%s%s)", g_vk.props.deviceName,
            g_vk.use_dev_mirror ? " VRAM" : " Unified", cm_tag);
   prop->totalGlobalMem = g_vk.vram_total;
   prop->major = (int)VK_API_VERSION_MAJOR(g_vk.props.apiVersion);
@@ -2330,6 +2336,67 @@ int ec_backend_quant_row_i8(
                               src_f32, 4, NULL, 4,
                               dst_sc, 4, dst_i8, 4,
                               (uint32_t)rows, 1, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_causal_conv1d_snake_f32(
+    const float *x, const float *w, const float *bias, const float *snake_alpha,
+    float *y, int Cin, int Cout, int T, int K, int dilation, cudaStream_t stream) {
+  (void)stream;
+  if (!x || !w || !y || Cin <= 0 || Cout <= 0 || T <= 0 || K <= 0 || dilation <= 0) return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t fl = (bias ? 1u : 0u) | (snake_alpha ? 2u : 0u);
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = {
+    .p0 = (uint32_t)Cin, .p1 = (uint32_t)Cout, .p2 = (uint32_t)T,
+    .p3 = (uint32_t)K, .p4 = (uint32_t)dilation, .p5 = fl
+  };
+  int rc = vk_dispatch_locked(VK_PIPE_CAUSAL_CONV1D_SNAKE, &p,
+                              x, 4, w, 4, bias, 4, snake_alpha, 4, y, 4, NULL, 4,
+                              ((uint32_t)T + 127u) / 128u, (uint32_t)Cout, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_istft_overlap_add_f32(
+    const float *spec_re, const float *spec_im, const float *window,
+    float *wav_out, int n_frames, int n_fft, int hop, cudaStream_t stream) {
+  (void)stream;
+  if (!spec_re || !spec_im || !window || !wav_out ||
+      n_frames <= 0 || n_fft < 4 || (n_fft & 1) || hop <= 0 || hop > n_fft)
+    return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t out_len = (uint32_t)(n_frames - 1) * (uint32_t)hop + (uint32_t)n_fft;
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = {
+    .p0 = (uint32_t)n_frames, .p1 = (uint32_t)n_fft,
+    .p2 = (uint32_t)hop, .p3 = out_len
+  };
+  int rc = vk_dispatch_locked(VK_PIPE_ISTFT_OVERLAP_ADD, &p,
+                              spec_re, 4, spec_im, 4, window, 4, NULL, 4, wav_out, 4, NULL, 4,
+                              (out_len + 127u) / 128u, 1, 1);
+  pthread_mutex_unlock(&g_vk.mu);
+  return rc;
+}
+
+int ec_backend_causal_conv3d_tiled_f32(
+    const float *x, const float *w, const float *bias,
+    float *y, int Cin, int Cout, int T, int H, int W, int Kt,
+    int apply_silu, cudaStream_t stream) {
+  (void)stream;
+  if (!x || !w || !y || Cin <= 0 || Cout <= 0 || T <= 0 || H <= 0 || W <= 0 || Kt <= 0) return -1;
+  if (ec_hal_init() != 0) return -1;
+  uint32_t sp_tot = (uint32_t)T * (uint32_t)H * (uint32_t)W;
+  uint32_t fl = (bias ? 1u : 0u) | (apply_silu ? 2u : 0u);
+  pthread_mutex_lock(&g_vk.mu);
+  ec_vk_params_t p = {
+    .p0 = (uint32_t)Cin, .p1 = (uint32_t)Cout, .p2 = (uint32_t)T,
+    .p3 = (uint32_t)H, .p4 = (uint32_t)W, .p5 = (uint32_t)Kt, .p6 = fl
+  };
+  int rc = vk_dispatch_locked(VK_PIPE_CAUSAL_CONV3D_TILED, &p,
+                              x, 4, w, 4, bias, 4, NULL, 4, y, 4, NULL, 4,
+                              (sp_tot + 127u) / 128u, (uint32_t)Cout, 1);
   pthread_mutex_unlock(&g_vk.mu);
   return rc;
 }

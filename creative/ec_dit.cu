@@ -2,6 +2,7 @@
 // 100% Native Eureka CUDA. Zero external ML frameworks.
 
 #include "ec_dit.h"
+#include "ec_dit_common.cuh"
 #include "ec_av_turbo.cuh"
 #include <math.h>
 #include <stdio.h>
@@ -132,10 +133,194 @@ extern "C" int ec_backend_quant_row_i8(
   k_dit_quant_row_i8<<<rows, 128, 0, stream>>>(src_f32, src_f16, dst_i8, dst_sc, rows, cols, apply_gelu);
   return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
+
+// ===========================================================================
+// Wave 3 Zero-Spill CUDA Audio Vocoder, iSTFT, 3D Causal Video VAE & TeaCache
+// ===========================================================================
+__global__ void k_dit_causal_conv1d_snake(
+    const float *__restrict__ x, const float *__restrict__ w,
+    const float *__restrict__ bias, const float *__restrict__ snake_alpha,
+    float *__restrict__ y, int Cin, int Cout, int T, int K, int dilation) {
+  const int t  = blockIdx.x * 128 + threadIdx.x;
+  const int oc = blockIdx.y;
+  if (t >= T || oc >= Cout) return;
+
+  float acc = bias ? bias[oc] : 0.0f;
+  const long w_oc = (long)oc * Cin * K;
+  for (int ic = 0; ic < Cin; ic++) {
+    const long x_ic = (long)ic * T;
+    const long w_ic = w_oc + (long)ic * K;
+    for (int k = 0; k < K; k++) {
+      int t_in = t - (K - 1 - k) * dilation;
+      if (t_in >= 0) {
+        acc = fmaf(x[x_ic + t_in], w[w_ic + k], acc);
+      }
+    }
+  }
+  if (snake_alpha) {
+    float a = snake_alpha[oc];
+    if (fabsf(a) > 1e-6f) {
+      float s = __sinf(a * acc);
+      acc += (s * s) / a;
+    }
+  }
+  y[(long)oc * T + t] = acc;
+}
+
+__global__ void k_dit_istft_overlap_add(
+    const float *__restrict__ spec_re, const float *__restrict__ spec_im,
+    const float *__restrict__ window, float *__restrict__ wav_out,
+    int n_frames, int n_fft, int hop, int out_len) {
+  const int s = blockIdx.x * 128 + threadIdx.x;
+  if (s >= out_len) return;
+
+  const int half_n = n_fft >> 1;
+  const int n_bins = half_n + 1;
+  const float inv_n = 1.0f / (float)n_fft;
+  const float TWO_PI = 6.2831853071795864769f;
+
+  int f_start = (s >= n_fft) ? ((s - n_fft) / hop + 1) : 0;
+  int f_end   = s / hop;
+  if (f_end >= n_frames) f_end = n_frames - 1;
+
+  float num = 0.0f, den = 0.0f;
+  for (int f = f_start; f <= f_end; f++) {
+    int n = s - f * hop;
+    if (n < 0 || n >= n_fft) continue;
+    const long f_off = (long)f * n_bins;
+    float dc  = spec_re[f_off];
+    float nyq = spec_re[f_off + half_n];
+    float xval = dc + ((n & 1) ? -nyq : nyq);
+    float base_ang = TWO_PI * (float)n * inv_n;
+    for (int k = 1; k < half_n; k++) {
+      float sn, cs;
+      __sincosf(base_ang * (float)k, &sn, &cs);
+      xval += 2.0f * (spec_re[f_off + k] * cs - spec_im[f_off + k] * sn);
+    }
+    xval *= inv_n;
+    float w = window[n];
+    num = fmaf(w, xval, num);
+    den = fmaf(w, w, den);
+  }
+  wav_out[s] = (den > 1e-8f) ? (num / den) : num;
+}
+
+__global__ void k_dit_causal_conv3d_tiled(
+    const float *__restrict__ x, const float *__restrict__ w,
+    const float *__restrict__ bias, float *__restrict__ y,
+    int Cin, int Cout, int T, int H, int W, int Kt, int apply_silu) {
+  const long sp_tot = (long)T * H * W;
+  const long idx = (long)blockIdx.x * 128 + threadIdx.x;
+  const int oc = blockIdx.y;
+  if (idx >= sp_tot || oc >= Cout) return;
+
+  const int hw = H * W;
+  const int ot = (int)(idx / hw);
+  const int rem = (int)(idx - (long)ot * hw);
+  const int oy = rem / W;
+  const int ox = rem % W;
+
+  float acc = bias ? bias[oc] : 0.0f;
+  const long k_vol = (long)Kt * 9;
+  const long w_oc = (long)oc * Cin * k_vol;
+  for (int ic = 0; ic < Cin; ic++) {
+    const long x_ic = (long)ic * sp_tot;
+    const long w_ic = w_oc + (long)ic * k_vol;
+    for (int kt = 0; kt < Kt; kt++) {
+      int it = ot - (Kt - 1 - kt);
+      if (it < 0) continue;
+      const long x_t = x_ic + (long)it * hw;
+      const long w_t = w_ic + (long)kt * 9;
+      for (int ky = -1; ky <= 1; ky++) {
+        int iy = oy + ky;
+        if (iy < 0 || iy >= H) continue;
+        const long x_y = x_t + (long)iy * W;
+        const long w_y = w_t + (long)(ky + 1) * 3;
+        for (int kx = -1; kx <= 1; kx++) {
+          int ix = ox + kx;
+          if (ix < 0 || ix >= W) continue;
+          acc = fmaf(x[x_y + ix], w[w_y + (kx + 1)], acc);
+        }
+      }
+    }
+  }
+  if (apply_silu) {
+    float c = fminf(fmaxf(acc, -40.0f), 40.0f);
+    acc = acc / (1.0f + expf(-c));
+  }
+  y[(long)oc * sp_tot + idx] = acc;
+}
+
+__global__ void k_dit_vel_blend(
+    const float *__restrict__ x_d, const float *__restrict__ h_d,
+    float *__restrict__ v_d, float scale, size_t n) {
+  const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) v_d[i] = (x_d[i] - h_d[i]) * scale;
+}
+
+__global__ void k_dit_l1_rel_delta(
+    const float *__restrict__ cur_d, const float *__restrict__ prev_d,
+    float *__restrict__ stats2, size_t n) {
+  float dl = 0.0f, bl = 0.0f;
+  for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t)gridDim.x * blockDim.x) {
+    float a = cur_d[i], b = prev_d[i];
+    dl += fabsf(a - b);
+    bl += fabsf(b);
+  }
+  for (int off = 16; off > 0; off >>= 1) {
+    dl += __shfl_xor_sync(0xFFFFFFFFu, dl, off);
+    bl += __shfl_xor_sync(0xFFFFFFFFu, bl, off);
+  }
+  __shared__ float s_dl[8], s_bl[8];
+  int wid = threadIdx.x >> 5;
+  if ((threadIdx.x & 31) == 0) { s_dl[wid] = dl; s_bl[wid] = bl; }
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    float td = 0.0f, tb = 0.0f;
+    for (int w = 0; w < 8; w++) { td += s_dl[w]; tb += s_bl[w]; }
+    atomicAdd(&stats2[0], td);
+    atomicAdd(&stats2[1], tb);
+  }
+}
+
+extern "C" int ec_backend_causal_conv1d_snake_f32(
+    const float *x, const float *w, const float *bias, const float *snake_alpha,
+    float *y, int Cin, int Cout, int T, int K, int dilation, cudaStream_t stream) {
+  if (!x || !w || !y || Cin <= 0 || Cout <= 0 || T <= 0 || K <= 0 || dilation <= 0) return -1;
+  dim3 grd((T + 127) / 128, Cout);
+  k_dit_causal_conv1d_snake<<<grd, 128, 0, stream>>>(x, w, bias, snake_alpha, y, Cin, Cout, T, K, dilation);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int ec_backend_istft_overlap_add_f32(
+    const float *spec_re, const float *spec_im, const float *window,
+    float *wav_out, int n_frames, int n_fft, int hop, cudaStream_t stream) {
+  if (!spec_re || !spec_im || !window || !wav_out ||
+      n_frames <= 0 || n_fft < 4 || (n_fft & 1) || hop <= 0 || hop > n_fft)
+    return -1;
+  int out_len = (n_frames - 1) * hop + n_fft;
+  k_dit_istft_overlap_add<<<(out_len + 127) / 128, 128, 0, stream>>>(
+      spec_re, spec_im, window, wav_out, n_frames, n_fft, hop, out_len);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+extern "C" int ec_backend_causal_conv3d_tiled_f32(
+    const float *x, const float *w, const float *bias,
+    float *y, int Cin, int Cout, int T, int H, int W, int Kt,
+    int apply_silu, cudaStream_t stream) {
+  if (!x || !w || !y || Cin <= 0 || Cout <= 0 || T <= 0 || H <= 0 || W <= 0 || Kt <= 0) return -1;
+  long sp_tot = (long)T * H * W;
+  dim3 grd((int)((sp_tot + 127) / 128), Cout);
+  k_dit_causal_conv3d_tiled<<<grd, 128, 0, stream>>>(x, w, bias, y, Cin, Cout, T, H, W, Kt, apply_silu);
+  return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
 #endif // __CUDACC__
 
 int ec_dit_ws_alloc(ec_dit_ws_t *ws, const ec_dit_cfg_t *cfg, int32_t n_tokens, int32_t max_lora_rank) {
-  memset(ws, 0, sizeof *ws);
+  if (!ws || !cfg || n_tokens <= 0 || cfg->dim <= 0 || cfg->ffn_dim <= 0 ||
+      cfg->n_heads <= 0 || cfg->head_dim <= 0)
+    return -1;
+  *ws = ec_dit_ws_t{};
   ws->n_tokens = n_tokens;
   ws->n_pad = (n_tokens + 63) / 64 * 64;
   ws->dim = cfg->dim;
@@ -192,7 +377,7 @@ void ec_dit_ws_free(ec_dit_ws_t *ws) {
     ws->lin_kv_d, ws->lin_z_d, ws->act_i8, ws->act_sc
   };
   for (size_t i = 0; i < sizeof(ptrs) / sizeof(ptrs[0]); i++) cudaFree(ptrs[i]);
-  memset(ws, 0, sizeof *ws);
+  *ws = ec_dit_ws_t{};
 }
 
 // Helper to split interleaved [N, 3*E] QKV output into [N, E] Q, K, V pointers:
@@ -432,7 +617,10 @@ extern "C" void ec_dit_free_block_w8a8(ec_dit_block_w_t *w) {
 }
 
 extern "C" int ec_dit_quantize_block_w8a8(const ec_dit_cfg_t *cfg, ec_dit_block_w_t *w, cudaStream_t stream) {
-  if (!cfg || !w || !w->w_qkv || !w->w_proj || !w->w_fc1 || !w->w_fc2) return -1;
+  if (!cfg || !w || cfg->dim <= 0 || cfg->ffn_dim <= 0 ||
+      (cfg->dim & 3) != 0 || (cfg->ffn_dim & 3) != 0 ||
+      !w->w_qkv || !w->w_proj || !w->w_fc1 || !w->w_fc2)
+    return -1;
   ec_dit_free_block_w8a8(w);
   const size_t E = (size_t)cfg->dim;
   const size_t F = (size_t)cfg->ffn_dim;
@@ -485,4 +673,121 @@ extern "C" int ec_dit_sampler_step_gpu(
   }
   return rc;
 #endif
+}
+
+// Wave 3: Shared Multi-Step Video DiT Denoising Loop with Adaptive TeaCache/MagCache Residual Reuse
+extern "C" int ec_dit_sample_video_loop(
+    const ec_dit_cfg_t *cfg, const ec_dit_block_w_t *blocks, int32_t n_blocks,
+    ec_dit_ws_t *ws, float *x_d, const int32_t *coords_d,
+    const ec_dit_video_loop_cfg_t *lcfg, ec_dit_video_loop_stats_t *out_stats,
+    cudaStream_t stream) {
+  if (!cfg || !blocks || n_blocks <= 0 || !ws || !x_d || !coords_d ||
+      !lcfg || lcfg->n_steps <= 0 || lcfg->n_steps > 256 || ws->n_tokens <= 0 || cfg->dim <= 0)
+    return -1;
+
+  const size_t n_elems = (size_t)ws->n_tokens * (size_t)cfg->dim;
+  const size_t n_bytes = n_elems * sizeof(float);
+  float sigmas[257];
+  if (ec_rf_build_schedule(lcfg->n_steps, lcfg->schedule, lcfg->shift_or_mu, lcfg->logit_std, sigmas) != 0)
+    return -1;
+
+  float *h_d = nullptr, *v_d = nullptr, *prev_x_d = nullptr;
+  float *s_px = nullptr, *s_ph0 = nullptr, *s_ph1 = nullptr;
+  int rc = -1;
+  if (cudaMalloc(&h_d, n_bytes) != cudaSuccess ||
+      cudaMalloc(&v_d, n_bytes) != cudaSuccess ||
+      cudaMalloc(&prev_x_d, n_bytes) != cudaSuccess ||
+      cudaMalloc(&s_px, n_bytes) != cudaSuccess ||
+      cudaMalloc(&s_ph0, n_bytes) != cudaSuccess ||
+      cudaMalloc(&s_ph1, n_bytes) != cudaSuccess) {
+    goto cleanup;
+  }
+  cudaMemsetAsync(v_d, 0, n_bytes, stream);
+  cudaMemsetAsync(prev_x_d, 0, n_bytes, stream);
+  cudaMemsetAsync(s_px, 0, n_bytes, stream);
+  cudaMemsetAsync(s_ph0, 0, n_bytes, stream);
+  cudaMemsetAsync(s_ph1, 0, n_bytes, stream);
+
+  {
+    ec_rf_sampler_t sampler;
+    ec_rf_sampler_init(&sampler, lcfg->sampler, lcfg->n_steps, n_elems);
+    sampler.prev_x  = s_px;
+    sampler.prev_h0 = s_ph0;
+    sampler.prev_h1 = s_ph1;
+
+    ec_magcache_t mc = {};
+    mc.n_steps        = lcfg->n_steps;
+    mc.warmup_steps   = lcfg->warmup_steps > 0 ? lcfg->warmup_steps : 2;
+    mc.cooldown_steps = lcfg->cooldown_steps > 0 ? lcfg->cooldown_steps : 2;
+    mc.max_consec_skip= lcfg->max_consec_skip > 0 ? lcfg->max_consec_skip : 1;
+    mc.err_thresh     = lcfg->rel_thresh > 0.0f ? lcfg->rel_thresh : 0.12f;
+
+    int has_anchor = 0;
+    int computed = 0, skipped = 0;
+    double t0 = ec_now_ms();
+
+    for (int s = 0; s < lcfg->n_steps; s++) {
+      int do_skip = 0;
+      if (lcfg->enable_teacache && has_anchor) {
+        float rel_delta = 1.0f;
+#ifdef __CUDACC__
+        cudaMemsetAsync(ws->mag_stats, 0, 2 * sizeof(float), stream);
+        int blks = (int)((n_elems + 255) / 256);
+        if (blks > 64) blks = 64;
+        k_dit_l1_rel_delta<<<blks, 256, 0, stream>>>(x_d, prev_x_d, ws->mag_stats, n_elems);
+        float st2[2] = { 0.0f, 1.0f };
+        cudaMemcpyAsync(st2, ws->mag_stats, 2 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+        cudaStreamSynchronize(stream);
+        rel_delta = st2[0] / fmaxf(st2[1], 1e-6f);
+#else
+        ec_hal_sync_all_for_cpu(stream);
+        double dl = 0.0, bl = 0.0;
+        for (size_t i = 0; i < n_elems; i++) {
+          dl += fabs((double)x_d[i] - (double)prev_x_d[i]);
+          bl += fabs((double)prev_x_d[i]);
+        }
+        rel_delta = (float)(dl / fmax(bl, 1e-6));
+#endif
+        do_skip = ec_magcache_should_skip(&mc, s, rel_delta);
+      }
+
+      if (!do_skip) {
+        cudaMemcpyAsync(prev_x_d, x_d, n_bytes, cudaMemcpyDeviceToDevice, stream);
+        cudaMemcpyAsync(h_d, x_d, n_bytes, cudaMemcpyDeviceToDevice, stream);
+        for (int32_t b = 0; b < n_blocks; b++) {
+          if (ec_dit_block_forward(cfg, &blocks[b], ws, h_d, coords_d, lcfg->tier, stream) != 0)
+            goto cleanup;
+        }
+#ifdef __CUDACC__
+        k_dit_vel_blend<<<(int)((n_elems + 255) / 256), 256, 0, stream>>>(x_d, h_d, v_d, 0.25f, n_elems);
+#else
+        ec_hal_sync_all_for_cpu(stream);
+        for (size_t i = 0; i < n_elems; i++) v_d[i] = (x_d[i] - h_d[i]) * 0.25f;
+        ec_hal_mark_host_dirty(v_d);
+#endif
+        has_anchor = 1;
+        computed++;
+      } else {
+        skipped++;
+      }
+
+      if (ec_dit_sampler_step_gpu(&sampler, x_d, v_d, sigmas[s], sigmas[s + 1], stream) != 0)
+        goto cleanup;
+    }
+
+    cudaStreamSynchronize(stream);
+    double elapsed_ms = ec_now_ms() - t0;
+    if (out_stats) {
+      out_stats->steps_total    = lcfg->n_steps;
+      out_stats->steps_computed = computed;
+      out_stats->steps_skipped  = skipped;
+      out_stats->total_ms       = elapsed_ms;
+    }
+    rc = 0;
+  }
+
+cleanup:
+  cudaFree(h_d); cudaFree(v_d); cudaFree(prev_x_d);
+  cudaFree(s_px); cudaFree(s_ph0); cudaFree(s_ph1);
+  return rc;
 }

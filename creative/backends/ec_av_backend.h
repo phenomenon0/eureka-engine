@@ -42,6 +42,27 @@ int ec_backend_quant_row_i8(
     int8_t *dst_i8, float *dst_sc,
     int rows, int cols, int apply_gelu, cudaStream_t stream);
 
+// 5. Wave 3: Fused GPU 1D Causal/Dilated Conv1D + Snake Activation (Oobleck / BigVGAN / Stable Audio)
+//    x[Cin, T], w[Cout, Cin, K], optional bias[Cout], optional snake_alpha[Cout] -> y[Cout, T]
+//    When snake_alpha != NULL: y = v + sin^2(alpha * v) / alpha
+int ec_backend_causal_conv1d_snake_f32(
+    const float *x, const float *w, const float *bias, const float *snake_alpha,
+    float *y, int Cin, int Cout, int T, int K, int dilation, cudaStream_t stream);
+
+// 6. Wave 3: Zero-Atomic Gather GPU iSTFT + Windowed Overlap-Add Synthesis (Vocos / ACE-Step / LTX-2.3)
+//    spec_re[n_frames, n_fft/2 + 1], spec_im[n_frames, n_fft/2 + 1], window[n_fft]
+//    -> wav[(n_frames - 1) * hop + n_fft]
+int ec_backend_istft_overlap_add_f32(
+    const float *spec_re, const float *spec_im, const float *window,
+    float *wav_out, int n_frames, int n_fft, int hop, cudaStream_t stream);
+
+// 7. Wave 3: GPU-Resident Tiled 3D Causal Video VAE Conv (Kt x 3 x 3 + optional bias + optional SiLU)
+//    x[Cin, T, H, W], w[Cout, Cin, Kt, 3, 3], optional bias[Cout] -> y[Cout, T, H, W]
+int ec_backend_causal_conv3d_tiled_f32(
+    const float *x, const float *w, const float *bias,
+    float *y, int Cin, int Cout, int T, int H, int W, int Kt,
+    int apply_silu, cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

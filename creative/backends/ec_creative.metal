@@ -1022,6 +1022,18 @@ struct EcQuantRowI8Args {
   uint rows, cols, src_is_f16, apply_gelu;
 };
 
+struct EcCausalConv1dSnakeArgs {
+  uint Cin, Cout, T, K, dilation, has_bias, has_snake;
+};
+
+struct EcIstftArgs {
+  uint n_frames, n_fft, hop, out_len;
+};
+
+struct EcCausalConv3dArgs {
+  uint Cin, Cout, T, H, W, Kt, has_bias, apply_silu;
+};
+
 // 1. Sana O(N * D^2) Pass 1: 16x16 tiled ReLU(K)^T @ V + Z (zero float atomics!)
 kernel void k_metal_sana_kv_accum(
     device const half      *K    [[buffer(0)]],
@@ -1352,4 +1364,123 @@ kernel void k_metal_quant_row_i8(
     if (args.apply_gelu) v = ec_gelu(v);
     dst_i8[base + c] = char(clamp(int(rint(v * inv)), -127, 127));
   }
+}
+
+// 7. Wave 3: Fused 1D Causal/Dilated Conv + Bias + Snake Activation (Oobleck / BigVGAN / Stable Audio)
+kernel void k_metal_causal_conv1d_snake(
+    device const float              *x           [[buffer(0)]],
+    device const float              *w           [[buffer(1)]],
+    device const float              *bias        [[buffer(2)]],
+    device const float              *snake_alpha [[buffer(3)]],
+    device float                    *y           [[buffer(4)]],
+    constant EcCausalConv1dSnakeArgs &args       [[buffer(5)]],
+    uint2 gid                                    [[thread_position_in_grid]]) {
+  const uint t  = gid.x;
+  const uint oc = gid.y;
+  if (t >= args.T || oc >= args.Cout) return;
+
+  float acc = args.has_bias ? bias[oc] : 0.0f;
+  const ulong w_oc = ulong(oc) * args.Cin * args.K;
+  for (uint ic = 0u; ic < args.Cin; ic++) {
+    const ulong x_ic = ulong(ic) * args.T;
+    const ulong w_ic = w_oc + ulong(ic) * args.K;
+    for (uint k = 0u; k < args.K; k++) {
+      int t_in = int(t) - int((args.K - 1u - k) * args.dilation);
+      if (t_in >= 0) {
+        acc = fma(x[x_ic + ulong(t_in)], w[w_ic + k], acc);
+      }
+    }
+  }
+  if (args.has_snake) {
+    float a = snake_alpha[oc];
+    if (abs(a) > 1e-6f) {
+      float s = sin(a * acc);
+      acc += (s * s) / a;
+    }
+  }
+  y[ulong(oc) * args.T + t] = acc;
+}
+
+// 8. Wave 3: Zero-Atomic Gather iSTFT + Windowed Overlap-Add Synthesis
+kernel void k_metal_istft_overlap_add(
+    device const float  *spec_re [[buffer(0)]],
+    device const float  *spec_im [[buffer(1)]],
+    device const float  *window  [[buffer(2)]],
+    device float        *wav_out [[buffer(3)]],
+    constant EcIstftArgs &args   [[buffer(4)]],
+    uint s                       [[thread_position_in_grid]]) {
+  if (s >= args.out_len) return;
+  const uint half_n = args.n_fft >> 1u;
+  const uint n_bins = half_n + 1u;
+  const float inv_n = 1.0f / float(args.n_fft);
+  const float TWO_PI = 6.2831853071795864769f;
+
+  int f_start = (s >= args.n_fft) ? int((s - args.n_fft) / args.hop + 1u) : 0;
+  int f_end   = min(int(args.n_frames) - 1, int(s / args.hop));
+  float num = 0.0f, den = 0.0f;
+  for (int f = f_start; f <= f_end; f++) {
+    uint n = s - uint(f) * args.hop;
+    if (n >= args.n_fft) continue;
+    ulong f_off = ulong(f) * n_bins;
+    float dc  = spec_re[f_off];
+    float nyq = spec_re[f_off + half_n];
+    float xval = dc + (((n & 1u) != 0u) ? -nyq : nyq);
+    float base_ang = TWO_PI * float(n) * inv_n;
+    for (uint k = 1u; k < half_n; k++) {
+      float ang = base_ang * float(k);
+      xval += 2.0f * (spec_re[f_off + k] * cos(ang) - spec_im[f_off + k] * sin(ang));
+    }
+    xval *= inv_n;
+    float w = window[n];
+    num = fma(w, xval, num);
+    den = fma(w, w, den);
+  }
+  wav_out[s] = (den > 1e-8f) ? (num / den) : num;
+}
+
+// 9. Wave 3: GPU Tiled 3D Causal Video VAE Conv (Kt x 3 x 3 + Bias + Optional SiLU)
+kernel void k_metal_causal_conv3d_tiled(
+    device const float       *x    [[buffer(0)]],
+    device const float       *w    [[buffer(1)]],
+    device const float       *bias [[buffer(2)]],
+    device float             *y    [[buffer(3)]],
+    constant EcCausalConv3dArgs &args [[buffer(4)]],
+    uint2 gid                      [[thread_position_in_grid]]) {
+  const ulong sp_tot = ulong(args.T) * args.H * args.W;
+  const uint idx = gid.x;
+  const uint oc  = gid.y;
+  if (ulong(idx) >= sp_tot || oc >= args.Cout) return;
+
+  const uint hw  = args.H * args.W;
+  const uint ot  = idx / hw;
+  const uint rem = idx - ot * hw;
+  const int  oy  = int(rem / args.W);
+  const int  ox  = int(rem % args.W);
+
+  float acc = args.has_bias ? bias[oc] : 0.0f;
+  const ulong k_vol = ulong(args.Kt) * 9ul;
+  const ulong w_oc  = ulong(oc) * args.Cin * k_vol;
+  for (uint ic = 0u; ic < args.Cin; ic++) {
+    const ulong x_ic = ulong(ic) * sp_tot;
+    const ulong w_ic = w_oc + ulong(ic) * k_vol;
+    for (uint kt = 0u; kt < args.Kt; kt++) {
+      int it = int(ot) - int(args.Kt - 1u - kt);
+      if (it < 0) continue;
+      const ulong x_t = x_ic + ulong(it) * hw;
+      const ulong w_t = w_ic + ulong(kt) * 9ul;
+      for (int ky = -1; ky <= 1; ky++) {
+        int iy = oy + ky;
+        if (iy < 0 || iy >= int(args.H)) continue;
+        const ulong x_y = x_t + ulong(iy) * args.W;
+        const ulong w_y = w_t + ulong(ky + 1) * 3ul;
+        for (int kx = -1; kx <= 1; kx++) {
+          int ix = ox + kx;
+          if (ix < 0 || ix >= int(args.W)) continue;
+          acc = fma(x[x_y + ulong(ix)], w[w_y + ulong(kx + 1)], acc);
+        }
+      }
+    }
+  }
+  if (args.apply_silu) acc = ec_silu(clamp(acc, -40.0f, 40.0f));
+  y[ulong(oc) * sp_tot + idx] = acc;
 }

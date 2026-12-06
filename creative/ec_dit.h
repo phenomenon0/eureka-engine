@@ -153,6 +153,34 @@ int ec_dit_sampler_step_gpu(
     ec_rf_sampler_t *s, float *x_d, const float *v_d,
     float sigma_cur, float sigma_next, cudaStream_t stream);
 
+// Wave 3: Shared Multi-Step Video DiT Denoising Loop with Adaptive TeaCache/MagCache Residual Reuse
+typedef struct {
+  int32_t              n_steps;
+  ec_rf_sampler_kind_t sampler;
+  ec_rf_sched_kind_t   schedule;
+  float                shift_or_mu;
+  float                logit_std;
+  int32_t              enable_teacache;
+  int32_t              warmup_steps;
+  int32_t              cooldown_steps;
+  int32_t              max_consec_skip;
+  float                rel_thresh;
+  ec_tier_t            tier;
+} ec_dit_video_loop_cfg_t;
+
+typedef struct {
+  int32_t steps_total;
+  int32_t steps_computed;
+  int32_t steps_skipped;
+  double  total_ms;
+} ec_dit_video_loop_stats_t;
+
+int ec_dit_sample_video_loop(
+    const ec_dit_cfg_t *cfg, const ec_dit_block_w_t *blocks, int32_t n_blocks,
+    ec_dit_ws_t *ws, float *x_d, const int32_t *coords_d,
+    const ec_dit_video_loop_cfg_t *lcfg, ec_dit_video_loop_stats_t *out_stats,
+    cudaStream_t stream);
+
 #ifdef __cplusplus
 }
 #endif

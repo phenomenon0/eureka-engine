@@ -79,6 +79,11 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "FLUX.1-dev (19+38 MMDiT) · 20 steps · CFG 3.5", "flux1_dev_bf16", "", 0.0f, 1024, 1024, 20, 1971, 1
   },
   {
+    "flux1-schnell-4step-turbo", "FLUX.1-Schnell 12B — 4-Step Distilled Ultra-Fast", "Editorial", "image",
+    "Crisp medium-format architectural photograph of a glass conservatory filled with rare ferns under dramatic overcast Nordic skylight, fine botanical leaf veins, natural film tonality, Hasselblad 80mm f/2.8",
+    "FLUX.1-Schnell (4-Step Distilled MMDiT) · Zero CFG", "flux1_schnell_bf16", "", 0.0f, 1024, 1024, 4, 1994, 1
+  },
+  {
     "sd35-large-mmditx-arch", "SD 3.5 Large MMDiT-X — Dual-Attn Architecture", "Architecture", "image",
     "Sun-drenched modernist limestone museum atrium with monumental curved skylight casting crisp geometric light ribs across travertine floor, architectural digest photography, 24mm tilt-shift f/8",
     "SD 3.5 Large MMDiT-X · Dual Img Attn + QK-Norm", "sd35_large_mmditx_bf16", "", 0.0f, 1024, 1024, 28, 3501, 1
@@ -149,6 +154,16 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "Synchronized audiovisual performance of a jazz drummer playing brushed snare and ride cymbal inside a dimly lit Tokyo vinyl lounge, drumsticks striking bronze cymbals in exact millisecond beat sync with crisp stereo room acoustics, 35mm cinema 24fps",
     "LTX-2.3 Dual-Stream A/V · Bidir Cross-Attn · UniPC 16 steps", "ltx2_5_dual_av_bf16", "", 0.0f, 1280, 704, 16, 2308, 1
   },
+  {
+    "mochi1-asymmdit-cinema-30fps", "Mochi-1 AsymmDiT 10B — Fluid 30fps Motion Cinema", "Video", "video",
+    "Sweeping 30fps tracking shot of a translucent bioluminescent jellyfish pulsing gracefully through deep midnight indigo ocean currents, delicate trailing tentacles catching caustic shafts of moonlight, macro underwater cinema",
+    "Mochi-1 AsymmDiT 10B · 30fps · UniPC 16 steps", "mochi1_asymmdit_bf16", "", 0.0f, 848, 480, 16, 3001, 1
+  },
+  {
+    "wan22-vace-depth-control", "Wan 2.2 VACE Control — Depth & Motion-Guided Video", "Video Control", "video",
+    "Depth-locked and motion-conditioned architectural dolly glide through a sunlit concrete museum gallery with geometric shadows sliding smoothly across limestone columns, crisp rectilinear geometry, BT.709 24fps",
+    "Wan 2.2 VACE Control Branch + MoE · DPM++ 2M 16 steps", "wan2.2_vace_control_bf16", "", 0.0f, 1280, 704, 16, 2244, 1
+  },
   // --- 3D Assets (TRELLIS.2 1.3B + 1024px Telephoto Softbox Ref + Taubin + COLOR_0 PBR) (4) ---
   {
     "hero-3d-prop", "3D Hero PBR Prop — Espresso Machine", "3D Asset", "3d",
@@ -200,6 +215,11 @@ static const ec_recipe_t BUILTIN_RECIPES[] = {
     "afrobeats-amapiano-groove", "Afrobeats & Amapiano — Log Drum Groove", "Music Groove", "music",
     "modern Afrobeats Amapiano fusion, bouncy deep log drum bassline, silky electric guitar riffs, shakers and crisp rimshots, lush Rhodes chords, sunlit Lagos rooftop summer energy, 112 BPM, E minor",
     "112 BPM · E minor · Naija Legacy LoRA", "acestep_v15_turbo_bf16", "acestep-afro-amapiano-nf4", 0.85f, 0, 0, 8, 112, 1
+  },
+  {
+    "stable-audio-open-foley-44k", "Stable Audio Open DiT — 44.1kHz Stereo Foley & SFX", "Audio SFX", "music",
+    "crisp binaural field recording of heavy autumn rain pattering on a cedar cabin roof with distant rolling thunder, crackling hearth embers, and delicate wind chimes, 44.1kHz stereo Oobleck Snake master",
+    "Stable Audio Open 1D DiT · GPU Snake Vocoder · 16 steps", "stable_audio_open_bf16", "", 0.0f, 0, 0, 16, 4410, 1
   }
 };
 
@@ -326,8 +346,13 @@ int ec_recipes_delete_user(ec_recipe_lib_t *lib, const char *id) {
 }
 
 int ec_recipes_to_json(const ec_recipe_lib_t *lib, char *buf, size_t cap) {
-  int n = snprintf(buf, cap, "{\"count\":%d,\"recipes\":[", lib->count);
-  for (int i = 0; i < lib->count && (size_t)n < cap - 1024; i++) {
+  if (!lib || !buf || cap == 0) return 0;
+  size_t pos = 0;
+  int w = snprintf(buf, cap, "{\"count\":%d,\"recipes\":[", lib->count);
+  if (w < 0) { buf[0] = '\0'; return 0; }
+  if ((size_t)w >= cap) return (int)(cap - 1);
+  pos = (size_t)w;
+  for (int i = 0; i < lib->count && cap > pos + 1024; i++) {
     const ec_recipe_t *r = &lib->items[i];
     char ep[1536], en[192], ec[256], eck[256], el[256];
     json_esc(r->prompt, ep, sizeof ep);
@@ -335,15 +360,23 @@ int ec_recipes_to_json(const ec_recipe_lib_t *lib, char *buf, size_t cap) {
     json_esc(r->camera, ec, sizeof ec);
     json_esc(r->checkpoint, eck, sizeof eck);
     json_esc(r->lora, el, sizeof el);
-    n += snprintf(buf + n, cap - (size_t)n,
+    w = snprintf(buf + pos, cap - pos,
         "%s{\"id\":\"%s\",\"name\":\"%s\",\"category\":\"%s\",\"modality\":\"%s\","
         "\"prompt\":\"%s\",\"camera\":\"%s\",\"checkpoint\":\"%s\",\"lora\":\"%s\","
         "\"lora_strength\":%.2f,\"width\":%d,\"height\":%d,\"steps\":%d,\"seed\":%u,\"builtin\":%s}",
         i ? "," : "", r->id, en, r->category, r->modality, ep, ec, eck, el,
         r->lora_strength, r->width, r->height, r->steps, r->seed, r->builtin ? "true" : "false");
+    if (w < 0) break;
+    if ((size_t)w >= cap - pos) { pos = cap - 1; break; }
+    pos += (size_t)w;
   }
-  n += snprintf(buf + n, cap - (size_t)n, "]}");
-  return n;
+  if (pos + 2 < cap) {
+    memcpy(buf + pos, "]}", 3);
+    pos += 2;
+  } else {
+    buf[pos < cap ? pos : cap - 1] = '\0';
+  }
+  return (int)pos;
 }
 
 int ec_prompt_library_to_json(char *buf, size_t cap) {
@@ -428,9 +461,14 @@ static const ec_lora_catalog_item_t ELITE_LORA_CATALOG[] = {
 };
 
 int ec_lora_catalog_to_json(const ec_storage_vault_t *vault, char *buf, size_t cap) {
+  if (!buf || cap == 0) return 0;
   size_t n_items = sizeof(ELITE_LORA_CATALOG) / sizeof(ELITE_LORA_CATALOG[0]);
-  int n = snprintf(buf, cap, "{\"count\":%zu,\"catalog\":[", n_items);
-  for (size_t i = 0; i < n_items && (size_t)n < cap - 640; i++) {
+  size_t pos = 0;
+  int w = snprintf(buf, cap, "{\"count\":%zu,\"catalog\":[", n_items);
+  if (w < 0) { buf[0] = '\0'; return 0; }
+  if ((size_t)w >= cap) return (int)(cap - 1);
+  pos = (size_t)w;
+  for (size_t i = 0; i < n_items && cap > pos + 640; i++) {
     const ec_lora_catalog_item_t *c = &ELITE_LORA_CATALOG[i];
     const ec_storage_asset_t *found = vault ? ec_storage_find(vault, EC_ASSET_LORA, c->id) : NULL;
     if (!found && vault && !strchr(c->filename, '/') &&
@@ -442,15 +480,23 @@ int ec_lora_catalog_to_json(const ec_storage_vault_t *vault, char *buf, size_t c
     json_esc(c->desc, ed, sizeof ed);
     json_esc(c->trigger, et, sizeof et);
     json_esc(found ? found->path : "", ep, sizeof ep);
-    n += snprintf(buf + n, cap - (size_t)n,
+    w = snprintf(buf + pos, cap - pos,
         "%s{\"id\":\"%s\",\"name\":\"%s\",\"arch\":\"%s\",\"format\":\"%s\","
         "\"rank\":%d,\"strength\":%.2f,\"trigger\":\"%s\",\"repo\":\"%s\","
         "\"filename\":\"%s\",\"desc\":\"%s\",\"installed\":%s,\"local_path\":\"%s\"}",
         i ? "," : "", c->id, c->name, c->arch, c->format, c->rank, c->strength,
         et, c->repo, c->filename, ed, found ? "true" : "false", ep);
+    if (w < 0) break;
+    if ((size_t)w >= cap - pos) { pos = cap - 1; break; }
+    pos += (size_t)w;
   }
-  n += snprintf(buf + n, cap - (size_t)n, "]}");
-  return n;
+  if (pos + 2 < cap) {
+    memcpy(buf + pos, "]}", 3);
+    pos += 2;
+  } else {
+    buf[pos < cap ? pos : cap - 1] = '\0';
+  }
+  return (int)pos;
 }
 
 // ===========================================================================
