@@ -41,6 +41,8 @@ static void on_sig(int s) { (void)s; g_stop = 1; }
 
 static char g_api_key[128] = {0};
 static char g_models_dir[512] = {0};
+static char g_cors[512] = {0}; // empty = localhost allowlist (default); "none" = off; "*" = all; CSV allowlist
+static _Thread_local char t_cors_hdr[384] = {0};
 
 static const char *basename_safe(const char *path) {
   const char *p = strrchr(path, '/');
@@ -61,40 +63,111 @@ static void send_json(int fd, int code, const char *body) {
                        code == 401 ? "Unauthorized" : code == 403 ? "Forbidden" :
                        code == 404 ? "Not Found" : code == 503 ? "Service Unavailable" :
                        code == 500 ? "Internal Server Error" : "Bad Request";
-  char hdr[512];
+  char hdr[1024];
   size_t blen = strlen(body);
   int hn = snprintf(hdr, sizeof hdr,
       "HTTP/1.1 %d %s\r\n"
       "Content-Type: application/json\r\n"
-      "Access-Control-Allow-Origin: *\r\n"
-      "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key\r\n"
+      "%s"
+      "%s"
       "Content-Length: %zu\r\n"
       "Connection: close\r\n\r\n",
-      code, reason, blen);
-  send_all(fd, hdr, (size_t)hn);
+      code, reason, t_cors_hdr,
+      t_cors_hdr[0] ? "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Range\r\n" : "",
+      blen);
+  if (hn > 0) {
+    size_t hlen = ((size_t)hn >= sizeof hdr) ? (sizeof hdr - 1u) : (size_t)hn;
+    send_all(fd, hdr, hlen);
+  }
   send_all(fd, body, blen);
 }
 
-static int find_header_ci(const char *raw_req, size_t hdr_len, const char *name, char *out, size_t cap) {
-  if (!raw_req || !name || !out || cap == 0) return 0;
-  out[0] = '\0';
+static int ec_count_header_ci(const char *raw_req, size_t hdr_len, const char *name) {
+  if (!raw_req || !name || hdr_len == 0u) return 0;
   size_t nlen = strlen(name);
-  const char *p = raw_req;
   const char *end = raw_req + hdr_len;
+  const char *p = strstr(raw_req, "\r\n");
+  if (!p || p >= end) return 0;
+  p += 2;
+  int count = 0;
   while (p < end) {
     const char *eol = strstr(p, "\r\n");
     if (!eol || eol > end) eol = end;
+    if (eol == p) break;
+    if ((size_t)(eol - p) > nlen && !strncasecmp(p, name, nlen) && p[nlen] == ':') {
+      count++;
+    }
+    if (eol >= end) break;
+    p = eol + 2;
+  }
+  return count;
+}
+
+static int ec_find_header_ci_checked(const char *raw_req, size_t hdr_len, const char *name,
+                                     char *out, size_t cap, int *truncated) {
+  if (truncated) *truncated = 0;
+  if (!raw_req || !name || !out || cap == 0u) return 0;
+  out[0] = '\0';
+  size_t nlen = strlen(name);
+  const char *end = raw_req + hdr_len;
+  const char *p = strstr(raw_req, "\r\n");
+  if (!p || p >= end) return 0;
+  p += 2;
+  while (p < end) {
+    const char *eol = strstr(p, "\r\n");
+    if (!eol || eol > end) eol = end;
+    if (eol == p) break;
     if ((size_t)(eol - p) > nlen && !strncasecmp(p, name, nlen) && p[nlen] == ':') {
       const char *v = p + nlen + 1;
       while (v < eol && (*v == ' ' || *v == '\t')) v++;
       size_t vlen = (size_t)(eol - v);
-      if (vlen >= cap) vlen = cap - 1;
-      memcpy(out, v, vlen);
+      while (vlen > 0u && (v[vlen - 1u] == ' ' || v[vlen - 1u] == '\t')) vlen--;
+      if (vlen >= cap) {
+        if (truncated) *truncated = 1;
+        vlen = cap - 1u;
+      }
+      if (vlen > 0u) memcpy(out, v, vlen);
       out[vlen] = '\0';
       return 1;
     }
     if (eol >= end) break;
     p = eol + 2;
+  }
+  return 0;
+}
+
+static int find_header_ci(const char *raw_req, size_t hdr_len, const char *name, char *out, size_t cap) {
+  return ec_find_header_ci_checked(raw_req, hdr_len, name, out, cap, NULL);
+}
+
+static int ec_origin_ok(const char *o) {
+  if (!o || !o[0]) return 0;
+  if (g_cors[0] && !strcmp(g_cors, "*")) return 1;
+  if (!strncasecmp(o, "tauri://", 8) || !strncasecmp(o, "file://", 7) || !strcmp(o, "null")) return 1;
+  const char *h = !strncmp(o, "http://", 7) ? (o + 7) : (!strncmp(o, "https://", 8) ? (o + 8) : NULL);
+  static const char *const locals[3] = { "localhost", "127.0.0.1", "[::1]" };
+  for (int i = 0; h && i < 3; i++) {
+    size_t n = strlen(locals[i]);
+    if (strncasecmp(h, locals[i], n) != 0) continue;
+    const char *r = h + n;
+    if (*r == ':' && r[1] >= '0' && r[1] <= '9') {
+      r++;
+      while (*r >= '0' && *r <= '9') r++;
+    }
+    if (*r == '\0') return 1;
+  }
+  if (g_cors[0] && strcmp(g_cors, "none") != 0) {
+    size_t olen = strlen(o);
+    const char *p = g_cors;
+    while (*p) {
+      while (*p == ' ' || *p == '\t') p++;
+      const char *e = strchr(p, ',');
+      size_t k = e ? (size_t)(e - p) : strlen(p);
+      while (k > 0u && (p[k - 1u] == ' ' || p[k - 1u] == '\t')) k--;
+      if (k == olen && !strncmp(p, o, olen)) return 1;
+      if (!e) break;
+      p = e + 1;
+    }
   }
   return 0;
 }
@@ -172,44 +245,52 @@ static void send_file(int fd, const char *path, const char *raw_req, size_t hdr_
     }
     if (bad_range || start >= sz || start > end) {
       fclose(f);
-      char hdr[384];
+      char hdr[768];
       int hn = snprintf(hdr, sizeof hdr,
           "HTTP/1.1 416 Range Not Satisfiable\r\n"
           "Accept-Ranges: bytes\r\n"
           "Content-Range: bytes */%lld\r\n"
-          "Access-Control-Allow-Origin: *\r\n"
-          "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
-          "Content-Length: 0\r\nConnection: close\r\n\r\n", (long long)sz);
-      send_all(fd, hdr, (size_t)hn);
+          "%s"
+          "%s"
+          "Content-Length: 0\r\nConnection: close\r\n\r\n", (long long)sz,
+          t_cors_hdr,
+          t_cors_hdr[0] ? "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n" : "");
+      if (hn > 0) {
+        size_t hlen = ((size_t)hn >= sizeof hdr) ? (sizeof hdr - 1u) : (size_t)hn;
+        send_all(fd, hdr, hlen);
+      }
       return;
     }
     partial = 1;
   }
 
   int64_t send_len = end - start + 1;
-  char hdr[640];
+  char hdr[1024];
   int hn = 0;
+  const char *expose_hdr = t_cors_hdr[0]
+      ? "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n" : "";
   if (partial) {
     hn = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 206 Partial Content\r\nContent-Type: %s\r\n"
         "Accept-Ranges: bytes\r\n"
         "Content-Range: bytes %lld-%lld/%lld\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+        "%s%s"
         "Cache-Control: no-store, max-age=0\r\n"
         "Content-Length: %lld\r\nConnection: close\r\n\r\n",
-        mime, (long long)start, (long long)end, (long long)sz, (long long)send_len);
+        mime, (long long)start, (long long)end, (long long)sz, t_cors_hdr, expose_hdr, (long long)send_len);
   } else {
     hn = snprintf(hdr, sizeof hdr,
         "HTTP/1.1 200 OK\r\nContent-Type: %s\r\n"
         "Accept-Ranges: bytes\r\n"
-        "Access-Control-Allow-Origin: *\r\n"
-        "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+        "%s%s"
         "Cache-Control: no-store, max-age=0\r\n"
         "Content-Length: %lld\r\nConnection: close\r\n\r\n",
-        mime, (long long)send_len);
+        mime, t_cors_hdr, expose_hdr, (long long)send_len);
   }
-  send_all(fd, hdr, (size_t)hn);
+  if (hn > 0) {
+    size_t hlen = ((size_t)hn >= sizeof hdr) ? (sizeof hdr - 1u) : (size_t)hn;
+    send_all(fd, hdr, hlen);
+  }
 
   if (!head_only) {
     if (start > 0 && fseeko(f, (off_t)start, SEEK_SET) != 0) { fclose(f); return; }
@@ -667,13 +748,18 @@ static void format_job_json_locked(const ec_job_t *j, char *buf, size_t cap) {
 }
 
 static void stream_job_sse(int cfd, int job_id) {
-  const char *hdr =
+  char hdr[640];
+  int hn = snprintf(hdr, sizeof hdr,
       "HTTP/1.1 200 OK\r\n"
       "Content-Type: text/event-stream\r\n"
       "Cache-Control: no-cache\r\n"
-      "Access-Control-Allow-Origin: *\r\n"
-      "Connection: close\r\n\r\n";
-  send_all(cfd, hdr, strlen(hdr));
+      "%s"
+      "Connection: close\r\n\r\n",
+      t_cors_hdr);
+  if (hn > 0) {
+    size_t hlen = ((size_t)hn >= sizeof hdr) ? (sizeof hdr - 1u) : (size_t)hn;
+    send_all(cfd, hdr, hlen);
+  }
 
   int last_seq = -1;
   job_state_t last_state = (job_state_t)-1;
@@ -744,6 +830,8 @@ static void *client_thread(void *arg) {
   ec_studio_t *st = ca->st;
   free(ca);
 
+  t_cors_hdr[0] = '\0';
+
   const size_t REQ_CAP = 32 * 1024 * 1024; // 32 MiB (supports WAV/MP3 audio + high-res image & ComfyUI PNG uploads)
   char *req = (char *)calloc(1, REQ_CAP);
   if (!req) { close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL; }
@@ -786,14 +874,66 @@ static void *client_thread(void *arg) {
   const char *body = hdr_end ? (req + hdr_end) : "";
   size_t body_len = (hdr_end && got >= hdr_end) ? (got - hdr_end) : 0;
 
+  size_t hlen = hdr_end ? hdr_end : got;
+  int forbid_cors = 0;
+  char acrh[256] = {0};
+  if (strcmp(g_cors, "none") != 0) {
+    int n_orig = ec_count_header_ci(req, hlen, "Origin");
+    if (n_orig > 1) {
+      forbid_cors = 1;
+    } else if (n_orig == 1) {
+      char orig[256] = {0};
+      int orig_trunc = 0;
+      ec_find_header_ci_checked(req, hlen, "Origin", orig, sizeof orig, &orig_trunc);
+      if (orig_trunc || !ec_origin_ok(orig)) {
+        forbid_cors = 1;
+      } else if (!g_cors[0] || !strcmp(g_cors, "*")) {
+        snprintf(t_cors_hdr, sizeof t_cors_hdr, "Access-Control-Allow-Origin: *\r\n");
+      } else {
+        snprintf(t_cors_hdr, sizeof t_cors_hdr, "Access-Control-Allow-Origin: %s\r\nVary: Origin\r\n", orig);
+      }
+    } else if (!g_cors[0] || !strcmp(g_cors, "*")) {
+      snprintf(t_cors_hdr, sizeof t_cors_hdr, "Access-Control-Allow-Origin: *\r\n");
+    }
+    if (!forbid_cors && ec_find_header_ci_checked(req, hlen, "Access-Control-Request-Headers", acrh, sizeof acrh, NULL)) {
+      for (char *q = acrh; *q; q++) {
+        if (!(*q == '-' || *q == ',' || *q == ' ' || (*q >= '0' && *q <= '9') ||
+              ((*q | 32) >= 'a' && (*q | 32) <= 'z'))) {
+          *q = '_';
+        }
+      }
+    }
+  }
+  if (forbid_cors) {
+    t_cors_hdr[0] = '\0';
+    send_json(cfd, 403, "{\"error\":\"cross-origin request refused: eureka-creative-serve allows local origins only (see --cors)\"}");
+    free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
+  }
+
   if (!strcmp(method, "OPTIONS")) {
-    const char *opt =
-        "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
-        "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"
-        "Access-Control-Allow-Headers: Content-Type, Authorization, X-Api-Key, Range\r\n"
-        "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
-        "Connection: close\r\n\r\n";
-    send_all(cfd, opt, strlen(opt));
+    char opt[1024];
+    int on = snprintf(opt, sizeof opt,
+        "HTTP/1.1 204 No Content\r\n"
+        "Allow: GET, HEAD, POST, DELETE, OPTIONS\r\n"
+        "%s",
+        t_cors_hdr);
+    if (on > 0 && (size_t)on < sizeof opt && t_cors_hdr[0]) {
+      int extra = snprintf(opt + on, sizeof opt - (size_t)on,
+          "Access-Control-Allow-Methods: GET, HEAD, POST, DELETE, OPTIONS\r\n"
+          "Access-Control-Allow-Headers: %s\r\n"
+          "Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n"
+          "Access-Control-Max-Age: 600\r\n",
+          acrh[0] ? acrh : "Content-Type, Authorization, X-Api-Key, Range");
+      if (extra > 0) on += extra;
+    }
+    if (on > 0 && (size_t)on < sizeof opt) {
+      int tail = snprintf(opt + on, sizeof opt - (size_t)on, "Connection: close\r\n\r\n");
+      if (tail > 0) on += tail;
+    }
+    if (on > 0) {
+      size_t olen = ((size_t)on >= sizeof opt) ? (sizeof opt - 1u) : (size_t)on;
+      send_all(cfd, opt, olen);
+    }
     free(req); close(cfd); atomic_fetch_sub(&g_active_conns, 1); return NULL;
   }
 
@@ -1688,12 +1828,15 @@ int main(int argc, char **argv) {
   const char *models_dir = getenv("EUREKA_CREATIVE_MODELS");
   const char *env_key = getenv("EC_API_KEY");
   if (env_key && env_key[0]) snprintf(g_api_key, sizeof g_api_key, "%s", env_key);
+  const char *env_cors = getenv("EC_CORS");
+  if (env_cors && env_cors[0]) snprintf(g_cors, sizeof g_cors, "%s", env_cors);
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--port") && i + 1 < argc)            port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--artifacts") && i + 1 < argc)  art_dir = argv[++i];
     else if (!strcmp(argv[i], "--models-dir") && i + 1 < argc) models_dir = argv[++i];
     else if (!strcmp(argv[i], "--api-key") && i + 1 < argc)    snprintf(g_api_key, sizeof g_api_key, "%s", argv[++i]);
+    else if (!strcmp(argv[i], "--cors") && i + 1 < argc)       snprintf(g_cors, sizeof g_cors, "%s", argv[++i]);
     else if (!strcmp(argv[i], "--parent-fd") && i + 1 < argc)  parent_fd = atoi(argv[++i]);
   }
   mkdir(art_dir, 0755);

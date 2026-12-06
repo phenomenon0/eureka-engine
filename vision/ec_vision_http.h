@@ -551,10 +551,15 @@ static inline int ec_vision_http_handle(
         if (g_vision_sessions[i].in_use) {
           if (!first) vjb_printf(&jb, ",");
           first = 0;
-          vjb_printf(&jb, "{\"session_id\":%d,\"track_id\":%d,\"frame_idx\":%d,\"mem_slots\":%d}",
+          int fidx = g_vision_sessions[i].is_bytetrack
+                       ? g_vision_sessions[i].bt.frame_id
+                       : g_vision_sessions[i].tracker.frame_index;
+          int mslots = g_vision_sessions[i].is_bytetrack
+                         ? 0
+                         : v_tracker_mem_slots(&g_vision_sessions[i].tracker, g_vision_sessions[i].track_id);
+          vjb_printf(&jb, "{\"session_id\":%d,\"track_id\":%d,\"frame_idx\":%d,\"mem_slots\":%d,\"mode\":\"%s\"}",
               g_vision_sessions[i].session_id, g_vision_sessions[i].track_id,
-              g_vision_sessions[i].tracker.frame_index,
-              v_tracker_mem_slots(&g_vision_sessions[i].tracker, g_vision_sessions[i].track_id));
+              fidx, mslots, g_vision_sessions[i].is_bytetrack ? "bytetrack+sam3" : "sam3");
         }
       }
       vjb_printf(&jb, "]}");

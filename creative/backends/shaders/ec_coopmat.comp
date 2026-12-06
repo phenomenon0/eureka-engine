@@ -587,6 +587,7 @@ void main() {
   // 0. 1-time portable row-index probe for coopmat<float, 16, 16, Accumulator>
   for (uint e = lane; e < 256u; e += 32u) smS[s_base + e] = float(e >> 4u);
   subgroupMemoryBarrierShared();
+  subgroupBarrier();
   coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mRowId;
   coopMatLoad(mRowId, smS, s_base, 16u, gl_CooperativeMatrixLayoutRowMajor);
   uint row_pack_lo = 0u, row_pack_hi = 0u;
@@ -689,6 +690,7 @@ void main() {
       coopMatStore(s0, smS, s_base + 0u,  32u, gl_CooperativeMatrixLayoutRowMajor);
       coopMatStore(s1, smS, s_base + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
       subgroupMemoryBarrierShared();
+      subgroupBarrier();
 
       // 4. Online Softmax for warp's 16 rows
       float row_sc[16];
@@ -726,6 +728,7 @@ void main() {
       if (!subgroupAll(al == 1.0)) {
         if (my_half == 0u) smAl[al_base + my_r] = al;
         subgroupMemoryBarrierShared();
+        subgroupBarrier();
         for (int k = 0; k < mO0.length(); k++) {
           uint r = (k < 8) ? ((row_pack_lo >> (uint(k) * 4u)) & 15u)
                            : ((row_pack_hi >> (uint(k - 8) * 4u)) & 15u);
@@ -793,6 +796,7 @@ void main() {
   // 7. Final normalize in registers and write O[Lq, Hq * D] via smS[wid * 512] (2 tiles = 32 cols/pass)
   if (my_half == 0u) smAl[al_base + my_r] = (l_sum > 0.0) ? (1.0 / l_sum) : 0.0;
   subgroupMemoryBarrierShared();
+  subgroupBarrier();
   for (int k = 0; k < mO0.length(); k++) {
     uint r = (k < 8) ? ((row_pack_lo >> (uint(k) * 4u)) & 15u)
                      : ((row_pack_hi >> (uint(k - 8) * 4u)) & 15u);
@@ -817,6 +821,7 @@ void main() {
       coopMatStore(mO7, smS, s_base + 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
     }
     subgroupMemoryBarrierShared();
+    subgroupBarrier();
     uint d_base = pr * 32u;
     for (uint e = lane; e < 512u; e += 32u) {
       uint r = e >> 5u;
@@ -827,6 +832,7 @@ void main() {
       }
     }
     subgroupMemoryBarrierShared();
+    subgroupBarrier();
   }
 }
 #endif
