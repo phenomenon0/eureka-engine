@@ -2048,10 +2048,10 @@ typedef struct {
   InkDsparkCommitKvTable   kv_commit_tbl;
   InkDsparkCommitSconvTable sconv_commit_tbl;
   int64_t                  ds_steps, ds_drafted, ds_accepted, ds_emitted;
-  // Zero-update d_pos CUDA Graph cache for M=1 decode (0=!taps, 1=taps) & M=8/16 DSpark verify (0=B8, 1=Tree)
-  CUgraph       dec_graph[2];
-  CUgraphExec   dec_exec[2];
-  int           dec_graph_ready[2];
+  // Zero-update d_pos CUDA Graph cache for M=1 decode (bit0=want_taps, bit1=exact_mode) & M=8/16 verify (0=B8, 1=Tree)
+  CUgraph       dec_graph[4];
+  CUgraphExec   dec_exec[4];
+  int           dec_graph_ready[4];
   CUgraph       ver_graph[2];
   CUgraphExec   ver_exec[2];
   int           ver_graph_ready[2];
@@ -2139,10 +2139,12 @@ static int ink_stream_file_to_gpu(FILE* fp, uint64_t file_off, CUdeviceptr dst, 
 static void ink_rt_free(InkGpuRuntime* rt) {
   if (!rt) return;
   if (rt->dspark.ready) ink_dspark_free(&rt->dspark);
-  for (int g = 0; g < 2; g++) {
+  for (int g = 0; g < 4; g++) {
     if (rt->dec_exec[g]) { cuGraphExecDestroy(rt->dec_exec[g]); rt->dec_exec[g] = NULL; }
     if (rt->dec_graph[g]) { cuGraphDestroy(rt->dec_graph[g]); rt->dec_graph[g] = NULL; }
     rt->dec_graph_ready[g] = 0;
+  }
+  for (int g = 0; g < 2; g++) {
     if (rt->ver_exec[g]) { cuGraphExecDestroy(rt->ver_exec[g]); rt->ver_exec[g] = NULL; }
     if (rt->ver_graph[g]) { cuGraphDestroy(rt->ver_graph[g]); rt->ver_graph[g] = NULL; }
     rt->ver_graph_ready[g] = 0;
@@ -3718,7 +3720,7 @@ static int ink_gpu_forward_batch(
   if (!rt || !tokens || M <= 0 || M > rt->max_batch || pos0 < 0 || pos0 + M > rt->kv_global_cap) return -1;
   int want_full_logits = (out_logits != NULL && M <= 16);
   cuMemcpyHtoDAsync(rt->d_ids, tokens, (size_t)M * 4, rt->ic.stream);
-  int gidx = want_taps ? 1 : 0;
+  int gidx = (want_taps ? 1 : 0) | (rt->exact_mode ? 2 : 0);
   if (M == 1 && !want_full_logits && !rt->prof_enable) {
     int32_t p32 = (int32_t)pos0;
     cuMemcpyHtoDAsync(rt->d_pos, &p32, 4, rt->ic.stream);
@@ -4244,7 +4246,7 @@ static inline int llb_inkling_main(int argc, char** argv) {
     double ms = ink_now_ms() - t0;
     static const char* scr_names[4] = { "off", "i4-dp4a", "i8-dp4a", "bf16-i8" };
     printf("inkling bench: %d steps in %.2f ms (%.2f tok/s, %.3f ms/tok, cuda_graph=%d, screen=%s)\n",
-      n_run, ms, n_run * 1000.0 / ms, ms / n_run, rt.dec_graph_ready[0], scr_names[rt.screen_mode & 3]);
+      n_run, ms, n_run * 1000.0 / ms, ms / n_run, rt.dec_graph_ready[rt.exact_mode ? 2 : 0], scr_names[rt.screen_mode & 3]);
     ink_rt_free(&rt);
     return 0;
   }
@@ -4284,7 +4286,7 @@ static inline int llb_inkling_main(int argc, char** argv) {
       printf("prompt_n=%d prefill=%.2fms (%.1f tok/s) | gen_n=%d decode=%.2fms (%.2f tok/s, %.3f ms/tok, graph=%d)\n",
         pn, tp_ms, pn * 1000.0 / (tp_ms > 0.001 ? tp_ms : 0.001),
         gn, td_ms, dec_toks * 1000.0 / (td_ms > 0.001 ? td_ms : 0.001), td_ms / dec_toks,
-        rt.dec_graph_ready[0]);
+        rt.dec_graph_ready[rt.exact_mode ? 2 : 0]);
     }
     printf("ids:");
     for (int i = 0; i < gn; i++) printf("%c%d", i ? ',' : ' ', gids[i]);
