@@ -891,16 +891,17 @@ ledger:   receipts/CAMPAIGN_CHRONICLE.md · receipts/CAMPAIGN_CHRONICLE.html (su
             <thead>
               <tr>
                 <th>Platform</th>
-                <th>Backends Included</th>
-                <th>Install Command</th>
+                <th>Backends &amp; Packages</th>
+                <th>Direct Installers &amp; CLI</th>
               </tr>
             </thead>
             <tbody>
               <tr>
-                <td><strong>Linux (Desktop + Tray)</strong></td>
-                <td><span class="mono">CUDA · Vulkan 1.3 · CPU</span></td>
+                <td><strong>Linux (x86_64)</strong></td>
+                <td><span class="mono">.deb · .rpm · .tar.gz (CUDA / Vulkan / CPU)</span></td>
                 <td>
                   <div class="cmd-cell">
+                    <a class="btn btn-sm btn-primary" href="https://github.com/phenomenon0/bend-app/releases" target="_blank" rel="noopener">.deb / .rpm App</a>
                     <code>curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh</code>
                     <button class="btn btn-sm" type="button" data-copy="curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh">Copy</button>
                   </div>
@@ -908,29 +909,32 @@ ledger:   receipts/CAMPAIGN_CHRONICLE.md · receipts/CAMPAIGN_CHRONICLE.html (su
               </tr>
               <tr>
                 <td><strong>macOS (Apple Silicon)</strong></td>
-                <td><span class="mono">Metal 4 MSL · Unified Mem</span></td>
+                <td><span class="mono">.dmg · .tar.gz (Metal 4 MSL · Unified Mem)</span></td>
                 <td>
                   <div class="cmd-cell">
-                    <code>brew install --cask phenomenon0/tap/eureka-app</code>
-                    <button class="btn btn-sm" type="button" data-copy="brew install --cask phenomenon0/tap/eureka-app">Copy</button>
+                    <a class="btn btn-sm btn-primary" href="https://github.com/phenomenon0/bend-app/releases" target="_blank" rel="noopener">Download .dmg</a>
+                    <code>curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --prerelease</code>
+                    <button class="btn btn-sm" type="button" data-copy="curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --prerelease">Copy</button>
                   </div>
                 </td>
               </tr>
               <tr>
                 <td><strong>Windows 11 (x64)</strong></td>
-                <td><span class="mono">CUDA · Vulkan 1.3 · Win32</span></td>
+                <td><span class="mono">.exe (NSIS) · .zip (CUDA / Vulkan / CPU)</span></td>
                 <td>
                   <div class="cmd-cell">
+                    <a class="btn btn-sm btn-primary" href="https://github.com/phenomenon0/bend-app/releases" target="_blank" rel="noopener">Download .exe</a>
                     <code>irm https://omenworks.dev/eureka-engine/install.ps1 | iex</code>
                     <button class="btn btn-sm" type="button" data-copy="irm https://omenworks.dev/eureka-engine/install.ps1 | iex">Copy</button>
                   </div>
                 </td>
               </tr>
               <tr>
-                <td><strong>Headless / Docker / CI</strong></td>
-                <td><span class="mono">CLI + HTTP :9932 / :8080</span></td>
+                <td><strong>WebGPU / Headless CLI</strong></td>
+                <td><span class="mono">Browser WebGPU App · CLI + HTTP :9932</span></td>
                 <td>
                   <div class="cmd-cell">
+                    <a class="btn btn-sm" href="./app/">Open WebGPU App</a>
                     <code>curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --cli-only</code>
                     <button class="btn btn-sm" type="button" data-copy="curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --cli-only">Copy</button>
                   </div>
@@ -942,12 +946,13 @@ ledger:   receipts/CAMPAIGN_CHRONICLE.md · receipts/CAMPAIGN_CHRONICLE.html (su
 
         <div class="closing-strip">
           <div>
-            <div class="eyebrow"><span class="sq-dot" aria-hidden="true"></span><span>INTERACTIVE WORKBENCHES</span></div>
-            <p style="margin-top:4px;color:var(--ink-soft);">Wire multimodal pipelines on the Dev Stage, test all 17 detection &amp; SAM 3 paradigms, browse 28 creative models &amp; 55 recipes, or run GGUF in WebGPU.</p>
+            <div class="eyebrow"><span class="sq-dot" aria-hidden="true"></span><span>SHIPPING EUREKA APP (REACT 19 · TAURI · WEBGPU)</span></div>
+            <p style="margin-top:4px;color:var(--ink-soft);">Run Chat (Qwen4 · Inkling 2 Mini · Gemma-4), First-Class Vision &amp; SAM 3, Creative Studio (28 models / 55 recipes), and Multimodal Nodes + CodeMirror API Dev Drawer inside the real Eureka app.</p>
           </div>
           <div class="closing-strip-links">
-            <a class="btn btn-primary" href="./stage.html">Dev Stage</a>
-            <a class="btn" href="./vision.html">Detection &amp; SAM 3</a>
+            <a class="btn btn-primary" href="./app/">Launch Eureka App →</a>
+            <a class="btn" href="./vision.html">Vision in App</a>
+            <a class="btn" href="./stage.html">Multimodal Nodes</a>
             <a class="btn" href="./models.html">Catalog &amp; 55 Recipes</a>
             <a class="btn" href="./studio.html">GGUF Studio</a>
             <a class="btn" href="./app/">WebGPU App →</a>

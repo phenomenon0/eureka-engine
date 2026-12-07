@@ -1,0 +1,1 @@
+import{ar as e}from"./index-Bp2_CG3L.js";function t(){return e()!==`one`}function n(){return t()?`this computer`:`this phone`}export{n as t};

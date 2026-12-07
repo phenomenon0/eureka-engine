@@ -9,7 +9,7 @@
 //   const {id} = await e.prefill(tokens)      // a whole prompt in a few GPU submissions (no per-token round trip)
 //   const {hidden} = await e.step(token, {wantHidden: true, noHead: true})   // CLEF-HEAD: the final-normed hidden state, without the vocab head
 // The shipped 4B engine (q35_*.js) is separate and unchanged.
-import { gguf_read, gguf_read_multi } from "../engine/gguf.js";
+import { gguf_detect_arch, gguf_read, gguf_read_multi } from "./gguf.js";
 import * as K from "./trunk_kernels.js";
 import { iq_grids } from "./trunk_iq_grids.js";
 
@@ -111,24 +111,46 @@ export function q4_ple_dequant_row(raw, type, dim, scale, dst, dstOff = 0) {
 
 export function trunk_shape(g) {
   const kv = g.kv, a = kv["general.architecture"], k = (n) => kv[`${a}.${n}`];
+  const det = gguf_detect_arch(g);
   const isQ4 = a === "qwen4exp";
+  const isGemma4 = a === "gemma4";
+  const isInkling = a === "inkling2_loop" || a === "inkling";
   // block_count includes the NextN / MTP draft block(s) appended after the trunk; the chat path runs the trunk only
   const nextn = k("nextn_predict_layers") ?? 0, n_layer = k("block_count") - nextn, fai = k("full_attention_interval") ?? 4;
-  const rec = (k("attention.recurrent_layers") ?? Array.from({ length: n_layer }, (_, i) => (i + 1) % fai !== 0)).slice(0, n_layer).map(Boolean);
+  const swaPat = isGemma4
+    ? (Array.isArray(k("attention.sliding_window_pattern"))
+        ? k("attention.sliding_window_pattern").slice(0, n_layer).map(Boolean)
+        : Array.from({ length: n_layer }, (_, i) => (i + 1) % 6 !== 0))
+    : [];
+  const rec = isGemma4
+    ? Array.from({ length: n_layer }, () => false)
+    : (k("attention.recurrent_layers") ?? Array.from({ length: n_layer }, (_, i) => (i + 1) % fai !== 0)).slice(0, n_layer).map(Boolean);
+  const rawNkv = k("attention.head_count_kv");
+  const nkvPerLayer = Array.isArray(rawNkv) ? rawNkv.slice(0, n_layer) : Array.from({ length: n_layer }, () => rawNkv);
+  const nkv = Array.isArray(rawNkv) ? Math.max(...rawNkv) : rawNkv;
   const nexp = k("expert_count") ?? 0;
   const rawFfe = k("expert_feed_forward_length") ?? 0;
   const ffe = Array.isArray(rawFfe) ? (rawFfe[0] ?? 0) : rawFfe;
+  const rawFf = k("feed_forward_length") ?? 0;
+  const ff = Array.isArray(rawFf) ? (rawFf[0] ?? 0) : rawFf;
   const pleLayers = k("ple.layers");
   const ple_layer = Array.isArray(pleLayers) && pleLayers.length ? pleLayers[0] : -1;
   const ple_ngram = k("ple.ngram_size") ?? 0;
   const ple_per_gram = k("ple.heads_per_ngram") ?? 0;
   const ple_n_heads = (ple_layer >= 0 && ple_ngram >= 2) ? (ple_ngram - 1) * ple_per_gram : 0;
   const multBig = g.kv_big?.[`${a}.ple.layer_multipliers`] ?? (k("ple.layer_multipliers") || []).map(v => BigInt(v));
-  return { arch: a, isQ4, n_layer, nextn, d: k("embedding_length"), ff: k("feed_forward_length"), nh: k("attention.head_count"),
-    nkv: k("attention.head_count_kv"), hd: k("attention.key_length"), hdv: k("attention.value_length") ?? k("attention.key_length"),
+  const hd_full = k("attention.key_length");
+  const hd_swa = isGemma4 ? (k("attention.key_length_swa") ?? 256) : hd_full;
+  return { arch: a, isQ4, isGemma4, isInkling, n_layer, nextn, d: k("embedding_length"), ff, nh: k("attention.head_count"),
+    nkv, nkvPerLayer, hd: hd_full, hdv: k("attention.value_length") ?? hd_full, hd_swa,
+    swaPat, sliding_window: isGemma4 ? (k("attention.sliding_window") ?? 1024) : 0,
+    rope_base_swa: isGemma4 ? (k("rope.freq_base_swa") ?? 10000.0) : (k("rope.freq_base") ?? 1000000.0),
+    softcap: isGemma4 ? (k("final_logit_softcapping") ?? 30.0) : 0.0,
+    q6k_bp3_head: det.q6kBp3Eligible,
+    mtp_max_k: det.mtpMaxK,
     S: k("ssm.state_size"), hk: k("ssm.group_count"), hv: k("ssm.time_step_rank"), inner: k("ssm.inner_size"),
-    convk: k("ssm.conv_kernel"), rope: k("rope.dimension_count"), base: k("rope.freq_base"),
-    eps: k("attention.layer_norm_rms_epsilon"), rec, vocab: kv["tokenizer.ggml.tokens"]?.length,
+    convk: k("ssm.conv_kernel"), rope: k("rope.dimension_count") ?? hd_full, base: k("rope.freq_base"),
+    eps: k("attention.layer_norm_rms_epsilon") ?? 1e-6, rec, vocab: kv["tokenizer.ggml.tokens"]?.length,
     eos: kv["tokenizer.ggml.eos_token_id"], ctx_train: k("context_length"),
     moe: nexp > 0, nexp, kexp: k("expert_used_count") ?? 0, ffe,
     ffs: k("expert_shared_feed_forward_length") ?? 0,
@@ -144,7 +166,7 @@ export function trunk_shape(g) {
     ple_vocab_sizes: k("ple.head_vocab_sizes") ?? [] };
 }
 
-const ARCHS = ["qwen35", "qwen35moe", "clef", "qwen4exp"];
+const ARCHS = ["qwen35", "qwen35moe", "clef", "qwen4exp", "gemma4"];
 const pow2 = (n) => n > 0 && (n & (n - 1)) === 0;
 
 /** Can the trunk graph run this file? Every refusal is a sentence for the person.
@@ -152,8 +174,13 @@ const pow2 = (n) => n > 0 && (n & (n - 1)) === 0;
 export function trunk_check(g, { headless = false } = {}) {
   const s = trunk_shape(g), problems = [], by = new Map(g.tensors.map(t => [t.name, t]));
   const ok_arch = ARCHS.includes(s.arch);
-  if (!ok_arch) problems.push(`It's a "${s.arch}" model; the trunk graph runs Qwen3.5 / Qwen4 hybrids (qwen35, qwen35moe, qwen4exp, and clef).`);
-  else {
+  if (!ok_arch) problems.push(`It's a "${s.arch}" model; the trunk graph runs Qwen3.5 / Qwen4 / Gemma-4 (qwen35, qwen35moe, qwen4exp, gemma4, and clef).`);
+  else if (s.isGemma4) {
+    if (!(s.hd >= 64 && s.hd <= 512 && s.hd % 32 === 0)) problems.push(`Its full head size ${s.hd} isn't a multiple of 32 up to 512.`);
+    if (!(s.hd_swa >= 64 && s.hd_swa <= 512 && s.hd_swa % 32 === 0)) problems.push(`Its SWA head size ${s.hd_swa} isn't a multiple of 32 up to 512.`);
+    if (s.moe && !(s.kexp >= 1 && s.kexp <= s.nexp && s.nexp <= 256 && s.ffe > 0))
+      problems.push(`Its Gemma-4 experts (${s.nexp}, ${s.kexp} used, width ${s.ffe}) aren't supported.`);
+  } else {
     if (s.hd !== s.hdv) problems.push(`Its key and value head sizes differ (${s.hd}, ${s.hdv}).`);
     if (!(s.hd >= 32 && s.hd <= 512 && s.hd % 32 === 0)) problems.push(`Its head size ${s.hd} isn't a multiple of 32 up to 512.`);
     if (!(pow2(s.S) && s.S >= 16 && s.S <= 256)) problems.push(`Its delta-net state size ${s.S} isn't a power of two from 16 to 256.`);
@@ -165,11 +192,11 @@ export function trunk_check(g, { headless = false } = {}) {
       problems.push(`Its experts (${s.nexp}, ${s.kexp} used, width ${s.ffe}) aren't a routing the kernels take (up to 1024 experts).`);
     if ((s.arch === "qwen35moe" || s.arch === "qwen4exp") && !s.moe) problems.push(`It's a ${s.arch} file without expert_count.`);
   }
-  const head = headless ? /^(blk\.\d+\.|token_embd|output_norm|output_hc_)/ : /^(blk\.\d+\.|token_embd|output)/;
+  const head = headless ? /^(blk\.\d+\.|token_embd|output_norm|output_hc_|rope_freqs)/ : /^(blk\.\d+\.|token_embd|output|rope_freqs)/;
   const blk = (n) => { const m = /^blk\.(\d+)\./.exec(n); return m ? +m[1] : -1; };
   // For qwen4exp: per_layer_token_embd.weight is streamed on CPU (0 GPU VRAM) and indexer.* is skipped up to dense ctx
   const used = g.tensors.filter(t => head.test(t.name) && blk(t.name) < s.n_layer && !/\.indexer\./.test(t.name));
-  const small = /(_norm\.weight|_norm_key\.weight|_norm_query\.weight|_norm_conv\.weight|ssm_a|ssm_dt\.bias|ssm_conv1d\.weight|ple_conv1d\.weight)$/;
+  const small = /(_norm\.weight|_norm_\d+\.weight|_norm_key\.weight|_norm_query\.weight|_norm_conv\.weight|ssm_a|ssm_dt\.bias|ssm_conv1d\.weight|ple_conv1d\.weight|layer_output_scale\.weight|ffn_gate_inp\.scale|ffn_down_exps\.scale|rope_freqs\.weight)$/;
   const bad = [...new Set(used.filter(t => small.test(t.name) ? !["F32", "F16", "BF16"].includes(t.type) : !K.TRUNK_QUANTS.includes(t.type)).map(t => t.type))];
   if (bad.length) problems.push(`Its weights use ${bad.map(b => b === "unknown" ? "a quant type this reader doesn't know" : b).join(", ")}; the trunk kernels read ${K.TRUNK_QUANTS.join(", ")}.`);
   const odd = used.find(t => !small.test(t.name) && K.QUANT_BLOCK[t.type] && t.dims[0] % K.QUANT_BLOCK[t.type]);
@@ -180,6 +207,18 @@ export function trunk_check(g, { headless = false } = {}) {
   if (ok_arch && s.d && s.n_layer) for (let i = 0; i < s.n_layer && problems.length < 8; i++) {
     const P = (f) => `blk.${i}.${f}${f.includes(".") || f === "ssm_a" ? "" : ".weight"}`;
     let want;
+    if (s.isGemma4) {
+      want = ["attn_norm", "attn_q", "attn_k", "attn_q_norm", "attn_k_norm", "attn_output", "post_attention_norm"];
+      if (s.swaPat[i]) want.push("attn_v");
+      const ffnG4 = ["ffn_norm", "ffn_gate", "ffn_up", "ffn_down", "post_ffw_norm"];
+      if (s.moe) {
+        ffnG4.push("post_ffw_norm_1", "pre_ffw_norm_2", "post_ffw_norm_2",
+          "ffn_gate_inp", "ffn_gate_inp.scale", "ffn_down_exps", "ffn_down_exps.scale",
+          ...(by.has(P("ffn_gate_up_exps")) ? ["ffn_gate_up_exps"] : ["ffn_gate_exps", "ffn_up_exps"]));
+      }
+      for (const f of [...want, ...ffnG4]) if (!by.has(P(f))) { problems.push(`Layer ${i} has no ${P(f)}.`); break; }
+      continue;
+    }
     if (s.rec[i]) {
       want = ["ssm_a", "ssm_dt.bias", "ssm_conv1d", "ssm_norm", "ssm_out"];
       if (by.has(P("attn_qkv_gate"))) want.push("attn_qkv_gate"); else want.push("attn_qkv", "attn_gate");
@@ -212,14 +251,36 @@ export function trunk_check(g, { headless = false } = {}) {
     skipped: g.tensors.filter(t => !used.includes(t)).map(t => t.name) };
 }
 
-/** KV bytes a token (f16 K and V over every full-attention layer). */
+/** KV bytes a token (f16 K and V over every attention layer; SWA layers bounded by sliding window). */
 export function trunk_kv_bytes_per_token(check) {
-  const s = check.shape; return s.rec.filter(r => !r).length * s.nkv * s.hd * 2 * 2;
+  const s = check.shape;
+  if (s.isGemma4) {
+    let b = 0;
+    for (let i = 0; i < s.n_layer; i++) {
+      const nkv_i = s.nkvPerLayer[i] ?? s.nkv;
+      const hd_i = s.swaPat[i] ? s.hd_swa : s.hd;
+      b += nkv_i * hd_i * 2 * 2;
+    }
+    return b;
+  }
+  return s.rec.filter(r => !r).length * s.nkv * s.hd * 2 * 2;
 }
 
 /** Resident bytes at a context: the trunk weights + KV + states + activations (what trunk_open allocates). */
 export function trunk_resident(check, ctx) {
-  const s = check.shape, nlin = s.rec.filter(r => r).length, C = 2 * s.hk * s.S + s.inner, MC = Math.ceil(ctx / K.ATTN_CH);
+  const s = check.shape, MC = Math.ceil(ctx / K.ATTN_CH);
+  if (s.isGemma4) {
+    let kvBytes = 0;
+    for (let i = 0; i < s.n_layer; i++) {
+      const nkv_i = s.nkvPerLayer[i] ?? s.nkv;
+      const hd_i = s.swaPat[i] ? s.hd_swa : s.hd;
+      const cap_i = s.swaPat[i] ? Math.min(ctx, s.sliding_window) : ctx;
+      kvBytes += cap_i * nkv_i * hd_i * 2 * 2;
+    }
+    const ff = Math.max(s.ff, s.kexp * s.ffe);
+    return check.trunk_bytes + kvBytes + s.nh * MC * (s.hd + 2) * 4 + s.vocab * 4 + 8 * 1048576 + 8 * ff * 4 + s.kexp * s.d * 4;
+  }
+  const nlin = s.rec.filter(r => r).length, C = 2 * s.hk * s.S + s.inner;
   const ff = s.moe ? Math.max(s.kexp * s.ffe, s.ffs) : s.ff;
   return check.trunk_bytes + trunk_kv_bytes_per_token(check) * ctx + nlin * (s.hv * s.S * s.S + C * (s.convk - 1)) * 4
     + s.nh * MC * (s.hd + 2) * 4 + s.vocab * 4 + 8 * 1048576 + 8 * ff * 4 + (s.moe ? s.kexp * s.d * 4 : 0);
@@ -319,14 +380,19 @@ export async function trunk_open(read, { ctx = 4096, onProgress = () => {}, gguf
   const norm = (X, Wn, Y, { dim, heads = 1, xoff = 0, xs = 0, yoff = 0, ys = 0, mode = 0 }) => op(pipe("norm", K.rmsnorm), [X, Wn, Y, uni([dim, xoff, xs, yoff, ys, mode, fl(s.eps), 0])], heads);
 
   // ---- activations and state
-  const C = 2 * s.hk * s.S + s.inner;
-  const ffw = s.moe ? Math.max(s.kexp * s.ffe, s.ffs) : s.ff;
-  const x = f32(s.d), xn = f32(s.d), hn = f32(s.d), qkv = f32(C), z = f32(s.inner), ab = f32(2 * s.hv), cv = f32(C), lo = f32(s.inner);
-  const qg = f32(s.nh * 2 * D), kvb = f32(2 * s.nkv * D), qa = f32(s.nh * D), ao = f32(s.nh * D);
+  const C = s.isGemma4 ? 4 : (2 * s.hk * s.S + s.inner);
+  const ffw = s.isGemma4 ? Math.max(s.ff, s.kexp * s.ffe) : (s.moe ? Math.max(s.kexp * s.ffe, s.ffs) : s.ff);
+  const x = f32(s.d), xn = f32(s.d), hn = f32(s.d), qkv = f32(C), z = f32(s.isGemma4 ? 4 : s.inner), ab = f32(s.isGemma4 ? 4 : 2 * s.hv), cv = f32(C), lo = f32(s.isGemma4 ? 4 : s.inner);
+  const qg = f32(s.nh * (s.isGemma4 ? D : 2 * D)), kvb = f32(2 * s.nkv * D), qa = f32(s.nh * D), ao = f32(s.nh * D);
   const pmb = f32(s.nh * MC * 2), pab = f32(s.nh * MC * D);
   const gu = f32(2 * ffw), sw = f32(ffw), logits = f32(s.vocab), pm = f32(1048576), pi = f32(1048576);
   const ids = mk(16), step = mk(16), args = mk(16, GPUBufferUsage.INDIRECT | GPUBufferUsage.COPY_DST);
   const moe = s.moe ? { rl: f32(s.nexp), sel: mk(s.kexp * 4), wt: f32(s.kexp), eo: f32(s.kexp * s.d), sh: f32(s.d + 4) } : null;
+  const g4 = s.isGemma4 ? {
+    ao_d: f32(s.d), rin: f32(s.d), hn2: f32(s.d), sh_out: f32(s.d), moe_out: f32(s.d),
+    comb: f32(s.d), ones: await packed([new Float32Array([1.0])]),
+    ropeFreqs: by.has("rope_freqs.weight") ? await f32s("rope_freqs.weight") : null,
+  } : null;
   const states = [];
 
   // Qwen4 Hyper-Connections + Zero-VRAM Layer-1 PLE buffers & CPU streamer
@@ -366,11 +432,80 @@ export async function trunk_open(read, { ctx = 4096, onProgress = () => {}, gguf
 
   // embedding (gather) and trunk layers
   const embW = await weight("token_embd.weight");
-  for (const part of embW.parts) op(pipe("e" + embW.type, K.embed(embW.type)), withGrid(embW.type, [part.buf, ids, x, uni([s.d, part.r0, part.rows, 0])]), Math.ceil(s.d / 256));
+  const embDst = s.isGemma4 ? xn : x;
+  for (const part of embW.parts) op(pipe("e" + embW.type, K.embed(embW.type)), withGrid(embW.type, [part.buf, ids, embDst, uni([s.d, part.r0, part.rows, 0])]), Math.ceil(s.d / 256));
+  if (s.isGemma4) {
+    op(pipe("g4_sc", K.g4_scale_vec), [xn, g4.ones, x, uni([s.d, 0, 0, fl(Math.sqrt(s.d))])], Math.ceil(s.d / 256));
+  }
   if (s.isQ4) op(pipe("q4_bcast", K.q4_bcast_hc), [x, q4.res_hc, uni([s.d, s.hc, 0, 0])], Math.ceil(s.d / 256));
 
   for (let i = 0; i < s.n_layer; i++) {
     const P = (f) => `blk.${i}.${f}`;
+    if (s.isGemma4) {
+      const isSwa = s.swaPat[i];
+      const hdI = isSwa ? s.hd_swa : s.hd;
+      const nkvI = s.nkvPerLayer[i] ?? s.nkv;
+      const capI = isSwa ? Math.min(ctx, s.sliding_window) : ctx;
+      const mcI = Math.ceil(capI / K.ATTN_CH);
+      const baseI = isSwa ? s.rope_base_swa : s.base;
+      const useRf = !isSwa && Boolean(g4.ropeFreqs && g4.ropeFreqs.length >= hdI / 2);
+      norm(x, await packed([await f32s(P("attn_norm.weight"))]), xn, { dim: s.d });
+      gemv(await weight(P("attn_q.weight")), xn, qg);
+      gemv(await weight(P("attn_k.weight")), xn, kvb);
+      if (isSwa && by.has(P("attn_v.weight"))) {
+        gemv(await weight(P("attn_v.weight")), xn, kvb, { yoff: nkvI * hdI });
+      }
+      const nwArrs = [await f32s(P("attn_q_norm.weight")), await f32s(P("attn_k_norm.weight"))];
+      if (useRf) nwArrs.push(g4.ropeFreqs.subarray(0, hdI / 2));
+      const nw = await packed(nwArrs);
+      const kvLayerI = nkvI * hdI * 2;
+      const kc = mk(capI * kvLayerI), vc = mk(capI * kvLayerI);
+      const prepFlags = (isSwa ? 1 : 0) | (useRf ? 2 : 0);
+      op(pipe("g4prep" + hdI, K.g4_attnprep(hdI)), [qg, kvb, nw, qa, kc, vc, uni([s.nh, nkvI, capI, prepFlags, fl(s.eps), fl(baseI), 0, 0]), step], s.nh + nkvI);
+      op(pipe("g4part" + hdI, K.g4_attn_part(hdI)), [qa, kc, vc, pmb, pab, uni([s.nh, nkvI, mcI, fl(1.0), capI, isSwa ? 1 : 0, s.sliding_window, 0]), step], mcI, s.nh, 1, (!isSwa && mcI > DIRECT_CHUNKS) ? args : null);
+      op(pipe("g4merge" + hdI, K.g4_attn_merge(hdI)), [pmb, pab, ao, uni([s.nh, mcI, isSwa ? 1 : 0, s.sliding_window]), step], s.nh);
+      gemv(await weight(P("attn_output.weight")), ao, g4.ao_d);
+      norm(g4.ao_d, await packed([await f32s(P("post_attention_norm.weight"))]), xn, { dim: s.d });
+      op(pipe("g4_sc", K.g4_scale_vec), [xn, g4.ones, x, uni([s.d, 2, 0, fl(1.0)])], Math.ceil(s.d / 256));
+
+      // Shared dense MLP branch (GeGLU)
+      norm(x, await packed([await f32s(P("ffn_norm.weight"))]), hn, { dim: s.d });
+      gemv(await weight(P("ffn_gate.weight")), hn, gu);
+      gemv(await weight(P("ffn_up.weight")), hn, gu, { yoff: s.ff });
+      op(pipe("g4_geglu", K.g4_geglu), [gu, sw, uni([s.ff, s.ff, 0, s.ff])], Math.ceil(s.ff / 256));
+      gemv(await weight(P("ffn_down.weight")), sw, g4.sh_out);
+      if (s.moe) {
+        // Routed Top-8 MoE branch
+        norm(x, g4.ones, g4.rin, { dim: s.d, mode: 1 });
+        const ginpSc = await packed([await f32s(P("ffn_gate_inp.scale"))]);
+        op(pipe("g4_sc", K.g4_scale_vec), [g4.rin, ginpSc, g4.hn2, uni([s.d, 1, 0, fl(1 / Math.sqrt(s.d))])], Math.ceil(s.d / 256));
+        gemv(await weight(P("ffn_gate_inp.weight")), g4.hn2, moe.rl);
+        const dExpsSc = await packed([await f32s(P("ffn_down_exps.scale"))]);
+        op(pipe("g4_topk", K.g4_moe_topk), [moe.rl, dExpsSc, moe.sel, moe.wt, uni([s.nexp, s.kexp, 0, 0])], 1);
+        norm(x, await packed([await f32s(P("pre_ffw_norm_2.weight"))]), g4.hn2, { dim: s.d });
+        const KF = s.kexp * s.ffe;
+        if (by.has(P("ffn_gate_up_exps.weight"))) {
+          gemvId(await experts(P("ffn_gate_up_exps.weight")), g4.hn2, gu, moe.sel, { ys: 2 * s.ffe });
+          op(pipe("g4_geglu", K.g4_geglu), [gu, sw, uni([KF, s.ffe, 2 * s.ffe, s.ffe])], Math.ceil(KF / 256));
+        } else {
+          gemvId(await experts(P("ffn_gate_exps.weight")), g4.hn2, gu, moe.sel, { ys: s.ffe });
+          gemvId(await experts(P("ffn_up_exps.weight")), g4.hn2, gu, moe.sel, { ys: s.ffe, yoff: KF });
+          op(pipe("g4_geglu", K.g4_geglu), [gu, sw, uni([KF, KF, 0, KF])], Math.ceil(KF / 256));
+        }
+        gemvId(await experts(P("ffn_down_exps.weight")), sw, moe.eo, moe.sel, { xs: s.ffe, ys: s.d });
+        op(pipe("moeadd", K.moe_add), [moe.eo, moe.wt, moe.sh, g4.moe_out, uni([s.d, s.kexp, 0, 1])], Math.ceil(s.d / 256));
+        // Post-FFN norms + combine + layer_output_scale
+        norm(g4.sh_out, await packed([await f32s(P("post_ffw_norm_1.weight"))]), g4.comb, { dim: s.d });
+        norm(g4.moe_out, await packed([await f32s(P("post_ffw_norm_2.weight"))]), xn, { dim: s.d });
+        op(pipe("g4_sc", K.g4_scale_vec), [xn, g4.ones, g4.comb, uni([s.d, 2, 0, fl(1.0)])], Math.ceil(s.d / 256));
+        norm(g4.comb, await packed([await f32s(P("post_ffw_norm.weight"))]), xn, { dim: s.d });
+      } else {
+        norm(g4.sh_out, await packed([await f32s(P("post_ffw_norm.weight"))]), xn, { dim: s.d });
+      }
+      const lscaleBuf = by.has(P("layer_output_scale.weight")) ? await packed([await f32s(P("layer_output_scale.weight"))]) : g4.ones;
+      op(pipe("g4_sc", K.g4_scale_vec), [xn, lscaleBuf, x, uni([s.d, 3, 0, fl(1.0)])], Math.ceil(s.d / 256));
+      continue;
+    }
     if (s.isQ4 && i === s.ple_layer && s.ple_n_heads > 0) {
       gemv(await weight(P("ple_key.weight")), q4.ple_emb, q4.ple_k);
       gemv(await weight(P("ple_value.weight")), q4.ple_emb, q4.ple_v);
@@ -489,6 +624,11 @@ export async function trunk_open(read, { ctx = 4096, onProgress = () => {}, gguf
   const nBody = ops.length;
   const headW = by.has("output.weight") && !headless ? await weight("output.weight") : embW;
   gemv(headW, hn, logits);
+  if (s.isGemma4 && s.softcap > 0) {
+    const sg = Math.ceil(s.vocab / 256);
+    const sx = Math.min(sg, 65535);
+    op(pipe("g4_scap", K.g4_softcap), [logits, uni([s.vocab, 0, 0, fl(s.softcap)])], sx, Math.ceil(sg / sx));
+  }
   const nb = Math.ceil(s.vocab / 4096);
   op(pipe("amax", K.argmax), [logits, pm, pi, uni([s.vocab, 0, 0, 0])], nb);
   op(pipe("amax", K.argmax), [logits, pm, pi, uni([nb, 1, 0, 0])], 1);
