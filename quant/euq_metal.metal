@@ -284,6 +284,42 @@ kernel void euq_mtl_svd4_prep(
   int qmax = (use_w6a8 != 0u) ? 127 : 7;
   bool do_fwht = ((flags & 1u) != 0u);
   device char* xq = X_q + ulong(m) * Kp;
+  float row_max = 0.0f;
+  if (gs == 0u) {
+    for (uint kg = 0u; kg < n_kt; kg++) {
+      uint k = kg * 128u + tid;
+      float xf = (k < K) ? float(half(xrow[k])) : 0.0f;
+      float v = xf * s_inv[k];
+      if (do_fwht) v *= euq_mtl_dit_rht_sign(seed, k);
+      s_b128[tid] = v;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (do_fwht) {
+        uint base = (tid >= 64u) ? 64u : 0u, lt = tid & 63u;
+        for (uint len = 1u; len < 64u; len <<= 1u) {
+          uint step = len << 1u;
+          if (lt < 32u) {
+            uint i0 = base + (lt / len) * step + (lt % len);
+            float a = s_b128[i0], b = s_b128[i0 + len];
+            s_b128[i0] = a + b; s_b128[i0 + len] = a - b;
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        s_b128[tid] *= 0.125f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      row_max = max(row_max, abs(s_b128[tid]));
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    s_red[tid] = row_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint off = 64u; off > 0u; off >>= 1u) {
+      if (tid < off) s_red[tid] = max(s_red[tid], s_red[tid + off]);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    row_max = s_red[0];
+    if (tid == 0u) X_sc[m] = (row_max > 0.0f) ? (row_max / float(qmax)) : 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
   for (uint kg = 0u; kg < n_kt; kg++) {
     uint k = kg * 128u + tid;
     float xf = (k < K) ? float(half(xrow[k])) : 0.0f;
@@ -305,16 +341,21 @@ kernel void euq_mtl_svd4_prep(
       s_b128[tid] *= 0.125f;
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    s_red[tid] = abs(s_b128[tid]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint off = 64u; off > 0u; off >>= 1u) {
-      if (tid < off) s_red[tid] = max(s_red[tid], s_red[tid + off]);
+    float xsc;
+    if (gs == 128u) {
+      s_red[tid] = abs(s_b128[tid]);
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint off = 64u; off > 0u; off >>= 1u) {
+        if (tid < off) s_red[tid] = max(s_red[tid], s_red[tid + off]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      float gmax = s_red[0];
+      xsc = float(half((gmax > 0.0f) ? (gmax / float(qmax)) : 0.0f));
+      if (tid == 0u) X_sc[ulong(m) * n_kt + kg] = xsc;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+      xsc = (row_max > 0.0f) ? (row_max / float(qmax)) : 0.0f;
     }
-    float gmax = s_red[0];
-    float xsc = float(half((gmax > 0.0f) ? (gmax / float(qmax)) : 0.0f));
-    if (tid == 0u) X_sc[ulong(m) * ((gs == 128u) ? n_kt : 1u) + ((gs == 128u) ? kg : 0u)] = xsc;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     xq[k] = char((xsc > 0.0f) ? clamp(int(rint(s_b128[tid] / xsc)), -qmax, qmax) : 0);
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }

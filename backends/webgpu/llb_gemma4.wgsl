@@ -535,9 +535,10 @@ fn g4_wg_qkv_norm_rope_kv(
   let half_d = hd >> 1u;
   if (is_q) {
     for (var i: u32 = tid; i < half_d; i = i + 256u) {
+      let base_inv = pow(u.f1, -2.0 * f32(i) / f32(hd));
       let inv_f = select(
-        pow(u.f1, -2.0 * f32(i) / f32(hd)),
-        select(1.0 / b_a1[i], 0.0, b_a1[i] >= 1e20),
+        base_inv,
+        select(base_inv / b_a1[i], 0.0, b_a1[i] >= 1e20),
         has_rf != 0u
       );
       let th = f32(pos) * inv_f;
@@ -570,9 +571,10 @@ fn g4_wg_qkv_norm_rope_kv(
 
     // Compute rotated K pairs (pair elements (2*p, 2*p+1) after rotation)
     for (var i: u32 = tid; i < half_d; i = i + 256u) {
+      let base_inv = pow(u.f1, -2.0 * f32(i) / f32(hd));
       let inv_f = select(
-        pow(u.f1, -2.0 * f32(i) / f32(hd)),
-        select(1.0 / b_a1[i], 0.0, b_a1[i] >= 1e20),
+        base_inv,
+        select(base_inv / b_a1[i], 0.0, b_a1[i] >= 1e20),
         has_rf != 0u
       );
       let th = f32(pos) * inv_f;

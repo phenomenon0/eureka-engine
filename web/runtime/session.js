@@ -664,10 +664,10 @@ function renderQwen35Prompt(messages, { systemPrompt = "", enableThinking = fals
         usedSys = true;
         out += `<|turn>user\n${prefix}${m.content}<turn|>\n`;
       } else if (m.role === "assistant") {
-        out += `<|turn>model\n<|thought>\n<thought|>${m.content}<turn|>\n`;
+        out += `<|turn>model\n<|channel>thought\n<channel|>${m.content}<turn|>\n`;
       }
     }
-    out += enableThinking ? "<|turn>model\n<|thought>\n" : "<|turn>model\n<|thought>\n<thought|>";
+    out += enableThinking ? "<|turn>model\n<|channel>thought\n" : "<|turn>model\n<|channel>thought\n<channel|>";
     return out;
   }
   const isQ4 = arch === "qwen4exp";

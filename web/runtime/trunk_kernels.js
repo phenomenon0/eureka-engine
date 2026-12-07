@@ -901,10 +901,11 @@ fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u)
   workgroupBarrier();
   for (var i = l.x; i < D; i += 256u) {
     let fi = i % H;
-    var inv_f = pow(p.base, -2.0 * f32(fi) / f32(D));
+    let base_inv = pow(p.base, -2.0 * f32(fi) / f32(D));
+    var inv_f = base_inv;
     if (has_rf) {
       let rf = Nw[2u * D + fi];
-      inv_f = select(1.0 / rf, 0.0, rf >= 1e20);
+      inv_f = select(base_inv / rf, 0.0, rf >= 1e20);
     }
     let th = f32(pos) * inv_f;
     let c = cos(th); let sn = sin(th);

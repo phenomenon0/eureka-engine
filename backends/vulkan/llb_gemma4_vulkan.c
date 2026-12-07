@@ -824,8 +824,8 @@ static int g4_vk_upload_tensor(G4VkCtx* vk, const G4ModelMeta* meta, const G4Ggu
   }
 
   uint64_t max_rb = (src_rb > dst_rb) ? src_rb : dst_rb;
+  if (max_rb == 0 || max_rb > h_cap) return -1;
   uint64_t batch_rows = h_cap / max_rb;
-  if (batch_rows < 1) batch_rows = 1;
   uint64_t row_done = 0;
   while (row_done < tot_rows) {
     uint64_t take = tot_rows - row_done;
