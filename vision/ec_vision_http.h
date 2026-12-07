@@ -33,6 +33,12 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#ifdef _WIN32
+#  include <process.h>
+#else
+#  include <fcntl.h>
+#  include <unistd.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -251,10 +257,111 @@ static int v_resolve_or_synth_model_locked(
   return -1;
 }
 
+static int v_b64_val(unsigned char c) {
+  if (c >= 'A' && c <= 'Z') return c - 'A';
+  if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+  if (c >= '0' && c <= '9') return c - '0' + 52;
+  if (c == '+') return 62;
+  if (c == '/') return 63;
+  return -1;
+}
+
+static unsigned char *v_decode_b64_image_field(const char *body, size_t *out_len) {
+  *out_len = 0;
+  if (!body) return NULL;
+  const char *p = body;
+  const char *q1 = NULL;
+  while ((p = strstr(p, "\"image_b64\"")) != NULL) {
+    const char *c = p + 11;
+    while (*c == ' ' || *c == '\t' || *c == '\r' || *c == '\n') c++;
+    if (*c != ':') { p += 11; continue; }
+    c++;
+    while (*c == ' ' || *c == '\t' || *c == '\r' || *c == '\n') c++;
+    if (*c == '"') { q1 = c; break; }
+    p += 11;
+  }
+  if (!q1) return NULL;
+  p = q1 + 1;
+  const char *q2 = strchr(p, '"');
+  if (!q2 || q2 <= p) return NULL;
+  const char *comma = (const char *)memchr(p, ',', (size_t)(q2 - p));
+  if (comma && comma > p && (size_t)(comma - p) < 64) p = comma + 1;
+  size_t slen = (size_t)(q2 - p);
+  if (slen < 8 || slen > (24u << 20)) return NULL;
+  unsigned char *buf = (unsigned char *)malloc((slen * 3u) / 4u + 4u);
+  if (!buf) return NULL;
+  size_t n = 0;
+  int vals[4], vi = 0;
+  for (size_t i = 0; i < slen; i++) {
+    unsigned char ch = (unsigned char)p[i];
+    if (ch == '=' || ch == '\r' || ch == '\n' || ch == ' ' || ch == '\t') continue;
+    int v = v_b64_val(ch);
+    if (v < 0) { free(buf); return NULL; }
+    vals[vi++] = v;
+    if (vi == 4) {
+      buf[n++] = (unsigned char)((vals[0] << 2) | (vals[1] >> 4));
+      buf[n++] = (unsigned char)(((vals[1] & 0xf) << 4) | (vals[2] >> 2));
+      buf[n++] = (unsigned char)(((vals[2] & 0x3) << 6) | vals[3]);
+      vi = 0;
+    }
+  }
+  if (vi == 1) {
+    free(buf);
+    return NULL;
+  } else if (vi == 2) {
+    buf[n++] = (unsigned char)((vals[0] << 2) | (vals[1] >> 4));
+  } else if (vi == 3) {
+    buf[n++] = (unsigned char)((vals[0] << 2) | (vals[1] >> 4));
+    buf[n++] = (unsigned char)(((vals[1] & 0xf) << 4) | (vals[2] >> 2));
+  }
+  *out_len = n;
+  return buf;
+}
+
 static int v_load_image_or_synth(
     const char *img_spec, const char *art_dir, const char *body,
     int dst_H, int dst_W, float **out_chw, int *orig_W, int *orig_H, char err[256]) {
   *out_chw = NULL;
+  // Support direct inline base64 PNG/JPEG payloads (`image_b64`) via exclusive transient staging file
+  if ((!img_spec || !img_spec[0]) && body && strstr(body, "\"image_b64\"")) {
+    size_t blen = 0;
+    unsigned char *raw = v_decode_b64_image_field(body, &blen);
+    if (!raw || blen < 8) {
+      free(raw);
+      snprintf(err, 256, "invalid image_b64 payload");
+      return -1;
+    }
+    char tmp_path[PATH_MAX];
+    uint32_t seq = atomic_fetch_add(&g_vision_art_seq, 1u) + 1u;
+    const char *stage_dir = (art_dir && art_dir[0]) ? art_dir : "/var/tmp";
+#ifdef _WIN32
+    long pid = (long)_getpid();
+#else
+    long pid = (long)getpid();
+#endif
+    int pn = snprintf(tmp_path, sizeof tmp_path, "%s/_b64_%ld_%u.img", stage_dir, pid, seq);
+    if (pn <= 0 || (size_t)pn >= sizeof tmp_path) {
+      free(raw);
+      snprintf(err, 256, "image_b64 stage path too long");
+      return -1;
+    }
+#ifdef _WIN32
+    FILE *fp = fopen(tmp_path, "wb");
+#else
+    int fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0600);
+    FILE *fp = (fd >= 0) ? fdopen(fd, "wb") : NULL;
+    if (!fp && fd >= 0) close(fd);
+#endif
+    if (!fp) { free(raw); snprintf(err, 256, "failed to stage image_b64"); return -1; }
+    size_t wr = fwrite(raw, 1, blen, fp);
+    int cf = fclose(fp);
+    free(raw);
+    if (wr != blen || cf != 0) { (void)remove(tmp_path); snprintf(err, 256, "short write staging image_b64"); return -1; }
+    int rc = ec_p_load_image_chw(tmp_path, dst_H, dst_W, NULL, NULL, out_chw, orig_W, orig_H);
+    (void)remove(tmp_path);
+    if (rc != 0) { snprintf(err, 256, "failed to decode image_b64 frame"); return -1; }
+    return 0;
+  }
   if (!img_spec || !img_spec[0] || !strcmp(img_spec, "synthetic")) {
     float *buf = (float *)malloc(3u * (size_t)dst_H * (size_t)dst_W * sizeof(float));
     if (!buf) { snprintf(err, 256, "OOM allocating synthetic scene"); return -1; }
