@@ -2,7 +2,7 @@
 # Eureka Engine one-line installer (Linux & macOS).
 #   curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh
 #   curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --cli-only
-#   sh install.sh [--variant auto|cuda|vulkan|cpu] [--cli-only] [--dry-run]
+#   sh install.sh [--variant auto|cuda|vulkan|cpu] [--cli-only] [--prerelease] [--dry-run]
 #
 # Detects OS/arch/GPU, fetches manifest.json, verifies SHA-256 BEFORE unpacking,
 # installs under ~/.local/share/eureka and links ~/.local/bin/eureka (+ eureka-tray unless --cli-only).
@@ -10,15 +10,17 @@ set -eu
 
 dry=0
 cli_only=0
+prerelease=0
 variant="${EUREKA_VARIANT:-auto}"
 usage() {
-  echo "usage: sh install.sh [--variant auto|cuda|vulkan|cpu] [--cli-only|--headless] [--dry-run]"
+  echo "usage: sh install.sh [--variant auto|cuda|vulkan|cpu] [--cli-only|--headless] [--prerelease] [--dry-run]"
 }
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --dry-run) dry=1; shift ;;
     --cli-only|--headless) cli_only=1; shift ;;
+    --prerelease) prerelease=1; shift ;;
     --variant) [ "$#" -ge 2 ] || { usage >&2; exit 2; }; variant="$2"; shift 2 ;;
     --variant=*) variant="${1#--variant=}"; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -47,9 +49,16 @@ fi
 case "$os/$arch" in
   Linux/x86_64)
     plat="linux-x86_64-$variant"
+    case "$variant" in
+      cuda)   candidates="linux-x86_64-cuda linux-x86_64-vulkan linux-x86_64-cpu linux-x86_64-cli" ;;
+      vulkan) candidates="linux-x86_64-vulkan linux-x86_64-cpu linux-x86_64-cli" ;;
+      cpu)    candidates="linux-x86_64-cpu linux-x86_64-cli" ;;
+      *)      candidates="linux-x86_64-$variant" ;;
+    esac
     ;;
   Darwin/arm64)
     plat="macos-arm64-metal"
+    candidates="macos-arm64-metal"
     ;;
   Darwin/*)
     die "Intel macOS ($arch) is not prebuilt; Apple Silicon (arm64) is supported."
@@ -62,7 +71,18 @@ case "$os/$arch" in
     ;;
 esac
 
-manifest="${EUREKA_MANIFEST:-https://github.com/phenomenon0/eureka-engine/releases/latest/download/manifest.json}"
+manifest="${EUREKA_MANIFEST:-}"
+if [ -z "$manifest" ]; then
+  if [ "$prerelease" = "1" ] && command -v curl >/dev/null 2>&1; then
+    pre_tag=$(curl -fsSL "https://api.github.com/repos/phenomenon0/eureka-engine/releases?per_page=10" 2>/dev/null \
+      | awk -F'"' '/"tag_name":/ { print $4; exit }' || true)
+    if [ -n "$pre_tag" ]; then
+      manifest="https://github.com/phenomenon0/eureka-engine/releases/download/${pre_tag}/manifest.json"
+    fi
+  fi
+  [ -n "$manifest" ] || manifest="https://github.com/phenomenon0/eureka-engine/releases/latest/download/manifest.json"
+fi
+
 dest="${EUREKA_PREFIX:-$HOME/.local/share/eureka}"
 bin="${EUREKA_BIN:-$HOME/.local/bin}"
 
@@ -92,7 +112,7 @@ trap 'rm -rf "$work"' EXIT
 
 curl -fsSL "$manifest" -o "$work/manifest.json" || die "failed to download manifest ($manifest)"
 field() {
-  awk -v p="$plat" -v k="$1" '
+  awk -v p="$1" -v k="$2" '
     $0 ~ "\"" p "\":[[:space:]]*\\{" { inb=1; next }
     inb && /^[[:space:]]*\}/ { exit }
     inb && $0 ~ "\"" k "\":" {
@@ -100,11 +120,28 @@ field() {
     }' "$work/manifest.json"
 }
 
-url=$(field url)
-sum=$(field sha256)
-ver=$(field version)
-missing=$(field missing)
-[ -n "$url" ] || die "no prebuilt bundle listed for $plat in manifest${missing:+ ($missing)} — build from source: https://github.com/phenomenon0/eureka-engine"
+chosen=""
+url=""
+sum=""
+ver=""
+for cand in $candidates; do
+  cand_url=$(field "$cand" url)
+  if [ -n "$cand_url" ]; then
+    chosen="$cand"
+    url="$cand_url"
+    sum=$(field "$cand" sha256)
+    ver=$(field "$cand" version)
+    break
+  fi
+done
+
+if [ -z "$url" ]; then
+  missing=$(field "$plat" missing)
+  die "no prebuilt bundle listed for $plat in manifest${missing:+ ($missing)} — check https://github.com/phenomenon0/eureka-engine/releases"
+fi
+if [ "$chosen" != "$plat" ]; then
+  say "  fallback : $plat unavailable; using $chosen"
+fi
 case "$url" in http://*|https://*) ;; *) url="${manifest%/*}/$url" ;; esac
 
 say "  version  : ${ver:-latest}"
@@ -133,7 +170,7 @@ case ":$PATH:" in
 esac
 
 say ""
-say "Installed Eureka Engine!"
+say "Installed Eureka Engine ($chosen)!"
 say "Next steps:"
 say "  eureka doctor          # inspect GPU/VRAM & recommended models"
 if [ "$cli_only" = "1" ]; then
