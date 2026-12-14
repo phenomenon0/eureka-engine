@@ -82,6 +82,15 @@ jobs:
       REL_VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
+      - name: Install NSIS for Windows .exe setup installer
+        shell: pwsh
+        run: |
+          if (-not (Get-Command makensis.exe -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            choco install nsis -y --no-progress
+          }
+          if (Test-Path "C:\Program Files (x86)\NSIS") {
+            Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files (x86)\NSIS"
+          }
       - name: Build Windows CLI, Win32 Tray, native Vulkan/CPU bundle & NSIS .exe installer
         shell: pwsh
         run: |
@@ -89,6 +98,9 @@ jobs:
           $Dist = "$env:RUNNER_TEMP\eureka-dist-win"
           New-Item -ItemType Directory -Force -Path $Dist | Out-Null
           & .\apps\windows\scripts\build-windows.ps1 -OutDir $Dist -Version $Ver -Variant vulkan -BuildInstaller
+          if (-not (Test-Path (Join-Path $Dist "Eureka-Engine-$Ver-windows-x64-setup.exe"))) {
+            throw "Expected NSIS setup installer Eureka-Engine-$Ver-windows-x64-setup.exe was not created!"
+          }
           & .\apps\windows\scripts\build-windows.ps1 -OutDir $Dist -Version $Ver -Variant cpu
           & .\apps\windows\scripts\build-windows.ps1 -OutDir $Dist -Version $Ver -Variant cli -CliOnly
           Get-ChildItem -Path $Dist | Where-Object { $_.Extension -in @(".exe", ".zip") } | ForEach-Object {
@@ -117,17 +129,20 @@ jobs:
           brew install oven-sh/bun/bun || true
       - name: Build macOS Apple Silicon Metal bundle, CLI, Eureka.app & .dmg installer
         run: |
+          export PATH="/opt/homebrew/bin:$HOME/.bun/bin:$PATH"
+          git fetch origin refs/heads/pins/bend-240ecef4:refs/heads/pins/bend-240ecef4
           VER="${REL_VERSION#v}"
           DIST=/tmp/eureka-dist-macos
           STAGE=/tmp/eureka-macos-stage
           mkdir -p "$DIST" "$STAGE"
           CARGO_TARGET_DIR=/tmp/eureka-cargo cargo build --release --manifest-path cli/eureka/Cargo.toml
-          OUT=/tmp/eureka-macos-work bash release/package.sh --version "$VER" || true
+          OUT=/tmp/eureka-macos-work bash release/package.sh --version "$VER"
           cp /tmp/eureka-cargo/release/eureka "$STAGE/eureka"
-          if [ -d /tmp/eureka-macos-work/bundle/metal ]; then
+          if [ -d /tmp/eureka-macos-work/bundle/metal ] && [ -n "$(ls -A /tmp/eureka-macos-work/bundle/metal 2>/dev/null)" ]; then
             cp -a /tmp/eureka-macos-work/bundle/metal/* "$STAGE/"
           fi
           clang -std=c11 -O3 -Iquant quant/euq_cli.c quant/euq_llm.c quant/euq_dit.c quant/euq_mm.c -lm -o "$STAGE/eureka-repack"
+          [ -x "$STAGE/sys1mac" ] || { echo "ERROR: sys1mac missing from macOS Metal stage!" >&2; exit 1; }
           tar -C "$STAGE" -czf "$DIST/eureka-macos-arm64-metal-${VER}.tar.gz" .
           bash apps/macos/scripts/build-dmg.sh \
             --out /tmp/eureka-dmg-out \

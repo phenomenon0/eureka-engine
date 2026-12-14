@@ -45,7 +45,23 @@ else
   export PATH=$HOME/.bun/bin:$PATH CC
   echo "note: CUDA toolkit (nvcc) not found or NO_CUDA=1 — building Vulkan 1.3 + CPU tiers only"
 fi
-mkdir -p "$OUT/libshim"
+mkdir -p "$OUT/libshim" "$OUT/inc/openblas"
+
+# Auto-discover cblas.h across Fedora (/usr/include/openblas) and Debian/Ubuntu (/usr/include/<arch>-linux-gnu)
+if [ ! -e /usr/include/openblas/cblas.h ]; then
+  for h in \
+    "/usr/include/${ARCH}-linux-gnu/cblas.h" \
+    /usr/include/x86_64-linux-gnu/cblas.h \
+    /usr/include/aarch64-linux-gnu/cblas.h \
+    /usr/include/openblas-pthread/cblas.h \
+    /usr/include/cblas.h; do
+    if [ -e "$h" ]; then
+      ln -sf "$h" "$OUT/inc/openblas/cblas.h"
+      break
+    fi
+  done
+  export CPATH="$OUT/inc${CPATH:+:$CPATH}"
+fi
 
 # Auto-discover libopenblas.so.0 across Fedora (/usr/lib64) and Debian/Ubuntu multiarch (/usr/lib/<arch>-linux-gnu)
 OPENBLAS_SO=""

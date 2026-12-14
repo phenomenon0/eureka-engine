@@ -10,6 +10,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -20,10 +23,23 @@
 
 static void *euq_alloc_aligned(size_t align, size_t bytes) {
   if (bytes == 0) bytes = align;
+#ifdef _WIN32
+  void *ptr = _aligned_malloc(bytes, align);
+  if (!ptr) return NULL;
+#else
   void *ptr = NULL;
   if (posix_memalign(&ptr, align, bytes) != 0 || !ptr) return NULL;
+#endif
   memset(ptr, 0, bytes);
   return ptr;
+}
+
+static void euq_free_aligned(void *ptr) {
+#ifdef _WIN32
+  _aligned_free(ptr);
+#else
+  free(ptr);
+#endif
 }
 
 uint16_t euq_dit_f32_to_f16(float f) {
@@ -692,13 +708,13 @@ int euq_svd4_pack(
 
 void euq_svd4_free(EuqSvd4Tensor *t) {
   if (!t) return;
-  free(t->q4_tiles);
-  free(t->w_scales_f16);
-  free(t->w_scales_f32);
-  free(t->smooth_s_inv);
-  free(t->svd_u_f16);
-  free(t->svd_v_f16);
-  free(t->step_r2_tiles);
+  euq_free_aligned(t->q4_tiles);
+  euq_free_aligned(t->w_scales_f16);
+  euq_free_aligned(t->w_scales_f32);
+  euq_free_aligned(t->smooth_s_inv);
+  euq_free_aligned(t->svd_u_f16);
+  euq_free_aligned(t->svd_v_f16);
+  euq_free_aligned(t->step_r2_tiles);
   memset(t, 0, sizeof(*t));
 }
 

@@ -6,7 +6,21 @@ set -euo pipefail
 SRC=${SRC:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)}
 OUT=${OUT:-/tmp/eureka-vulkan-llm}
 CC=${CC:-cc}
-mkdir -p "$OUT/obj" "$OUT/libshim"
+mkdir -p "$OUT/obj" "$OUT/libshim" "$OUT/inc/openblas"
+if [ ! -e /usr/include/openblas/cblas.h ]; then
+  for h in \
+    "/usr/include/$(uname -m)-linux-gnu/cblas.h" \
+    /usr/include/x86_64-linux-gnu/cblas.h \
+    /usr/include/aarch64-linux-gnu/cblas.h \
+    /usr/include/openblas-pthread/cblas.h \
+    /usr/include/cblas.h; do
+    if [ -e "$h" ]; then
+      ln -sf "$h" "$OUT/inc/openblas/cblas.h"
+      break
+    fi
+  done
+  export CPATH="$OUT/inc${CPATH:+:$CPATH}"
+fi
 
 OPENBLAS_SO=""
 for p in /usr/lib64/libopenblas.so.0 /usr/lib/x86_64-linux-gnu/libopenblas.so.0 /usr/lib/aarch64-linux-gnu/libopenblas.so.0 /usr/lib/libopenblas.so.0; do
