@@ -118,12 +118,13 @@ try {
 
   Write-Host ""
   Write-Host "Installed Eureka Engine ($SelectedPlatform) to $InstallDir"
-  Write-Host "  eureka doctor   # inspect GPU & recommended models"
+  Write-Host "  eureka quickstart  # 1-minute starter test: small 0.8B chat + Phonon voice (~600 MB)"
+  Write-Host "  eureka doctor      # inspect GPU & recommended models"
   if ($CliOnly) {
     Write-Host "  eureka serve --no-webui  # start headless API on http://localhost:9932"
   } else {
-    Write-Host "  eureka serve    # start unified server on http://localhost:9932"
-    Write-Host "  Eureka.exe      # launch native Windows system tray"
+    Write-Host "  eureka serve       # start unified server on http://localhost:9932"
+    Write-Host "  Eureka.exe         # launch native Windows system tray"
   }
 } finally {
   Remove-Item -Recurse -Force $TempDir -ErrorAction SilentlyContinue

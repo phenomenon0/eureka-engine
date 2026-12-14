@@ -61,6 +61,7 @@ fn run(args: &[String]) -> Result<(), String> {
         "cli" | "chat" | "run" => cmd_cli(rest),
         "models" | "model" => cmd_models(rest),
         "pull" => cmd_pull(rest),
+        "quickstart" | "starter" => cmd_quickstart(rest),
         "creative" => cmd_creative(rest),
         "vision" => vision::cmd_vision(rest),
         "repack" => repack::cmd_repack(rest),
@@ -367,7 +368,13 @@ fn cmd_models(args: &[String]) -> Result<(), String> {
 fn cmd_pull(args: &[String]) -> Result<(), String> {
     let target = args
         .first()
-        .ok_or("usage: eureka pull <alias|id|org/repo[:filename]>")?;
+        .ok_or("usage: eureka pull <starter|0.8b|phonon|alias|id|org/repo[:filename]>")?;
+    if matches!(
+        target.trim().to_ascii_lowercase().as_str(),
+        "starter" | "quickstart" | "demo" | "test-pack"
+    ) {
+        return cmd_quickstart(&args[1..]);
+    }
     let cfg = EurekaConfig::load();
     let hw = probe_hardware();
     let dest = if let Some(cat) = catalog::find_by_query_for_hw(target, &hw) {
@@ -387,6 +394,51 @@ fn cmd_pull(args: &[String]) -> Result<(), String> {
         }
     };
     println!("Saved: {}", dest.display());
+    Ok(())
+}
+
+fn cmd_quickstart(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        println!(
+            "Usage: eureka quickstart [--dry-run]\n\n\
+             Downloads the small Eureka starter pack (~600 MB total) so you can test\n\
+             private local chat and voice in under a minute:\n\
+               - Qwen 3.5 0.8B (~530 MB)  small chat model for fast testing\n\
+               - Phonon Voice  (~65 MB)   natural on-device voice\n\n\
+             Note: 0.8B is a small model meant for quick testing. Upgrade to larger,\n\
+             smarter models anytime with `eureka models recommend`."
+        );
+        return Ok(());
+    }
+    let dry_run = args.iter().any(|a| a == "--dry-run");
+    let cfg = EurekaConfig::load();
+    let hw = probe_hardware();
+    println!("Eureka Quick Test Setup (Small Starter Pack)");
+    println!("--------------------------------------------");
+    println!("Downloading two lightweight models built for fast testing (~600 MB total):");
+    println!("  1. Qwen 3.5 0.8B (~530 MB) — small chat model for quick testing");
+    println!("  2. Phonon Voice  (~65 MB)  — natural on-device voice");
+    println!();
+    println!("Note: Qwen 3.5 0.8B is a small model meant for quick testing so you can");
+    println!("try chat & voice right away. Upgrade to larger daily models anytime with");
+    println!("`eureka models recommend` or inside the Eureka Desktop App.");
+    println!();
+    if dry_run {
+        println!("Dry-run ok (cache: {} · backend: {}).", cfg.hf_cache_dir, hw.backend);
+        return Ok(());
+    }
+    for alias in ["08b", "phonon"] {
+        let cat = catalog::find_by_query_for_hw(alias, &hw)
+            .ok_or_else(|| format!("starter model '{alias}' missing from catalog"))?;
+        println!("Downloading {} ({}) into {}...", cat.name, cat.params, cfg.hf_cache_dir);
+        let dest = cache::pull_catalog_model(&cfg, &cat)?;
+        println!("  saved: {}", dest.display());
+    }
+    println!();
+    println!("Quick test pack is ready! Try it now:");
+    println!("  eureka serve -m 08b              # open Eureka in your browser on http://localhost:9932");
+    println!("  eureka chat -m 08b               # or chat right here in your terminal");
+    println!("  eureka models recommend          # when ready, pick a larger full-size model");
     Ok(())
 }
 
@@ -509,6 +561,7 @@ fn print_help() {
          USAGE:\n\
            eureka <COMMAND> [OPTIONS]\n\n\
          COMMANDS:\n\
+           quickstart Download the small test pack (Qwen 3.5 0.8B + Phonon voice, ~600 MB) to try fast\n\
            serve      Start unified local server (Web UI + OpenAI + Anthropic + Decision + Creative)\n\
            cli        Interactive terminal chat or single-shot prompt (`-p`)\n\
            models     Browse hardware-fit catalog (Qwen4, Inkling, Gemma-4, Creative), inspect or pull\n\

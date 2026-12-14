@@ -1,15 +1,18 @@
 # Build Eureka Windows bundle: eureka.exe (CLI/Daemon) + Eureka.exe (Win32 System Tray)
-# + optional native Windows engine (backends\windows\build.ps1: engine_gpu/engine_vulkan/engine_cpu/llb-serve/eureka-repack).
+# + native Windows engine (backends\windows\build.ps1: engine_gpu/engine_vulkan/engine_cpu/gguf2pack/llb-tok/eureka-repack)
+# + optional NSIS setup .exe installer (Eureka-Engine-<Version>-windows-x64-setup.exe).
 param(
   [string]$OutDir = "$env:TEMP\eureka-windows-dist",
-  [string]$Version = "0.6.0-experimental",
+  [string]$Version = "0.6.0-beta",
   [ValidateSet("cuda", "vulkan", "cpu", "cli")]
   [string]$Variant = "vulkan",
-  [switch]$CliOnly
+  [switch]$CliOnly,
+  [switch]$BuildInstaller
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
 $Repo = Split-Path -Parent (Split-Path -Parent $Root)
+$VerClean = $Version -replace '^v', ''
 
 New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
@@ -25,6 +28,9 @@ if (Test-Path $Stage) { Remove-Item -Recurse -Force $Stage }
 New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 
 Copy-Item (Join-Path $OutDir "cargo-target\release\eureka.exe") (Join-Path $Stage "eureka.exe")
+if (Test-Path (Join-Path $Repo "LICENSE")) {
+  Copy-Item (Join-Path $Repo "LICENSE") (Join-Path $Stage "LICENSE")
+}
 if (-not $CliOnly) {
   $TrayExe = Join-Path $CmakeBuild "Release\Eureka.exe"
   if (-not (Test-Path $TrayExe)) { $TrayExe = Join-Path $CmakeBuild "Eureka.exe" }
@@ -32,27 +38,51 @@ if (-not $CliOnly) {
 }
 
 if (-not $CliOnly -and $Variant -ne "cli") {
-  $EngineOut = Join-Path $OutDir "engine-$Variant"
   $BuildScript = Join-Path $Repo "backends\windows\build.ps1"
   if (Test-Path $BuildScript) {
-    $BuildArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $BuildScript, "-Out", $EngineOut)
-    if ($Variant -eq "cpu") { $BuildArgs += "-CpuOnly" }
+    $BuildArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $BuildScript)
+    if ($Variant -ne "cuda") { $BuildArgs += "-NoCuda" }
+    if ($Variant -eq "cpu") { $BuildArgs += @("-NoVulkan", "-NoCreative") }
     & pwsh @BuildArgs
     if ($LASTEXITCODE -ne 0) {
       Write-Warning "Native engine build ($Variant) exited with $LASTEXITCODE; continuing with available binaries."
     }
-    foreach ($Bin in @("engine_gpu.exe", "engine_vulkan.exe", "engine_cpu.exe", "llb-serve.exe", "gguf2pack.exe", "llb-tok.exe", "eureka-repack.exe", "eureka-creative-serve.exe", "ec-perception-cli.exe")) {
-      $Found = Get-ChildItem -Path $EngineOut -Recurse -Filter $Bin -ErrorAction SilentlyContinue | Select-Object -First 1
-      if ($Found) {
-        Copy-Item $Found.FullName (Join-Path $Stage $Bin)
+    $EngineBuildRoot = Join-Path $Repo "build\win"
+    if (Test-Path $EngineBuildRoot) {
+      foreach ($Bin in @("engine_gpu.exe", "engine_vulkan.exe", "engine_cpu.exe", "llb-serve.exe", "gguf2pack.exe", "llb-tok.exe", "eureka-repack.exe", "eureka-creative-serve.exe", "ec-perception-cli.exe", "qwen35-cli.exe")) {
+        $Found = Get-ChildItem -Path $EngineBuildRoot -Recurse -Filter $Bin -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($Found) {
+          Copy-Item $Found.FullName (Join-Path $Stage $Bin) -Force
+        }
       }
     }
   }
 }
 
-$ZipName = "eureka-windows-x86_64-$Variant-$Version.zip"
+$ZipName = "eureka-windows-x86_64-$Variant-$VerClean.zip"
 $ZipPath = Join-Path $OutDir $ZipName
 Compress-Archive -Force -Path "$Stage\*" -DestinationPath $ZipPath
 $Sha = (Get-FileHash -Path $ZipPath -Algorithm SHA256).Hash.ToLowerInvariant()
 Set-Content -Path "$ZipPath.sha256" -Value "$Sha  $ZipName"
-Write-Host "Built: $ZipPath ($Sha)"
+Write-Host "Built archive: $ZipPath ($Sha)"
+
+if ($BuildInstaller -and -not $CliOnly) {
+  $Makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue
+  if (-not $Makensis) {
+    foreach ($Cand in @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe")) {
+      if (Test-Path $Cand) { $Makensis = Get-Item $Cand; break }
+    }
+  }
+  if ($Makensis) {
+    $NsiScript = Join-Path $PSScriptRoot "eureka-installer.nsi"
+    $ExeName = "Eureka-Engine-$VerClean-windows-x64-setup.exe"
+    $ExePath = Join-Path $OutDir $ExeName
+    & $Makensis.FullName "/DVERSION=$VerClean" "/DSTAGE_DIR=$Stage" "/DOUT_FILE=$ExePath" $NsiScript
+    if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
+    $ExeSha = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+    Set-Content -Path "$ExePath.sha256" -Value "$ExeSha  $ExeName"
+    Write-Host "Built NSIS installer: $ExePath ($ExeSha)"
+  } else {
+    Write-Warning "makensis.exe not found; skipping NSIS .exe installer build."
+  }
+}

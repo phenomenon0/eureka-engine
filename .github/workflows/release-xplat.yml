@@ -4,19 +4,19 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 0.6.0-experimental)"
+        description: "Release version (e.g. 0.6.0-beta)"
         required: true
-        default: "0.6.0-experimental"
+        default: "0.6.0-beta"
       prerelease:
         description: "Publish as GitHub pre-release (keeps stable latest untouched)"
         required: true
         type: boolean
         default: true
       publish_release:
-        description: "Upload bundles and manifest.json to a GitHub Release"
+        description: "Upload installers (.exe, .dmg, .deb, .rpm), bundles, and manifest.json to GitHub Releases"
         required: true
         type: boolean
-        default: false
+        default: true
   push:
     tags:
       - "v*"
@@ -32,34 +32,44 @@ jobs:
       REL_VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      - name: Install Linux build dependencies
+      - name: Install Linux build & packaging dependencies (.deb + .rpm)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential clang libvulkan-dev libshaderc-dev pkg-config python3
-      - name: Build unified Linux CPU/Vulkan bundle and CLI
+            build-essential clang libvulkan-dev libshaderc-dev libopenblas-dev \
+            libgtk-3-dev libcurl4-openssl-dev pkg-config python3 dpkg-dev rpm
+      - name: Build Linux Vulkan/CPU engine, CLI, GTK3 tray, .deb, .rpm (Fedora) & .tar.gz
         run: |
           export TMPDIR=/tmp
           VER="${REL_VERSION#v}"
           STAGE=/tmp/eureka-stage
           OUT=/tmp/eureka-out
+          PKG=/tmp/eureka-pkg
           DIST=/tmp/eureka-dist
           mkdir -p "$DIST"
-          STAGE="$STAGE" OUT="$OUT" JOBS=2 bash backends/linux/build.sh
+          NO_CUDA=1 STAGE="$STAGE" OUT="$OUT" JOBS=2 bash backends/linux/build.sh
           CARGO_TARGET_DIR=/tmp/eureka-cargo cargo build --release --manifest-path cli/eureka/Cargo.toml
           OUT=/tmp/eureka-tray bash apps/linux/build.sh
-          for tier in cpu vulkan; do
+          TRAY_ARGS=()
+          [ -x /tmp/eureka-tray/eureka-tray ] && TRAY_ARGS=(--tray /tmp/eureka-tray/eureka-tray)
+          for tier in vulkan cpu; do
             if [ -d "$STAGE/$tier" ]; then
-              cp /tmp/eureka-cargo/release/eureka "$STAGE/$tier/eureka"
-              [ -x /tmp/eureka-tray/eureka-tray ] && cp /tmp/eureka-tray/eureka-tray "$STAGE/$tier/eureka-tray"
-              tar -C "$STAGE/$tier" -czf "$DIST/eureka-linux-x86_64-${tier}-${VER}.tar.gz" .
+              bash release/package-linux-installers.sh \
+                --stage-dir "$STAGE/$tier" \
+                --eureka /tmp/eureka-cargo/release/eureka \
+                "${TRAY_ARGS[@]}" \
+                --tier "$tier" \
+                --version "$VER" \
+                --out "$PKG"
             fi
           done
+          cp -f "$PKG"/dist/* "$DIST/"
           mkdir -p /tmp/eureka-cli-pkg
           cp /tmp/eureka-cargo/release/eureka /tmp/eureka-cli-pkg/eureka
           [ -x /tmp/eureka-tray/eureka-tray ] && cp /tmp/eureka-tray/eureka-tray /tmp/eureka-cli-pkg/eureka-tray
           tar -C /tmp/eureka-cli-pkg -czf "$DIST/eureka-cli-linux-x86_64-${VER}.tar.gz" .
-          (cd "$DIST" && sha256sum *.tar.gz > SHA256SUMS.linux)
+          (cd "$DIST" && sha256sum *.deb *.rpm *.tar.gz > SHA256SUMS.linux)
+          ls -lh "$DIST"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-linux
@@ -72,23 +82,27 @@ jobs:
       REL_VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build Windows CLI, Win32 Tray, and native Vulkan/CPU bundle
+      - name: Build Windows CLI, Win32 Tray, native Vulkan/CPU bundle & NSIS .exe installer
         shell: pwsh
         run: |
           $Ver = $env:REL_VERSION -replace '^v', ''
           $Dist = "$env:RUNNER_TEMP\eureka-dist-win"
           New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-          & .\apps\windows\scripts\build-windows.ps1 -OutDir $Dist -Version $Ver -Variant vulkan
+          & .\apps\windows\scripts\build-windows.ps1 -OutDir $Dist -Version $Ver -Variant vulkan -BuildInstaller
           & .\apps\windows\scripts\build-windows.ps1 -OutDir $Dist -Version $Ver -Variant cpu
           & .\apps\windows\scripts\build-windows.ps1 -OutDir $Dist -Version $Ver -Variant cli -CliOnly
-          Get-ChildItem -Path $Dist -Filter "*.zip" | ForEach-Object {
+          Get-ChildItem -Path $Dist | Where-Object { $_.Extension -in @(".exe", ".zip") } | ForEach-Object {
             $h = (Get-FileHash -Path $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
             "$h  $($_.Name)"
           } | Set-Content -Path (Join-Path $Dist "SHA256SUMS.windows")
+          Get-ChildItem -Path $Dist | Format-Table Name, Length
       - uses: actions/upload-artifact@v4
         with:
           name: dist-windows
-          path: ${{ runner.temp }}\eureka-dist-win\*.zip
+          path: |
+            ${{ runner.temp }}\eureka-dist-win\*.exe
+            ${{ runner.temp }}\eureka-dist-win\*.zip
+            ${{ runner.temp }}\eureka-dist-win\SHA256SUMS.windows
 
   build-macos:
     runs-on: macos-15
@@ -97,22 +111,33 @@ jobs:
       REL_VERSION: ${{ inputs.version || github.ref_name }}
     steps:
       - uses: actions/checkout@v4
-      - name: Build macOS Apple Silicon Metal bundle and CLI
+      - name: Install macOS build tools (openblas, bun)
+        run: |
+          brew install openblas || true
+          brew install oven-sh/bun/bun || true
+      - name: Build macOS Apple Silicon Metal bundle, CLI, Eureka.app & .dmg installer
         run: |
           VER="${REL_VERSION#v}"
           DIST=/tmp/eureka-dist-macos
-          mkdir -p "$DIST"
+          STAGE=/tmp/eureka-macos-stage
+          mkdir -p "$DIST" "$STAGE"
           CARGO_TARGET_DIR=/tmp/eureka-cargo cargo build --release --manifest-path cli/eureka/Cargo.toml
           OUT=/tmp/eureka-macos-work bash release/package.sh --version "$VER" || true
-          STAGE=/tmp/eureka-macos-stage
-          mkdir -p "$STAGE"
           cp /tmp/eureka-cargo/release/eureka "$STAGE/eureka"
           if [ -d /tmp/eureka-macos-work/bundle/metal ]; then
             cp -a /tmp/eureka-macos-work/bundle/metal/* "$STAGE/"
           fi
           clang -std=c11 -O3 -Iquant quant/euq_cli.c quant/euq_llm.c quant/euq_dit.c quant/euq_mm.c -lm -o "$STAGE/eureka-repack"
           tar -C "$STAGE" -czf "$DIST/eureka-macos-arm64-metal-${VER}.tar.gz" .
-          (cd "$DIST" && shasum -a 256 *.tar.gz > SHA256SUMS.macos)
+          bash apps/macos/scripts/build-dmg.sh \
+            --out /tmp/eureka-dmg-out \
+            --version "$VER" \
+            --engine-dir "$STAGE" \
+            --eureka /tmp/eureka-cargo/release/eureka
+          cp -f "/tmp/eureka-dmg-out/Eureka-Engine-${VER}-macos-arm64.dmg" "$DIST/"
+          cp -f "/tmp/eureka-dmg-out/Eureka-arm64.dmg" "$DIST/"
+          (cd "$DIST" && shasum -a 256 *.dmg *.tar.gz > SHA256SUMS.macos)
+          ls -lh "$DIST"
       - uses: actions/upload-artifact@v4
         with:
           name: dist-macos
@@ -134,7 +159,7 @@ jobs:
         with:
           path: /tmp/all-dist
           merge-multiple: true
-      - name: Generate unified cross-platform manifest.json
+      - name: Generate unified cross-platform manifest.json & SHA256SUMS
         run: |
           python3 - <<'PYEOF'
           import glob, hashlib, json, os
@@ -162,7 +187,7 @@ jobs:
               }
 
           manifest = {
-              "schema": 1,
+              "schema": 2,
               "product": "eureka-engine",
               "version": ver,
               "commit": sha,
@@ -178,23 +203,58 @@ jobs:
                   "windows-x86_64-cli": entry("eureka-windows-x86_64-cli-*.zip", "apps\\windows\\scripts\\build-windows.ps1 -Variant cli -CliOnly"),
                   "macos-arm64-metal": entry("eureka-macos-arm64-metal-*.tar.gz", "make package-macos"),
               },
+              "installers": {
+                  "engine-windows-exe": entry("Eureka-Engine-*-windows-x64-setup.exe", "apps\\windows\\scripts\\build-windows.ps1 -BuildInstaller"),
+                  "engine-macos-dmg": entry("Eureka-Engine-*-macos-arm64.dmg", "apps/macos/scripts/build-dmg.sh"),
+                  "engine-linux-cuda-deb": entry("eureka-engine-*-linux-x86_64-cuda.deb", "release/package-linux-installers.sh --tier cuda"),
+                  "engine-linux-cuda-rpm": entry("eureka-engine-*-linux-x86_64-cuda.rpm", "release/package-linux-installers.sh --tier cuda"),
+                  "engine-linux-vulkan-deb": entry("eureka-engine-*-linux-x86_64-vulkan.deb", "release/package-linux-installers.sh --tier vulkan"),
+                  "engine-linux-vulkan-rpm": entry("eureka-engine-*-linux-x86_64-vulkan.rpm", "release/package-linux-installers.sh --tier vulkan"),
+                  "engine-linux-cpu-deb": entry("eureka-engine-*-linux-x86_64-cpu.deb", "release/package-linux-installers.sh --tier cpu"),
+                  "engine-linux-cpu-rpm": entry("eureka-engine-*-linux-x86_64-cpu.rpm", "release/package-linux-installers.sh --tier cpu"),
+              },
           }
           with open(os.path.join(dist, "manifest.json"), "w") as f:
               json.dump(manifest, f, indent=2)
               f.write("\n")
+
+          sums = []
+          for fn in sorted(os.listdir(dist)):
+              if fn.endswith((".exe", ".dmg", ".deb", ".rpm", ".tar.gz", ".zip")):
+                  fp = os.path.join(dist, fn)
+                  h = hashlib.sha256()
+                  with open(fp, "rb") as f:
+                      for chunk in iter(lambda: f.read(1 << 20), b""):
+                          h.update(chunk)
+                  sums.append(f"{h.hexdigest()}  {fn}")
+          with open(os.path.join(dist, "SHA256SUMS"), "w") as f:
+              f.write("\n".join(sums) + ("\n" if sums else ""))
           print(json.dumps(manifest, indent=2))
           PYEOF
       - uses: actions/upload-artifact@v4
         with:
           name: release-manifest
-          path: /tmp/all-dist/manifest.json
+          path: |
+            /tmp/all-dist/manifest.json
+            /tmp/all-dist/SHA256SUMS
       - name: Publish GitHub Release
         if: env.SHOULD_PUBLISH == 'true'
         run: |
           TAG="v${REL_VERSION#v}"
           FLAGS=""
           [ "${IS_PRERELEASE}" = "true" ] && FLAGS="--prerelease"
-          gh release create "$TAG" /tmp/all-dist/*.tar.gz /tmp/all-dist/*.zip /tmp/all-dist/manifest.json \
+          shopt -s nullglob
+          ASSETS=(
+            /tmp/all-dist/*.exe
+            /tmp/all-dist/*.dmg
+            /tmp/all-dist/*.deb
+            /tmp/all-dist/*.rpm
+            /tmp/all-dist/*.tar.gz
+            /tmp/all-dist/*.zip
+            /tmp/all-dist/manifest.json
+            /tmp/all-dist/SHA256SUMS
+          )
+          gh release create "$TAG" "${ASSETS[@]}" \
             --title "Eureka Engine ${TAG}" \
-            --notes "Cross-platform Eureka Engine release (Linux, Windows, macOS Apple Silicon) with verified SHA-256 manifest.json." \
-            $FLAGS || gh release upload "$TAG" /tmp/all-dist/*.tar.gz /tmp/all-dist/*.zip /tmp/all-dist/manifest.json --clobber
+            --notes "Cross-platform Eureka Engine & Desktop installers (.exe Windows, .dmg macOS Apple Silicon, .deb Ubuntu/Debian, .rpm Fedora/RHEL, .tar.gz, .zip) with verified SHA256SUMS and manifest.json. See https://omenworks.dev/downloads for the 2-minute Quick Test (0.8B + Phonon)." \
+            $FLAGS || gh release upload "$TAG" "${ASSETS[@]}" --clobber

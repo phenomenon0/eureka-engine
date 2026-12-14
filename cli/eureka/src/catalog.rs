@@ -564,6 +564,7 @@ pub fn find_by_query(q: &str) -> Option<CatalogModel> {
         "inkling15" | "sq15" | "sq-15" => "inkling-sq15",
         "inkling20" | "sq20" | "sq-20" => "inkling-sq20",
         "gemma4" | "gemma-4" | "gemma4-26b" | "gemma-4-26b-a4b" => "gemma4-26b-a4b",
+        "0.8b" | "0.8" | "tiny" | "test" | "pocket" | "qwen0.8b" => "08b",
         other => other,
     };
     let all = catalog();

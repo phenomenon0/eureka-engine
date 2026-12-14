@@ -1,0 +1,1 @@
+import{ar as e}from"./index-CiihL-4e.js";function t(){return e()!==`one`}function n(){return t()?`this computer`:`this phone`}export{n as t};

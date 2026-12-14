@@ -172,10 +172,11 @@ esac
 say ""
 say "Installed Eureka Engine ($chosen)!"
 say "Next steps:"
+say "  eureka quickstart      # 1-minute starter test: small 0.8B chat + Phonon voice (~600 MB)"
 say "  eureka doctor          # inspect GPU/VRAM & recommended models"
 if [ "$cli_only" = "1" ]; then
   say "  eureka serve --no-webui  # start headless OpenAI/Anthropic/Creative API on :9932"
 else
-  say "  eureka serve           # start unified API + Web UI on http://localhost:9932"
+  say "  eureka serve           # start unified API + UI on http://localhost:9932"
   say "  eureka tray            # launch native system tray"
 fi
