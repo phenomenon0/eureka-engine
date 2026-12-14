@@ -708,6 +708,8 @@ int ec_p_vk_init_ctx(ec_p_ctx_t *ctx) {
 
   uint32_t sub_size = 0;
   int ext_coop = 0, ext_bf16 = 0;
+  (void)ext_coop;
+  (void)ext_bf16;
   VkPhysicalDeviceVulkan11Features f11 = {0};
   VkPhysicalDeviceVulkan12Features f12 = {0};
   VkPhysicalDeviceVulkan13Features f13 = {0};

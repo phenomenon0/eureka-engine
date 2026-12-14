@@ -8,6 +8,11 @@
 //     /v1/flows/run, /v1/creative/models*, /v1/director/plan, /artifacts/<file>)
 //   - Eureka Security Parity: --api-key / EC_API_KEY auth, 127.0.0.1 loopback, --parent-fd lifecycle exit.
 
+#ifdef __APPLE__
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE 1
+#  endif
+#endif
 #ifndef _XOPEN_SOURCE
 #  define _XOPEN_SOURCE 700
 #endif

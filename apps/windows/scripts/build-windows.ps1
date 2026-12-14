@@ -67,17 +67,19 @@ Set-Content -Path "$ZipPath.sha256" -Value "$Sha  $ZipName"
 Write-Host "Built archive: $ZipPath ($Sha)"
 
 if ($BuildInstaller -and -not $CliOnly) {
-  $Makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue
-  if (-not $Makensis) {
+  $MakensisExe = $null
+  $Cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
+  if ($Cmd) { $MakensisExe = $Cmd.Source }
+  if (-not $MakensisExe) {
     foreach ($Cand in @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe")) {
-      if (Test-Path $Cand) { $Makensis = Get-Item $Cand; break }
+      if (Test-Path $Cand) { $MakensisExe = $Cand; break }
     }
   }
-  if ($Makensis) {
+  if ($MakensisExe) {
     $NsiScript = Join-Path $PSScriptRoot "eureka-installer.nsi"
     $ExeName = "Eureka-Engine-$VerClean-windows-x64-setup.exe"
     $ExePath = Join-Path $OutDir $ExeName
-    & $Makensis.FullName "/DVERSION=$VerClean" "/DSTAGE_DIR=$Stage" "/DOUT_FILE=$ExePath" $NsiScript
+    & $MakensisExe "/DVERSION=$VerClean" "/DSTAGE_DIR=$Stage" "/DOUT_FILE=$ExePath" $NsiScript
     if ($LASTEXITCODE -ne 0) { throw "makensis failed with exit code $LASTEXITCODE" }
     $ExeSha = (Get-FileHash -Path $ExePath -Algorithm SHA256).Hash.ToLowerInvariant()
     Set-Content -Path "$ExePath.sha256" -Value "$ExeSha  $ExeName"
