@@ -1914,7 +1914,7 @@ static __device__ __forceinline__ void q4_impl_idx_score_topk(
   __syncthreads();
 
   __shared__ u32 hist[256];
-  __shared__ u32 s_prefix, s_rem, s_gt_cnt;
+  __shared__ u32 s_prefix, s_rem;
   if (tid == 0) { s_prefix = 0u; s_rem = (u32)top_k_blocks; }
   __syncthreads();
   #pragma unroll
@@ -1940,19 +1940,30 @@ static __device__ __forceinline__ void q4_impl_idx_score_topk(
     __syncthreads();
   }
   u32 thresh = s_prefix;
-  if (tid == 0) s_gt_cnt = 0u;
-  __syncthreads();
-  for (int b = tid; b < n_blocks; b += 256) {
-    if (q4_posf_key(sc_row[b]) > thresh) {
-      u32 po = atomicAdd(&s_gt_cnt, 1u);
-      if (po < (u32)top_k_blocks) out_tb[po] = b;
-    }
-  }
-  __syncthreads();
-  for (int b = tid; b < n_blocks; b += 256) {
-    if (q4_posf_key(sc_row[b]) == thresh) {
-      u32 po = atomicAdd(&s_gt_cnt, 1u);
-      if (po < (u32)top_k_blocks) out_tb[po] = b;
+  // Deterministic ascending-block compaction via warp ballot + 8-warp scan (2 barriers/chunk, Pass-1 early exit)
+  u32 gt_cnt = 0u;
+  for (int pass = 0; pass < 2; pass++) {
+    for (int base = 0; base < n_blocks; base += 256) {
+      if (pass == 1 && gt_cnt >= (u32)top_k_blocks) break;
+      int b = base + tid;
+      bool hit = (b < n_blocks) && ((pass == 0) ? (q4_posf_key(sc_row[b]) > thresh)
+                                                : (q4_posf_key(sc_row[b]) == thresh));
+      u32 msk = __ballot_sync(0xffffffffu, hit);
+      if (l == 0) hist[w] = __popc(msk);
+      __syncthreads();
+      u32 w_off = gt_cnt, tot = 0u;
+      #pragma unroll
+      for (int k = 0; k < 8; k++) {
+        u32 hk = hist[k];
+        if (k < w) w_off += hk;
+        tot += hk;
+      }
+      if (hit) {
+        u32 po = w_off + __popc(msk & ((1u << l) - 1u));
+        if (po < (u32)top_k_blocks) out_tb[po] = b;
+      }
+      gt_cnt += tot;
+      __syncthreads();
     }
   }
 }

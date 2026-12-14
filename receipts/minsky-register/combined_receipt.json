@@ -1,0 +1,274 @@
+{
+  "schema": "eureka-minsky-combined-receipt-v1",
+  "generated_utc": "2026-12-14T07:27:10Z",
+  "branch": "feat/minsky-register-runtime",
+  "base_commit": "be9e4c920b04722d7753c90700281749b740594a",
+  "prereg_sha256": "c12ac8ceab04d3da516f1017097d05c2bdc8b103ba2d6194a013129150649721  receipts/minsky-register/PREREG.md",
+  "hardware": "NVIDIA GeForce RTX 3090 (sm_86, 24 GiB VRAM, co-resident desktop)",
+  "model": {
+    "weights": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
+    "ple": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf",
+    "residency": "40/40 VRAM layers (0 overflow), PLE NVMe+LRU (0 VRAM)"
+  },
+  "benchmark_5round_abba": {
+    "rounds": [
+      {
+        "round": 1,
+        "order": "AB",
+        "tier": "vram",
+        "mode": "fast",
+        "flat_serial": {
+          "wall_ms": 11511.118,
+          "pp_ms": 4072.939,
+          "decode_ms": 7438.017,
+          "eff_tps": 113.471,
+          "out_tokens": 844,
+          "gpu_calls": 844,
+          "peak_kv": 14172,
+          "valid_turns": 8
+        },
+        "combined": {
+          "wall_ms": 8905.56,
+          "pp_ms": 4388.124,
+          "decode_ms": 4510.75,
+          "eff_tps": 190.656,
+          "out_tokens": 860,
+          "free_tokens": 548,
+          "forced_tokens": 312,
+          "gpu_calls": 553,
+          "peak_kv": 3504,
+          "final_kv": 1988,
+          "push_ms_med": 0.3728,
+          "pop_ms_med": 0.2948,
+          "push_pop_total_ms": 5.6024,
+          "spill_bytes": 52592,
+          "valid_turns": 8,
+          "reg_ok": 1
+        },
+        "paired": {
+          "wall_speedup_pct": 29.258,
+          "eff_tps_gain_pct": 68.021,
+          "gpu_call_reduction_pct": 34.479,
+          "peak_kv_reduction_x": 4.0445
+        }
+      },
+      {
+        "round": 2,
+        "order": "BA",
+        "tier": "vram",
+        "mode": "fast",
+        "flat_serial": {
+          "wall_ms": 11561.283,
+          "pp_ms": 4095.329,
+          "decode_ms": 7465.792,
+          "eff_tps": 113.049,
+          "out_tokens": 844,
+          "gpu_calls": 844,
+          "peak_kv": 14172,
+          "valid_turns": 8
+        },
+        "combined": {
+          "wall_ms": 8929.055,
+          "pp_ms": 4398.326,
+          "decode_ms": 4523.565,
+          "eff_tps": 190.116,
+          "out_tokens": 860,
+          "free_tokens": 548,
+          "forced_tokens": 312,
+          "gpu_calls": 553,
+          "peak_kv": 3504,
+          "final_kv": 1988,
+          "push_ms_med": 0.4511,
+          "pop_ms_med": 0.3531,
+          "push_pop_total_ms": 6.0907,
+          "spill_bytes": 52592,
+          "valid_turns": 8,
+          "reg_ok": 1
+        },
+        "paired": {
+          "wall_speedup_pct": 29.479,
+          "eff_tps_gain_pct": 68.171,
+          "gpu_call_reduction_pct": 34.479,
+          "peak_kv_reduction_x": 4.0445
+        }
+      },
+      {
+        "round": 3,
+        "order": "AB",
+        "tier": "vram",
+        "mode": "fast",
+        "flat_serial": {
+          "wall_ms": 11583.588,
+          "pp_ms": 4109.027,
+          "decode_ms": 7474.397,
+          "eff_tps": 112.919,
+          "out_tokens": 844,
+          "gpu_calls": 844,
+          "peak_kv": 14172,
+          "valid_turns": 8
+        },
+        "combined": {
+          "wall_ms": 9043.11,
+          "pp_ms": 4448.371,
+          "decode_ms": 4588.249,
+          "eff_tps": 187.435,
+          "out_tokens": 860,
+          "free_tokens": 548,
+          "forced_tokens": 312,
+          "gpu_calls": 553,
+          "peak_kv": 3504,
+          "final_kv": 1988,
+          "push_ms_med": 0.3791,
+          "pop_ms_med": 0.2939,
+          "push_pop_total_ms": 5.3947,
+          "spill_bytes": 52592,
+          "valid_turns": 8,
+          "reg_ok": 1
+        },
+        "paired": {
+          "wall_speedup_pct": 28.093,
+          "eff_tps_gain_pct": 65.991,
+          "gpu_call_reduction_pct": 34.479,
+          "peak_kv_reduction_x": 4.0445
+        }
+      },
+      {
+        "round": 4,
+        "order": "BA",
+        "tier": "vram",
+        "mode": "fast",
+        "flat_serial": {
+          "wall_ms": 11610.551,
+          "pp_ms": 4117.545,
+          "decode_ms": 7492.851,
+          "eff_tps": 112.641,
+          "out_tokens": 844,
+          "gpu_calls": 844,
+          "peak_kv": 14172,
+          "valid_turns": 8
+        },
+        "combined": {
+          "wall_ms": 9066.45,
+          "pp_ms": 4464.054,
+          "decode_ms": 4595.315,
+          "eff_tps": 187.147,
+          "out_tokens": 860,
+          "free_tokens": 548,
+          "forced_tokens": 312,
+          "gpu_calls": 553,
+          "peak_kv": 3504,
+          "final_kv": 1988,
+          "push_ms_med": 0.308,
+          "pop_ms_med": 0.3577,
+          "push_pop_total_ms": 5.9523,
+          "spill_bytes": 52592,
+          "valid_turns": 8,
+          "reg_ok": 1
+        },
+        "paired": {
+          "wall_speedup_pct": 28.061,
+          "eff_tps_gain_pct": 66.145,
+          "gpu_call_reduction_pct": 34.479,
+          "peak_kv_reduction_x": 4.0445
+        }
+      },
+      {
+        "round": 5,
+        "order": "AB",
+        "tier": "vram",
+        "mode": "fast",
+        "flat_serial": {
+          "wall_ms": 11578.676,
+          "pp_ms": 4115.63,
+          "decode_ms": 7462.89,
+          "eff_tps": 113.093,
+          "out_tokens": 844,
+          "gpu_calls": 844,
+          "peak_kv": 14172,
+          "valid_turns": 8
+        },
+        "combined": {
+          "wall_ms": 9104.054,
+          "pp_ms": 4474.643,
+          "decode_ms": 4622.476,
+          "eff_tps": 186.047,
+          "out_tokens": 860,
+          "free_tokens": 548,
+          "forced_tokens": 312,
+          "gpu_calls": 553,
+          "peak_kv": 3504,
+          "final_kv": 1988,
+          "push_ms_med": 0.3044,
+          "pop_ms_med": 0.2957,
+          "push_pop_total_ms": 5.8321,
+          "spill_bytes": 52592,
+          "valid_turns": 8,
+          "reg_ok": 1
+        },
+        "paired": {
+          "wall_speedup_pct": 27.182,
+          "eff_tps_gain_pct": 64.509,
+          "gpu_call_reduction_pct": 34.479,
+          "peak_kv_reduction_x": 4.0445
+        }
+      }
+    ],
+    "summary": {
+      "tier": "vram",
+      "mode": "fast",
+      "rounds": 5,
+      "flat_wall_ms_med": 11578.676,
+      "combined_wall_ms_med": 9043.11,
+      "wall_speedup_pct_med": 28.093,
+      "flat_decode_ms_med": 7465.792,
+      "combined_decode_ms_med": 4588.249,
+      "flat_eff_tps_med": 113.049,
+      "combined_eff_tps_med": 187.435,
+      "eff_tps_gain_pct_med": 66.145,
+      "flat_gpu_calls": 844,
+      "combined_gpu_calls": 553,
+      "gpu_call_reduction_pct_med": 34.479,
+      "peak_kv_flat": 14172,
+      "peak_kv_combined": 3504,
+      "final_kv_combined": 1988,
+      "peak_kv_reduction_x": 4.0445,
+      "all_valid": 1,
+      "sample_turn0": "{\"turn\":1,\"remaining\":7,\"findings\":[{\"id\":1,\"status\":\"ok\",\"summary\":\"llb_gm_mask produces a uint32_t bitmask over n_logits words where bit t of word t/32 gates token t; ids beyond vocabulary size are never set\"},{\"id\":2,\"status\":\"ok\",\"summary\":\"llb_gm_accept returns -1 on disallowed token with state unchanged, ensuring atomic rejection; llb_gm_accept_bytes advances by raw bytes for prefilled assistant text\"}],\"count\":2}"
+    },
+    "stats": {
+      "wall_speedup_pct": {
+        "median": 28.093,
+        "ci90_lo": 27.182,
+        "ci90_hi": 29.479,
+        "n": 5,
+        "resamples": 3125,
+        "method": "exact_exhaustive_5^5"
+      },
+      "eff_tps_gain_pct": {
+        "median": 66.145,
+        "ci90_lo": 64.509,
+        "ci90_hi": 68.171,
+        "n": 5,
+        "resamples": 3125,
+        "method": "exact_exhaustive_5^5"
+      },
+      "gpu_call_reduction_pct": {
+        "median": 34.479,
+        "ci90_lo": 34.479,
+        "ci90_hi": 34.479,
+        "n": 5,
+        "resamples": 3125,
+        "method": "exact_exhaustive_5^5"
+      },
+      "peak_kv_reduction_x": {
+        "median": 4.0445,
+        "ci90_lo": 4.0445,
+        "ci90_hi": 4.0445,
+        "n": 5,
+        "resamples": 3125,
+        "method": "exact_exhaustive_5^5"
+      }
+    }
+  },
+  "raw_log": "receipts/minsky-register/combined_receipt.log"
+}

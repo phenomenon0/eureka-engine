@@ -1,0 +1,102 @@
+# Direction 1 Silicon Verification Log (2026-12-14T05:13:07Z)
+# Branch: feat/minsky-register-runtime | Base: be9e4c920b04722d7753c90700281749b740594a
+# PREREG: eb0edd836d9b9abcd16493feb3a01dd3e8f916490c9dc8875b3e8ef59fca6502  receipts/minsky-register/PREREG.md
+
+==== CPU UNIT TESTS (Clang ASan/UBSan + GCC -Werror) ====
+PASS test_minsky_reg (2575 checks, 0 failures)
+PASS test_minsky_reg_gcc (2575 checks, 0 failures)
+
+==== PRE-FIX CLEAN-VS-CLEAN SPARSE DRIFT (pos=2113, ZERO PUSH/POP) ====
+DIAG_ORACLE_VS_ORACLE mode=exact saved_pos=2113 tok1=18 tok2=18 nxt1=25 nxt2=25 max_abs_diff=6.9975853e-05
+DIAG_ORACLE_VS_ORACLE mode=fast saved_pos=2113 tok1=18 tok2=18 nxt1=25 nxt2=25 max_abs_diff=0.797763109
+
+==== PRE-FIX BASELINE PARITY (--exact) ====
+qwen4: loaded in 9.0s | mode=exact (dp4a=0 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.75 GiB
+shape d_model 2048 kv_cap 16384 kv=f16
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=1, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"dense_127_vram","mode":"exact","tier":"vram","saved_pos":127,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":0.4413,"pop_ms":0.2952,"push_pop_ms":0.7365,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST {"case":"dense_127_host","mode":"exact","tier":"host","saved_pos":127,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":2.7022,"pop_ms":2.7298,"push_pop_ms":5.4320,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=2, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"sparse_2113_vram","mode":"exact","tier":"vram","saved_pos":2113,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":4.61339951e-05,"cosine_sim":0.999999999993,"push_ms":0.3051,"pop_ms":0.2958,"push_pop_ms":0.6008,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":0}
+MINSKY_D1_TEST {"case":"sparse_2113_host","mode":"exact","tier":"host","saved_pos":2113,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":3.40938568e-05,"cosine_sim":0.999999999996,"push_ms":2.6829,"pop_ms":2.7312,"push_pop_ms":5.4141,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":0}
+MINSKY_D1_TEST_SUMMARY {"mode":"exact","smoke":0,"all_pass":0}
+
+==== PRE-FIX BASELINE PARITY (--fast) ====
+qwen4: loaded in 7.9s | mode=fast (dp4a=1 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.50 GiB
+shape d_model 2048 kv_cap 16384 kv=f16
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=1, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"dense_127_vram","mode":"fast","tier":"vram","saved_pos":127,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":0.3136,"pop_ms":0.2906,"push_pop_ms":0.6042,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST {"case":"dense_127_host","mode":"fast","tier":"host","saved_pos":127,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":2.6748,"pop_ms":2.6492,"push_pop_ms":5.3240,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=2, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"sparse_2113_vram","mode":"fast","tier":"vram","saved_pos":2113,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":1.32452261,"cosine_sim":0.994631540757,"push_ms":0.2976,"pop_ms":0.2960,"push_pop_ms":0.5936,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":0}
+MINSKY_D1_TEST {"case":"sparse_2113_host","mode":"fast","tier":"host","saved_pos":2113,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0.857048988,"cosine_sim":0.997358557714,"push_ms":2.6780,"pop_ms":2.6554,"push_pop_ms":5.3335,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":0}
+MINSKY_D1_TEST_SUMMARY {"mode":"fast","smoke":0,"all_pass":0}
+
+==== POST-FIX CLEAN-VS-CLEAN DIAG (--fast) ====
+qwen4: loaded in 7.1s | mode=fast (dp4a=1 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.66 GiB
+shape d_model 2048 kv_cap 16384 kv=f16
+DIAG_ORACLE_VS_ORACLE mode=fast saved_pos=2113 tok1=18 tok2=18 nxt1=25 nxt2=25 max_abs_diff=0
+
+==== POST-FIX CLEAN-VS-CLEAN DIAG (--exact) ====
+qwen4: loaded in 7.0s | mode=exact (dp4a=0 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.66 GiB
+shape d_model 2048 kv_cap 16384 kv=f16
+DIAG_ORACLE_VS_ORACLE mode=exact saved_pos=2113 tok1=18 tok2=18 nxt1=25 nxt2=25 max_abs_diff=0
+
+==== POST-FIX PARITY (--fast, 4/4 BIT-EXACT) ====
+qwen4: NVRTC compiled sm_86 (cubin) in 39733 ms
+qwen4: loaded in 7.0s | mode=fast (dp4a=1 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.55 GiB
+shape d_model 2048 kv_cap 16384 kv=f16
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=1, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"dense_127_vram","mode":"fast","tier":"vram","saved_pos":127,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":0.2885,"pop_ms":0.2866,"push_pop_ms":0.5751,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST {"case":"dense_127_host","mode":"fast","tier":"host","saved_pos":127,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":2.6726,"pop_ms":2.6502,"push_pop_ms":5.3227,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=2, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"sparse_2113_vram","mode":"fast","tier":"vram","saved_pos":2113,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":0.2894,"pop_ms":0.2844,"push_pop_ms":0.5739,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST {"case":"sparse_2113_host","mode":"fast","tier":"host","saved_pos":2113,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":2.6688,"pop_ms":2.6440,"push_pop_ms":5.3128,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST_SUMMARY {"mode":"fast","smoke":0,"all_pass":1}
+
+==== POST-FIX PARITY (--exact, 4/4 BIT-EXACT) ====
+qwen4: NVRTC compiled sm_86 (cubin) in 38225 ms
+qwen4: loaded in 6.7s | mode=exact (dp4a=0 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.58 GiB
+shape d_model 2048 kv_cap 16384 kv=f16
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=1, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"dense_127_vram","mode":"exact","tier":"vram","saved_pos":127,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":0.3034,"pop_ms":0.2968,"push_pop_ms":0.6002,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST {"case":"dense_127_host","mode":"exact","tier":"host","saved_pos":127,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":2.6861,"pop_ms":2.7258,"push_pop_ms":5.4119,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=2, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"sparse_2113_vram","mode":"exact","tier":"vram","saved_pos":2113,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":0.3054,"pop_ms":0.2979,"push_pop_ms":0.6033,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST {"case":"sparse_2113_host","mode":"exact","tier":"host","saved_pos":2113,"scratch_tokens":512,"matched":32,"total":32,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":2.6999,"pop_ms":2.7335,"push_pop_ms":5.4334,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST_SUMMARY {"mode":"exact","smoke":0,"all_pass":1}
+
+==== COMPUTE-SANITIZER MEMCHECK SMOKE ====
+========= COMPUTE-SANITIZER
+qwen4: loaded in 7.4s | mode=fast (dp4a=1 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.88 GiB
+shape d_model 2048 kv_cap 4096 kv=f16
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=1, 0 param updates/step!)
+MINSKY_D1_TEST {"case":"smoke_dense_127_vram","mode":"fast","tier":"vram","saved_pos":127,"scratch_tokens":64,"matched":4,"total":4,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":9.4680,"pop_ms":9.5215,"push_pop_ms":18.9895,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST {"case":"smoke_dense_127_host","mode":"fast","tier":"host","saved_pos":127,"scratch_tokens":64,"matched":4,"total":4,"max_abs_logit_diff":0,"cosine_sim":1.000000000000,"push_ms":5.4239,"pop_ms":4.9329,"push_pop_ms":10.3569,"snapshot_bytes":67376128,"spill_ok":1,"pre_push_match":1,"pass":1}
+MINSKY_D1_TEST_SUMMARY {"mode":"fast","smoke":1,"all_pass":1}
+========= ERROR SUMMARY: 0 errors
+
+==== 5-ROUND AB/BA BENCHMARK — VRAM TIER (--fast --ctx 16384) ====
+qwen4: loaded in 7.1s | mode=fast (dp4a=1 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.66 GiB
+shape d_model 2048 kv_cap 16384 kv=f16
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=2, 0 param updates/step!)
+minsky-bench-d1 [warmup]: flat wall=13827.1ms late_tg=98.44 tok/s | folded wall=11929.5ms late_tg=132.45 tok/s push=0.449ms pop=0.452ms
+MINSKY_D1_ROUND {"round":1,"order":"AB","tier":"vram","mode":"fast","flat":{"wall_ms":13834.395,"pp_ms":4434.478,"tg_total_ms":9399.913,"tg_late_ms":5219.917,"tg_total_tps":108.937,"tg_late_tps":98.086,"peak_kv":14848,"turn_tg_tps":[136.03,125.21,119.28,111.92,105.16,100.53,96.01,91.67],"turn_pp_ms":[431.64,465.08,467.22,468.67,471.89,474.24,480.82,483.56]},"folded":{"wall_ms":12081.093,"pp_ms":4316.589,"tg_total_ms":7757.894,"tg_late_ms":3893.175,"tg_total_tps":131.995,"tg_late_tps":131.512,"peak_kv":3136,"final_kv":1536,"push_ms_med":0.4635,"pop_ms_med":0.4559,"push_pop_total_ms":6.5891,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[132.95,132.61,132.39,131.98,131.94,130.97,131.53,131.62],"turn_pp_ms":[443.51,454.06,457.04,458.80,458.96,460.29,457.70,451.51]}}
+MINSKY_D1_ROUND {"round":2,"order":"BA","tier":"vram","mode":"fast","flat":{"wall_ms":13880.028,"pp_ms":4433.647,"tg_total_ms":9446.379,"tg_late_ms":5245.721,"tg_total_tps":108.401,"tg_late_tps":97.603,"peak_kv":14848,"turn_tg_tps":[134.18,125.29,118.35,111.92,104.98,99.93,95.32,91.25],"turn_pp_ms":[437.62,455.37,457.28,459.61,474.32,479.84,483.02,486.41]},"folded":{"wall_ms":12028.852,"pp_ms":4276.862,"tg_total_ms":7745.796,"tg_late_ms":3906.263,"tg_total_tps":132.201,"tg_late_tps":131.072,"peak_kv":3136,"final_kv":1536,"push_ms_med":0.3017,"pop_ms_med":0.4727,"push_pop_total_ms":6.1703,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[133.70,133.84,133.25,132.62,132.14,130.79,130.89,130.48],"turn_pp_ms":[435.57,445.55,446.69,447.86,448.34,460.21,462.44,462.64]}}
+MINSKY_D1_ROUND {"round":3,"order":"AB","tier":"vram","mode":"fast","flat":{"wall_ms":13810.527,"pp_ms":4414.912,"tg_total_ms":9395.612,"tg_late_ms":5176.668,"tg_total_tps":108.987,"tg_late_tps":98.905,"peak_kv":14848,"turn_tg_tps":[132.64,123.85,118.99,111.82,107.20,101.21,96.97,91.56],"turn_pp_ms":[439.55,466.44,467.68,470.45,462.64,467.02,471.94,475.08]},"folded":{"wall_ms":11970.097,"pp_ms":4240.877,"tg_total_ms":7722.313,"tg_late_ms":3884.557,"tg_total_tps":132.603,"tg_late_tps":131.804,"peak_kv":3136,"final_kv":1536,"push_ms_med":0.4593,"pop_ms_med":0.4764,"push_pop_total_ms":6.8869,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[134.29,133.62,133.23,132.52,132.02,131.85,131.86,131.49],"turn_pp_ms":[434.83,445.86,446.46,447.11,449.73,450.14,451.40,450.04]}}
+MINSKY_D1_ROUND {"round":4,"order":"BA","tier":"vram","mode":"fast","flat":{"wall_ms":13941.105,"pp_ms":4482.102,"tg_total_ms":9459.000,"tg_late_ms":5240.418,"tg_total_tps":108.257,"tg_late_tps":97.702,"peak_kv":14848,"turn_tg_tps":[132.78,124.51,118.70,111.48,104.98,100.21,95.42,91.28],"turn_pp_ms":[446.15,466.20,468.76,470.09,474.81,478.83,483.53,487.33]},"folded":{"wall_ms":12080.004,"pp_ms":4318.201,"tg_total_ms":7754.966,"tg_late_ms":3907.190,"tg_total_tps":132.044,"tg_late_tps":131.040,"peak_kv":3136,"final_kv":1536,"push_ms_med":0.4417,"pop_ms_med":0.4624,"push_pop_total_ms":6.8151,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[134.19,133.73,132.44,131.92,131.36,131.34,130.71,130.76],"turn_pp_ms":[435.98,445.27,458.55,459.96,459.21,460.95,462.65,463.28]}}
+MINSKY_D1_ROUND {"round":5,"order":"AB","tier":"vram","mode":"fast","flat":{"wall_ms":13940.112,"pp_ms":4480.989,"tg_total_ms":9459.120,"tg_late_ms":5242.383,"tg_total_tps":108.255,"tg_late_tps":97.666,"peak_kv":14848,"turn_tg_tps":[132.59,124.29,119.01,111.69,104.72,100.29,95.53,91.17],"turn_pp_ms":[446.26,466.69,468.31,470.84,472.59,478.90,484.25,487.43]},"folded":{"wall_ms":12102.109,"pp_ms":4314.587,"tg_total_ms":7780.547,"tg_late_ms":3911.696,"tg_total_tps":131.610,"tg_late_tps":130.890,"peak_kv":3136,"final_kv":1536,"push_ms_med":0.4635,"pop_ms_med":0.4619,"push_pop_total_ms":6.9544,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[132.50,132.54,132.23,132.08,131.49,131.12,130.71,130.25],"turn_pp_ms":[438.43,450.33,448.95,458.84,460.19,460.69,461.46,462.91]}}
+MINSKY_D1_SUMMARY {"tier":"vram","mode":"fast","rounds":5,"flat_wall_ms_med":13880.028,"folded_wall_ms_med":12080.004,"wall_speedup_pct":14.901,"flat_late_tg_tps_med":97.702,"folded_late_tg_tps_med":131.072,"late_tg_gain_pct":34.154,"flat_total_tg_tps_med":108.401,"folded_total_tg_tps_med":132.044,"total_tg_gain_pct":21.811,"peak_kv_flat":14848,"peak_kv_folded":3136,"final_kv_folded":1536,"peak_kv_reduction_x":4.7347,"push_ms_med":0.4593,"pop_ms_med":0.4624,"push_pop_ms_med":0.9217,"snapshot_bytes_per_frame":67376128,"spill_bytes":53248,"all_reg_invariants_ok":1}
+
+==== 5-ROUND AB/BA BENCHMARK — HOST-SPILL TIER (--fast --ctx 16384) ====
+qwen4: loaded in 7.1s | mode=fast (dp4a=1 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=6.66 GiB
+shape d_model 2048 kv_cap 16384 kv=f16
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=2, 0 param updates/step!)
+minsky-bench-d1 [warmup]: flat wall=13968.4ms late_tg=97.89 tok/s | folded wall=12113.4ms late_tg=131.35 tok/s push=2.677ms pop=2.724ms
+MINSKY_D1_ROUND {"round":1,"order":"AB","tier":"host","mode":"fast","flat":{"wall_ms":13934.166,"pp_ms":4468.519,"tg_total_ms":9465.644,"tg_late_ms":5246.045,"tg_total_tps":108.181,"tg_late_tps":97.597,"peak_kv":14848,"turn_tg_tps":[132.74,124.41,118.65,111.53,104.83,100.09,95.52,91.02],"turn_pp_ms":[443.00,466.07,468.07,468.61,472.96,477.67,483.22,485.08]},"folded":{"wall_ms":12151.456,"pp_ms":4336.954,"tg_total_ms":7771.275,"tg_late_ms":3906.180,"tg_total_tps":131.767,"tg_late_tps":131.074,"peak_kv":3136,"final_kv":1536,"push_ms_med":2.6729,"pop_ms_med":2.7235,"push_pop_total_ms":43.2040,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[132.63,132.91,132.37,131.96,131.63,131.08,130.65,130.95],"turn_pp_ms":[442.60,456.85,457.97,458.90,459.12,460.62,461.67,461.61]}}
+MINSKY_D1_ROUND {"round":2,"order":"BA","tier":"host","mode":"fast","flat":{"wall_ms":13810.142,"pp_ms":4417.612,"tg_total_ms":9392.527,"tg_late_ms":5174.243,"tg_total_tps":109.023,"tg_late_tps":98.952,"peak_kv":14848,"turn_tg_tps":[132.61,124.32,118.95,111.56,106.54,101.85,95.84,92.72],"turn_pp_ms":[447.29,467.06,469.34,464.83,456.27,460.91,479.37,472.14]},"folded":{"wall_ms":12166.713,"pp_ms":4347.369,"tg_total_ms":7776.076,"tg_late_ms":3909.497,"tg_total_tps":131.686,"tg_late_tps":130.963,"peak_kv":3136,"final_kv":1536,"push_ms_med":2.6755,"pop_ms_med":2.7322,"push_pop_total_ms":43.2461,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[132.69,132.75,132.42,131.80,131.35,130.90,130.69,130.92],"turn_pp_ms":[446.23,457.47,459.71,459.76,460.18,461.22,462.30,462.74]}}
+MINSKY_D1_ROUND {"round":3,"order":"AB","tier":"host","mode":"fast","flat":{"wall_ms":13560.774,"pp_ms":4326.743,"tg_total_ms":9234.027,"tg_late_ms":5098.375,"tg_total_tps":110.894,"tg_late_tps":100.424,"peak_kv":14848,"turn_tg_tps":[136.35,127.86,118.83,114.43,107.59,103.54,98.55,93.18],"turn_pp_ms":[429.78,453.78,450.81,456.97,451.39,461.68,462.66,480.27]},"folded":{"wall_ms":11987.645,"pp_ms":4263.488,"tg_total_ms":7680.993,"tg_late_ms":3907.124,"tg_total_tps":133.316,"tg_late_tps":131.043,"peak_kv":3136,"final_kv":1536,"push_ms_med":2.6797,"pop_ms_med":2.7227,"push_pop_total_ms":43.1428,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[135.18,135.92,135.92,135.65,135.03,130.43,130.10,128.78],"turn_pp_ms":[447.00,438.40,440.87,441.03,441.57,457.69,468.04,461.76]}}
+MINSKY_D1_ROUND {"round":4,"order":"BA","tier":"host","mode":"fast","flat":{"wall_ms":13964.378,"pp_ms":4476.035,"tg_total_ms":9488.339,"tg_late_ms":5260.689,"tg_total_tps":107.922,"tg_late_tps":97.326,"peak_kv":14848,"turn_tg_tps":[133.22,124.33,118.39,110.71,104.51,98.73,95.62,91.38],"turn_pp_ms":[440.88,467.15,473.93,469.58,475.79,478.35,483.11,486.68]},"folded":{"wall_ms":12175.057,"pp_ms":4343.870,"tg_total_ms":7787.843,"tg_late_ms":3911.738,"tg_total_tps":131.487,"tg_late_tps":130.888,"peak_kv":3136,"final_kv":1536,"push_ms_med":2.6738,"pop_ms_med":2.7261,"push_pop_total_ms":43.3220,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[132.87,131.10,132.41,131.99,131.60,131.08,130.91,129.98],"turn_pp_ms":[447.00,457.45,458.06,459.30,459.79,452.08,462.87,465.22]}}
+MINSKY_D1_ROUND {"round":5,"order":"AB","tier":"host","mode":"fast","flat":{"wall_ms":13835.788,"pp_ms":4421.092,"tg_total_ms":9414.693,"tg_late_ms":5205.978,"tg_total_tps":108.766,"tg_late_tps":98.348,"peak_kv":14848,"turn_tg_tps":[132.51,124.92,119.18,111.88,106.24,100.75,95.85,91.73],"turn_pp_ms":[451.47,465.54,466.70,469.32,459.33,467.10,470.18,475.33]},"folded":{"wall_ms":11936.595,"pp_ms":4229.435,"tg_total_ms":7664.209,"tg_late_ms":3858.488,"tg_total_tps":133.608,"tg_late_tps":132.694,"peak_kv":3136,"final_kv":1536,"push_ms_med":2.6774,"pop_ms_med":2.6850,"push_pop_total_ms":42.9271,"snapshot_bytes":67376128,"spill_bytes":53248,"reg_invariants_ok":1,"turn_tg_tps":[135.05,134.59,134.73,133.77,133.96,133.02,132.12,131.69],"turn_pp_ms":[433.93,444.75,446.34,447.57,447.57,447.85,450.61,450.21]}}
+MINSKY_D1_SUMMARY {"tier":"host","mode":"fast","rounds":5,"flat_wall_ms_med":13835.788,"folded_wall_ms_med":12151.456,"wall_speedup_pct":13.861,"flat_late_tg_tps_med":98.348,"folded_late_tg_tps_med":131.043,"late_tg_gain_pct":33.243,"flat_total_tg_tps_med":108.766,"folded_total_tg_tps_med":131.767,"total_tg_gain_pct":21.147,"peak_kv_flat":14848,"peak_kv_folded":3136,"final_kv_folded":1536,"peak_kv_reduction_x":4.7347,"push_ms_med":2.6755,"pop_ms_med":2.7235,"push_pop_ms_med":5.3990,"snapshot_bytes_per_frame":67376128,"spill_bytes":53248,"all_reg_invariants_ok":1}
+
