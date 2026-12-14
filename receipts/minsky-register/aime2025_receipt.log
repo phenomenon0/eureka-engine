@@ -1,0 +1,46 @@
+=== AIME 2025 Controlled 3-Arm Eval (aime2025-minsky-eval.v1) ===
+url=http://127.0.0.1:18946 model=Qwen4-35B-A3B-UD-IQ4_XS (40/40 VRAM, ctx=16384, --fast) residency=40/40 layers VRAM, 0 overflow, PLE NVMe+LRU 0 VRAM, f16 KV (ctx=16384), Q8_0 GDN stack frames (18.32 MiB/frame)
+budget_B=2048 total_3B=6144 effort=low snap_fmt=q8_0 tier=vram
+dataset_sha256=9d3360ed5cde280192cbd7666e2c740478a59371a80e098d247b7f29445b85c7 protocol_sha256=cfe869af930f44e6021615246bd478fda752f2f65a2f577311e878680a54ad68
+problems=30 (indices 0..29)
+[01/30] AIME2025-01 gold=070 | A1=  70(OK,trunc=0,kv=633,ms=2670) | A2=  70(OK,att=2,kv=2090,ms=9489) | B=  70(OK,b1=  70,br=2,wrap=1,kv=2176,ms=12445)
+[02/30] AIME2025-02 gold=016 | A1=  16(OK,trunc=0,kv=902,ms=3525) | A2=  16(OK,att=3,kv=4493,ms=23249) | B=  16(OK,b1=  16,br=2,wrap=1,kv=2257,ms=13579)
+[03/30] AIME2025-03 gold=504 | A1= 504(OK,trunc=0,kv=750,ms=2932) | A2= 504(OK,att=2,kv=1928,ms=8334) | B= 504(OK,b1= 504,br=2,wrap=1,kv=2232,ms=12727)
+[04/30] AIME2025-04 gold=077 | A1=  77(OK,trunc=0,kv=1326,ms=5633) | A2=  77(OK,att=3,kv=5550,ms=29594) | B=  77(OK,b1=  77,br=2,wrap=1,kv=2243,ms=15328)
+[05/30] AIME2025-05 gold=117 | A1= 117(OK,trunc=0,kv=968,ms=4062) | A2= 117(OK,att=2,kv=2824,ms=13959) | B= 117(OK,b1= 117,br=2,wrap=1,kv=2201,ms=14214)
+[06/30] AIME2025-06 gold=279 | A1=None(NO,trunc=1,kv=2204,ms=10146) | A2= 279(OK,att=3,kv=6308,ms=35161) | B=   0(NO,b1=None,br=3,wrap=3,kv=2222,ms=29487)
+[07/30] AIME2025-07 gold=062 | A1=None(NO,trunc=1,kv=2229,ms=10050) | A2=None(NO,att=3,kv=6442,ms=35697) | B=  10(NO,b1= 100,br=3,wrap=3,kv=2258,ms=29908)
+[08/30] AIME2025-08 gold=588 | A1=None(NO,trunc=1,kv=2272,ms=10242) | A2= 588(OK,att=3,kv=5548,ms=29512) | B= 588(OK,b1= 588,br=3,wrap=3,kv=2306,ms=30156)
+[09/30] AIME2025-09 gold=821 | A1=None(NO,trunc=1,kv=2250,ms=10251) | A2=None(NO,att=3,kv=6463,ms=36076) | B= 103(NO,b1= 187,br=3,wrap=3,kv=2283,ms=30121)
+[10/30] AIME2025-10 gold=468 | A1= 468(OK,trunc=0,kv=1012,ms=4086) | A2= 468(OK,att=3,kv=5080,ms=27005) | B= 468(OK,b1= 468,br=2,wrap=1,kv=2255,ms=13934)
+[11/30] AIME2025-11 gold=049 | A1=  49(OK,trunc=0,kv=788,ms=3484) | A2=  49(OK,att=2,kv=2462,ms=11646) | B=  49(OK,b1=  49,br=2,wrap=1,kv=2182,ms=13359)
+[12/30] AIME2025-12 gold=259 | A1=None(NO,trunc=1,kv=2328,ms=10534) | A2=None(NO,att=3,kv=6541,ms=36071) | B= 109(NO,b1= 109,br=3,wrap=3,kv=2361,ms=29944)
+[13/30] AIME2025-13 gold=081 | A1=None(NO,trunc=1,kv=2371,ms=10350) | A2=None(NO,att=3,kv=6584,ms=36466) | B= 100(NO,b1= 100,br=2,wrap=2,kv=2388,ms=20098)
+[14/30] AIME2025-14 gold=510 | A1=None(NO,trunc=1,kv=2236,ms=10192) | A2=None(NO,att=3,kv=6449,ms=35813) | B= 101(NO,b1= 850,br=3,wrap=3,kv=2269,ms=29407)
+[15/30] AIME2025-15 gold=106 | A1= 106(OK,trunc=0,kv=1522,ms=6103) | A2= 106(OK,att=2,kv=3438,ms=16328) | B= 106(OK,b1= 106,br=2,wrap=1,kv=2337,ms=16406)
+[16/30] AIME2025-16 gold=237 | A1= 149(NO,trunc=0,kv=1230,ms=5156) | A2= 149(NO,att=3,kv=5457,ms=29024) | B= 671(NO,b1= 149,br=3,wrap=2,kv=2255,ms=24719)
+[17/30] AIME2025-17 gold=293 | A1= 293(OK,trunc=0,kv=2305,ms=9960) | A2= 293(OK,att=3,kv=6531,ms=35389) | B= 293(OK,b1= 293,br=3,wrap=2,kv=2386,ms=30031)
+[18/30] AIME2025-18 gold=204 | A1=None(NO,trunc=1,kv=2208,ms=10148) | A2=None(NO,att=3,kv=6421,ms=35511) | B= 100(NO,b1= 396,br=3,wrap=3,kv=2241,ms=29427)
+[19/30] AIME2025-19 gold=082 | A1=None(NO,trunc=1,kv=2193,ms=10028) | A2=None(NO,att=3,kv=6406,ms=35370) | B=  82(OK,b1=  50,br=3,wrap=3,kv=2224,ms=29402)
+[20/30] AIME2025-20 gold=149 | A1= 149(OK,trunc=0,kv=1425,ms=6092) | A2= 149(OK,att=3,kv=5315,ms=28062) | B= 149(OK,b1= 149,br=3,wrap=2,kv=2253,ms=25637)
+[21/30] AIME2025-21 gold=610 | A1=None(NO,trunc=1,kv=2385,ms=10255) | A2=None(NO,att=3,kv=6598,ms=35749) | B= 881(NO,b1= 881,br=3,wrap=3,kv=2418,ms=29982)
+[22/30] AIME2025-22 gold=907 | A1=None(NO,trunc=1,kv=2196,ms=10036) | A2= 907(OK,att=3,kv=5217,ms=27760) | B= 907(OK,b1= 907,br=2,wrap=2,kv=2213,ms=19754)
+[23/30] AIME2025-23 gold=336 | A1=None(NO,trunc=1,kv=2354,ms=10284) | A2=None(NO,att=3,kv=6567,ms=35939) | B= 192(NO,b1= 240,br=3,wrap=3,kv=2387,ms=29891)
+[24/30] AIME2025-24 gold=113 | A1=None(NO,trunc=1,kv=2184,ms=9995) | A2= 113(OK,att=3,kv=6001,ms=32748) | B= 113(OK,b1= 113,br=3,wrap=3,kv=2217,ms=29319)
+[25/30] AIME2025-25 gold=019 | A1=None(NO,trunc=0,kv=2354,ms=10170) | A2=  19(OK,att=3,kv=5254,ms=27002) | B=  19(OK,b1=  19,br=3,wrap=3,kv=2385,ms=29738)
+[26/30] AIME2025-26 gold=104 | A1=None(NO,trunc=1,kv=2225,ms=10038) | A2=None(NO,att=3,kv=6438,ms=35321) | B= 104(OK,b1= 104,br=3,wrap=3,kv=2258,ms=29401)
+[27/30] AIME2025-27 gold=735 | A1=None(NO,trunc=1,kv=2199,ms=10003) | A2=None(NO,att=3,kv=6412,ms=35378) | B= 243(NO,b1= 243,br=2,wrap=2,kv=2216,ms=19528)
+[28/30] AIME2025-28 gold=248 | A1=None(NO,trunc=1,kv=2260,ms=10039) | A2=None(NO,att=3,kv=6473,ms=35310) | B= 425(NO,b1=  22,br=3,wrap=3,kv=2292,ms=29483)
+[29/30] AIME2025-29 gold=060 | A1=None(NO,trunc=1,kv=2257,ms=10086) | A2=None(NO,att=3,kv=6470,ms=35361) | B= 148(NO,b1= 148,br=3,wrap=3,kv=2291,ms=29465)
+[30/30] AIME2025-30 gold=240 | A1=None(NO,trunc=1,kv=2211,ms=10010) | A2=None(NO,att=3,kv=6424,ms=35250) | B= 156(NO,b1=None,br=3,wrap=3,kv=2245,ms=29318)
+
+=== FINAL SUMMARY ===
+Total elapsed: 1860.8s
+Accuracy: A1=10/30 (33.3%) | B_branch1(DECJZ)=15/30 (50.0%) | A2=15/30 (50.0%) | B=16/30 (53.3%)
+Truncation death: A1=18/30 | A2_attempts=53/85 | B_branches=0/79 (DECJZ wrapups=68)
+Peak KV median: A1=2206 | A2=6357 (max 6598) | B=2256 (max 2418) -> A2/B median=2.82x
+McNemar exact p: B vs A1 p=0.03125 (+6/-0) | B vs A2 p=1 (+2/-1) | B1(DECJZ) vs A1 p=0.0625 (+5/-0) | B vs B1(Branching) p=1 (+1/-0)
+DECJZ stratified: on_A1_truncated(n=18) A1=0 -> B1=4 -> B=5 | on_A1_completed(n=12) A1=10 -> B1=11 (early_cutoff_harms=0) -> B=11
+Determinism canary (A2 att1 == A1): text=30/30, pred=30/30
+Early exit: A2=5/30 | B=11/30
+Wall time: A1=246.56s | A2=883.57s | B=726.21s (push=13.0ms, pop=12.03ms)

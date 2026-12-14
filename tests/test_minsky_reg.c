@@ -325,6 +325,222 @@ static void test_agent_trajectory_invariants(void) {
   llb_minsky_vm_free(&vm);
 }
 
+static float bits_to_f32(uint32_t u) {
+  float f = 0.0f;
+  memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+static float abs_f32(float x) {
+  return (x < 0.0f) ? -x : x;
+}
+
+static void test_snap_fmt_parse_and_layout(void) {
+  CHECK(q4_minsky_snap_fmt_valid(Q4_MINSKY_SNAP_FP32));
+  CHECK(q4_minsky_snap_fmt_valid(Q4_MINSKY_SNAP_FP16));
+  CHECK(q4_minsky_snap_fmt_valid(Q4_MINSKY_SNAP_Q8_0));
+  CHECK(!q4_minsky_snap_fmt_valid((Q4MinskySnapFmt)-1));
+  CHECK(!q4_minsky_snap_fmt_valid((Q4MinskySnapFmt)3));
+
+  CHECK(strcmp(q4_minsky_snap_fmt_name(Q4_MINSKY_SNAP_FP32), "fp32") == 0);
+  CHECK(strcmp(q4_minsky_snap_fmt_name(Q4_MINSKY_SNAP_FP16), "fp16") == 0);
+  CHECK(strcmp(q4_minsky_snap_fmt_name(Q4_MINSKY_SNAP_Q8_0), "q8_0") == 0);
+  CHECK(strcmp(q4_minsky_snap_fmt_name((Q4MinskySnapFmt)99), "unknown") == 0);
+
+  Q4MinskySnapFmt fmt = Q4_MINSKY_SNAP_FP32;
+  CHECK(q4_minsky_snap_fmt_parse("fp32", &fmt) == LLB_MR_OK && fmt == Q4_MINSKY_SNAP_FP32);
+  CHECK(q4_minsky_snap_fmt_parse("fp16", &fmt) == LLB_MR_OK && fmt == Q4_MINSKY_SNAP_FP16);
+  CHECK(q4_minsky_snap_fmt_parse("q8_0", &fmt) == LLB_MR_OK && fmt == Q4_MINSKY_SNAP_Q8_0);
+  CHECK(q4_minsky_snap_fmt_parse("", &fmt) == LLB_MR_ERR_ARG);
+  CHECK(q4_minsky_snap_fmt_parse("FP16", &fmt) == LLB_MR_ERR_ARG);
+  CHECK(q4_minsky_snap_fmt_parse("q4_0", &fmt) == LLB_MR_ERR_ARG);
+  CHECK(q4_minsky_snap_fmt_parse("bogus", &fmt) == LLB_MR_ERR_ARG);
+  CHECK(q4_minsky_snap_fmt_parse(NULL, &fmt) == LLB_MR_ERR_ARG);
+  CHECK(q4_minsky_snap_fmt_parse("q8_0", NULL) == LLB_MR_ERR_ARG);
+
+  size_t al = 0u;
+  CHECK(llb_minsky_align256_checked(0u, &al) == LLB_MR_OK && al == 0u);
+  CHECK(llb_minsky_align256_checked(1u, &al) == LLB_MR_OK && al == 256u);
+  CHECK(llb_minsky_align256_checked(256u, &al) == LLB_MR_OK && al == 256u);
+  CHECK(llb_minsky_align256_checked(257u, &al) == LLB_MR_OK && al == 512u);
+  CHECK(llb_minsky_align256_checked(SIZE_MAX, &al) == LLB_MR_ERR_OVERFLOW);
+  CHECK(llb_minsky_align256_checked(SIZE_MAX - 254u, &al) == LLB_MR_ERR_OVERFLOW);
+  CHECK(llb_minsky_align256_checked(0u, NULL) == LLB_MR_ERR_ARG);
+
+  size_t qb = 0u;
+  CHECK(llb_minsky_q8_0_layer_bytes(0u, &qb) == LLB_MR_OK && qb == 0u);
+  CHECK(llb_minsky_q8_0_layer_bytes(1u, &qb) == LLB_MR_OK && qb == 34u);
+  CHECK(llb_minsky_q8_0_layer_bytes(31u, &qb) == LLB_MR_OK && qb == 34u);
+  CHECK(llb_minsky_q8_0_layer_bytes(32u, &qb) == LLB_MR_OK && qb == 34u);
+  CHECK(llb_minsky_q8_0_layer_bytes(33u, &qb) == LLB_MR_OK && qb == 68u);
+  // Exact Qwen4-35B-A3B gdn_S layer: 32 * 128 * 128 = 524,288 floats -> 557,056 bytes (exact multiple of 256!)
+  CHECK(llb_minsky_q8_0_layer_bytes(524288u, &qb) == LLB_MR_OK && qb == 557056u && (qb % 256u) == 0u);
+  CHECK(llb_minsky_q8_0_layer_bytes(SIZE_MAX, &qb) == LLB_MR_ERR_OVERFLOW);
+  CHECK(llb_minsky_q8_0_layer_bytes(SIZE_MAX - 1024u, &qb) == LLB_MR_ERR_OVERFLOW);
+  CHECK(llb_minsky_q8_0_layer_bytes(SIZE_MAX / 2u, &qb) == LLB_MR_OK);
+  CHECK(llb_minsky_q8_0_layer_bytes(32u, NULL) == LLB_MR_ERR_ARG);
+}
+
+static void test_f16_conversion_edge_cases(void) {
+  CHECK(llb_minsky_f32_to_f16_bits(0.0f) == 0x0000u);
+  CHECK(llb_minsky_f32_to_f16_bits(-0.0f) == 0x8000u);
+  CHECK(llb_minsky_f32_to_f16_bits(1.0f) == 0x3c00u);
+  CHECK(llb_minsky_f32_to_f16_bits(-2.5f) == 0xc100u);
+  CHECK(llb_minsky_f32_to_f16_bits(65504.0f) == 0x7bffu);
+  CHECK(llb_minsky_f32_to_f16_bits(-65504.0f) == 0xfbffu);
+
+  // Finite overflow, +/-Inf, and NaN must NEVER produce FP16 Inf/NaN
+  CHECK(llb_minsky_f32_to_f16_bits(65520.0f) == 0x7bffu);
+  CHECK(llb_minsky_f32_to_f16_bits(1e38f) == 0x7bffu);
+  CHECK(llb_minsky_f32_to_f16_bits(-1e38f) == 0xfbffu);
+  CHECK(llb_minsky_f32_to_f16_bits(bits_to_f32(0x7f800000u)) == 0x7bffu); // +Inf
+  CHECK(llb_minsky_f32_to_f16_bits(bits_to_f32(0xff800000u)) == 0xfbffu); // -Inf
+  CHECK(llb_minsky_f32_to_f16_bits(bits_to_f32(0x7fc00001u)) == 0x0000u); // qNaN
+
+  // Subnormals & smallest normal exact round-trips
+  float min_sub = bits_to_f32(0x33800000u); // 2^-24
+  uint16_t h_sub = llb_minsky_f32_to_f16_bits(min_sub);
+  CHECK(h_sub == 0x0001u);
+  CHECK(llb_minsky_f16_bits_to_f32(h_sub) == min_sub);
+
+  float min_norm = bits_to_f32(0x38800000u); // 2^-14
+  uint16_t h_norm = llb_minsky_f32_to_f16_bits(min_norm);
+  CHECK(h_norm == 0x0400u);
+  CHECK(llb_minsky_f16_bits_to_f32(h_norm) == min_norm);
+
+  CHECK(llb_minsky_f32_to_f16_bits(1e-12f) == 0x0000u);
+  CHECK(llb_minsky_f16_bits_to_f32(0x7bffu) == 65504.0f);
+  CHECK(llb_minsky_f16_bits_to_f32(0xfbffu) == -65504.0f);
+
+  // CPU FP16 pack/unpack across non-4-aligned lengths
+  const size_t lens[] = { 1u, 3u, 5u, 31u, 65u };
+  for (size_t li = 0u; li < sizeof(lens) / sizeof(lens[0]); li++) {
+    size_t n = lens[li];
+    float*    src = (float*)malloc(n * sizeof(float));
+    uint16_t* pk  = (uint16_t*)malloc(n * sizeof(uint16_t));
+    float*    dst = (float*)malloc(n * sizeof(float));
+    CHECK(src != NULL && pk != NULL && dst != NULL);
+    for (size_t k = 0u; k < n; k++) {
+      src[k] = ((float)((int)k - (int)(n / 2u))) * 0.125f;
+    }
+    CHECK(llb_minsky_snap_pack_f16_cpu(src, pk, n) == LLB_MR_OK);
+    CHECK(llb_minsky_snap_unpack_f16_cpu(pk, dst, n) == LLB_MR_OK);
+    for (size_t k = 0u; k < n; k++) {
+      CHECK(abs_f32(dst[k] - src[k]) <= 1e-3f);
+    }
+    free(src); free(pk); free(dst);
+  }
+}
+
+static void test_q8_0_pack_unpack_and_edge_cases(void) {
+  // Argument & capacity guards
+  float dummy_f[4] = { 1.0f, 2.0f, 3.0f, 4.0f };
+  uint8_t dummy_b[34] = {0};
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(NULL, dummy_b, 4u, 34u) == LLB_MR_ERR_ARG);
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(dummy_f, NULL, 4u, 34u) == LLB_MR_ERR_ARG);
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(dummy_f, dummy_b, 4u, 33u) == LLB_MR_ERR_ARG);
+  CHECK(llb_minsky_snap_unpack_q8_0_cpu(dummy_b, dummy_f, 4u, 33u) == LLB_MR_ERR_ARG);
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(NULL, NULL, 0u, 0u) == LLB_MR_OK);
+  CHECK(llb_minsky_snap_unpack_q8_0_cpu(NULL, NULL, 0u, 0u) == LLB_MR_OK);
+
+  // Edge Case 1: All-zero block -> zero scale, zero output, zero 0/0 NaN
+  float z_in[32] = {0};
+  float z_out[32];
+  uint8_t pk1[34];
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(z_in, pk1, 32u, sizeof(pk1)) == LLB_MR_OK);
+  CHECK(pk1[32] == 0u && pk1[33] == 0u);
+  CHECK(llb_minsky_snap_unpack_q8_0_cpu(pk1, z_out, 32u, sizeof(pk1)) == LLB_MR_OK);
+  for (int i = 0; i < 32; i++) CHECK(z_out[i] == 0.0f);
+
+  // Edge Case 2 (Q1.1): Subnormal underflow trap (amax = 1e-6f => d_raw = 7.87e-9f < 2^-24 => d_h=0, q=0, NO NaN!)
+  float u_in[32] = {0}, u_out[32] = {0};
+  u_in[0] = 1e-6f; u_in[1] = -1e-6f; u_in[15] = 5e-7f;
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(u_in, pk1, 32u, sizeof(pk1)) == LLB_MR_OK);
+  CHECK(llb_minsky_snap_unpack_q8_0_cpu(pk1, u_out, 32u, sizeof(pk1)) == LLB_MR_OK);
+  for (int i = 0; i < 32; i++) CHECK(u_out[i] == 0.0f);
+
+  // Edge Case 3 (Q1.1): Subnormal round-down trap (amax = 1e-5f => d_raw = 7.87e-8f rounds to 5.96e-8f => |v/d| = 167.8 => clamp ±127, NO i8 wrap!)
+  float s_in[32] = {0}, s_out[32] = {0};
+  s_in[0] = 1e-5f; s_in[1] = -1e-5f; s_in[2] = 5e-6f;
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(s_in, pk1, 32u, sizeof(pk1)) == LLB_MR_OK);
+  CHECK((int8_t)pk1[0] == 127 && (int8_t)pk1[1] == -127);
+  CHECK(llb_minsky_snap_unpack_q8_0_cpu(pk1, s_out, 32u, sizeof(pk1)) == LLB_MR_OK);
+  CHECK(s_out[0] > 0.0f && s_out[1] < 0.0f && abs_f32(s_out[0] + s_out[1]) == 0.0f);
+
+  // Edge Case 4 (Q1.1): Giant finite (1e38f), +/-Inf, NaN -> zero UBSan float-cast overflow, zero NaN, sign preserved
+  float g_in[32] = {0}, g_out[32] = {0};
+  g_in[0] = 1e38f;
+  g_in[1] = -1e38f;
+  g_in[2] = bits_to_f32(0x7f800000u); // +Inf
+  g_in[3] = bits_to_f32(0xff800000u); // -Inf
+  g_in[4] = bits_to_f32(0x7fc00001u); // NaN
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(g_in, pk1, 32u, sizeof(pk1)) == LLB_MR_OK);
+  CHECK((int8_t)pk1[0] == 127 && (int8_t)pk1[1] == -127 && (int8_t)pk1[2] == 127 &&
+        (int8_t)pk1[3] == -127 && (int8_t)pk1[4] == 0);
+  CHECK(llb_minsky_snap_unpack_q8_0_cpu(pk1, g_out, 32u, sizeof(pk1)) == LLB_MR_OK);
+  CHECK(g_out[0] > 0.0f && g_out[1] < 0.0f && g_out[4] == 0.0f);
+  for (int i = 0; i < 32; i++) CHECK(g_out[i] == g_out[i]); // zero NaNs
+
+  // Multi-block normal GDN-like signal + 4-cycle re-quantization idempotency check
+  const size_t N = 1024u;
+  size_t need_n = 0u;
+  CHECK(llb_minsky_q8_0_layer_bytes(N, &need_n) == LLB_MR_OK && need_n == 32u * 34u);
+  float*   orig = (float*)malloc(N * sizeof(float));
+  float*   cur  = (float*)malloc(N * sizeof(float));
+  float*   c1   = (float*)malloc(N * sizeof(float));
+  uint8_t* buf  = (uint8_t*)malloc(need_n);
+  CHECK(orig != NULL && cur != NULL && c1 != NULL && buf != NULL);
+
+  uint64_t rng = 0x12345678ull;
+  for (size_t i = 0u; i < N; i++) {
+    rng = (rng * 1664525ull + 1013904223ull) & 0xffffffffull;
+    float u = ((float)(int32_t)(rng >> 8) / 8388608.0f) - 1.0f; // [-1, 1]
+    float blk_scale = (i < 256u) ? 0.01f : ((i < 512u) ? 0.5f : ((i < 768u) ? 3.5f : 12.0f));
+    orig[i] = u * blk_scale;
+  }
+  CHECK(llb_minsky_snap_pack_q8_0_cpu(orig, buf, N, need_n) == LLB_MR_OK);
+  CHECK(llb_minsky_snap_unpack_q8_0_cpu(buf, c1, N, need_n) == LLB_MR_OK);
+
+  double dot = 0.0, na = 0.0, nb = 0.0;
+  for (size_t i = 0u; i < N; i++) {
+    double a = (double)orig[i], b = (double)c1[i];
+    dot += a * b; na += a * a; nb += b * b;
+  }
+  // Cosine squared >= 0.9999 (cos >= 0.99995, zero -lm sqrt needed!)
+  CHECK((dot * dot) >= 0.9999 * na * nb);
+
+  // Verify cycles 2..4 are bit-exact idempotent vs cycle 1
+  memcpy(cur, c1, N * sizeof(float));
+  for (int cyc = 2; cyc <= 4; cyc++) {
+    CHECK(llb_minsky_snap_pack_q8_0_cpu(cur, buf, N, need_n) == LLB_MR_OK);
+    CHECK(llb_minsky_snap_unpack_q8_0_cpu(buf, cur, N, need_n) == LLB_MR_OK);
+    CHECK(memcmp(cur, c1, N * sizeof(float)) == 0);
+  }
+  free(orig); free(cur); free(c1); free(buf);
+
+  // Non-32-aligned tail lengths with exact-sized heap allocations (strict ASan bounds verification!)
+  const size_t tails[] = { 1u, 7u, 31u, 33u, 63u, 65u, 97u };
+  for (size_t ti = 0u; ti < sizeof(tails) / sizeof(tails[0]); ti++) {
+    size_t tn = tails[ti];
+    size_t tneed = 0u;
+    CHECK(llb_minsky_q8_0_layer_bytes(tn, &tneed) == LLB_MR_OK);
+    float*   tin  = (float*)malloc(tn * sizeof(float));
+    float*   tout = (float*)malloc(tn * sizeof(float));
+    uint8_t* tpk  = (uint8_t*)malloc(tneed);
+    CHECK(tin != NULL && tout != NULL && tpk != NULL);
+    for (size_t k = 0u; k < tn; k++) {
+      tin[k] = ((float)((int)k - (int)(tn / 2u))) * 0.25f;
+    }
+    CHECK(llb_minsky_snap_pack_q8_0_cpu(tin, tpk, tn, tneed) == LLB_MR_OK);
+    CHECK(llb_minsky_snap_unpack_q8_0_cpu(tpk, tout, tn, tneed) == LLB_MR_OK);
+    for (size_t k = 0u; k < tn; k++) {
+      float tol = 0.02f * ((float)tn * 0.25f) + 1e-3f;
+      CHECK(abs_f32(tout[k] - tin[k]) <= tol);
+    }
+    free(tin); free(tout); free(tpk);
+  }
+}
+
 int main(void) {
   test_lifecycle_and_null_guards();
   test_basic_regs_and_decjz();
@@ -333,6 +549,9 @@ int main(void) {
   test_nested_stack_frames_and_bounds();
   test_spill_arena_store_load_and_growth();
   test_agent_trajectory_invariants();
+  test_snap_fmt_parse_and_layout();
+  test_f16_conversion_edge_cases();
+  test_q8_0_pack_unpack_and_edge_cases();
 
   if (g_fails == 0) {
     printf("PASS test_minsky_reg (%d checks, 0 failures)\n", g_checks);

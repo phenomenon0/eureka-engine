@@ -1,0 +1,383 @@
+=== LEG 3 NATIVE HTTP SERVING API VERIFICATION LOG ===
+Date: 2026-12-14T16:51:30Z
+Worktree: /home/omen/worktrees/eureka-minsky-register
+Git HEAD: a59ea1fb163179e11084701d063d3cbb99a24145
+
+=== 1. Clean Builds (-Wall -Wextra, 0 Warnings) ===
+$ clang -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -Werror -pthread -I/home/omen/worktrees/eureka-minsky-register/host -DLLB_GIT="a59ea1fb" serve.c ... -o /tmp/eureka-minsky-build/llb-serve
+clang llb-serve: OK (0 warnings)
+$ gcc -D_GNU_SOURCE -std=c11 -O2 -Wall -Wextra -I/home/omen/worktrees/eureka-minsky-register/host -I/usr/local/cuda/include qwen4_minsky_main.c json.c ... -o /tmp/eureka-minsky-build/qwen4_minsky
+gcc qwen4_minsky: OK (0 warnings)
+
+=== 2. Clang ASan + UBSan Mock Server Gate (0 Errors, 0 Leaks) ===
+{
+  "mode": "mock",
+  "all_pass": true,
+  "checks": {
+    "auth_gate": "PASS",
+    "http_validation": "PASS",
+    "json_line_injection_defense": "PASS",
+    "concurrent_slot_mutex": "PASS",
+    "heartbeat_skip": "PASS",
+    "sigusr1_disconnect_recovery": "PASS",
+    "cross_route_isolation_and_openai_parity": "PASS",
+    "clean_shutdown": {
+      "exit_code": 0,
+      "shutdown_ms": 63.39,
+      "tracked_children": [
+        2606218
+      ],
+      "orphan_pids": [],
+      "clean": true
+    }
+  }
+}
+
+=== 3. Live GPU RTX 3090 HTTP Integration Receipt (UD-IQ4_XS, ctx=16384, fast) ===
+{
+  "mode": "live",
+  "base_url": "http://127.0.0.1:18941",
+  "health": {
+    "status": "ok",
+    "backend": "cuda",
+    "architecture": "qwen4",
+    "model": "qwen4-minsky",
+    "mode": "fast",
+    "tok_per_sec": 0.0,
+    "ttft_ms": 0.0,
+    "prompt_tok_per_sec": 0.0,
+    "kv_used": 0,
+    "kv_cap": 16384,
+    "kv_dtype": "f16",
+    "prefix_cache_hits": 0,
+    "prefix_cache_misses": 0,
+    "spec_accept_rate": 0.0,
+    "dspark_enabled": false,
+    "dspark_tree": false,
+    "dspark_alpha": 0.0,
+    "dspark_accepted": 0,
+    "dspark_drafted": 0,
+    "mtp_enabled": false,
+    "mtp_k": 0,
+    "decide": true,
+    "vision_resident": false,
+    "vision_last_ms": 0.0,
+    "vram_used_mb": 22363.6,
+    "cowrie_enabled": false,
+    "cowrie_shani": false,
+    "cowrie_state_dir": "",
+    "cowrie_sp_hits": 0,
+    "cowrie_sp_saves": 0
+  },
+  "all_pass": true,
+  "total_ms": 6487.61,
+  "tests": {
+    "T1_validation_and_security": {
+      "pass": true,
+      "fp32_bytes_per_frame": 67376128,
+      "negative_checks_passed": 13,
+      "json_line_injection_blocked": true,
+      "ms": 37.0
+    },
+    "T2_bit_exact_rollback_fp32": {
+      "pass": true,
+      "parent_pos": 57,
+      "scratch_peak_pos": 1468,
+      "matched_tokens": 32,
+      "total_tokens": 32,
+      "exact_text_match": true,
+      "push_ms": 0.2933,
+      "pop_ms": 0.2824,
+      "ms": 811.7
+    },
+    "T3_spill_on_pop_recovery": {
+      "pass": true,
+      "canary": "CANARY-HTTP-9F3C-4821",
+      "spill_handle": 1,
+      "spill_tokens": 144,
+      "pre_load_text": "UNKNOWN",
+      "post_load_text": "CANARY-HTTP-9F3C-4821",
+      "push_frame_mode_verified": true,
+      "ms": 425.3
+    },
+    "T4_register_ops_and_callee_save": {
+      "pass": true,
+      "decjz_zero_branch": true,
+      "int64_overflow_rejected": true,
+      "callee_save_mask_verified": true,
+      "ms": 6.05
+    },
+    "T5_decjz_hard_budget_wrapup": {
+      "pass": true,
+      "wrapup_finish_reason": "budget_wrapup",
+      "wrapup_free_tokens": 24,
+      "wrapup_forced_tokens": 9,
+      "wrapup_gpu_calls": 24,
+      "wrapup_text_tail": "17 * 23 = 391\n19 * 11 = \n</think>\nFinal Answer: \\boxed{302}",
+      "natural_stop_non_trigger_reg0": 63,
+      "ms": 215.53
+    },
+    "T6_structured_d2_jump_forward": {
+      "pass": true,
+      "n_items_serial_calls": 152,
+      "n_items_batched_calls": 80,
+      "gpu_call_reduction_pct": 47.37,
+      "n_items_tokens": 152,
+      "n_items_forced_tokens": 72,
+      "n_items_eff_tps": 311.59,
+      "n_items_valid_json": true,
+      "json_kv_output": "{\"answer\":\"The Church\u2013Turing thesis (specifically, the observation that any computation can be simulated by a Turing machine with a\"}",
+      "json_kv_valid": true,
+      "ms": 1417.96
+    },
+    "T7_compressed_snapshots_http": {
+      "pass": true,
+      "prose_oracle_text": "In a LIFO call stack, each token's KV cache entry is written at a fixed, monotonically increasing position index that never shifts, because no subsequent",
+      "factual_oracle_text": "2, 3, 5, 7, 11, 13, 17, 19, 23, 29",
+      "formats": {
+        "q8_0_vram": {
+          "bytes_per_frame": 19207168,
+          "compression_vs_fp32": 3.51,
+          "factual_matched_tokens": 34,
+          "factual_total_tokens": 34,
+          "factual_exact_match": true,
+          "prose_prefix_match": 17,
+          "prose_positional_match": 17,
+          "prose_total_tokens": 32,
+          "prose_text": "In a LIFO call stack, each token's KV cache entry is written at a monotonically increasing position index and never revisited or overwritten, so the",
+          "push_ms": 0.1639,
+          "pop_ms": 0.1664,
+          "push_pop_ms": 0.3303
+        },
+        "fp16_vram": {
+          "bytes_per_frame": 33952768,
+          "compression_vs_fp32": 1.98,
+          "factual_matched_tokens": 34,
+          "factual_total_tokens": 34,
+          "factual_exact_match": true,
+          "prose_prefix_match": 8,
+          "prose_positional_match": 8,
+          "prose_total_tokens": 32,
+          "prose_text": "In a LIFO call stack, each new token's RoPE position is computed from the current sequence length and pushed onto the stack, while earlier tokens' KV",
+          "push_ms": 0.1574,
+          "pop_ms": 0.166,
+          "push_pop_ms": 0.3234
+        },
+        "q8_0_host": {
+          "bytes_per_frame": 19207168,
+          "compression_vs_fp32": 3.51,
+          "factual_matched_tokens": 34,
+          "factual_total_tokens": 34,
+          "factual_exact_match": true,
+          "prose_prefix_match": 17,
+          "prose_positional_match": 17,
+          "prose_total_tokens": 32,
+          "prose_text": "In a LIFO call stack, each token's KV cache entry is written at a monotonically increasing position index and never revisited or overwritten, so the",
+          "push_ms": 1.6502,
+          "pop_ms": 1.603,
+          "push_pop_ms": 3.2532
+        }
+      },
+      "ms": 3415.84
+    },
+    "T8_cross_route_and_concurrency": {
+      "pass": true,
+      "chat_completions_reply": "4",
+      "completions_reply": "Paris. The capital of France is not",
+      "cross_route_pop_status": 409,
+      "concurrent_inc_6_final": 6,
+      "ms": 158.2
+    }
+  },
+  "T9_clean_shutdown": {
+    "exit_code": 0,
+    "shutdown_ms": 113.46,
+    "tracked_children": [
+      2605091
+    ],
+    "orphan_pids": [],
+    "clean": true
+  },
+  "model": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "ctx_cap": 16384,
+  "engine_mode": "fast"
+}
+
+=== 4. Live llb-serve + qwen4_minsky Server & Engine Log ===
+2026-12-14T10:50:52.856 serve: listening on http://127.0.0.1:18941 model=qwen4-minsky backend=cuda arch=qwen4 engine=/tmp/eureka-minsky-build/qwen4_minsky slots=1 mode=fast
+2026-12-14T10:50:52.861 serve: #1 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:53.112 serve: #2 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:53.362 serve: #3 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:53.613 serve: #4 127.0.0.1 "GET /health" 503 261B 0.1ms prompt=0 gen=0
+2026-12-14T10:50:53.864 serve: #5 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:54.115 serve: #6 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:54.366 serve: #7 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:54.617 serve: #8 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:54.867 serve: #9 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:55.118 serve: #10 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:55.369 serve: #11 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:55.619 serve: #12 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:55.870 serve: #13 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:56.121 serve: #14 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:56.371 serve: #15 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:56.622 serve: #16 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:56.873 serve: #17 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:57.124 serve: #18 127.0.0.1 "GET /health" 503 261B 0.1ms prompt=0 gen=0
+2026-12-14T10:50:57.375 serve: #19 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:57.626 serve: #20 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:57.876 serve: #21 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:58.128 serve: #22 127.0.0.1 "GET /health" 503 261B 0.1ms prompt=0 gen=0
+2026-12-14T10:50:58.379 serve: #23 127.0.0.1 "GET /health" 503 261B 0.1ms prompt=0 gen=0
+2026-12-14T10:50:58.630 serve: #24 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:58.881 serve: #25 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:59.132 serve: #26 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:59.383 serve: #27 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:59.633 serve: #28 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:50:59.884 serve: #29 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:00.135 serve: #30 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:00.386 serve: #31 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:00.637 serve: #32 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:00.887 serve: #33 127.0.0.1 "GET /health" 503 261B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:01.138 serve: #34 127.0.0.1 "GET /health" 503 261B 0.1ms prompt=0 gen=0
+engine: qwen4: loaded in 8.3s | mode=fast (dp4a=1 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=2.16 GiB
+engine: shape d_model 2048 kv_cap 16384 kv=f16
+engine: tokenizer ready
+2026-12-14T10:51:01.401 serve: #35 127.0.0.1 "GET /health" 200 746B 12.7ms prompt=0 gen=0
+2026-12-14T10:51:01.416 serve: #36 127.0.0.1 "GET /health" 200 746B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:01.416 serve: #37 127.0.0.1 "GET /v1/minsky/status" 200 543B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:01.417 serve: #38 127.0.0.1 "POST /v1/minsky/session/reset" 200 370B 0.8ms prompt=0 gen=0
+2026-12-14T10:51:01.417 serve: #39 127.0.0.1 "GET /v1/minsky/reset" 405 259B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:01.418 serve: #40 127.0.0.1 "POST /v1/minsky/status" 405 258B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:01.418 serve: #41 127.0.0.1 "POST /v1/minsky/prefill" 400 256B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:01.418 serve: #42 127.0.0.1 "POST /v1/minsky/reset" 400 284B 0.0ms prompt=0 gen=0
+2026-12-14T10:51:01.418 serve: #43 127.0.0.1 "POST /v1/minsky/reset" 400 262B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.419 serve: #44 127.0.0.1 "POST /v1/minsky/reset" 400 277B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.419 serve: #45 127.0.0.1 "POST /v1/minsky/reset" 400 257B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.419 serve: #46 127.0.0.1 "POST /v1/minsky/reset" 400 257B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.419 serve: #47 127.0.0.1 "POST /v1/minsky/registers" 400 251B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.420 serve: #48 127.0.0.1 "POST /v1/minsky/registers" 400 251B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.420 serve: #49 127.0.0.1 "POST /v1/minsky/frames/pop" 409 239B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.420 serve: #50 127.0.0.1 "POST /v1/minsky/generate" 400 281B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.420 serve: #51 127.0.0.1 "POST /v1/minsky/spill/load" 404 247B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:01.452 serve: #52 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 31.4ms prompt=13 gen=0
+2026-12-14T10:51:01.452 serve: #53 127.0.0.1 "GET /v1/minsky/status" 200 551B 0.2ms prompt=0 gen=0
+2026-12-14T10:51:01.453 serve: #54 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.2ms prompt=0 gen=0
+2026-12-14T10:51:01.505 serve: #55 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 51.4ms prompt=57 gen=0
+engine: qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=1, 0 param updates/step!)
+2026-12-14T10:51:01.661 serve: #56 127.0.0.1 "POST /v1/minsky/generate" 200 857B 155.9ms prompt=0 gen=32
+2026-12-14T10:51:01.661 serve: #57 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:01.704 serve: #58 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 42.5ms prompt=57 gen=0
+2026-12-14T10:51:02.012 serve: #59 127.0.0.1 "POST /v1/minsky/frames/push" 200 383B 307.2ms prompt=1379 gen=0
+2026-12-14T10:51:02.086 serve: #60 127.0.0.1 "POST /v1/minsky/generate" 200 602B 73.8ms prompt=0 gen=16
+2026-12-14T10:51:02.120 serve: #61 127.0.0.1 "POST /v1/minsky/frames/push" 200 382B 33.3ms prompt=16 gen=0
+2026-12-14T10:51:02.120 serve: #62 127.0.0.1 "POST /v1/minsky/frames/pop" 200 391B 0.5ms prompt=0 gen=0
+2026-12-14T10:51:02.121 serve: #63 127.0.0.1 "POST /v1/minsky/frames/pop" 200 389B 0.4ms prompt=0 gen=0
+2026-12-14T10:51:02.264 serve: #64 127.0.0.1 "POST /v1/minsky/generate" 200 857B 143.0ms prompt=0 gen=32
+2026-12-14T10:51:02.265 serve: #65 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:02.309 serve: #66 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 44.2ms prompt=57 gen=0
+2026-12-14T10:51:02.310 serve: #67 127.0.0.1 "POST /v1/minsky/frames/push" 200 376B 0.5ms prompt=0 gen=0
+2026-12-14T10:51:02.377 serve: #68 127.0.0.1 "POST /v1/minsky/prefill" 200 247B 66.8ms prompt=144 gen=0
+2026-12-14T10:51:02.415 serve: #69 127.0.0.1 "POST /v1/minsky/frames/pop" 200 390B 37.8ms prompt=0 gen=0
+2026-12-14T10:51:02.416 serve: #70 127.0.0.1 "POST /v1/minsky/frames/push" 200 376B 0.4ms prompt=0 gen=0
+2026-12-14T10:51:02.455 serve: #71 127.0.0.1 "POST /v1/minsky/prefill" 200 246B 38.8ms prompt=42 gen=0
+2026-12-14T10:51:02.460 serve: #72 127.0.0.1 "POST /v1/minsky/generate" 200 542B 5.1ms prompt=0 gen=1
+2026-12-14T10:51:02.461 serve: #73 127.0.0.1 "POST /v1/minsky/frames/pop" 200 387B 0.4ms prompt=0 gen=0
+2026-12-14T10:51:02.462 serve: #74 127.0.0.1 "POST /v1/minsky/frames/push" 200 376B 0.5ms prompt=0 gen=0
+2026-12-14T10:51:02.522 serve: #75 127.0.0.1 "POST /v1/minsky/spill/load" 200 686B 60.1ms prompt=0 gen=0
+2026-12-14T10:51:02.560 serve: #76 127.0.0.1 "POST /v1/minsky/prefill" 200 246B 37.4ms prompt=42 gen=0
+2026-12-14T10:51:02.626 serve: #77 127.0.0.1 "POST /v1/minsky/generate" 200 560B 66.4ms prompt=0 gen=14
+2026-12-14T10:51:02.627 serve: #78 127.0.0.1 "POST /v1/minsky/frames/pop" 200 388B 0.5ms prompt=0 gen=0
+2026-12-14T10:51:02.689 serve: #79 127.0.0.1 "POST /v1/minsky/spill/load" 200 686B 61.1ms prompt=0 gen=0
+2026-12-14T10:51:02.689 serve: #80 127.0.0.1 "POST /v1/minsky/frames/pop" 200 388B 0.5ms prompt=0 gen=0
+2026-12-14T10:51:02.690 serve: #81 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:02.690 serve: #82 127.0.0.1 "POST /v1/minsky/registers" 200 313B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.691 serve: #83 127.0.0.1 "POST /v1/minsky/registers" 200 313B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.691 serve: #84 127.0.0.1 "POST /v1/minsky/registers" 200 315B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.691 serve: #85 127.0.0.1 "POST /v1/minsky/registers" 200 315B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.691 serve: #86 127.0.0.1 "POST /v1/minsky/registers" 200 315B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.692 serve: #87 127.0.0.1 "POST /v1/minsky/registers" 200 314B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.692 serve: #88 127.0.0.1 "POST /v1/minsky/registers" 200 317B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.692 serve: #89 127.0.0.1 "POST /v1/minsky/registers" 200 317B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.692 serve: #90 127.0.0.1 "POST /v1/minsky/registers" 200 318B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.693 serve: #91 127.0.0.1 "POST /v1/minsky/registers" 200 316B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.693 serve: #92 127.0.0.1 "POST /v1/minsky/registers" 200 314B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.693 serve: #93 127.0.0.1 "POST /v1/minsky/registers" 200 316B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.694 serve: #94 127.0.0.1 "POST /v1/minsky/registers" 200 351B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.694 serve: #95 127.0.0.1 "POST /v1/minsky/registers" 400 247B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.694 serve: #96 127.0.0.1 "POST /v1/minsky/frames/push" 200 394B 0.4ms prompt=0 gen=0
+2026-12-14T10:51:02.695 serve: #97 127.0.0.1 "POST /v1/minsky/registers" 200 336B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.695 serve: #98 127.0.0.1 "POST /v1/minsky/registers" 200 337B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.696 serve: #99 127.0.0.1 "POST /v1/minsky/frames/pop" 200 405B 0.4ms prompt=0 gen=0
+2026-12-14T10:51:02.696 serve: #100 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.2ms prompt=0 gen=0
+2026-12-14T10:51:02.740 serve: #101 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 43.6ms prompt=60 gen=0
+2026-12-14T10:51:02.740 serve: #102 127.0.0.1 "POST /v1/minsky/registers" 200 315B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.872 serve: #103 127.0.0.1 "POST /v1/minsky/generate" 200 607B 131.5ms prompt=0 gen=33
+2026-12-14T10:51:02.873 serve: #104 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:02.905 serve: #105 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 32.6ms prompt=31 gen=0
+2026-12-14T10:51:02.906 serve: #106 127.0.0.1 "POST /v1/minsky/registers" 200 315B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:02.911 serve: #107 127.0.0.1 "POST /v1/minsky/generate" 200 537B 5.1ms prompt=0 gen=1
+2026-12-14T10:51:02.911 serve: #108 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.2ms prompt=0 gen=0
+2026-12-14T10:51:02.957 serve: #109 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 45.8ms prompt=58 gen=0
+2026-12-14T10:51:02.958 serve: #110 127.0.0.1 "POST /v1/minsky/frames/push" 200 376B 0.4ms prompt=0 gen=0
+2026-12-14T10:51:03.671 serve: #111 127.0.0.1 "POST /v1/minsky/generate" 200 1150B 712.3ms prompt=0 gen=152
+2026-12-14T10:51:03.672 serve: #112 127.0.0.1 "POST /v1/minsky/frames/pop" 200 388B 0.5ms prompt=0 gen=0
+2026-12-14T10:51:04.160 serve: #113 127.0.0.1 "POST /v1/minsky/generate" 200 1262B 488.5ms prompt=0 gen=152
+2026-12-14T10:51:04.161 serve: #114 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:04.205 serve: #115 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 43.5ms prompt=42 gen=0
+2026-12-14T10:51:04.329 serve: #116 127.0.0.1 "POST /v1/minsky/generate" 200 651B 123.7ms prompt=0 gen=28
+2026-12-14T10:51:04.330 serve: #117 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:04.370 serve: #118 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 40.3ms prompt=40 gen=0
+2026-12-14T10:51:04.545 serve: #119 127.0.0.1 "POST /v1/minsky/generate" 200 697B 174.0ms prompt=0 gen=34
+2026-12-14T10:51:04.558 serve: #120 127.0.0.1 "POST /v1/minsky/reset" 200 370B 12.7ms prompt=0 gen=0
+2026-12-14T10:51:04.594 serve: #121 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 36.1ms prompt=40 gen=0
+2026-12-14T10:51:04.886 serve: #122 127.0.0.1 "POST /v1/minsky/frames/push" 200 383B 292.1ms prompt=1379 gen=0
+2026-12-14T10:51:04.921 serve: #123 127.0.0.1 "POST /v1/minsky/generate" 200 563B 33.7ms prompt=0 gen=8
+2026-12-14T10:51:04.921 serve: #124 127.0.0.1 "POST /v1/minsky/frames/pop" 200 389B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:05.078 serve: #125 127.0.0.1 "POST /v1/minsky/generate" 200 697B 156.1ms prompt=0 gen=34
+2026-12-14T10:51:05.079 serve: #126 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:05.122 serve: #127 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 42.8ms prompt=57 gen=0
+2026-12-14T10:51:05.417 serve: #128 127.0.0.1 "POST /v1/minsky/frames/push" 200 383B 294.8ms prompt=1379 gen=0
+2026-12-14T10:51:05.451 serve: #129 127.0.0.1 "POST /v1/minsky/generate" 200 563B 33.6ms prompt=0 gen=8
+2026-12-14T10:51:05.451 serve: #130 127.0.0.1 "POST /v1/minsky/frames/pop" 200 389B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:05.605 serve: #131 127.0.0.1 "POST /v1/minsky/generate" 200 852B 153.6ms prompt=0 gen=32
+2026-12-14T10:51:05.610 serve: #132 127.0.0.1 "POST /v1/minsky/reset" 200 370B 4.6ms prompt=0 gen=0
+2026-12-14T10:51:05.650 serve: #133 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 39.2ms prompt=40 gen=0
+2026-12-14T10:51:05.938 serve: #134 127.0.0.1 "POST /v1/minsky/frames/push" 200 383B 288.2ms prompt=1379 gen=0
+2026-12-14T10:51:05.973 serve: #135 127.0.0.1 "POST /v1/minsky/generate" 200 563B 33.8ms prompt=0 gen=8
+2026-12-14T10:51:05.973 serve: #136 127.0.0.1 "POST /v1/minsky/frames/pop" 200 389B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:06.131 serve: #137 127.0.0.1 "POST /v1/minsky/generate" 200 697B 157.3ms prompt=0 gen=34
+2026-12-14T10:51:06.131 serve: #138 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:06.174 serve: #139 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 42.9ms prompt=57 gen=0
+2026-12-14T10:51:06.463 serve: #140 127.0.0.1 "POST /v1/minsky/frames/push" 200 383B 288.1ms prompt=1379 gen=0
+2026-12-14T10:51:06.498 serve: #141 127.0.0.1 "POST /v1/minsky/generate" 200 563B 34.3ms prompt=0 gen=8
+2026-12-14T10:51:06.498 serve: #142 127.0.0.1 "POST /v1/minsky/frames/pop" 200 389B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:06.648 serve: #143 127.0.0.1 "POST /v1/minsky/generate" 200 852B 149.1ms prompt=0 gen=32
+2026-12-14T10:51:06.713 serve: #144 127.0.0.1 "POST /v1/minsky/reset" 200 370B 65.3ms prompt=0 gen=0
+2026-12-14T10:51:06.750 serve: #145 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 36.3ms prompt=40 gen=0
+2026-12-14T10:51:07.037 serve: #146 127.0.0.1 "POST /v1/minsky/frames/push" 200 383B 286.3ms prompt=1379 gen=0
+2026-12-14T10:51:07.071 serve: #147 127.0.0.1 "POST /v1/minsky/generate" 200 563B 33.7ms prompt=0 gen=8
+2026-12-14T10:51:07.073 serve: #148 127.0.0.1 "POST /v1/minsky/frames/pop" 200 389B 1.8ms prompt=0 gen=0
+2026-12-14T10:51:07.229 serve: #149 127.0.0.1 "POST /v1/minsky/generate" 200 697B 156.1ms prompt=0 gen=34
+2026-12-14T10:51:07.230 serve: #150 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:07.274 serve: #151 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 43.5ms prompt=57 gen=0
+2026-12-14T10:51:07.564 serve: #152 127.0.0.1 "POST /v1/minsky/frames/push" 200 383B 289.6ms prompt=1379 gen=0
+2026-12-14T10:51:07.598 serve: #153 127.0.0.1 "POST /v1/minsky/generate" 200 563B 34.3ms prompt=0 gen=8
+2026-12-14T10:51:07.601 serve: #154 127.0.0.1 "POST /v1/minsky/frames/pop" 200 389B 1.8ms prompt=0 gen=0
+2026-12-14T10:51:07.745 serve: #155 127.0.0.1 "POST /v1/minsky/generate" 200 852B 144.0ms prompt=0 gen=32
+2026-12-14T10:51:07.768 serve: #156 127.0.0.1 "POST /v1/minsky/reset" 200 370B 22.3ms prompt=0 gen=0
+2026-12-14T10:51:07.811 serve: #157 127.0.0.1 "POST /v1/minsky/prefill" 200 245B 42.9ms prompt=57 gen=0
+2026-12-14T10:51:07.811 serve: #158 127.0.0.1 "POST /v1/minsky/frames/push" 200 376B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:07.853 serve: #159 127.0.0.1 "POST /v1/chat/completions" 200 731B 41.6ms prompt=36 gen=2
+2026-12-14T10:51:07.898 serve: #160 127.0.0.1 "POST /v1/completions" 200 730B 44.0ms prompt=5 gen=8
+2026-12-14T10:51:07.898 serve: #161 127.0.0.1 "POST /v1/minsky/frames/pop" 409 309B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:07.899 serve: #162 127.0.0.1 "GET /v1/minsky/status" 200 549B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:07.899 serve: #163 127.0.0.1 "POST /v1/minsky/reset" 200 370B 0.2ms prompt=0 gen=0
+2026-12-14T10:51:07.902 serve: #164 127.0.0.1 "POST /v1/minsky/registers" 200 313B 0.4ms prompt=0 gen=0
+2026-12-14T10:51:07.902 serve: #165 127.0.0.1 "POST /v1/minsky/registers" 200 313B 0.3ms prompt=0 gen=0
+2026-12-14T10:51:07.902 serve: #166 127.0.0.1 "POST /v1/minsky/registers" 200 313B 0.2ms prompt=0 gen=0
+2026-12-14T10:51:07.902 serve: #167 127.0.0.1 "POST /v1/minsky/registers" 200 313B 0.4ms prompt=0 gen=0
+2026-12-14T10:51:07.902 serve: #168 127.0.0.1 "POST /v1/minsky/registers" 200 313B 0.2ms prompt=0 gen=0
+2026-12-14T10:51:07.903 serve: #169 127.0.0.1 "POST /v1/minsky/registers" 200 313B 0.1ms prompt=0 gen=0
+2026-12-14T10:51:07.903 serve: #170 127.0.0.1 "GET /v1/minsky/status" 200 549B 0.2ms prompt=0 gen=0
+2026-12-14T10:51:07.903 serve: shutdown: draining 0 in-flight (0 queued)
+2026-12-14T10:51:08.003 serve: shutdown complete: drained in 100.1 ms, engine[0] exit rc 0

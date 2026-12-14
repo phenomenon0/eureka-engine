@@ -1,0 +1,98 @@
+================================================================================
+MEDIUM-MODEL (QWEN3.5-9B) MINSKY STACK-FRAME SCALING & CROSS-SCALE RECEIPT LOG
+Generated UTC : 2026-12-14T16:57:53Z
+Hardware      : NVIDIA GeForce RTX 3090 (sm_86, 24,576 MiB VRAM, 24,121.19 MiB CUDA usable, co-resident desktop) + AMD Ryzen 7 7700X (32 GiB DDR5)
+================================================================================
+
+## 1. EXACT GROUND-TRUTH GGUF ARCHITECTURE AUDIT (CPU-ONLY, ZERO GUESSING)
+Model                      Disk(GiB) VRAM_W(GiB)  GDN/Attn KV_F16(KiB/t) FP32(MiB) FP16(MiB) Q8_0(MiB)  Q8_Save  L_x(F16)  L_x(Q8)
+------------------------------------------------------------------------------------------------------------------------------
+Qwen3.5-4B (Q4_K_M)           2.5527      2.5527      24/8        32.000   51.0000   25.5000   14.2500   72.06%     456.0    858.4
+Qwen3.5-9B (Q4_K_M)           5.4633      5.4633      24/8        32.000   51.0000   25.5000   14.2500   72.06%     456.0    858.4
+Qwen3.5-27B (Q4_K_M)         15.5911     15.5911     48/16        64.000  151.5000   75.7500   42.0000   72.28%     672.0   1264.9
+Qwen4-35B-A3B (UD-IQ4_XS)    29.8364     19.1073     30/10        26.250   64.2549   32.3799   18.3174   71.49%     714.5   1111.5
+Qwen4-35B-A3B (UD-IQ2_M)     24.7853     14.0562     30/10        26.250   64.2549   32.3799   18.3174   71.49%     714.5   1111.5
+
+## 2. MEASURED LIVE RTX 3090 SILICON PROBE: QWEN3.5-9B-Q4_K_M
+- CUDA Memcheck (`compute-sanitizer --tool memcheck --smoke`): 0 errors (pass=True)
+- GPU-vs-CPU Oracle Parity (`llb_minsky_reg.h` exact 24-layer Qwen3.5-9B shape + edge cases): f16_diff_bytes=0, q8_0_diff_bytes=0, q8_0_unpack_diff_elems=0, f16_snr=73.5 dB, q8_0_snr=39.2 dB, q8_0_cos=0.9999398418
+- Live Eureka `llb-engine` Qwen3.5-9B-Q4_K_M (LLB_SPEC=0 pure AR, KV=f16, Turbo CUDA Graphs):
+    Peak Total GPU VRAM Used : 7406 MiB (Free: 16716 MiB / 24,576 MiB; desktop baseline 1160 MiB)
+    pp256 : 2942.53 tok/s (batch 3023.81 tok/s) | tg64  : 124.26 tok/s (8.048 ms/tok)
+    pp512 : 3459.46 tok/s (batch 3517.24 tok/s) | tg128 : 124.27 tok/s (8.047 ms/tok, 727.6 GB/s = 77.7% of RTX 3090 peak BW)
+    tg512 : 123.79 tok/s (8.078 ms/tok)
+
+### 2.1 Real cuMemAlloc Zero-OOM Capacity on RTX 3090 (5.45 GiB Real Weights Loaded, >=256 MiB Reserve)
+  ctx=16384 active F16 KV: free_after_load = 16002.75 MiB | ctx=8192 active F16 KV: free_after_load = 16268.75 MiB
+Allocation Kind                     Unit(MiB)  ctx16K_Slot  ctx16K_Slab  ctx8K_Slot  ctx8K_Slab  VMM_Eff(MiB)
+----------------------------------------------------------------------------------------------------------
+flat_128k_kv_f16                      4096.00            3            —           3           —       4096.00
+flat_64k_kv_f16                       2048.00            7            —           7           —       2048.00
+flat_32k_kv_f16                       1024.00           15            —          15           —       1024.00
+flat_16k_kv_f16                        512.00           30            —          30           —        512.00
+flat_128k_kv_q8                       2176.00            7            —           7           —       2176.00
+flat_64k_kv_q8                        1088.00           14            —          14           —       1088.00
+flat_32k_kv_q8                         544.00           28            —          29           —        544.00
+flat_16k_kv_q8                         272.00           57            —          58           —        272.00
+vram_fp32                               51.00          299          305         304         310         51.97
+vram_fp16                               25.50          599          610         609         620         26.00
+vram_q8_0                               14.25          973         1093         989        1111         16.00
+dedicated_4k_kv_f16_plus_q8_0          142.25          108          109         109         111        144.00
+dedicated_4k_kv_q8_plus_q8_0            82.25          185          189         188         192         84.00
+
+### 2.2 Live RTX 3090 Interleaved 5-Round Median Switch Latency (Exact 24-Layer Qwen3.5-9B GDN+Conv)
+Config       Frame(MiB)   Push(ms)    Pop(ms)  Push+Pop(ms)   Switches/s  EffBW(GB/s)
+----------------------------------------------------------------------------------
+vram_fp32         51.00     0.2063     0.2060        0.4119      2428.03       519.38
+vram_fp16         25.50     0.1036     0.1036        0.2072      4826.71       774.36
+vram_q8_0         14.25     0.1257     0.0991        0.2249      4445.80       608.36
+host_fp32         51.00     2.1012     2.0765        4.1778       239.36        51.20
+host_q8_0         14.25     1.3094     1.3252        2.6377       379.13        51.88
+
+## 3. CROSS-SCALE CAPACITY MATRIX (MEASURED RTX 3090 vs ANALYTICAL 80GB H100 & 128GB UNIFIED)
+
+### Consumer 24 GiB RTX 3090 (co-resident desktop, >=256 MiB reserve) [MEASURED RTX 3090 SILICON (9B & 35B-A3B) + ANALYTICAL (4B & 27B)]
+Model                      Source      Free(GiB)  Flat128K  Flat64K  FP32_Slb  FP16_Slb  Q8_Slot  Q8_Slab  Ded4K+Q8
+----------------------------------------------------------------------------------------------------------------
+Qwen3.5-4B (Q4_K_M)        ANALYTICAL      18.71         4        9       370       741     1181     1326       132
+Qwen3.5-9B (Q4_K_M, 16K)   MEASURED        15.63         3        7       305       610      973     1093       109
+Qwen3.5-9B (Q4_K_M, 8K)    MEASURED        15.89         3        7       310       620      989     1111       111
+Qwen3.5-27B (Q4_K_M)       ANALYTICAL       5.57         0        1        35        71      129      129        18
+Qwen4-35B-A3B (IQ4_XS, 8K) MEASURED*        2.02         0        1        28        56       85       99        14
+Qwen4-35B-A3B (IQ2_M, 8K)  MEASURED*        7.10         2        4       109       216      345      382        56
+
+### Datacenter 80 GiB H100 SXM (dedicated headless, ctx=16K active KV, 1 GiB reserve) [ANALYTICAL EXTRAPOLATION FROM EXACT GGUF GEOMETRY]
+Model                      Source      Free(GiB)  Flat128K  Flat64K  FP32_Slb  FP16_Slb  Q8_Slot  Q8_Slab  Ded4K+Q8
+----------------------------------------------------------------------------------------------------------------
+Qwen3.5-4B (Q4_K_M)        ANALYTICAL      75.91        18       37      1504      3008     4794     5382       539
+Qwen3.5-9B (Q4_K_M)        ANALYTICAL      73.00        17       35      1445      2891     4607     5173       518
+Qwen3.5-27B (Q4_K_M)       ANALYTICAL      62.27         7       15       414       828     1493     1493       210
+Qwen4-35B-A3B (UD-IQ4_XS)  ANALYTICAL      59.43        17       35       931      1847     2991     3266       485
+Qwen4-35B-A3B (UD-IQ2_M)   ANALYTICAL      64.48        19       38      1011      2007     3250     3548       527
+
+### 128 GiB Unified Memory (M4 Max / DGX Spark GB10, 112 GiB allocatable, ctx=16K, 1 GiB reserve; Qwen4 PLE in RAM) [ANALYTICAL EXTRAPOLATION FROM EXACT GGUF GEOMETRY]
+Model                      Source      Free(GiB)  Flat128K  Flat64K  FP32_Slb  FP16_Slb  Q8_Slot  Q8_Slab  Ded4K+Q8
+----------------------------------------------------------------------------------------------------------------
+Qwen3.5-4B (Q4_K_M)        ANALYTICAL     107.91        26       53      2146      4293     6842     7682       769
+Qwen3.5-9B (Q4_K_M)        ANALYTICAL     105.00        25       51      2088      4176     6655     7473       748
+Qwen3.5-27B (Q4_K_M)       ANALYTICAL      94.27        11       23       630      1260     2274     2274       320
+Qwen4-35B-A3B (UD-IQ4_XS)  ANALYTICAL      80.70        24       48      1270      2520     4080     4455       661
+Qwen4-35B-A3B (UD-IQ2_M)   ANALYTICAL      85.75        25       51      1350      2680     4339     4737       703
+
+## 4. 3-TIER MEMORY HIERARCHY (VRAM -> HOST PINNED RAM -> NVME HIBERNATION)
+Model                       Q8(MiB)  RAM_Save  Host_24G(Q8/FP32)  Host_112G(Q8/FP32)   NVMe/1TiB  NVMe_ms(6-3GB/s)
+------------------------------------------------------------------------------------------------------------------
+Qwen3.5-4B (Q4_K_M)           14.25    72.06%           1724/481           8048/2248       73584      2.49-4.98 ms
+Qwen3.5-9B (Q4_K_M)           14.25    72.06%           1724/481           8048/2248       73584      2.49-4.98 ms
+Qwen3.5-27B (Q4_K_M)          42.00    72.28%            585/162            2730/757       24966     7.34-14.68 ms
+Qwen4-35B-A3B (UD-IQ4_XS)     18.32    71.49%           1341/382           6261/1784       57244        3.2-6.4 ms
+
+## SUMMARY
+- qwen35_9b_exact_frame_sizes: FP32=51.00 MiB (53,477,376 B) -> FP16=25.50 MiB (2.00x) -> Q8_0=14.25 MiB (14,942,208 B, 3.58x smaller, 72.06% saved); Q4 theoretical floor=8.25 MiB (unvalidated)
+- qwen35_9b_crossover_tokens: 456 tokens (F16 KV @ 32.0 KiB/tok) | 859 tokens (Q8_0 KV @ 17.0 KiB/tok) — beats Flat KV after <0.5 page of text
+- qwen35_9b_rtx3090_real_cuMemAlloc_ctx16384: Flat-128K F16=3, Flat-64K F16=7, Flat-32K F16=15, Flat-16K F16=30 | VRAM-FP32=299(slot)/305(slab), VRAM-FP16=599/610, VRAM-Q8_0=973(slot)/1093(slab) [324x-364x vs Flat-128K!], Dedicated-4K-F16+Q8_0=108(slot)/109(slab) [36x vs Flat-128K!], Dedicated-4K-Q8+Q8_0=185(slot)/189(slab)
+- qwen35_9b_rtx3090_real_cuMemAlloc_ctx8192: VRAM-Q8_0=989(slot)/1,111(slab), Dedicated-4K-F16+Q8_0=109(slot)/111(slab), Dedicated-4K-Q8+Q8_0=188(slot)/192(slab)
+- qwen35_9b_rtx3090_live_switch_latency: VRAM-Q8_0=0.2249 ms push+pop (4445.8 switches/s, 1.83x faster than FP32 0.4119 ms) | VRAM-FP16=0.2072 ms (4,827 switches/s) | HOST-Q8_0=2.6377 ms (379 switches/s, 1.58x faster than HOST-FP32 4.1778 ms + 72.06% Host RAM saved)
+- qwen35_9b_live_llb_engine_speed: pp512=3459.46 tok/s, tg128=124.27 tok/s pure AR (LLB_SPEC=0, 727 GB/s = 77.7% RTX 3090 peak BW), peak total VRAM=7406 MiB (16.32 GiB free)
+- three_tier_hierarchy_9b: Tier-0 VRAM Q8_0: 973-1,093 branches @ 0.225 ms | Tier-1 Host RAM Q8_0: 0 MiB VRAM/slot, 72.06% RAM saved, 1,724 branches on 32 GiB host (24 GiB usable) / 8,048 on 128 GiB host @ 2.64 ms | Tier-2 NVMe Q8_0 (analytical): 0 MiB VRAM & 0 MiB Host RAM, 73,584 hibernated states/TiB @ ~2.5-5.0 ms
+- verification_gates: Clang ASan+UBSan PASS (0 warnings/leaks/UB) | GPU-vs-CPU bit-exact oracle 0 diff bytes/floats | compute-sanitizer memcheck 0 errors | Leg-1 Qwen4 byte-parity assertions PASS

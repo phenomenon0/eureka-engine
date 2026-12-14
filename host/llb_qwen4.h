@@ -212,6 +212,11 @@ typedef struct {
   CUfunction fn_moe_dn_reduce_slots_shexp;
   CUfunction fn_moe_build_tiles64;
   CUfunction fn_gemm_q8_split_imma_32x32;
+  // Minsky Stack-Frame Compressed GDN Snapshot Kernels (Leg 1: #143..#146)
+  CUfunction fn_gdn_snap_pack_f16;
+  CUfunction fn_gdn_snap_unpack_f16;
+  CUfunction fn_gdn_snap_pack_q8_0;
+  CUfunction fn_gdn_snap_unpack_q8_0;
   int        coop_hc_ok;
   int        prefer_hc_m1;
 } Q4Cuda;
@@ -547,6 +552,10 @@ load_fns:
       { &qc->fn_moe_dn_reduce_slots_shexp, "q4_moe_dn_reduce_slots_shexp" },
       { &qc->fn_moe_build_tiles64,         "q4_moe_build_tiles64" },
       { &qc->fn_gemm_q8_split_imma_32x32,  "q4_gemm_q8_split_imma_32x32" },
+      { &qc->fn_gdn_snap_pack_f16,         "q4_gdn_snap_pack_f16" },
+      { &qc->fn_gdn_snap_unpack_f16,       "q4_gdn_snap_unpack_f16" },
+      { &qc->fn_gdn_snap_pack_q8_0,        "q4_gdn_snap_pack_q8_0" },
+      { &qc->fn_gdn_snap_unpack_q8_0,      "q4_gdn_snap_unpack_q8_0" },
     };
     for (size_t i = 0; i < sizeof(w2) / sizeof(w2[0]); i++) {
       *w2[i].fn = NULL;
@@ -4688,6 +4697,7 @@ static inline int q4_load_ids_json(const char* path, int32_t** out_ids) {
 
 #include "llb_minsky_reg.h"
 #include "llb_minsky_jump.h"
+#include "llb_minsky_sys1.h"
 
 // ---- Unified Entry Point (`engine_gpu --qwen4` / auto-detected `qwen4exp` / `qwen4_dev`) ----
 static int llb_qwen4_main(int argc, char** argv) {
@@ -4707,9 +4717,11 @@ static int llb_qwen4_main(int argc, char** argv) {
   int do_minsky_test_d1 = 0, do_minsky_smoke_d1 = 0, do_minsky_bench_d1 = 0;
   int do_minsky_test_d2 = 0, do_minsky_smoke_d2 = 0, do_minsky_bench_d2 = 0;
   int do_minsky_bench_combined = 0, do_minsky_real_tasks = 0, do_minsky_kv_sweep = 0;
+  int do_minsky_test_compress = 0, do_minsky_smoke_compress = 0, do_minsky_bench_concurrency = 0;
   int minsky_rounds = 5, minsky_kv_target = 16384;
   const char* minsky_repo_root = "/home/omen/worktrees/eureka-minsky-register";
   Q4MinskyTier minsky_tier = Q4_MINSKY_TIER_VRAM;
+  Q4MinskySnapFmt minsky_snap_fmt = Q4_MINSKY_SNAP_FP32;
   int max_gen = 64, bench_pp = 128, bench_tg = 64, bench_reps = 1;
 
   Q4RunOpts opts;
@@ -4749,6 +4761,20 @@ static int llb_qwen4_main(int argc, char** argv) {
     else if (!strcmp(a, "--minsky-bench-combined")) do_minsky_bench_combined = 1;
     else if (!strcmp(a, "--minsky-real-tasks")) do_minsky_real_tasks = 1;
     else if (!strcmp(a, "--minsky-kv-sweep")) do_minsky_kv_sweep = 1;
+    else if (!strcmp(a, "--minsky-test-compress")) do_minsky_test_compress = 1;
+    else if (!strcmp(a, "--minsky-smoke-compress")) do_minsky_smoke_compress = 1;
+    else if (!strcmp(a, "--minsky-bench-concurrency")) do_minsky_bench_concurrency = 1;
+    else if (!strcmp(a, "--minsky-snap-fmt")) {
+      if (i + 1 >= argc) {
+        fprintf(stderr, "qwen4: ERROR --minsky-snap-fmt requires an argument ('fp32', 'fp16', or 'q8_0')\n");
+        return 2;
+      }
+      const char* fv = argv[++i];
+      if (q4_minsky_snap_fmt_parse(fv, &minsky_snap_fmt) != LLB_MR_OK) {
+        fprintf(stderr, "qwen4: ERROR invalid --minsky-snap-fmt '%s' (expected 'fp32', 'fp16', or 'q8_0')\n", fv);
+        return 2;
+      }
+    }
     else if (!strcmp(a, "--minsky-kv-target") && i + 1 < argc) {
       minsky_kv_target = atoi(argv[++i]);
       if (minsky_kv_target < 1024) minsky_kv_target = 1024;
@@ -4844,7 +4870,17 @@ static int llb_qwen4_main(int argc, char** argv) {
     return rc;
   }
   if (do_minsky_bench_d1) {
-    int rc = q4_minsky_run_bench_d1(rt, minsky_tier, minsky_rounds);
+    int rc = q4_minsky_run_bench_d1_ex(rt, minsky_tier, minsky_snap_fmt, minsky_rounds);
+    free(rt);
+    return rc;
+  }
+  if (do_minsky_test_compress || do_minsky_smoke_compress) {
+    int rc = q4_minsky_run_test_compress(rt, do_minsky_smoke_compress && !do_minsky_test_compress);
+    free(rt);
+    return rc;
+  }
+  if (do_minsky_bench_concurrency) {
+    int rc = q4_minsky_run_bench_concurrency(rt, minsky_rounds);
     free(rt);
     return rc;
   }
@@ -5075,11 +5111,18 @@ static int llb_qwen4_main(int argc, char** argv) {
   char* line = NULL; size_t cap = 0;
   int32_t* pids = (int32_t*)malloc(131072 * sizeof(int32_t));
   int32_t* gids = (int32_t*)malloc(65536 * sizeof(int32_t));
+  Q4MinskySession minsky_sess;
+  q4_minsky_session_init(&minsky_sess);
   while (getline(&line, &cap, stdin) > 0) {
     q4_gpu_cancelled = 0;
     const char* jerr = NULL;
     jv* req = json_parse(line, &jerr);
     if (!req || req->type != J_OBJ) { json_free(req); continue; }
+    if (json_get(req, "minsky_op")) {
+      q4_minsky_sys1_handle(rt, &minsky_sess, req, stdout);
+      json_free(req);
+      continue;
+    }
     const jv* pr = json_get(req, "prompt");
     const jv* nv = json_get(req, "n");
     int max_n = (nv && nv->type == J_NUM && nv->num > 0) ? (int)nv->num : 256;
@@ -5089,6 +5132,7 @@ static int llb_qwen4_main(int argc, char** argv) {
       fputs("{\"error\":\"empty prompt\"}\n", stdout); fflush(stdout);
       json_free(req); continue;
     }
+    q4_minsky_session_on_external_reset(&minsky_sess);
     q4_rt_reset(rt);
     int32_t next_tok = 0;
     if (q4_prefill_ids(rt, pids, pn, &next_tok, NULL) != 0) {
@@ -5163,6 +5207,7 @@ static int llb_qwen4_main(int argc, char** argv) {
     free(full);
     json_free(req);
   }
+  q4_minsky_session_free(&minsky_sess);
   free(pids); free(gids); free(line); free(rt);
   return 0;
 }

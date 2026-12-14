@@ -1,0 +1,168 @@
+{
+  "mode": "live",
+  "base_url": "http://127.0.0.1:18941",
+  "health": {
+    "status": "ok",
+    "backend": "cuda",
+    "architecture": "qwen4",
+    "model": "qwen4-minsky",
+    "mode": "fast",
+    "tok_per_sec": 0.0,
+    "ttft_ms": 0.0,
+    "prompt_tok_per_sec": 0.0,
+    "kv_used": 0,
+    "kv_cap": 16384,
+    "kv_dtype": "f16",
+    "prefix_cache_hits": 0,
+    "prefix_cache_misses": 0,
+    "spec_accept_rate": 0.0,
+    "dspark_enabled": false,
+    "dspark_tree": false,
+    "dspark_alpha": 0.0,
+    "dspark_accepted": 0,
+    "dspark_drafted": 0,
+    "mtp_enabled": false,
+    "mtp_k": 0,
+    "decide": true,
+    "vision_resident": false,
+    "vision_last_ms": 0.0,
+    "vram_used_mb": 22363.6,
+    "cowrie_enabled": false,
+    "cowrie_shani": false,
+    "cowrie_state_dir": "",
+    "cowrie_sp_hits": 0,
+    "cowrie_sp_saves": 0
+  },
+  "all_pass": true,
+  "total_ms": 6487.61,
+  "tests": {
+    "T1_validation_and_security": {
+      "pass": true,
+      "fp32_bytes_per_frame": 67376128,
+      "negative_checks_passed": 13,
+      "json_line_injection_blocked": true,
+      "ms": 37.0
+    },
+    "T2_bit_exact_rollback_fp32": {
+      "pass": true,
+      "parent_pos": 57,
+      "scratch_peak_pos": 1468,
+      "matched_tokens": 32,
+      "total_tokens": 32,
+      "exact_text_match": true,
+      "push_ms": 0.2933,
+      "pop_ms": 0.2824,
+      "ms": 811.7
+    },
+    "T3_spill_on_pop_recovery": {
+      "pass": true,
+      "canary": "CANARY-HTTP-9F3C-4821",
+      "spill_handle": 1,
+      "spill_tokens": 144,
+      "pre_load_text": "UNKNOWN",
+      "post_load_text": "CANARY-HTTP-9F3C-4821",
+      "push_frame_mode_verified": true,
+      "ms": 425.3
+    },
+    "T4_register_ops_and_callee_save": {
+      "pass": true,
+      "decjz_zero_branch": true,
+      "int64_overflow_rejected": true,
+      "callee_save_mask_verified": true,
+      "ms": 6.05
+    },
+    "T5_decjz_hard_budget_wrapup": {
+      "pass": true,
+      "wrapup_finish_reason": "budget_wrapup",
+      "wrapup_free_tokens": 24,
+      "wrapup_forced_tokens": 9,
+      "wrapup_gpu_calls": 24,
+      "wrapup_text_tail": "17 * 23 = 391\n19 * 11 = \n</think>\nFinal Answer: \\boxed{302}",
+      "natural_stop_non_trigger_reg0": 63,
+      "ms": 215.53
+    },
+    "T6_structured_d2_jump_forward": {
+      "pass": true,
+      "n_items_serial_calls": 152,
+      "n_items_batched_calls": 80,
+      "gpu_call_reduction_pct": 47.37,
+      "n_items_tokens": 152,
+      "n_items_forced_tokens": 72,
+      "n_items_eff_tps": 311.59,
+      "n_items_valid_json": true,
+      "json_kv_output": "{\"answer\":\"The Church\u2013Turing thesis (specifically, the observation that any computation can be simulated by a Turing machine with a\"}",
+      "json_kv_valid": true,
+      "ms": 1417.96
+    },
+    "T7_compressed_snapshots_http": {
+      "pass": true,
+      "prose_oracle_text": "In a LIFO call stack, each token's KV cache entry is written at a fixed, monotonically increasing position index that never shifts, because no subsequent",
+      "factual_oracle_text": "2, 3, 5, 7, 11, 13, 17, 19, 23, 29",
+      "formats": {
+        "q8_0_vram": {
+          "bytes_per_frame": 19207168,
+          "compression_vs_fp32": 3.51,
+          "factual_matched_tokens": 34,
+          "factual_total_tokens": 34,
+          "factual_exact_match": true,
+          "prose_prefix_match": 17,
+          "prose_positional_match": 17,
+          "prose_total_tokens": 32,
+          "prose_text": "In a LIFO call stack, each token's KV cache entry is written at a monotonically increasing position index and never revisited or overwritten, so the",
+          "push_ms": 0.1639,
+          "pop_ms": 0.1664,
+          "push_pop_ms": 0.3303
+        },
+        "fp16_vram": {
+          "bytes_per_frame": 33952768,
+          "compression_vs_fp32": 1.98,
+          "factual_matched_tokens": 34,
+          "factual_total_tokens": 34,
+          "factual_exact_match": true,
+          "prose_prefix_match": 8,
+          "prose_positional_match": 8,
+          "prose_total_tokens": 32,
+          "prose_text": "In a LIFO call stack, each new token's RoPE position is computed from the current sequence length and pushed onto the stack, while earlier tokens' KV",
+          "push_ms": 0.1574,
+          "pop_ms": 0.166,
+          "push_pop_ms": 0.3234
+        },
+        "q8_0_host": {
+          "bytes_per_frame": 19207168,
+          "compression_vs_fp32": 3.51,
+          "factual_matched_tokens": 34,
+          "factual_total_tokens": 34,
+          "factual_exact_match": true,
+          "prose_prefix_match": 17,
+          "prose_positional_match": 17,
+          "prose_total_tokens": 32,
+          "prose_text": "In a LIFO call stack, each token's KV cache entry is written at a monotonically increasing position index and never revisited or overwritten, so the",
+          "push_ms": 1.6502,
+          "pop_ms": 1.603,
+          "push_pop_ms": 3.2532
+        }
+      },
+      "ms": 3415.84
+    },
+    "T8_cross_route_and_concurrency": {
+      "pass": true,
+      "chat_completions_reply": "4",
+      "completions_reply": "Paris. The capital of France is not",
+      "cross_route_pop_status": 409,
+      "concurrent_inc_6_final": 6,
+      "ms": 158.2
+    }
+  },
+  "T9_clean_shutdown": {
+    "exit_code": 0,
+    "shutdown_ms": 113.46,
+    "tracked_children": [
+      2605091
+    ],
+    "orphan_pids": [],
+    "clean": true
+  },
+  "model": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+  "ctx_cap": 16384,
+  "engine_mode": "fast"
+}

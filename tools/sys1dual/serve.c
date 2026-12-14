@@ -1053,6 +1053,61 @@ static Slot *slot_acquire(const char *prompt, unsigned long *ticket, int *bank, 
     return s;
 }
 
+// Acquire a specific engine slot index in FIFO order (used by stateful /v1/minsky/* sessions
+// so push/pop/generate never split across multiple engine processes when --parallel > 1).
+static Slot *slot_acquire_index(int target_idx, unsigned long *ticket, int fd) {
+    if (target_idx < 0 || target_idx >= n_slots) return NULL;
+    int wfd = -1, wpipe[2] = {-1, -1};
+#if defined(__linux__)
+    wfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+#endif
+    if (wfd < 0 && !pipe_cloexec(wpipe)) {
+        fcntl(wpipe[0], F_SETFL, O_NONBLOCK);
+        fcntl(wpipe[1], F_SETFL, O_NONBLOCK);
+        wfd = wpipe[1];
+    }
+    int rfd = wpipe[0] >= 0 ? wpipe[0] : wfd;
+
+    pthread_mutex_lock(&q_lock);
+    *ticket = q_tail++;
+    Waiter me = {.next = NULL, .wfd = wfd};
+    if (wait_last) wait_last->next = &me; else wait_first = &me;
+    wait_last = &me;
+    Slot *s = NULL;
+    for (;;) {
+        if (slots[target_idx].dead || all_dead() || closing || client_gone(fd)) break;
+        if (wait_first == &me) {
+            Slot *x = &slots[target_idx];
+            if (!x->busy && !x->dead && x->ready) { s = x; break; }
+        }
+        if (rfd >= 0 && fd >= 0) {
+            pthread_mutex_unlock(&q_lock);
+            struct pollfd pf[2] = {{.fd = fd, .events = POLLIN}, {.fd = rfd, .events = POLLIN}};
+            poll(pf, 2, 50);
+            uint64_t drain[4];
+            while (read(rfd, drain, sizeof drain) > 0) {}
+            pthread_mutex_lock(&q_lock);
+        } else {
+            struct timespec until;
+            clock_gettime(CLOCK_REALTIME, &until);
+            until.tv_nsec += 50000000;
+            if (until.tv_nsec >= 1000000000) until.tv_sec++, until.tv_nsec -= 1000000000;
+            pthread_cond_timedwait(&q_cond, &q_lock, &until);
+        }
+    }
+    Waiter **p = &wait_first;
+    while (*p && *p != &me) p = &(*p)->next;
+    if (*p) *p = me.next;
+    if (wait_last == &me) { wait_last = wait_first; while (wait_last && wait_last->next) wait_last = wait_last->next; }
+    if (s) s->busy = 1, s->t_last = now();
+    notify_waiters_locked();
+    pthread_mutex_unlock(&q_lock);
+
+    if (wpipe[0] >= 0) close(wpipe[0]), close(wpipe[1]);
+    else if (wfd >= 0) close(wfd);
+    return s;
+}
+
 static void slot_restart(Slot *s) {
     pthread_mutex_lock(&q_lock);
     pid_t pid = s->pid;
@@ -1166,10 +1221,12 @@ static const char *reason(int s) {
     case 404: return "Not Found";
     case 405: return "Method Not Allowed";
     case 408: return "Request Timeout";
+    case 409: return "Conflict";
     case 411: return "Length Required";
     case 413: return "Payload Too Large";
     case 415: return "Unsupported Media Type";
     case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
     case 502: return "Bad Gateway";
     case 503: return "Service Unavailable";
     default: return "Error";
@@ -2745,6 +2802,163 @@ static void handle_decide(Conn *c, const char *body_s) {
     free(line), json_free(body);
 }
 
+// ---- Minsky Register Runtime Stateful HTTP Routes (/v1/minsky/*) ------------
+// Parses client JSON strictly and re-serializes a single-line JSON command with route-enforced
+// "minsky_op" so untrusted request bodies can NEVER inject raw newlines or spoof opcodes.
+static char *minsky_build_cmd(const char *op, const char *body_s, int allow_empty, int add_hb,
+                              int *out_slot, const char **err) {
+    *out_slot = 0;
+    const char *p = body_s ? body_s : "";
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+
+    jv *b = NULL;
+    if (!*p) {
+        if (!allow_empty) { *err = "request body must be a JSON object"; return NULL; }
+    } else {
+        b = json_parse(p, err);
+        if (!b || b->type != J_OBJ) {
+            if (b) json_free(b);
+            if (!*err) *err = "request body must be a JSON object";
+            return NULL;
+        }
+        const jv *jsl = json_get(b, "slot");
+        if (jsl && jsl->type != J_NULL) {
+            if (jsl->type != J_NUM || !isfinite(jsl->num) || jsl->num < 0 || jsl->num >= n_slots ||
+                jsl->num != (double)(long)jsl->num) {
+                json_free(b);
+                *err = "slot must be an integer in [0, slots-1]";
+                return NULL;
+            }
+            *out_slot = (int)jsl->num;
+        }
+    }
+
+    sb o = {0};
+    sb_add(&o, "{\"minsky_op\":");
+    json_quote(&o, op);
+    if (add_hb) sb_add(&o, ",\"_hb\":true");
+    if (b) {
+        for (size_t i = 0; i < b->n; i++) {
+            const char *k = b->keys[i];
+            if (!strcmp(k, "minsky_op") || !strcmp(k, "_hb") || !strcmp(k, "slot")) continue;
+            sb_addc(&o, ',');
+            json_quote(&o, k);
+            sb_addc(&o, ':');
+            json_dump(&o, b->items[i]);
+        }
+        json_free(b);
+    }
+    sb_addc(&o, '}');
+    if (!o.p || memchr(o.p, '\n', o.n) || memchr(o.p, '\r', o.n)) {
+        free(o.p);
+        *err = "failed serializing single-line Minsky command";
+        return NULL;
+    }
+    return o.p;
+}
+
+static void run_minsky(Slot *s, Conn *c, const char *line) {
+    if (fputs(line, s->in) < 0 || fputc('\n', s->in) < 0 || fflush(s->in)) {
+        s->dead = 1;
+        err_reply(c, 503, "unavailable_error", "engine is not running");
+        return;
+    }
+    char *l = NULL;
+    size_t cap = 0;
+    for (;;) {
+        if (c->broken || !wait_engine_line(s, c->fd)) {
+            c->cancelled = 1, c->broken = 1;
+            free(l);
+            slot_cancel(s);
+            return;
+        }
+        ssize_t k = getline(&l, &cap, s->out);
+        if (k <= 0) {
+            s->dead = 1;
+            err_reply(c, 503, "unavailable_error", "engine exited");
+            free(l);
+            return;
+        }
+        s->t_last = now();
+        const char *perr = NULL;
+        jv *v = json_parse(l, &perr);
+        if (!v || v->type != J_OBJ) {
+            logf_("minsky: unparsable engine line; restarting slot %d", s->idx);
+            json_free(v), free(l);
+            slot_restart(s);
+            err_reply(c, 502, "server_error", "engine returned invalid JSON");
+            return;
+        }
+        // Skip engine heartbeat / token lines while refreshing watchdog s->t_last
+        if (json_get(v, "token")) {
+            json_free(v);
+            continue;
+        }
+        while (k > 0 && (l[k - 1] == '\n' || l[k - 1] == '\r')) l[--k] = 0;
+
+        const jv *ok = json_get(v, "ok");
+        const jv *st = json_get(v, "status");
+        const jv *er = json_get(v, "error");
+        if (!ok) {
+            const char *m = (er && er->type == J_STR) ? er->str : "engine does not support /v1/minsky/*";
+            err_reply(c, 501, "not_implemented_error", m);
+            json_free(v), free(l);
+            return;
+        }
+        int http_status = 200;
+        if (ok->type != J_BOOL || !ok->b) {
+            http_status = 400;
+            if (st && st->type == J_NUM && isfinite(st->num)) {
+                int sv = (int)st->num;
+                if (sv >= 400 && sv <= 599) http_status = sv;
+            }
+        } else {
+            const jv *jpos = json_get(v, "pos");
+            const jv *jadd = json_get(v, "added_tokens");
+            const jv *jtok = json_get(v, "tokens");
+            if (jadd && jadd->type == J_NUM && isfinite(jadd->num)) c->prompt_n = (int)jadd->num;
+            if (jtok && jtok->type == J_NUM && isfinite(jtok->num)) c->gen_n = (int)jtok->num;
+            if (jpos && jpos->type == J_NUM && isfinite(jpos->num)) {
+                pthread_mutex_lock(&tel_lock);
+                tel.kv_used = (int)jpos->num;
+                pthread_mutex_unlock(&tel_lock);
+            }
+        }
+        respond(c, http_status, "application/json; charset=utf-8", l, "X-LLB-Minsky: 1\r\n");
+        json_free(v);
+        free(l);
+        return;
+    }
+}
+
+static void handle_minsky(Conn *c, const char *op, const char *body_s, int allow_empty, int add_hb) {
+    const char *err = NULL;
+    int target_slot = 0;
+    char *line = minsky_build_cmd(op, body_s, allow_empty, add_hb, &target_slot, &err);
+    if (!line) {
+        err_reply(c, 400, "invalid_request_error", err ? err : "invalid JSON");
+        return;
+    }
+    if (!serve_gate(c)) {
+        queued++;
+        unsigned long ticket = 0;
+        double tq = now();
+        Slot *s = slot_acquire_index(target_slot, &ticket, c->fd);
+        queued--;
+        if (!s) {
+            err_reply(c, 503, "unavailable_error", closing ? "server is shutting down" : "engine is not running");
+        } else {
+            c->slot = s->idx * n_banks;
+            if (n_slots * n_banks > 1)
+                snprintf(c->xh, sizeof c->xh, "X-LLB-Slot: %d\r\nX-LLB-Ticket: %lu\r\nX-LLB-Queue-Ms: %.3f\r\nX-LLB-Run-Start: %.6f\r\n",
+                         c->slot, ticket, (now() - tq) * 1000, now());
+            run_minsky(s, c, line);
+            slot_release(s, 0, "");
+        }
+    }
+    free(line);
+}
+
 static void handle_generate(Conn *c, const char *body_s, int chat) {
     const char *err = NULL;
     jv *body = json_parse(body_s, &err);
@@ -3140,6 +3354,38 @@ static void route(Conn *c, const char *body) {
     if (!strcmp(p, "/v1/decide") || !strcmp(p, "/decide")) {
         if (!post) return err_reply(c, 405, "invalid_request_error", "use POST");
         return handle_decide(c, body);
+    }
+    if (!strcmp(p, "/v1/minsky/status") || !strcmp(p, "/v1/minsky/session/status")) {
+        if (!get) return err_reply(c, 405, "invalid_request_error", "use GET");
+        return handle_minsky(c, "status", "{}", 1, 0);
+    }
+    if (!strcmp(p, "/v1/minsky/reset") || !strcmp(p, "/v1/minsky/session/reset")) {
+        if (!post) return err_reply(c, 405, "invalid_request_error", "use POST");
+        return handle_minsky(c, "reset", body, 1, 0);
+    }
+    if (!strcmp(p, "/v1/minsky/prefill")) {
+        if (!post) return err_reply(c, 405, "invalid_request_error", "use POST");
+        return handle_minsky(c, "prefill", body, 0, 1);
+    }
+    if (!strcmp(p, "/v1/minsky/frames/push") || !strcmp(p, "/v1/minsky/push")) {
+        if (!post) return err_reply(c, 405, "invalid_request_error", "use POST");
+        return handle_minsky(c, "push", body, 1, 0);
+    }
+    if (!strcmp(p, "/v1/minsky/frames/pop") || !strcmp(p, "/v1/minsky/pop")) {
+        if (!post) return err_reply(c, 405, "invalid_request_error", "use POST");
+        return handle_minsky(c, "pop", body, 1, 0);
+    }
+    if (!strcmp(p, "/v1/minsky/spill/load")) {
+        if (!post) return err_reply(c, 405, "invalid_request_error", "use POST");
+        return handle_minsky(c, "spill_load", body, 0, 0);
+    }
+    if (!strcmp(p, "/v1/minsky/registers") || !strcmp(p, "/v1/minsky/reg")) {
+        if (!post) return err_reply(c, 405, "invalid_request_error", "use POST");
+        return handle_minsky(c, "reg", body, 0, 0);
+    }
+    if (!strcmp(p, "/v1/minsky/generate")) {
+        if (!post) return err_reply(c, 405, "invalid_request_error", "use POST");
+        return handle_minsky(c, "generate", body, 1, 1);
     }
     err_reply(c, 404, "not_found_error", "File Not Found");
 }
@@ -3585,7 +3831,7 @@ int main(int argc, char **argv) {
     ebase = ebase ? ebase + 1 : engine;
     if (strstr(ebase, "vulkan")) backend_kind = "vulkan";
     else if (strstr(ebase, "metal") || strstr(ebase, "sys1mac")) backend_kind = "metal";
-    else if (strstr(ebase, "gpu") || strstr(ebase, "cuda") || strstr(ebase, "llb-engine")) backend_kind = "cuda";
+    else if (strstr(ebase, "gpu") || strstr(ebase, "cuda") || strstr(ebase, "llb-engine") || strstr(ebase, "qwen4")) backend_kind = "cuda";
     else backend_kind = "cpu";
 
     int is_vk_or_cpu = (!strcmp(backend_kind, "vulkan") || !strcmp(backend_kind, "cpu"));

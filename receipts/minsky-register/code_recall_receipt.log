@@ -1,0 +1,23 @@
+=== 12-Problem Multi-File Codebase Debugging & Spill-Recall Eval (code-recall-minsky-eval.v1) ===
+url=http://127.0.0.1:18945 model=Qwen4-35B-A3B-UD-IQ4_XS (40/40 VRAM, ctx=24576, --fast) residency=40/40 layers VRAM, 0 overflow, PLE NVMe+LRU 0 VRAM, f16 KV (ctx=24576), Q8_0 GDN stack frames (18.32 MiB/frame)
+files=8 (41610 chars) snap_fmt=q8_0 tier=vram d2=True
+protocol_sha256=f727689210133a24a9228e45e8c1fea79fa099bf9b5d5974c4aa2dfd43eae90f
+  Q01 [live_scan       ] gold=248046                              | ArmA=248046                             (OK) | ArmB=248046                             (OK, spills=0)
+  Q02 [live_scan       ] gold=262144                              | ArmA=262144                             (OK) | ArmB=262144                             (OK, spills=0)
+  Q03 [live_scan       ] gold=int64_t                             | ArmA=int64_t                            (OK) | ArmB=int64_t                            (OK, spills=0)
+  Q04 [live_scan       ] gold=111                                 | ArmA=111                                (OK) | ArmB=111                                (OK, spills=0)
+  Q05 [spill_single    ] gold=llb_gm_allows                       | ArmA=llb_gm_allows                      (OK) | ArmB=llb_gm_allows                      (OK, spills=1)
+  Q06 [spill_single    ] gold=128                                 | ArmA=128                                (OK) | ArmB=128                                (OK, spills=1)
+  Q07 [spill_single    ] gold=-4                                  | ArmA=-4                                 (OK) | ArmB=-4                                 (OK, spills=1)
+  Q08 [spill_single    ] gold=LLB_Q4_CUH_PATH                     | ArmA=LLB_Q4_CUH_PATH                    (OK) | ArmB=LLB_Q4_CUH_PATH                    (OK, spills=1)
+  Q09 [spill_cross_file] gold=llb_gv_set_eog                      | ArmA=llb_gv_set_eog                     (OK) | ArmB=llb_gv_set_eog                     (OK, spills=2)
+  Q10 [spill_cross_file] gold=272                                 | ArmA=272                                (OK) | ArmB=272                                (OK, spills=2)
+  Q11 [spill_cross_file] gold=LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG | ArmA=LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG(OK) | ArmB=LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG(OK, spills=2)
+  Q12 [spill_cross_file] gold=640                                 | ArmA=640                                (OK) | ArmB=640                                (OK, spills=2)
+
+=== SUMMARY ===
+Accuracy: Arm A (Flat)=12/12 (12/12 JSON) | Arm B (Minsky Folded+Spill+D2)=12/12 (12/12 JSON) | McNemar p=1 (+0/-0)
+Peak KV tokens: Arm A=17364 vs Arm B=7336 (2.37x reduction; post-fold active KV=369, 47.06x vs flat)
+Wall time: Arm A=6965.9 ms vs Arm B=10821.7 ms (-35.6%; push=3.2ms, pop=3.0ms)
+GPU decode calls: Arm A=111 vs Arm B=75 (+32.4%, forced=48, spill_loads=12)
+Spill causality proof (Q05): pre-load='llb_grammar_token_allowed' (correct=False) -> post-load='llb_gm_allows' (correct=True)

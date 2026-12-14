@@ -12544,3 +12544,127 @@ extern "C" __global__ void __launch_bounds__(512, 2) q4_moe_dn_reduce_slots_shex
     mo4[i] = s;
   }
 }
+
+// ============================================================================
+// Minsky Stack-Frame Compressed GDN Snapshot Kernels (Leg 1: FP16 & Q8_0)
+// ============================================================================
+static __device__ __forceinline__ float q4_snap_clamp_f16(float x) {
+  u32 bits = __float_as_uint(x);
+  if ((bits & 0x7f800000u) == 0x7f800000u) {
+    if ((bits & 0x007fffffu) != 0u) return 0.0f;
+    return (bits & 0x80000000u) ? -65504.0f : 65504.0f;
+  }
+  return fminf(65504.0f, fmaxf(-65504.0f, x));
+}
+
+// 143. q4_gdn_snap_pack_f16 — Batched FP32 -> FP16 GDN State Pack (2.0x smaller)
+//      Grid: ((n_elems + 1023) / 1024, n_layers, 1), Block: (256, 1, 1)
+extern "C" __global__ void __launch_bounds__(256) q4_gdn_snap_pack_f16(
+    const u64* __restrict__ src_ptrs, u16* __restrict__ dst_base,
+    u32 n_elems, u32 dst_stride_elems, u32 n_layers) {
+  u32 ly = blockIdx.y;
+  if (ly >= n_layers) return;
+  u64 idx4 = (u64)blockIdx.x * 256ull + (u64)threadIdx.x;
+  u64 base = idx4 << 2;
+  if (base >= (u64)n_elems) return;
+  const float* src = (const float*)src_ptrs[ly];
+  u16* dst = dst_base + (u64)ly * (u64)dst_stride_elems;
+  if (base + 4ull <= (u64)n_elems && (((u64)src & 15ull) == 0ull) && (((u64)dst & 7ull) == 0ull)) {
+    float4 v = ((const float4*)src)[idx4];
+    u32 h0 = q4_f2h2(q4_snap_clamp_f16(v.x), q4_snap_clamp_f16(v.y));
+    u32 h1 = q4_f2h2(q4_snap_clamp_f16(v.z), q4_snap_clamp_f16(v.w));
+    ((uint2*)dst)[idx4] = make_uint2(h0, h1);
+  } else {
+    for (u64 k = 0ull; k < 4ull && base + k < (u64)n_elems; k++) {
+      dst[base + k] = q4_f2h(q4_snap_clamp_f16(src[base + k]));
+    }
+  }
+}
+
+// 144. q4_gdn_snap_unpack_f16 — Batched FP16 -> FP32 GDN State Unpack
+//      Grid: ((n_elems + 1023) / 1024, n_layers, 1), Block: (256, 1, 1)
+extern "C" __global__ void __launch_bounds__(256) q4_gdn_snap_unpack_f16(
+    const u16* __restrict__ src_base, const u64* __restrict__ dst_ptrs,
+    u32 n_elems, u32 src_stride_elems, u32 n_layers) {
+  u32 ly = blockIdx.y;
+  if (ly >= n_layers) return;
+  u64 idx4 = (u64)blockIdx.x * 256ull + (u64)threadIdx.x;
+  u64 base = idx4 << 2;
+  if (base >= (u64)n_elems) return;
+  const u16* src = src_base + (u64)ly * (u64)src_stride_elems;
+  float* dst = (float*)dst_ptrs[ly];
+  if (base + 4ull <= (u64)n_elems && (((u64)src & 7ull) == 0ull) && (((u64)dst & 15ull) == 0ull)) {
+    uint2 h = ((const uint2*)src)[idx4];
+    ((float4*)dst)[idx4] = make_float4(
+        q4_f16(h.x & 0xffffu), q4_f16(h.x >> 16),
+        q4_f16(h.y & 0xffffu), q4_f16(h.y >> 16));
+  } else {
+    for (u64 k = 0ull; k < 4ull && base + k < (u64)n_elems; k++) {
+      dst[base + k] = q4_f16(src[base + k]);
+    }
+  }
+}
+
+// 145. q4_gdn_snap_pack_q8_0 — Batched FP32 -> Split-Plane Block-32 Q8_0 Pack (34B/32 = 3.76x smaller)
+//      Per-layer layout: i8 qs[nblk * 32] followed by u16 scales_f16[nblk] (32B aligned, 0 unaligned ops).
+//      Grid: ((nblk + 7) / 8, n_layers, 1), Block: (256, 1, 1) [8 warps = 8 blocks/CTA]
+extern "C" __global__ void __launch_bounds__(256) q4_gdn_snap_pack_q8_0(
+    const u64* __restrict__ src_ptrs, u8* __restrict__ dst_base,
+    u32 n_elems, u32 dst_stride_bytes, u32 n_layers) {
+  u32 ly = blockIdx.y;
+  if (ly >= n_layers) return;
+  u32 nblk = (n_elems + 31u) >> 5;
+  u32 warp = threadIdx.x >> 5;
+  u32 lane = threadIdx.x & 31u;
+  u32 blk  = (blockIdx.x << 3) + warp;
+  if (blk >= nblk) return;
+
+  const float* src = (const float*)src_ptrs[ly];
+  u64 elem = ((u64)blk << 5) + (u64)lane;
+  float v = (elem < (u64)n_elems) ? src[elem] : 0.0f;
+  u32 bits = __float_as_uint(v);
+  if ((bits & 0x7f800000u) == 0x7f800000u) {
+    if ((bits & 0x007fffffu) != 0u) v = 0.0f;
+    else v = (bits & 0x80000000u) ? -8319008.0f : 8319008.0f;
+  }
+
+  float amax  = q4_wmax(fabsf(v));
+  float d_raw = fminf(65504.0f, amax * (1.0f / 127.0f));
+  u16   d_h   = q4_f2h(d_raw);
+  float d_eff = q4_f16(d_h);
+  int   q     = (d_eff > 0.0f) ? (int)roundf(fminf(127.0f, fmaxf(-127.0f, v / d_eff))) : 0;
+
+  u32 qb = (u32)(u8)(i8)q;
+  u32 q1 = __shfl_down_sync(0xffffffffu, qb, 1);
+  u32 q2 = __shfl_down_sync(0xffffffffu, qb, 2);
+  u32 q3 = __shfl_down_sync(0xffffffffu, qb, 3);
+  u8* layer_dst = dst_base + (u64)ly * (u64)dst_stride_bytes;
+  if ((lane & 3u) == 0u) {
+    ((u32*)(layer_dst + ((u64)blk << 5)))[lane >> 2] = qb | (q1 << 8) | (q2 << 16) | (q3 << 24);
+  }
+  if (lane == 0u) {
+    ((u16*)(layer_dst + ((u64)nblk << 5)))[blk] = d_h;
+  }
+}
+
+// 146. q4_gdn_snap_unpack_q8_0 — Batched Split-Plane Block-32 Q8_0 -> FP32 Unpack
+//      Grid: ((nblk + 7) / 8, n_layers, 1), Block: (256, 1, 1) [8 warps = 8 blocks/CTA]
+extern "C" __global__ void __launch_bounds__(256) q4_gdn_snap_unpack_q8_0(
+    const u8* __restrict__ src_base, const u64* __restrict__ dst_ptrs,
+    u32 n_elems, u32 src_stride_bytes, u32 n_layers) {
+  u32 ly = blockIdx.y;
+  if (ly >= n_layers) return;
+  u32 nblk = (n_elems + 31u) >> 5;
+  u32 warp = threadIdx.x >> 5;
+  u32 lane = threadIdx.x & 31u;
+  u32 blk  = (blockIdx.x << 3) + warp;
+  if (blk >= nblk) return;
+
+  const u8* layer_src = src_base + (u64)ly * (u64)src_stride_bytes;
+  float d = q4_f16(((const u16*)(layer_src + ((u64)nblk << 5)))[blk]);
+  i8    q = (i8)layer_src[((u64)blk << 5) + lane];
+  u64 elem = ((u64)blk << 5) + (u64)lane;
+  if (elem < (u64)n_elems) {
+    ((float*)dst_ptrs[ly])[elem] = d * (float)q;
+  }
+}

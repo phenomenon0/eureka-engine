@@ -102,5 +102,80 @@ All tasks use real tokenized natural language & source code from this repository
 
 ---
 
+## Amendment 2 (2026-12-14, Phase 3 Frozen Acceptance Gates): Leg 1 Compressed GDN Snapshots & Concurrency, Leg 2 AIME 2025 & Multi-File Code Accuracy Eval, Leg 3 Native HTTP Serving API
+
+**Status:** FROZEN (pre-Phase-3 implementation, pre-Phase-3 GPU execution)
+**Rationale:** Expand the verified Phase 1–2 foundation (`a59ea1f`, §1–§5 untouched) into three production & publishability pillars: (1) compressed GDN stack-frame snapshots (`FP16`, `Q8_0`) unlocking `2×–3.5×` more concurrent VRAM agent/branch frames at sub-millisecond switch latency; (2) controlled end-to-end accuracy & reasoning evaluation on official **AIME 2025 (30 problems)** and a **12-problem multi-file codebase recall benchmark**; and (3) a native stateful **HTTP serving API** (`/v1/minsky/*`) inside `tools/sys1dual/serve.c` + `host/llb_minsky_sys1.h`.
+
+### 6. Leg 1 — Compressed GDN Stack Snapshots (`FP16`, `Q8_0`) & Multi-Agent Concurrency Scaling
+
+#### Verdict Class
+- **Correctness (`FP32`):** Class 1 (Bit-Exact / Output-Neutral State Restoration — unchanged from §1).
+- **Correctness (`FP16`, `Q8_0`):** Class 3 (Tolerance-Gated Compressed State Restoration per `verdict-gates-v2.md` & `TOLERANCE-DOCTRINE.md`; `--exact` remains the high-precision oracle).
+- **Performance & Concurrency:** Class 2 (Runtime Snapshot Compression, Latency, and Live VRAM Frame Capacity).
+
+#### Exact Snapshot Frame Formats (`Q4MinskySnapFmt` in `Q4MinskyStack`)
+- **`Q4_MINSKY_SNAP_FP32` (baseline):** `gdn_S` FP32 (`60.00 MiB`) + `gdn_conv_hist` FP32 (`3.75 MiB`) + `ple_conv_hist` FP32 (`0.50 MiB`) + `idx_pool_blk` FP32 (`5 KiB`) = **`64.25 MiB`/frame** (`67,376,128` B).
+- **`Q4_MINSKY_SNAP_FP16`:** `gdn_S` FP16 (`30.00 MiB`, `2.00×`) + `gdn_conv_hist` FP16 (`1.875 MiB`, `2.00×`) + `ple_conv_hist` FP32 (`0.50 MiB`) + `idx_pool_blk` FP32 (`5 KiB`) = **`32.38 MiB`/frame** (`33,952,768` B, **`1.98×`** total frame reduction).
+- **`Q4_MINSKY_SNAP_Q8_0`:** `gdn_S` split-plane block-32 symmetric INT8 + FP16 scale (`34` B per `32` floats = `15.94 MiB`, **`3.76×`** `gdn_S` reduction) + `gdn_conv_hist` FP16 (`1.875 MiB`) + `ple_conv_hist` FP32 (`0.50 MiB`) + `idx_pool_blk` FP32 (`5 KiB`) = **`18.32 MiB`/frame** (`19,207,168` B, **`3.51×`** total frame reduction).
+- **CUDA Pack/Unpack Kernels (`host/llb_qwen4.cuh`):** `q4_gdn_snap_pack_f16`, `q4_gdn_snap_unpack_f16`, `q4_gdn_snap_pack_q8_0`, `q4_gdn_snap_unpack_q8_0` (clamped finite FP16 bounds, subnormal-safe `f16` scale dequantization during `Q8_0` pack, batched across all 30 GDN layers; `HOST` tier reuses a single-layer `<= 1.0 MiB` staging buffer so host slots add `0 MiB` VRAM/frame).
+
+#### Frozen Acceptance Gates (Leg 1)
+1. **CPU Unit, Quantization & Sanitizer Gate:**
+   - `tests/test_minsky_reg.c` (extended with `Q4MinskySnapFmt` validation + CPU reference FP16/Q8_0 pack/unpack round-trip & edge-case tests: zeros, subnormals, FP16 saturation `> 65504`, `NaN`/`Inf`, sign symmetry, non-32-aligned tails, overflow guards) MUST pass `100%` with `0` leaks and `0` UB across Clang ASan+UBSan (`-Wall -Wextra -Wshadow -Wshorten-64-to-32 -Werror`), Clang UBSan+IntSan, GCC `-Werror`, and Valgrind (`0` leaks).
+   - CLI validation: invalid `--minsky-snap-fmt` MUST fail closed with exit code `2`.
+2. **CUDA Memcheck Gate:**
+   - `compute-sanitizer --tool memcheck` exercising BOTH `FP16` and `Q8_0` pack/unpack kernels (VRAM and HOST tiers) MUST report **`0` errors**.
+3. **Compressed Snapshot Fidelity Gate (`--minsky-test-compress`, `--exact` AND `--fast`):**
+   - Evaluated on BOTH **dense (`saved_pos = 127`)** AND **sparse (`saved_pos = 2113`)**, plus **depth-4 nested push/pop** (`pos = 127 → 255 → 383 → 511`, verifying all 4 restored levels on unwind) AND **4-cycle repeated re-push/re-pop idempotency** at sparse `pos = 2113` (verifying bounded drift across repeated tree-branch re-quantization cycles).
+   - Report BOTH step-0 logits, 32-token free autoregressive match, AND 32-step teacher-forced logit parity (`KL(oracle || cand)`, `cos`, `max_abs_diff`, plus exact `margin_a` for every flipped position per `verdict-gates-v2.md`):
+     * **`FP32`:** `32/32` greedy match, `max_abs <= 1e-5` (`0.0` expected), `cos = 1.0`, `KL = 0.0`.
+     * **`FP16`:** `KL < 1e-4`, `cos >= 0.99999`, `>= 31/32` greedy match (expected `32/32`; any single flip margin logged).
+     * **`Q8_0`:** `KL < 5e-4`, `cos >= 0.9999`, `>= 30/32` greedy match (document exact flip margins per `verdict-gates-v2.md`; single near-tie flips do not auto-kill when KL/cos and teacher-forced margins are documented).
+     * **Depth-4 Nested & 4-Cycle Repeated Drift:** Every restored depth level (`1..4`) and final 4th cycle MUST remain inside its format's `KL`/`cos`/greedy tolerance without unbounded error growth.
+4. **Snapshot Latency Gate (VRAM Tier):**
+   - Median `push + pop < 1.5 ms` in VRAM for both `FP16` and `Q8_0`.
+5. **Multi-Agent Concurrency & Tree-Branch Scaling Benchmark (`--minsky-bench-concurrency`):**
+   - Measure **real `cuMemAlloc`-verified maximum simultaneous live VRAM frames** (leaving `>= 256 MiB` free VRAM safety headroom — NO synthetic-only arithmetic) on BOTH **`UD-IQ2_M`** AND **`UD-IQ4_XS`**, comparing:
+     `Flat 32K/64K` vs `FP32 Stack (64.25 MiB)` vs `FP16 Stack (32.38 MiB)` vs `Q8_0 Stack (18.32 MiB)` vs `HOST-spill (0 MiB VRAM/slot)`.
+   - Measure live branch-switch throughput (5 interleaved paired rounds, median + CI90) executing real `PUSH` / branch prefill+decode / `POP` across `K = 8, 16, 32, 64` simultaneous active frames in VRAM (`FP32`, `FP16`, `Q8_0`, and `HOST`).
+   - Record live `UD-IQ4_XS` load residency, spare VRAM headroom, `Q8_0` frame capacity, and baseline decode `tok/s` so Leg 2 selects the strongest viable model transparently.
+6. **Non-Regression:** Existing `--minsky-smoke-d1` and `--minsky-smoke-d2` remain `100%` PASS.
+
+### 7. Leg 2 — Official AIME 2025 (30-Problem Competition Math Exam) & 12-Problem Multi-File Codebase Accuracy Eval
+
+#### Verdict Class
+- **Correctness & Scientific Rigor:** Eval-Only Controlled Comparison (`AGENTS.md` TDB hygiene + `verdict-gates-v2.md` paired McNemar / bootstrap evaluation).
+
+#### Frozen Acceptance Gates (Leg 2)
+1. **Eval Hygiene & Dataset Integrity (`receipts/minsky-register/aime2025_problems.json`):**
+   - Exactly `30` unique deduplicated official AIME 2025 problems with verified exact integer gold answers (`000..999`), zero duplicate problem statements, SHA-256 recorded, zero answer leakage into prompts, and zero prompt tuning against test answers.
+   - Prompt templates and deterministic integer answer extractor (`\boxed{NNN}` primary + explicit labeled fallback, leading-zero normalized) frozen and unit-tested BEFORE GPU execution.
+2. **Fair 3-Arm Controlled AIME 2025 Protocol (`tests/eval_aime2025.py` over live Leg 3 `/v1/minsky/*` HTTP API):**
+   - Identical model, quantization, decoding temperature/seed, and identical total token budget (`3 × B`) between Arm A2 and Arm B across all 30 problems:
+     * **Arm A1 (Single-Shot Baseline, budget `B`):** Standard single-pass reasoning, no stack frames, no `DECJZ` wrap-up.
+     * **Arm A2 (Compute-Matched Flat Multi-Attempt, total budget `3 × B`):** 3 sequential attempts appended flatly in one growing KV cache, standard hard truncation.
+     * **Arm B (Minsky Stack-Frame Tree/Verify + Compressed GDN `Q8_0`/`FP16` + `DECJZ` Wrap-Up, max budget `3 × B`):** Shared problem prefix prefilled ONCE (`0` re-prefill), up to 3 isolated branches × budget `B` via compressed `PUSH`/`POP`, exact Minsky registers `R[1..3]` + `CMP` adaptive early exit when `R[1] == R[2]`, plus `DECJZ` hard-budget wrap-up cleanly closing `</think>` and emitting `\boxed{NNN}`.
+   - Required receipts (`receipts/minsky-register/aime2025_receipt.{json,log}`): raw per-problem transcripts for all 3 arms, exact accuracy (`X/30`), truncation-death rate, early-exit rate, total wall time, peak KV tokens, peak VRAM, and paired McNemar exact p-value + bootstrap CI. Report outcomes strictly honestly (never spin a tie or loss).
+3. **12-Problem Multi-File Codebase Debugging & Spill-Recall Eval (`tests/eval_code_recall.py`):**
+   - 12 objectively gradable engineering questions across 6–8 real Eureka headers (exact symbol names, struct field types, constants, cross-file interactions), with `>= 4` questions requiring live HTTP `/v1/minsky/spill/load` recall of previously popped file frames.
+   - Compare **Arm A (Flat Full-Context Append)** vs **Arm B (Minsky Folded + `LOAD(spill_handle)` + D2 Structured Answer)** on exact accuracy (`X/12`), peak KV tokens, peak VRAM, and wall time (`receipts/minsky-register/code_recall_receipt.{json,log}`).
+
+### 8. Leg 3 — Native Production HTTP Serving API (`tools/sys1dual/serve.c` + `host/llb_minsky_sys1.h` + `host/llb_qwen4.h`)
+
+#### Frozen Acceptance Gates (Leg 3)
+1. **Clean Build & Safety:** `llb-serve` and `qwen4_minsky` compile with `-Wall -Wextra` (`0` new warnings); strict bounds checks on `reg` (`0..31`), stack `depth`, `handle`, `max_tokens`, and JSON buffers; slot mutex serializes stateful session calls cleanly; zero regression on `/v1/chat/completions` & `/v1/completions`.
+2. **Stateful HTTP API Coverage:** `POST /v1/minsky/reset`, `/v1/minsky/prefill`, `/v1/minsky/frames/push`, `/v1/minsky/frames/pop`, `/v1/minsky/spill/load`, `/v1/minsky/registers`, `/v1/minsky/generate`, and `GET /v1/minsky/status`.
+3. **Live HTTP Integration Verification (`tests/test_minsky_http.py` → `receipts/minsky-register/leg3_http_receipt.{json,log}`):**
+   - Bit-exact parent continuation rollback over HTTP (`FP32`),
+   - Live spill-on-pop needle recovery over HTTP (`UNKNOWN` → exact canary via `/v1/minsky/spill/load`),
+   - Exact Minsky register operations (`SET`/`INC`/`DECJZ`/`ADD`/`SUB`/`CMP`),
+   - `DECJZ` hard-budget wrap-up (`</think>` + `\boxed{`) over HTTP,
+   - D2 counter-guarded jump-forward structured decode over HTTP,
+   - Compressed `Q8_0` snapshot frames over HTTP,
+   - `0` crashes, `0` leaks, and `0` orphan server processes on shutdown.
+
+---
+
 ## SUMMARY
-Frozen pre-run acceptance criteria for Direction 1 (Stack-Frame Register-Folded Agent Memory), Direction 2 (Counter-Guarded Jump-Forward Decoding), Combined 1+2, plus Amendment 1 (Real Varied Agent Task Battery & Long-KV Scaling Sweep `4K → 128K`) on RTX 3090 `Qwen4-35B-A3B`.
+Frozen pre-run acceptance criteria for Direction 1 (Stack-Frame Register-Folded Agent Memory), Direction 2 (Counter-Guarded Jump-Forward Decoding), Combined 1+2, Amendment 1 (Real Varied Agent Task Battery & Long-KV Scaling Sweep `4K → 128K`), and Amendment 2 (Phase 3: Leg 1 Compressed GDN Snapshots `FP16`/`Q8_0` & Concurrency Scaling, Leg 2 Official AIME 2025 30-Problem Exam & 12-Problem Multi-File Code Recall Eval, and Leg 3 Native `/v1/minsky/*` HTTP Serving API) on RTX 3090 `Qwen4-35B-A3B`.
