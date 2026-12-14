@@ -132,8 +132,9 @@ elif [ "$EC_BACKEND" = "vulkan" ]; then
 elif [ "$EC_BACKEND" = "metal" ]; then
   CLANGXX=${CLANGXX:-clang++}
   OMP_FLAGS=()
-  if "$CLANGXX" -Xpreprocessor -fopenmp -lomp -x c++ -E - </dev/null >/dev/null 2>&1; then
-    OMP_FLAGS=(-Xpreprocessor -fopenmp -lomp)
+  OMP_FLAGS=()
+  if [ "${EC_DARWIN_OMP:-0}" = "1" ] && [ -d /opt/homebrew/opt/libomp/lib ]; then
+    OMP_FLAGS=(-Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include -L/opt/homebrew/opt/libomp/lib -lomp)
   fi
 
   if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx metal -v >/dev/null 2>&1; then
