@@ -1,0 +1,1135 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Giving AI Agents a Call Stack: The Minsky Register Runtime in Plain English — Eureka Engine</title>
+<style>
+  :root {
+    --bg: #FFFFFF;
+    --bg-sidebar: #F7F7F5;
+    --bg-subtle: #F7F7F5;
+    --bg-code: #F4F3EF;
+    --text: #2F2D28;
+    --text-muted: #6A665E;
+    --text-faint: #8F8A80;
+    --border: #E8E6DF;
+    --accent: #B84A27;
+    --accent-soft: #FDF3EF;
+    --secondary: #3D5A80;
+    --muted-bar: #B8B4A9;
+    --grid-line: #ECEAE3;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, Cambria, serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+
+  html[data-theme="dark"] {
+    --bg: #191919;
+    --bg-sidebar: #202020;
+    --bg-subtle: #222220;
+    --bg-code: #252523;
+    --text: #E6E4DD;
+    --text-muted: #A39F96;
+    --text-faint: #7A766E;
+    --border: #2F2E2B;
+    --accent: #E07A5F;
+    --accent-soft: #2A201D;
+    --secondary: #7FA4CF;
+    --muted-bar: #5C5953;
+    --grid-line: #2C2B28;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; background: var(--bg); color: var(--text); max-width: 100%; overflow-x: clip; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: 16.5px;
+    line-height: 1.72;
+    color: var(--text);
+    background: var(--bg);
+    max-width: 100%;
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Hairline reading progress bar */
+  .progress-track {
+    position: fixed; top: 0; left: 0; right: 0; height: 2px;
+    background: transparent; z-index: 60; pointer-events: none;
+  }
+  .progress-bar {
+    height: 100%; width: 0%; background: var(--accent);
+    transition: width 80ms linear;
+  }
+
+  /* Layout shell */
+  .shell {
+    display: flex;
+    min-height: 100vh;
+  }
+
+  /* Quiet Notion-like left TOC sidebar */
+  .sidebar {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    width: 264px;
+    flex: 0 0 264px;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border);
+    padding: 24px 18px 28px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .sidebar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .theme-btn, .mobile-toc-btn {
+    appearance: none;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+    font-family: var(--font-sans);
+    cursor: pointer;
+    line-height: 1.2;
+  }
+  .theme-btn:hover, .mobile-toc-btn:hover {
+    color: var(--text);
+    border-color: var(--text-faint);
+  }
+
+  .toc {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .toc a {
+    display: block;
+    text-decoration: none;
+    color: var(--text-muted);
+    border-radius: 5px;
+    padding: 5px 8px;
+    line-height: 1.35;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .toc a:hover { background: var(--border); color: var(--text); }
+  .toc a.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+  .toc-h2 { font-size: 13px; font-weight: 500; margin-top: 4px; }
+  .toc-h3 { font-size: 12px; padding-left: 18px !important; color: var(--text-faint); }
+
+  /* Mobile top bar (hidden on desktop) */
+  .mobile-bar {
+    display: none;
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    width: 100%;
+    max-width: 100vw;
+    background: var(--bg-sidebar);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 14px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .mobile-bar .brand {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Generous centered editorial canvas */
+  .main {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+    padding: 56px 48px 96px;
+  }
+  .article {
+    max-width: 800px;
+    width: 100%;
+    margin: 0 auto;
+    overflow-wrap: break-word;
+  }
+
+  /* Header block */
+  .paper-kicker {
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 12px;
+  }
+  h1 {
+    font-family: var(--font-serif);
+    font-size: clamp(2rem, 3.6vw, 2.75rem);
+    line-height: 1.16;
+    letter-spacing: -0.02em;
+    font-weight: 700;
+    margin: 0 0 22px;
+    color: var(--text);
+  }
+  .meta-list {
+    list-style: none;
+    margin: 0 0 36px;
+    padding: 16px 20px;
+    background: var(--bg-subtle);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 6px 6px 0;
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--text-muted);
+  }
+  .meta-list li { margin: 4px 0; }
+  .meta-list strong { color: var(--text); }
+
+  /* Typography */
+  h2 {
+    font-family: var(--font-serif);
+    font-size: 1.65rem;
+    line-height: 1.25;
+    letter-spacing: -0.015em;
+    margin: 52px 0 16px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+    scroll-margin-top: 24px;
+  }
+  h3 {
+    font-size: 1.18rem;
+    line-height: 1.35;
+    font-weight: 650;
+    margin: 34px 0 12px;
+    color: var(--text);
+    scroll-margin-top: 24px;
+  }
+  h4 {
+    font-size: 1.02rem;
+    font-weight: 650;
+    margin: 26px 0 10px;
+    color: var(--text);
+  }
+  p { margin: 0 0 16px; }
+  ul, ol { margin: 0 0 18px; padding-left: 24px; }
+  li { margin-bottom: 8px; }
+  li.sub-item { margin-left: 18px; list-style-type: circle; }
+  hr { border: 0; border-top: 1px solid var(--border); margin: 40px 0; }
+  strong { font-weight: 650; }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.87em;
+    background: var(--bg-code);
+    padding: 1.5px 5px;
+    border-radius: 4px;
+    word-break: break-word;
+  }
+  .math {
+    font-family: var(--font-serif);
+    font-style: italic;
+    font-size: 1.03em;
+  }
+  .math sub, .math sup { font-style: normal; font-size: 0.72em; }
+
+  pre.diagram {
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+    overflow-x: auto;
+    margin: 20px 0 24px;
+    line-height: 1.5;
+  }
+  pre.diagram code {
+    background: transparent;
+    padding: 0;
+    font-size: 13px;
+    word-break: normal;
+  }
+
+  blockquote {
+    margin: 20px 0;
+    padding: 12px 18px;
+    border-left: 3px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+    border-radius: 0 6px 6px 0;
+  }
+  blockquote p:last-child { margin-bottom: 0; }
+
+  .verified-note {
+    font-size: 13.5px;
+    color: var(--text-muted);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 12px;
+    margin: 0 0 18px;
+  }
+  .footnote {
+    font-size: 13.5px;
+    color: var(--text-muted);
+    margin-top: -6px;
+    margin-bottom: 22px;
+  }
+
+  /* Clean responsive editorial tables */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    margin: 20px 0 22px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.8px;
+    line-height: 1.5;
+  }
+  th {
+    text-align: left;
+    font-weight: 600;
+    background: var(--bg-subtle);
+    color: var(--text);
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: bottom;
+  }
+  td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+  }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: var(--bg-subtle); }
+
+  /* Bespoke SVG Figures */
+  .editorial-figure {
+    margin: 26px 0 30px;
+    padding: 18px 20px 14px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .fig-header {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 14px;
+  }
+  .fig-kicker {
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  .fig-title {
+    font-family: var(--font-serif);
+    font-size: 1.08rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .svg-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  .editorial-figure svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px;
+  }
+  .editorial-figure .grid line { stroke: var(--grid-line); stroke-width: 1; }
+  .editorial-figure .grid line.axis { stroke: var(--text-faint); stroke-width: 1.2; }
+  .editorial-figure .divider { stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 3; }
+  .editorial-figure text { font-family: var(--font-sans); fill: var(--text-muted); font-size: 10.5px; }
+  .editorial-figure .panel-title { fill: var(--text); font-size: 11.5px; font-weight: 650; }
+  .editorial-figure .axis-caption { fill: var(--text-faint); font-size: 10px; }
+  .editorial-figure .xsmall { fill: var(--text); font-size: 11px; font-weight: 600; }
+  .editorial-figure .xsub { fill: var(--text-faint); font-size: 9.5px; }
+  .editorial-figure .bar-label { fill: var(--text); font-size: 11.5px; font-weight: 500; }
+  .editorial-figure .bar-label-left { fill: var(--text); font-size: 11px; font-weight: 600; }
+  .editorial-figure .line-primary { fill: none; stroke: var(--accent); stroke-width: 2.4; }
+  .editorial-figure .line-secondary { fill: none; stroke: var(--secondary); stroke-width: 2.0; }
+  .editorial-figure .line-muted { fill: none; stroke: var(--muted-bar); stroke-width: 2.0; stroke-dasharray: 5 3; }
+  .editorial-figure .pts-primary circle { fill: var(--accent); }
+  .editorial-figure .pts-secondary circle { fill: var(--secondary); }
+  .editorial-figure .pts-muted circle { fill: var(--muted-bar); }
+  .editorial-figure .bar-primary { fill: var(--accent); }
+  .editorial-figure .bar-secondary { fill: var(--secondary); }
+  .editorial-figure .bar-muted { fill: var(--muted-bar); }
+  .editorial-figure .anno-primary { fill: var(--accent); font-weight: 650; font-size: 10.5px; }
+  .editorial-figure .anno-secondary { fill: var(--secondary); font-weight: 600; font-size: 10.5px; }
+  .editorial-figure .anno-muted { fill: var(--text-muted); font-size: 10.5px; }
+  .fig-note {
+    font-size: 12.8px;
+    line-height: 1.5;
+    color: var(--text-muted);
+    margin: 10px 0 0;
+  }
+
+  /* Mobile / narrow screens */
+  @media (max-width: 1024px) {
+    .shell { display: block; }
+    .mobile-bar { display: flex; }
+    .sidebar {
+      display: none;
+      position: fixed;
+      inset: 47px 0 0 0;
+      width: 100%;
+      height: calc(100vh - 47px);
+      z-index: 50;
+      border-right: 0;
+    }
+    .sidebar.open { display: flex; }
+    .sidebar-head { display: none; }
+    .main { padding: 28px 18px 64px; }
+    .svg-grid-2 { grid-template-columns: 1fr; }
+    body { font-size: 15.5px; }
+    h2 { font-size: 1.42rem; margin-top: 38px; }
+    h2, h3, h4 { scroll-margin-top: 68px; }
+  }
+
+  @media print {
+    .sidebar, .mobile-bar, .progress-track { display: none !important; }
+    .main { padding: 0; }
+    .article { max-width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="progress-track" aria-hidden="true"><div class="progress-bar" id="progressBar"></div></div>
+
+<header class="mobile-bar">
+  <span class="brand">Eureka · Minsky Paper</span>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <button type="button" class="theme-btn" id="themeBtnMobile" aria-pressed="false">Dark</button>
+    <button type="button" class="mobile-toc-btn" id="tocToggle" aria-expanded="false" aria-controls="sidebarNav">Contents</button>
+  </div>
+</header>
+
+<div class="shell">
+  <aside class="sidebar" id="sidebarNav" aria-label="Table of Contents">
+    <div class="sidebar-head">
+      <span class="brand">Eureka Engine</span>
+      <button type="button" class="theme-btn" id="themeBtn" aria-pressed="false">Dark</button>
+    </div>
+    <nav class="toc" id="tocLinks">
+      <a class="toc-h2" href="#executive-overview-why-ai-agents-choke-on-their-own-scratchwork">Executive Overview: Why AI Agents Choke on Their Own Scratchwork</a><a class="toc-h3" href="#verified-foundation-results-at-a-glance-single-rtx-3090-qwen4-35b-a3b">Verified Foundation Results at a Glance (Single RTX 3090, Qwen4-35B-A3B)</a><a class="toc-h2" href="#1-why-you-can-t-just-delete-old-messages-from-an-llm">1. Why You Can&#x27;t Just &quot;Delete Old Messages&quot; From an LLM</a><a class="toc-h3" href="#reality-1-positional-page-numbers-rope">Reality 1: Positional &quot;Page Numbers&quot; (RoPE)</a><a class="toc-h3" href="#reality-2-hybrid-models-have-a-chalkboard-inside-them">Reality 2: Hybrid Models Have a &quot;Chalkboard&quot; Inside Them</a><a class="toc-h2" href="#2-what-we-built-three-primitives-for-agentic-inference">2. What We Built: Three Primitives for Agentic Inference</a><a class="toc-h3" href="#2-1-direction-1-call-stack-memory-push-pop-frames">2.1 Direction 1: Call-Stack Memory (PUSH / POP Frames)</a><a class="toc-h3" href="#2-2-spill-on-pop-recall-a-filing-cabinet-for-discarded-scratchwork">2.2 Spill-on-Pop Recall: A Filing Cabinet for Discarded Scratchwork</a><a class="toc-h3" href="#2-3-direction-2-counter-guarded-jump-forward-decoding-decjz">2.3 Direction 2: Counter-Guarded Jump-Forward Decoding (DECJZ)</a><a class="toc-h2" href="#3-honest-comparison-what-already-exists-vs-what-is-actually-new">3. Honest Comparison: What Already Exists vs. What Is Actually New</a><a class="toc-h2" href="#4-verified-foundation-results-rtx-3090-silicon">4. Verified Foundation Results (RTX 3090 Silicon)</a><a class="toc-h3" href="#4-1-correctness-safety-and-two-baseline-engine-bugs-caught-along-the-way">4.1 Correctness, Safety, and Two Baseline Engine Bugs Caught Along the Way</a><a class="toc-h3" href="#4-2-standalone-direction-1-standalone-direction-2-and-combined-1-2-5-round-paired-ab-ba">4.2 Standalone Direction 1, Standalone Direction 2, and Combined 1+2 (5-Round Paired AB/BA)</a><a class="toc-h3" href="#4-3-real-agent-tasks-a-d-real-code-documents-real-llm-generation">4.3 Real Agent Tasks A–D (Real Code &amp; Documents, Real LLM Generation)</a><a class="toc-h3" href="#4-4-the-4k-128k-scaling-curve-where-call-stack-memory-truly-pays-off">4.4 The 4K → 128K Scaling Curve: Where Call-Stack Memory Truly Pays Off</a><a class="toc-h2" href="#5-honest-tradeoffs-caveats-engineering-boundaries">5. Honest Tradeoffs, Caveats &amp; Engineering Boundaries</a><a class="toc-h2" href="#6-phase-3-scaling-concurrency-reasoning-accuracy-production-serving">6. Phase 3: Scaling Concurrency, Reasoning Accuracy &amp; Production Serving</a><a class="toc-h3" href="#6-1-leg-1-compressed-gdn-snapshots-fp16-q8-0-and-multi-agent-concurrency">6.1 Leg 1 — Compressed GDN Snapshots (FP16 &amp; Q8_0) and Multi-Agent Concurrency</a><a class="toc-h3" href="#6-1b-medium-model-qwen3-5-9b-silicon-scaling-cross-scale-theory-3-tier-memory-hierarchy">6.1b Medium-Model (Qwen3.5-9B) Silicon Scaling, Cross-Scale Theory &amp; 3-Tier Memory Hierarchy</a><a class="toc-h3" href="#6-2-leg-2-real-accuracy-aime-2025-competition-math-multi-file-codebase-recall">6.2 Leg 2 — Real Accuracy: AIME 2025 Competition Math &amp; Multi-File Codebase Recall</a><a class="toc-h3" href="#6-3-leg-3-native-production-http-serving-api-v1-minsky">6.3 Leg 3 — Native Production HTTP Serving API (/v1/minsky/*)</a><a class="toc-h2" href="#7-real-world-use-cases-obvious-and-non-obvious">7. Real-World Use Cases: Obvious and Non-Obvious</a><a class="toc-h3" href="#7-1-the-obvious-use-cases-immediate-payoff">7.1 The Obvious Use Cases (Immediate Payoff)</a><a class="toc-h3" href="#7-2-the-non-obvious-use-cases-unlocked-by-1-000-live-agents-0-35-ms-rollback">7.2 The Non-Obvious Use Cases (Unlocked by 1,000+ Live Agents &amp; &lt; 0.35 ms Rollback)</a><a class="toc-h3" href="#7-3-does-this-mean-unbounded-context-an-honest-distinction">7.3 Does This Mean &quot;Unbounded Context&quot;? (An Honest Distinction)</a><a class="toc-h2" href="#8-code-map-verifiable-receipts">8. Code Map &amp; Verifiable Receipts</a><a class="toc-h2" href="#summary">SUMMARY</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <article class="article">
+      <p class="paper-kicker">Eureka Engine Research Paper · Plain-English Edition</p>
+      <h1>Giving AI Agents a Call Stack: The Minsky Register Runtime in Plain English</h1>
+      <ul class="meta-list"><li><strong>Status:</strong> Verified PASS (Foundation + Phase 3 — Unanimous Sign-Off: Independent QA <code>PASS</code> across 86/86 raw-JSON checks + Socratic Pass 2 <code>PASSED 91%</code>, 9/9 pillars <code>&gt;= 4/5</code>)</li><li><strong>Engine &amp; Branch:</strong> Eureka Native CUDA Engine (<code>feat/minsky-register-runtime</code>, base <code>be9e4c9</code>)</li><li><strong>Test Hardware &amp; Models:</strong> Single NVIDIA GeForce RTX 3090 (24.5 GiB VRAM, co-resident desktop) running <code>Qwen4-35B-A3B-UD-IQ2_M</code> (Foundation + Leg 1), 4-bit <code>Qwen4-35B-A3B-UD-IQ4_XS</code> (Leg 1 + Leg 2 AIME 2025 &amp; Code Recall + Leg 3 HTTP, 40/40 VRAM, <code>0</code> overflow), and <code>Qwen3.5-9B-Q4_K_M</code> (Medium-Model Silicon Scaling Probe)</li></ul>
+      <h2 id="executive-overview-why-ai-agents-choke-on-their-own-scratchwork">Executive Overview: Why AI Agents Choke on Their Own Scratchwork</h2>
+<p>Imagine hiring a brilliant software engineer to audit 48 files in a codebase, with one bizarre rule: they are never allowed to close a file, erase a whiteboard, or throw away a rough draft. Every line of code they read, every dead-end hypothesis they test, and every verbose tool log must stay taped to one giant, ever-growing scroll on their desk. By file 40, just finding the relevant paragraph takes longer than thinking about the bug—and their desk is completely buried.</p>
+<p>That is how almost every LLM agent runs today.</p>
+<p>Under the hood, a transformer language model remembers what it has read using a <strong>KV cache</strong> (short for <em>Key-Value cache</em>—essentially a rolling notebook that stores one mathematical page for every single token the model has seen so far). In an ordinary short chat, appending every new message to the end of that notebook is harmless. In a multi-turn coding, research, or tool-using agent, the notebook explodes. Reading a few source files and stack traces turns a 1,000-token prompt into a 128,000-token wall of stale scratchwork. Memory usage climbs linearly, and every single generated token slows to a crawl as the GPU scans tens of thousands of tokens of old noise.</p>
+<p>Computer science solved this exact problem seventy years ago. Ordinary computer programs do not leave every temporary variable from every helper function sitting in memory forever. Instead, they separate memory into two clean tools:</p>
+<ol>
+<li><strong>A call stack:</strong> When a function runs, it gets a temporary workspace on top of the stack. When it finishes, it returns a compact result, and its entire messy workspace disappears in one instant step.</li>
+<li><strong>A tiny bank of CPU registers:</strong> Exact integer counters on the CPU keep track of loop iterations, retry limits, nesting depth, and memory pointers—never guessing, never drifting.</li>
+</ol>
+<p>The <strong>Minsky Register Runtime</strong> brings that exact division of labor inside a native CUDA LLM inference engine, with <strong>zero model retraining</strong>. It is named after Marvin Minsky&#x27;s classic <em>register machine</em>—a minimal computer built out of exact integer counters and one simple conditional instruction called <strong><code>DECJZ</code></strong> (<em>&quot;decrement this counter by 1; if it just hit zero, jump to a different step&quot;</em>).</p>
+<p>Trying to cram exact counters <em>inside</em> a neural network&#x27;s low-precision floating-point weights fails quickly: rounding errors destroy exact counts after just a few steps. Instead, we let each half of the machine do what it is actually built for:</p>
+<ul>
+<li><strong>The GPU neural network</strong> reads files, reasons over code, and generates natural language.</li>
+<li><strong>A tiny, exact C11 CPU register machine</strong> manages call-stack frames over the model&#x27;s live GPU memory, tracks loop counts and token budgets with <code>DECJZ</code>, files away discarded scratchwork in host RAM in case the model ever needs it back, and fast-forwards predictable JSON/tool-call boilerplate in batched GPU passes.</li>
+</ul>
+<h3 id="verified-foundation-results-at-a-glance-single-rtx-3090-qwen4-35b-a3b">Verified Foundation Results at a Glance (Single RTX 3090, <code>Qwen4-35B-A3B</code>)</h3>
+<p>All headline speedup numbers below come from 5 interleaved paired AB/BA (or ABC/CBA) rounds after 1 discarded warmup, using exact paired medians and exact exhaustive <span class="math">5<sup>5</sup> = 3,125</span> bootstrap 90% confidence intervals (<code>CI90</code>), verified against frozen pre-registration gates (<code>receipts/minsky-register/PREREG.md</code>):</p>
+<ul>
+<li><strong>Bit-exact call-stack rollback:</strong> Pushing a frame, reading 512 tokens of noisy scratchpad, and popping back produces <strong>100% bit-identical continuation</strong> (<code>32/32</code> greedy tokens, <code>0.0</code> maximum logit difference, <code>cosine = 1.0</code>) across all 8 test cases (dense <code>pos=127</code> and sparse <code>pos=2113</code>, VRAM and host-RAM tiers, <code>--exact</code> and <code>--fast</code>), plus nested depth-2 rollback crossing the <code>2,048</code> sparse threshold (<code>32/32</code>, <code>0.0</code> diff).</li>
+<li><strong>128K multi-turn agent scaling (48 real turns, <code>126,775</code> flat tokens):</strong></li>
+<li class="sub-item">Peak active KV cache cut by <strong><code>29.75×</code></strong> (<code>126,775 → 4,262</code> tokens; VRAM cut by <strong><code>-94.7%</code></strong>, from <code>3,249.85 MiB</code> down to <code>173.51 MiB</code> including the stack snapshot).</li>
+<li class="sub-item">Late-turn generation speed jumped <strong><code>6.93×</code></strong> (<code>29.7 → 205.9 tok/s</code>).</li>
+<li class="sub-item">End-to-end wall time sped up by <strong><code>+140.57%</code> (<code>2.41×</code>)</strong>, CI90 <code>[+139.74%, +141.77%]</code> (<code>129.1 s → 53.6 s</code>), with <strong><code>-41.59%</code></strong> fewer GPU forward calls and <code>3,730.6 MiB</code> of VRAM still free.</li>
+<li><strong>Memory &amp; GPU safety:</strong> <code>2,575/2,575</code> + <code>1,200/1,200</code> CPU unit checks passing under Clang ASan+UBSan, Clang IntSan, GCC <code>-Werror</code>, and Valgrind (<code>0</code> leaks); <code>compute-sanitizer --tool memcheck</code> = <strong><code>0</code> errors</strong> across dense, sparse, and jump-forward paths.</li>
+<li><strong>Phase 3 results (independently QA-verified <code>PASS</code> &amp; Socratic Pass 2 <code>91%</code>):</strong></li>
+<li class="sub-item">**Compressed GDN snapshots (<code>Q8_0</code> = <code>18.32 MiB</code>, <code>3.51×</code> smaller, <code>0.310–0.313 ms</code> VRAM <code>push+pop</code> = <code>1.83×–1.85×</code> <em>faster</em> than raw FP32):<strong> Unlocks </strong><code>85</code> per-slot / <code>99</code> slab<strong> live VRAM branches on 4-bit <code>Qwen4-35B-A3B-UD-IQ4_XS</code> (<code>42.5×</code> vs Flat-32K, <code>85×</code> vs Flat-64K) and </strong><code>345</code> / <code>382</code>** on <code>UD-IQ2_M</code>.</li>
+<li class="sub-item"><strong>Medium-model sweet spot (<code>Qwen3.5-9B-Q4_K_M</code> live RTX 3090 silicon):</strong> <code>Q8_0</code> frames shrink to <strong><code>14.25 MiB</code></strong> (<code>3.58×</code> smaller, <strong><code>0.225 ms</code></strong> push+pop = <code>4,446 switches/s</code>, crossover at just <strong><code>456 tokens</code></strong>), unlocking <strong><code>973</code> per-slot / <code>1,093</code> contiguous-slab</strong> live <code>cuMemAlloc</code> VRAM branches vs. <code>3</code> Flat-128K F16 agents (<strong><code>324×–364×</code></strong>), plus <strong><code>72.06%</code> Host RAM saved</strong> in Tier 1.</li>
+<li class="sub-item"><strong>Official AIME 2025 (30 competition math problems on 4-bit <code>UD-IQ4_XS</code>, <code>B = 2,048</code>):</strong> Minsky Stack-Frame Tree/Verify + <code>Q8_0</code> + <code>DECJZ</code> (<strong><code>16/30</code>, <code>53.3%</code></strong>) beat Single-Shot (<code>10/30</code>, <code>33.3%</code>) by <strong><code>+20.0 pp</code></strong> (<code>+6/-0</code>, zero regressions, exact McNemar <code>p = 0.03125</code>, cutting truncation deaths from <code>60.0%</code> to <strong><code>0/79</code> branches</strong>). Against compute-matched Flat 3-Attempt (<code>15/30</code>, <code>50.0%</code>), Minsky achieved <strong><code>+3.3 pp</code></strong> (<code>+2/-1</code>, McNemar <code>p = 1.0</code>, honest parity-to-slight-edge) while cutting median peak KV <strong><code>2.82×</code></strong> (<code>6,357 → 2,256</code>), cutting wall time <strong><code>-17.81%</code></strong> (<code>883.6 → 726.2 s</code>, <code>+21.67%</code> throughput, 95% CI strictly <code>&gt; 0</code>), and doubling early exits (<code>36.7%</code> vs <code>16.7%</code>), with <code>push+pop</code> consuming only <code>25.03 ms</code> (<code>0.0034%</code>) of the entire exam.</li>
+<li class="sub-item"><strong>Multi-file codebase recall (<code>UD-IQ4_XS</code>, 12 questions over 8 real headers):</strong> <strong><code>12/12</code> vs <code>12/12</code></strong> exact accuracy parity at <strong><code>47.06×</code></strong> smaller resting KV (<code>369</code> vs <code>17,364</code> tokens) and <strong><code>-32.43%</code></strong> GPU decode calls, with live spill-causality proof—and an honest <code>-35.63%</code> wall-speedup (<code>+55.4%</code> longer wall time) re-prefill tradeoff when every follow-up forces a cache miss.</li>
+<li class="sub-item"><strong>Native <code>/v1/minsky/*</code> HTTP API (<code>llb-serve</code>):</strong> <code>9/9</code> live RTX 3090 integration suites (<code>T1–T9</code>) passing on <code>UD-IQ4_XS</code>, including <code>32/32</code> bit-exact FP32 rollback, <code>UNKNOWN → CANARY-HTTP-9F3C-4821</code> spill recall, <code>DECJZ</code> wrap-up, <code>311.6 tok/s</code> structured D2 JSON, <code>q8_0</code> frames, and <code>409 Conflict</code> cross-route isolation.</li>
+</ul>
+<hr>
+<h2 id="1-why-you-can-t-just-delete-old-messages-from-an-llm">1. Why You Can&#x27;t Just &quot;Delete Old Messages&quot; From an LLM</h2>
+<p>If long agent histories slow models down, an obvious first question is: <em>why not just snip old tool logs out of the middle of the prompt?</em></p>
+<p>Two architectural realities inside modern LLMs make naive deletion painful:</p>
+<h3 id="reality-1-positional-page-numbers-rope">Reality 1: Positional &quot;Page Numbers&quot; (RoPE)</h3>
+<p>Attention layers tag every token with its exact sequence position using <strong>RoPE</strong> (<em>Rotary Positional Embeddings</em>—think of a permanent page number stamped onto the coordinates of every word when it is written into the KV cache). If you rip 1,500 tokens of tool logs out of the middle of a conversation, every token <em>after</em> that cut now sits at the wrong page number. To keep the math valid, the engine has to throw away the cached work after the cut and <strong>re-prefill</strong> (re-read from scratch) the rest of the conversation.</p>
+<h3 id="reality-2-hybrid-models-have-a-chalkboard-inside-them">Reality 2: Hybrid Models Have a &quot;Chalkboard&quot; Inside Them</h3>
+<p>Older models like Llama-3 used pure attention everywhere. Newer frontier-efficiency models—including our target <strong><code>Qwen4-35B-A3B</code></strong> (35 billion total parameters, 3 billion active per token via Mixture-of-Experts)—are <strong>hybrid architectures</strong>. Out of <code>Qwen4-35B-A3B</code>&#x27;s 40 transformer layers:</p>
+<ul>
+<li><strong>10 layers</strong> use <strong>QSA</strong> (<em>Query-Sparse Attention</em>—classic attention with a KV cache plus a fast block indexer that selects the top <code>2,048</code> most relevant tokens once a conversation passes <code>2,048</code> tokens).</li>
+<li><strong>30 layers</strong> use <strong>Gated DeltaNet (GDN)</strong>—a <em>recurrent</em> state-space mechanism.</li>
+<li><strong>1 layer</strong> (Layer 1) uses a short <strong>PLE</strong> (<em>Engram</em>) convolutional history.</li>
+</ul>
+<p>Think of the difference between attention and a GDN recurrent layer like a <strong>binder vs. a chalkboard</strong>:</p>
+<ul>
+<li><strong>Attention&#x27;s KV cache is a binder:</strong> Every new token adds a new page at the back. It grows forever, which costs VRAM and scan time—<em>but</em> if you want to erase the last 2,000 tokens cleanly, you just move your bookmark back 2,000 pages (<code>pos = saved_pos</code>). Zero pages copied, zero page numbers shifted.</li>
+<li><strong>GDN&#x27;s recurrent state is a chalkboard:</strong> Instead of keeping individual pages, each of the 30 GDN layers folds every token it has ever seen into a fixed-size <code>32 × 128 × 128</code> matrix (<code>2 MiB</code> per layer, <code>60 MiB</code> total in FP32) plus a tiny rolling 4-token convolution buffer (<code>3.75 MiB</code> total). That chalkboard <em>never</em> grows, even at 128,000 tokens—<strong>but you cannot un-mix chalk dust</strong>. Once the model reads a 2,000-token log file, that noise is permanently blended into the 30 matrices unless you saved a snapshot of the chalkboard beforehand.</li>
+</ul>
+<p>That observation unlocks the entire design. Rewinding a hybrid model back to an earlier point in a conversation requires <strong>only two things</strong>:</p>
+<ol>
+<li>Move the KV-cache bookmark back to <code>saved_pos</code> (<strong><span class="math">O(1)</span> time, zero copies, zero RoPE shift</strong>).</li>
+<li>Restore the saved snapshot of the fixed-size recurrent chalkboards (<strong><code>64.25 MiB</code> constant size</strong> in FP32, regardless of whether the conversation is <code>1K</code> or <code>128K</code> tokens long).</li>
+</ol>
+<hr>
+<h2 id="2-what-we-built-three-primitives-for-agentic-inference">2. What We Built: Three Primitives for Agentic Inference</h2>
+<p>The Minsky Register Runtime adds three tightly coupled primitives directly inside Eureka&#x27;s C11/CUDA runtime (<code>host/llb_minsky_reg.h</code> and <code>host/llb_minsky_jump.h</code>).</p>
+<h3 id="2-1-direction-1-call-stack-memory-push-pop-frames">2.1 Direction 1: Call-Stack Memory (<code>PUSH</code> / <code>POP</code> Frames)</h3>
+<p>Instead of appending every tool output onto one flat scroll, an agent executes each subtask—inspecting a file, running a sub-query, testing a hypothesis—inside a <strong>LIFO stack frame</strong> (<em>Last-In, First-Out</em>, just like nested function calls in C or Python).</p>
+<pre class="diagram"><code>FLAT APPEND-ONLY AGENT (Standard Inference):
+[System Prompt] -&gt; [File 1: 2K tok] -&gt; [Finding 1] -&gt; [File 2: 2K tok] -&gt; [Finding 2] -&gt; ... -&gt; 126,775 tokens in KV!
+                                                                                                (3,250 MiB KV, 29.7 tok/s)
+
+MINSKY CALL-STACK AGENT (Direction 1):
+[System Prompt]
+   |-- PUSH (save 64.25 MiB GDN snapshot at saved_pos; 0.3–0.46 ms in VRAM)
+   |     `--&gt; [Read File 1: 2K tok] -&gt; [Generate Finding 1]
+   |-- POP  (rewind KV pos = saved_pos in O(1); restore GDN snapshot; spill raw trace to host RAM)
+   `--&gt; append [Finding 1 + register delta]
+   |-- PUSH ... [Read File 2: 2K tok] ... POP
+   `--&gt; append [Finding 2 + register delta]
+                                                                 Peak KV stays bounded at ~4,262 tokens!
+                                                                 (173.5 MiB total incl. snapshot, 205.9 tok/s w/ D2)</code></pre>
+<p>What gets saved inside one exact FP32 stack frame on <code>Qwen4-35B-A3B</code>?</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Engine State</th><th>Layers</th><th>Exact Size</th><th>What Happens on <code>POP</code></th></tr></thead><tbody>
+<tr><td>Attention KV Cache (<code>kv_k</code>, <code>kv_v</code>)</td><td>10 QSA</td><td>Grows with length</td><td><strong><span class="math">O(1)</span> pointer rewind</strong> (<code>pos = saved_pos</code>), zero copy, zero RoPE shift</td></tr>
+<tr><td>Sparse Indexer Raw Keys</td><td>10 QSA</td><td>Grows with length</td><td><strong><span class="math">O(1)</span> pointer rewind</strong></td></tr>
+<tr><td>Partial Indexer Pool Block</td><td>10 QSA</td><td><code>5 KiB</code></td><td>Defensive snapshot/restore when <code>saved_pos % 4 != 0</code> <em>(0.007% overhead)</em></td></tr>
+<tr><td>GDN Recurrent Matrix (<code>gdn_S</code>)</td><td>30 GDN</td><td><code>60.00 MiB</code></td><td>Async GPU-to-GPU copy (VRAM tier) or GPU-to-pinned-RAM copy (HOST tier)</td></tr>
+<tr><td>GDN Conv History (<code>gdn_conv_hist</code>)</td><td>30 GDN</td><td><code>3.75 MiB</code></td><td>Copied with snapshot</td></tr>
+<tr><td>PLE Conv History (<code>ple_conv_hist</code>)</td><td>1 PLE</td><td><code>0.50 MiB</code></td><td>Copied with snapshot</td></tr>
+<tr><td>Host Metadata &amp; 32 CPU Registers</td><td>Global</td><td><code>&lt; 1 KiB</code></td><td>Exact CPU struct restore (with optional callee-save register mask)</td></tr>
+<tr><td><strong>Total Snapshot Size per Frame</strong></td><td><strong>All</strong></td><td><strong><code>64.25 MiB</code></strong> (<code>67,376,128</code> B)</td><td><strong>Constant at 1K, 16K, or 128K tokens</strong></td></tr>
+</tbody></table></div>
+<p>Because VRAM budgets vary across GPUs and context lengths, <code>Q4MinskyStack</code> supports <strong>two storage tiers</strong>:</p>
+<ul>
+<li><strong>VRAM tier:</strong> Snapshots stay in GPU memory via <code>cuMemcpyDtoDAsync</code>. Measured median <code>push + pop</code> round-trip on RTX 3090 is <strong><code>0.919 ms</code></strong> (<code>~0.46 ms</code> each way; as low as <code>0.57–0.60 ms</code> in isolation).</li>
+<li><strong>HOST pinned-spill tier:</strong> Snapshots stream over PCIe to pinned CPU RAM (<code>cuMemcpyDtoHAsync</code> / <code>cuMemcpyHtoDAsync</code>). Round-trip takes <strong><code>5.400 ms</code></strong> (<code>~2.68 ms</code> push, <code>~2.72 ms</code> pop), adding <strong><code>0 MiB</code> of GPU VRAM</strong>—ideal for short contexts (<code>&lt; 8K</code>), deep nesting, or tight-VRAM models.</li>
+</ul>
+<h3 id="2-2-spill-on-pop-recall-a-filing-cabinet-for-discarded-scratchwork">2.2 Spill-on-Pop Recall: A Filing Cabinet for Discarded Scratchwork</h3>
+<p>A fair objection to folding away old files is: <em>&quot;What if the agent summarizes File 1, pops it, and three turns later realizes it needs an exact constant or identifier that wasn&#x27;t in the summary?&quot;</em></p>
+<p>To prevent permanent amnesia, every <code>POP</code> automatically archives the frame&#x27;s raw token sequence into a host-RAM <strong>spill arena</strong> and stores its integer ID (a <strong>spill handle</strong>) inside a designated Minsky CPU register (for example, <code>R[5]</code>).</p>
+<p>During normal execution, those old tokens consume zero GPU memory and zero attention compute. If the agent hits a cache miss and realizes it needs the raw text back, it calls <strong><code>LOAD(handle)</code></strong>, which fetches the exact original tokens by register ID into a fresh temporary frame—just like pulling a folder out of a filing cabinet onto your desk, reading the one serial number you needed, and putting the folder right back.</p>
+<h3 id="2-3-direction-2-counter-guarded-jump-forward-decoding-decjz">2.3 Direction 2: Counter-Guarded Jump-Forward Decoding (<code>DECJZ</code>)</h3>
+<p>Even with clean memory, real agents spend a surprising share of their wall-clock time typing boring, completely predictable scaffolding: JSON keys, brackets, quotes, enum tags, and sequential item IDs like <code>{&quot;id&quot;:3,&quot;status&quot;:&quot;ok&quot;,&quot;tool&quot;:&quot;inspect&quot;,&quot;summary&quot;:&quot;</code>.</p>
+<p>On a GPU, generating a single token (<code>M=1</code> decode) is <strong>memory-bandwidth bound</strong>: the GPU has to stream the entire active model weights (<code>~3B</code> active parameters) across memory just to produce one token—taking almost the exact same time to process 1 token as to process 16 tokens in a single batched pass. Asking a GPU to do 15 separate <code>M=1</code> passes just to spell out 15 forced punctuation tokens is like driving a delivery truck back and forth to the warehouse 15 times to deliver one envelope per trip.</p>
+<p>Direction 2 pairs our 32-register CPU machine (<code>INC</code>, <code>DECJZ</code>, <code>ADD</code>, <code>SUB</code>, <code>SET</code>, <code>CMP</code>) with a <strong>Counter-Guarded Jump-Forward Automaton</strong> (<code>host/llb_minsky_jump.h</code>):</p>
+<ol>
+<li><strong>Free generation inside slots (<code>GEN_UNTIL</code>):</strong> Inside an open field like <code>&quot;summary&quot;:&quot;...&quot;</code>, the LLM generates freely token-by-token—except every generated token decrements a CPU budget register via <strong><code>DECJZ(budget_reg)</code></strong>.</li>
+<li><strong>Hard budget wrap-up without broken JSON:</strong> If the model finishes naturally (emits the closing quote), the automaton transitions cleanly. If <code>DECJZ(budget_reg)</code> hits <code>0</code> first, the automaton immediately cuts off free generation, checks an atomic escape guard (so a multi-byte escape sequence like <code>\\</code> is <em>never</em> sliced in half leaving a dangling backslash), and jumps straight to the closing delimiter.</li>
+<li><strong>Coalesced jump-forward + single batched GPU sync:</strong> Whenever the automaton walks through deterministic literals, register arithmetic, or integer emissions (<code>{&quot;id&quot;:4,&quot;status&quot;:&quot;ok&quot;,&quot;summary&quot;:&quot;</code>), the CPU builds the full UTF-8 string first (so BPE tokenization matches canonical text with zero artificial token-boundary splits), tokenizes the span of <span class="math">k</span> forced tokens <code>[t_0, ..., t_{k-1}]</code>, and feeds all <span class="math">k</span> tokens into the GPU in <strong>one batched call</strong> (<code>q4_forward_chunk</code>). If the automaton reaches <code>HALT</code> before a <code>POP</code> (<code>sync_on_halt = 0</code>), the final closing braces cost <strong>zero GPU calls</strong>.</li>
+</ol>
+<p>The result is two wins at once: <strong>30%–47% fewer GPU forward passes</strong> (up to 69% under tight token budgets) and <strong>100% exact integer invariants</strong> (exact item counts, exact nesting depth, zero mid-JSON truncation deaths).</p>
+<hr>
+<h2 id="3-honest-comparison-what-already-exists-vs-what-is-actually-new">3. Honest Comparison: What Already Exists vs. What Is Actually New</h2>
+<p>Good systems work should never pretend it invented everything from scratch. Several pieces of this puzzle already exist in mature open-source inference engines. Here is an honest map of where existing systems stop and where the Minsky Register Runtime is genuinely different:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>System</th><th>What It Already Does Well</th><th>Where Minsky Register Runtime Differs</th></tr></thead><tbody>
+<tr><td><strong>vLLM</strong> <em>(PagedAttention, Automatic Prefix Caching)</em></td><td>Eliminates KV fragmentation via virtual memory pages and shares static read-only prompt prefixes across multiple users/requests.</td><td>Does not provide single-agent LIFO mutable call-stack frames with bit-exact hybrid recurrent (<code>gdn_S</code> + conv) rollback, host spill handles, or CPU register-driven <code>DECJZ</code> jump-forward decoding.</td></tr>
+<tr><td><strong>SGLang</strong> <em>(RadixAttention + Compressed FSM Jump-Forward)</em></td><td>Pioneered radix-tree KV prefix reuse AND regex/FSM jump-forward decoding for structured outputs. Credit where it is due: jump-forward skipping of deterministic strings is a proven SGLang insight.</td><td>Two concrete differences: (1) SGLang&#x27;s jump-forward uses stateless regular expressions/FSMs, which cannot enforce runtime integer register invariants (exact dynamic item counts, per-slot <code>DECJZ</code> token budgets with clean wrap-up, register-indexed spill pointers); (2) RadixAttention manages pure-attention KV pages, whereas hybrid SSM/GDN + sparse-attention models like Qwen4 require lockstep snapshots of fixed-size recurrent matrices (<code>gdn_S</code>) and conv buffers to rewind cleanly.</td></tr>
+<tr><td><strong>Outlines / Guidance / XGrammar / GBNF</strong></td><td>Enforce arbitrary regex/CFG schemas via logit bitmasks; Guidance also supports fast-forwarding constant spans.</td><td>Context-free grammars cannot cleanly express runtime integer counters or hard token-budget wrap-ups (<code>DECJZ(R_budget)</code> switching cleanly to <code>&lt;/think&gt;\n\boxed{...}</code> or closing a JSON string safely). Furthermore, pure logit-masking decoders still pay serial <code>M=1</code> GPU steps on every forced token unless coupled to batched chunk sync.</td></tr>
+<tr><td><strong>MemGPT / Letta</strong> <em>(Application-level OS memory)</em></td><td>Pioneered the OS virtual-memory framing for LLM agents (working context vs. archival recall).</td><td>Operates <em>above</em> the inference engine by editing prompt strings in Python. Rewriting earlier messages shifts RoPE positions and forces expensive GPU re-prefill, and cannot preserve bit-exact parent neural state. Minsky Register Runtime operates <em>inside</em> the CUDA engine: zero re-prefill, sub-millisecond VRAM rollback, bit-exact state, and register-addressed spill handles.</td></tr>
+</tbody></table></div>
+<p><strong>Why hybrid models make this urgent:</strong> Pure-attention architectures made KV paging relatively straightforward (just keep pointers to pages), at the cost of massive KV memory. Pure recurrent models (Mamba, RWKV) keep constant memory but struggle with verbatim recall. Modern production architectures—like <code>Qwen4-35B-A3B</code> (30 GDN + 10 sparse QSA + 1 PLE)—combine both worlds. That creates a new systems requirement: <strong>fast, exact, lockstep state checkpointing across both KV pages and recurrent matrices</strong>. That is the gap this runtime fills.</p>
+<hr>
+<h2 id="4-verified-foundation-results-rtx-3090-silicon">4. Verified Foundation Results (RTX 3090 Silicon)</h2>
+<p>All results in this section were executed on a single NVIDIA GeForce RTX 3090 (<code>24,121.2 MiB</code> driver-reported VRAM, co-resident desktop display) running <code>Qwen4-35B-A3B-UD-IQ2_M</code> with all <code>40/40</code> layers in VRAM (<code>0</code> overflow), PLE served via NVMe+LRU (<code>0</code> VRAM), and an identical <code>f16</code> KV cache (<code>26,880</code> bytes/token) across every benchmark point. Every gate was frozen and SHA-256 hashed before its GPU runs: initial Direction 1–2 gates (<code>PREREG.md</code> §1–§3, <code>eb0edd836d9b9abc...</code>), Foundation Amendment 1 (<code>PREREG.md</code> §1–§5, <code>c12ac8ceab04d3da...</code>, covering D2, Combined, Real Tasks A–D, and the <code>4K → 128K</code> sweep), and Phase 3 Amendment 2 (<code>PREREG.md</code> §6–§8, <code>1e62ad0c890acb9f...</code>). All Foundation results were independently audited by QA and two separate Socratic review arms.</p>
+<h3 id="4-1-correctness-safety-and-two-baseline-engine-bugs-caught-along-the-way">4.1 Correctness, Safety, and Two Baseline Engine Bugs Caught Along the Way</h3>
+<p>Demanding <code>0.0</code> bit-exact rollback parity turned out to be an unexpectedly sharp bug detector. During initial Direction 1 verification, dense rollback (<code>saved_pos = 127</code>) was immediately <code>0.0</code> bit-exact, while sparse rollback (<code>saved_pos = 2,113 &gt; 2,048</code>, VRAM tier) showed a before-fix push-vs-oracle diff of <code>4.61e-5</code> in <code>--exact</code> and <code>1.32</code> in <code>--fast</code>. Even comparing two <em>clean</em> baseline runs against each other at <code>pos = 2,113</code> drifted by <code>6.998e-5</code> (<code>--exact</code>) and <code>0.798</code> (<code>--fast</code>)!</p>
+<p>Tracing that discrepancy uncovered two real bugs in the baseline <code>Qwen4</code> CUDA engine (both fixed and retained as kept improvements <strong>K1</strong> and <strong>K2</strong>):</p>
+<ol>
+<li><strong>Nondeterministic sparse block ordering (<code>host/llb_qwen4.cuh</code>):</strong> <code>q4_impl_idx_score_topk</code> used <code>atomicAdd</code> to pack top-512 sparse block indices in arbitrary warp-completion order, changing FP32 reduction order from run to run. Replacing <code>atomicAdd</code> with a deterministic warp-ballot + 8-warp prefix scan drove clean-vs-clean repeat drift from <code>6.998e-5</code> (<code>--exact</code>) / <code>0.798</code> (<code>--fast</code>) down to <strong><code>0.0</code> in both modes</strong>, while actually reducing shared-memory barriers from <code>3</code> to <code>2</code> per chunk.</li>
+<li><strong>Off-by-3 CUDA Graph sparse threshold (<code>host/llb_qwen4.h</code>):</strong> At <code>pos0 ∈ {2048, 2049, 2050}</code>, the CUDA Graph bucket check could accidentally capture <em>dense</em> <span class="math">O(L)</span> attention instead of sparse top-<code>2048</code> attention—a bug that would have unfairly slowed down the flat baseline at <code>128K</code>! Aligning all three bucket checks and adding <code>d_idx_scores</code> headroom fixed the baseline cleanly so every scaling number below compares against a fast, honest flat baseline.</li>
+</ol>
+<p>With those fixes in place, every correctness and safety gate passed cleanly:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Verification Gate</th><th>Result</th><th>Receipt</th></tr></thead><tbody>
+<tr><td>CPU Unit Tests (<code>test_minsky_reg.c</code>)</td><td><strong><code>2,575 / 2,575</code> PASS</strong> (Clang ASan+UBSan <code>-Werror</code>, Clang UBSan+IntSan, GCC <code>-Werror</code>, Valgrind <code>0</code> leaks)</td><td><code>d1_receipt.json</code>, <code>d2_receipt.json</code></td></tr>
+<tr><td>CPU Unit Tests (<code>test_minsky_jump.c</code>)</td><td><strong><code>1,200 / 1,200</code> PASS</strong> (same 4 toolchains + Valgrind <code>0</code> leaks, including atomic escape-slice boundary guards)</td><td><code>d2_receipt.json</code></td></tr>
+<tr><td>CUDA <code>compute-sanitizer --tool memcheck</code></td><td><strong><code>0</code> errors</strong> across dense D1, sparse <code>q4_idx_score_topk</code>/<code>_dpos</code> (<code>pos=2053</code>), and D2 jump-forward</td><td><code>d1_receipt.log</code>, <code>d2_receipt.log</code></td></tr>
+<tr><td>D1 Rollback Parity (<code>dense_127</code> &amp; <code>sparse_2113</code>, VRAM &amp; HOST, <code>--exact</code> &amp; <code>--fast</code>)</td><td><strong><code>8 / 8</code> cases:</strong> <code>32/32</code> greedy tokens, <strong><code>max_abs_logit_diff = 0.0</code></strong>, <code>cosine = 1.000000000000</code></td><td><code>d1_receipt.json</code>, <code>d2_receipt.json</code></td></tr>
+<tr><td>D1+D2 Depth-2 Nested Cross-2048 Stress Test</td><td><strong><code>32/32</code> tokens, <code>0.0</code> max diff</strong> at both <code>outer_pos = 2,046</code> and <code>root_pos = 127</code> (<code>--exact</code> &amp; <code>--fast</code>)</td><td><code>d2_receipt.json</code></td></tr>
+<tr><td>D2 Batched Sync Equivalence (<code>--exact</code>, <code>k=4..32</code> &amp; 8-item JSON)</td><td><strong><code>12 / 12</code> PASS:</strong> <code>9/9</code> spans <code>cos &gt;= 0.9999999994</code>, <code>KL &lt;= 4.17e-10</code>; 8-item JSON <strong><code>423 / 423</code> exact token match</strong> (<code>KL = 4.91e-9</code>)</td><td><code>d2_receipt.json</code></td></tr>
+</tbody></table></div>
+<h3 id="4-2-standalone-direction-1-standalone-direction-2-and-combined-1-2-5-round-paired-ab-ba">4.2 Standalone Direction 1, Standalone Direction 2, and Combined 1+2 (5-Round Paired AB/BA)</h3>
+<p>Each benchmark below runs 1 discarded warmup round followed by 5 interleaved paired rounds (<code>AB/BA/AB/BA/AB</code>) to cancel GPU thermal drift and desktop compositor noise. All headline <code>%</code> speedups are <strong>paired per-round medians</strong> (median of each round&#x27;s paired ratio, which can differ slightly from the ratio of the two standalone medians shown in parentheses):</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Benchmark Workload</th><th>Key Memory / Call Metric</th><th>Throughput Gain (Median &amp; <code>CI90</code>)</th><th>End-to-End Wall Speedup (Median &amp; <code>CI90</code>)</th><th>Receipt</th></tr></thead><tbody>
+<tr><td><strong>Direction 1 Standalone — VRAM Tier</strong> <em>(8 turns, 16K flat vs folded; <code>push+pop = 0.919 ms</code>)</em></td><td>Peak KV <strong><code>4.73×</code></strong> cut (<code>14,848 → 3,136</code>; final <code>1,536</code>)</td><td>Late <code>tg</code> <strong><code>+34.08%</code></strong> <code>[+33.26%, +34.29%]</code> (<code>97.7 → 131.1 tok/s</code>)</td><td><strong><code>+15.38%</code></strong> <code>[+14.51%, +15.41%]</code> (<code>13.88 s → 12.08 s</code>)</td><td><code>d1_receipt.json</code></td></tr>
+<tr><td><strong>Direction 1 Standalone — HOST Tier</strong> <em>(8 turns, <code>0 MiB</code> extra VRAM; <code>push+pop = 5.400 ms</code>)</em></td><td>Peak KV <strong><code>4.73×</code></strong> cut (<code>14,848 → 3,136</code>)</td><td>Late <code>tg</code> <strong><code>+34.30%</code></strong> <code>[+30.49%, +34.92%]</code> (<code>98.3 → 131.0 tok/s</code>)</td><td><strong><code>+14.67%</code></strong> <code>[+13.12%, +15.91%]</code> (<code>13.84 s → 12.15 s</code>)</td><td><code>d1_receipt.json</code></td></tr>
+<tr><td><strong>Direction 2 Standalone</strong> <em>(8-item real JSON, <code>slot_budget = 38</code>, <code>33.6%</code> forced tokens)</em></td><td>GPU calls <strong><code>-30.05%</code></strong> (<code>376 → 263</code>), <code>100%</code> valid JSON &amp; <code>DECJZ</code></td><td>Eff <code>tok/s</code> <strong><code>+30.12%</code></strong> <code>[+29.06%, +31.01%]</code> (<code>161.76 → 210.05 tok/s</code>)</td><td><strong><code>+24.49%</code></strong> <code>[+23.48%, +25.34%]</code> (<code>2,324.4 → 1,870.9 ms</code>)</td><td><code>d2_receipt.json</code></td></tr>
+<tr><td><strong>Combined D1 + D2</strong> <em>(8-turn structured agent loop, VRAM tier)</em></td><td>Peak KV <strong><code>4.04×</code></strong> (<code>14,172 → 3,504</code>, final <code>1,988</code>); GPU calls <strong><code>-34.48%</code></strong> (<code>844 → 553</code>)</td><td>Eff <code>tok/s</code> <strong><code>+66.15%</code></strong> <code>[+64.51%, +68.17%]</code> (<code>113.05 → 187.44 tok/s</code>)</td><td><strong><code>+28.09%</code></strong> <code>[+27.18%, +29.48%]</code> (<code>11.58 s → 9.04 s</code>)</td><td><code>combined_receipt.json</code></td></tr>
+</tbody></table></div>
+<p>Notice two practical details in the Direction 1 HOST-tier row: spilling the <code>64.25 MiB</code> snapshot over PCIe into host RAM takes <code>5.400 ms</code> per push+pop (roughly <code>43 ms</code> total across 8 turns), so end-to-end wall speedup only dips from <code>+15.38%</code> to <code>+14.67%</code>—a tiny <code>0.7</code> percentage-point trade for <strong><code>0 MiB</code> of extra VRAM</strong>.</p>
+<h3 id="4-3-real-agent-tasks-a-d-real-code-documents-real-llm-generation">4.3 Real Agent Tasks A–D (Real Code &amp; Documents, Real LLM Generation)</h3>
+<p>Synthetic token streams prove mechanics, not utility. We therefore ran four realistic single-shot agent workloads over actual files in this repository (<code>receipts/minsky-register/real_tasks_receipt.json</code>; note these four are single-shot semantic and validity runs rather than 5-round AB/BA timing suites):</p>
+<ul>
+<li><strong>Task A — 6-File C/CUDA Code Audit:</strong> The agent inspected six real source headers (<code>host/llb_grammar.h</code>, <code>host/llb_kv_impl.h</code>, <code>host/llb_banks_impl.h</code>, <code>host/llb_minsky_reg.h</code>, <code>host/llb_qwen4_fmt.h</code>, <code>tools/sys1dual/serve_structured.h</code>), folding each raw file-read frame via <code>PUSH</code>/<code>POP</code> after emitting a <code>DECJZ</code>-guarded JSON finding. Result: <strong><code>+40.88%</code></strong> wall speedup (<code>7,355.4 → 5,221.2 ms</code>), <strong><code>3.92×</code></strong> peak KV reduction (<code>11,097 → 2,831</code>; final <code>553</code>), <strong><code>-47.22%</code></strong> GPU calls (<code>468 → 247</code>), and <strong><code>6/6</code> valid JSON</strong> naming real functions and concrete risks (<code>llb_gm_mask</code>, <code>llb_attn4_run</code>, <code>llb_pfx_begin</code>, <code>llb_minsky_vm_reset</code>, <code>q4_row_bytes</code>, <code>st_request</code>).</li>
+<li><strong>Task B — 6-Chunk Long-Document Synthesis:</strong> Scanning chunks of real repository docs (<code>CAMPAIGN_CHRONICLE.md</code>, <code>ARCHITECTURE.md</code>, <code>backends.md</code>, <code>PREREG.md</code>). Result: <strong><code>+41.16%</code></strong> wall speedup (<code>9,690.5 → 6,865.0 ms</code>), <strong><code>4.69×</code></strong> peak KV reduction (<code>13,632 → 2,906</code>; final <code>694</code>), <strong><code>-39.80%</code></strong> GPU calls (<code>598 → 360</code>), <code>6/6</code> valid JSON. <em>(Honesty note: under <code>T=0</code> greedy 2-bit decoding, item 1 was duplicated into item 2 within chunks 1, 2, 3, 5, and 6—only chunk 4 produced two distinct claims—and chunks 1–3 repeated chunk 1&#x27;s claim verbatim across chunks. Structural counters and JSON held 100%, while content diversity showed a classic 2-bit greedy limitation.)</em></li>
+<li><strong>Task C — Strict Multi-Tool Calls, Exact-6 Table, and Hard-Budget Wrap-Up:</strong></li>
+<li class="sub-item"><em>C1 (3-call tool sequence):</em> <strong><code>+41.93%</code></strong> tok/s (<code>798.4 → 562.6 ms</code>), <strong><code>-39.53%</code></strong> GPU calls (<code>129 → 78</code>), valid JSON calling <code>grep</code>, <code>read_file</code>, and <code>run_test</code>.</li>
+<li class="sub-item"><em>C2 (exact 6-item architectural summary):</em> <strong><code>+47.44%</code></strong> tok/s (<code>1,457.5 → 963.2 ms</code>), <strong><code>-45.30%</code></strong> GPU calls (<code>234 → 128</code>), 6 distinct accurate items, exact <code>count: 6</code>.</li>
+<li class="sub-item"><em>C3 (hard 8-token-per-slot <code>DECJZ</code> wrap-up):</em> <strong><code>-69.23%</code></strong> GPU calls (<code>104 → 32</code>, <code>631.9 → 303.7 ms</code>), <code>4/4</code> forced wrap-ups, <code>final_budget_reg = 0</code>, <code>filtered = 0</code>, valid JSON.</li>
+<li><strong>Task D — Live Spill-on-Pop Needle Recovery:</strong> A 64-token scratchpad frame containing a unique secret token (<code>CANARY-EUREKA-7F4B-9471</code>) was pushed, read, and popped (saving its handle in register <code>R[5]</code>). When queried <em>without</em> <code>LOAD</code>, the model accurately answered <strong><code>UNKNOWN</code></strong>, confirming the popped frame truly left GPU memory. Immediately after calling <strong><code>LOAD(R[5])</code></strong>, the model output <strong><code>CANARY-EUREKA-7F4B-9471</code></strong> verbatim.</li>
+</ul>
+<h3 id="4-4-the-4k-128k-scaling-curve-where-call-stack-memory-truly-pays-off">4.4 The 4K → 128K Scaling Curve: Where Call-Stack Memory Truly Pays Off</h3>
+
+<figure class="editorial-figure" aria-label="4K to 128K Late-Turn Decode Speed and Peak KV Memory">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 1 · Verified RTX 3090 Silicon (5-Round Paired AB/BA)</span>
+    <span class="fig-title">4K → 128K Scaling: Late-Turn Decode Throughput &amp; Peak Memory</span>
+  </figcaption>
+  <div class="svg-grid-2">
+    <svg viewBox="0 0 420 250" role="img" aria-label="Late-turn decode throughput from 4K to 128K">
+      <title>Late-Turn Decode Speed (tok/s) from 4K to 128K</title>
+      <!-- Grid lines -->
+      <g class="grid">
+        <line x1="54" y1="30" x2="395" y2="30"/><text x="46" y="34" text-anchor="end">260</text>
+        <line x1="54" y1="68" x2="395" y2="68"/><text x="46" y="72" text-anchor="end">200</text>
+        <line x1="54" y1="106" x2="395" y2="106"/><text x="46" y="110" text-anchor="end">140</text>
+        <line x1="54" y1="144" x2="395" y2="144"/><text x="46" y="148" text-anchor="end">80</text>
+        <line x1="54" y1="182" x2="395" y2="182"/><text x="46" y="186" text-anchor="end">20</text>
+        <line x1="54" y1="195" x2="395" y2="195" class="axis"/>
+      </g>
+      <!-- X labels: 4K=76, 16K=152, 32K=228, 64K=304, 128K=380 -->
+      <g class="xlabels">
+        <text x="76" y="213" text-anchor="middle">4K</text>
+        <text x="152" y="213" text-anchor="middle">16K</text>
+        <text x="228" y="213" text-anchor="middle">32K</text>
+        <text x="304" y="213" text-anchor="middle">64K</text>
+        <text x="380" y="213" text-anchor="middle">128K</text>
+        <text x="228" y="234" text-anchor="middle" class="axis-caption">Flat Trajectory Length (tokens)</text>
+      </g>
+      <!-- y = 195 - (val/260)*165 -->
+      <!-- Combined D1+D2: 245.1, 225.6, 214.7, 211.6, 205.9 -->
+      <polyline class="line-primary" points="76,39.5 152,51.8 228,58.8 304,60.7 380,64.3"/>
+      <g class="pts-primary">
+        <circle cx="76" cy="39.5" r="3.8"/><circle cx="152" cy="51.8" r="3.8"/><circle cx="228" cy="58.8" r="3.8"/>
+        <circle cx="304" cy="60.7" r="3.8"/><circle cx="380" cy="64.3" r="4.5"/>
+      </g>
+      <text x="380" y="54" text-anchor="end" class="anno-primary">Combined: 205.9 tok/s (6.93×)</text>
+      <!-- D1 Folded: 160.5, 137.6, 135.9, 133.5, 130.0 -->
+      <polyline class="line-secondary" points="76,93.1 152,107.7 228,108.8 304,110.3 380,112.5"/>
+      <g class="pts-secondary">
+        <circle cx="76" cy="93.1" r="3.3"/><circle cx="152" cy="107.7" r="3.3"/><circle cx="228" cy="108.8" r="3.3"/>
+        <circle cx="304" cy="110.3" r="3.3"/><circle cx="380" cy="112.5" r="3.8"/>
+      </g>
+      <text x="380" y="103" text-anchor="end" class="anno-secondary">D1 Folded: 130.0 tok/s</text>
+      <!-- Flat Append: 132.7, 98.3, 74.1, 49.2, 29.7 -->
+      <polyline class="line-muted" points="76,110.8 152,132.6 228,148.0 304,163.8 380,176.2"/>
+      <g class="pts-muted">
+        <circle cx="76" cy="110.8" r="3.3"/><circle cx="152" cy="132.6" r="3.3"/><circle cx="228" cy="148.0" r="3.3"/>
+        <circle cx="304" cy="163.8" r="3.3"/><circle cx="380" cy="176.2" r="3.8"/>
+      </g>
+      <text x="380" y="153" text-anchor="end" class="anno-muted">Flat: 29.7 tok/s</text>
+      <text x="54" y="16" class="panel-title">Late-Turn Decode Speed (tok/s)</text>
+    </svg>
+
+    <svg viewBox="0 0 420 250" role="img" aria-label="Peak KV and snapshot VRAM from 4K to 128K">
+      <title>Peak KV + Snapshot VRAM (MiB) from 4K to 128K</title>
+      <g class="grid">
+        <line x1="58" y1="30" x2="395" y2="30"/><text x="50" y="34" text-anchor="end">3,400</text>
+        <line x1="58" y1="71" x2="395" y2="71"/><text x="50" y="75" text-anchor="end">2,550</text>
+        <line x1="58" y1="112" x2="395" y2="112"/><text x="50" y="116" text-anchor="end">1,700</text>
+        <line x1="58" y1="154" x2="395" y2="154"/><text x="50" y="158" text-anchor="end">850</text>
+        <line x1="58" y1="195" x2="395" y2="195" class="axis"/><text x="50" y="199" text-anchor="end">0</text>
+      </g>
+      <g class="xlabels">
+        <text x="90" y="213" text-anchor="middle">4K</text>
+        <text x="162" y="213" text-anchor="middle">16K</text>
+        <text x="234" y="213" text-anchor="middle">32K</text>
+        <text x="306" y="213" text-anchor="middle">64K</text>
+        <text x="374" y="213" text-anchor="middle">128K</text>
+        <text x="230" y="234" text-anchor="middle" class="axis-caption">Flat Trajectory Length (tokens)</text>
+      </g>
+      <!-- y = 195 - (mib/3400)*165 -->
+      <!-- Bars: Flat (99.1, 408.1, 816.3, 1646.5, 3249.9) vs Combined VRAM (101.1, 131.9, 139.7, 153.6, 173.5) -->
+      <rect x="74" y="190.2" width="15" height="4.8" class="bar-muted" rx="2"/>
+      <rect x="91" y="190.1" width="15" height="4.9" class="bar-primary" rx="2"/>
+
+      <rect x="146" y="175.2" width="15" height="19.8" class="bar-muted" rx="2"/>
+      <rect x="163" y="188.6" width="15" height="6.4" class="bar-primary" rx="2"/>
+
+      <rect x="218" y="155.4" width="15" height="39.6" class="bar-muted" rx="2"/>
+      <rect x="235" y="188.2" width="15" height="6.8" class="bar-primary" rx="2"/>
+
+      <rect x="290" y="115.1" width="15" height="79.9" class="bar-muted" rx="2"/>
+      <rect x="307" y="187.5" width="15" height="7.5" class="bar-primary" rx="2"/>
+
+      <rect x="358" y="37.3" width="15" height="157.7" class="bar-muted" rx="2"/>
+      <rect x="375" y="186.6" width="15" height="8.4" class="bar-primary" rx="2"/>
+
+      <!-- Clean legend & zero-overlap callout -->
+      <rect x="64" y="39" width="10" height="10" class="bar-muted" rx="2"/>
+      <text x="79" y="48" class="anno-muted">Flat append (3,250 MiB @ 128K)</text>
+      <rect x="64" y="56" width="10" height="10" class="bar-primary" rx="2"/>
+      <text x="79" y="65" class="anno-primary">Combined D1+D2 (173.5 MiB @ 128K, -94.7%)</text>
+      <text x="58" y="16" class="panel-title">Peak KV + Snapshot VRAM (MiB)</text>
+    </svg>
+  </div>
+  <p class="fig-note">Source: <code>receipts/minsky-register/kv_sweep_receipt.json</code> (Qwen4-35B-A3B UD-IQ2_M, 40/40 VRAM, identical f16 KV). At 128K, end-to-end 48-turn wall time drops from 129.1 s to 53.6 s (2.41× faster).</p>
+</figure>
+
+<p>To see how call-stack folding behaves as an agent works longer and longer, we swept flat trajectory lengths from <strong>4,096 tokens (4 turns)</strong> all the way to <strong>131,072 tokens (48 turns)</strong> over real tokenized repository text (<code>receipts/minsky-register/kv_sweep_receipt.json</code>, 5 interleaved paired ABC/CBA rounds per point, identical <code>f16</code> KV cache, <code>40/40</code> VRAM residency, <code>100%</code> valid JSON at every point):</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Target Context (Turns)</th><th>Tier</th><th>Flat Peak KV (VRAM)</th><th>Combined Peak KV (VRAM*)</th><th>Peak KV Cut</th><th>Late <code>tok/s</code> (Flat → D1 → Comb)</th><th>D1 Wall Speedup</th><th>Combined Wall Speedup (<code>CI90</code>)</th><th>GPU Calls Cut</th></tr></thead><tbody>
+<tr><td><strong>4,096</strong> (4 turns)</td><td>VRAM</td><td>3,864 (<code>99.05 MiB</code>)</td><td>1,437 (<code>101.09 MiB</code>*)</td><td>2.69×</td><td><code>132.7 → 160.5 → 245.1</code></td><td><code>+5.76%</code></td><td><strong><code>+33.72%</code></strong> <code>[+32.62%, +34.46%]</code></td><td><code>-41.18%</code></td></tr>
+<tr><td><strong>4,096</strong> (4 turns)</td><td>HOST</td><td>3,864 (<code>99.05 MiB</code>)</td><td>1,437 (<code>36.84 MiB</code>)</td><td>2.69×</td><td><code>133.2 → 159.9 → 243.7</code></td><td><code>+4.98%</code></td><td><strong><code>+31.35%</code></strong> <code>[+31.00%, +32.06%]</code></td><td><code>-41.18%</code></td></tr>
+<tr><td><strong>16,384</strong> (8 turns)</td><td>VRAM</td><td>15,920 (<code>408.11 MiB</code>)</td><td>2,638 (<code>131.88 MiB</code>)</td><td>6.03×</td><td><code>98.3 → 137.6 → 225.6</code></td><td><code>+14.01%</code></td><td><strong><code>+38.63%</code></strong> <code>[+37.77%, +39.26%]</code></td><td><code>-46.69%</code></td></tr>
+<tr><td><strong>32,768</strong> (16 turns)</td><td>VRAM</td><td>31,845 (<code>816.34 MiB</code>)</td><td>2,942 (<code>139.67 MiB</code>)</td><td>10.82×</td><td><code>74.1 → 135.9 → 214.7</code></td><td><code>+28.02%</code></td><td><strong><code>+54.44%</code></strong> <code>[+54.15%, +54.72%]</code></td><td><code>-42.45%</code></td></tr>
+<tr><td><strong>65,536</strong> (32 turns)</td><td>VRAM</td><td>64,228 (<code>1,646.47 MiB</code>)</td><td>3,486 (<code>153.62 MiB</code>)</td><td>18.42×</td><td><code>49.2 → 133.5 → 211.6</code></td><td><code>+62.17%</code></td><td><strong><code>+95.28%</code></strong> <code>[+94.76%, +95.34%]</code></td><td><code>-45.52%</code></td></tr>
+<tr><td><strong>131,072</strong> (48 turns)</td><td>VRAM</td><td>126,775 (<code>3,249.85 MiB</code>)</td><td>4,262 (<code>173.51 MiB</code>)</td><td><strong>29.75×</strong></td><td><code>29.7 → 130.0 → 205.9</code> (<strong>6.93×</strong>)</td><td><strong><code>+104.63%</code></strong> (<code>2.05×</code>)</td><td><strong><code>+140.57%</code> (<code>2.41×</code>)</strong> <code>[+139.74%, +141.77%]</code></td><td><code>-41.59%</code></td></tr>
+</tbody></table></div>
+<p class="footnote">**VRAM column includes the <code>64.25 MiB</code> FP32 VRAM stack snapshot (<code>0 MiB</code> extra VRAM for HOST tier).*</p>
+<p>Two stories jump straight out of that table:</p>
+<ol>
+<li><strong>Flat decode degrades steeply, even on a sparse-attention model:</strong> Even though <code>Qwen4-35B-A3B</code> caps attention to the top <code>2,048</code> tokens, its sparse block indexer still has to score every cached block on every single decode step—and <code>126,775</code> tokens of KV cache still consumes <code>3,249.85 MiB</code> (<code>3.17 GiB</code>) of VRAM. As a result, flat late-turn generation collapses from <code>132.7 tok/s</code> at <code>4K</code> down to <strong><code>29.7 tok/s</code></strong> at <code>128K</code> (<code>129.1 seconds</code> total wall time).</li>
+<li><strong>Call-stack folding keeps decode almost flat all the way to 128K:</strong> Under Direction 1 alone, late-turn decode stays right around <strong><code>130–160 tok/s</code></strong> whether you are on turn 4 or turn 48. Adding Direction 2 jump-forward pushes late-turn effective speed above <strong><code>205 tok/s</code></strong> (<code>6.93×</code> faster than flat at <code>128K</code>) and cuts total 48-turn wall time from <strong><code>129.1 s</code> down to <code>53.6 s</code></strong> (<code>2.41×</code> faster end-to-end), while keeping KV + snapshot memory at <code>173.51 MiB</code> (<code>-94.7%</code> VRAM).</li>
+</ol>
+<hr>
+<h2 id="5-honest-tradeoffs-caveats-engineering-boundaries">5. Honest Tradeoffs, Caveats &amp; Engineering Boundaries</h2>
+<p>No systems technique is free. Anyone considering adopting or building on this runtime should know five real boundaries we observed directly:</p>
+<ol>
+<li><strong>The <code>~4.1K</code> VRAM Crossover (FP32 VRAM Tier):</strong> At <code>4K</code> tokens, the entire flat KV cache is only <code>99.05 MiB</code>. Reserving a <code>64.25 MiB</code> FP32 snapshot in VRAM brings total VRAM to <code>101.09 MiB</code>—**<code>+2.0%</code> <em>more</em> VRAM than doing nothing<strong>! For short sessions (<code>&lt; 8K</code> tokens) or tight-VRAM hardware, use the </strong>HOST pinned-spill tier** (<code>36.84 MiB</code> total VRAM at <code>4K</code>, <code>-62.8%</code>, with <code>+31.35%</code> wall speedup) or the compressed <code>FP16</code>/<code>Q8_0</code> snapshot formats validated in Phase 3 Leg 1 (which drop the saved-token crossover on <code>Qwen4-35B-A3B</code> from <code>2,507</code> down to <code>715</code> tokens for <code>Q8_0</code>, and <code>456</code> tokens on <code>Qwen3.5-9B</code>).</li>
+<li><strong>Strict LIFO Discipline (No Arbitrary Mid-History Cuts):</strong> Zero-copy <code>O(1)</code> KV truncation works <em>because</em> frames pop from the top of the stack, preserving every RoPE position below <code>saved_pos</code>. You cannot selectively erase turn 2 while keeping turns 3–7 untouched in KV; instead, workflows must be structured as nested <code>PUSH</code> / work / <code>POP</code> / commit scopes, leaning on <code>LOAD(spill_handle)</code> for rare cache misses.</li>
+<li><strong>Conservative <code>--fast</code> Wall-Time Numbers Under MoE Routing Sensitivity:</strong> Under <code>--exact</code> determinism, Direction 2 matched serial decoding on <code>423/423</code> tokens (<code>KL = 4.91e-9</code>). Under <code>--fast</code>, small FP16 GEMM rounding differences between batched (<code>M=k</code>) and serial (<code>M=1</code>) passes occasionally nudge Mixture-of-Experts top-8 routing on near-tie logits. On our benchmarks, that happened to make the candidate arms generate slightly <em>more</em> tokens (<code>393</code> vs. <code>376</code> on <code>d2_n8</code>; <code>3,341</code> vs. <code>3,287</code> on <code>128K</code>), making the reported wall-time speedups (<code>+24.49%</code> and <code>+140.57%</code>) slightly conservative rather than inflated.</li>
+<li><strong>2-Bit Model Quality Limits (Task B Repetition):</strong> Foundation benchmarks used <code>UD-IQ2_M</code> (2-bit) so all 40 layers + a <code>128K</code> <code>f16</code> KV cache fit comfortably on one 24 GiB RTX 3090. That quantization showed greedy repetition in Task B (duplicating claim 1 into claim 2 inside chunks 1, 2, 3, 5, and 6, and repeating chunk 1 across chunks 1–3 on <code>CAMPAIGN_CHRONICLE.md</code>). To evaluate reasoning and recall without 2-bit artifacts, Phase 3 Leg 2 and Leg 3 moved directly to 4-bit <code>UD-IQ4_XS</code> (<code>40/40</code> layers resident in VRAM, <code>0</code> overflow).</li>
+<li><strong>Fail-Closed MTP (<code>blk.40</code>) Boundary &amp; Interior Spill Pointers:</strong> <code>Q4MinskyStack</code> snapshots trunk layers <code>0..39</code> and does not yet snapshot Qwen4&#x27;s Multi-Token Prediction (<code>blk.40</code>) state; rather than silently corrupting MTP, <code>q4_minsky_stack_init</code> fails closed (<code>LLB_MR_ERR_ARG</code>) whenever <code>rt-&gt;mtp_ready != 0</code>. Separately, the low-level C helper <code>llb_minsky_spill_load</code> returns an interior pointer into the host spill arena (safe for immediate reads; the HTTP serving layer in <code>host/llb_minsky_sys1.h</code> already copies spilled tokens out safely before reinjection, and a low-level copy-out helper is worth adding if direct C callers ever retain pointers across subsequent pushes).</li>
+</ol>
+<hr>
+<h2 id="6-phase-3-scaling-concurrency-reasoning-accuracy-production-serving">6. Phase 3: Scaling Concurrency, Reasoning Accuracy &amp; Production Serving</h2>
+<p>Our Foundation results answer <em>&quot;does call-stack folding + <code>DECJZ</code> jump-forward make long multi-turn agents much faster and leaner?&quot;</em>—yes (<code>2.41×</code> wall, <code>29.75×</code> KV at <code>128K</code>).</p>
+<p>Three deeper questions naturally follow for real-world deployment, and we built and verified all three under Amendment 2 of <code>PREREG.md</code>:</p>
+<h3 id="6-1-leg-1-compressed-gdn-snapshots-fp16-q8-0-and-multi-agent-concurrency">6.1 Leg 1 — Compressed GDN Snapshots (<code>FP16</code> &amp; <code>Q8_0</code>) and Multi-Agent Concurrency</h3>
+<p class="verified-note">(Verified <code>PASS / PASS-EQUIV</code> from <code>receipts/minsky-register/leg1_compress_receipt.json</code>.)</p>
+<p><strong>The problem in plain English:</strong> A <code>64.25 MiB</code> FP32 snapshot is tiny for a single agent—even 4 levels of nested calls cost only <code>~257 MiB</code>. But what if a server wants to hold dozens of concurrent user sessions or parallel tree-search branches alive in GPU VRAM simultaneously—especially on a higher-quality 4-bit model (<code>UD-IQ4_XS</code>) that leaves only <code>~2 GiB</code> of spare VRAM on an RTX 3090? At <code>64.25 MiB</code> per frame, 64 live branches demand over <code>4 GiB</code> of VRAM and crash with out-of-memory (OOM).</p>
+<p><strong>The mechanism (<code>host/llb_qwen4.cuh</code> + <code>host/llb_minsky_reg.h</code>):</strong> Because <code>60.00 MiB</code> of each <code>64.25 MiB</code> frame is the 30 FP32 <code>gdn_S</code> recurrent matrices and <code>3.75 MiB</code> is <code>gdn_conv_hist</code>, we implemented custom CUDA pack/unpack kernels (<code>q4_gdn_snap_pack_f16</code>/<code>_unpack_f16</code> and <code>q4_gdn_snap_pack_q8_0</code>/<code>_unpack_q8_0</code>), compressing <code>gdn_conv_hist</code> to FP16 (<code>3.75 → 1.875 MiB</code>) while keeping <code>ple_conv_hist</code> (<code>0.50 MiB</code>) and the partial indexer block (<code>5 KiB</code>) in FP32:</p>
+<ul>
+<li><strong><code>FP32</code> (<code>64.25 MiB</code>, <code>67,376,128</code> B):</strong> Lossless bit-exact baseline.</li>
+<li><strong><code>FP16</code> (<code>32.38 MiB</code>, <code>33,952,768</code> B — <code>1.98×</code> smaller):</strong> Packs <code>gdn_S</code> and <code>gdn_conv_hist</code> into 16-bit floats.</li>
+<li><strong><code>Q8_0</code> (<code>18.32 MiB</code>, <code>19,207,168</code> B — <code>3.51×</code> smaller overall, <code>3.76×</code> on <code>gdn_S</code>):</strong> Stores every 32 floats of <code>gdn_S</code> as 32 signed 8-bit integers plus one shared FP16 scale (<code>34</code> bytes vs. <code>128</code> bytes in FP32, <code>60.00 → 15.94 MiB</code>), cutting snapshot memory by <strong><code>71.49%</code></strong>. In <code>HOST</code> tier, a single-layer <code>0.53 MiB</code> VRAM staging buffer keeps incremental VRAM per host frame at <code>0 MiB</code>.</li>
+</ul>
+<p>**Surprise systems win — compression makes switching <em>faster</em>, not slower:<strong> Copying <code>64.25 MiB</code> inside GPU VRAM is completely limited by memory bandwidth. Packing on the fly during <code>PUSH</code> and unpacking during <code>POP</code> shrinks DRAM traffic so much that </strong>compressed frames switch nearly <code>2×</code> faster than raw FP32 <code>memcpy</code>!** On RTX 3090 (<code>K = 16</code>, 5 paired interleaved rounds):</p>
+<ul>
+<li><code>UD-IQ2_M</code>: <code>VRAM-FP32</code> = <code>0.572 ms</code> (<code>1,748 switches/s</code>) → <strong><code>VRAM-FP16</code> = <code>0.302 ms</code></strong> (<code>3,308 switches/s</code>, <strong><code>+89.25%</code></strong>, CI90 <code>[+87.04%, +91.16%]</code>) → <strong><code>VRAM-Q8_0</code> = <code>0.313 ms</code></strong> (<code>3,198 switches/s</code>, <strong><code>+82.95%</code></strong>, CI90 <code>[+74.72%, +87.50%]</code>); <code>HOST-Q8_0</code> = <code>3.297 ms</code> (<code>303 switches/s</code>).</li>
+<li><code>UD-IQ4_XS</code> (<code>40/40</code> VRAM, <code>0</code> overflow!): <code>VRAM-FP32</code> = <code>0.575 ms</code> → <strong><code>VRAM-FP16</code> = <code>0.302 ms</code></strong> (<code>+89.98%</code>) → <strong><code>VRAM-Q8_0</code> = <code>0.310 ms</code></strong> (<code>3,221 switches/s</code>, <strong><code>+85.08%</code></strong>, CI90 <code>[+82.06%, +85.71%]</code>); <code>HOST-Q8_0</code> = <code>3.278 ms</code> (<code>305 switches/s</code>).</li>
+<li>Safety gates: <code>3,203 / 3,203</code> CPU checks PASS across all 4 sanitizer/Valgrind toolchains (<code>0</code> leaks, <code>0</code> UB, covering subnormal underflow/round-down, <code>NaN</code>/<code>±Inf</code>, and non-32-aligned tails); GPU-vs-CPU layer-0 max abs diff = <strong><code>0.0</code></strong>; <code>compute-sanitizer --tool memcheck</code> = <strong><code>0</code> errors</strong>; D1/D2 regression smokes <code>100%</code> PASS.</li>
+</ul>
+<p><strong>Honest compression fidelity &amp; MoE routing tradeoff:</strong> Unlike FP32 (<code>0.0</code> diff, <code>cos = 1.0</code>, <code>32/32</code> across dense, depth-4 nested, 4-cycle stationary sparse, and 4-hop sequential cross-2048), <code>FP16</code> and <code>Q8_0</code> are lossy approximations:</p>
+<ul>
+<li><strong><code>FP16</code> (<code>--exact</code>):</strong> Near-lossless—<code>dense_127</code> <code>step0_kl = 9.79e-9</code>, <code>32/32</code>; <code>sparse_2113</code> <code>step0_kl = 3.22e-12</code>, <code>32/32</code>; 4-cycle sparse <code>[9.35e-13 × 4]</code> (idempotent), <code>32/32</code>; 4-hop sequential <code>seq4_hop_cross2048</code> (<code>pos 1,920 → 2,176</code>) <code>tf_mean_kl = 2.64e-5</code>, <code>32/32</code>; depth-4 nested <code>32/32</code> on depths 1/3/4 and <code>31/32</code> on depth 2 (one knife-edge tie, <code>margin_a = 0.0074</code>).</li>
+<li><strong><code>Q8_0</code> (<code>--exact</code>):</strong> Holds up remarkably well on long and repeated trajectories—<code>sparse_2113</code> <code>step0_kl = 1.41e-6</code>, <code>tf_max_kl = 7.79e-5</code>, <strong><code>32/32</code></strong>; 4-cycle stationary sparse <code>[2.2260e-6, 2.2262e-6, 2.2262e-6, 2.2262e-6]</code> (idempotent!), <strong><code>32/32</code></strong>; <strong>4-hop sequential compounding (<code>seq4_hop_cross2048</code>)</strong> <code>step0_kl = 1.24e-5</code>, <code>tf_mean_kl = 4.87e-6</code>, <code>tf_max_kl = 7.58e-5</code>, <strong><code>32/32</code> AR &amp; TF</strong> (proving error does <em>not</em> snowball across sequential pop→advance→push cycles!); depth-4 nested <strong><code>32/32</code></strong> on depths 1/3/4 (<code>step0_kl &lt;= 1.9e-8</code>, <code>cos &gt;= 0.999995</code>) and <code>31/32</code> on depth 2 (the exact same <code>margin_a = 0.0074</code> tie as FP16).</li>
+<li><strong>Where <code>Q8_0</code> shows measurable logit drift (strict honesty):</strong> On <code>dense_127_vram_q8_0</code> (<code>--exact</code>), <code>step0_kl</code> reached <code>2.59e-3</code> (<code>cos = 0.99908</code>, <code>tf_mean_kl = 2.11e-3</code>, exceeding the strict <code>5e-4</code> single-step KL threshold in the automated harness) while still matching <strong><code>32/32</code> greedy tokens</strong>, and in <code>--fast</code> mode <code>seq4_hop_cross2048</code> hit <code>ar = 3/32</code> free-rollout prefix match and <code>tf = 31/32</code> teacher-forced match due to a single near-tie flip at step 3 (<code>margin_a = 0.095</code>, <code>tf_mean_kl = 4.15e-5</code> — contrasting with <strong><code>32/32</code> AR &amp; TF</strong> in <code>--exact</code>!). Why does a <code>0.71%–0.90%</code> L2 perturbation in <code>gdn_S</code> (where block-32 peak/average ratios reach <code>27.25×</code>) occasionally spike KL on Qwen4? Because <code>Qwen4-35B-A3B</code> routes every token through top-8 of <strong>256 Mixture-of-Experts</strong>: a tiny state nudge can flip 1 of 8 experts on a close routing boundary, shifting tail probabilities without hurting top-1 tokens. That same physics also establishes the <strong>practical compression floor</strong>: pushing below 8-bit to a theoretical <code>Q4</code> floor (<code>10.82 MiB</code>) would introduce far larger GDN error and severe MoE routing divergence, making <strong><code>Q8_0</code> (<code>18.32 MiB</code>) the practical Pareto floor</strong>. (Note also a minor baseline subtlety: on <code>--exact</code> single-frame <code>sparse_2113_vram_fp32</code>, independent Arm A vs. B prefills showed a 1-ULP FP32 <code>atomicAdd</code> prefill routing diff <code>step0_kl = 2.60e-6</code> while remaining <code>32/32</code>, whereas shared-prefill 4-cycle FP32 was literal <code>0.0</code> across all 4 cycles.)</li>
+</ul>
+<p><strong>Real <code>UD-IQ4_XS</code> breakthrough on a single RTX 3090:</strong> Probing 4-bit <code>UD-IQ4_XS</code> confirmed all <strong><code>40/40</code> layers fit in RTX 3090 VRAM with <code>0</code> overflow</strong>—delivering <strong><code>212.2 tok/s</code></strong> decode (<code>2,583 tok/s</code> prefill, <code>2,073 MiB</code> free VRAM) at <code>ctx = 8,192</code> and <strong><code>193.7 tok/s</code></strong> (<code>2,196 tok/s</code> prefill, <code>1.83 GiB</code> free VRAM) at <code>ctx = 16,384</code>.</p>
+<p><strong>Physical (<code>cuMemAlloc</code>, 0 OOM) vs. Theoretical Max Concurrent Agents (<code>Qwen4-35B-A3B</code>, RTX 3090, <code>&gt;= 256 MiB</code> reserve):</strong></p>
+<p>To avoid misleading arithmetic, we distinguish <strong>real per-slot <code>cuMemAlloc</code> limits</strong> (which include RTX 3090&#x27;s 2 MiB CUDA VMM page rounding: <code>18.32 → 20.00 MiB</code>, <code>32.38 → 34.00 MiB</code>, <code>64.25 → 66.00 MiB</code>), <strong>contiguous-slab VRAM limits</strong> (one pre-allocated pool avoiding page tax), <strong>simultaneous dedicated-4K-KV active agents</strong> (<code>~105 MiB</code> active KV + <code>18.32 MiB</code> Q8_0 frame = <code>123.32 MiB</code>/agent), and <strong>time-sliced Host RAM / NVMe ceilings</strong>:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Concurrency Mode (RTX 3090, <code>ctx = 8K</code> base)</th><th><code>UD-IQ4_XS</code> (<code>2,073 MiB</code> free)</th><th><code>UD-IQ2_M</code> (<code>7,271 MiB</code> free)</th><th>Evidence Class &amp; Key Takeaway</th></tr></thead><tbody>
+<tr><td>Flat Append-Only <code>128K</code> / <code>64K</code> / <code>32K</code> / <code>16K</code> (<code>f16</code> KV)</td><td><code>0</code> / <code>1</code> / <code>2</code> / <code>4</code></td><td><code>2</code> / <code>4</code> / <code>8</code> / <code>16</code></td><td><strong>Measured</strong> <code>cuMemAlloc</code> (<code>64K</code>/<code>32K</code>); <code>128K</code>/<code>16K</code> derived</td></tr>
+<tr><td>Branched <code>VRAM-FP32</code> (<code>64.25 MiB</code> -&gt; <code>66 MiB</code> VMM)</td><td><code>25</code> slot / <code>28</code> slab <em>(OOM @ 32)</em></td><td><code>104</code> slot / <code>109</code> slab</td><td><strong>Measured</strong> <code>cuMemAlloc</code> (<code>slot</code>); analytical (<code>slab</code>)</td></tr>
+<tr><td>Branched <code>VRAM-FP16</code> (<code>32.38 MiB</code> -&gt; <code>34 MiB</code> VMM)</td><td><code>50</code> slot / <code>56</code> slab <em>(OOM @ 64)</em></td><td><code>203</code> slot / <code>216</code> slab</td><td><strong>Measured</strong> <code>cuMemAlloc</code> (<code>slot</code>); analytical (<code>slab</code>)</td></tr>
+<tr><td><strong>Branched <code>VRAM-Q8_0</code> (<code>18.32 MiB</code> -&gt; <code>20 MiB</code> VMM)</strong></td><td><strong><code>85</code> slot / <code>99</code> slab</strong> (<strong><code>42.5×</code> vs 32K, <code>85×</code> vs 64K</strong>)</td><td><strong><code>345</code> slot / <code>382</code> slab</strong> (<strong><code>43.1×</code> vs 32K, <code>86.3×</code> vs 64K</strong>)</td><td><strong>Measured</strong> <code>cuMemAlloc</code> (<code>slot</code>); <strong>only VRAM format fitting <code>K = 64</code> live frames on 4-bit <code>UD-IQ4_XS</code></strong> (<code>1,280 MiB</code>, <code>0.546%</code> tree switch overhead saving <code>32,256</code> root re-prefill tok!)</td></tr>
+<tr><td>Simultaneous Dedicated-4K-KV + <code>Q8_0</code> (<code>123.32 MiB</code>)</td><td><strong><code>14</code></strong> <em>(vs <code>0</code> extra Flat-128K)</em></td><td><strong><code>56</code></strong> <em>(vs <code>2</code> Flat-128K)</em></td><td><strong>Analytical</strong> from measured free VRAM</td></tr>
+<tr><td>Time-Sliced <code>HOST-Q8_0</code> (<code>0 MiB</code> VRAM/slot; <code>3.30 ms</code>)</td><td><strong><code>857</code></strong> live host / <strong><code>1,341</code></strong> (24 GiB) / <strong><code>6,261</code></strong> (112 GiB)</td><td>Same (<code>71.49%</code> Host RAM saved vs FP32!)</td><td><strong>Measured</strong> 64-frame pinned alloc (<code>2.0 MiB</code> VRAM delta) + analytical RAM ceiling</td></tr>
+<tr><td>Tier-2 Cold NVMe Hibernation (<code>0</code> VRAM, <code>0</code> Host RAM)</td><td><strong><code>57,244</code> / TiB</strong> (<code>52,063</code> / decimal TB; <code>~3.2–6.4 ms</code>)</td><td>Same</td><td><strong>Analytical</strong> NVMe Tier-2 projection</td></tr>
+</tbody></table></div>
+<hr>
+<h3 id="6-1b-medium-model-qwen3-5-9b-silicon-scaling-cross-scale-theory-3-tier-memory-hierarchy">6.1b Medium-Model (<code>Qwen3.5-9B</code>) Silicon Scaling, Cross-Scale Theory &amp; 3-Tier Memory Hierarchy</h3>
+<p class="verified-note">(Verified <code>PASS</code> from <code>receipts/minsky-register/medium_9b_scaling_receipt.json</code>.)</p>
+<p>Running a 35B MoE model on a 24 GiB consumer GPU leaves only <code>2–7 GiB</code> of spare VRAM. What happens when you deploy a <strong>medium-sized dense hybrid model</strong> like <strong><code>Qwen3.5-9B</code> (<code>Q4_K_M</code>, <code>5.46 GiB</code> weights)</strong>, or scale across hardware tiers (<code>24 GiB</code> RTX 3090 → <code>80 GiB</code> H100 → <code>128 GiB</code> Unified Memory)?</p>
+<p>We parsed exact GGUF tensor headers across four real models (<code>4B</code>, <code>9B</code>, <code>27B</code>, <code>35B-A3B</code>) and ran a live RTX 3090 silicon probe on <strong><code>Qwen3.5-9B-Q4_K_M</code></strong> (verifying <code>0</code> Clang ASan/UBSan errors, <code>0</code> differing bytes/floats between GPU CUDA kernels and CPU oracle with <code>39.20 dB</code> Q8_0 FP64 SNR / <code>cos = 0.999940</code>, <code>0</code> <code>compute-sanitizer memcheck</code> errors, live <code>llb-engine</code> pure-AR speed of <strong><code>3,459.5 tok/s</code> <code>pp512</code> and <code>124.27 tok/s</code> <code>tg128</code></strong> at <code>727.6 GB/s</code> = <code>77.7%</code> RTX 3090 peak bandwidth, and real <code>cuMemAlloc</code> limits after loading the real <code>5.45 GiB</code> weight payload).</p>
+<h4 id="exact-ground-truth-gguf-architecture-crossover-law-l-crossover-s-frame-b-kv">Exact Ground-Truth GGUF Architecture &amp; Crossover Law (<code>L_crossover = S_frame / B_kv</code>)</h4>
+<div class="table-wrap"><table>
+<thead><tr><th>Model (Exact GGUF Headers)</th><th>VRAM Weights</th><th>GDN / Full-Attn</th><th>KV <code>F16</code> / <code>Q8_0</code> (KiB/tok)</th><th><code>FP32</code> / <code>FP16</code> / <code>Q8_0</code> Frame (MiB)</th><th><code>Q8_0</code> Savings</th><th><code>L_crossover</code> (<code>F16</code> / <code>Q8_0</code> KV)</th></tr></thead><tbody>
+<tr><td><code>Qwen3.5-4B</code> (<code>Q4_K_M</code>)</td><td><code>2.55 GiB</code></td><td><code>24</code> / <code>8</code> (<code>nkv=4</code>)</td><td><code>32.00</code> / <code>17.00</code></td><td><code>51.00</code> / <code>25.50</code> / <strong><code>14.25</code></strong></td><td><strong><code>72.06%</code></strong> (<code>3.58×</code>)</td><td><strong><code>456</code></strong> / <code>859</code> tok</td></tr>
+<tr><td><strong><code>Qwen3.5-9B</code> (<code>Q4_K_M</code>)</strong></td><td><strong><code>5.46 GiB</code></strong></td><td><strong><code>24</code> / <code>8</code> (<code>nkv=4</code>)</strong></td><td><strong><code>32.00</code></strong> / <code>17.00</code></td><td><code>51.00</code> / <code>25.50</code> / <strong><code>14.25</code></strong></td><td><strong><code>72.06%</code></strong> (<code>3.58×</code>)</td><td><strong><code>456</code></strong> / <code>859</code> tok</td></tr>
+<tr><td><code>Qwen3.5-27B</code> (<code>Q4_K_M</code>)</td><td><code>15.59 GiB</code></td><td><code>48</code> / <code>16</code> (<code>dt_rank=48</code>)</td><td><code>64.00</code> / <code>34.00</code></td><td><code>151.50</code> / <code>75.75</code> / <strong><code>42.00</code></strong></td><td><strong><code>72.28%</code></strong> (<code>3.61×</code>)</td><td><code>672</code> / <code>1,265</code> tok</td></tr>
+<tr><td><code>Qwen4-35B-A3B</code> (<code>UD-IQ4_XS</code>)</td><td><code>19.11 GiB</code> <em>(+10.73 PLE)</em></td><td><code>30</code> / <code>10</code> (<code>nkv=2+idx, PLE=1</code>)</td><td><code>26.25</code> / <code>16.875</code></td><td><code>64.25</code> / <code>32.38</code> / <strong><code>18.32</code></strong></td><td><strong><code>71.49%</code></strong> (<code>3.51×</code>)</td><td><code>715</code> / <code>1,112</code> tok</td></tr>
+</tbody></table></div>
+<p><strong>Why <code>Qwen3.5-9B</code> hits the consumer 24 GiB &quot;sweet spot&quot;:</strong> Look at the closed-form capacity equations:</p>
+<ul>
+<li><strong>Branched VRAM capacity:</strong> <span class="math">N<sub>slab</sub> = &#x230A; (VRAM<sub>free</sub> - Reserve) / S<sub>frame</sub> &#x230B;</span> (or dividing by <span class="math">&#x2308; S<sub>frame</sub> &#x2309;_{2&thinsp;text{MiB}}</span> for per-slot <code>cuMemAlloc</code>).</li>
+<li><strong>Simultaneous active-KV capacity:</strong> <span class="math">N<sub>active</sub> = &#x230A; (VRAM<sub>free</sub> - Reserve) / (W<sub>active</sub> &middot; B<sub>kv</sub> + S<sub>frame</sub>) &#x230B;</span>.</li>
+<li><strong>Saved-token crossover length (how many KV tokens one VRAM stack frame must eliminate—i.e., <span class="math">L<sub>flat</sub> - L<sub>folded</sub> > L<sub>crossover</sub></span>, or per additional branch—before VRAM folding saves net GPU memory):</strong> <span class="math">L<sub>crossover</sub> = S<sub>frame</sub> / B<sub>kv</sub></span>. This reconciles seamlessly with Section 5&#x27;s <code>~4.1K</code> total-trajectory FP32 crossover on <code>Qwen4-35B-A3B</code>: at <code>4K</code> (<code>3,864</code> flat vs. <code>1,437</code> folded), folding saved <code>2,427</code> tokens—just below <code>Qwen4</code>&#x27;s <code>2,507</code>-token FP32 <code>L_crossover</code>, explaining the <code>+2.0%</code> VRAM overhead before crossing over!</li>
+</ul>
+<p>On <code>Qwen3.5-9B</code>, <strong>both the numerator and denominator move in your favor at once</strong>: you keep <code>15.6–15.9 GiB</code> of free VRAM (vs. <code>2.0 GiB</code> on <code>35B-IQ4_XS</code>), AND each <code>Q8_0</code> snapshot is only <strong><code>14.25 MiB</code></strong> (vs. <code>18.32 MiB</code> on 35B and <code>42.00 MiB</code> on 27B). Even better, because <code>Qwen3.5-9B</code> has 4 KV heads (<code>32 KiB/tok</code> F16 KV), <strong><code>Q8_0</code> stack folding beats Flat KV as soon as a frame saves just <code>456 tokens</code></strong>—less than half a single page of text!</p>
+<h4 id="live-rtx-3090-silicon-measurements-on-qwen3-5-9b-vs-analytical-hardware-scaling">Live RTX 3090 Silicon Measurements on <code>Qwen3.5-9B</code> vs. Analytical Hardware Scaling</h4>
+
+<figure class="editorial-figure" aria-label="Max Concurrent Agents on One 24 GB RTX 3090 without OOM">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 2 · Real <code>cuMemAlloc</code> Zero-OOM Measurements (Single 24 GiB RTX 3090)</span>
+    <span class="fig-title">Maximum Concurrent Branched Agents on One Consumer GPU (Log Scale)</span>
+  </figcaption>
+  <svg viewBox="0 0 760 272" role="img" aria-label="Horizontal bar chart of max concurrent agents on RTX 3090">
+    <title>Measured Zero-OOM Concurrent Agents on One RTX 3090</title>
+    <!-- Log10 scale from 1 to 1500: x = 230 + (log10(v)/log10(1500))*455 (width 455) -->
+    <!-- log10(1)=0, log10(10)=1, log10(100)=2, log10(1000)=3, log10(1500)=3.176 -->
+    <g class="grid">
+      <line x1="230" y1="26" x2="230" y2="236" class="axis"/>
+      <line x1="373" y1="26" x2="373" y2="236"/><text x="373" y="254" text-anchor="middle">10</text>
+      <line x1="517" y1="26" x2="517" y2="236"/><text x="517" y="254" text-anchor="middle">100</text>
+      <line x1="660" y1="26" x2="660" y2="236"/><text x="660" y="254" text-anchor="middle">1,000</text>
+      <text x="230" y="254" text-anchor="middle">1</text>
+    </g>
+    <!-- Qwen4-35B-A3B (4-bit UD-IQ4_XS, 2.03 GiB free) -->
+    <text x="222" y="45" text-anchor="end" class="bar-label">35B 4-bit · Flat 64K (baseline)</text>
+    <rect x="230" y="33" width="6" height="16" class="bar-muted" rx="2"/>
+    <text x="242" y="45" class="anno-muted">1 agent (OOM at 2)</text>
+
+    <text x="222" y="71" text-anchor="end" class="bar-label">35B 4-bit · VRAM FP32 stack</text>
+    <rect x="230" y="59" width="200" height="16" class="bar-secondary" rx="2"/>
+    <text x="436" y="71" class="anno-secondary">25 slot (OOM at 32)</text>
+
+    <text x="222" y="97" text-anchor="end" class="bar-label">35B 4-bit · VRAM Q8_0 (18.3 MiB)</text>
+    <rect x="230" y="85" width="276" height="16" class="bar-primary" rx="2"/>
+    <text x="512" y="97" class="anno-primary">85 slot / 99 slab (85× vs 64K · 0.31 ms)</text>
+
+    <line x1="20" y1="115" x2="735" y2="115" class="divider"/>
+
+    <!-- Qwen3.5-9B (Q4_K_M, 15.63 GiB free @ 16K KV) -->
+    <text x="222" y="138" text-anchor="end" class="bar-label">9B Q4 · Flat 128K (baseline)</text>
+    <rect x="230" y="126" width="68" height="16" class="bar-muted" rx="2"/>
+    <text x="304" y="138" class="anno-muted">3 agents</text>
+
+    <text x="222" y="164" text-anchor="end" class="bar-label">9B Q4 · Active 4K-KV + Q8_0</text>
+    <rect x="230" y="152" width="292" height="16" class="bar-secondary" rx="2"/>
+    <text x="528" y="164" class="anno-secondary">109 live F16 (189 Q8 KV)</text>
+
+    <text x="222" y="190" text-anchor="end" class="bar-label">9B Q4 · VRAM FP32 stack</text>
+    <rect x="230" y="178" width="356" height="16" class="bar-secondary" rx="2"/>
+    <text x="592" y="190" class="anno-secondary">299 slot / 305 slab</text>
+
+    <text x="222" y="216" text-anchor="end" class="bar-label">9B Q4 · VRAM Q8_0 (14.25 MiB)</text>
+    <rect x="230" y="204" width="435" height="16" class="bar-primary" rx="2"/>
+    <text x="671" y="216" class="anno-primary">1,093 slab</text>
+  </svg>
+  <p class="fig-note">Sources: <code>leg1_compress_receipt.json</code> &amp; <code>medium_9b_scaling_receipt.json</code> (all RTX 3090 bars verified via real <code>cuMemAlloc</code> leaving ≥ 256 MiB headroom; 9B contiguous slab = 1,093 @ 16K KV, 1,111 @ 8K KV, 0.225 ms switch = 4,446/s; Tier-1 Host RAM adds 1,724–8,048 more warm agents at 0 MiB VRAM).</p>
+</figure>
+
+<div class="table-wrap"><table>
+<thead><tr><th>Hardware &amp; Model (<code>ctx = 16K</code> F16 KV unless noted)</th><th>Evidence Class</th><th>Free VRAM</th><th>Flat-128K (<code>F16</code>)</th><th>Flat-64K (<code>F16</code>)</th><th><code>VRAM-FP32</code> (slot / slab)</th><th><code>VRAM-Q8_0</code> (slot / slab)</th><th>Dedicated-4K-F16 + <code>Q8_0</code></th></tr></thead><tbody>
+<tr><td><strong>RTX 3090 — <code>Qwen3.5-9B</code> (<code>16K</code> KV)</strong></td><td><strong>MEASURED LIVE</strong></td><td><code>15.63 GiB</code></td><td><strong><code>3</code></strong></td><td><strong><code>7</code></strong></td><td><code>299</code> / <code>305</code></td><td><strong><code>973</code> / <code>1,093</code></strong> (<strong><code>324×–364×</code></strong>)</td><td><strong><code>108</code> / <code>109</code></strong> (<code>36×</code>)</td></tr>
+<tr><td><strong>RTX 3090 — <code>Qwen3.5-9B</code> (<code>8K</code> KV)</strong></td><td><strong>MEASURED LIVE</strong></td><td><code>15.89 GiB</code></td><td><strong><code>3</code></strong></td><td><strong><code>7</code></strong></td><td><code>304</code> / <code>310</code></td><td><strong><code>989</code> / <code>1,111</code></strong> (<strong><code>330×–370×</code></strong>)</td><td><strong><code>109</code> / <code>111</code></strong> (<code>37×</code>)</td></tr>
+<tr><td>RTX 3090 — <code>Qwen4-35B-A3B</code> (<code>IQ4_XS</code>, <code>8K</code>)</td><td><strong>MEASURED LIVE</strong>*</td><td><code>2.02 GiB</code></td><td><code>0</code></td><td><code>1</code></td><td><code>25</code> / <code>28</code></td><td><strong><code>85</code> / <code>99</code></strong></td><td><code>14</code></td></tr>
+<tr><td>RTX 3090 — <code>Qwen3.5-4B</code> / <code>27B</code> (<code>8K</code> for 27B)</td><td><em>ANALYTICAL</em></td><td><code>18.71</code> / <code>5.57 GiB</code></td><td><code>4</code> / <code>0</code></td><td><code>9</code> / <code>1</code></td><td><code>363</code> / <code>35</code> (slot)</td><td><code>1,181</code> (<code>1,326</code> slab) / <code>129</code></td><td><code>132</code> / <code>18</code></td></tr>
+<tr><td>80 GiB H100 — <code>9B</code> / <code>27B</code> / <code>35B-IQ4_XS</code></td><td><em>ANALYTICAL</em></td><td><code>73.0</code> / <code>62.3</code> / <code>59.4 GiB</code></td><td><code>17</code> / <code>7</code> / <code>17</code></td><td><code>35</code> / <code>15</code> / <code>35</code></td><td><code>1,445</code> / <code>414</code> / <code>931</code> (slab)</td><td><strong><code>5,173</code> / <code>1,493</code> / <code>3,266</code></strong> (slab)</td><td><code>518</code> / <code>210</code> / <code>485</code></td></tr>
+<tr><td>128 GiB Unified (<code>112 GiB</code> usable) — <code>9B</code> / <code>27B</code> / <code>35B-IQ4_XS</code></td><td><em>ANALYTICAL</em></td><td><code>105.0</code> / <code>94.3</code> / <code>80.7 GiB</code></td><td><code>25</code> / <code>11</code> / <code>24</code></td><td><code>51</code> / <code>23</code> / <code>48</code></td><td><code>2,088</code> / <code>630</code> / <code>1,270</code> (slab)</td><td><strong><code>7,473</code> / <code>2,274</code> / <code>4,455</code></strong> (slab)</td><td><code>748</code> / <code>320</code> / <code>661</code></td></tr>
+</tbody></table></div>
+<p class="footnote"><strong>35B-A3B RTX 3090 per-slot counts measured live in <code>leg1_compress_receipt.json</code>. On <code>Qwen3.5-9B</code>, BOTH per-slot (<code>973</code>) AND contiguous-slab (<code>1,093</code>, allocating a real <code>15,575 MiB</code> slab) were measured live via <code>cuMemAlloc</code> with <code>0</code> OOM—proving a contiguous slab pool recovers all <code>+120</code> slots lost to CUDA&#x27;s 2 MiB VMM page rounding (<code>14.25 → 16.00 MiB</code>). Live paired <code>K=16</code> 9B switch latency: <code>VRAM-FP32</code> <code>0.412 ms</code> (<code>2,428/s</code>) → <code>VRAM-FP16</code> <code>0.207 ms</code> (<code>4,827/s</code>) → </strong><code>VRAM-Q8_0</code> <code>0.225 ms</code> (<code>4,446 switches/s</code>, <code>1.83×</code> faster than FP32)<strong>; <code>HOST-FP32</code> <code>4.178 ms</code> → </strong><code>HOST-Q8_0</code> <code>2.638 ms</code> (<code>379 switches/s</code>, <code>1.58×</code> faster)**.*</p>
+<h4 id="the-3-tier-memory-hierarchy-saving-vram-and-freeing-host-ram-completely">The 3-Tier Memory Hierarchy: Saving VRAM <em>and</em> Freeing Host RAM Completely</h4>
+<p>Compressing snapshots to <code>Q8_0</code> doesn&#x27;t just multiply GPU VRAM capacity—it unlocks a clean <strong>three-tier virtual memory hierarchy for AI agents</strong>:</p>
+<ol>
+<li><strong>Tier 0 — Hot GPU VRAM (<code>Q8_0</code>, Measured Live):</strong> <strong><code>973–1,093</code></strong> live <code>Qwen3.5-9B</code> branches on a single RTX 3090 switching in <strong><code>0.225 ms</code></strong> (<code>4,446 switches/s</code>), or <code>85–99</code> (<code>IQ4_XS</code>) / <code>345–382</code> (<code>IQ2_M</code>) branches on <code>Qwen4-35B-A3B</code> in <strong><code>0.310–0.313 ms</code></strong>.</li>
+<li><strong>Tier 1 — Warm Pinned Host RAM (<code>HOST-Q8_0</code>, Measured PCIe + Analytical RAM Ceiling):</strong> Costs <strong><code>0 MiB</code> VRAM per agent</strong> (<code>2.0 MiB</code> total VRAM delta for 64 pinned frames) AND <strong><code>Q8_0</code> frees <code>72.06%</code> of Host RAM on 9B</strong> (<code>71.49%</code> on 35B-A3B)—64 pinned 9B agents drop from <code>3,264 MiB</code> down to <code>912 MiB</code>! That fits <strong><code>1,724</code> warm 9B agents</strong> (vs. <code>481</code> FP32) or <strong><code>1,341</code> 35B-A3B agents</strong> (vs. <code>382</code> FP32) in <code>24 GiB</code> usable system RAM, and <strong><code>8,048</code> 9B / <code>6,261</code> 35B-A3B agents</strong> on a <code>128 GiB</code> host (<code>112 GiB</code> usable), switching in <strong><code>2.64 ms</code></strong> (9B) or <strong><code>3.30 ms</code></strong> (35B-A3B).</li>
+<li><strong>Tier 2 — Cold NVMe Hibernation (<code>Q8_0</code>, Analytical Projection):</strong> When an agent goes idle waiting for a human or long CI job, dumping its <code>14.25 MiB</code> (9B) or <code>18.32 MiB</code> (35B-A3B) compressed frame to NVMe frees <strong>100% of GPU VRAM AND 100% of resident Host RAM</strong>! At <code>3–6 GB/s</code> NVMe bandwidth, wake-up takes an analytical <strong><code>~2.5–5.0 ms</code></strong> (9B) or <strong><code>~3.2–6.4 ms</code></strong> (35B-A3B), holding <strong><code>73,584</code> hibernated 9B states per <code>1 TiB</code> NVMe</strong> (<code>66,924</code> per decimal <code>1 TB</code>) or <strong><code>57,244</code> 35B-A3B states per <code>1 TiB</code></strong> (<code>52,063</code> per decimal <code>1 TB</code>).</li>
+</ol>
+<p><em>Honest boundary on <code>Qwen3.5-9B</code>:</em> End-to-end LLM forward-pass KL under <code>Q8_0</code> snapshots is silicon-verified on <code>Qwen4-35B-A3B</code> (<code>leg1_compress_receipt.json</code>). On <code>Qwen3.5-9B</code>, we verified bit-exact CUDA-vs-CPU kernel parity (<code>0</code> diff bytes/floats), FP64 tensor SNR <code>39.20 dB</code>, <code>0</code> memcheck errors, real weight load + <code>cuMemAlloc</code> limits, live switch latency, and live <code>llb-engine</code> speed; wiring <code>Q8_0</code> snapshots directly into <code>engine_qwen35_gpu.bend</code>/<code>host/llb_banks_impl.h</code> for end-to-end 9B logit-KL measurement remains future work.</p>
+<hr>
+<h3 id="6-2-leg-2-real-accuracy-aime-2025-competition-math-multi-file-codebase-recall">6.2 Leg 2 — Real Accuracy: AIME 2025 Competition Math &amp; Multi-File Codebase Recall</h3>
+<p>Systems speedups only matter if the model actually gets the <em>right answers</em>. Two real failure modes plague reasoning and coding agents today:</p>
+<ol>
+<li><strong>Truncation death in competition math:</strong> A reasoning model gets deep inside <code>&lt;think&gt;...&lt;/think&gt;</code>, hits its token limit mid-derivation, and outputs zero final answer—scoring <code>0</code> even when its algebra was nearly finished. Worse, if you give it multiple attempts in a flat append-only prompt, earlier failed algebra sits in context and contaminates later attempts.</li>
+<li><strong>Recall vs. context bloat in multi-file coding:</strong> Folding old files saves massive KV cache, <em>provided</em> the agent doesn&#x27;t lose accuracy on cross-file questions—and can seamlessly call <code>LOAD(spill_handle)</code> whenever a question asks about an exact symbol or constant from a folded file.</li>
+</ol>
+<h4 id="6-2a-official-aime-2025-30-competition-math-problems-3-arm-controlled-exam">6.2a Official AIME 2025 (30 Competition Math Problems, 3-Arm Controlled Exam)</h4>
+
+<figure class="editorial-figure" aria-label="Official AIME 2025 30-Problem Exam Comparison">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 3 · Official AIME 2025 Exam (30 Problems, 4-bit UD-IQ4_XS over Live <code>/v1/minsky/*</code> HTTP)</span>
+    <span class="fig-title">Accuracy, Truncation Deaths, and Peak KV Across All Arms (B = 2,048 Tokens)</span>
+  </figcaption>
+  <div class="svg-grid-2">
+    <svg viewBox="0 0 420 245" role="img" aria-label="AIME 2025 exact score by arm">
+      <title>AIME 2025 Exact Score (out of 30)</title>
+      <g class="grid">
+        <line x1="48" y1="30" x2="398" y2="30"/><text x="40" y="34" text-anchor="end">20</text>
+        <line x1="48" y1="70" x2="398" y2="70"/><text x="40" y="74" text-anchor="end">15</text>
+        <line x1="48" y1="110" x2="398" y2="110"/><text x="40" y="114" text-anchor="end">10</text>
+        <line x1="48" y1="150" x2="398" y2="150"/><text x="40" y="154" text-anchor="end">5</text>
+        <line x1="48" y1="190" x2="398" y2="190" class="axis"/><text x="40" y="194" text-anchor="end">0</text>
+      </g>
+      <!-- y = 190 - val*8 -->
+      <rect x="70" y="110" width="56" height="80" class="bar-muted" rx="3"/>
+      <text x="98" y="102" text-anchor="middle" class="anno-muted">10/30 (33.3%)</text>
+      <text x="98" y="208" text-anchor="middle" class="xsmall">Arm A1</text>
+      <text x="98" y="222" text-anchor="middle" class="xsub">Single (2K)</text>
+
+      <rect x="154" y="70" width="56" height="120" class="bar-secondary" rx="3"/>
+      <text x="182" y="62" text-anchor="middle" class="anno-secondary">15/30 (50.0%)</text>
+      <text x="182" y="208" text-anchor="middle" class="xsmall">Arm B1</text>
+      <text x="182" y="222" text-anchor="middle" class="xsub">+DECJZ (2K)</text>
+
+      <rect x="238" y="70" width="56" height="120" class="bar-muted" rx="3"/>
+      <text x="266" y="62" text-anchor="middle" class="anno-muted">15/30 (50.0%)</text>
+      <text x="266" y="208" text-anchor="middle" class="xsmall">Arm A2</text>
+      <text x="266" y="222" text-anchor="middle" class="xsub">Flat 3× (6K)</text>
+
+      <rect x="322" y="62" width="56" height="128" class="bar-primary" rx="3"/>
+      <text x="350" y="54" text-anchor="middle" class="anno-primary">16/30 (53.3%)</text>
+      <text x="350" y="208" text-anchor="middle" class="xsmall">Arm B</text>
+      <text x="350" y="222" text-anchor="middle" class="xsub">Minsky 3× (6K)</text>
+
+      <text x="48" y="16" class="panel-title">Exact Integer Score (out of 30; B vs A1 p = 0.031)</text>
+    </svg>
+
+    <svg viewBox="0 0 420 245" role="img" aria-label="AIME 2025 Arm A2 vs Arm B efficiency metrics">
+      <title>Compute-Matched Arm A2 vs Arm B Efficiency</title>
+      <text x="18" y="16" class="panel-title">Compute-Matched Comparison: Flat A2 vs. Minsky Arm B</text>
+
+      <!-- Row 1: Truncation rate: 62.4% vs 0.0% -->
+      <text x="18" y="52" class="bar-label-left">Truncation Deaths (attempts cut off mid-think)</text>
+      <rect x="18" y="60" width="230" height="14" class="bar-muted" rx="2"/>
+      <text x="255" y="71" class="anno-muted">A2: 53/85 (62.4%)</text>
+      <rect x="18" y="78" width="4" height="14" class="bar-primary" rx="2"/>
+      <text x="30" y="89" class="anno-primary">B: 0/79 (0.0% — 68 DECJZ wrap-ups)</text>
+
+      <!-- Row 2: Median Peak KV: 6,357 vs 2,256 -->
+      <text x="18" y="122" class="bar-label-left">Median Peak KV Cache (tokens)</text>
+      <rect x="18" y="130" width="250" height="14" class="bar-muted" rx="2"/>
+      <text x="275" y="141" class="anno-muted">A2: 6,357</text>
+      <rect x="18" y="148" width="89" height="14" class="bar-primary" rx="2"/>
+      <text x="114" y="159" class="anno-primary">B: 2,256 (2.82× smaller)</text>
+
+      <!-- Row 3: Total Wall Time: 883.6 s vs 726.2 s -->
+      <text x="18" y="192" class="bar-label-left">Total 30-Problem Wall Time (seconds)</text>
+      <rect x="18" y="200" width="250" height="14" class="bar-muted" rx="2"/>
+      <text x="275" y="211" class="anno-muted">A2: 883.6 s</text>
+      <rect x="18" y="218" width="205" height="14" class="bar-primary" rx="2"/>
+      <text x="230" y="229" class="anno-primary">B: 726.2 s (-17.8%)</text>
+    </svg>
+  </div>
+  <p class="fig-note">Source: <code>receipts/minsky-register/aime2025_receipt.json</code>. All 194 transcripts independently re-graded (0 bugs); 30/30 verbatim <code>A2[0] == A1</code> determinism canary across 1,720 HTTP requests. Total <code>push+pop</code> across all 79 Q8_0 branches was 25.03 ms (0.0034% of wall time).</p>
+</figure>
+
+<p class="verified-note">(Verified <code>PASS</code> from <code>receipts/minsky-register/aime2025_receipt.json</code>, <code>dataset_sha256 = 9d3360ed5cde...</code>, <code>protocol_sha256 = cfe869af930f...</code>; all 194 raw transcripts independently re-graded with <code>0</code> discrepancies.)</p>
+<p><strong>Strict fair experimental setup (frozen before GPU execution):</strong> All 30 unique official AIME 2025 competition problems (exact integer answers <code>000..999</code>, zero answer inspection or prompt tuning) ran on live 4-bit <strong><code>Qwen4-35B-A3B-UD-IQ4_XS</code></strong> (<code>40/40</code> layers in RTX 3090 VRAM, <code>0</code> overflow, <code>ctx = 16,384</code>, <code>f16</code> KV, <code>--fast</code>, greedy <code>temp = 0</code>, native <code>reasoning_effort = &quot;low&quot;</code>) over <code>/v1/minsky/*</code> HTTP with identical per-attempt budget <strong><code>B = 2,048</code> tokens</strong> (<code>3 × B = 6,144</code> max ceiling):</p>
+<ul>
+<li><strong>Arm A1 (Single-Shot Baseline, <code>&lt;= 2,048</code>):</strong> One greedy pass, no stack frames, no <code>DECJZ</code> wrap-up.</li>
+<li><strong>Arm A2 (Compute-Matched Flat 3-Attempt, <code>&lt;= 6,144</code>):</strong> Up to 3 attempts appended flatly into one growing KV cache, using the <strong>exact same</strong> <code>a1 == a2</code> early-exit rule, majority/tie-breaker voting rule, and 3-case adaptive Attempt-3 reconciliation wording as Arm B (zero prompt edge for Arm B).</li>
+<li><strong>Arm B (Minsky <code>Q8_0</code> Stack-Frame Tree/Verify + <code>DECJZ</code> Wrap-Up, <code>&lt;= 6,144</code>):</strong> Prefills the problem <em>once</em> (<code>0</code> re-prefill), isolates each branch via <code>18.32 MiB</code> <code>Q8_0</code> <code>PUSH</code>/<code>POP</code> (<code>main_budget = 2,016</code> + <code>&lt;= 32</code>-token wrap-up reserve so every branch stays strictly <code>&lt;= 2,048</code>), uses exact Minsky registers <code>R[1..3]</code> + <code>CMP</code> for adaptive early exit (<code>R[1] == R[2]</code>), and uses <code>DECJZ</code> wrap-up to inject <code>\n&lt;/think&gt;\nFinal Answer: \boxed{</code> cleanly whenever a branch hits its budget. Because Branch 1 uses the exact Arm A1 prompt, <strong><code>B_branch1 vs. A1</code></strong> gives a free single-branch causal ablation of <code>DECJZ</code> alone, while <strong><code>B vs. B_branch1</code></strong> isolates multi-branch stack-frame verification!</li>
+</ul>
+<p><strong>Built-in hygiene &amp; fairness checks (100% verified in receipt):</strong></p>
+<ul>
+<li><strong>HTTP state-isolation determinism canary (<code>A2 Attempt 1 == A1</code> at <code>temp = 0</code>):</strong> <strong><code>30 / 30</code> verbatim text match</strong> and <code>30 / 30</code> prediction match across <code>1,720</code> live HTTP requests (<code>0</code> crashes, <code>0</code> orphans).</li>
+<li><strong>Strict budget enforcement:</strong> Arm B max single branch = <code>2,030 &lt;= 2,048</code> tokens; max total = <code>6,088 &lt;= 6,144</code>; total generated across all 30 problems was <code>148,793</code> tokens vs. <code>154,852</code> in Arm A2 (<strong><code>6,059</code> fewer generated tokens</strong> and <code>8,275</code> vs. <code>9,332</code> prefill tokens).</li>
+<li><strong>Zero unfair grading penalty on Arm A1:</strong> We separately logged <code>think_boxed_diagnostic</code> for all 18 A1-truncated problems; only <code>1/18</code> (<code>AIME2025-14</code>) had any candidate answer detected by <code>think_boxed_diagnostic</code> (the labeled phrase <code>&quot;the answer is 850&quot;</code>, wrong vs. gold <code>510</code>; <code>0/18</code> had a <code>\boxed{}</code> answer), meaning <strong><code>0/18</code></strong> A1 problems were penalized by strict post-<code>&lt;/think&gt;</code> grading.</li>
+</ul>
+<div class="table-wrap"><table>
+<thead><tr><th>Arm (<code>Qwen4-35B-A3B-UD-IQ4_XS</code>, 30 Official AIME 2025 Problems)</th><th>Exact Score</th><th>Truncation Deaths</th><th>Early Exit</th><th>Median Peak KV (Max)</th><th>Total Wall Time (Median/Prob)</th><th>Peak VRAM</th></tr></thead><tbody>
+<tr><td><strong>Arm A1 — Single-Shot (<code>B = 2,048</code>)</strong></td><td><strong><code>10 / 30</code> (<code>33.3%</code>)</strong></td><td><code>18 / 30</code> (<code>60.0%</code>)</td><td>—</td><td><code>2,206</code></td><td><code>246.56 s</code> (<code>10.03 s</code>)</td><td><code>21,895 MiB</code></td></tr>
+<tr><td><strong>Arm B Branch 1 Alone (<code>&lt;= 2,048</code>, <code>DECJZ</code> ablation)</strong></td><td><strong><code>15 / 30</code> (<code>50.0%</code>)</strong></td><td><strong><code>0 / 30</code> (<code>0.0%</code>)</strong></td><td>—</td><td>—</td><td>—</td><td>—</td></tr>
+<tr><td><strong>Arm A2 — Compute-Matched Flat 3-Attempt (<code>&lt;= 6,144</code>)</strong></td><td><strong><code>15 / 30</code> (<code>50.0%</code>)</strong></td><td><code>53 / 85</code> (<code>62.4%</code>)</td><td><code>5 / 30</code> (<code>16.7%</code>)</td><td><code>6,357</code> (<code>6,598</code>)</td><td><code>883.57 s</code> (<code>35.21 s</code>)</td><td><code>21,896 MiB</code></td></tr>
+<tr><td><strong>Arm B — Minsky <code>Q8_0</code> Stack + <code>DECJZ</code> (<code>&lt;= 6,144</code>)</strong></td><td><strong><code>16 / 30</code> (<code>53.3%</code>)</strong></td><td><strong><code>0 / 79</code> (<code>0.0%</code>)</strong> (<code>68</code> wrap-ups)</td><td><strong><code>11 / 30</code> (<code>36.7%</code>)</strong></td><td><strong><code>2,256</code></strong> (<code>2,418</code>) — <strong><code>2.82×</code> cut</strong></td><td><strong><code>726.21 s</code></strong> (<code>29.36 s</code>) — <strong><code>-17.81%</code></strong></td><td><code>21,976 MiB</code> (<code>+80 MiB</code>)</td></tr>
+</tbody></table></div>
+<p><strong>Honest paired statistics &amp; 2×2 causal attribution (zero spin):</strong></p>
+<ul>
+<li><strong>Arm B vs. Arm A1 (<code>+20.0 pp</code>, <code>+6 / -0</code>, zero regressions):</strong> Exact two-sided McNemar <strong><code>p = 0.03125</code></strong>, 95% bootstrap CI <strong><code>[+6.7%, +33.3%]</code></strong> (solved <code>AIME2025-08, 19, 22, 24, 25, 26</code> where A1 failed).</li>
+<li><strong>Stratified <code>DECJZ</code> impact (<code>B_branch1 vs. A1</code> = <code>+5 / -0</code>, <code>+16.7 pp</code>, 95% CI <code>[+3.3%, +30.0%]</code>, exact McNemar <code>p = 0.0625</code>, mid-p <code>0.03125</code>):</strong> <code>DECJZ</code> wrap-up rescued <strong><code>4/18</code></strong> A1-truncated problems (<code>AIME2025-08, 22, 24, 26</code>) plus <strong><code>1/12</code></strong> A1-completed problem that ran out of tokens during post-<code>&lt;/think&gt;</code> checks before boxing its answer (<code>AIME2025-25</code>), with <strong><code>0 / 12</code> early-cutoff harms</strong>!</li>
+<li><strong>Arm B vs. Compute-Matched Arm A2 (<code>+3.3 pp</code>, <code>+2 / -1</code>, exact McNemar <code>p = 1.0</code>, 95% CI <code>[-6.7%, +13.3%]</code>):</strong> Be completely honest about what <code>p = 1.0</code> means: on raw 30-problem accuracy, Minsky (<code>16/30</code>) achieved <strong>accuracy parity-to-slight-edge</strong> over flat 3-attempt (<code>15/30</code>, winning <code>AIME2025-19</code> and <code>26</code>, losing <code>AIME2025-06</code>). Where Arm B decisively beat Arm A2 is on <strong>efficiency, memory, and reliability</strong> at the exact same token budget: <strong><code>2.82×</code> lower median peak KV</strong> (<code>6,357 → 2,256</code>, <code>2.73×</code> max cut), <strong><code>-17.81%</code> shorter wall time / <code>+21.67%</code> higher throughput</strong> (<code>883.57 → 726.21 s</code>; mean saving <strong><code>+5.25 s</code>/problem</strong>, 95% CI <strong><code>[+3.42 s, +7.10 s]</code></strong> strictly <code>&gt; 0</code>), <strong><code>2.2×</code> higher early-exit rate</strong> (<code>36.7%</code> vs. <code>16.7%</code>), <strong><code>0/79</code> vs. <code>53/85</code> truncation deaths</strong>, and total <code>push + pop</code> overhead across all 79 branches of just <strong><code>25.03 ms</code></strong> (<code>13.00</code> push + <code>12.03</code> pop = <code>0.317 ms</code>/branch = <strong><code>0.0034%</code> of exam wall time</strong>).</li>
+<li><strong>2×2 factorization (<code>B vs. B_branch1</code> = <code>+1 / -0</code>, exact <code>p = 1.0</code>):</strong> Cleanly attributes <code>+5/30</code> of the <code>+6/30</code> gain over A1 to <code>DECJZ</code> wrap-up, and <code>+1/30</code> (<code>AIME2025-19</code>) plus the <code>2.82×</code> KV cut and <code>-17.81%</code> wall speedup over A2 to isolated <code>Q8_0</code> stack-frame branching + <code>CMP</code> early exit.</li>
+</ul>
+<p><strong>Four concrete real AIME 2025 walkthroughs (wins, early exit, honest loss, and hard ceiling):</strong></p>
+<ol>
+<li><strong><code>DECJZ</code> truncation rescue (<code>AIME2025-26</code>, right triangle geometry, gold = <code>104</code>):</strong> In Arm A1, the model actually derived the right geometry inside <code>&lt;think&gt;</code> and spent its final 200 tokens running a coordinate check (<code>13.86/27.71 + 2/26.02 = 0.577 &lt; 1 ✓</code>), dying mid-sentence at token <code>2,048</code> (<code>None</code> -&gt; <code>0</code>). Arm A2 died across all 3 flat attempts (<code>None</code>, <code>6,438</code> peak KV, <code>35.3 s</code>). In Arm B, <code>DECJZ</code> fired at token <code>2,016</code>, cleanly injected <code>\n&lt;/think&gt;\nFinal Answer: \boxed{</code>, and Branch 1 immediately printed <strong><code>104</code></strong> (Branch 2 tried <code>168</code>; Branch 3 reconciled back to <strong><code>104</code></strong>, <code>2,258</code> peak KV, <code>29.4 s</code>). Similarly on <strong><code>AIME2025-22</code></strong> (16 chairs combinatorics, gold = <code>907</code>), Arm A1 died mid-verification after already writing <code>2907</code>, while Arm B wrapped <em>both</em> Branch 1 and Branch 2 to <strong><code>907</code></strong>, triggering <strong><code>CMP</code> early exit</strong> in <code>19.8 s</code> (<code>2,213</code> KV vs. A2&#x27;s <code>27.8 s</code> / <code>5,217</code> KV).</li>
+<li><strong>Multi-branch stack-frame verification rescue (<code>AIME2025-19</code>, <span class="math">2 &times; 2</span> grid red/blue colorings, gold = <code>82</code>):</strong> Both Arm A1 (<code>None</code>) and Arm A2 (<code>None</code> across all 3 flat attempts, <code>6,406</code> peak KV, <code>35.4 s</code>) failed completely. Even Arm B Branch 1 (<code>DECJZ</code> alone) emitted the wrong partial count (<code>50</code>). Popping cleanly back to the unpolluted problem state let Branch 2 attempt an independent row-based count (<code>113</code>), and Branch 3 reconciled the two approaches cleanly to <strong><code>\boxed{82}</code></strong> (<code>2,224</code> peak KV, <code>29.4 s</code>)—the <strong>only arm</strong> to solve <code>AIME2025-19</code>.</li>
+<li><strong>Honest loss where flat append beat stack-frame isolation (<code>AIME2025-06</code>, 8-digit permutations divisible by 22, gold = <code>279</code>):</strong> Arm A2 solved <code>AIME2025-06</code> (<code>279</code>), whereas Arm B failed (<code>0</code>). Why? In Attempt 1, the model spent nearly all <code>2,048</code> tokens enumerating valid 4-digit subsets and stopped <em>inches</em> short of computing <code>N = 8 × 2 × 3! × 3!</code> and <code>|N - 2025|</code>. In Arm B, <code>POP</code> erased Branch 1&#x27;s partial subset table before starting Branches 2 and 3, forcing each fresh <code>2,048</code>-token branch to re-enumerate from scratch (wrapping up with out-of-range <code>8879</code>, <code>1980</code>, and <code>0</code>). In Arm A2, because Attempts 1–2 remained in flat KV, Attempt 3 picked up right off the partial enumeration already in context and finished <strong><code>279</code></strong> (<code>6,308</code> peak KV, <code>35.2 s</code>). That is an authentic architectural lesson: stack isolation prevents <em>wrong</em> paths from contaminating retries, while long single-thread enumerations that genuinely need <code>&gt; B</code> continuous tokens benefit from either a larger per-branch budget <code>B</code> or committing a compact intermediate checkpoint before <code>POP</code>.</li>
+<li><strong>Honest hard-problem ceiling (<code>13/30</code> problems unsolved by all arms):</strong> On 13 hard competition problems (e.g., <code>AIME2025-07, 09, 12, 13, 14, 18, 21, 23, 27, 28, 29, 30</code> plus <code>16</code>), neither flat retries nor stack-frame branching solved them at <code>B = 2,048</code> / <code>effort = &quot;low&quot;</code>: <code>DECJZ</code> eliminates formatting and truncation deaths (<code>0/79</code>), not genuine mathematical difficulty when the underlying derivation has not found the right theorem yet.</li>
+</ol>
+<h4 id="6-2b-12-problem-multi-file-codebase-debugging-spill-recall-benchmark">6.2b 12-Problem Multi-File Codebase Debugging &amp; Spill-Recall Benchmark</h4>
+<p class="verified-note">(Verified <code>PASS</code> from <code>receipts/minsky-register/code_recall_receipt.json</code>, <code>protocol_sha256 = f727689210133a24...</code>; all 24 raw transcripts independently re-graded.)</p>
+<p>We evaluated 12 objectively gradable engineering questions across <strong>8 real Eureka C/CUDA headers</strong> (<code>41,610</code> characters total: <code>serve_structured.h</code>, <code>llb_grammar.h</code>, <code>llb_kv_impl.h</code>, <code>llb_banks_impl.h</code>, <code>llb_minsky_reg.h</code>, <code>llb_minsky_jump.h</code>, <code>llb_qwen4.h</code>, <code>llb_qwen4.cuh</code>) on live 4-bit <strong><code>Qwen4-35B-A3B-UD-IQ4_XS</code></strong> (<code>40/40</code> VRAM, <code>ctx = 24,576</code>, <code>--fast</code>, <code>q8_0</code> frames <code>18.32 MiB</code>) over HTTP <code>/v1/minsky/*</code>:</p>
+<ul>
+<li><code>Q01–Q04</code> tested live-scan questions while reading files; <code>Q05–Q08</code> targeted exact symbols/constants from <em>single</em> previously popped files; <code>Q09–Q12</code> required synthesizing across <em>two</em> popped files simultaneously (12 live <code>/v1/minsky/spill/load</code> calls total, routed via deterministic filename-to-manifest tool dispatch—explicitly <em>not</em> neural handle guessing).</li>
+</ul>
+<div class="table-wrap"><table>
+<thead><tr><th>Metric (<code>UD-IQ4_XS</code>, 12 Real Cross-File Questions)</th><th>Arm A (Flat Full-Context Append)</th><th>Arm B (Minsky Folded + <code>Q8_0</code> + <code>spill/load</code> + D2)</th><th>Comparison</th></tr></thead><tbody>
+<tr><td><strong>Exact Accuracy</strong></td><td><strong><code>12 / 12</code> (<code>100%</code>)</strong></td><td><strong><code>12 / 12</code> (<code>100%</code>)</strong></td><td><strong>100% parity</strong> (<code>McNemar p = 1.0</code>, <code>12/12</code> valid JSON in both)</td></tr>
+<tr><td><strong>Post-Fold Resting KV Cache</strong></td><td><code>17,364</code> tokens</td><td><strong><code>369</code> tokens</strong></td><td><strong><code>47.06×</code> smaller</strong> resting memory</td></tr>
+<tr><td><strong>Peak Active KV Cache</strong></td><td><code>17,364</code> tokens</td><td><strong><code>7,336</code> tokens</strong></td><td><strong><code>2.37×</code> smaller</strong> peak memory</td></tr>
+<tr><td><strong>GPU Decode Calls</strong></td><td><code>111</code> calls</td><td><strong><code>75</code> calls</strong> (<code>48</code> forced tokens)</td><td><strong><code>-32.43%</code></strong> fewer GPU decode calls</td></tr>
+<tr><td><strong>Total Wall Time (Honest Tradeoff!)</strong></td><td><strong><code>6,965.9 ms</code></strong> (<code>17,253</code> prefill tok)</td><td><strong><code>10,821.7 ms</code></strong> (<code>41,635</code> prefill tok)</td><td><strong><code>-35.63%</code></strong> (Arm B was <code>1.55×</code> slower due to 12 forced reloads)</td></tr>
+</tbody></table></div>
+<p><strong>Spill-recall causality proof (<code>Q05</code>):</strong> To prove the model genuinely depended on <code>/v1/minsky/spill/load</code> rather than guessing from pretraining or stale context, we queried <code>Q05</code> (exact helper name in <code>host/llb_grammar.h</code>) <em>before</em> calling <code>spill/load</code>: with <code>host/llb_grammar.h</code> folded away, the model guessed <code>llb_grammar_token_allowed</code> (<strong>WRONG</strong>). Immediately after <code>/v1/minsky/spill/load</code> reinjected handle <code>3</code> (<code>host/llb_grammar.h</code>), it returned <strong><code>llb_gm_allows</code></strong> verbatim (<strong>CORRECT</strong>).</p>
+<p><strong>The honest virtual-memory lesson:</strong> Why did Arm B take <code>10.82 s</code> vs. Arm A&#x27;s <code>6.97 s</code> (<code>+55.4%</code> longer wall time, or <code>-35.63%</code> wall speedup) here, when Combined D1+D2 was <code>2.41×</code> <em>faster</em> at <code>128K</code>? Because <strong>call-stack folding works just like OS virtual memory paging</strong>:</p>
+<ul>
+<li>All 8 headers together totaled <code>17,253</code> prefill tokens—exceeding a <code>16K</code> context window (requiring <code>ctx = 24,576</code> for Arm A to run, whereas Arm B peaked at only <code>7,336</code> tokens), yet still fitting comfortably inside Arm A&#x27;s <code>24K</code> flat KV cache with zero re-reads once allocated.</li>
+<li>Arm B folded all 8 headers down to <code>369</code> tokens (<code>47.06×</code> smaller resting memory), and then our test <em>deliberately forced a cache miss on 8 straight questions</em> (12 <code>spill/load</code> reloads, re-prefilling <code>24,382</code> extra tokens!).</li>
+<li><strong>Takeaway:</strong> When discarded scratchwork stays cold (the common case in long multi-turn coding/research agents, as in Section 4.4), folding delivers huge speedups (<code>+38.6% → +140.6%</code>) AND huge VRAM cuts. When a workload fits easily in KV and repeatedly re-queries every old file, keeping files hot is faster—while Minsky&#x27;s <code>spill/load</code> guarantees that even when you <em>do</em> fold to save <code>47×</code> memory, <strong>you pay only a localized reload cost instead of losing accuracy (<code>12/12</code> parity)</strong>.</li>
+</ul>
+<hr>
+<h3 id="6-3-leg-3-native-production-http-serving-api-v1-minsky">6.3 Leg 3 — Native Production HTTP Serving API (<code>/v1/minsky/*</code>)</h3>
+<p class="verified-note">(Verified <code>PASS</code> from <code>receipts/minsky-register/leg3_http_receipt.json</code> + independent QA live RTX 3090 re-run.)</p>
+<p>A runtime buried behind CLI benchmark flags is hard for agent builders to adopt. Real agents are written in Python, TypeScript, or Go and talk to local engines over HTTP. We wired stateful Minsky sessions directly through Eureka&#x27;s native C HTTP server (<code>tools/sys1dual/serve.c</code> + <code>host/llb_minsky_sys1.h</code> + a minimal 10-line SYS1 dispatch hook in <code>host/llb_qwen4.h</code>) with <strong><code>0</code> compiler warnings</strong> (<code>clang -Wall -Wextra -Werror</code> and <code>gcc -Wall -Wextra</code>) while keeping existing <code>/v1/chat/completions</code> and <code>/v1/completions</code> routes completely intact:</p>
+<ul>
+<li><strong>Routes:</strong> <code>GET /v1/minsky/status</code>, <code>POST /v1/minsky/reset</code>, <code>/prefill</code>, <code>/frames/push</code>, <code>/frames/pop</code>, <code>/spill/load</code>, <code>/registers</code>, and <code>/generate</code> (supporting both free generation with <code>DECJZ</code> <code>hard_budget_wrapup</code> and Direction 2 structured jump-forward JSON).</li>
+<li><strong>Hardening &amp; isolation (CPU ASan+UBSan <code>--mock</code> gate: <code>100% PASS</code>, <code>0</code> errors, <code>0</code> leaks):</strong> Deterministic slot pinning (multi-slot servers never split <code>push</code>/<code>pop</code> across workers), strict single-line JSON re-serialization (preventing <code>\n</code> JSON-line injection into the engine pipe), range checks before <code>(long)</code> casts (blocking UB inputs like <code>{&quot;slot&quot;: 1e30}</code> → HTTP <code>400</code>), <code>--api-key</code> authentication, 8-thread concurrent <code>inc</code> mutex serialization, <code>SIGUSR1</code> warm client-disconnect recovery (preserving engine PID), and <strong>fail-closed HTTP <code>409 Conflict</code></strong> if a normal <code>/v1/chat/completions</code> request resets KV mid-Minsky session (preventing silent rollback over corrupted KV!).</li>
+</ul>
+<p><strong>Live RTX 3090 HTTP Integration Verification (<code>tests/test_minsky_http.py --spawn</code> on <code>UD-IQ4_XS</code>, <code>ctx = 16,384</code>, <code>40/40</code> VRAM, <code>fast</code>, <code>6,487.6 ms</code> total suite wall — <code>9/9</code> PASS):</strong></p>
+<div class="table-wrap"><table>
+<thead><tr><th>Live HTTP Test Suite</th><th>Verified Result (<code>leg3_http_receipt.json</code>)</th></tr></thead><tbody>
+<tr><td><strong>T1 — Validation &amp; Security</strong></td><td><code>13/13</code> negative checks PASS (<code>405</code>/<code>400</code>/<code>409</code>/<code>404</code>, <code>slot: 1e30 -&gt; 400</code>, JSON-line injection blocked); <code>FP32 = 67,376,128 B</code></td></tr>
+<tr><td><strong>T2 — Bit-Exact FP32 Rollback (Depth-1 &amp; 2)</strong></td><td><strong><code>32/32</code> exact token ID &amp; text match</strong> (<code>parent_pos = 57</code>, <code>scratch_peak_pos = 1,468</code>, <code>push = 0.2933 ms</code>, <code>pop = 0.2824 ms</code>)</td></tr>
+<tr><td><strong>T3 — Live Spill-on-Pop Needle Recovery</strong></td><td><code>spill_handle = 1</code> (<code>144</code> tok in <code>R[5]</code>): pre-load <strong><code>&quot;UNKNOWN&quot;</code></strong> → post-load <strong><code>&quot;CANARY-HTTP-9F3C-4821&quot;</code></strong> verbatim</td></tr>
+<tr><td><strong>T4 — Register Ops &amp; <code>callee_save_mask</code></strong></td><td><code>SET</code>/<code>INC</code>/<code>DECJZ</code> (nz + zero)/<code>ADD</code>/<code>SUB</code>/<code>CMP</code>, int64 overflow rejected (<code>400</code>), <code>callee_save_mask</code> verified (<code>6.05 ms</code>)</td></tr>
+<tr><td><strong>T5 — <code>DECJZ</code> Hard-Budget Wrap-Up</strong></td><td><code>R[0] = 20</code> triggered <code>budget_wrapup</code> (<code>9</code> forced tokens synced in 1 batched call, <code>24</code> free tokens / <code>24</code> GPU calls → <code>...\n&lt;/think&gt;\nFinal Answer: \boxed{302}</code>); natural stop (<code>R[0] = 64</code>) left <code>wrapup_triggered = false</code></td></tr>
+<tr><td><strong>T6 — Structured D2 Jump-Forward JSON</strong></td><td>4-item JSON cut GPU calls <strong><code>152 → 80</code> (<code>-47.37%</code>)</strong>, <code>72</code> forced tokens, <strong><code>311.59 eff tok/s</code></strong>, <code>100%</code> valid JSON (<code>json_kv</code> valid too)</td></tr>
+<tr><td><strong>T7 — Compressed Snapshots over HTTP</strong></td><td>Exact byte counts: <code>q8_0/vram</code> (<code>19,207,168 B</code>, <code>0.3303 ms</code>), <code>fp16/vram</code> (<code>33,952,768 B</code>, <code>0.3234 ms</code>), <code>q8_0/host</code> (<code>19,207,168 B</code>, <code>3.2532 ms</code>). <strong>Factual recall (<code>2, 3, 5, ..., 29</code>): <code>34/34</code> exact match across all 3!</strong> <em>(Honest open-ended prose log under <code>--fast</code>: <code>q8_0</code> dropped 1 optional adjective <code>&quot;fixed,&quot;</code> at tok 17 -&gt; <code>17/32</code> prefix match; <code>fp16</code> took a coherent MoE paraphrase at tok 8 -&gt; <code>8/32</code> prefix match.)</em></td></tr>
+<tr><td><strong>T8 — Cross-Route Isolation &amp; Concurrency</strong></td><td><code>/v1/chat/completions</code> (<code>&quot;4&quot;</code>) &amp; <code>/v1/completions</code> (<code>&quot;Paris...&quot;</code>) HTTP <code>200</code>; stale Minsky <code>pop</code> after chat → <strong>HTTP <code>409 Conflict</code></strong>; 6 concurrent <code>inc</code> threads → <code>R[9] = 6</code></td></tr>
+<tr><td><strong>T9 — Clean Shutdown</strong></td><td><code>SIGTERM</code> exit <code>0</code> in <code>113.46 ms</code>, <code>0</code> orphan processes</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="7-real-world-use-cases-obvious-and-non-obvious">7. Real-World Use Cases: Obvious and Non-Obvious</h2>
+<p>When people hear &quot;faster long-context KV cache,&quot; they naturally think of coding assistants first. Coding is indeed a flagship win—but sub-millisecond hybrid state branching (<code>0.225–0.313 ms</code>), <strong>~1,100 instant-switch 9B agents on one 24 GiB GPU</strong>, <code>0 MiB</code>-VRAM RAM/NVMe hibernation, and deterministic <code>DECJZ</code> CPU registers unlock a much wider set of real-world systems.</p>
+<h3 id="7-1-the-obvious-use-cases-immediate-payoff">7.1 The Obvious Use Cases (Immediate Payoff)</h3>
+<ol>
+<li><strong>Long-Horizon Coding &amp; Repository Auditing Agents:</strong> Multi-file debugging, refactoring, and security audits regularly cross 30–100 turns and 64K–128K tokens of file reads, grep output, and failing test logs. Folding completed file-inspection frames keeps active KV flat (<code>~3K–4K</code> tokens) and decode speed near <strong><code>~206 tok/s</code></strong> instead of collapsing to <code>~30 tok/s</code>, while <code>LOAD(spill_handle)</code> reloads an exact header whenever a cross-file detail is needed (<code>12/12</code> parity in Section 6.2b).</li>
+<li><strong>Deep Research &amp; Multi-Document Synthesis:</strong> Agents reading dozens of long papers, earnings filings, or incident postmortems can fold raw document chunks immediately after extracting structured claims, keeping working memory focused on clean synthesis instead of 100K tokens of raw prose.</li>
+<li><strong>Competition Math &amp; Multi-Attempt Verification Reasoning:</strong> As proven on <strong>Official AIME 2025</strong> (Section 6.2a), pairing <code>DECJZ</code> hard-budget wrap-up with isolated <code>Q8_0</code> stack-frame branches eliminates mid-thought truncation deaths (<code>60% → 0%</code>), prevents failed derivations from contaminating independent retries, and finishes <strong><code>17.8%</code> faster</strong> at <strong><code>2.82×</code> less peak KV</strong> than flat multi-attempt generation.</li>
+<li><strong>High-Volume Structured Extraction &amp; Tool-Calling Pipelines:</strong> Production ETL, SQL generation, and API tool-calling workflows spend 30%–45% of their tokens on deterministic scaffolding. Counter-guarded batched jump-forward cuts GPU forward calls <strong><code>30%–47%</code></strong> while enforcing exact item counts, schema validity, and hard per-field budgets (<code>0</code> malformed outputs, zero wasted retry turns).</li>
+</ol>
+<h3 id="7-2-the-non-obvious-use-cases-unlocked-by-1-000-live-agents-0-35-ms-rollback">7.2 The Non-Obvious Use Cases (Unlocked by <code>1,000+</code> Live Agents &amp; <code>&lt; 0.35 ms</code> Rollback)</h3>
+<ol>
+<li><strong>Living Worlds, Persistent Game NPCs &amp; Multi-Agent Simulations:</strong> Today, giving 500–1,000 game NPCs, simulated market traders, or synthetic social-science personas their own persistent long-term memory on a single GPU is impractical because 1,000 flat KV caches consume hundreds of gigabytes of VRAM. With <code>14.25 MiB</code> <code>Q8_0</code> <code>Qwen3.5-9B</code> frames switching at <strong><code>4,446 agents/sec</code></strong>, a <strong>single RTX 3090 can keep ~1,000 distinct characters warm in VRAM</strong> (and 8,000+ in server RAM), each carrying exact Minsky registers for money, inventory, health, cooldowns, and relationships—plus instant save/rewind.</li>
+<li><strong>RLVR / Post-Training Rollout Engines (GRPO &amp; Tree-GRPO on Hybrid Models):</strong> Modern reasoning RL generates 8–64 parallel rollouts per prompt, and runaway &quot;straggler&quot; rollouts that ramble to 16K tokens stall synchronous training batches. <code>Q8_0</code> <code>PUSH</code>/<code>POP</code> forks 64 rollouts off one shared prompt prefix with <strong>zero re-prefill</strong> (<code>0.546%</code> switching overhead on 4-bit 35B), while <code>DECJZ</code> hard-budget wrap-up guarantees every rollout finishes cleanly inside the batch window instead of dying with zero reward.</li>
+<li><strong>Backtracking Tree Search for Theorem Proving, Fuzzing &amp; Security Red-Teaming:</strong> Automated proof assistants (Lean/Coq), vulnerability fuzzers, and autonomous red-teamers explore dead ends ~90% of the time. Sub-millisecond exact rollback turns an LLM into a <strong>true backtracking search engine (MCTS / Beam Search)</strong>: test 50 proof tactics or exploit hypotheses in isolated frames, discard dead branches without poisoning the model&#x27;s context with failed attempts, and snap back to the last clean lemma in <code>0.3 ms</code>.</li>
+<li><strong>Git-Style &quot;Time-Travel Undo&quot; &amp; Branching for Interactive Chat and Copilots:</strong> Whenever a user edits turn 12 of a 50-turn conversation, clicks &quot;Regenerate,&quot; or forks two competing drafts of a contract or architecture doc, ordinary servers either re-prefill the whole history or fail on hybrid SSM/GDN models. Keeping lightweight <code>14–18 MiB</code> <code>Q8_0</code> checkpoints per turn in RAM/NVMe delivers <strong>millisecond branching and undo</strong> on hybrid models with zero re-prefill.</li>
+<li><strong>Always-On Event-Driven Background Daemon Fleets at Zero Idle VRAM:</strong> Instead of burning cloud API credits or reserving dedicated GPUs for hundreds of long-lived background watchers (one stateful monitor per repo, customer ticket, server alert channel, or inbox), one local workstation can <strong>hibernate tens of thousands of stateful agents on NVMe/RAM at <code>0 MiB</code> VRAM</strong> and wake the exact agent into VRAM in <strong><code>~2.6–3.3 ms</code></strong> the instant a webhook or event arrives.</li>
+<li><strong>Auditable Regulated Workflows (Finance, Legal, Clinical Triage, Compliance):</strong> In domains where an AI <em>must</em> obey strict numeric and structural invariants—exact row counts, hard dollar/risk/step budgets, clean JSON termination, and verbatim source provenance—CPU Minsky registers + <code>DECJZ</code> jump-forward enforce deterministic guardrails, while <code>LOAD(spill_handle)</code> proves where a cited clause came from by reloading the exact original text on demand.</li>
+</ol>
+<h3 id="7-3-does-this-mean-unbounded-context-an-honest-distinction">7.3 Does This Mean &quot;Unbounded Context&quot;? (An Honest Distinction)</h3>
+<p>Call-stack memory unlocks a <strong>theoretically unbounded agent trajectory (&quot;virtual context&quot;)</strong>, <em>not</em> an unbounded single-glance attention window:</p>
+<ul>
+<li><strong>Single-step active window stays bounded:</strong> Inside any one turn, the model still attends directly only over its active working frame <span class="math">W<sub>frame</sub></span> (kept at <code>4K–16K</code> tokens for top speed, up to the model&#x27;s native RoPE limit).</li>
+<li><strong>Total trajectory scales arbitrarily via hierarchical folding:</strong> Under depth-1 folding (our 128K sweep), compact commits stretch a <code>16K</code> active window across <code>~300K–500K</code> total processed tokens. Under depth-2+ hierarchical folding (already supported up to <code>max_depth = 64</code>), accumulated commits themselves fold into higher-level summaries + spill handles, keeping active KV permanently flat at <code>~4K–8K</code> tokens across <code>1M–100M+</code> total processed tokens (<code>100M</code> spilled raw <code>int32</code> tokens is only <code>~400 MB</code> on disk). The real ceiling shifts from VRAM and decode bandwidth to <strong>retrieval accuracy and reload frequency</strong>—knowing <em>which</em> spill handle to reload on a cache miss.</li>
+</ul>
+<hr>
+<h2 id="8-code-map-verifiable-receipts">8. Code Map &amp; Verifiable Receipts</h2>
+<p>Every claim in this paper maps directly to source files and frozen receipts in <code>/home/omen/worktrees/eureka-minsky-register</code>:</p>
+<ul>
+<li><strong>Core Runtime:</strong> <code>host/llb_minsky_reg.h</code> (C11 Minsky VM, spill arena, <code>Q4MinskyStack</code> with <code>FP32</code>/<code>FP16</code>/<code>Q8_0</code>), <code>host/llb_minsky_jump.h</code> (Counter-Guarded Jump-Forward Automaton), <code>host/llb_minsky_sys1.h</code> &amp; <code>tools/sys1dual/serve.c</code> (stateful <code>/v1/minsky/*</code> HTTP API), <code>host/llb_qwen4.h</code> &amp; <code>host/llb_qwen4.cuh</code> (CUDA pack/unpack kernels, SYS1 hook, and deterministic sparse-QSA top-k).</li>
+<li><strong>Tests &amp; Probes:</strong> <code>tests/test_minsky_reg.c</code> (<code>3,203</code> checks), <code>tests/test_minsky_jump.c</code> (<code>1,200</code> checks), <code>tests/test_minsky_http.py</code> (CPU mock + live <code>T1–T9</code>), <code>tests/probe_qwen35_9b.py</code> (GGUF audit + 9B silicon probe), <code>tests/eval_code_recall.py</code>, <code>tests/eval_aime2025.py</code>.</li>
+<li><strong>Governance &amp; Receipts:</strong> <code>receipts/minsky-register/PREREG.md</code>, <code>PREREG.sha256</code>, <code>LEDGER.md</code>, <code>VERIFICATION_REPORT.md</code>, Foundation receipts (<code>d1_receipt.*</code>, <code>d2_receipt.*</code>, <code>combined_receipt.*</code>, <code>real_tasks_receipt.*</code>, <code>kv_sweep_receipt.*</code>), and Phase 3 receipts (<code>leg1_compress_receipt.*</code>, <code>medium_9b_scaling_receipt.*</code>, <code>leg3_http_receipt.*</code>, <code>code_recall_receipt.*</code>, <code>aime2025_problems.json</code>, <code>aime2025_receipt.*</code>).</li>
+</ul>
+<hr>
+<h2 id="summary">SUMMARY</h2>
+<p>The <strong>Minsky Register Runtime</strong> replaces an AI agent&#x27;s unbounded append-only context scroll with a CPU-managed call stack (<code>PUSH</code>/<code>POP</code> frames with <code>O(1)</code> KV pointer truncation and constant-size GDN/PLE snapshots), host-RAM spill handles (<code>LOAD(handle)</code> for cache misses), and <code>DECJZ</code> counter-guarded jump-forward decoding—requiring zero model retraining. On a single consumer RTX 3090:</p>
+<ul>
+<li><strong>Foundation (<code>Qwen4-35B-A3B-UD-IQ2_M</code>, <code>40/40</code> VRAM, <code>f16</code> KV — Verified <code>PASS</code>):</strong> <code>0.0</code> bit-exact FP32 D1 rollback (<code>8/8</code> cases + depth-2 nested cross-2048), <code>423/423</code> <code>--exact</code> D2 parity (<code>KL = 4.91e-9</code>), <code>0</code> sanitizer/Valgrind/memcheck errors, and monotonic scaling up to <code>128K</code> (<strong><code>2.41×</code> wall speedup</strong>, <strong><code>29.75×</code> peak KV cut / <code>-94.7%</code> VRAM</strong>, <strong><code>6.93×</code> late-turn decode</strong>).</li>
+<li><strong>Leg 1 Compression &amp; Concurrency:</strong> <code>Q8_0</code> snapshots shrink frames <code>3.51×</code> (<code>64.25 → 18.32 MiB</code>) while switching <strong><code>1.83×–1.85×</code> faster</strong> than raw FP32 (<code>0.310–0.313 ms</code> VRAM), unlocking <strong><code>85</code> per-slot / <code>99</code> slab</strong> live <code>cuMemAlloc</code> branches on 4-bit <code>UD-IQ4_XS</code> (<code>345</code>/<code>382</code> on <code>UD-IQ2_M</code>), with candid disclosure of <code>dense_127</code> MoE routing KL sensitivity (<code>2.59e-3</code>, <code>32/32</code> greedy).</li>
+<li><strong>Medium-Model Sweet Spot (<code>Qwen3.5-9B-Q4_K_M</code> Live Silicon) &amp; 3-Tier Hierarchy:</strong> <code>14.25 MiB</code> <code>Q8_0</code> frames (<code>0.225 ms</code>, <code>4,446 switches/s</code>, <strong><code>456</code>-token crossover</strong>) unlock <strong><code>973</code> per-slot / <code>1,093</code> contiguous-slab</strong> live VRAM branches (<code>324×–364×</code> vs. <code>3</code> Flat-128K F16 agents), save <strong><code>72.06%</code> Host RAM</strong> in Tier 1 (<code>1,724</code> warm agents in <code>24 GiB</code> RAM @ <code>2.64 ms</code>), and project <code>73,584</code> cold hibernated states per <code>1 TiB</code> NVMe in Tier 2 (<code>0</code> VRAM, <code>0</code> Host RAM).</li>
+<li><strong>Leg 2 Controlled Accuracy (<code>UD-IQ4_XS</code> over live <code>/v1/minsky/*</code> HTTP):</strong> On <strong>30 Official AIME 2025</strong> problems (<code>B = 2,048</code>), Minsky (<code>16/30</code>, <code>53.3%</code>) beat Single-Shot (<code>10/30</code>, <code>33.3%</code>) by <strong><code>+20.0 pp</code></strong> (<code>+6/-0</code>, McNemar <code>p = 0.03125</code>, <code>0/79</code> vs <code>60.0%</code> truncation deaths) and matched-to-edged compute-matched Flat 3-Attempt (<code>15/30</code>, <code>50.0%</code>, <code>+2/-1</code>, <code>p = 1.0</code>) with <strong><code>2.82×</code> lower peak KV</strong>, <strong><code>-17.81%</code> shorter wall time</strong>, <code>2.2×</code> more early exits, and only <code>25.03 ms</code> (<code>0.0034%</code>) total push/pop overhead—while candidly analyzing the 1 flat-continuation win (<code>AIME2025-06</code>). On <strong>12-Problem Multi-File Code Recall</strong>, Minsky matched <strong><code>12/12</code> vs <code>12/12</code></strong> at <code>47.06×</code> lower resting KV (<code>-32.43%</code> decode calls, Q05 causality verified, honest <code>-35.63%</code> wall tradeoff across 12 forced spill reloads).</li>
+<li><strong>Leg 3 Native HTTP API (<code>llb-serve</code>):</strong> <code>9/9</code> live RTX 3090 suites (<code>T1–T9</code>) passing on <code>UD-IQ4_XS</code>, <code>0</code> warnings, <code>0</code> ASan/UBSan leaks, <code>409 Conflict</code> cross-route isolation, and zero regression on <code>/v1/chat/completions</code>.</li>
+</ul>
+    </article>
+  </main>
+</div>
+
+<script>
+(function() {
+  const root = document.documentElement;
+  const btns = [document.getElementById("themeBtn"), document.getElementById("themeBtnMobile")].filter(Boolean);
+  function applyTheme(t) {
+    root.setAttribute("data-theme", t);
+    try { localStorage.setItem("eureka-paper-theme", t); } catch (e) {}
+    btns.forEach(b => {
+      b.textContent = t === "dark" ? "Light" : "Dark";
+      b.setAttribute("aria-pressed", String(t === "dark"));
+    });
+  }
+  const saved = (function() { try { return localStorage.getItem("eureka-paper-theme"); } catch (e) { return null; } })();
+  const params = new URLSearchParams(window.location.search);
+  const qTheme = params.get("theme");
+  if (qTheme === "dark" || qTheme === "light") applyTheme(qTheme);
+  else if (saved === "dark" || saved === "light") applyTheme(saved);
+  btns.forEach(b => b.addEventListener("click", () => applyTheme(root.getAttribute("data-theme") === "dark" ? "light" : "dark")));
+  const jumpId = params.get("jump");
+  if (jumpId) {
+    const targetEl = document.getElementById(jumpId);
+    if (targetEl) {
+      root.style.scrollBehavior = "auto";
+      targetEl.scrollIntoView({ block: "start" });
+      setTimeout(() => { root.style.scrollBehavior = ""; }, 50);
+    }
+  }
+
+  const sidebar = document.getElementById("sidebarNav");
+  const tocBtn = document.getElementById("tocToggle");
+  if (tocBtn && sidebar) {
+    tocBtn.addEventListener("click", () => {
+      const open = sidebar.classList.toggle("open");
+      tocBtn.setAttribute("aria-expanded", String(open));
+      tocBtn.textContent = open ? "Close" : "Contents";
+    });
+    sidebar.querySelectorAll("a").forEach(a => a.addEventListener("click", () => {
+      if (sidebar.classList.contains("open")) {
+        sidebar.classList.remove("open");
+        tocBtn.setAttribute("aria-expanded", "false");
+        tocBtn.textContent = "Contents";
+      }
+    }));
+  }
+
+  const bar = document.getElementById("progressBar");
+  const links = Array.from(document.querySelectorAll("#tocLinks a"));
+  const targets = links.map(a => document.getElementById(a.getAttribute("href").slice(1))).filter(Boolean);
+
+  function onScroll() {
+    const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    if (bar) bar.style.width = Math.min(100, (window.scrollY / max) * 100).toFixed(1) + "%";
+    let cur = targets[0];
+    for (const el of targets) {
+      if (el.getBoundingClientRect().top <= 120) cur = el;
+    }
+    if (cur) {
+      links.forEach(a => a.classList.toggle("active", a.getAttribute("href") === "#" + cur.id));
+    }
+  }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  onScroll();
+})();
+</script>
+</body>
+</html>

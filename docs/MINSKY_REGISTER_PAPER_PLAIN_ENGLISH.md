@@ -418,7 +418,35 @@ A runtime buried behind CLI benchmark flags is hard for agent builders to adopt.
 
 ---
 
-## 7. Code Map & Verifiable Receipts
+## 7. Real-World Use Cases: Obvious and Non-Obvious
+
+When people hear "faster long-context KV cache," they naturally think of coding assistants first. Coding is indeed a flagship win—but sub-millisecond hybrid state branching (`0.225–0.313 ms`), **~1,100 instant-switch 9B agents on one 24 GiB GPU**, `0 MiB`-VRAM RAM/NVMe hibernation, and deterministic `DECJZ` CPU registers unlock a much wider set of real-world systems.
+
+### 7.1 The Obvious Use Cases (Immediate Payoff)
+
+1. **Long-Horizon Coding & Repository Auditing Agents:** Multi-file debugging, refactoring, and security audits regularly cross 30–100 turns and 64K–128K tokens of file reads, grep output, and failing test logs. Folding completed file-inspection frames keeps active KV flat (`~3K–4K` tokens) and decode speed near **`~206 tok/s`** instead of collapsing to `~30 tok/s`, while `LOAD(spill_handle)` reloads an exact header whenever a cross-file detail is needed (`12/12` parity in Section 6.2b).
+2. **Deep Research & Multi-Document Synthesis:** Agents reading dozens of long papers, earnings filings, or incident postmortems can fold raw document chunks immediately after extracting structured claims, keeping working memory focused on clean synthesis instead of 100K tokens of raw prose.
+3. **Competition Math & Multi-Attempt Verification Reasoning:** As proven on **Official AIME 2025** (Section 6.2a), pairing `DECJZ` hard-budget wrap-up with isolated `Q8_0` stack-frame branches eliminates mid-thought truncation deaths (`60% → 0%`), prevents failed derivations from contaminating independent retries, and finishes **`17.8%` faster** at **`2.82×` less peak KV** than flat multi-attempt generation.
+4. **High-Volume Structured Extraction & Tool-Calling Pipelines:** Production ETL, SQL generation, and API tool-calling workflows spend 30%–45% of their tokens on deterministic scaffolding. Counter-guarded batched jump-forward cuts GPU forward calls **`30%–47%`** while enforcing exact item counts, schema validity, and hard per-field budgets (`0` malformed outputs, zero wasted retry turns).
+
+### 7.2 The Non-Obvious Use Cases (Unlocked by `1,000+` Live Agents & `< 0.35 ms` Rollback)
+
+1. **Living Worlds, Persistent Game NPCs & Multi-Agent Simulations:** Today, giving 500–1,000 game NPCs, simulated market traders, or synthetic social-science personas their own persistent long-term memory on a single GPU is impractical because 1,000 flat KV caches consume hundreds of gigabytes of VRAM. With `14.25 MiB` `Q8_0` `Qwen3.5-9B` frames switching at **`4,446 agents/sec`**, a **single RTX 3090 can keep ~1,000 distinct characters warm in VRAM** (and 8,000+ in server RAM), each carrying exact Minsky registers for money, inventory, health, cooldowns, and relationships—plus instant save/rewind.
+2. **RLVR / Post-Training Rollout Engines (GRPO & Tree-GRPO on Hybrid Models):** Modern reasoning RL generates 8–64 parallel rollouts per prompt, and runaway "straggler" rollouts that ramble to 16K tokens stall synchronous training batches. `Q8_0` `PUSH`/`POP` forks 64 rollouts off one shared prompt prefix with **zero re-prefill** (`0.546%` switching overhead on 4-bit 35B), while `DECJZ` hard-budget wrap-up guarantees every rollout finishes cleanly inside the batch window instead of dying with zero reward.
+3. **Backtracking Tree Search for Theorem Proving, Fuzzing & Security Red-Teaming:** Automated proof assistants (Lean/Coq), vulnerability fuzzers, and autonomous red-teamers explore dead ends ~90% of the time. Sub-millisecond exact rollback turns an LLM into a **true backtracking search engine (MCTS / Beam Search)**: test 50 proof tactics or exploit hypotheses in isolated frames, discard dead branches without poisoning the model's context with failed attempts, and snap back to the last clean lemma in `0.3 ms`.
+4. **Git-Style "Time-Travel Undo" & Branching for Interactive Chat and Copilots:** Whenever a user edits turn 12 of a 50-turn conversation, clicks "Regenerate," or forks two competing drafts of a contract or architecture doc, ordinary servers either re-prefill the whole history or fail on hybrid SSM/GDN models. Keeping lightweight `14–18 MiB` `Q8_0` checkpoints per turn in RAM/NVMe delivers **millisecond branching and undo** on hybrid models with zero re-prefill.
+5. **Always-On Event-Driven Background Daemon Fleets at Zero Idle VRAM:** Instead of burning cloud API credits or reserving dedicated GPUs for hundreds of long-lived background watchers (one stateful monitor per repo, customer ticket, server alert channel, or inbox), one local workstation can **hibernate tens of thousands of stateful agents on NVMe/RAM at `0 MiB` VRAM** and wake the exact agent into VRAM in **`~2.6–3.3 ms`** the instant a webhook or event arrives.
+6. **Auditable Regulated Workflows (Finance, Legal, Clinical Triage, Compliance):** In domains where an AI *must* obey strict numeric and structural invariants—exact row counts, hard dollar/risk/step budgets, clean JSON termination, and verbatim source provenance—CPU Minsky registers + `DECJZ` jump-forward enforce deterministic guardrails, while `LOAD(spill_handle)` proves where a cited clause came from by reloading the exact original text on demand.
+
+### 7.3 Does This Mean "Unbounded Context"? (An Honest Distinction)
+
+Call-stack memory unlocks a **theoretically unbounded agent trajectory ("virtual context")**, *not* an unbounded single-glance attention window:
+- **Single-step active window stays bounded:** Inside any one turn, the model still attends directly only over its active working frame $W_{\text{frame}}$ (kept at `4K–16K` tokens for top speed, up to the model's native RoPE limit).
+- **Total trajectory scales arbitrarily via hierarchical folding:** Under depth-1 folding (our 128K sweep), compact commits stretch a `16K` active window across `~300K–500K` total processed tokens. Under depth-2+ hierarchical folding (already supported up to `max_depth = 64`), accumulated commits themselves fold into higher-level summaries + spill handles, keeping active KV permanently flat at `~4K–8K` tokens across `1M–100M+` total processed tokens (`100M` spilled raw `int32` tokens is only `~400 MB` on disk). The real ceiling shifts from VRAM and decode bandwidth to **retrieval accuracy and reload frequency**—knowing *which* spill handle to reload on a cache miss.
+
+---
+
+## 8. Code Map & Verifiable Receipts
 
 Every claim in this paper maps directly to source files and frozen receipts in `/home/omen/worktrees/eureka-minsky-register`:
 
