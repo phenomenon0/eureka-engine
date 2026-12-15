@@ -463,9 +463,15 @@ static __device__ __forceinline__ float q4_f16(u16 h) {
   return r;
 }
 static __device__ __forceinline__ u16 q4_f2h(float f) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   u32 r;
   asm("cvt.rn.f16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(0.0f), "f"(f));
   return (u16)(r & 0xffffu);
+#else
+  u16 h;
+  asm("cvt.rn.f16.f32 %0, %1;" : "=h"(h) : "f"(f));
+  return h;
+#endif
 }
 static __device__ __forceinline__ u32 q4_f2bf16x2(float lo, float hi) {
   u32 r;
@@ -4599,9 +4605,14 @@ extern "C" __global__ void __launch_bounds__(128) q4_moe_dn_imma_grouped(
 // ============================================================================
 
 static __device__ __forceinline__ u32 q4_f2h2(float a, float b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   u32 r;
   asm("cvt.rn.f16x2.f32 %0, %2, %1;" : "=r"(r) : "f"(a), "f"(b));
   return r;
+#else
+  u16 ha = q4_f2h(a), hb = q4_f2h(b);
+  return (u32)ha | ((u32)hb << 16);
+#endif
 }
 static __device__ __forceinline__ void q4_hmma_f16(float* c, u32 a0, u32 a1, u32 a2, u32 a3, u32 b0, u32 b1) {
   asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
