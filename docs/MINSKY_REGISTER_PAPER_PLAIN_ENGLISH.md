@@ -5,6 +5,9 @@
 
 ---
 
+![Flat append-only agent scroll collapsing on a drafting table versus a clean Minsky call stack with integer register dials and a host-RAM spill cabinet](assets/minsky_hero_callstack.webp)
+*Left: standard append-only agents tape every file, log, and dead end onto one endless KV scroll until memory and speed collapse. Right: the Minsky Register Runtime runs subtasks inside isolated LIFO stack frames, tracks exact budgets in CPU integer registers, and archives cold traces in a host-RAM spill cabinet.*
+
 Imagine hiring a sharp engineer to audit 48 files in a codebase, with one absurd rule: they may never close a file, erase a whiteboard, or throw away a rough draft. Every line of code they read, every dead-end hypothesis, and every verbose tool log stays taped to one endless scroll on their desk. By file 40, flipping through old clutter takes longer than thinking about the bug.
 
 That is how almost every LLM agent runs today.
@@ -36,6 +39,10 @@ Older models used attention in every layer. Frontier-efficiency models—such as
 - **1 layer** (Layer 1) keeps a short **PLE** (*Engram*) convolutional buffer.
 
 Think of attention and GDN as a **binder** and a **chalkboard**:
+
+![The Binder and the Chalkboard: open architectural ring-binder rewinding with a terracotta ribbon versus a slate chalkboard captured into a compact quantized snapshot card](assets/minsky_binder_chalkboard.webp)
+*Left (Attention KV — The Binder): every token appends a numbered page; rewinding simply moves a bookmark back in O(1) time. Right (Gated DeltaNet — The Chalkboard): tokens blend permanently into fixed recurrent matrices; clean rollback requires capturing a constant-size snapshot card before branching.*
+
 - **Attention is a binder:** Every token appends a page at the back. To erase the last 2,000 tokens cleanly, you simply move your bookmark back (`pos = saved_pos`). Zero bytes copied; zero page numbers shifted.
 - **GDN is a chalkboard:** Each of the 30 layers folds every token it has seen into a fixed 32 × 128 × 128 matrix (60 MiB total in FP32) plus a 4-token convolution ring (3.75 MiB). The chalkboard never grows—**but you cannot un-mix chalk dust.** Once the model reads a noisy log file, that noise stays blended into all 30 matrices unless you photographed the chalkboard first.
 
