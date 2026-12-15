@@ -1,0 +1,249 @@
+{
+  "hardware": {
+    "hostname": "d220ab64ba66",
+    "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+    "arch": "x86_64",
+    "cpu_count": 8,
+    "cpu_model": "Intel(R) Xeon(R) CPU @ 2.00GHz",
+    "cpu_simd": [
+      "sse4_2",
+      "avx",
+      "avx2",
+      "fma",
+      "f16c",
+      "avx512f"
+    ],
+    "ram_total_gib": 50.99,
+    "ram_avail_gib": 49.42,
+    "disk_free_gib": 235.57,
+    "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+    "clang": null,
+    "compute_sanitizer": "/usr/local/cuda/bin/compute-sanitizer",
+    "gpu": {
+      "name": "Tesla T4",
+      "vram_total_mib": 15360,
+      "vram_free_mib": 14913,
+      "driver": "580.82.07",
+      "compute_cap": "7.5"
+    },
+    "cuda_toolkit": "Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0"
+  },
+  "timestamp_utc": "2026-12-15T05:38:21Z",
+  "stage1_cpu_gates": {
+    "test_minsky_reg_gcc": {
+      "pass": true,
+      "summary": "PASS test_minsky_reg (3203 checks, 0 failures)"
+    },
+    "test_minsky_jump_gcc": {
+      "pass": true,
+      "summary": "test_minsky_jump: 1200 checks, 0 failures"
+    },
+    "http_mock_suite": {
+      "all_pass": true
+    },
+    "cpu_multi_model_snap_bench": {
+      "Qwen3.5-4B": {
+        "oracle": {
+          "gdn_S_elems": 524288,
+          "gdn_conv_elems": 32768,
+          "f16_rel_l2": 0.0002098493,
+          "f16_snr_db": 73.56,
+          "f16_cos": 0.999999978,
+          "q8_0_rel_l2": 0.01099517,
+          "q8_0_snr_db": 39.18,
+          "q8_0_cos": 0.9999395567,
+          "conv_f16_rel_l2": 0.0002142821,
+          "conv_f16_cos": 0.999999977,
+          "edge_nonfinite_f16": 0,
+          "edge_nonfinite_q8": 0,
+          "pass": 1
+        },
+        "bench": {
+          "n_gdn": 24,
+          "fp32_mib": 51.0,
+          "q8_0_mib": 14.25,
+          "fp16_roundtrip_ms": 132.408,
+          "q8_0_roundtrip_ms": 171.04,
+          "q8_0_switches_per_s": 5.8,
+          "pass": 1
+        }
+      },
+      "Qwen3.5-9B": {
+        "oracle": {
+          "gdn_S_elems": 524288,
+          "gdn_conv_elems": 32768,
+          "f16_rel_l2": 0.0002098493,
+          "f16_snr_db": 73.56,
+          "f16_cos": 0.999999978,
+          "q8_0_rel_l2": 0.01099517,
+          "q8_0_snr_db": 39.18,
+          "q8_0_cos": 0.9999395567,
+          "conv_f16_rel_l2": 0.0002142821,
+          "conv_f16_cos": 0.999999977,
+          "edge_nonfinite_f16": 0,
+          "edge_nonfinite_q8": 0,
+          "pass": 1
+        },
+        "bench": {
+          "n_gdn": 24,
+          "fp32_mib": 51.0,
+          "q8_0_mib": 14.25,
+          "fp16_roundtrip_ms": 134.719,
+          "q8_0_roundtrip_ms": 172.639,
+          "q8_0_switches_per_s": 5.8,
+          "pass": 1
+        }
+      },
+      "Qwen3.5-27B": {
+        "oracle": {
+          "gdn_S_elems": 786432,
+          "gdn_conv_elems": 40960,
+          "f16_rel_l2": 0.0002094829,
+          "f16_snr_db": 73.58,
+          "f16_cos": 0.9999999781,
+          "q8_0_rel_l2": 0.01097326,
+          "q8_0_snr_db": 39.19,
+          "q8_0_cos": 0.9999397994,
+          "conv_f16_rel_l2": 0.0002149674,
+          "conv_f16_cos": 0.9999999769,
+          "edge_nonfinite_f16": 0,
+          "edge_nonfinite_q8": 0,
+          "pass": 1
+        },
+        "bench": {
+          "n_gdn": 48,
+          "fp32_mib": 151.5,
+          "q8_0_mib": 42.0,
+          "fp16_roundtrip_ms": 391.641,
+          "q8_0_roundtrip_ms": 501.234,
+          "q8_0_switches_per_s": 2.0,
+          "pass": 1
+        }
+      },
+      "Qwen4-35B-A3B": {
+        "oracle": {
+          "gdn_S_elems": 524288,
+          "gdn_conv_elems": 32768,
+          "f16_rel_l2": 0.0002098493,
+          "f16_snr_db": 73.56,
+          "f16_cos": 0.999999978,
+          "q8_0_rel_l2": 0.01099517,
+          "q8_0_snr_db": 39.18,
+          "q8_0_cos": 0.9999395567,
+          "conv_f16_rel_l2": 0.0002142821,
+          "conv_f16_cos": 0.999999977,
+          "edge_nonfinite_f16": 0,
+          "edge_nonfinite_q8": 0,
+          "pass": 1
+        },
+        "bench": {
+          "n_gdn": 30,
+          "fp32_mib": 64.25,
+          "q8_0_mib": 18.32,
+          "fp16_roundtrip_ms": 164.084,
+          "q8_0_roundtrip_ms": 209.873,
+          "q8_0_switches_per_s": 4.8,
+          "pass": 1
+        }
+      }
+    }
+  },
+  "stage2_gpu_multi_model": {
+    "compute_sanitizer_memcheck": {
+      "pass": false,
+      "rc": 1,
+      "tail": "uires .target sm_80 or higher\nptxas application ptx input, line 171; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas application ptx input, line 222; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas application ptx input, line 440; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas fatal   : Ptx assembly aborted due to errors\n\n"
+    },
+    "Qwen3.5-4B-Q4_K_M": {
+      "rc": 1,
+      "gguf_header": {
+        "arch": "qwen35",
+        "file_bytes": 2740937888,
+        "data_off": 10968224,
+        "payload_bytes": 2729969664,
+        "n_layer_total": 32,
+        "n_gdn": 24,
+        "n_full_attn": 8,
+        "n_head_kv": 4,
+        "head_dim": 256,
+        "dt_rank": 32,
+        "d_state": 128,
+        "n_group": 16,
+        "d_inner": 4096,
+        "d_conv": 4,
+        "extra_kv_bpt": 0,
+        "extra_snap_bytes": 0
+      },
+      "stderr_note": "equires .target sm_80 or higher\nptxas application ptx input, line 171; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas application ptx input, line 222; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas application ptx input, line 440; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas fatal   : Ptx assembly aborted due to errors",
+      "cpu_oracle": {
+        "gdn_S_elems": 524288,
+        "gdn_conv_elems": 32768,
+        "f16_rel_l2": 0.0002098493,
+        "f16_snr_db": 73.56,
+        "f16_cos": 0.999999978,
+        "q8_0_rel_l2": 0.01099517,
+        "q8_0_snr_db": 39.18,
+        "q8_0_cos": 0.9999395567,
+        "conv_f16_rel_l2": 0.0002142821,
+        "conv_f16_cos": 0.999999977,
+        "edge_nonfinite_f16": 0,
+        "edge_nonfinite_q8": 0,
+        "pass": 1
+      },
+      "gpu_oracle": null,
+      "env": null,
+      "perslot": {},
+      "slab": {},
+      "host_pinned": null,
+      "latency": {}
+    },
+    "Qwen3.5-9B-Q4_K_M": {
+      "rc": 1,
+      "gguf_header": {
+        "arch": "qwen35",
+        "file_bytes": 5680522464,
+        "data_off": 10968288,
+        "payload_bytes": 5669554176,
+        "n_layer_total": 32,
+        "n_gdn": 24,
+        "n_full_attn": 8,
+        "n_head_kv": 4,
+        "head_dim": 256,
+        "dt_rank": 32,
+        "d_state": 128,
+        "n_group": 16,
+        "d_inner": 4096,
+        "d_conv": 4,
+        "extra_kv_bpt": 0,
+        "extra_snap_bytes": 0
+      },
+      "stderr_note": "equires .target sm_80 or higher\nptxas application ptx input, line 171; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas application ptx input, line 222; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas application ptx input, line 440; error   : Feature 'cvt.f16x2.f32' requires .target sm_80 or higher\nptxas fatal   : Ptx assembly aborted due to errors",
+      "cpu_oracle": {
+        "gdn_S_elems": 524288,
+        "gdn_conv_elems": 32768,
+        "f16_rel_l2": 0.0002098493,
+        "f16_snr_db": 73.56,
+        "f16_cos": 0.999999978,
+        "q8_0_rel_l2": 0.01099517,
+        "q8_0_snr_db": 39.18,
+        "q8_0_cos": 0.9999395567,
+        "conv_f16_rel_l2": 0.0002142821,
+        "conv_f16_cos": 0.999999977,
+        "edge_nonfinite_f16": 0,
+        "edge_nonfinite_q8": 0,
+        "pass": 1
+      },
+      "gpu_oracle": null,
+      "env": null,
+      "perslot": {},
+      "slab": {},
+      "host_pinned": null,
+      "latency": {}
+    }
+  },
+  "stage3_qwen4_live_e2e": {
+    "skipped_reason": "Requires sm_80+ (cp.async) and >=22 GiB VRAM; this GPU is sm_7.5 (15360 MiB)"
+  },
+  "all_pass": false,
+  "total_wall_s": 74.88
+}
