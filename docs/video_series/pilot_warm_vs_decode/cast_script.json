@@ -1,0 +1,87 @@
+{
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "cast": {
+    "narrator": {
+      "ref_audio": "/var/tmp/fish-s2-cuda-build/ref_enceladus_44k.wav",
+      "ref_text": "Rename cat.jpg to cat.wave and hit play. Your speakers won't politely explain that a picture isn't music. They'll shriek static at full volume. A data format isn't the dot something at the end. It's the shared instructions for turning switches into meaning.",
+      "gain": 0.96,
+      "pan": 0.0,
+      "profile": "narrator_warm"
+    }
+  },
+  "lines": [
+    {
+      "id": "s01_tabs_vs_cores",
+      "scene_id": "s01_tabs_vs_cores",
+      "title": "A familiar confusion",
+      "speaker": "narrator",
+      "start_sec": 0.65,
+      "pause_after_sec": 0.85,
+      "seed": 2101,
+      "max_steps": 520,
+      "text": "When we say one GPU holds over a thousand agents, people picture a thousand models talking at once. Think of your laptop instead. A thousand browser tabs stay warm in memory, while only eight cores actually execute."
+    },
+    {
+      "id": "s02_three_ceilings",
+      "scene_id": "s02_three_ceilings",
+      "title": "Three different ceilings",
+      "speaker": "narrator",
+      "pause_after_sec": 0.85,
+      "seed": 2118,
+      "max_steps": 620,
+      "text": "An LLM server has three separate ceilings. At the top, simultaneous decode — eight to sixty-four streams generating tokens on the same forward pass. Below that, over a hundred active cache slots. And underneath, one thousand and ninety-three warm agents resident in VRAM."
+    },
+    {
+      "id": "s03_waiting_paradox",
+      "scene_id": "s03_waiting_paradox",
+      "title": "What agents actually do",
+      "speaker": "narrator",
+      "pause_after_sec": 0.85,
+      "seed": 2135,
+      "max_steps": 620,
+      "text": "Why does keeping agents warm matter so much? Because real agents spend ninety-five percent of their lives waiting — for tests, database queries, web tools, and human replies. At a five percent duty cycle, thirty-two active decode streams can feed six hundred and forty live agents."
+    },
+    {
+      "id": "s04_vram_cliff",
+      "scene_id": "s04_vram_cliff",
+      "title": "The VRAM wall",
+      "speaker": "narrator",
+      "pause_after_sec": 0.90,
+      "seed": 2152,
+      "max_steps": 680,
+      "text": "Compute is not the wall. Memory is. At a hundred and twenty-eight thousand tokens, one flat KV cache eats four gigabytes. On an RTX thirty-ninety, memory fills at just three agents. When a fourth arrives, you evict someone — and waking them back up costs thirty-seven seconds of re-prefill."
+    },
+    {
+      "id": "s05_minsky_snapshots",
+      "scene_id": "s05_minsky_snapshots",
+      "title": "Keeping minds in the room",
+      "speaker": "narrator",
+      "pause_after_sec": 0.85,
+      "seed": 2169,
+      "max_steps": 640,
+      "text": "Minsky registers separate active decode from idle memory. When an agent pauses, its four-gigabyte state collapses into a fourteen-megabyte quantized snapshot in VRAM, while the full raw transcript rests in host RAM. On that exact same card, three warm agents become one thousand and ninety-three."
+    },
+    {
+      "id": "s06_quarter_ms_wake",
+      "scene_id": "s06_quarter_ms_wake",
+      "title": "Zero re-prefill",
+      "speaker": "narrator",
+      "pause_after_sec": 0.90,
+      "seed": 2186,
+      "max_steps": 560,
+      "text": "The moment a tool returns, there is no thirty-seven second penalty. Swapping that register back into an active decode slot takes zero point two two five milliseconds — over a hundred and sixty thousand times faster than re-prefilling from scratch."
+    },
+    {
+      "id": "s07_two_numbers",
+      "scene_id": "s07_two_numbers",
+      "title": "Two numbers, one system",
+      "speaker": "narrator",
+      "pause_after_sec": 1.60,
+      "seed": 2203,
+      "max_steps": 600,
+      "text": "So keep the two numbers apart. Simultaneous decode is how many mouths can talk in the same millisecond. Warm residency is how many minds can stay in the room — never evicted, and ready to speak the instant it is their turn."
+    }
+  ]
+}

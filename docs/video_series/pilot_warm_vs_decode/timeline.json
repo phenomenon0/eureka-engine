@@ -1,0 +1,1572 @@
+{
+  "fps": 30,
+  "width": 1920,
+  "height": 1080,
+  "voice": "Video Cortex Fish S2 Pro (fish_s2_batch)",
+  "totalSec": 129.5405,
+  "totalFrames": 3886,
+  "scenes": [
+    {
+      "index": 0,
+      "id": "s01_tabs_vs_cores",
+      "title": "A familiar confusion",
+      "speaker": "narrator",
+      "startSec": 0.65,
+      "speechStartSec": 0.65,
+      "speechEndSec": 14.47,
+      "endSec": 15.5713,
+      "durationSec": 14.9213,
+      "wavDurationSec": 14.0713,
+      "startFrame": 20,
+      "speechStartFrame": 20,
+      "speechEndFrame": 434,
+      "endFrame": 468,
+      "durationInFrames": 448,
+      "spokenText": "When we say one GPU holds over a thousand agents, people picture a thousand models talking at once. Think of your laptop instead. A thousand browser tabs stay warm in memory, while only eight cores actually execute.",
+      "words": [
+        {
+          "w": "When",
+          "t": 0.0,
+          "f": 0
+        },
+        {
+          "w": "we",
+          "t": 0.14,
+          "f": 4
+        },
+        {
+          "w": "say",
+          "t": 0.32,
+          "f": 10
+        },
+        {
+          "w": "one",
+          "t": 0.56,
+          "f": 17
+        },
+        {
+          "w": "GPU",
+          "t": 0.94,
+          "f": 28
+        },
+        {
+          "w": "holds",
+          "t": 1.28,
+          "f": 38
+        },
+        {
+          "w": "over",
+          "t": 1.8,
+          "f": 54
+        },
+        {
+          "w": "a",
+          "t": 2.14,
+          "f": 64
+        },
+        {
+          "w": "thousand",
+          "t": 2.28,
+          "f": 68
+        },
+        {
+          "w": "agents,",
+          "t": 2.68,
+          "f": 80
+        },
+        {
+          "w": "people",
+          "t": 3.48,
+          "f": 104
+        },
+        {
+          "w": "picture",
+          "t": 3.74,
+          "f": 112
+        },
+        {
+          "w": "a",
+          "t": 4.18,
+          "f": 125
+        },
+        {
+          "w": "thousand",
+          "t": 4.38,
+          "f": 131
+        },
+        {
+          "w": "models",
+          "t": 4.76,
+          "f": 143
+        },
+        {
+          "w": "talking",
+          "t": 5.18,
+          "f": 155
+        },
+        {
+          "w": "at",
+          "t": 5.66,
+          "f": 170
+        },
+        {
+          "w": "once.",
+          "t": 5.84,
+          "f": 175
+        },
+        {
+          "w": "Think",
+          "t": 6.5,
+          "f": 195
+        },
+        {
+          "w": "of",
+          "t": 6.62,
+          "f": 199
+        },
+        {
+          "w": "your",
+          "t": 6.76,
+          "f": 203
+        },
+        {
+          "w": "laptop",
+          "t": 6.92,
+          "f": 208
+        },
+        {
+          "w": "instead.",
+          "t": 7.3,
+          "f": 219
+        },
+        {
+          "w": "A",
+          "t": 8.48,
+          "f": 254
+        },
+        {
+          "w": "thousand",
+          "t": 8.54,
+          "f": 256
+        },
+        {
+          "w": "browser",
+          "t": 9.0,
+          "f": 270
+        },
+        {
+          "w": "tabs",
+          "t": 9.4,
+          "f": 282
+        },
+        {
+          "w": "stay",
+          "t": 9.9,
+          "f": 297
+        },
+        {
+          "w": "warm",
+          "t": 10.16,
+          "f": 305
+        },
+        {
+          "w": "in",
+          "t": 10.56,
+          "f": 317
+        },
+        {
+          "w": "memory",
+          "t": 10.74,
+          "f": 322
+        },
+        {
+          "w": "while",
+          "t": 11.12,
+          "f": 334
+        },
+        {
+          "w": "only",
+          "t": 11.52,
+          "f": 346
+        },
+        {
+          "w": "eight",
+          "t": 11.92,
+          "f": 358
+        },
+        {
+          "w": "cores",
+          "t": 12.24,
+          "f": 367
+        },
+        {
+          "w": "actually",
+          "t": 12.64,
+          "f": 379
+        },
+        {
+          "w": "execute.",
+          "t": 13.22,
+          "f": 397
+        }
+      ],
+      "whisperText": "When we say one GPU holds over a thousand agents, people picture a thousand models talking at once. Think of your laptop instead. A thousand browser tabs stay warm in memory while only eight cores actually execute."
+    },
+    {
+      "index": 1,
+      "id": "s02_three_ceilings",
+      "title": "Three different ceilings",
+      "speaker": "narrator",
+      "startSec": 15.5713,
+      "speechStartSec": 15.5713,
+      "speechEndSec": 34.6513,
+      "endSec": 35.6939,
+      "durationSec": 20.1226,
+      "wavDurationSec": 19.2726,
+      "startFrame": 467,
+      "speechStartFrame": 467,
+      "speechEndFrame": 1040,
+      "endFrame": 1071,
+      "durationInFrames": 604,
+      "spokenText": "An LLM server has three separate ceilings. At the top, simultaneous decode \u2014 eight to sixty-four streams generating tokens on the same forward pass. Below that, over a hundred active cache slots. And underneath, one thousand and ninety-three warm agents resident in VRAM.",
+      "words": [
+        {
+          "w": "An",
+          "t": 0.0,
+          "f": 0
+        },
+        {
+          "w": "LLM",
+          "t": 0.14,
+          "f": 4
+        },
+        {
+          "w": "server",
+          "t": 0.84,
+          "f": 25
+        },
+        {
+          "w": "has",
+          "t": 1.22,
+          "f": 37
+        },
+        {
+          "w": "three",
+          "t": 1.5,
+          "f": 45
+        },
+        {
+          "w": "separate",
+          "t": 1.88,
+          "f": 56
+        },
+        {
+          "w": "ceilings.",
+          "t": 2.4,
+          "f": 72
+        },
+        {
+          "w": "At",
+          "t": 3.4,
+          "f": 102
+        },
+        {
+          "w": "the",
+          "t": 3.44,
+          "f": 103
+        },
+        {
+          "w": "top,",
+          "t": 3.56,
+          "f": 107
+        },
+        {
+          "w": "simultaneous",
+          "t": 4.36,
+          "f": 131
+        },
+        {
+          "w": "decode",
+          "t": 5.0,
+          "f": 150
+        },
+        {
+          "w": "eight",
+          "t": 5.74,
+          "f": 172
+        },
+        {
+          "w": "to",
+          "t": 6.1,
+          "f": 183
+        },
+        {
+          "w": "64",
+          "t": 6.32,
+          "f": 190
+        },
+        {
+          "w": "streams",
+          "t": 6.92,
+          "f": 208
+        },
+        {
+          "w": "generating",
+          "t": 7.58,
+          "f": 227
+        },
+        {
+          "w": "tokens",
+          "t": 8.08,
+          "f": 242
+        },
+        {
+          "w": "on",
+          "t": 8.56,
+          "f": 257
+        },
+        {
+          "w": "the",
+          "t": 8.82,
+          "f": 265
+        },
+        {
+          "w": "same",
+          "t": 8.94,
+          "f": 268
+        },
+        {
+          "w": "forward",
+          "t": 9.22,
+          "f": 277
+        },
+        {
+          "w": "pass",
+          "t": 9.66,
+          "f": 290
+        },
+        {
+          "w": "below",
+          "t": 10.2,
+          "f": 306
+        },
+        {
+          "w": "that",
+          "t": 10.8,
+          "f": 324
+        },
+        {
+          "w": "over",
+          "t": 11.2,
+          "f": 336
+        },
+        {
+          "w": "100",
+          "t": 11.86,
+          "f": 356
+        },
+        {
+          "w": "active",
+          "t": 12.34,
+          "f": 370
+        },
+        {
+          "w": "cash",
+          "t": 12.88,
+          "f": 386
+        },
+        {
+          "w": "slots",
+          "t": 13.22,
+          "f": 397
+        },
+        {
+          "w": "and",
+          "t": 13.74,
+          "f": 412
+        },
+        {
+          "w": "underneath",
+          "t": 14.16,
+          "f": 425
+        },
+        {
+          "w": "1093",
+          "t": 14.72,
+          "f": 442
+        },
+        {
+          "w": "warm",
+          "t": 16.68,
+          "f": 500
+        },
+        {
+          "w": "agents",
+          "t": 17.12,
+          "f": 514
+        },
+        {
+          "w": "resident",
+          "t": 17.56,
+          "f": 527
+        },
+        {
+          "w": "in",
+          "t": 18.14,
+          "f": 544
+        },
+        {
+          "w": "V",
+          "t": 18.44,
+          "f": 553
+        },
+        {
+          "w": "-RAM.",
+          "t": 18.68,
+          "f": 560
+        }
+      ],
+      "whisperText": "An LLM server has three separate ceilings. At the top, simultaneous decode eight to 64 streams generating tokens on the same forward pass below that over 100 active cash slots and underneath 1093 warm agents resident in V -RAM."
+    },
+    {
+      "index": 2,
+      "id": "s03_waiting_paradox",
+      "title": "What agents actually do",
+      "speaker": "narrator",
+      "startSec": 35.6939,
+      "speechStartSec": 35.6939,
+      "speechEndSec": 54.8139,
+      "endSec": 55.9093,
+      "durationSec": 20.2154,
+      "wavDurationSec": 19.3654,
+      "startFrame": 1071,
+      "speechStartFrame": 1071,
+      "speechEndFrame": 1644,
+      "endFrame": 1677,
+      "durationInFrames": 606,
+      "spokenText": "Why does keeping agents warm matter so much? Because real agents spend ninety-five percent of their lives waiting \u2014 for tests, database queries, web tools, and human replies. At a five percent duty cycle, thirty-two active decode streams can feed six hundred and forty live agents.",
+      "words": [
+        {
+          "w": "Why",
+          "t": 0.0,
+          "f": 0
+        },
+        {
+          "w": "does",
+          "t": 0.28,
+          "f": 8
+        },
+        {
+          "w": "keeping",
+          "t": 0.48,
+          "f": 14
+        },
+        {
+          "w": "agents",
+          "t": 0.8,
+          "f": 24
+        },
+        {
+          "w": "warm",
+          "t": 1.26,
+          "f": 38
+        },
+        {
+          "w": "matter",
+          "t": 1.62,
+          "f": 49
+        },
+        {
+          "w": "so",
+          "t": 2.1,
+          "f": 63
+        },
+        {
+          "w": "much?",
+          "t": 2.42,
+          "f": 73
+        },
+        {
+          "w": "Because",
+          "t": 3.26,
+          "f": 98
+        },
+        {
+          "w": "real",
+          "t": 3.46,
+          "f": 104
+        },
+        {
+          "w": "agents",
+          "t": 3.8,
+          "f": 114
+        },
+        {
+          "w": "spend",
+          "t": 4.26,
+          "f": 128
+        },
+        {
+          "w": "95",
+          "t": 4.6,
+          "f": 138
+        },
+        {
+          "w": "%",
+          "t": 5.2,
+          "f": 156
+        },
+        {
+          "w": "of",
+          "t": 5.76,
+          "f": 173
+        },
+        {
+          "w": "their",
+          "t": 5.94,
+          "f": 178
+        },
+        {
+          "w": "lives",
+          "t": 6.1,
+          "f": 183
+        },
+        {
+          "w": "waiting",
+          "t": 6.46,
+          "f": 194
+        },
+        {
+          "w": "for",
+          "t": 6.94,
+          "f": 208
+        },
+        {
+          "w": "tests,",
+          "t": 7.32,
+          "f": 220
+        },
+        {
+          "w": "database",
+          "t": 8.32,
+          "f": 250
+        },
+        {
+          "w": "queries,",
+          "t": 8.74,
+          "f": 262
+        },
+        {
+          "w": "web",
+          "t": 9.76,
+          "f": 293
+        },
+        {
+          "w": "tools,",
+          "t": 9.86,
+          "f": 296
+        },
+        {
+          "w": "and",
+          "t": 10.58,
+          "f": 317
+        },
+        {
+          "w": "human",
+          "t": 10.64,
+          "f": 319
+        },
+        {
+          "w": "replies.",
+          "t": 11.02,
+          "f": 331
+        },
+        {
+          "w": "At",
+          "t": 12.06,
+          "f": 362
+        },
+        {
+          "w": "a",
+          "t": 12.28,
+          "f": 368
+        },
+        {
+          "w": "5",
+          "t": 12.36,
+          "f": 371
+        },
+        {
+          "w": "%",
+          "t": 12.76,
+          "f": 383
+        },
+        {
+          "w": "duty",
+          "t": 13.18,
+          "f": 395
+        },
+        {
+          "w": "cycle,",
+          "t": 13.5,
+          "f": 405
+        },
+        {
+          "w": "32",
+          "t": 14.22,
+          "f": 427
+        },
+        {
+          "w": "active",
+          "t": 14.64,
+          "f": 439
+        },
+        {
+          "w": "decode",
+          "t": 15.2,
+          "f": 456
+        },
+        {
+          "w": "streams",
+          "t": 15.72,
+          "f": 472
+        },
+        {
+          "w": "can",
+          "t": 16.2,
+          "f": 486
+        },
+        {
+          "w": "feed",
+          "t": 16.46,
+          "f": 494
+        },
+        {
+          "w": "640",
+          "t": 16.72,
+          "f": 502
+        },
+        {
+          "w": "live",
+          "t": 18.0,
+          "f": 540
+        },
+        {
+          "w": "agents.",
+          "t": 18.36,
+          "f": 551
+        }
+      ],
+      "whisperText": "Why does keeping agents warm matter so much? Because real agents spend 95 % of their lives waiting for tests, database queries, web tools, and human replies. At a 5 % duty cycle, 32 active decode streams can feed 640 live agents."
+    },
+    {
+      "index": 3,
+      "id": "s04_vram_cliff",
+      "title": "The VRAM wall",
+      "speaker": "narrator",
+      "startSec": 55.9093,
+      "speechStartSec": 55.9093,
+      "speechEndSec": 75.4293,
+      "endSec": 76.5927,
+      "durationSec": 20.6834,
+      "wavDurationSec": 19.7834,
+      "startFrame": 1677,
+      "speechStartFrame": 1677,
+      "speechEndFrame": 2263,
+      "endFrame": 2298,
+      "durationInFrames": 621,
+      "spokenText": "Compute is not the wall. Memory is. At a hundred and twenty-eight thousand tokens, one flat KV cache eats four gigabytes. On an RTX thirty-ninety, memory fills at just three agents. When a fourth arrives, you evict someone \u2014 and waking them back up costs thirty-seven seconds of re-prefill.",
+      "words": [
+        {
+          "w": "Compute",
+          "t": 0.0,
+          "f": 0
+        },
+        {
+          "w": "is",
+          "t": 0.44,
+          "f": 13
+        },
+        {
+          "w": "not",
+          "t": 0.64,
+          "f": 19
+        },
+        {
+          "w": "the",
+          "t": 0.88,
+          "f": 26
+        },
+        {
+          "w": "wall,",
+          "t": 1.1,
+          "f": 33
+        },
+        {
+          "w": "memory",
+          "t": 1.78,
+          "f": 53
+        },
+        {
+          "w": "is.",
+          "t": 2.0,
+          "f": 60
+        },
+        {
+          "w": "At",
+          "t": 2.94,
+          "f": 88
+        },
+        {
+          "w": "128",
+          "t": 3.04,
+          "f": 91
+        },
+        {
+          "w": ",000",
+          "t": 3.88,
+          "f": 116
+        },
+        {
+          "w": "tokens,",
+          "t": 4.72,
+          "f": 142
+        },
+        {
+          "w": "one",
+          "t": 5.52,
+          "f": 166
+        },
+        {
+          "w": "flat",
+          "t": 5.74,
+          "f": 172
+        },
+        {
+          "w": "KV",
+          "t": 6.14,
+          "f": 184
+        },
+        {
+          "w": "cache",
+          "t": 6.72,
+          "f": 202
+        },
+        {
+          "w": "eats",
+          "t": 7.1,
+          "f": 213
+        },
+        {
+          "w": "four",
+          "t": 7.46,
+          "f": 224
+        },
+        {
+          "w": "gigabytes.",
+          "t": 7.86,
+          "f": 236
+        },
+        {
+          "w": "On",
+          "t": 8.9,
+          "f": 267
+        },
+        {
+          "w": "an",
+          "t": 9.04,
+          "f": 271
+        },
+        {
+          "w": "RTX",
+          "t": 9.18,
+          "f": 275
+        },
+        {
+          "w": "3090,",
+          "t": 9.52,
+          "f": 286
+        },
+        {
+          "w": "memory",
+          "t": 10.84,
+          "f": 325
+        },
+        {
+          "w": "fills",
+          "t": 11.06,
+          "f": 332
+        },
+        {
+          "w": "at",
+          "t": 11.48,
+          "f": 344
+        },
+        {
+          "w": "just",
+          "t": 11.7,
+          "f": 351
+        },
+        {
+          "w": "three",
+          "t": 11.88,
+          "f": 356
+        },
+        {
+          "w": "agents.",
+          "t": 12.28,
+          "f": 368
+        },
+        {
+          "w": "When",
+          "t": 13.12,
+          "f": 394
+        },
+        {
+          "w": "a",
+          "t": 13.3,
+          "f": 399
+        },
+        {
+          "w": "fourth",
+          "t": 13.4,
+          "f": 402
+        },
+        {
+          "w": "arrives,",
+          "t": 13.76,
+          "f": 413
+        },
+        {
+          "w": "you",
+          "t": 14.22,
+          "f": 427
+        },
+        {
+          "w": "evict",
+          "t": 14.54,
+          "f": 436
+        },
+        {
+          "w": "someone",
+          "t": 14.92,
+          "f": 448
+        },
+        {
+          "w": "and",
+          "t": 15.4,
+          "f": 462
+        },
+        {
+          "w": "waking",
+          "t": 15.76,
+          "f": 473
+        },
+        {
+          "w": "them",
+          "t": 16.1,
+          "f": 483
+        },
+        {
+          "w": "back",
+          "t": 16.32,
+          "f": 490
+        },
+        {
+          "w": "up",
+          "t": 16.58,
+          "f": 497
+        },
+        {
+          "w": "cost",
+          "t": 16.82,
+          "f": 505
+        },
+        {
+          "w": "37",
+          "t": 17.1,
+          "f": 513
+        },
+        {
+          "w": "seconds",
+          "t": 17.88,
+          "f": 536
+        },
+        {
+          "w": "of",
+          "t": 18.44,
+          "f": 553
+        },
+        {
+          "w": "repre",
+          "t": 18.7,
+          "f": 561
+        },
+        {
+          "w": "-fill.",
+          "t": 19.18,
+          "f": 575
+        }
+      ],
+      "whisperText": "Compute is not the wall, memory is. At 128 ,000 tokens, one flat KV cache eats four gigabytes. On an RTX 3090, memory fills at just three agents. When a fourth arrives, you evict someone and waking them back up cost 37 seconds of repre -fill."
+    },
+    {
+      "index": 4,
+      "id": "s05_minsky_snapshots",
+      "title": "Keeping minds in the room",
+      "speaker": "narrator",
+      "startSec": 76.5927,
+      "speechStartSec": 76.5927,
+      "speechEndSec": 96.1727,
+      "endSec": 97.2725,
+      "durationSec": 20.6798,
+      "wavDurationSec": 19.8298,
+      "startFrame": 2298,
+      "speechStartFrame": 2298,
+      "speechEndFrame": 2885,
+      "endFrame": 2918,
+      "durationInFrames": 620,
+      "spokenText": "Minsky registers separate active decode from idle memory. When an agent pauses, its four-gigabyte state collapses into a fourteen-megabyte quantized snapshot in VRAM, while the full raw transcript rests in host RAM. On that exact same card, three warm agents become one thousand and ninety-three.",
+      "words": [
+        {
+          "w": "Minsky",
+          "t": 0.0,
+          "f": 0
+        },
+        {
+          "w": "registers",
+          "t": 0.4,
+          "f": 12
+        },
+        {
+          "w": "separate",
+          "t": 0.98,
+          "f": 29
+        },
+        {
+          "w": "active",
+          "t": 1.6,
+          "f": 48
+        },
+        {
+          "w": "decode",
+          "t": 2.04,
+          "f": 61
+        },
+        {
+          "w": "from",
+          "t": 2.64,
+          "f": 79
+        },
+        {
+          "w": "idle",
+          "t": 2.9,
+          "f": 87
+        },
+        {
+          "w": "memory.",
+          "t": 3.2,
+          "f": 96
+        },
+        {
+          "w": "When",
+          "t": 3.92,
+          "f": 118
+        },
+        {
+          "w": "an",
+          "t": 4.08,
+          "f": 122
+        },
+        {
+          "w": "agent",
+          "t": 4.22,
+          "f": 127
+        },
+        {
+          "w": "pauses,",
+          "t": 4.56,
+          "f": 137
+        },
+        {
+          "w": "its",
+          "t": 5.58,
+          "f": 167
+        },
+        {
+          "w": "four",
+          "t": 5.72,
+          "f": 172
+        },
+        {
+          "w": "gigabyte",
+          "t": 6.0,
+          "f": 180
+        },
+        {
+          "w": "state",
+          "t": 6.42,
+          "f": 193
+        },
+        {
+          "w": "collapses",
+          "t": 6.86,
+          "f": 206
+        },
+        {
+          "w": "into",
+          "t": 7.42,
+          "f": 223
+        },
+        {
+          "w": "a",
+          "t": 7.86,
+          "f": 236
+        },
+        {
+          "w": "14",
+          "t": 8.02,
+          "f": 241
+        },
+        {
+          "w": "megabyte",
+          "t": 8.44,
+          "f": 253
+        },
+        {
+          "w": "quantized",
+          "t": 9.04,
+          "f": 271
+        },
+        {
+          "w": "snapshot",
+          "t": 9.72,
+          "f": 292
+        },
+        {
+          "w": "in",
+          "t": 10.24,
+          "f": 307
+        },
+        {
+          "w": "VRAM",
+          "t": 10.54,
+          "f": 316
+        },
+        {
+          "w": "while",
+          "t": 11.1,
+          "f": 333
+        },
+        {
+          "w": "the",
+          "t": 11.42,
+          "f": 343
+        },
+        {
+          "w": "full",
+          "t": 11.6,
+          "f": 348
+        },
+        {
+          "w": "raw",
+          "t": 11.9,
+          "f": 357
+        },
+        {
+          "w": "transcript",
+          "t": 12.28,
+          "f": 368
+        },
+        {
+          "w": "rests",
+          "t": 12.86,
+          "f": 386
+        },
+        {
+          "w": "in",
+          "t": 13.3,
+          "f": 399
+        },
+        {
+          "w": "host",
+          "t": 13.58,
+          "f": 407
+        },
+        {
+          "w": "RAM.",
+          "t": 13.9,
+          "f": 417
+        },
+        {
+          "w": "On",
+          "t": 14.62,
+          "f": 439
+        },
+        {
+          "w": "that",
+          "t": 14.72,
+          "f": 442
+        },
+        {
+          "w": "exact",
+          "t": 14.92,
+          "f": 448
+        },
+        {
+          "w": "same",
+          "t": 15.24,
+          "f": 457
+        },
+        {
+          "w": "card,",
+          "t": 15.68,
+          "f": 470
+        },
+        {
+          "w": "three",
+          "t": 16.16,
+          "f": 485
+        },
+        {
+          "w": "warm",
+          "t": 16.5,
+          "f": 495
+        },
+        {
+          "w": "agents",
+          "t": 16.88,
+          "f": 506
+        },
+        {
+          "w": "become",
+          "t": 17.36,
+          "f": 521
+        },
+        {
+          "w": "1",
+          "t": 17.72,
+          "f": 532
+        },
+        {
+          "w": ",093.",
+          "t": 18.18,
+          "f": 545
+        }
+      ],
+      "whisperText": "Minsky registers separate active decode from idle memory. When an agent pauses, its four gigabyte state collapses into a 14 megabyte quantized snapshot in VRAM while the full raw transcript rests in host RAM. On that exact same card, three warm agents become 1 ,093."
+    },
+    {
+      "index": 5,
+      "id": "s06_quarter_ms_wake",
+      "title": "Zero re-prefill",
+      "speaker": "narrator",
+      "startSec": 97.2725,
+      "speechStartSec": 97.2725,
+      "speechEndSec": 113.4925,
+      "endSec": 114.5658,
+      "durationSec": 17.2933,
+      "wavDurationSec": 16.3933,
+      "startFrame": 2918,
+      "speechStartFrame": 2918,
+      "speechEndFrame": 3405,
+      "endFrame": 3437,
+      "durationInFrames": 519,
+      "spokenText": "The moment a tool returns, there is no thirty-seven second penalty. Swapping that register back into an active decode slot takes zero point two two five milliseconds \u2014 over a hundred and sixty thousand times faster than re-prefilling from scratch.",
+      "words": [
+        {
+          "w": "The",
+          "t": 0.0,
+          "f": 0
+        },
+        {
+          "w": "moment",
+          "t": 0.12,
+          "f": 4
+        },
+        {
+          "w": "a",
+          "t": 0.46,
+          "f": 14
+        },
+        {
+          "w": "tool",
+          "t": 0.66,
+          "f": 20
+        },
+        {
+          "w": "returns,",
+          "t": 0.9,
+          "f": 27
+        },
+        {
+          "w": "there",
+          "t": 1.84,
+          "f": 55
+        },
+        {
+          "w": "is",
+          "t": 1.96,
+          "f": 59
+        },
+        {
+          "w": "no",
+          "t": 2.12,
+          "f": 64
+        },
+        {
+          "w": "37",
+          "t": 2.36,
+          "f": 71
+        },
+        {
+          "w": "second",
+          "t": 3.02,
+          "f": 91
+        },
+        {
+          "w": "penalty.",
+          "t": 3.6,
+          "f": 108
+        },
+        {
+          "w": "Swapping",
+          "t": 4.46,
+          "f": 134
+        },
+        {
+          "w": "that",
+          "t": 4.96,
+          "f": 149
+        },
+        {
+          "w": "register",
+          "t": 5.2,
+          "f": 156
+        },
+        {
+          "w": "back",
+          "t": 5.68,
+          "f": 170
+        },
+        {
+          "w": "into",
+          "t": 6.02,
+          "f": 181
+        },
+        {
+          "w": "an",
+          "t": 6.36,
+          "f": 191
+        },
+        {
+          "w": "active",
+          "t": 6.5,
+          "f": 195
+        },
+        {
+          "w": "decode",
+          "t": 6.9,
+          "f": 207
+        },
+        {
+          "w": "slot",
+          "t": 7.44,
+          "f": 223
+        },
+        {
+          "w": "takes",
+          "t": 7.86,
+          "f": 236
+        },
+        {
+          "w": "0",
+          "t": 8.22,
+          "f": 247
+        },
+        {
+          "w": ".225",
+          "t": 8.76,
+          "f": 263
+        },
+        {
+          "w": "milliseconds,",
+          "t": 10.3,
+          "f": 309
+        },
+        {
+          "w": "over",
+          "t": 11.48,
+          "f": 344
+        },
+        {
+          "w": "160",
+          "t": 11.82,
+          "f": 355
+        },
+        {
+          "w": ",000",
+          "t": 12.82,
+          "f": 385
+        },
+        {
+          "w": "times",
+          "t": 13.48,
+          "f": 404
+        },
+        {
+          "w": "faster",
+          "t": 13.7,
+          "f": 411
+        },
+        {
+          "w": "than",
+          "t": 14.34,
+          "f": 430
+        },
+        {
+          "w": "reprefilling",
+          "t": 14.54,
+          "f": 436
+        },
+        {
+          "w": "from",
+          "t": 15.34,
+          "f": 460
+        },
+        {
+          "w": "scratch.",
+          "t": 15.6,
+          "f": 468
+        }
+      ],
+      "whisperText": "The moment a tool returns, there is no 37 second penalty. Swapping that register back into an active decode slot takes 0 .225 milliseconds, over 160 ,000 times faster than reprefilling from scratch."
+    },
+    {
+      "index": 6,
+      "id": "s07_two_numbers",
+      "title": "Two numbers, one system",
+      "speaker": "narrator",
+      "startSec": 114.5658,
+      "speechStartSec": 114.5658,
+      "speechEndSec": 127.7458,
+      "endSec": 129.5405,
+      "durationSec": 14.9747,
+      "wavDurationSec": 13.3747,
+      "startFrame": 3437,
+      "speechStartFrame": 3437,
+      "speechEndFrame": 3832,
+      "endFrame": 3886,
+      "durationInFrames": 449,
+      "spokenText": "So keep the two numbers apart. Simultaneous decode is how many mouths can talk in the same millisecond. Warm residency is how many minds can stay in the room \u2014 never evicted, and ready to speak the instant it is their turn.",
+      "words": [
+        {
+          "w": "So",
+          "t": 0.0,
+          "f": 0
+        },
+        {
+          "w": "keep",
+          "t": 0.16,
+          "f": 5
+        },
+        {
+          "w": "the",
+          "t": 0.38,
+          "f": 11
+        },
+        {
+          "w": "two",
+          "t": 0.6,
+          "f": 18
+        },
+        {
+          "w": "numbers",
+          "t": 0.8,
+          "f": 24
+        },
+        {
+          "w": "apart.",
+          "t": 1.12,
+          "f": 34
+        },
+        {
+          "w": "Simultaneous",
+          "t": 2.36,
+          "f": 71
+        },
+        {
+          "w": "decode",
+          "t": 2.84,
+          "f": 85
+        },
+        {
+          "w": "is",
+          "t": 3.32,
+          "f": 100
+        },
+        {
+          "w": "how",
+          "t": 3.48,
+          "f": 104
+        },
+        {
+          "w": "many",
+          "t": 3.66,
+          "f": 110
+        },
+        {
+          "w": "mouths",
+          "t": 3.88,
+          "f": 116
+        },
+        {
+          "w": "can",
+          "t": 4.28,
+          "f": 128
+        },
+        {
+          "w": "talk",
+          "t": 4.52,
+          "f": 136
+        },
+        {
+          "w": "in",
+          "t": 4.82,
+          "f": 145
+        },
+        {
+          "w": "the",
+          "t": 5.02,
+          "f": 151
+        },
+        {
+          "w": "same",
+          "t": 5.12,
+          "f": 154
+        },
+        {
+          "w": "millisecond.",
+          "t": 5.36,
+          "f": 161
+        },
+        {
+          "w": "Warm",
+          "t": 6.4,
+          "f": 192
+        },
+        {
+          "w": "residency",
+          "t": 6.66,
+          "f": 200
+        },
+        {
+          "w": "is",
+          "t": 7.36,
+          "f": 221
+        },
+        {
+          "w": "how",
+          "t": 7.64,
+          "f": 229
+        },
+        {
+          "w": "many",
+          "t": 7.84,
+          "f": 235
+        },
+        {
+          "w": "minds",
+          "t": 8.04,
+          "f": 241
+        },
+        {
+          "w": "can",
+          "t": 8.48,
+          "f": 254
+        },
+        {
+          "w": "stay",
+          "t": 8.68,
+          "f": 260
+        },
+        {
+          "w": "in",
+          "t": 9.0,
+          "f": 270
+        },
+        {
+          "w": "the",
+          "t": 9.16,
+          "f": 275
+        },
+        {
+          "w": "room,",
+          "t": 9.28,
+          "f": 278
+        },
+        {
+          "w": "never",
+          "t": 9.78,
+          "f": 293
+        },
+        {
+          "w": "evicted",
+          "t": 9.98,
+          "f": 299
+        },
+        {
+          "w": "and",
+          "t": 10.46,
+          "f": 314
+        },
+        {
+          "w": "ready",
+          "t": 10.72,
+          "f": 322
+        },
+        {
+          "w": "to",
+          "t": 10.96,
+          "f": 329
+        },
+        {
+          "w": "speak",
+          "t": 11.2,
+          "f": 336
+        },
+        {
+          "w": "the",
+          "t": 11.5,
+          "f": 345
+        },
+        {
+          "w": "instant",
+          "t": 11.76,
+          "f": 353
+        },
+        {
+          "w": "it",
+          "t": 12.16,
+          "f": 365
+        },
+        {
+          "w": "is",
+          "t": 12.42,
+          "f": 373
+        },
+        {
+          "w": "their",
+          "t": 12.56,
+          "f": 377
+        },
+        {
+          "w": "turn.",
+          "t": 12.74,
+          "f": 382
+        }
+      ],
+      "whisperText": "So keep the two numbers apart. Simultaneous decode is how many mouths can talk in the same millisecond. Warm residency is how many minds can stay in the room, never evicted and ready to speak the instant it is their turn."
+    }
+  ]
+}
