@@ -278,8 +278,25 @@ Good systems work is clear about what already exists and where its own ideas hit
 | **SGLang** *(RadixAttention + FSM Jump-Forward)* | Pioneered radix-tree KV sharing and regex/FSM jump-forward decoding. | Static FSMs cannot hold runtime integer registers, enforce per-slot `DECJZ` hard budgets (`</think>\n\boxed{`), or drive lockstep hybrid GDN+QSA rollback. |
 | **Outlines / Guidance / XGrammar** | Fast grammar/CFG logit masking (and constant-span fast-forward in Guidance). | Pure grammars lack runtime integer registers and hard-budget wrap-up; pure masking pays serial `M=1` steps unless coupled to batched GPU sync. |
 | **MemGPT / Letta** | Pioneered the OS virtual-memory framing for LLM agents. | Edits prompt strings above the engine—shifting RoPE positions and forcing re-prefill. Our runtime operates *inside* CUDA: zero re-prefill, < 0.35 ms rollback. |
+| **Hybrid SSM State Cachers** *(SGLang `MambaRadixCache`, `HiState`, `FlashStates`)* | Cache or offload hybrid recurrent checkpoints alongside paged KV blocks (up to 2× savings via `BF16` SSM states, arbitrary checkpoint positions, SSD tiering). | Still retain append-only flat KV histories per trajectory and store states at FP32/BF16—no LIFO call-stack KV folding with spill recall, no 3.58× `Q8_0` compression (faster than FP32 copy), and no `DECJZ` register jump-forward. |
 
-### 7.1 Six Real Boundaries to Respect
+### 7.1 Prior Single-GPU Concurrency Records (Apples-to-Apples)
+
+Concurrency claims in LLM serving are easy to misread because benchmarks count four completely different things: **short-prompt HTTP burst queues**, **flat long-context trajectories (32K–128K)**, **time-sliced multi-agent simulations with external memory**, and **VRAM-resident stateful checkpoints**. Comparing like with like clarifies exactly where Minsky improves on prior systems—and what it does *not* claim:
+
+| Regime / Prior System | Hardware & Model | Published Single-GPU Limit | What Is Actually Being Counted |
+|---|---|---|---|
+| **Flat Long-Context Serving** *(vLLM / SGLang)* | 1× 24 GB (3090/4090) · 9B / 35B | **3–7** (64K–128K, 9B) · **0–2** (32K–128K, 35B) | Append-only KV per unique trajectory; prefix caching saves shared system prompts, not per-agent logs. |
+| **Flat Long-Context Serving** *(vLLM / SGLang)* | 1× 80 GB (A100/H100) · 8B / 70B | **4–18** (128K, 8B) · **15–30** (32K, 8B) · **1–5** (70B) | Same flat-KV ceiling; 128K trajectories consume 4–60 GB VRAM each. |
+| **Short-Prompt Burst Queues** *(tuned vLLM / SGLang)* | 1× 80 GB (A100/H100) · 8B | **64–256** active streams *(peaks ~1,000 queued)* | Tight short `max_model_len` (512–2K tok) + tiny outputs + chunked prefill; collapses at 32K–128K. |
+| **Hybrid SSM State Cachers** *(`MambaRadixCache`, `HiState`, `FlashStates`)* | 1× 80 GB (A100/H100/B200) · Hybrid | **~2×** state density (`BF16`) + SSD offload | Cuts recurrent state 2×, but still holds append-only KV per active trajectory. |
+| **Multi-Agent Sim Papers** *(Generative Agents, Project Sid, AgentSociety)* | APIs / Clusters (e.g., 24× A800) | **25** (API) · **1,000** (cloud) · **~416 / A800** *(10K on 24×)* | Heavily time-sliced short stateless prompts + external Redis/Go state—not live neural states held in VRAM. |
+| **Minsky — Simultaneous Active-KV** *(Measured Live)* | 1× 24 GB (3090) · 1× 40 GB (A100) · 9B | **109–189** (3090) · **233–404** (A100-40GB) · *~518–890 (80 GB)* | Dedicated 4K working KV (`F16` / `Q8`) + `Q8_0` recurrent state per trajectory in VRAM (**0 ms** swap). |
+| **Minsky — VRAM-Resident Instant-Switch** *(Measured Live)* | 1× T4 · 1× 3090 · 1× A100-40/80GB | **584–789** (T4) · **1,093–1,111** (3090) · **2,334–2,540** (A100-40GB) · **2,993–4,096+** (A100-80GB) | Hot `Q8_0` stateful checkpoints sharing an active KV window, swapping in **0.20–0.73 ms** with zero re-prefill (**100×–360×** vs. flat 128K; **~2×–3.6×** denser than `BF16` hybrid caches). |
+
+**An explicit distinction on compute vs. memory:** Holding **1,093** stateful `9B` trajectories hot in VRAM on one RTX 3090 (or **2,334–5,173** on an A100/H100) means those trajectories stay warm in GPU memory and resume with zero re-prefill in under 0.35 ms—much like hundreds of OS processes resident in RAM sharing a finite set of CPU cores. It does **not** mean 4,000 trajectories execute a forward pass in the exact same millisecond; simultaneous decode batching per GPU step remains bounded by memory bandwidth and compute (`B ≈ 8–64` depending on GPU and model), exactly as in vLLM and SGLang.
+
+### 7.2 Six Real Boundaries to Respect
 1. **Short-context VRAM crossover:** On Qwen4-35B-A3B, one FP32 VRAM snapshot (64.25 MiB) exceeds the entire KV saved below 2,507 saved tokens (~4.1K total trajectory). Below 8K tokens, use `HOST` tier (0 MiB VRAM) or `Q8_0` (715-token crossover on 35B; 456 tokens on 9B).
 2. **Strict LIFO discipline:** Zero-copy *O*(1) KV truncation requires popping from the top of the stack. Workflows must be scoped as nested `PUSH` / work / `POP` blocks rather than arbitrary mid-history surgery.
 3. **Reload-heavy small corpora:** As our 12-question Code Recall test showed, if an entire 8-file corpus fits in flat KV and every query forces a cache miss, keeping files hot is faster (6.97 s vs. 10.82 s) than folding and re-prefilling 12 times.
