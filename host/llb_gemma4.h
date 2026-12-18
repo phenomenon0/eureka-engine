@@ -125,6 +125,7 @@ typedef struct {
   CUfunction fn_router_gemm_f32;
   CUfunction fn_router_topk8_w32;
   CUfunction fn_geglu_mul;
+  CUfunction fn_geglu_mul_inplace;
   CUfunction fn_shexp_gu_geglu_f32_m1;
   CUfunction fn_moe_gu_geglu_f32_m1;
   CUfunction fn_shexp_gu_geglu_q8_m1;
@@ -162,10 +163,11 @@ typedef struct {
 } G4Cuda;
 
 // ---- Minsky Register Stack & Immutable W_0 Shared-LoRA + Router Bias --------
-#define G4_MINSKY_MAX_DEPTH 8
-#define G4_LORA_MAX_RANK    128
-#define G4_LORA_N_PROJS     7   // 0=wq, 1=wk, 2=wv(SWA), 3=wo, 4=gate, 5=up, 6=down
-#define G4_LORA_FILE_MAGIC  0x414C3447u // "G4LA"
+#define G4_MINSKY_MAX_DEPTH      8
+#define G4_LORA_MAX_RANK         128
+#define G4_LORA_N_PROJS          7   // 0=wq, 1=wk, 2=wv(SWA), 3=wo, 4=gate, 5=up, 6=down
+#define G4_LORA_FILE_MAGIC       0x414C3447u // "G4LA"
+#define G4_LORA_FLAG_B_PRESCALED 1u  // B already pre-multiplied by (alpha/r) -> runtime scale = 1.0f
 
 typedef struct {
   int         active;
@@ -194,8 +196,9 @@ typedef struct {
   int         rank;
   int         n_layer;
   int         n_expert;
+  uint32_t    flags;             // bit 0: G4_LORA_FLAG_B_PRESCALED (Lane B flat export compat)
   float       alpha;
-  float       scale;             // alpha / rank
+  float       scale;             // 1.0f if G4_LORA_FLAG_B_PRESCALED, else alpha / rank
   uint64_t    total_lora_bytes;  // 148,684,800 B for Gemma-4-26B-A4B r=64 BF16
   uint64_t    router_bias_bytes; // 7,680 B for 30 x 128 BF16
   CUdeviceptr d_lora_slab;       // single contiguous GPU allocation for all A/B pairs
@@ -537,6 +540,7 @@ load_syms:
       { &gc->fn_router_gemm_f32,           "g4_router_gemm_f32" },
       { &gc->fn_router_topk8_w32,          "g4_router_topk8_w32" },
       { &gc->fn_geglu_mul,                 "g4_geglu_mul" },
+      { &gc->fn_geglu_mul_inplace,         "g4_geglu_mul_inplace" },
       { &gc->fn_shexp_gu_geglu_f32_m1,     "g4_shexp_gu_geglu_f32_m1" },
       { &gc->fn_moe_gu_geglu_f32_m1,       "g4_moe_gu_geglu_f32_m1" },
       { &gc->fn_shexp_gu_geglu_q8_m1,      "g4_shexp_gu_geglu_q8_m1" },
@@ -816,6 +820,19 @@ static inline void g4_rt_free(G4Runtime* rt) {
   g4_model_close(&rt->meta);
 }
 
+// Checked power-of-two helper (B1: prevents signed shift/overflow UB on capacity math)
+static inline int g4_next_pow2_checked(int64_t want, int* out_cap) {
+  if (!out_cap || want < 1 || want > (1LL << 30)) return -1;
+  int64_t cap = 1;
+  while (cap < want) {
+    if (cap > (1LL << 29)) return -1;
+    cap <<= 1;
+  }
+  if (cap > (int64_t)INT32_MAX) return -1;
+  *out_cap = (int)cap;
+  return 0;
+}
+
 // ---- Runtime Init & Offset-Sorted Zero-OOM Weight Loading -------------------
 static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_cap,
                                 int exact_mode, int graph_disabled, int bp3_disabled,
@@ -1004,13 +1021,17 @@ static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_ca
   for (int i = 0; i < hp->n_layer; i++) {
     G4LayerDev* L = &rt->layers[i];
     if (L->is_swa) {
-      int cap = 1;
-      int want = ctx_cap;
+      int64_t want = (int64_t)ctx_cap;
       if (hp->sliding_window > 0) {
-        int swa_need = hp->sliding_window - 1 + rt->m_max;
+        int64_t swa_need = (int64_t)hp->sliding_window - 1ll + (int64_t)rt->m_max;
         if (swa_need < want) want = swa_need;
       }
-      while (cap < want) cap <<= 1;
+      int cap = 0;
+      if (g4_next_pow2_checked(want, &cap) != 0) {
+        snprintf(err, err_cap, "invalid SWA KV ring capacity (want=%lld)", (long long)want);
+        g4_rt_free(rt);
+        return -1;
+      }
       L->kv_cap = cap;
       L->kv_cap_mask = cap - 1;
     } else {
@@ -1168,9 +1189,14 @@ static inline int g4_rt_init(G4Runtime* rt, const char* gguf_path, int ctx_cap,
 }
 
 static inline void g4_rt_reset(G4Runtime* rt) {
+  if (!rt) return;
   rt->pos = 0;
   for (int f = 0; f < G4_MINSKY_MAX_DEPTH; f++) rt->minsky_stack[f].active = 0;
   rt->minsky_depth = 0;
+  if (rt->d_pos && rt->gc.stream) {
+    int zero = 0;
+    cuMemcpyHtoDAsync(rt->d_pos, &zero, 4, rt->gc.stream);
+  }
 }
 
 static inline int g4_rt_set_fold_mode(G4Runtime* rt, int enable_fold) {
@@ -1191,14 +1217,16 @@ static inline int g4_rt_set_fold_mode(G4Runtime* rt, int enable_fold) {
 
 // ---- SWA Ring Capacity Validation (Pass 2 G0-10 / Lane A #1) ----------------
 static inline int g4_validate_swa_batch(const G4Runtime* rt, int pos0, int M) {
-  if (!rt || M <= 0 || pos0 < 0 || pos0 + M > rt->ctx_cap) return -1;
+  if (!rt || rt->ctx_cap <= 0 || M <= 0 || pos0 < 0 || pos0 > rt->ctx_cap || M > rt->ctx_cap - pos0) return -1;
   int W = rt->meta.hp.sliding_window;
   if (W > 0 && rt->n_swa_layers > 0 && rt->swa_kv_mask > 0) {
+    int64_t end_pos = (int64_t)pos0 + (int64_t)M;
+    int64_t need = (int64_t)W - 1ll + (int64_t)M;
     // When ring wraps (pos0 + M > kv_cap), batch writes [pos0 .. pos0+M-1] while
     // earliest query pos0 needs [pos0-(W-1) .. pos0] -> requires W - 1 + M <= kv_cap!
-    if (pos0 + M > rt->swa_kv_cap && (W - 1 + M) > rt->swa_kv_cap) {
-      fprintf(stderr, "gemma4: SWA ring overflow guard rejected M=%d at pos0=%d (W=%d, kv_cap=%d, M_max_safe=%d)\n",
-              M, pos0, W, rt->swa_kv_cap, rt->swa_kv_cap - (W - 1));
+    if (end_pos > (int64_t)rt->swa_kv_cap && need > (int64_t)rt->swa_kv_cap) {
+      fprintf(stderr, "gemma4: SWA ring overflow guard rejected M=%d at pos0=%d (W=%d, kv_cap=%d, M_max_safe=%lld)\n",
+              M, pos0, W, rt->swa_kv_cap, (long long)((int64_t)rt->swa_kv_cap - ((int64_t)W - 1ll)));
       return -1;
     }
   }
@@ -1210,7 +1238,8 @@ static inline int g4_minsky_reserve_frame(G4Runtime* rt, int depth_idx, int max_
   if (!rt || depth_idx < 0 || depth_idx >= G4_MINSKY_MAX_DEPTH) return -1;
   if (rt->n_swa_layers <= 0) return 0;
   int W = rt->meta.hp.sliding_window;
-  if (max_toks <= 0) max_toks = (W > 1) ? (W - 1) : 1023;
+  if (max_toks <= 0) max_toks = (W > 0) ? W : 1024;
+  if (max_toks > (1 << 20)) return -1;
   G4MinskyFrame* f = &rt->minsky_stack[depth_idx];
   if (f->d_snap_slab && f->max_snap_toks >= max_toks) return 0;
 
@@ -1245,13 +1274,26 @@ static inline int g4_minsky_reserve_frame(G4Runtime* rt, int depth_idx, int max_
   return 0;
 }
 
+// Device-visible resident state switch helper (updates GPU *d_pos, d_frame_meta, d_active_bank_ptr + host pos)
+static inline int g4_minsky_set_device_state(G4Runtime* rt, int new_pos, int frame_id) {
+  if (!rt || new_pos < 0 || new_pos > rt->ctx_cap) return -1;
+  uint64_t bank_p = (uint64_t)rt->d_swa_ring_k_ptrs;
+  int fgen = ++rt->minsky_gen;
+  void* sargs[] = { &rt->d_pos, &rt->d_frame_meta, &rt->d_active_bank_ptr,
+                    &bank_p, &new_pos, &frame_id, &fgen };
+  if (g4_launch(rt->gc.fn_set_pos_and_frame, rt->gc.stream, 1, 1, 1, 32, 1, 1, sargs) != 0) return -1;
+  rt->pos = new_pos;
+  return 0;
+}
+
 static inline int g4_minsky_push(G4Runtime* rt, int eager_snapshot, int* out_frame_id) {
   if (!rt || rt->minsky_depth >= G4_MINSKY_MAX_DEPTH) return -1;
   int d = rt->minsky_depth;
   G4MinskyFrame* f = &rt->minsky_stack[d];
   int W = rt->meta.hp.sliding_window;
   int saved_pos = rt->pos;
-  int win_lo = (W > 1 && saved_pos > W - 1) ? (saved_pos - (W - 1)) : 0;
+  // Pass 2 (P:852 / B2): protect FULL native completed SWA history [max(0, saved_pos - W), saved_pos)
+  int win_lo = (W > 0 && saved_pos > W) ? (saved_pos - W) : 0;
   f->active = 1;
   f->frame_id = ++rt->minsky_next_id;
   f->generation = ++rt->minsky_gen;
@@ -1278,6 +1320,17 @@ static inline int g4_minsky_push(G4Runtime* rt, int eager_snapshot, int* out_fra
     f->saved_until = saved_pos;
     f->saved_bytes = (uint64_t)n_tok * (uint64_t)rt->n_swa_layers * 2ull * (uint64_t)rt->swa_row_bytes;
   }
+  // Record device-visible frame push metadata on-stream (B7: genuine GPU state transition on PUSH)
+  {
+    uint64_t bank_p = (uint64_t)rt->d_swa_ring_k_ptrs;
+    int new_pos = saved_pos, fid = f->frame_id, fgen = f->generation;
+    void* sargs[] = { &rt->d_pos, &rt->d_frame_meta, &rt->d_active_bank_ptr,
+                      &bank_p, &new_pos, &fid, &fgen };
+    if (g4_launch(rt->gc.fn_set_pos_and_frame, rt->gc.stream, 1, 1, 1, 32, 1, 1, sargs) != 0) {
+      f->active = 0;
+      return -1;
+    }
+  }
   rt->minsky_depth = d + 1;
   if (out_frame_id) *out_frame_id = f->frame_id;
   return 0;
@@ -1285,19 +1338,20 @@ static inline int g4_minsky_push(G4Runtime* rt, int eager_snapshot, int* out_fra
 
 static inline int g4_minsky_on_pre_write(G4Runtime* rt, int pos0, int M) {
   if (!rt || rt->minsky_depth <= 0 || rt->n_swa_layers <= 0 || rt->swa_kv_mask <= 0) return 0;
-  int C = rt->swa_kv_cap;
+  int64_t C = (int64_t)rt->swa_kv_cap;
   int row_u4 = rt->swa_row_bytes / 16;
   for (int d = 0; d < rt->minsky_depth; d++) {
     G4MinskyFrame* f = &rt->minsky_stack[d];
     if (!f->active || f->eager_mode) continue;
-    int ev_hi = pos0 + M - C;
-    if (ev_hi > f->saved_pos) ev_hi = f->saved_pos;
-    if (ev_hi > f->saved_until) {
-      if (pos0 - C > f->saved_until) {
-        fprintf(stderr, "gemma4: minsky delta-eviction gap (pos0=%d, C=%d, saved_until=%d)\n",
-                pos0, C, f->saved_until);
+    int64_t ev_hi64 = (int64_t)pos0 + (int64_t)M - C;
+    if (ev_hi64 > (int64_t)f->saved_pos) ev_hi64 = (int64_t)f->saved_pos;
+    if (ev_hi64 > (int64_t)f->saved_until) {
+      if ((int64_t)pos0 - C > (int64_t)f->saved_until) {
+        fprintf(stderr, "gemma4: minsky delta-eviction gap (pos0=%d, C=%lld, saved_until=%d)\n",
+                pos0, (long long)C, f->saved_until);
         return -1;
       }
+      int ev_hi = (int)ev_hi64;
       int need_cap = f->saved_pos - f->win_lo;
       if (g4_minsky_reserve_frame(rt, d, need_cap) != 0) return -1;
       int n_save = ev_hi - f->saved_until;
@@ -1373,13 +1427,21 @@ static inline float g4_host_bf162f(uint16_t b) {
   return f;
 }
 
+static inline int g4_bf16_array_all_finite(const uint16_t* p, size_t n) {
+  if (!p) return 1;
+  for (size_t i = 0; i < n; i++) {
+    if ((p[i] & 0x7F80u) == 0x7F80u) return 0; // BF16 Inf or NaN -> fail-closed!
+  }
+  return 1;
+}
+
 typedef struct {
   uint32_t magic;
   uint32_t version;
   uint32_t n_layer;
   uint32_t n_expert;
   uint32_t rank;
-  uint32_t reserved;
+  uint32_t flags;             // bit 0: G4_LORA_FLAG_B_PRESCALED
   float    alpha;
   float    scale;
   uint64_t total_lora_bytes;
@@ -1435,13 +1497,20 @@ static inline void g4_lora_free(G4LoraAdapter* ad) {
   ad->active = 0;
 }
 
-static inline int g4_lora_init_from_host(
-    const G4Runtime* rt, int rank, float alpha,
+static inline int g4_lora_init_from_host_ex(
+    const G4Runtime* rt, int rank, float alpha, uint32_t flags,
     const uint16_t* h_lora_bf16, const uint16_t* h_bias_bf16,
     G4LoraAdapter* ad, double* out_h2d_ms) {
+  if ((flags & ~G4_LORA_FLAG_B_PRESCALED) != 0 || !isfinite(alpha)) return -1;
   if (g4_lora_calc_layout(rt, rank, ad) != 0) return -1;
+  float sc = (flags & G4_LORA_FLAG_B_PRESCALED) ? 1.0f : (alpha / (float)rank);
+  if (!isfinite(sc)) return -1;
+  // B3: fail-closed finiteness check on all BF16 LoRA & router-bias values at load
+  if (h_lora_bf16 && !g4_bf16_array_all_finite(h_lora_bf16, (size_t)(ad->total_lora_bytes / 2ull))) return -1;
+  if (h_bias_bf16 && !g4_bf16_array_all_finite(h_bias_bf16, (size_t)(ad->router_bias_bytes / 2ull))) return -1;
+  ad->flags = flags;
   ad->alpha = alpha;
-  ad->scale = alpha / (float)rank;
+  ad->scale = sc;
   if (g4_dalloc(&ad->d_lora_slab, (size_t)ad->total_lora_bytes) != 0) return -1;
   if (h_bias_bf16) {
     if (g4_dalloc(&ad->d_router_bias, (size_t)ad->router_bias_bytes) != 0) {
@@ -1476,11 +1545,23 @@ static inline int g4_lora_init_from_host(
   return 0;
 }
 
-static inline int g4_lora_save_file(
-    const char* path, const G4Runtime* rt, int rank, float alpha,
+static inline int g4_lora_init_from_host(
+    const G4Runtime* rt, int rank, float alpha,
+    const uint16_t* h_lora_bf16, const uint16_t* h_bias_bf16,
+    G4LoraAdapter* ad, double* out_h2d_ms) {
+  return g4_lora_init_from_host_ex(rt, rank, alpha, 0u, h_lora_bf16, h_bias_bf16, ad, out_h2d_ms);
+}
+
+static inline int g4_lora_save_file_ex(
+    const char* path, const G4Runtime* rt, int rank, float alpha, uint32_t flags,
     const uint16_t* h_lora_bf16, const uint16_t* h_bias_bf16) {
+  if (!path || !h_lora_bf16 || (flags & ~G4_LORA_FLAG_B_PRESCALED) != 0 || !isfinite(alpha)) return -1;
   G4LoraAdapter tmp;
   if (g4_lora_calc_layout(rt, rank, &tmp) != 0) return -1;
+  float sc = (flags & G4_LORA_FLAG_B_PRESCALED) ? 1.0f : (alpha / (float)rank);
+  if (!isfinite(sc)) return -1;
+  if (!g4_bf16_array_all_finite(h_lora_bf16, (size_t)(tmp.total_lora_bytes / 2ull))) return -1;
+  if (h_bias_bf16 && !g4_bf16_array_all_finite(h_bias_bf16, (size_t)(tmp.router_bias_bytes / 2ull))) return -1;
   uint64_t h = g4_fnv64((const char*)h_lora_bf16, (size_t)tmp.total_lora_bytes);
   if (h_bias_bf16) h ^= g4_fnv64((const char*)h_bias_bf16, (size_t)tmp.router_bias_bytes) * 0x9e3779b97f4a7c15ull;
   G4LoraFileHeader hdr;
@@ -1490,8 +1571,9 @@ static inline int g4_lora_save_file(
   hdr.n_layer = (uint32_t)tmp.n_layer;
   hdr.n_expert = (uint32_t)tmp.n_expert;
   hdr.rank = (uint32_t)rank;
+  hdr.flags = flags;
   hdr.alpha = alpha;
-  hdr.scale = alpha / (float)rank;
+  hdr.scale = sc;
   hdr.total_lora_bytes = tmp.total_lora_bytes;
   hdr.router_bias_bytes = h_bias_bf16 ? tmp.router_bias_bytes : 0;
   hdr.payload_fnv64 = h;
@@ -1515,6 +1597,12 @@ static inline int g4_lora_save_file(
   return ok ? 0 : -1;
 }
 
+static inline int g4_lora_save_file(
+    const char* path, const G4Runtime* rt, int rank, float alpha,
+    const uint16_t* h_lora_bf16, const uint16_t* h_bias_bf16) {
+  return g4_lora_save_file_ex(path, rt, rank, alpha, 0u, h_lora_bf16, h_bias_bf16);
+}
+
 static inline int g4_lora_load_file(
     const char* path, const G4Runtime* rt, G4LoraAdapter* ad,
     double* out_io_ms, double* out_h2d_ms) {
@@ -1526,7 +1614,14 @@ static inline int g4_lora_load_file(
       hdr.magic != G4_LORA_FILE_MAGIC || hdr.version != 1 ||
       hdr.n_layer != (uint32_t)rt->meta.hp.n_layer ||
       hdr.n_expert != (uint32_t)rt->meta.hp.n_expert ||
-      hdr.rank == 0 || hdr.rank > G4_LORA_MAX_RANK) {
+      hdr.rank == 0 || hdr.rank > G4_LORA_MAX_RANK ||
+      (hdr.flags & ~G4_LORA_FLAG_B_PRESCALED) != 0 ||
+      !isfinite(hdr.alpha) || !isfinite(hdr.scale)) {
+    close(fd);
+    return -1;
+  }
+  float exp_scale = (hdr.flags & G4_LORA_FLAG_B_PRESCALED) ? 1.0f : (hdr.alpha / (float)hdr.rank);
+  if (fabsf(hdr.scale - exp_scale) > 1e-6f) {
     close(fd);
     return -1;
   }
@@ -1555,10 +1650,211 @@ static inline int g4_lora_load_file(
     free(h_lora); free(h_bias);
     return -1;
   }
-  int rc = g4_lora_init_from_host(rt, (int)hdr.rank, hdr.alpha,
-                                  (const uint16_t*)h_lora, (const uint16_t*)h_bias, ad, out_h2d_ms);
+  int rc = g4_lora_init_from_host_ex(rt, (int)hdr.rank, hdr.alpha, hdr.flags,
+                                     (const uint16_t*)h_lora, (const uint16_t*)h_bias, ad, out_h2d_ms);
   free(h_lora); free(h_bias);
   if (out_io_ms) *out_io_ms = io_ms;
+  return rc;
+}
+
+// B6: Native loader & converter for Lane B `export_eureka_flat_binaries()` directories
+// (`manifest.json` + `lora_bf16.bin` with pre-scaled B_scaled = B*(alpha/r) + optional `router_bias_bf16.bin`).
+// Validates format, rank, byte counts, per-projection tensor offsets, finiteness, and sets
+// G4_LORA_FLAG_B_PRESCALED whenever `pre_applied_scaling_in_B > 0` so runtime never double-scales!
+static inline int g4_lora_proj_name_to_idx(const char* proj) {
+  if (!proj) return -1;
+  if (!strcmp(proj, "q_proj"))    return 0;
+  if (!strcmp(proj, "k_proj"))    return 1;
+  if (!strcmp(proj, "v_proj"))    return 2;
+  if (!strcmp(proj, "o_proj"))    return 3;
+  if (!strcmp(proj, "gate_proj")) return 4;
+  if (!strcmp(proj, "up_proj"))   return 5;
+  if (!strcmp(proj, "down_proj")) return 6;
+  return -1;
+}
+
+static inline int g4_lora_read_lane_b_host(
+    const char* dir_path, const G4Runtime* rt,
+    int* out_rank, float* out_alpha, uint32_t* out_flags,
+    uint16_t** out_lora, uint16_t** out_bias, double* out_io_ms) {
+  if (!dir_path || !rt || !out_rank || !out_alpha || !out_flags || !out_lora || !out_bias) return -1;
+  *out_lora = NULL;
+  *out_bias = NULL;
+  double t0 = g4_now_ms();
+
+  char mpath[4096], lpath[4096], bpath[4096];
+  if (snprintf(mpath, sizeof mpath, "%s/manifest.json", dir_path) >= (int)sizeof mpath ||
+      snprintf(lpath, sizeof lpath, "%s/lora_bf16.bin", dir_path) >= (int)sizeof lpath ||
+      snprintf(bpath, sizeof bpath, "%s/router_bias_bf16.bin", dir_path) >= (int)sizeof bpath) {
+    return -1;
+  }
+
+  char* mtxt = json_read_file(mpath);
+  if (!mtxt) return -1;
+  const char* jerr = NULL;
+  jv* root = json_parse(mtxt, &jerr);
+  free(mtxt);
+  if (!root || root->type != J_OBJ) { json_free(root); return -1; }
+
+  const jv* j_fmt   = json_get(root, "format");
+  const jv* j_r     = json_get(root, "lora_r");
+  const jv* j_alpha = json_get(root, "lora_alpha");
+  const jv* j_pre   = json_get(root, "pre_applied_scaling_in_B");
+  const jv* j_bytes = json_get(root, "lora_bf16_bytes");
+  const jv* j_tens  = json_get(root, "tensors");
+
+  if (!j_fmt || j_fmt->type != J_STR || strcmp(j_fmt->str, "eureka_gemma4_26b_shared_lora_bf_v1") != 0 ||
+      !j_r || j_r->type != J_NUM || !isfinite(j_r->num) || j_r->num < 1.0 || j_r->num > (double)G4_LORA_MAX_RANK ||
+      !j_alpha || j_alpha->type != J_NUM || !isfinite(j_alpha->num) ||
+      !j_bytes || j_bytes->type != J_NUM || !isfinite(j_bytes->num) || j_bytes->num <= 0.0) {
+    json_free(root);
+    return -1;
+  }
+  int rank = (int)j_r->num;
+  float alpha = (float)j_alpha->num;
+  uint32_t flags = 0u;
+  if (j_pre && j_pre->type == J_NUM) {
+    if (!isfinite(j_pre->num) || j_pre->num < 0.0) { json_free(root); return -1; }
+    if (j_pre->num > 0.0) {
+      // Verify pre-applied scaling matches alpha / rank so there is no silent mismatch!
+      double expected_sc = (double)alpha / (double)rank;
+      if (fabs(j_pre->num - expected_sc) > 1e-5 * fmax(1.0, fabs(expected_sc))) {
+        json_free(root);
+        return -1;
+      }
+      flags |= G4_LORA_FLAG_B_PRESCALED;
+    }
+  }
+
+  G4LoraAdapter check;
+  if (g4_lora_calc_layout(rt, rank, &check) != 0 ||
+      (uint64_t)j_bytes->num != check.total_lora_bytes) {
+    json_free(root);
+    return -1;
+  }
+
+  // If manifest supplies per-tensor layout entries, verify EVERY layer/proj/matrix offset & size!
+  if (j_tens && j_tens->type == J_ARR) {
+    size_t expected_entries = 0;
+    for (int il = 0; il < check.n_layer; il++) {
+      for (int p = 0; p < G4_LORA_N_PROJS; p++) {
+        if (check.proj[il][p].in_dim > 0) expected_entries += 2;
+      }
+    }
+    if (j_tens->n != expected_entries) { json_free(root); return -1; }
+    uint8_t seen[G4_MAX_LAYERS][G4_LORA_N_PROJS][2];
+    memset(seen, 0, sizeof seen);
+    for (size_t i = 0; i < j_tens->n; i++) {
+      const jv* e = j_tens->items[i];
+      if (!e || e->type != J_OBJ) { json_free(root); return -1; }
+      const jv* jl = json_get(e, "layer");
+      const jv* jp = json_get(e, "proj");
+      const jv* jm = json_get(e, "matrix");
+      const jv* jo = json_get(e, "bf16_offset");
+      const jv* jn = json_get(e, "bf16_nbytes");
+      const jv* js = json_get(e, "shape");
+      if (!jl || jl->type != J_NUM || !jp || jp->type != J_STR ||
+          !jm || jm->type != J_STR || !jo || jo->type != J_NUM || !jn || jn->type != J_NUM) {
+        json_free(root);
+        return -1;
+      }
+      int il = (int)jl->num;
+      int pi = g4_lora_proj_name_to_idx(jp->str);
+      if (il < 0 || il >= check.n_layer || pi < 0 || check.proj[il][pi].in_dim <= 0) {
+        json_free(root);
+        return -1;
+      }
+      int is_a = (strcmp(jm->str, "A") == 0);
+      int is_b = (strcmp(jm->str, "B_scaled") == 0 || strcmp(jm->str, "B") == 0);
+      if (!is_a && !is_b) { json_free(root); return -1; }
+      if (is_b && (flags & G4_LORA_FLAG_B_PRESCALED) && strcmp(jm->str, "B_scaled") != 0) {
+        json_free(root);
+        return -1;
+      }
+      if (seen[il][pi][is_b ? 1 : 0]) { json_free(root); return -1; }
+      seen[il][pi][is_b ? 1 : 0] = 1;
+      if (js && js->type == J_ARR && js->n == 2 &&
+          js->items[0]->type == J_NUM && js->items[1]->type == J_NUM) {
+        int exp_r = is_a ? rank : check.proj[il][pi].out_dim;
+        int exp_c = is_a ? check.proj[il][pi].in_dim : rank;
+        if ((int)js->items[0]->num != exp_r || (int)js->items[1]->num != exp_c) {
+          json_free(root);
+          return -1;
+        }
+      }
+      uint64_t exp_off = is_a ? (uint64_t)check.proj[il][pi].A : (uint64_t)check.proj[il][pi].B;
+      uint64_t exp_nb  = is_a
+          ? ((uint64_t)rank * (uint64_t)check.proj[il][pi].in_dim * 2ull)
+          : ((uint64_t)check.proj[il][pi].out_dim * (uint64_t)rank * 2ull);
+      if ((uint64_t)jo->num != exp_off || (uint64_t)jn->num != exp_nb) {
+        json_free(root);
+        return -1;
+      }
+    }
+  }
+  json_free(root);
+
+  struct stat lst;
+  int lfd = open(lpath, O_RDONLY);
+  if (lfd < 0 || fstat(lfd, &lst) != 0 || (uint64_t)lst.st_size != check.total_lora_bytes) {
+    if (lfd >= 0) close(lfd);
+    return -1;
+  }
+  uint16_t* h_lora = (uint16_t*)malloc((size_t)check.total_lora_bytes);
+  if (!h_lora) { close(lfd); return -1; }
+  if (g4_pread_exact(lfd, h_lora, (size_t)check.total_lora_bytes, 0) != 0) {
+    free(h_lora); close(lfd); return -1;
+  }
+  close(lfd);
+
+  uint16_t* h_bias = NULL;
+  struct stat bst;
+  int bfd = open(bpath, O_RDONLY);
+  if (bfd >= 0) {
+    if (fstat(bfd, &bst) != 0 || (uint64_t)bst.st_size != check.router_bias_bytes) {
+      close(bfd); free(h_lora); return -1;
+    }
+    h_bias = (uint16_t*)malloc((size_t)check.router_bias_bytes);
+    if (!h_bias || g4_pread_exact(bfd, h_bias, (size_t)check.router_bias_bytes, 0) != 0) {
+      close(bfd); free(h_lora); free(h_bias); return -1;
+    }
+    close(bfd);
+  }
+
+  double io_ms = g4_now_ms() - t0;
+  if (!g4_bf16_array_all_finite(h_lora, (size_t)(check.total_lora_bytes / 2ull)) ||
+      (h_bias && !g4_bf16_array_all_finite(h_bias, (size_t)(check.router_bias_bytes / 2ull)))) {
+    free(h_lora); free(h_bias);
+    return -1;
+  }
+
+  *out_rank  = rank;
+  *out_alpha = alpha;
+  *out_flags = flags;
+  *out_lora  = h_lora;
+  *out_bias  = h_bias;
+  if (out_io_ms) *out_io_ms = io_ms;
+  return 0;
+}
+
+static inline int g4_lora_load_lane_b_dir(
+    const char* dir_path, const G4Runtime* rt, G4LoraAdapter* ad,
+    double* out_io_ms, double* out_h2d_ms) {
+  int rank = 0; float alpha = 0.0f; uint32_t flags = 0;
+  uint16_t *h_lora = NULL, *h_bias = NULL;
+  if (g4_lora_read_lane_b_host(dir_path, rt, &rank, &alpha, &flags, &h_lora, &h_bias, out_io_ms) != 0) return -1;
+  int rc = g4_lora_init_from_host_ex(rt, rank, alpha, flags, h_lora, h_bias, ad, out_h2d_ms);
+  free(h_lora); free(h_bias);
+  return rc;
+}
+
+static inline int g4_lora_convert_lane_b_to_g4la(
+    const char* dir_path, const char* out_g4la_path, const G4Runtime* rt) {
+  int rank = 0; float alpha = 0.0f; uint32_t flags = 0;
+  uint16_t *h_lora = NULL, *h_bias = NULL;
+  if (g4_lora_read_lane_b_host(dir_path, rt, &rank, &alpha, &flags, &h_lora, &h_bias, NULL) != 0) return -1;
+  int rc = g4_lora_save_file_ex(out_g4la_path, rt, rank, alpha, flags, h_lora, h_bias);
+  free(h_lora); free(h_bias);
   return rc;
 }
 
@@ -1823,8 +2119,8 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
         if (g4_apply_lora_pair(rt, &rt->lora->proj[il][5], rt->d_mlp_f32, rt->d_sh_up, M, 1) != 0) return -1;
       }
       int tot_ff = M * FF;
-      void* aargs[] = { &rt->d_sh_gate, &rt->d_sh_up, &rt->d_sh_gate, &tot_ff };
-      if (g4_launch(rt->gc.fn_geglu_mul, st, (unsigned)((tot_ff + 255) / 256), 1, 1, 256, 1, 1, aargs) != 0) return -1;
+      void* aargs[] = { &rt->d_sh_gate, &rt->d_sh_up, &tot_ff };
+      if (g4_launch(rt->gc.fn_geglu_mul_inplace, st, (unsigned)((tot_ff + 255) / 256), 1, 1, 256, 1, 1, aargs) != 0) return -1;
       if (!exact) {
         int nb = FF >> 5;
         void* qargs[] = { &rt->d_sh_gate, &rt->d_sh_act_q8, &M, &FF };
@@ -1953,8 +2249,9 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
 // ---- Forward Chunk (Prefill M > 1 or Decode M = 1 with CUDA Graph!) ---------
 static inline int g4_forward_chunk(G4Runtime* rt, const int32_t* ids, int M,
                                    int32_t* out_argmax, float* out_logits_h) {
+  if (!rt) return -1;
   int pos0 = rt->pos;
-  if (M <= 0 || M > rt->m_max || pos0 < 0 || pos0 + M > rt->ctx_cap) return -1;
+  if (M <= 0 || M > rt->m_max || pos0 < 0 || pos0 > rt->ctx_cap || M > rt->ctx_cap - pos0) return -1;
   if (g4_validate_swa_batch(rt, pos0, M) != 0) return -1;
   int n_vocab = rt->meta.hp.n_vocab;
   for (int i = 0; i < M; i++) {
@@ -1968,8 +2265,10 @@ static inline int g4_forward_chunk(G4Runtime* rt, const int32_t* ids, int M,
   CUstream st = rt->gc.stream;
 
   if (can_graph) {
-    if (cuMemcpyHtoDAsync(rt->d_pos, &pos0, 4, st) != CUDA_SUCCESS ||
-        cuMemcpyHtoDAsync(rt->d_ids, ids, 4, st) != CUDA_SUCCESS) return -1;
+    // B7: GPU *d_pos is already kept authoritative by g4_rt_reset / non-graph prefill /
+    // fn_inc_pos / g4_minsky_push / g4_minsky_pop / g4_minsky_set_device_state — never
+    // overwrite *d_pos from host here so graph decode genuinely consumes device *d_pos!
+    if (cuMemcpyHtoDAsync(rt->d_ids, ids, 4, st) != CUDA_SUCCESS) return -1;
 
     if (!rt->dec_graph_ready[gidx]) {
       if (cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
@@ -2007,18 +2306,20 @@ static inline int g4_forward_chunk(G4Runtime* rt, const int32_t* ids, int M,
   // Non-graph path (prefill M > 1, or full logits dump)
   if (cuMemcpyHtoDAsync(rt->d_ids, ids, (size_t)M * 4, st) != CUDA_SUCCESS) return -1;
   if (g4_emit_forward(rt, M, pos0, 0, out_logits_h != NULL) != 0) return -1;
+  int new_pos = pos0 + M;
+  if (cuMemcpyHtoDAsync(rt->d_pos, &new_pos, 4, st) != CUDA_SUCCESS) return -1;
   if (out_argmax && cuMemcpyDtoHAsync(out_argmax, rt->d_argmax_id, 4, st) != CUDA_SUCCESS) return -1;
   if (out_logits_h) {
     if (cuMemcpyDtoHAsync(out_logits_h, rt->d_logits, (size_t)rt->meta.hp.n_vocab * 4, st) != CUDA_SUCCESS) return -1;
   }
   if (cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
-  rt->pos = pos0 + M;
+  rt->pos = new_pos;
   return 0;
 }
 
 static inline int g4_prefill_ids(G4Runtime* rt, const int32_t* ids, int n,
                                  int32_t* out_tok, float* out_logits_h) {
-  if (n <= 0 || rt->pos + n > rt->ctx_cap) return -1;
+  if (!rt || n <= 0 || rt->pos < 0 || rt->pos > rt->ctx_cap || n > rt->ctx_cap - rt->pos) return -1;
   int done = 0;
   while (done < n) {
     int take = n - done;
@@ -2335,13 +2636,14 @@ static inline int g4_run_selfcheck(void) {
     free(hq); free(hk); free(hqn); free(hkn); free(hrf); free(h_pf); free(h_dc);
   }
 
-  // Test 5: Softcap(30.0f) + GeGLU parity
+  // Test 5: Softcap(30.0f) + GeGLU (out-of-place AND explicit non-aliasing in-place B4) parity
   {
     total++;
     int N = 256;
     float* hg = (float*)g4_sc_alloc((size_t)N * 4);
     float* hu = (float*)g4_sc_alloc((size_t)N * 4);
     float* ho = (float*)g4_sc_alloc((size_t)N * 4);
+    float* ho_in = (float*)g4_sc_alloc((size_t)N * 4);
     for (int i = 0; i < N; i++) { hg[i] = -6.0f + 12.0f * (float)i / (float)N; hu[i] = 1.5f * cosf((float)i * 0.3f); }
     CUdeviceptr dg = 0, du = 0, dout = 0;
     g4_dalloc(&dg, (size_t)N * 4); g4_dalloc(&du, (size_t)N * 4); g4_dalloc(&dout, (size_t)N * 4);
@@ -2352,18 +2654,25 @@ static inline int g4_run_selfcheck(void) {
     void* sa[] = { &dout, &N, &cap };
     g4_launch(gc.fn_softcap_f32, gc.stream, 1, 1, 1, 256, 1, 1, sa);
     cuMemcpyDtoHAsync(ho, dout, (size_t)N * 4, gc.stream);
+    void* gai[] = { &dg, &du, &N };
+    g4_launch(gc.fn_geglu_mul_inplace, gc.stream, 1, 1, 1, 256, 1, 1, gai);
+    void* sai[] = { &dg, &N, &cap };
+    g4_launch(gc.fn_softcap_f32, gc.stream, 1, 1, 1, 256, 1, 1, sai);
+    cuMemcpyDtoHAsync(ho_in, dg, (size_t)N * 4, gc.stream);
     cuStreamSynchronize(gc.stream);
-    double maxe = 0.0;
+    double maxe = 0.0, maxe_in = 0.0;
     for (int i = 0; i < N; i++) {
       float ref = 30.0f * tanhf((g4_host_gelu(hg[i]) * hu[i]) / 30.0f);
       double e = fabs((double)ho[i] - (double)ref);
+      double ei = fabs((double)ho_in[i] - (double)ref);
       if (e > maxe) maxe = e;
+      if (ei > maxe_in) maxe_in = ei;
     }
-    int ok = (maxe < 1e-5);
-    printf("  [5] GeGLU + Softcap(30.0) FP32 parity (max=%.2e): %s\n", maxe, ok ? "PASS" : "FAIL");
+    int ok = (maxe < 1e-5 && maxe_in < 1e-5);
+    printf("  [5] GeGLU (oop=%.2e, inplace=%.2e) + Softcap(30.0) FP32 parity: %s\n", maxe, maxe_in, ok ? "PASS" : "FAIL");
     if (ok) pass++;
     g4_dfree(&dg); g4_dfree(&du); g4_dfree(&dout);
-    free(hg); free(hu); free(ho);
+    free(hg); free(hu); free(ho); free(ho_in);
   }
 
   // Test 6: Q5_K & Q8_SPLIT Ampere IMMA vs DP4A parity (K=2816 & K=704, M=32, N=64)
@@ -2739,10 +3048,10 @@ static inline int g4_run_selfcheck(void) {
         float df = g4_host_h2f(dh), dmf = g4_host_h2f(dm);
         for (int g = 0; g < 4; g++) {
           int j0 = 2 * g, j1 = 2 * g + 1;
-          uint32_t sc0 = (j0 < 4) ? (B[4 + j0] & 63u) : ((B[8 + j0] & 15u) | ((B[j0] >> 6) << 4));
-          uint32_t m0  = (j0 < 4) ? (B[8 + j0] & 63u) : ((B[8 + j0] >> 4)  | ((B[4 + j0] >> 6) << 4));
-          uint32_t sc1 = (j1 < 4) ? (B[4 + j1] & 63u) : ((B[8 + j1] & 15u) | ((B[j1] >> 6) << 4));
-          uint32_t m1  = (j1 < 4) ? (B[8 + j1] & 63u) : ((B[8 + j1] >> 4)  | ((B[4 + j1] >> 6) << 4));
+          uint32_t sc0 = (j0 < 4) ? ((uint32_t)B[4 + j0] & 63u) : (((uint32_t)B[8 + j0] & 15u) | (((uint32_t)B[j0] >> 6) << 4));
+          uint32_t m0  = (j0 < 4) ? ((uint32_t)B[8 + j0] & 63u) : (((uint32_t)B[8 + j0] >> 4)  | (((uint32_t)B[4 + j0] >> 6) << 4));
+          uint32_t sc1 = (j1 < 4) ? ((uint32_t)B[4 + j1] & 63u) : (((uint32_t)B[8 + j1] & 15u) | (((uint32_t)B[j1] >> 6) << 4));
+          uint32_t m1  = (j1 < 4) ? ((uint32_t)B[8 + j1] & 63u) : (((uint32_t)B[8 + j1] >> 4)  | (((uint32_t)B[4 + j1] >> 6) << 4));
           for (int m = 0; m < M; m++) {
             double acc = 0.0;
             for (int l = 0; l < 32; l++) {
@@ -2902,25 +3211,51 @@ static inline int g4_run_selfcheck(void) {
     g4_launch(gc.fn_lora_b_bf16, gc.stream, (unsigned)((N + 15) / 16), (unsigned)M, 1, 128, 1, 1, lb);
     cuMemcpyDtoHAsync(hy_g, dy, (size_t)M * N * 4, gc.stream);
 
-    // Pre-softmax BF16 router bias check vs CPU reference
+    // B5 + B3: Discriminating pre-softmax BF16 router bias check:
+    //   - Unbiased top-8 selects experts 0..7 (8th place = expert 7 @ 1.00, 9th place = expert 8 @ 0.95)
+    //   - Zero-mean nonuniform bias promotes expert 8 (+0.20) over expert 7 (-0.20) AND shifts weights
+    //     between selected experts (+0.10/-0.10) with nonuniform learned down_scale!
+    //   - Also validates all-NaN input row produces valid IDs in [0, E) & finite weights (zero OOB!).
     float* hl = (float*)g4_sc_alloc((size_t)E * 4);
+    float* hl_nan = (float*)g4_sc_alloc((size_t)E * 4);
     uint16_t* hbf = (uint16_t*)g4_sc_alloc((size_t)E * 2);
     float* hds = (float*)g4_sc_alloc((size_t)E * 4);
     for (int e = 0; e < E; e++) {
-      hl[e] = sinf((float)e * 0.51f) * 2.0f;
-      hbf[e] = g4_host_f2bf16((e == 7 || e == 42) ? 0.25f : -0.0039f);
-      hds[e] = 1.0f;
+      if (e < 8)      hl[e] = 2.00f - 0.14f * (float)e; // hl[7] = 1.02f
+      else if (e == 8) hl[e] = 0.95f;                   // 9th place, 0.07 below expert 7
+      else            hl[e] = -1.50f - 0.01f * (float)e;
+      hl_nan[e] = NAN;
+      float bv = 0.0f;
+      if (e == 0) bv = +0.10f;
+      else if (e == 1) bv = -0.10f;
+      else if (e == 7) bv = -0.20f;
+      else if (e == 8) bv = +0.20f;
+      hbf[e] = g4_host_f2bf16(bv);
+      hds[e] = 0.70f + 0.013f * (float)((e * 17 + 5) % 41);
     }
-    CUdeviceptr dl = 0, dbf = 0, dds = 0, dids = 0, dw = 0;
-    g4_dalloc(&dl, (size_t)E * 4); g4_dalloc(&dbf, (size_t)E * 2); g4_dalloc(&dds, (size_t)E * 4);
-    g4_dalloc(&dids, (size_t)Ku * 4); g4_dalloc(&dw, (size_t)Ku * 4);
-    cuMemcpyHtoD(dl, hl, (size_t)E * 4); cuMemcpyHtoD(dbf, hbf, (size_t)E * 2); cuMemcpyHtoD(dds, hds, (size_t)E * 4);
+    CUdeviceptr dl = 0, dl_nan = 0, dbf = 0, dds = 0, dids_u = 0, dw_u = 0, dids_b = 0, dw_b = 0, dids_n = 0, dw_n = 0;
+    g4_dalloc(&dl, (size_t)E * 4); g4_dalloc(&dl_nan, (size_t)E * 4);
+    g4_dalloc(&dbf, (size_t)E * 2); g4_dalloc(&dds, (size_t)E * 4);
+    g4_dalloc(&dids_u, (size_t)Ku * 4); g4_dalloc(&dw_u, (size_t)Ku * 4);
+    g4_dalloc(&dids_b, (size_t)Ku * 4); g4_dalloc(&dw_b, (size_t)Ku * 4);
+    g4_dalloc(&dids_n, (size_t)Ku * 4); g4_dalloc(&dw_n, (size_t)Ku * 4);
+    cuMemcpyHtoD(dl, hl, (size_t)E * 4); cuMemcpyHtoD(dl_nan, hl_nan, (size_t)E * 4);
+    cuMemcpyHtoD(dbf, hbf, (size_t)E * 2); cuMemcpyHtoD(dds, hds, (size_t)E * 4);
     int one = 1;
-    void* ra[] = { &dl, &dbf, &dds, &dids, &dw, &one, &E, &Ku };
-    g4_launch(gc.fn_router_topk8_bias_w32, gc.stream, 1, 1, 1, 32, 1, 1, ra);
-    int32_t gids[8]; float gw[8];
-    cuMemcpyDtoHAsync(gids, dids, 32, gc.stream);
-    cuMemcpyDtoHAsync(gw, dw, 32, gc.stream);
+    void* ru[] = { &dl, &dds, &dids_u, &dw_u, &one, &E, &Ku };
+    g4_launch(gc.fn_router_topk8_w32, gc.stream, 1, 1, 1, 32, 1, 1, ru);
+    void* rb[] = { &dl, &dbf, &dds, &dids_b, &dw_b, &one, &E, &Ku };
+    g4_launch(gc.fn_router_topk8_bias_w32, gc.stream, 1, 1, 1, 32, 1, 1, rb);
+    void* rn[] = { &dl_nan, &dbf, &dds, &dids_n, &dw_n, &one, &E, &Ku };
+    g4_launch(gc.fn_router_topk8_bias_w32, gc.stream, 1, 1, 1, 32, 1, 1, rn);
+    int32_t gids_u[8], gids_b[8], gids_n[8];
+    float gw_u[8], gw_b[8], gw_n[8];
+    cuMemcpyDtoHAsync(gids_u, dids_u, 32, gc.stream);
+    cuMemcpyDtoHAsync(gw_u,   dw_u,   32, gc.stream);
+    cuMemcpyDtoHAsync(gids_b, dids_b, 32, gc.stream);
+    cuMemcpyDtoHAsync(gw_b,   dw_b,   32, gc.stream);
+    cuMemcpyDtoHAsync(gids_n, dids_n, 32, gc.stream);
+    cuMemcpyDtoHAsync(gw_n,   dw_n,   32, gc.stream);
     cuStreamSynchronize(gc.stream);
 
     double e_lora = 0.0, lora_rms = 0.0;
@@ -2941,16 +3276,35 @@ static inline int g4_run_selfcheck(void) {
       for (int e = 0; e < E; e++) if (p[e] > bv) { bv = p[e]; bi = e; }
       rids[k] = bi; rw[k] = bv; tsum += bv; p[bi] = -2.0;
     }
-    int bias_ok = 1;
-    for (int k = 0; k < 8; k++) if (gids[k] != rids[k] || fabs((double)gw[k] - rw[k] / tsum) > 1e-5) bias_ok = 0;
-    int ok = (lora_rel < 1e-5 && bias_ok);
-    printf("  [12] LoRA BF16 r=64 (rel=%.2e max=%.2e) + Pre-Softmax Router Bias b_f (match=%d): %s\n",
-           lora_rel, e_lora, bias_ok, ok ? "PASS" : "FAIL");
+    int u_has7 = 0, u_has8 = 0, b_has7 = 0, b_has8 = 0;
+    double bias_w_diff = 0.0;
+    for (int k = 0; k < 8; k++) {
+      if (gids_u[k] == 7) u_has7 = 1;
+      if (gids_u[k] == 8) u_has8 = 1;
+      if (gids_b[k] == 7) b_has7 = 1;
+      if (gids_b[k] == 8) b_has8 = 1;
+      double wd = fabs((double)gw_b[k] - (double)gw_u[k]);
+      if (wd > bias_w_diff) bias_w_diff = wd;
+    }
+    int crossover_ok = (u_has7 && !u_has8 && b_has8 && !b_has7 && bias_w_diff > 1e-2);
+    int bias_ok = crossover_ok;
+    for (int k = 0; k < 8; k++) {
+      double ref_w = (rw[k] / (tsum > 6.103515625e-5 ? tsum : 6.103515625e-5)) * (double)hds[rids[k]];
+      if (gids_b[k] != rids[k] || fabs((double)gw_b[k] - ref_w) > 1e-5) bias_ok = 0;
+    }
+    int nan_safe = 1;
+    for (int k = 0; k < 8; k++) {
+      if (gids_n[k] < 0 || gids_n[k] >= E || !isfinite(gw_n[k])) nan_safe = 0;
+    }
+    int ok = (lora_rel < 1e-5 && bias_ok && nan_safe);
+    printf("  [12] LoRA BF16 r=64 (rel=%.2e) + Router Bias b_f (crossover=%d w_diff=%.3f match=%d nan_safe=%d): %s\n",
+           lora_rel, crossover_ok, bias_w_diff, bias_ok, nan_safe, ok ? "PASS" : "FAIL");
     if (ok) pass++;
     g4_dfree(&dA); g4_dfree(&dB); g4_dfree(&dx); g4_dfree(&dh); g4_dfree(&dy);
-    g4_dfree(&dl); g4_dfree(&dbf); g4_dfree(&dds); g4_dfree(&dids); g4_dfree(&dw);
+    g4_dfree(&dl); g4_dfree(&dl_nan); g4_dfree(&dbf); g4_dfree(&dds);
+    g4_dfree(&dids_u); g4_dfree(&dw_u); g4_dfree(&dids_b); g4_dfree(&dw_b); g4_dfree(&dids_n); g4_dfree(&dw_n);
     free(hA); free(hB); free(hx); free(hy0); free(hy_g); free(href); free(hh);
-    free(hl); free(hbf); free(hds);
+    free(hl); free(hl_nan); free(hbf); free(hds);
   }
 
   // Test 13: Batched SWA Ring Copy (wrap-around pos=1900..2199, C=2048) + Resident Frame Switch Kernel!
