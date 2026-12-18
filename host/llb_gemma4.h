@@ -91,6 +91,10 @@ typedef struct {
   int         is_swa;
   int         n_kv;
   int         head_dim;
+  // Pass 2: Scalar-folded single-buffer Global K=V metadata (fail-closed!)
+  int         kv_folded;
+  int         k_norm_is_scalar;
+  float       k_norm_scalar;
 } G4LayerDev;
 
 typedef struct {
@@ -145,7 +149,60 @@ typedef struct {
   CUfunction fn_moe_gu_geglu_imma_grouped;
   CUfunction fn_moe_dn_imma_grouped;
   CUfunction fn_moe_reduce_slots;
+  // Minsky x Gemma-4 Frontier Kernels (Pass 2 / Lane A)
+  CUfunction fn_qkv_norm_rope_kv_folded;
+  CUfunction fn_qkv_norm_rope_kv_folded_dpos;
+  CUfunction fn_flash_decode_512_folded_dpos;
+  CUfunction fn_flash_prefill_folded_512;
+  CUfunction fn_swa_ring_copy_batch;
+  CUfunction fn_set_pos_and_frame;
+  CUfunction fn_lora_a_bf16;
+  CUfunction fn_lora_b_bf16;
+  CUfunction fn_shexp_gu_geglu_f32_m1_lora;
+  CUfunction fn_router_topk8_bias_w32;
 } G4Cuda;
+
+// ---- Minsky Register Stack & Immutable W_0 Shared-LoRA + Router Bias --------
+#define G4_MINSKY_MAX_DEPTH 8
+#define G4_LORA_MAX_RANK    128
+#define G4_LORA_N_PROJS     7   // 0=wq, 1=wk, 2=wv(SWA), 3=wo, 4=gate, 5=up, 6=down
+#define G4_LORA_FILE_MAGIC  0x414C3447u // "G4LA"
+
+typedef struct {
+  int         active;
+  int         frame_id;
+  int         generation;
+  int         saved_pos;
+  int         win_lo;
+  int         saved_until;    // logical positions [win_lo .. saved_until) backed up in d_snap_slab
+  int         max_snap_toks;
+  int         eager_mode;
+  uint64_t    saved_bytes;
+  CUdeviceptr d_snap_slab;    // contiguous GPU slab: n_swa * 2 * max_snap_toks * swa_row_bytes
+  CUdeviceptr d_snap_k_ptrs;  // u64[n_swa] device pointer table
+  CUdeviceptr d_snap_v_ptrs;  // u64[n_swa] device pointer table
+} G4MinskyFrame;
+
+typedef struct {
+  CUdeviceptr A;   // BF16 [rank, in_dim]
+  CUdeviceptr B;   // BF16 [out_dim, rank]
+  int         in_dim;
+  int         out_dim;
+} G4LoraPair;
+
+typedef struct {
+  int         active;
+  int         rank;
+  int         n_layer;
+  int         n_expert;
+  float       alpha;
+  float       scale;             // alpha / rank
+  uint64_t    total_lora_bytes;  // 148,684,800 B for Gemma-4-26B-A4B r=64 BF16
+  uint64_t    router_bias_bytes; // 7,680 B for 30 x 128 BF16
+  CUdeviceptr d_lora_slab;       // single contiguous GPU allocation for all A/B pairs
+  CUdeviceptr d_router_bias;     // BF16 [n_layer, n_expert] zero-mean bounded pre-softmax bias
+  G4LoraPair  proj[G4_MAX_LAYERS][G4_LORA_N_PROJS];
+} G4LoraAdapter;
 
 typedef struct {
   G4ModelMeta meta;
@@ -220,6 +277,29 @@ typedef struct {
   CUgraph     dec_graph[2];
   CUgraphExec dec_exec[2];
   int         dec_graph_ready[2];
+
+  // Minsky x Gemma-4 Frontier Runtime State (Pass 2 / Lane A)
+  int            fold_global_kv;         // 1 = single-buffer scalar-folded global K=V active
+  int            all_global_knorm_scalar;
+  int            n_global_knorm_verified;
+  uint64_t       global_kv_saved_bytes;
+  int            n_swa_layers;
+  int            swa_kv_cap;
+  int            swa_kv_mask;
+  int            swa_row_bytes;
+  int            swa_layer_map[G4_MAX_LAYERS];
+  CUdeviceptr    d_swa_ring_k_ptrs;      // u64[n_swa_layers]
+  CUdeviceptr    d_swa_ring_v_ptrs;      // u64[n_swa_layers]
+  CUdeviceptr    d_frame_meta;           // i32[4]: {frame_id, frame_gen, pos, pad}
+  CUdeviceptr    d_active_bank_ptr;      // u64[1]
+  G4MinskyFrame  minsky_stack[G4_MINSKY_MAX_DEPTH];
+  int            minsky_depth;
+  int            minsky_next_id;
+  int            minsky_gen;
+  CUdeviceptr    d_lora_h;               // f32 [M_max, G4_LORA_MAX_RANK]
+  CUdeviceptr    d_lora_g;               // f32 [FF] (M=1 fused shared-MLP gate LoRA residual)
+  CUdeviceptr    d_lora_u;               // f32 [FF] (M=1 fused shared-MLP up LoRA residual)
+  const G4LoraAdapter* lora;             // non-owning pointer to attached immutable-W0 adapter
 } G4Runtime;
 
 // ---- Helpers ----------------------------------------------------------------
@@ -540,6 +620,16 @@ load_syms:
       { &gc->fn_moe_gu_geglu_imma_grouped, "g4_moe_gu_geglu_imma_grouped" },
       { &gc->fn_moe_dn_imma_grouped,       "g4_moe_dn_imma_grouped" },
       { &gc->fn_moe_reduce_slots,          "g4_moe_reduce_slots" },
+      { &gc->fn_qkv_norm_rope_kv_folded,      "g4_qkv_norm_rope_kv_folded" },
+      { &gc->fn_qkv_norm_rope_kv_folded_dpos, "g4_qkv_norm_rope_kv_folded_dpos" },
+      { &gc->fn_flash_decode_512_folded_dpos, "g4_flash_decode_512_folded_dpos" },
+      { &gc->fn_flash_prefill_folded_512,     "g4_flash_prefill_folded_512" },
+      { &gc->fn_swa_ring_copy_batch,          "g4_swa_ring_copy_batch" },
+      { &gc->fn_set_pos_and_frame,            "g4_set_pos_and_frame" },
+      { &gc->fn_lora_a_bf16,                  "g4_lora_a_bf16" },
+      { &gc->fn_lora_b_bf16,                  "g4_lora_b_bf16" },
+      { &gc->fn_shexp_gu_geglu_f32_m1_lora,   "g4_shexp_gu_geglu_f32_m1_lora" },
+      { &gc->fn_router_topk8_bias_w32,        "g4_router_topk8_bias_w32" },
     };
     for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
       if (cuModuleGetFunction(syms[i].fn, gc->mod, syms[i].name) != CUDA_SUCCESS) {
@@ -780,15 +870,28 @@ static inline void g4_rt_free(G4Runtime* rt) {
   g4_dfree(&rt->d_part_i);
   g4_dfree(&rt->d_argmax_id);
   g4_dfree(&rt->d_argmax_val);
+  g4_dfree(&rt->d_swa_ring_k_ptrs);
+  g4_dfree(&rt->d_swa_ring_v_ptrs);
+  g4_dfree(&rt->d_frame_meta);
+  g4_dfree(&rt->d_active_bank_ptr);
+  g4_dfree(&rt->d_lora_h);
+  g4_dfree(&rt->d_lora_g);
+  g4_dfree(&rt->d_lora_u);
+  for (int f = 0; f < G4_MINSKY_MAX_DEPTH; f++) {
+    g4_dfree(&rt->minsky_stack[f].d_snap_slab);
+    g4_dfree(&rt->minsky_stack[f].d_snap_k_ptrs);
+    g4_dfree(&rt->minsky_stack[f].d_snap_v_ptrs);
+  }
+  rt->minsky_depth = 0;
 
   g4_cuda_free(&rt->gc);
   g4_model_close(&rt->meta);
 }
 
 // ---- Runtime Init & Offset-Sorted Zero-OOM Weight Loading -------------------
-static inline int g4_rt_init(G4Runtime* rt, const char* gguf_path, int ctx_cap,
-                             int exact_mode, int graph_disabled, int bp3_disabled,
-                             char* err, size_t err_cap) {
+static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_cap,
+                                int exact_mode, int graph_disabled, int bp3_disabled,
+                                int fold_global_kv, char* err, size_t err_cap) {
   memset(rt, 0, sizeof *rt);
   rt->exact_mode = exact_mode;
   rt->graph_disabled = graph_disabled;
@@ -931,13 +1034,54 @@ static inline int g4_rt_init(G4Runtime* rt, const char* gguf_path, int ctx_cap,
   free(stage_in);
   free(stage_out);
 
-  // Allocate Hybrid FP16 KV Cache (SWA ring=1024, Full linear=ctx_cap)
+  // Validate global attn_k_norm.weight strictly channel-constant scalarity (Pass 2 G0-6 fail-closed!)
+  rt->all_global_knorm_scalar = 1;
+  rt->n_global_knorm_verified = 0;
+  for (int i = 0; i < hp->n_layer; i++) {
+    G4LayerDev* L = &rt->layers[i];
+    if (!L->is_swa && L->wv.ptr == 0 && L->head_dim == 512) {
+      char knm[96];
+      snprintf(knm, sizeof knm, "blk.%d.attn_k_norm.weight", i);
+      const G4GgufTensor* gt = g4_find_tensor(&rt->meta, knm);
+      float wbuf[512];
+      int is_sc = 0;
+      if (gt && gt->ty == G4_TY_F32 && gt->bytes == 512ull * 4ull &&
+          g4_pread_exact(rt->meta.fds[gt->file_idx], wbuf, sizeof wbuf, gt->abs_off) == 0) {
+        float c0 = wbuf[0];
+        if (isfinite(c0) && c0 > 0.0f) {
+          is_sc = 1;
+          for (int d = 1; d < 512; d++) {
+            if (!isfinite(wbuf[d]) || wbuf[d] != c0) { is_sc = 0; break; }
+          }
+          if (is_sc) {
+            L->k_norm_is_scalar = 1;
+            L->k_norm_scalar = c0;
+            rt->n_global_knorm_verified++;
+          }
+        }
+      }
+      if (!is_sc) rt->all_global_knorm_scalar = 0;
+    }
+  }
+
+  // Allocate Hybrid FP16 KV Cache:
+  //   - SWA ring fix (Pass 2 G0-10 / Lane A #1): kv_cap = next_pow2(min(ctx_cap, W - 1 + m_max))
+  //     For W=1024, m_max=512, ctx_cap>=2048 -> kv_cap=2048 (M_max_safe=1025, 0 invalid Q-K refs!)
+  //   - Global K=V single-buffer scalar fold (Lane A #3): skip kv_k when fold_global_kv && k_norm_is_scalar!
+  rt->fold_global_kv = (fold_global_kv && rt->all_global_knorm_scalar && rt->n_global_knorm_verified > 0) ? 1 : 0;
+  rt->global_kv_saved_bytes = 0;
+  rt->n_swa_layers = 0;
   uint64_t tot_kv = 0;
+  uint64_t h_swa_rk[G4_MAX_LAYERS] = {0}, h_swa_rv[G4_MAX_LAYERS] = {0};
   for (int i = 0; i < hp->n_layer; i++) {
     G4LayerDev* L = &rt->layers[i];
     if (L->is_swa) {
       int cap = 1;
-      int want = (hp->sliding_window > 0 && hp->sliding_window < ctx_cap) ? hp->sliding_window : ctx_cap;
+      int want = ctx_cap;
+      if (hp->sliding_window > 0) {
+        int swa_need = hp->sliding_window - 1 + rt->m_max;
+        if (swa_need < want) want = swa_need;
+      }
       while (cap < want) cap <<= 1;
       L->kv_cap = cap;
       L->kv_cap_mask = cap - 1;
@@ -946,12 +1090,45 @@ static inline int g4_rt_init(G4Runtime* rt, const char* gguf_path, int ctx_cap,
       L->kv_cap_mask = 0;
     }
     size_t kv_bytes = (size_t)L->kv_cap * (size_t)L->n_kv * (size_t)L->head_dim * 2u;
-    if (g4_dalloc(&L->kv_k, kv_bytes) != 0 || g4_dalloc(&L->kv_v, kv_bytes) != 0) {
-      snprintf(err, err_cap, "OOM allocating KV cache layer %d (ctx=%d)", i, ctx_cap);
+    if (!L->is_swa && rt->fold_global_kv && L->k_norm_is_scalar) {
+      L->kv_folded = 1;
+      L->kv_k = 0;
+      if (g4_dalloc(&L->kv_v, kv_bytes) != 0) {
+        snprintf(err, err_cap, "OOM allocating folded KV cache layer %d (ctx=%d)", i, ctx_cap);
+        g4_rt_free(rt);
+        return -1;
+      }
+      tot_kv += (uint64_t)kv_bytes;
+      rt->global_kv_saved_bytes += (uint64_t)kv_bytes;
+    } else {
+      L->kv_folded = 0;
+      if (g4_dalloc(&L->kv_k, kv_bytes) != 0 || g4_dalloc(&L->kv_v, kv_bytes) != 0) {
+        snprintf(err, err_cap, "OOM allocating KV cache layer %d (ctx=%d)", i, ctx_cap);
+        g4_rt_free(rt);
+        return -1;
+      }
+      tot_kv += 2ull * (uint64_t)kv_bytes;
+    }
+    if (L->is_swa) {
+      int si = rt->n_swa_layers++;
+      rt->swa_layer_map[si] = i;
+      rt->swa_kv_cap = L->kv_cap;
+      rt->swa_kv_mask = L->kv_cap_mask;
+      rt->swa_row_bytes = L->n_kv * L->head_dim * 2;
+      h_swa_rk[si] = (uint64_t)L->kv_k;
+      h_swa_rv[si] = (uint64_t)L->kv_v;
+    }
+  }
+  if (rt->n_swa_layers > 0) {
+    size_t pt_sz = (size_t)rt->n_swa_layers * sizeof(uint64_t);
+    if (g4_dalloc(&rt->d_swa_ring_k_ptrs, pt_sz) != 0 ||
+        g4_dalloc(&rt->d_swa_ring_v_ptrs, pt_sz) != 0 ||
+        cuMemcpyHtoD(rt->d_swa_ring_k_ptrs, h_swa_rk, pt_sz) != CUDA_SUCCESS ||
+        cuMemcpyHtoD(rt->d_swa_ring_v_ptrs, h_swa_rv, pt_sz) != CUDA_SUCCESS) {
+      snprintf(err, err_cap, "failed uploading SWA ring pointer tables");
       g4_rt_free(rt);
       return -1;
     }
-    tot_kv += 2ull * (uint64_t)kv_bytes;
   }
 
   // Allocate Scratch Buffers
@@ -1011,6 +1188,11 @@ static inline int g4_rt_init(G4Runtime* rt, const char* gguf_path, int ctx_cap,
   s_ok &= (g4_dalloc(&rt->d_part_i,       2048 * 4) == 0);
   s_ok &= (g4_dalloc(&rt->d_argmax_id,    16) == 0);
   s_ok &= (g4_dalloc(&rt->d_argmax_val,   16) == 0);
+  s_ok &= (g4_dalloc(&rt->d_frame_meta,   16) == 0);
+  s_ok &= (g4_dalloc(&rt->d_active_bank_ptr, 16) == 0);
+  s_ok &= (g4_dalloc(&rt->d_lora_h,       M * G4_LORA_MAX_RANK * 4) == 0);
+  s_ok &= (g4_dalloc(&rt->d_lora_g,       FF * 4) == 0);
+  s_ok &= (g4_dalloc(&rt->d_lora_u,       FF * 4) == 0);
   if (!s_ok) {
     snprintf(err, err_cap, "OOM allocating GPU scratch buffers");
     g4_rt_free(rt);
@@ -1043,16 +1225,439 @@ static inline int g4_rt_init(G4Runtime* rt, const char* gguf_path, int ctx_cap,
 
   size_t fv = 0, tv = 0;
   cuMemGetInfo(&fv, &tv);
-  fprintf(stderr, "engine_gpu --gemma4: shape d_model %d kv_cap %d kv=fp16 layers=%d vocab=%d experts=%d topk=%d | %s weights=%.2f GiB kv=%.1f MiB bp3=%d vram_free=%.2f GiB in %.1f ms\n",
-          hp->n_embd, rt->ctx_cap, hp->n_layer, hp->n_vocab,
+  fprintf(stderr, "engine_gpu --gemma4: shape d_model %d kv_cap %d swa_ring %d kv=fp16 fold=%d layers=%d vocab=%d experts=%d topk=%d | %s weights=%.2f GiB kv=%.1f MiB bp3=%d vram_free=%.2f GiB in %.1f ms\n",
+          hp->n_embd, rt->ctx_cap, rt->swa_kv_cap, rt->fold_global_kv, hp->n_layer, hp->n_vocab,
           hp->n_expert, hp->n_expert_used, hp->name[0] ? hp->name : "gemma4",
           (double)tot_vram_w / 1073741824.0, (double)tot_kv / 1048576.0,
           rt->bp3_ready, (double)fv / 1073741824.0, g4_now_ms() - t0);
   return 0;
 }
 
+static inline int g4_rt_init(G4Runtime* rt, const char* gguf_path, int ctx_cap,
+                             int exact_mode, int graph_disabled, int bp3_disabled,
+                             char* err, size_t err_cap) {
+  return g4_rt_init_ex(rt, gguf_path, ctx_cap, exact_mode, graph_disabled, bp3_disabled, 0, err, err_cap);
+}
+
 static inline void g4_rt_reset(G4Runtime* rt) {
   rt->pos = 0;
+  for (int f = 0; f < G4_MINSKY_MAX_DEPTH; f++) rt->minsky_stack[f].active = 0;
+  rt->minsky_depth = 0;
+}
+
+static inline int g4_rt_set_fold_mode(G4Runtime* rt, int enable_fold) {
+  if (!rt) return -1;
+  if (enable_fold && (!rt->all_global_knorm_scalar || rt->n_global_knorm_verified <= 0)) return -1;
+  // Refuse turning fold OFF if global layers were allocated without kv_k!
+  if (!enable_fold) {
+    for (int i = 0; i < rt->meta.hp.n_layer; i++) {
+      if (rt->layers[i].kv_folded && rt->layers[i].kv_k == 0) return -1;
+    }
+  }
+  if (rt->fold_global_kv != (enable_fold ? 1 : 0)) {
+    g4_rt_free_graphs(rt);
+    rt->fold_global_kv = enable_fold ? 1 : 0;
+  }
+  return 0;
+}
+
+// ---- SWA Ring Capacity Validation (Pass 2 G0-10 / Lane A #1) ----------------
+static inline int g4_validate_swa_batch(const G4Runtime* rt, int pos0, int M) {
+  if (!rt || M <= 0 || pos0 < 0 || pos0 + M > rt->ctx_cap) return -1;
+  int W = rt->meta.hp.sliding_window;
+  if (W > 0 && rt->n_swa_layers > 0 && rt->swa_kv_mask > 0) {
+    // When ring wraps (pos0 + M > kv_cap), batch writes [pos0 .. pos0+M-1] while
+    // earliest query pos0 needs [pos0-(W-1) .. pos0] -> requires W - 1 + M <= kv_cap!
+    if (pos0 + M > rt->swa_kv_cap && (W - 1 + M) > rt->swa_kv_cap) {
+      fprintf(stderr, "gemma4: SWA ring overflow guard rejected M=%d at pos0=%d (W=%d, kv_cap=%d, M_max_safe=%d)\n",
+              M, pos0, W, rt->swa_kv_cap, rt->swa_kv_cap - (W - 1));
+      return -1;
+    }
+  }
+  return 0;
+}
+
+// ---- Lossless Physical PUSH / POP / COMMIT on Gemma-4 Hybrid KV (Lane A #2) -
+static inline int g4_minsky_reserve_frame(G4Runtime* rt, int depth_idx, int max_toks) {
+  if (!rt || depth_idx < 0 || depth_idx >= G4_MINSKY_MAX_DEPTH) return -1;
+  if (rt->n_swa_layers <= 0) return 0;
+  int W = rt->meta.hp.sliding_window;
+  if (max_toks <= 0) max_toks = (W > 1) ? (W - 1) : 1023;
+  G4MinskyFrame* f = &rt->minsky_stack[depth_idx];
+  if (f->d_snap_slab && f->max_snap_toks >= max_toks) return 0;
+
+  g4_dfree(&f->d_snap_slab);
+  g4_dfree(&f->d_snap_k_ptrs);
+  g4_dfree(&f->d_snap_v_ptrs);
+  size_t per_layer_kv = (size_t)max_toks * (size_t)rt->swa_row_bytes;
+  size_t slab_bytes = (size_t)rt->n_swa_layers * 2u * per_layer_kv;
+  size_t pt_sz = (size_t)rt->n_swa_layers * sizeof(uint64_t);
+  if (g4_dalloc(&f->d_snap_slab, slab_bytes) != 0 ||
+      g4_dalloc(&f->d_snap_k_ptrs, pt_sz) != 0 ||
+      g4_dalloc(&f->d_snap_v_ptrs, pt_sz) != 0) {
+    g4_dfree(&f->d_snap_slab);
+    g4_dfree(&f->d_snap_k_ptrs);
+    g4_dfree(&f->d_snap_v_ptrs);
+    return -1;
+  }
+  uint64_t hk[G4_MAX_LAYERS] = {0}, hv[G4_MAX_LAYERS] = {0};
+  for (int si = 0; si < rt->n_swa_layers; si++) {
+    uint64_t base = (uint64_t)f->d_snap_slab + (uint64_t)si * 2ull * (uint64_t)per_layer_kv;
+    hk[si] = base;
+    hv[si] = base + (uint64_t)per_layer_kv;
+  }
+  if (cuMemcpyHtoD(f->d_snap_k_ptrs, hk, pt_sz) != CUDA_SUCCESS ||
+      cuMemcpyHtoD(f->d_snap_v_ptrs, hv, pt_sz) != CUDA_SUCCESS) {
+    g4_dfree(&f->d_snap_slab);
+    g4_dfree(&f->d_snap_k_ptrs);
+    g4_dfree(&f->d_snap_v_ptrs);
+    return -1;
+  }
+  f->max_snap_toks = max_toks;
+  return 0;
+}
+
+static inline int g4_minsky_push(G4Runtime* rt, int eager_snapshot, int* out_frame_id) {
+  if (!rt || rt->minsky_depth >= G4_MINSKY_MAX_DEPTH) return -1;
+  int d = rt->minsky_depth;
+  G4MinskyFrame* f = &rt->minsky_stack[d];
+  int W = rt->meta.hp.sliding_window;
+  int saved_pos = rt->pos;
+  int win_lo = (W > 1 && saved_pos > W - 1) ? (saved_pos - (W - 1)) : 0;
+  f->active = 1;
+  f->frame_id = ++rt->minsky_next_id;
+  f->generation = ++rt->minsky_gen;
+  f->saved_pos = saved_pos;
+  f->win_lo = win_lo;
+  f->saved_until = win_lo;
+  f->eager_mode = eager_snapshot ? 1 : 0;
+  f->saved_bytes = 0;
+
+  if (f->eager_mode && rt->n_swa_layers > 0 && saved_pos > win_lo) {
+    int n_tok = saved_pos - win_lo;
+    if (g4_minsky_reserve_frame(rt, d, n_tok) != 0) { f->active = 0; return -1; }
+    int row_u4 = rt->swa_row_bytes / 16;
+    int dst0 = 0, dir = 0;
+    void* args[] = { &rt->d_swa_ring_k_ptrs, &rt->d_swa_ring_v_ptrs,
+                     &f->d_snap_k_ptrs, &f->d_snap_v_ptrs,
+                     &rt->n_swa_layers, &n_tok, &win_lo, &dst0,
+                     &rt->swa_kv_mask, &row_u4, &dir };
+    if (g4_launch(rt->gc.fn_swa_ring_copy_batch, rt->gc.stream,
+                  (unsigned)n_tok, (unsigned)rt->n_swa_layers, 1, 256, 1, 1, args) != 0) {
+      f->active = 0;
+      return -1;
+    }
+    f->saved_until = saved_pos;
+    f->saved_bytes = (uint64_t)n_tok * (uint64_t)rt->n_swa_layers * 2ull * (uint64_t)rt->swa_row_bytes;
+  }
+  rt->minsky_depth = d + 1;
+  if (out_frame_id) *out_frame_id = f->frame_id;
+  return 0;
+}
+
+static inline int g4_minsky_on_pre_write(G4Runtime* rt, int pos0, int M) {
+  if (!rt || rt->minsky_depth <= 0 || rt->n_swa_layers <= 0 || rt->swa_kv_mask <= 0) return 0;
+  int C = rt->swa_kv_cap;
+  int row_u4 = rt->swa_row_bytes / 16;
+  for (int d = 0; d < rt->minsky_depth; d++) {
+    G4MinskyFrame* f = &rt->minsky_stack[d];
+    if (!f->active || f->eager_mode) continue;
+    int ev_hi = pos0 + M - C;
+    if (ev_hi > f->saved_pos) ev_hi = f->saved_pos;
+    if (ev_hi > f->saved_until) {
+      if (pos0 - C > f->saved_until) {
+        fprintf(stderr, "gemma4: minsky delta-eviction gap (pos0=%d, C=%d, saved_until=%d)\n",
+                pos0, C, f->saved_until);
+        return -1;
+      }
+      int need_cap = f->saved_pos - f->win_lo;
+      if (g4_minsky_reserve_frame(rt, d, need_cap) != 0) return -1;
+      int n_save = ev_hi - f->saved_until;
+      int pos_start = f->saved_until;
+      int dst0 = f->saved_until - f->win_lo;
+      int dir = 0;
+      void* args[] = { &rt->d_swa_ring_k_ptrs, &rt->d_swa_ring_v_ptrs,
+                       &f->d_snap_k_ptrs, &f->d_snap_v_ptrs,
+                       &rt->n_swa_layers, &n_save, &pos_start, &dst0,
+                       &rt->swa_kv_mask, &row_u4, &dir };
+      if (g4_launch(rt->gc.fn_swa_ring_copy_batch, rt->gc.stream,
+                    (unsigned)n_save, (unsigned)rt->n_swa_layers, 1, 256, 1, 1, args) != 0) return -1;
+      f->saved_until = ev_hi;
+      f->saved_bytes += (uint64_t)n_save * (uint64_t)rt->n_swa_layers * 2ull * (uint64_t)rt->swa_row_bytes;
+    }
+  }
+  return 0;
+}
+
+static inline int g4_minsky_pop(G4Runtime* rt, uint64_t* out_restored_bytes) {
+  if (!rt || rt->minsky_depth <= 0) return -1;
+  int d = rt->minsky_depth - 1;
+  G4MinskyFrame* f = &rt->minsky_stack[d];
+  if (!f->active) return -1;
+  uint64_t rest_bytes = 0;
+  int n_rest = f->saved_until - f->win_lo;
+  if (n_rest > 0 && rt->n_swa_layers > 0) {
+    int row_u4 = rt->swa_row_bytes / 16;
+    int pos_start = f->win_lo;
+    int dst0 = 0, dir = 1;
+    void* args[] = { &rt->d_swa_ring_k_ptrs, &rt->d_swa_ring_v_ptrs,
+                     &f->d_snap_k_ptrs, &f->d_snap_v_ptrs,
+                     &rt->n_swa_layers, &n_rest, &pos_start, &dst0,
+                     &rt->swa_kv_mask, &row_u4, &dir };
+    if (g4_launch(rt->gc.fn_swa_ring_copy_batch, rt->gc.stream,
+                  (unsigned)n_rest, (unsigned)rt->n_swa_layers, 1, 256, 1, 1, args) != 0) return -1;
+    rest_bytes = (uint64_t)n_rest * (uint64_t)rt->n_swa_layers * 2ull * (uint64_t)rt->swa_row_bytes;
+  }
+  // Update GPU *d_pos and frame metadata atomically on-stream (0 bytes copied for global KV!)
+  uint64_t bank_p = (uint64_t)rt->d_swa_ring_k_ptrs;
+  int new_pos = f->saved_pos, fid = f->frame_id, fgen = ++rt->minsky_gen;
+  void* sargs[] = { &rt->d_pos, &rt->d_frame_meta, &rt->d_active_bank_ptr,
+                    &bank_p, &new_pos, &fid, &fgen };
+  if (g4_launch(rt->gc.fn_set_pos_and_frame, rt->gc.stream, 1, 1, 1, 32, 1, 1, sargs) != 0) return -1;
+  rt->pos = f->saved_pos;
+  f->active = 0;
+  rt->minsky_depth = d;
+  if (out_restored_bytes) *out_restored_bytes = rest_bytes;
+  return 0;
+}
+
+static inline int g4_minsky_commit(G4Runtime* rt) {
+  if (!rt || rt->minsky_depth <= 0) return -1;
+  int d = rt->minsky_depth - 1;
+  rt->minsky_stack[d].active = 0;
+  rt->minsky_depth = d;
+  return 0;
+}
+
+// ---- Immutable W_0 Shared-LoRA (r=64 BF16) + 7,680 B Router Bias (Lane A #4) -
+static inline uint16_t g4_host_f2bf16(float f) {
+  uint32_t u;
+  memcpy(&u, &f, 4);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t)((u >> 16) | 0x0040u);
+  uint32_t round_bias = 0x7fffu + ((u >> 16) & 1u);
+  return (uint16_t)((u + round_bias) >> 16);
+}
+
+static inline float g4_host_bf162f(uint16_t b) {
+  uint32_t u = (uint32_t)b << 16;
+  float f;
+  memcpy(&f, &u, 4);
+  return f;
+}
+
+typedef struct {
+  uint32_t magic;
+  uint32_t version;
+  uint32_t n_layer;
+  uint32_t n_expert;
+  uint32_t rank;
+  uint32_t reserved;
+  float    alpha;
+  float    scale;
+  uint64_t total_lora_bytes;
+  uint64_t router_bias_bytes;
+  uint64_t payload_fnv64;
+  uint64_t pad;
+} G4LoraFileHeader;
+
+static inline int g4_lora_calc_layout(const G4Runtime* rt, int rank, G4LoraAdapter* ad) {
+  if (!rt || !ad || rank <= 0 || rank > G4_LORA_MAX_RANK) return -1;
+  const G4HParams* hp = &rt->meta.hp;
+  memset(ad, 0, sizeof *ad);
+  ad->rank = rank;
+  ad->n_layer = hp->n_layer;
+  ad->n_expert = hp->n_expert;
+  int H = hp->n_embd, FF = hp->n_ff, n_head = hp->n_head;
+  uint64_t off = 0;
+  for (int il = 0; il < hp->n_layer; il++) {
+    const G4LayerDev* L = &rt->layers[il];
+    int q_dim = n_head * L->head_dim;
+    int kv_dim = L->n_kv * L->head_dim;
+    int has_v = (L->wv.ptr != 0);
+    int dims[G4_LORA_N_PROJS][2] = {
+      { H, q_dim },               // 0: wq
+      { H, kv_dim },              // 1: wk
+      { has_v ? H : 0, has_v ? kv_dim : 0 }, // 2: wv (SWA only)
+      { q_dim, H },               // 3: wo
+      { H, FF },                  // 4: ffn_gate
+      { H, FF },                  // 5: ffn_up
+      { FF, H },                  // 6: ffn_down
+    };
+    for (int p = 0; p < G4_LORA_N_PROJS; p++) {
+      int in_d = dims[p][0], out_d = dims[p][1];
+      ad->proj[il][p].in_dim = in_d;
+      ad->proj[il][p].out_dim = out_d;
+      if (in_d > 0 && out_d > 0) {
+        ad->proj[il][p].A = (CUdeviceptr)off;
+        off += (uint64_t)rank * (uint64_t)in_d * 2ull;
+        ad->proj[il][p].B = (CUdeviceptr)off;
+        off += (uint64_t)out_d * (uint64_t)rank * 2ull;
+      }
+    }
+  }
+  ad->total_lora_bytes = off;
+  ad->router_bias_bytes = (uint64_t)hp->n_layer * (uint64_t)hp->n_expert * 2ull;
+  return 0;
+}
+
+static inline void g4_lora_free(G4LoraAdapter* ad) {
+  if (!ad) return;
+  g4_dfree(&ad->d_lora_slab);
+  g4_dfree(&ad->d_router_bias);
+  ad->active = 0;
+}
+
+static inline int g4_lora_init_from_host(
+    const G4Runtime* rt, int rank, float alpha,
+    const uint16_t* h_lora_bf16, const uint16_t* h_bias_bf16,
+    G4LoraAdapter* ad, double* out_h2d_ms) {
+  if (g4_lora_calc_layout(rt, rank, ad) != 0) return -1;
+  ad->alpha = alpha;
+  ad->scale = alpha / (float)rank;
+  if (g4_dalloc(&ad->d_lora_slab, (size_t)ad->total_lora_bytes) != 0) return -1;
+  if (h_bias_bf16) {
+    if (g4_dalloc(&ad->d_router_bias, (size_t)ad->router_bias_bytes) != 0) {
+      g4_lora_free(ad);
+      return -1;
+    }
+  }
+  // Rebase offsets onto allocated device slab
+  for (int il = 0; il < ad->n_layer; il++) {
+    for (int p = 0; p < G4_LORA_N_PROJS; p++) {
+      if (ad->proj[il][p].in_dim > 0) {
+        ad->proj[il][p].A += ad->d_lora_slab;
+        ad->proj[il][p].B += ad->d_lora_slab;
+      }
+    }
+  }
+  double t0 = g4_now_ms();
+  if (h_lora_bf16) {
+    if (cuMemcpyHtoD(ad->d_lora_slab, h_lora_bf16, (size_t)ad->total_lora_bytes) != CUDA_SUCCESS) {
+      g4_lora_free(ad);
+      return -1;
+    }
+  }
+  if (h_bias_bf16 && ad->d_router_bias) {
+    if (cuMemcpyHtoD(ad->d_router_bias, h_bias_bf16, (size_t)ad->router_bias_bytes) != CUDA_SUCCESS) {
+      g4_lora_free(ad);
+      return -1;
+    }
+  }
+  if (out_h2d_ms) *out_h2d_ms = g4_now_ms() - t0;
+  ad->active = 1;
+  return 0;
+}
+
+static inline int g4_lora_save_file(
+    const char* path, const G4Runtime* rt, int rank, float alpha,
+    const uint16_t* h_lora_bf16, const uint16_t* h_bias_bf16) {
+  G4LoraAdapter tmp;
+  if (g4_lora_calc_layout(rt, rank, &tmp) != 0) return -1;
+  uint64_t h = g4_fnv64((const char*)h_lora_bf16, (size_t)tmp.total_lora_bytes);
+  if (h_bias_bf16) h ^= g4_fnv64((const char*)h_bias_bf16, (size_t)tmp.router_bias_bytes) * 0x9e3779b97f4a7c15ull;
+  G4LoraFileHeader hdr;
+  memset(&hdr, 0, sizeof hdr);
+  hdr.magic = G4_LORA_FILE_MAGIC;
+  hdr.version = 1;
+  hdr.n_layer = (uint32_t)tmp.n_layer;
+  hdr.n_expert = (uint32_t)tmp.n_expert;
+  hdr.rank = (uint32_t)rank;
+  hdr.alpha = alpha;
+  hdr.scale = alpha / (float)rank;
+  hdr.total_lora_bytes = tmp.total_lora_bytes;
+  hdr.router_bias_bytes = h_bias_bf16 ? tmp.router_bias_bytes : 0;
+  hdr.payload_fnv64 = h;
+
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) return -1;
+  int ok = 1;
+  if (write(fd, &hdr, sizeof hdr) != (ssize_t)sizeof hdr) ok = 0;
+  const uint8_t* p = (const uint8_t*)h_lora_bf16;
+  size_t rem = (size_t)tmp.total_lora_bytes;
+  while (ok && rem > 0) {
+    ssize_t w = write(fd, p, rem > (16u << 20) ? (16u << 20) : rem);
+    if (w <= 0) { ok = 0; break; }
+    p += w; rem -= (size_t)w;
+  }
+  if (ok && h_bias_bf16 && tmp.router_bias_bytes > 0) {
+    if (write(fd, h_bias_bf16, (size_t)tmp.router_bias_bytes) != (ssize_t)tmp.router_bias_bytes) ok = 0;
+  }
+  if (ok && fsync(fd) != 0) ok = 0;
+  close(fd);
+  return ok ? 0 : -1;
+}
+
+static inline int g4_lora_load_file(
+    const char* path, const G4Runtime* rt, G4LoraAdapter* ad,
+    double* out_io_ms, double* out_h2d_ms) {
+  double t0 = g4_now_ms();
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  G4LoraFileHeader hdr;
+  if (g4_pread_exact(fd, &hdr, sizeof hdr, 0) != 0 ||
+      hdr.magic != G4_LORA_FILE_MAGIC || hdr.version != 1 ||
+      hdr.n_layer != (uint32_t)rt->meta.hp.n_layer ||
+      hdr.n_expert != (uint32_t)rt->meta.hp.n_expert ||
+      hdr.rank == 0 || hdr.rank > G4_LORA_MAX_RANK) {
+    close(fd);
+    return -1;
+  }
+  G4LoraAdapter check;
+  if (g4_lora_calc_layout(rt, (int)hdr.rank, &check) != 0 ||
+      hdr.total_lora_bytes != check.total_lora_bytes ||
+      (hdr.router_bias_bytes != 0 && hdr.router_bias_bytes != check.router_bias_bytes)) {
+    close(fd);
+    return -1;
+  }
+  uint8_t* h_lora = (uint8_t*)malloc((size_t)hdr.total_lora_bytes);
+  uint8_t* h_bias = hdr.router_bias_bytes ? (uint8_t*)malloc((size_t)hdr.router_bias_bytes) : NULL;
+  if (!h_lora || (hdr.router_bias_bytes && !h_bias)) {
+    free(h_lora); free(h_bias); close(fd); return -1;
+  }
+  int rok = (g4_pread_exact(fd, h_lora, (size_t)hdr.total_lora_bytes, sizeof hdr) == 0);
+  if (rok && h_bias) {
+    rok = (g4_pread_exact(fd, h_bias, (size_t)hdr.router_bias_bytes, sizeof hdr + hdr.total_lora_bytes) == 0);
+  }
+  close(fd);
+  double io_ms = g4_now_ms() - t0;
+  if (!rok) { free(h_lora); free(h_bias); return -1; }
+  uint64_t h = g4_fnv64((const char*)h_lora, (size_t)hdr.total_lora_bytes);
+  if (h_bias) h ^= g4_fnv64((const char*)h_bias, (size_t)hdr.router_bias_bytes) * 0x9e3779b97f4a7c15ull;
+  if (h != hdr.payload_fnv64) {
+    free(h_lora); free(h_bias);
+    return -1;
+  }
+  int rc = g4_lora_init_from_host(rt, (int)hdr.rank, hdr.alpha,
+                                  (const uint16_t*)h_lora, (const uint16_t*)h_bias, ad, out_h2d_ms);
+  free(h_lora); free(h_bias);
+  if (out_io_ms) *out_io_ms = io_ms;
+  return rc;
+}
+
+static inline void g4_rt_attach_lora(G4Runtime* rt, const G4LoraAdapter* ad) {
+  if (!rt) return;
+  if (rt->lora != ad) g4_rt_free_graphs(rt);
+  rt->lora = ad;
+}
+
+static inline void g4_rt_detach_lora(G4Runtime* rt) {
+  if (!rt) return;
+  if (rt->lora != NULL) g4_rt_free_graphs(rt);
+  rt->lora = NULL;
+}
+
+static inline int g4_apply_lora_pair(G4Runtime* rt, const G4LoraPair* lp,
+                                     CUdeviceptr x_f32, CUdeviceptr y_f32,
+                                     int M, int add_mode) {
+  if (!rt || !rt->lora || !lp || lp->A == 0 || lp->B == 0) return 0;
+  CUstream st = rt->gc.stream;
+  int R = rt->lora->rank;
+  int K = lp->in_dim, N = lp->out_dim;
+  float sc = rt->lora->scale;
+  void* aargs[] = { (void*)&lp->A, &x_f32, &rt->d_lora_h, &M, &R, &K };
+  if (g4_launch(rt->gc.fn_lora_a_bf16, st, (unsigned)((R + 3) / 4), (unsigned)M, 1, 128, 1, 1, aargs) != 0) return -1;
+  void* bargs[] = { (void*)&lp->B, &rt->d_lora_h, &y_f32, &M, &N, &R, &sc, &add_mode };
+  return g4_launch(rt->gc.fn_lora_b_bf16, st, (unsigned)((N + 15) / 16), (unsigned)M, 1, 128, 1, 1, bargs);
 }
 
 // ---- Dispatch Helpers -------------------------------------------------------
@@ -1098,22 +1703,26 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
   }
 
   // 2. 30 Transformer Layers
+  int use_lora = (rt->lora != NULL && rt->lora->active && rt->lora->rank > 0);
+  int use_bias = (rt->lora != NULL && rt->lora->active && rt->lora->d_router_bias != 0);
   for (int il = 0; il < hp->n_layer; il++) {
     const G4LayerDev* L = &rt->layers[il];
     int n_kv = L->n_kv, hd_l = L->head_dim;
     int q_dim = n_head * hd_l, kv_dim = n_kv * hd_l;
     int has_v = (L->wv.ptr != 0);
+    int use_fold = (!L->is_swa && hd_l == 512 && !has_v && L->k_norm_is_scalar &&
+                    (L->kv_folded || rt->fold_global_kv));
     CUdeviceptr rope_inv = L->is_swa ? rt->d_rope_inv_swa : rt->d_rope_inv_full;
 
-    // 2a. Pre-attention RMSNorm (+ inline Q8_1 when !exact)
+    // 2a. Pre-attention RMSNorm (+ inline Q8_1 when !exact; emit F32 too when LoRA active!)
     {
-      CUdeviceptr y_f32 = exact ? rt->d_x_norm : null_p;
+      CUdeviceptr y_f32 = (exact || use_lora) ? rt->d_x_norm : null_p;
       CUdeviceptr y_q8  = exact ? null_p : rt->d_x_q8;
       void* args[] = { &rt->d_x, (void*)&L->attn_norm.ptr, &y_f32, &y_q8, &M, &H, &eps };
       if (g4_launch(rt->gc.fn_rmsnorm_q8, st, (unsigned)M, 1, 1, 256, 1, 1, args) != 0) return -1;
     }
 
-    // 2b. Q, K, (optional V) projections
+    // 2b. Q, K, (optional V) projections + Immutable W_0 Shared-LoRA Epilogue
     if (M == 1 && !exact) {
       int ty_q = (int)L->wq.ty, ty_k = (int)L->wk.ty, ty_v = (int)L->wv.ty;
       int nv = has_v ? kv_dim : 0;
@@ -1128,22 +1737,43 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
         if (g4_dispatch_linear(rt, &L->wv, rt->d_x_norm, rt->d_x_q8, rt->d_v, M, kv_dim, H) != 0) return -1;
       }
     }
+    if (use_lora) {
+      if (g4_apply_lora_pair(rt, &rt->lora->proj[il][0], rt->d_x_norm, rt->d_q, M, 1) != 0) return -1;
+      if (g4_apply_lora_pair(rt, &rt->lora->proj[il][1], rt->d_x_norm, rt->d_k, M, 1) != 0) return -1;
+      if (has_v) {
+        if (g4_apply_lora_pair(rt, &rt->lora->proj[il][2], rt->d_x_norm, rt->d_v, M, 1) != 0) return -1;
+      }
+    }
 
     // 2c. Q-norm+RoPE, K-norm+RoPE, V-unweighted-norm (V=K if !has_v), store FP16 KV
+    //     When use_fold=1: scalar-folded single-buffer Global K=V (stores ONLY kv_v; kv_k untouched!)
     {
-      CUdeviceptr v_src = has_v ? rt->d_v : null_p;
-      int kv_mask = L->kv_cap_mask;
       unsigned gx = (unsigned)(n_head + n_kv);
-      if (use_dpos) {
-        void* args[] = { &rt->d_q, &rt->d_k, &v_src, (void*)&L->attn_q_norm.ptr, (void*)&L->attn_k_norm.ptr,
-                         &rope_inv, (void*)&L->kv_k, (void*)&L->kv_v,
-                         &rt->d_pos, &n_head, &n_kv, &hd_l, &kv_mask, &eps };
-        if (g4_launch(rt->gc.fn_qkv_norm_rope_kv_dpos, st, gx, 1, 1, 256, 1, 1, args) != 0) return -1;
+      if (use_fold) {
+        float fc = L->k_norm_scalar;
+        if (use_dpos) {
+          void* args[] = { &rt->d_q, &rt->d_k, (void*)&L->attn_q_norm.ptr, &rope_inv,
+                           (void*)&L->kv_v, &rt->d_pos, &n_head, &n_kv, &hd_l, &fc, &eps };
+          if (g4_launch(rt->gc.fn_qkv_norm_rope_kv_folded_dpos, st, gx, 1, 1, 256, 1, 1, args) != 0) return -1;
+        } else {
+          void* args[] = { &rt->d_q, &rt->d_k, (void*)&L->attn_q_norm.ptr, &rope_inv,
+                           (void*)&L->kv_v, &pos0, &M, &n_head, &n_kv, &hd_l, &fc, &eps };
+          if (g4_launch(rt->gc.fn_qkv_norm_rope_kv_folded, st, gx, (unsigned)M, 1, 256, 1, 1, args) != 0) return -1;
+        }
       } else {
-        void* args[] = { &rt->d_q, &rt->d_k, &v_src, (void*)&L->attn_q_norm.ptr, (void*)&L->attn_k_norm.ptr,
-                         &rope_inv, (void*)&L->kv_k, (void*)&L->kv_v,
-                         &pos0, &M, &n_head, &n_kv, &hd_l, &kv_mask, &eps };
-        if (g4_launch(rt->gc.fn_qkv_norm_rope_kv, st, gx, (unsigned)M, 1, 256, 1, 1, args) != 0) return -1;
+        CUdeviceptr v_src = has_v ? rt->d_v : null_p;
+        int kv_mask = L->kv_cap_mask;
+        if (use_dpos) {
+          void* args[] = { &rt->d_q, &rt->d_k, &v_src, (void*)&L->attn_q_norm.ptr, (void*)&L->attn_k_norm.ptr,
+                           &rope_inv, (void*)&L->kv_k, (void*)&L->kv_v,
+                           &rt->d_pos, &n_head, &n_kv, &hd_l, &kv_mask, &eps };
+          if (g4_launch(rt->gc.fn_qkv_norm_rope_kv_dpos, st, gx, 1, 1, 256, 1, 1, args) != 0) return -1;
+        } else {
+          void* args[] = { &rt->d_q, &rt->d_k, &v_src, (void*)&L->attn_q_norm.ptr, (void*)&L->attn_k_norm.ptr,
+                           &rope_inv, (void*)&L->kv_k, (void*)&L->kv_v,
+                           &pos0, &M, &n_head, &n_kv, &hd_l, &kv_mask, &eps };
+          if (g4_launch(rt->gc.fn_qkv_norm_rope_kv, st, gx, (unsigned)M, 1, 256, 1, 1, args) != 0) return -1;
+        }
       }
     }
 
@@ -1156,19 +1786,27 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
         void* args[] = { &rt->d_q, (void*)&L->kv_k, (void*)&L->kv_v, &rt->d_part_o, &rt->d_part_ml,
                          &rt->d_pos, &n_head, &n_kv, &swa_win, &kv_mask, &sk };
         if (g4_launch(rt->gc.fn_flash_decode_256_dpos, st, (unsigned)n_kv, (unsigned)sk, 1, 64, 1, 1, args) != 0) return -1;
+      } else if (use_fold) {
+        void* args[] = { &rt->d_q, (void*)&L->kv_v, &rope_inv, &rt->d_part_o, &rt->d_part_ml,
+                         &rt->d_pos, &n_head, &n_kv, &sk };
+        if (g4_launch(rt->gc.fn_flash_decode_512_folded_dpos, st, (unsigned)n_kv, (unsigned)sk, 1, 256, 1, 1, args) != 0) return -1;
       } else {
         void* args[] = { &rt->d_q, (void*)&L->kv_k, (void*)&L->kv_v, &rt->d_part_o, &rt->d_part_ml,
                          &rt->d_pos, &n_head, &n_kv, &sk };
         if (g4_launch(rt->gc.fn_flash_decode_512_dpos, st, (unsigned)n_kv, (unsigned)sk, 1, 256, 1, 1, args) != 0) return -1;
       }
-      CUdeviceptr out_f32 = exact ? rt->d_attn_out : null_p;
+      CUdeviceptr out_f32 = (exact || use_lora) ? rt->d_attn_out : null_p;
       CUdeviceptr out_q8  = exact ? null_p : rt->d_x_q8;
       void* rargs[] = { &rt->d_part_o, &rt->d_part_ml, &out_f32, &out_q8, &n_head, &hd_l, &sk };
       if (g4_launch(rt->gc.fn_flash_reduce_q8, st, (unsigned)n_head, 1, 1, 256, 1, 1, rargs) != 0) return -1;
     } else {
       int swa_win = L->is_swa ? hp->sliding_window : 0;
       int kv_mask = L->kv_cap_mask;
-      if (!exact && rt->gc.sm_maj >= 8 && M >= 8 && (hd_l == 256 || hd_l == 512)) {
+      if (use_fold) {
+        void* args[] = { &rt->d_q, (void*)&L->kv_v, &rope_inv, &rt->d_attn_out,
+                         &pos0, &M, &n_head, &n_kv };
+        if (g4_launch(rt->gc.fn_flash_prefill_folded_512, st, (unsigned)n_head, (unsigned)M, 1, 128, 1, 1, args) != 0) return -1;
+      } else if (!exact && rt->gc.sm_maj >= 8 && M >= 8 && (hd_l == 256 || hd_l == 512)) {
         void* args[] = { &rt->d_q, (void*)&L->kv_k, (void*)&L->kv_v, &rt->d_attn_out,
                          &pos0, &M, &n_head, &n_kv, &swa_win, &kv_mask };
         unsigned gy = (unsigned)((M + 15) / 16);
@@ -1189,12 +1827,15 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
       }
     }
 
-    // 2e. Attention output projection `wo`
+    // 2e. Attention output projection `wo` (+ LoRA epilogue)
     if (g4_dispatch_linear(rt, &L->wo, rt->d_attn_out, rt->d_x_q8, rt->d_o_proj, M, H, q_dim) != 0) return -1;
+    if (use_lora) {
+      if (g4_apply_lora_pair(rt, &rt->lora->proj[il][3], rt->d_attn_out, rt->d_o_proj, M, 1) != 0) return -1;
+    }
 
     // 2f. Mega-Fusion A: Post-Attn Norm + Residual + Shared-MLP Norm + MoE Pre-Norm + Router Scaled Norm
     {
-      CUdeviceptr mf = exact ? rt->d_mlp_f32 : null_p;
+      CUdeviceptr mf = (exact || use_lora) ? rt->d_mlp_f32 : null_p;
       CUdeviceptr mq = exact ? null_p : rt->d_mlp_q8;
       CUdeviceptr ef = exact ? rt->d_moe_f32 : null_p;
       CUdeviceptr eq = exact ? null_p : rt->d_moe_q8;
@@ -1204,7 +1845,7 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
       if (g4_launch(rt->gc.fn_post_attn_prep_ffn, st, (unsigned)M, 1, 1, 256, 1, 1, args) != 0) return -1;
     }
 
-    // 2g. MoE Router GEMM/GEMV + Top-8 Softmax/Renorm/Down-Scale (100% Pure FP32!)
+    // 2g. MoE Router GEMM/GEMV + Pre-Softmax Frame Router Bias b_f + Top-8 Softmax/Renorm/Down-Scale
     {
       void* rargs[] = { (void*)&L->ffn_gate_inp.ptr, &rt->d_router_in, &rt->d_router_log, &M, &E, &H };
       if (M >= 16) {
@@ -1212,23 +1853,47 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
       } else {
         if (g4_launch(rt->gc.fn_router_gemv_f32, st, (unsigned)((E + 1) / 2), (unsigned)M, 1, 64, 1, 1, rargs) != 0) return -1;
       }
-      void* targs[] = { &rt->d_router_log, (void*)&L->ffn_down_exps_scale.ptr, &rt->d_top_ids, &rt->d_top_w, &M, &E, &K_used };
-      if (g4_launch(rt->gc.fn_router_topk8_w32, st, (unsigned)M, 1, 1, 32, 1, 1, targs) != 0) return -1;
+      if (use_bias) {
+        CUdeviceptr bp = rt->lora->d_router_bias + (uint64_t)il * (uint64_t)E * 2ull;
+        void* targs[] = { &rt->d_router_log, &bp, (void*)&L->ffn_down_exps_scale.ptr,
+                          &rt->d_top_ids, &rt->d_top_w, &M, &E, &K_used };
+        if (g4_launch(rt->gc.fn_router_topk8_bias_w32, st, (unsigned)M, 1, 1, 32, 1, 1, targs) != 0) return -1;
+      } else {
+        void* targs[] = { &rt->d_router_log, (void*)&L->ffn_down_exps_scale.ptr, &rt->d_top_ids, &rt->d_top_w, &M, &E, &K_used };
+        if (g4_launch(rt->gc.fn_router_topk8_w32, st, (unsigned)M, 1, 1, 32, 1, 1, targs) != 0) return -1;
+      }
     }
 
-    // 2h. Shared Dense MLP (`ffn_gate`, `ffn_up`, GeGLU, `ffn_down`)
+    // 2h. Shared Dense MLP (`ffn_gate`, `ffn_up`, GeGLU, `ffn_down`) + Immutable W_0 LoRA Epilogue
     if (M == 1 && !exact && L->ffn_gate.ty == L->ffn_up.ty) {
       int ty_gu = (int)L->ffn_gate.ty;
-      void* gargs[] = { (void*)&L->ffn_gate.ptr, (void*)&L->ffn_up.ptr, &ty_gu,
-                        &rt->d_mlp_q8, &rt->d_sh_gate, &H, &FF };
-      if (g4_launch(rt->gc.fn_shexp_gu_geglu_f32_m1, st, (unsigned)((FF + 3) / 4), 1, 1, 128, 1, 1, gargs) != 0) return -1;
+      if (use_lora) {
+        if (g4_apply_lora_pair(rt, &rt->lora->proj[il][4], rt->d_mlp_f32, rt->d_lora_g, 1, 0) != 0) return -1;
+        if (g4_apply_lora_pair(rt, &rt->lora->proj[il][5], rt->d_mlp_f32, rt->d_lora_u, 1, 0) != 0) return -1;
+        void* gargs[] = { (void*)&L->ffn_gate.ptr, (void*)&L->ffn_up.ptr, &ty_gu,
+                          &rt->d_mlp_q8, &rt->d_lora_g, &rt->d_lora_u, &rt->d_sh_gate, &H, &FF };
+        if (g4_launch(rt->gc.fn_shexp_gu_geglu_f32_m1_lora, st, (unsigned)((FF + 3) / 4), 1, 1, 128, 1, 1, gargs) != 0) return -1;
+      } else {
+        void* gargs[] = { (void*)&L->ffn_gate.ptr, (void*)&L->ffn_up.ptr, &ty_gu,
+                          &rt->d_mlp_q8, &rt->d_sh_gate, &H, &FF };
+        if (g4_launch(rt->gc.fn_shexp_gu_geglu_f32_m1, st, (unsigned)((FF + 3) / 4), 1, 1, 128, 1, 1, gargs) != 0) return -1;
+      }
       int nb = FF >> 5;
       void* qargs[] = { &rt->d_sh_gate, &rt->d_sh_act_q8, &M, &FF };
       if (g4_launch(rt->gc.fn_quantize_q8_1, st, (unsigned)((nb + 7) / 8), 1, 1, 256, 1, 1, qargs) != 0) return -1;
       if (g4_dispatch_linear(rt, &L->ffn_down, null_p, rt->d_sh_act_q8, rt->d_mlp_out, 1, H, FF) != 0) return -1;
+      if (use_lora) {
+        if (g4_apply_lora_pair(rt, &rt->lora->proj[il][6], rt->d_sh_gate, rt->d_mlp_out, 1, 1) != 0) return -1;
+      }
     } else {
       if (g4_dispatch_linear(rt, &L->ffn_gate, rt->d_mlp_f32, rt->d_mlp_q8, rt->d_sh_gate, M, FF, H) != 0) return -1;
+      if (use_lora) {
+        if (g4_apply_lora_pair(rt, &rt->lora->proj[il][4], rt->d_mlp_f32, rt->d_sh_gate, M, 1) != 0) return -1;
+      }
       if (g4_dispatch_linear(rt, &L->ffn_up,   rt->d_mlp_f32, rt->d_mlp_q8, rt->d_sh_up,   M, FF, H) != 0) return -1;
+      if (use_lora) {
+        if (g4_apply_lora_pair(rt, &rt->lora->proj[il][5], rt->d_mlp_f32, rt->d_sh_up, M, 1) != 0) return -1;
+      }
       int tot_ff = M * FF;
       void* aargs[] = { &rt->d_sh_gate, &rt->d_sh_up, &rt->d_sh_gate, &tot_ff };
       if (g4_launch(rt->gc.fn_geglu_mul, st, (unsigned)((tot_ff + 255) / 256), 1, 1, 256, 1, 1, aargs) != 0) return -1;
@@ -1238,6 +1903,9 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
         if (g4_launch(rt->gc.fn_quantize_q8_1, st, (unsigned)((nb + 7) / 8), (unsigned)M, 1, 256, 1, 1, qargs) != 0) return -1;
       }
       if (g4_dispatch_linear(rt, &L->ffn_down, rt->d_sh_gate, rt->d_sh_act_q8, rt->d_mlp_out, M, H, FF) != 0) return -1;
+      if (use_lora) {
+        if (g4_apply_lora_pair(rt, &rt->lora->proj[il][6], rt->d_sh_gate, rt->d_mlp_out, M, 1) != 0) return -1;
+      }
     }
 
     // 2i. Routed MoE (`ffn_gate_up_exps`, GeGLU, `ffn_down_exps`, weighted sum)
@@ -1359,10 +2027,13 @@ static inline int g4_forward_chunk(G4Runtime* rt, const int32_t* ids, int M,
                                    int32_t* out_argmax, float* out_logits_h) {
   int pos0 = rt->pos;
   if (M <= 0 || M > rt->m_max || pos0 < 0 || pos0 + M > rt->ctx_cap) return -1;
+  if (g4_validate_swa_batch(rt, pos0, M) != 0) return -1;
   int n_vocab = rt->meta.hp.n_vocab;
   for (int i = 0; i < M; i++) {
     if (ids[i] < 0 || ids[i] >= n_vocab) return -1;
   }
+  // Preserve any parent SWA ring slots about to be overwritten by [pos0 .. pos0 + M - 1]!
+  if (g4_minsky_on_pre_write(rt, pos0, M) != 0) return -1;
 
   int gidx = rt->exact_mode ? 1 : 0;
   int can_graph = (M == 1 && out_logits_h == NULL && !rt->graph_disabled);
@@ -2117,6 +2788,301 @@ static inline int g4_run_selfcheck(void) {
     printf("  [9] TC-FA2(256=%.2e,512=%.2e) + RouterGEMM(%.2e) + Q6Ks-IMMA(%.2e) + FusedLM(%d): %s\n",
            e_tc256, e_tc512, e_rt, e_q6im, lm_ok, ok ? "PASS" : "FAIL");
     if (ok) pass++;
+  }
+
+  // Test 10: Q4_K FP32 + DP4A + MoE Gate+Up+GeGLU parity (K=2816, N=64, M=4)
+  {
+    total++;
+    int M = 4, N = 64, K = 2816, nsb = K / 256, nb = K / 32;
+    size_t rb = (size_t)nsb * 144u;
+    uint8_t* hw = (uint8_t*)g4_sc_alloc((size_t)N * rb);
+    float* hx = (float*)g4_sc_alloc((size_t)M * K * 4);
+    float* href = (float*)g4_sc_alloc((size_t)M * N * 4);
+    float* hf32 = (float*)g4_sc_alloc((size_t)M * N * 4);
+    float* hq8  = (float*)g4_sc_alloc((size_t)M * N * 4);
+    uint32_t rng = 0x4b123456u;
+    for (int i = 0; i < M * K; i++) { rng = rng * 1664525u + 1013904223u; hx[i] = ((float)((int)(rng >> 16) % 2001) - 1000.0f) * 0.001f; }
+    for (int r = 0; r < N; r++) {
+      for (int sb = 0; sb < nsb; sb++) {
+        uint8_t* B = hw + (size_t)r * rb + (size_t)sb * 144u;
+        uint16_t dh = g4_host_f2h(0.025f), dm = g4_host_f2h(0.012f);
+        memcpy(B, &dh, 2); memcpy(B + 2, &dm, 2);
+        for (int j = 4; j < 144; j++) { rng = rng * 1664525u + 1013904223u; B[j] = (uint8_t)(rng >> 24); }
+        float df = g4_host_h2f(dh), dmf = g4_host_h2f(dm);
+        for (int g = 0; g < 4; g++) {
+          int j0 = 2 * g, j1 = 2 * g + 1;
+          uint32_t sc0 = (j0 < 4) ? (B[4 + j0] & 63u) : ((B[8 + j0] & 15u) | ((B[j0] >> 6) << 4));
+          uint32_t m0  = (j0 < 4) ? (B[8 + j0] & 63u) : ((B[8 + j0] >> 4)  | ((B[4 + j0] >> 6) << 4));
+          uint32_t sc1 = (j1 < 4) ? (B[4 + j1] & 63u) : ((B[8 + j1] & 15u) | ((B[j1] >> 6) << 4));
+          uint32_t m1  = (j1 < 4) ? (B[8 + j1] & 63u) : ((B[8 + j1] >> 4)  | ((B[4 + j1] >> 6) << 4));
+          for (int m = 0; m < M; m++) {
+            double acc = 0.0;
+            for (int l = 0; l < 32; l++) {
+              uint8_t qb = B[16 + 32 * g + l];
+              double w0 = (double)df * (double)sc0 * (double)(qb & 15u) - (double)dmf * (double)m0;
+              double w1 = (double)df * (double)sc1 * (double)(qb >> 4)  - (double)dmf * (double)m1;
+              acc += w0 * (double)hx[m * K + sb * 256 + 64 * g + l]
+                   + w1 * (double)hx[m * K + sb * 256 + 64 * g + 32 + l];
+            }
+            href[m * N + r] += (float)acc;
+          }
+        }
+      }
+    }
+    CUdeviceptr dw = 0, dx = 0, dxq = 0, dy = 0;
+    g4_dalloc(&dw, (size_t)N * rb); g4_dalloc(&dx, (size_t)M * K * 4);
+    g4_dalloc(&dxq, (size_t)M * nb * 40); g4_dalloc(&dy, (size_t)M * N * 4);
+    cuMemcpyHtoD(dw, hw, (size_t)N * rb); cuMemcpyHtoD(dx, hx, (size_t)M * K * 4);
+    int ty = G4_TY_Q4_K;
+    void* a1[] = { &dw, &ty, &dx, &dy, &M, &N, &K };
+    g4_launch(gc.fn_linear_f32, gc.stream, (unsigned)((N + 3) / 4), (unsigned)M, 1, 128, 1, 1, a1);
+    cuMemcpyDtoHAsync(hf32, dy, (size_t)M * N * 4, gc.stream);
+    void* aq[] = { &dx, &dxq, &M, &K };
+    g4_launch(gc.fn_quantize_q8_1, gc.stream, (unsigned)((nb + 7) / 8), (unsigned)M, 1, 256, 1, 1, aq);
+    void* a2[] = { &dw, &ty, &dxq, &dy, &M, &N, &K };
+    g4_launch(gc.fn_linear_q8, gc.stream, (unsigned)((N + 3) / 4), (unsigned)M, 1, 128, 1, 1, a2);
+    cuMemcpyDtoHAsync(hq8, dy, (size_t)M * N * 4, gc.stream);
+    cuStreamSynchronize(gc.stream);
+    double ef = 0.0, eq = 0.0, rms = 0.0;
+    for (int i = 0; i < M * N; i++) {
+      rms += (double)href[i] * (double)href[i];
+      double e1 = fabs((double)hf32[i] - (double)href[i]); if (e1 > ef) ef = e1;
+      double e2 = fabs((double)hq8[i]  - (double)href[i]); if (e2 > eq) eq = e2;
+    }
+    double rel_f32 = ef / (sqrt(rms / (double)(M * N)) + 1e-6);
+    double rel_q8 = eq / (sqrt(rms / (double)(M * N)) + 1e-6);
+    int ok = (rel_f32 < 1e-5 && rel_q8 < 0.02);
+    printf("  [10] Q4_K K=2816 (FP32 rel=%.2e max=%.2e, DP4A rel=%.4f): %s\n", rel_f32, ef, rel_q8, ok ? "PASS" : "FAIL");
+    if (ok) pass++;
+    g4_dfree(&dw); g4_dfree(&dx); g4_dfree(&dxq); g4_dfree(&dy);
+    free(hw); free(hx); free(href); free(hf32); free(hq8);
+  }
+
+  // Test 11: Scalar-Folded Single-Buffer Global K=V (hd=512, c_l=0.0622558594) vs Dual-KV Parity!
+  {
+    total++;
+    int n_head = 16, n_kv = 2, hd = 512, M = 12, pos0 = 0, kv_mask = 0, swa0 = 0;
+    float eps = 1e-6f, fold_c = 0.062255859375f;
+    float* hq = (float*)g4_sc_alloc((size_t)M * n_head * hd * 4);
+    float* hk = (float*)g4_sc_alloc((size_t)M * n_kv * hd * 4);
+    float* hqn = (float*)g4_sc_alloc((size_t)hd * 4);
+    float* hkn = (float*)g4_sc_alloc((size_t)hd * 4);
+    float* hrf = (float*)g4_sc_alloc((size_t)(hd / 2) * 4);
+    uint32_t rng = 0xfeedfaceu;
+    for (int i = 0; i < M * n_head * hd; i++) { rng = rng * 1664525u + 1013904223u; hq[i] = ((float)((int)(rng >> 16) % 2001) - 1000.0f) * 0.002f; }
+    for (int i = 0; i < M * n_kv * hd; i++)   { rng = rng * 1664525u + 1013904223u; hk[i] = ((float)((int)(rng >> 16) % 2001) - 1000.0f) * 0.002f; }
+    for (int d = 0; d < hd; d++) { hqn[d] = 1.05f; hkn[d] = fold_c; }
+    for (int p = 0; p < hd / 2; p++) hrf[p] = (p < 64) ? (float)pow(1e6, -2.0 * p / 512.0) : 0.0f;
+
+    CUdeviceptr dq1 = 0, dq2 = 0, dk = 0, dqn = 0, dkn = 0, drf = 0;
+    CUdeviceptr dkk = 0, dkv1 = 0, dkv2 = 0, do_dual = 0, do_fold = 0, do_dec = 0;
+    CUdeviceptr dpo = 0, dpml = 0, dpos = 0, null_p = 0;
+    g4_dalloc(&dq1, (size_t)M * n_head * hd * 4); g4_dalloc(&dq2, (size_t)M * n_head * hd * 4);
+    g4_dalloc(&dk, (size_t)M * n_kv * hd * 4);
+    g4_dalloc(&dqn, (size_t)hd * 4); g4_dalloc(&dkn, (size_t)hd * 4); g4_dalloc(&drf, (size_t)(hd / 2) * 4);
+    g4_dalloc(&dkk, (size_t)M * n_kv * hd * 2); g4_dalloc(&dkv1, (size_t)M * n_kv * hd * 2);
+    g4_dalloc(&dkv2, (size_t)M * n_kv * hd * 2);
+    g4_dalloc(&do_dual, (size_t)M * n_head * hd * 4); g4_dalloc(&do_fold, (size_t)M * n_head * hd * 4);
+    g4_dalloc(&do_dec, (size_t)n_head * hd * 4);
+    g4_dalloc(&dpo, (size_t)n_head * G4_SPLIT_K_FUL * hd * 4); g4_dalloc(&dpml, (size_t)n_head * G4_SPLIT_K_FUL * 8);
+    g4_dalloc(&dpos, 16);
+    cuMemcpyHtoD(dq1, hq, (size_t)M * n_head * hd * 4); cuMemcpyHtoD(dq2, hq, (size_t)M * n_head * hd * 4);
+    cuMemcpyHtoD(dk, hk, (size_t)M * n_kv * hd * 4);
+    cuMemcpyHtoD(dqn, hqn, (size_t)hd * 4); cuMemcpyHtoD(dkn, hkn, (size_t)hd * 4); cuMemcpyHtoD(drf, hrf, (size_t)(hd / 2) * 4);
+
+    void* na1[] = { &dq1, &dk, &null_p, &dqn, &dkn, &drf, &dkk, &dkv1, &pos0, &M, &n_head, &n_kv, &hd, &kv_mask, &eps };
+    g4_launch(gc.fn_qkv_norm_rope_kv, gc.stream, (unsigned)(n_head + n_kv), (unsigned)M, 1, 256, 1, 1, na1);
+    void* fa1[] = { &dq1, &dkk, &dkv1, &do_dual, &pos0, &M, &n_head, &n_kv, &hd, &swa0, &kv_mask };
+    g4_launch(gc.fn_flash_prefill, gc.stream, (unsigned)n_head, (unsigned)M, 1, 128, 1, 1, fa1);
+
+    void* na2[] = { &dq2, &dk, &dqn, &drf, &dkv2, &pos0, &M, &n_head, &n_kv, &hd, &fold_c, &eps };
+    g4_launch(gc.fn_qkv_norm_rope_kv_folded, gc.stream, (unsigned)(n_head + n_kv), (unsigned)M, 1, 256, 1, 1, na2);
+    void* fa2[] = { &dq2, &dkv2, &drf, &do_fold, &pos0, &M, &n_head, &n_kv };
+    g4_launch(gc.fn_flash_prefill_folded_512, gc.stream, (unsigned)n_head, (unsigned)M, 1, 128, 1, 1, fa2);
+
+    int last_pos = M - 1, sk = G4_SPLIT_K_FUL;
+    cuMemcpyHtoDAsync(dpos, &last_pos, 4, gc.stream);
+    CUdeviceptr dq2_last = dq2 + (uint64_t)(M - 1) * (uint64_t)n_head * (uint64_t)hd * 4ull;
+    void* da2[] = { &dq2_last, &dkv2, &drf, &dpo, &dpml, &dpos, &n_head, &n_kv, &sk };
+    g4_launch(gc.fn_flash_decode_512_folded_dpos, gc.stream, (unsigned)n_kv, (unsigned)sk, 1, 256, 1, 1, da2);
+    void* ra2[] = { &dpo, &dpml, &do_dec, &null_p, &n_head, &hd, &sk };
+    g4_launch(gc.fn_flash_reduce_q8, gc.stream, (unsigned)n_head, 1, 1, 256, 1, 1, ra2);
+
+    float* h_du = (float*)g4_sc_alloc((size_t)M * n_head * hd * 4);
+    float* h_fo = (float*)g4_sc_alloc((size_t)M * n_head * hd * 4);
+    float* h_dc = (float*)g4_sc_alloc((size_t)n_head * hd * 4);
+    cuMemcpyDtoHAsync(h_du, do_dual, (size_t)M * n_head * hd * 4, gc.stream);
+    cuMemcpyDtoHAsync(h_fo, do_fold, (size_t)M * n_head * hd * 4, gc.stream);
+    cuMemcpyDtoHAsync(h_dc, do_dec,  (size_t)n_head * hd * 4, gc.stream);
+    cuStreamSynchronize(gc.stream);
+
+    double e_pf = 0.0, e_dc = 0.0;
+    for (int i = 0; i < M * n_head * hd; i++) { double e = fabs((double)h_du[i] - (double)h_fo[i]); if (e > e_pf) e_pf = e; }
+    for (int i = 0; i < n_head * hd; i++) {
+      double e = fabs((double)h_fo[(M - 1) * n_head * hd + i] - (double)h_dc[i]);
+      if (e > e_dc) e_dc = e;
+    }
+    int ok = (e_pf < 2e-3 && e_dc < 1e-5);
+    printf("  [11] Scalar-Folded Single-Buffer Global K=V (prefill_vs_dual=%.2e, decode_vs_prefill=%.2e): %s\n",
+           e_pf, e_dc, ok ? "PASS" : "FAIL");
+    if (ok) pass++;
+    g4_dfree(&dq1); g4_dfree(&dq2); g4_dfree(&dk); g4_dfree(&dqn); g4_dfree(&dkn); g4_dfree(&drf);
+    g4_dfree(&dkk); g4_dfree(&dkv1); g4_dfree(&dkv2); g4_dfree(&do_dual); g4_dfree(&do_fold); g4_dfree(&do_dec);
+    g4_dfree(&dpo); g4_dfree(&dpml); g4_dfree(&dpos);
+    free(hq); free(hk); free(hqn); free(hkn); free(hrf); free(h_du); free(h_fo); free(h_dc);
+  }
+
+  // Test 12: Immutable W_0 Shared-LoRA (r=64 BF16) + Pre-Softmax Router Bias b_f Parity!
+  {
+    total++;
+    int M = 4, K = 2816, N = 2112, R = 64, E = 128, Ku = 8;
+    float sc = 1.0f;
+    uint16_t* hA = (uint16_t*)g4_sc_alloc((size_t)R * K * 2);
+    uint16_t* hB = (uint16_t*)g4_sc_alloc((size_t)N * R * 2);
+    float* hx = (float*)g4_sc_alloc((size_t)M * K * 4);
+    float* hy0 = (float*)g4_sc_alloc((size_t)M * N * 4);
+    float* hy_g = (float*)g4_sc_alloc((size_t)M * N * 4);
+    float* href = (float*)g4_sc_alloc((size_t)M * N * 4);
+    uint32_t rng = 0x31415926u;
+    for (int i = 0; i < M * K; i++) { rng = rng * 1664525u + 1013904223u; hx[i] = ((float)((int)(rng >> 16) % 2001) - 1000.0f) * 0.002f; }
+    for (int i = 0; i < M * N; i++) { rng = rng * 1664525u + 1013904223u; hy0[i] = ((float)((int)(rng >> 16) % 2001) - 1000.0f) * 0.002f; }
+    for (int i = 0; i < R * K; i++) { rng = rng * 1664525u + 1013904223u; hA[i] = g4_host_f2bf16(((float)((int)(rng >> 16) % 2001) - 1000.0f) * 0.001f); }
+    for (int i = 0; i < N * R; i++) { rng = rng * 1664525u + 1013904223u; hB[i] = g4_host_f2bf16(((float)((int)(rng >> 16) % 2001) - 1000.0f) * 0.001f); }
+    // CPU exact FP32 reference: hy0 + sc * (hx @ A^T) @ B^T
+    float* hh = (float*)g4_sc_alloc((size_t)M * R * 4);
+    for (int m = 0; m < M; m++) {
+      for (int r = 0; r < R; r++) {
+        double s = 0.0;
+        for (int k = 0; k < K; k++) s += (double)g4_host_bf162f(hA[r * K + k]) * (double)hx[m * K + k];
+        hh[m * R + r] = (float)s;
+      }
+      for (int n = 0; n < N; n++) {
+        double s = 0.0;
+        for (int r = 0; r < R; r++) s += (double)g4_host_bf162f(hB[n * R + r]) * (double)hh[m * R + r];
+        href[m * N + n] = hy0[m * N + n] + sc * (float)s;
+      }
+    }
+    CUdeviceptr dA = 0, dB = 0, dx = 0, dh = 0, dy = 0;
+    g4_dalloc(&dA, (size_t)R * K * 2); g4_dalloc(&dB, (size_t)N * R * 2);
+    g4_dalloc(&dx, (size_t)M * K * 4); g4_dalloc(&dh, (size_t)M * R * 4); g4_dalloc(&dy, (size_t)M * N * 4);
+    cuMemcpyHtoD(dA, hA, (size_t)R * K * 2); cuMemcpyHtoD(dB, hB, (size_t)N * R * 2);
+    cuMemcpyHtoD(dx, hx, (size_t)M * K * 4); cuMemcpyHtoD(dy, hy0, (size_t)M * N * 4);
+    int add1 = 1;
+    void* la[] = { &dA, &dx, &dh, &M, &R, &K };
+    g4_launch(gc.fn_lora_a_bf16, gc.stream, (unsigned)((R + 3) / 4), (unsigned)M, 1, 128, 1, 1, la);
+    void* lb[] = { &dB, &dh, &dy, &M, &N, &R, &sc, &add1 };
+    g4_launch(gc.fn_lora_b_bf16, gc.stream, (unsigned)((N + 15) / 16), (unsigned)M, 1, 128, 1, 1, lb);
+    cuMemcpyDtoHAsync(hy_g, dy, (size_t)M * N * 4, gc.stream);
+
+    // Pre-softmax BF16 router bias check vs CPU reference
+    float* hl = (float*)g4_sc_alloc((size_t)E * 4);
+    uint16_t* hbf = (uint16_t*)g4_sc_alloc((size_t)E * 2);
+    float* hds = (float*)g4_sc_alloc((size_t)E * 4);
+    for (int e = 0; e < E; e++) {
+      hl[e] = sinf((float)e * 0.51f) * 2.0f;
+      hbf[e] = g4_host_f2bf16((e == 7 || e == 42) ? 0.25f : -0.0039f);
+      hds[e] = 1.0f;
+    }
+    CUdeviceptr dl = 0, dbf = 0, dds = 0, dids = 0, dw = 0;
+    g4_dalloc(&dl, (size_t)E * 4); g4_dalloc(&dbf, (size_t)E * 2); g4_dalloc(&dds, (size_t)E * 4);
+    g4_dalloc(&dids, (size_t)Ku * 4); g4_dalloc(&dw, (size_t)Ku * 4);
+    cuMemcpyHtoD(dl, hl, (size_t)E * 4); cuMemcpyHtoD(dbf, hbf, (size_t)E * 2); cuMemcpyHtoD(dds, hds, (size_t)E * 4);
+    int one = 1;
+    void* ra[] = { &dl, &dbf, &dds, &dids, &dw, &one, &E, &Ku };
+    g4_launch(gc.fn_router_topk8_bias_w32, gc.stream, 1, 1, 1, 32, 1, 1, ra);
+    int32_t gids[8]; float gw[8];
+    cuMemcpyDtoHAsync(gids, dids, 32, gc.stream);
+    cuMemcpyDtoHAsync(gw, dw, 32, gc.stream);
+    cuStreamSynchronize(gc.stream);
+
+    double e_lora = 0.0, lora_rms = 0.0;
+    for (int i = 0; i < M * N; i++) {
+      lora_rms += (double)href[i] * (double)href[i];
+      double e = fabs((double)hy_g[i] - (double)href[i]);
+      if (e > e_lora) e_lora = e;
+    }
+    double lora_rel = e_lora / (sqrt(lora_rms / (double)(M * N)) + 1e-6);
+    double mx = hl[0] + g4_host_bf162f(hbf[0]);
+    for (int e = 1; e < E; e++) { double v = hl[e] + g4_host_bf162f(hbf[e]); if (v > mx) mx = v; }
+    double p[128], sm = 0.0;
+    for (int e = 0; e < E; e++) { p[e] = exp((double)(hl[e] + g4_host_bf162f(hbf[e])) - mx); sm += p[e]; }
+    for (int e = 0; e < E; e++) p[e] /= sm;
+    int rids[8]; double rw[8], tsum = 0.0;
+    for (int k = 0; k < 8; k++) {
+      int bi = 0; double bv = -1.0;
+      for (int e = 0; e < E; e++) if (p[e] > bv) { bv = p[e]; bi = e; }
+      rids[k] = bi; rw[k] = bv; tsum += bv; p[bi] = -2.0;
+    }
+    int bias_ok = 1;
+    for (int k = 0; k < 8; k++) if (gids[k] != rids[k] || fabs((double)gw[k] - rw[k] / tsum) > 1e-5) bias_ok = 0;
+    int ok = (lora_rel < 1e-5 && bias_ok);
+    printf("  [12] LoRA BF16 r=64 (rel=%.2e max=%.2e) + Pre-Softmax Router Bias b_f (match=%d): %s\n",
+           lora_rel, e_lora, bias_ok, ok ? "PASS" : "FAIL");
+    if (ok) pass++;
+    g4_dfree(&dA); g4_dfree(&dB); g4_dfree(&dx); g4_dfree(&dh); g4_dfree(&dy);
+    g4_dfree(&dl); g4_dfree(&dbf); g4_dfree(&dds); g4_dfree(&dids); g4_dfree(&dw);
+    free(hA); free(hB); free(hx); free(hy0); free(hy_g); free(href); free(hh);
+    free(hl); free(hbf); free(hds);
+  }
+
+  // Test 13: Batched SWA Ring Copy (wrap-around pos=1900..2199, C=2048) + Resident Frame Switch Kernel!
+  {
+    total++;
+    int n_swa = 4, kv_cap = 2048, kv_mask = 2047, row_bytes = 4096, row_u4 = 256;
+    int pos_start = 1900, n_tok = 300, dst0 = 0;
+    size_t ring_sz = (size_t)kv_cap * (size_t)row_bytes;
+    size_t snap_sz = (size_t)n_tok * (size_t)row_bytes;
+    CUdeviceptr rk[4] = {0}, rv[4] = {0}, sk[4] = {0}, sv[4] = {0};
+    uint64_t hrk[4], hrv[4], hsk[4], hsv[4];
+    uint8_t* h_orig = (uint8_t*)g4_sc_alloc(ring_sz);
+    uint8_t* h_chk  = (uint8_t*)g4_sc_alloc(ring_sz);
+    for (size_t i = 0; i < ring_sz; i++) h_orig[i] = (uint8_t)((i * 131u + 17u) & 0xffu);
+    for (int l = 0; l < n_swa; l++) {
+      g4_dalloc(&rk[l], ring_sz); g4_dalloc(&rv[l], ring_sz);
+      g4_dalloc(&sk[l], snap_sz); g4_dalloc(&sv[l], snap_sz);
+      cuMemcpyHtoD(rk[l], h_orig, ring_sz); cuMemcpyHtoD(rv[l], h_orig, ring_sz);
+      hrk[l] = (uint64_t)rk[l]; hrv[l] = (uint64_t)rv[l];
+      hsk[l] = (uint64_t)sk[l]; hsv[l] = (uint64_t)sv[l];
+    }
+    CUdeviceptr drk = 0, drv = 0, dsk = 0, dsv = 0, dpos = 0, dmeta = 0, dbank = 0;
+    g4_dalloc(&drk, 32); g4_dalloc(&drv, 32); g4_dalloc(&dsk, 32); g4_dalloc(&dsv, 32);
+    g4_dalloc(&dpos, 16); g4_dalloc(&dmeta, 16); g4_dalloc(&dbank, 16);
+    cuMemcpyHtoD(drk, hrk, 32); cuMemcpyHtoD(drv, hrv, 32);
+    cuMemcpyHtoD(dsk, hsk, 32); cuMemcpyHtoD(dsv, hsv, 32);
+
+    int dir0 = 0, dir1 = 1;
+    void* ca0[] = { &drk, &drv, &dsk, &dsv, &n_swa, &n_tok, &pos_start, &dst0, &kv_mask, &row_u4, &dir0 };
+    g4_launch(gc.fn_swa_ring_copy_batch, gc.stream, (unsigned)n_tok, (unsigned)n_swa, 1, 256, 1, 1, ca0);
+    // Clobber ring slots [1900..2199] & 2047 with 0xAA, then restore!
+    for (int l = 0; l < n_swa; l++) {
+      cuMemsetD8Async(rk[l], 0xAA, ring_sz, gc.stream);
+      cuMemsetD8Async(rv[l], 0x55, ring_sz, gc.stream);
+    }
+    void* ca1[] = { &drk, &drv, &dsk, &dsv, &n_swa, &n_tok, &pos_start, &dst0, &kv_mask, &row_u4, &dir1 };
+    g4_launch(gc.fn_swa_ring_copy_batch, gc.stream, (unsigned)n_tok, (unsigned)n_swa, 1, 256, 1, 1, ca1);
+    uint64_t new_b = hrk[0]; int new_p = 1500, fid = 7, fgen = 42;
+    void* sa[] = { &dpos, &dmeta, &dbank, &new_b, &new_p, &fid, &fgen };
+    g4_launch(gc.fn_set_pos_and_frame, gc.stream, 1, 1, 1, 32, 1, 1, sa);
+    cuMemcpyDtoHAsync(h_chk, rk[n_swa - 1], ring_sz, gc.stream);
+    int32_t out_pos = 0, out_meta[4] = {0}; uint64_t out_bank = 0;
+    cuMemcpyDtoHAsync(&out_pos, dpos, 4, gc.stream);
+    cuMemcpyDtoHAsync(out_meta, dmeta, 16, gc.stream);
+    cuMemcpyDtoHAsync(&out_bank, dbank, 8, gc.stream);
+    cuStreamSynchronize(gc.stream);
+
+    int bad_bytes = 0;
+    for (int t = 0; t < n_tok; t++) {
+      int slot = (pos_start + t) & kv_mask;
+      if (memcmp(h_chk + (size_t)slot * row_bytes, h_orig + (size_t)slot * row_bytes, (size_t)row_bytes) != 0) bad_bytes++;
+    }
+    int ok = (bad_bytes == 0 && out_pos == 1500 && out_meta[0] == 7 && out_meta[1] == 42 && out_bank == new_b);
+    printf("  [13] SWA Ring Wrap Save/Restore (bad_slots=%d) + Frame Switch (pos=%d,gen=%d): %s\n",
+           bad_bytes, out_pos, out_meta[1], ok ? "PASS" : "FAIL");
+    if (ok) pass++;
+    for (int l = 0; l < n_swa; l++) { g4_dfree(&rk[l]); g4_dfree(&rv[l]); g4_dfree(&sk[l]); g4_dfree(&sv[l]); }
+    g4_dfree(&drk); g4_dfree(&drv); g4_dfree(&dsk); g4_dfree(&dsv);
+    g4_dfree(&dpos); g4_dfree(&dmeta); g4_dfree(&dbank);
+    free(h_orig); free(h_chk);
   }
 
   g4_cuda_free(&gc);
