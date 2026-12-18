@@ -1621,23 +1621,28 @@ extern "C" __global__ void __launch_bounds__(32) g4_router_topk8_w32(
     i32* __restrict__ top_ids, float* __restrict__ top_w,
     int M, int n_expert, int k_used) {
   int m = blockIdx.x, l = threadIdx.x;
-  if (m >= M) return;
+  if (m >= M || n_expert <= 0 || k_used <= 0 || k_used > 32) return;
   const float* src = logits_in + (u64)m * n_expert;
-  float lv0 = (l +  0 < n_expert) ? src[l +  0] : -3.4e38f;
-  float lv1 = (l + 32 < n_expert) ? src[l + 32] : -3.4e38f;
-  float lv2 = (l + 64 < n_expert) ? src[l + 64] : -3.4e38f;
-  float lv3 = (l + 96 < n_expert) ? src[l + 96] : -3.4e38f;
+  float lv0 = -3.4e38f, lv1 = -3.4e38f, lv2 = -3.4e38f, lv3 = -3.4e38f;
+  int v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+  if (l +  0 < n_expert && isfinite(src[l +  0])) { lv0 = src[l +  0]; v0 = 1; }
+  if (l + 32 < n_expert && isfinite(src[l + 32])) { lv1 = src[l + 32]; v1 = 1; }
+  if (l + 64 < n_expert && isfinite(src[l + 64])) { lv2 = src[l + 64]; v2 = 1; }
+  if (l + 96 < n_expert && isfinite(src[l + 96])) { lv3 = src[l + 96]; v3 = 1; }
   float mx = g4_wmax(fmaxf(fmaxf(lv0, lv1), fmaxf(lv2, lv3)));
-  lv0 = (l +  0 < n_expert) ? expf(lv0 - mx) : 0.0f;
-  lv1 = (l + 32 < n_expert) ? expf(lv1 - mx) : 0.0f;
-  lv2 = (l + 64 < n_expert) ? expf(lv2 - mx) : 0.0f;
-  lv3 = (l + 96 < n_expert) ? expf(lv3 - mx) : 0.0f;
-  float inv_sm = 1.0f / g4_wsum((lv0 + lv1) + (lv2 + lv3));
+  lv0 = v0 ? expf(lv0 - mx) : 0.0f;
+  lv1 = v1 ? expf(lv1 - mx) : 0.0f;
+  lv2 = v2 ? expf(lv2 - mx) : 0.0f;
+  lv3 = v3 ? expf(lv3 - mx) : 0.0f;
+  float sm = g4_wsum((lv0 + lv1) + (lv2 + lv3));
+  float inv_sm = (sm > 0.0f && isfinite(sm)) ? (1.0f / sm) : 0.0f;
   lv0 *= inv_sm; lv1 *= inv_sm; lv2 *= inv_sm; lv3 *= inv_sm;
 
   i32* oid = top_ids + (u64)m * k_used;
   float* ow = top_w  + (u64)m * k_used;
   float top_sum = 0.0f;
+  i32 my_id = 0;
+  float my_w = 0.0f;
   for (int k = 0; k < k_used; k++) {
     float bv = -1.0f; i32 bi = n_expert;
     if (l +  0 < n_expert && (lv0 > bv || (lv0 == bv && l +  0 < bi))) { bv = lv0; bi = l +  0; }
@@ -1650,17 +1655,20 @@ extern "C" __global__ void __launch_bounds__(32) g4_router_topk8_w32(
       i32 oi = __shfl_xor_sync(0xffffffffu, bi, o);
       if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    if (l == 0) { oid[k] = bi; ow[k] = bv; }
+    if (bi < 0 || bi >= n_expert) { bi = (k < n_expert) ? k : 0; bv = 0.0f; }
+    if (l == k) { my_id = bi; my_w = bv; }
     top_sum += bv;
     if (l +  0 == bi) lv0 = -2.0f;
     if (l + 32 == bi) lv1 = -2.0f;
     if (l + 64 == bi) lv2 = -2.0f;
     if (l + 96 == bi) lv3 = -2.0f;
   }
+  __syncwarp();
   if (l < k_used) {
     float inv_top = 1.0f / fmaxf(top_sum, 6.103515625e-5f);
-    float ds = down_scale ? down_scale[oid[l]] : 1.0f;
-    ow[l] = ow[l] * inv_top * ds;
+    float ds = (down_scale && my_id >= 0 && my_id < n_expert) ? down_scale[my_id] : 1.0f;
+    oid[l] = my_id;
+    ow[l] = my_w * inv_top * ds;
   }
 }
 
@@ -1672,6 +1680,13 @@ extern "C" __global__ void __launch_bounds__(256) g4_geglu_mul(
     float* __restrict__ out, int N) {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < N) out[i] = g4_gelu(gate[i]) * up[i];
+}
+
+// Explicit non-aliasing in-place GeGLU (B4: avoids __restrict__ aliasing UB on gate_inout!)
+extern "C" __global__ void __launch_bounds__(256) g4_geglu_mul_inplace(
+    float* gate_inout, const float* __restrict__ up, int N) {
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < N) gate_inout[i] = g4_gelu(gate_inout[i]) * up[i];
 }
 
 // High-Occupancy Fused Shared-MLP Gate+Up+GeGLU (4 rows/CTA -> 528 CTAs for inter=2112 -> 850 GB/s!)
@@ -3806,29 +3821,34 @@ extern "C" __global__ void __launch_bounds__(32) g4_router_topk8_bias_w32(
     const float* __restrict__ down_scale, i32* __restrict__ top_ids, float* __restrict__ top_w,
     int M, int n_expert, int k_used) {
   int m = blockIdx.x, l = threadIdx.x;
-  if (m >= M) return;
+  if (m >= M || n_expert <= 0 || k_used <= 0 || k_used > 32) return;
   const float* src = logits_in + (u64)m * n_expert;
-  float lv0 = (l +  0 < n_expert) ? src[l +  0] : -3.4e38f;
-  float lv1 = (l + 32 < n_expert) ? src[l + 32] : -3.4e38f;
-  float lv2 = (l + 64 < n_expert) ? src[l + 64] : -3.4e38f;
-  float lv3 = (l + 96 < n_expert) ? src[l + 96] : -3.4e38f;
+  float lv0 = -3.4e38f, lv1 = -3.4e38f, lv2 = -3.4e38f, lv3 = -3.4e38f;
+  int v0 = 0, v1 = 0, v2 = 0, v3 = 0;
+  if (l +  0 < n_expert && isfinite(src[l +  0])) { lv0 = src[l +  0]; v0 = 1; }
+  if (l + 32 < n_expert && isfinite(src[l + 32])) { lv1 = src[l + 32]; v1 = 1; }
+  if (l + 64 < n_expert && isfinite(src[l + 64])) { lv2 = src[l + 64]; v2 = 1; }
+  if (l + 96 < n_expert && isfinite(src[l + 96])) { lv3 = src[l + 96]; v3 = 1; }
   if (bias_bf16 != nullptr) {
-    if (l +  0 < n_expert) lv0 += g4_bf16(bias_bf16[l +  0]);
-    if (l + 32 < n_expert) lv1 += g4_bf16(bias_bf16[l + 32]);
-    if (l + 64 < n_expert) lv2 += g4_bf16(bias_bf16[l + 64]);
-    if (l + 96 < n_expert) lv3 += g4_bf16(bias_bf16[l + 96]);
+    if (v0) { float s = lv0 + g4_bf16(bias_bf16[l +  0]); if (isfinite(s)) lv0 = s; else { lv0 = -3.4e38f; v0 = 0; } }
+    if (v1) { float s = lv1 + g4_bf16(bias_bf16[l + 32]); if (isfinite(s)) lv1 = s; else { lv1 = -3.4e38f; v1 = 0; } }
+    if (v2) { float s = lv2 + g4_bf16(bias_bf16[l + 64]); if (isfinite(s)) lv2 = s; else { lv2 = -3.4e38f; v2 = 0; } }
+    if (v3) { float s = lv3 + g4_bf16(bias_bf16[l + 96]); if (isfinite(s)) lv3 = s; else { lv3 = -3.4e38f; v3 = 0; } }
   }
   float mx = g4_wmax(fmaxf(fmaxf(lv0, lv1), fmaxf(lv2, lv3)));
-  lv0 = (l +  0 < n_expert) ? expf(lv0 - mx) : 0.0f;
-  lv1 = (l + 32 < n_expert) ? expf(lv1 - mx) : 0.0f;
-  lv2 = (l + 64 < n_expert) ? expf(lv2 - mx) : 0.0f;
-  lv3 = (l + 96 < n_expert) ? expf(lv3 - mx) : 0.0f;
-  float inv_sm = 1.0f / g4_wsum((lv0 + lv1) + (lv2 + lv3));
+  lv0 = v0 ? expf(lv0 - mx) : 0.0f;
+  lv1 = v1 ? expf(lv1 - mx) : 0.0f;
+  lv2 = v2 ? expf(lv2 - mx) : 0.0f;
+  lv3 = v3 ? expf(lv3 - mx) : 0.0f;
+  float sm = g4_wsum((lv0 + lv1) + (lv2 + lv3));
+  float inv_sm = (sm > 0.0f && isfinite(sm)) ? (1.0f / sm) : 0.0f;
   lv0 *= inv_sm; lv1 *= inv_sm; lv2 *= inv_sm; lv3 *= inv_sm;
 
   i32* oid = top_ids + (u64)m * k_used;
   float* ow = top_w  + (u64)m * k_used;
   float top_sum = 0.0f;
+  i32 my_id = 0;
+  float my_w = 0.0f;
   for (int k = 0; k < k_used; k++) {
     float bv = -1.0f; i32 bi = n_expert;
     if (l +  0 < n_expert && (lv0 > bv || (lv0 == bv && l +  0 < bi))) { bv = lv0; bi = l +  0; }
@@ -3841,16 +3861,19 @@ extern "C" __global__ void __launch_bounds__(32) g4_router_topk8_bias_w32(
       i32 oi = __shfl_xor_sync(0xffffffffu, bi, o);
       if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
     }
-    if (l == 0) { oid[k] = bi; ow[k] = bv; }
+    if (bi < 0 || bi >= n_expert) { bi = (k < n_expert) ? k : 0; bv = 0.0f; }
+    if (l == k) { my_id = bi; my_w = bv; }
     top_sum += bv;
     if (l +  0 == bi) lv0 = -2.0f;
     if (l + 32 == bi) lv1 = -2.0f;
     if (l + 64 == bi) lv2 = -2.0f;
     if (l + 96 == bi) lv3 = -2.0f;
   }
+  __syncwarp();
   if (l < k_used) {
     float inv_top = 1.0f / fmaxf(top_sum, 6.103515625e-5f);
-    float ds = down_scale ? down_scale[oid[l]] : 1.0f;
-    ow[l] = ow[l] * inv_top * ds;
+    float ds = (down_scale && my_id >= 0 && my_id < n_expert) ? down_scale[my_id] : 1.0f;
+    oid[l] = my_id;
+    ow[l] = my_w * inv_top * ds;
   }
 }
