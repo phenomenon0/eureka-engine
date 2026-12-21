@@ -13,6 +13,7 @@
 
 #include <cuda.h>
 #include <nvrtc.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <math.h>
 #include <signal.h>
@@ -26,6 +27,7 @@
 #include <unistd.h>
 
 #include "llb_gemma4_fmt.h"
+#include "eureka_cowrie.h"
 #include "../tools/clef3/json.h"
 
 #ifndef LLB_G4_DEV_EXTERNAL_CUH
@@ -94,6 +96,8 @@ typedef struct {
   int         kv_folded;
   int         k_norm_is_scalar;
   float       k_norm_scalar;
+  int         swa_idx;       // 0..n_swa_layers-1 if is_swa, else -1
+  int         glob_idx;      // 0..n_glob_layers-1 if !is_swa, else -1
 } G4LayerDev;
 
 typedef struct {
@@ -103,6 +107,7 @@ typedef struct {
   CUmodule   mod;
   int        sm_maj;
   int        sm_min;
+  int        fast_math;
 
   CUfunction fn_embed_scale;
   CUfunction fn_inc_pos;
@@ -160,6 +165,23 @@ typedef struct {
   CUfunction fn_lora_b_bf16;
   CUfunction fn_shexp_gu_geglu_f32_m1_lora;
   CUfunction fn_router_topk8_bias_w32;
+  // Persistent FrameRoot Paged-SWA-CoW + Folded Global TC Prefill + Cold Q8_0
+  CUfunction fn_qkv_norm_rope_kv_paged;
+  CUfunction fn_qkv_norm_rope_kv_paged_dpos;
+  CUfunction fn_qkv_norm_rope_kv_folded_paged;
+  CUfunction fn_qkv_norm_rope_kv_folded_paged_dpos;
+  CUfunction fn_flash_decode_256_paged_dpos;
+  CUfunction fn_flash_decode_512_paged_dpos;
+  CUfunction fn_flash_decode_512_folded_paged_dpos;
+  CUfunction fn_flash_prefill_paged;
+  CUfunction fn_flash_prefill_tc_256_paged;
+  CUfunction fn_flash_prefill_folded_512_paged;
+  CUfunction fn_flash_prefill_folded_tc_512;
+  CUfunction fn_flash_prefill_folded_tc_512_paged;
+  CUfunction fn_paged_set_active_frame;
+  CUfunction fn_paged_copy_page_u4;
+  CUfunction fn_paged_pack_q8_0_pages;
+  CUfunction fn_paged_unpack_q8_0_pages;
 } G4Cuda;
 
 // ---- Minsky Register Stack & Immutable W_0 Shared-LoRA + Router Bias --------
@@ -207,6 +229,29 @@ typedef struct {
 } G4LoraAdapter;
 
 typedef struct {
+  int         enabled;
+  int         swa_slab_shift;
+  int         swa_slab_mask;
+  int         swa_page_u16s;
+  int         swa_layer_page_u16s;
+  int         swa_pt_mask;
+  int         glob_slab_shift;
+  int         glob_slab_mask;
+  int         glob_page_u16s;
+  int         glob_layer_page_u16s;
+  int         glob_folded;
+  CUdeviceptr d_swa_slabs;
+  CUdeviceptr d_glob_slabs;
+  CUdeviceptr d_active_swa_pt_ptr;  // device u64[1] holding active frame's d_swa_pt (Graph-safe!)
+  CUdeviceptr d_active_glob_pt_ptr; // device u64[1] holding active frame's d_glob_pt (Graph-safe!)
+  CUdeviceptr d_cur_swa_pt;         // host-known active frame d_swa_pt (for non-dpos prefill)
+  CUdeviceptr d_cur_glob_pt;        // host-known active frame d_glob_pt (for non-dpos prefill)
+  int (*on_pre_write)(void* pool, int pos0, int M);
+  int (*on_post_write)(void* pool, int new_pos);
+  void*       pool;
+} G4PagedHook;
+
+typedef struct {
   G4ModelMeta meta;
   G4Cuda      gc;
   int         ctx_cap;
@@ -215,6 +260,13 @@ typedef struct {
   int         exact_mode;
   int         graph_disabled;
   int         bp3_disabled;
+
+  // Optional post-layer residual tap. Only the device staging buffer is owned.
+  int         tap_layer_idx;
+  CUdeviceptr d_tap_x;
+  float*      tap_host_dst;
+  int         tap_host_cap;
+  int         tap_host_n;
 
   // Global weights
   G4DevTensor tok_embd;      // Q6K_SPLIT (tied with LM head!)
@@ -290,6 +342,10 @@ typedef struct {
   int            swa_kv_mask;
   int            swa_row_bytes;
   int            swa_layer_map[G4_MAX_LAYERS];
+  int            n_glob_layers;
+  int            glob_row_bytes;
+  int            glob_layer_map[G4_MAX_LAYERS];
+  int            full_rope_p64_only;
   CUdeviceptr    d_swa_ring_k_ptrs;      // u64[n_swa_layers]
   CUdeviceptr    d_swa_ring_v_ptrs;      // u64[n_swa_layers]
   CUdeviceptr    d_frame_meta;           // i32[4]: {frame_id, frame_gen, pos, pad}
@@ -302,6 +358,7 @@ typedef struct {
   CUdeviceptr    d_lora_g;               // f32 [FF] (M=1 fused shared-MLP gate LoRA residual)
   CUdeviceptr    d_lora_u;               // f32 [FF] (M=1 fused shared-MLP up LoRA residual)
   const G4LoraAdapter* lora;             // non-owning pointer to attached immutable-W0 adapter
+  G4PagedHook    paged;                  // non-owning hook attached by host/llb_gemma4_paged.h
 } G4Runtime;
 
 // ---- Helpers ----------------------------------------------------------------
@@ -343,7 +400,7 @@ static inline int g4_dalloc(CUdeviceptr* out, size_t n) {
             (double)n / 1048576.0, (int)rc, (double)fv / 1048576.0);
     return -1;
   }
-  if (cuMemsetD8(*out, 0, n) != CUDA_SUCCESS) {
+  if (cuMemsetD8(*out, 0, n) != CUDA_SUCCESS || cuStreamSynchronize(NULL) != CUDA_SUCCESS) {
     cuMemFree(*out);
     *out = 0;
     return -1;
@@ -372,25 +429,8 @@ static inline int g4_launch(CUfunction fn, CUstream st,
 }
 
 // ---- Lazy NVRTC Compile & Module Load ---------------------------------------
-static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_cap) {
-  memset(gc, 0, sizeof *gc);
-  if (cuInit(0) != CUDA_SUCCESS || cuDeviceGet(&gc->dev, 0) != CUDA_SUCCESS) {
-    snprintf(err, err_cap, "cuInit/cuDeviceGet failed");
-    return -1;
-  }
-  if (cuCtxGetCurrent(&gc->ctx) != CUDA_SUCCESS || gc->ctx == NULL) {
-    if (cuDevicePrimaryCtxRetain(&gc->ctx, gc->dev) != CUDA_SUCCESS || cuCtxSetCurrent(gc->ctx) != CUDA_SUCCESS) {
-      snprintf(err, err_cap, "cuDevicePrimaryCtxRetain failed");
-      return -1;
-    }
-  }
-  if (cuStreamCreate(&gc->stream, CU_STREAM_DEFAULT) != CUDA_SUCCESS) {
-    snprintf(err, err_cap, "cuStreamCreate failed");
-    return -1;
-  }
-  cuDeviceGetAttribute(&gc->sm_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, gc->dev);
-  cuDeviceGetAttribute(&gc->sm_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, gc->dev);
-
+static inline int g4_cuda_load_module(G4Cuda* gc, int fast_math, char* err, size_t err_cap) {
+  int want_fm = fast_math ? 1 : 0;
   const char* src = NULL;
   size_t src_len = 0;
   char* ext_buf = NULL;
@@ -422,7 +462,8 @@ static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_
 #endif
   }
 
-  uint64_t h = g4_fnv64(src, src_len) ^ (fast_math ? 0x9e3779b97f4a7c15ull : 0ull);
+  CUmodule new_mod = NULL;
+  uint64_t h = g4_fnv64(src, src_len) ^ (want_fm ? 0x9e3779b97f4a7c15ull : 0ull);
   char cache_dir[3800] = {0}, cache_path[4096] = {0};
   const char* ex = getenv("BEND_GPU_CACHE_DIR");
   const char* xdg = getenv("XDG_CACHE_HOME");
@@ -435,7 +476,7 @@ static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_
   if (cache_dir[0]) {
     g4_mkdirs(cache_dir);
     snprintf(cache_path, sizeof cache_path, "%s/gemma4-%016llx-sm%d%d%s.gpu",
-             cache_dir, (unsigned long long)h, gc->sm_maj, gc->sm_min, fast_math ? "-fm" : "-ex");
+             cache_dir, (unsigned long long)h, gc->sm_maj, gc->sm_min, want_fm ? "-fm" : "-ex");
     int fd = open(cache_path, O_RDONLY);
     struct stat st;
     if (fd >= 0 && fstat(fd, &st) == 0 && st.st_size > 8) {
@@ -444,7 +485,7 @@ static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_
       if (mp && mp != MAP_FAILED) {
         uint64_t key = 0;
         memcpy(&key, mp, 8);
-        if (key == h && cuModuleLoadData(&gc->mod, (const char*)mp + 8) == CUDA_SUCCESS) {
+        if (key == h && cuModuleLoadData(&new_mod, (const char*)mp + 8) == CUDA_SUCCESS) {
           munmap(mp, (size_t)st.st_size);
           free(ext_buf);
           goto load_syms;
@@ -469,7 +510,7 @@ static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_
     const char* opts[4];
     int n_opts = 0;
     opts[n_opts++] = arch;
-    if (fast_math) opts[n_opts++] = "--use_fast_math";
+    if (want_fm) opts[n_opts++] = "--use_fast_math";
     nvrtcResult rc = nvrtcCompileProgram(prog, n_opts, opts);
     if (rc != NVRTC_SUCCESS) {
       size_t log_sz = 0;
@@ -494,7 +535,7 @@ static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_
     else nvrtcGetPTX(prog, bin);
     nvrtcDestroyProgram(&prog);
     free(ext_buf);
-    if (cuModuleLoadData(&gc->mod, bin) != CUDA_SUCCESS) {
+    if (cuModuleLoadData(&new_mod, bin) != CUDA_SUCCESS) {
       free(bin);
       snprintf(err, err_cap, "cuModuleLoadData failed");
       return -1;
@@ -512,75 +553,129 @@ static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_
       }
     }
     free(bin);
-    fprintf(stderr, "gemma4: NVRTC compiled sm_%d%d (%s) in %.0f ms\n",
-            gc->sm_maj, gc->sm_min, use_cubin ? "cubin" : "ptx", g4_now_ms() - t0);
+    fprintf(stderr, "gemma4: NVRTC compiled sm_%d%d (%s, %s) in %.0f ms\n",
+            gc->sm_maj, gc->sm_min, use_cubin ? "cubin" : "ptx", want_fm ? "fast-math" : "exact",
+            g4_now_ms() - t0);
   }
 
 load_syms:
   {
+    G4Cuda tmp = *gc;
+    tmp.mod = new_mod;
+    tmp.fast_math = want_fm;
     struct { CUfunction* fn; const char* name; } syms[] = {
-      { &gc->fn_embed_scale,               "g4_embed_scale" },
-      { &gc->fn_inc_pos,                   "g4_inc_pos" },
-      { &gc->fn_quantize_q8_1,             "g4_quantize_q8_1" },
-      { &gc->fn_rmsnorm_q8,                "g4_rmsnorm_q8" },
-      { &gc->fn_post_attn_prep_ffn,        "g4_post_attn_prep_ffn" },
-      { &gc->fn_post_ffn_combine_scale,    "g4_post_ffn_combine_scale" },
-      { &gc->fn_linear_f32,                "g4_linear_f32" },
-      { &gc->fn_linear_q8,                 "g4_linear_q8" },
-      { &gc->fn_qkv_proj_m1,               "g4_qkv_proj_m1" },
-      { &gc->fn_qkv_norm_rope_kv,          "g4_qkv_norm_rope_kv" },
-      { &gc->fn_qkv_norm_rope_kv_dpos,     "g4_qkv_norm_rope_kv_dpos" },
-      { &gc->fn_flash_decode_256_dpos,     "g4_flash_decode_256_dpos" },
-      { &gc->fn_flash_decode_512_dpos,     "g4_flash_decode_512_dpos" },
-      { &gc->fn_flash_reduce_q8,           "g4_flash_reduce_q8" },
-      { &gc->fn_flash_prefill,             "g4_flash_prefill" },
-      { &gc->fn_flash_prefill_tc_256,      "g4_flash_prefill_tc_256" },
-      { &gc->fn_flash_prefill_tc_512,      "g4_flash_prefill_tc_512" },
-      { &gc->fn_router_gemv_f32,           "g4_router_gemv_f32" },
-      { &gc->fn_router_gemm_f32,           "g4_router_gemm_f32" },
-      { &gc->fn_router_topk8_w32,          "g4_router_topk8_w32" },
-      { &gc->fn_geglu_mul,                 "g4_geglu_mul" },
-      { &gc->fn_geglu_mul_inplace,         "g4_geglu_mul_inplace" },
-      { &gc->fn_shexp_gu_geglu_f32_m1,     "g4_shexp_gu_geglu_f32_m1" },
-      { &gc->fn_moe_gu_geglu_f32_m1,       "g4_moe_gu_geglu_f32_m1" },
-      { &gc->fn_shexp_gu_geglu_q8_m1,      "g4_shexp_gu_geglu_q8_m1" },
-      { &gc->fn_moe_gu_geglu_q8,           "g4_moe_gu_geglu_q8" },
-      { &gc->fn_moe_dn_reduce_q8,          "g4_moe_dn_reduce_q8" },
-      { &gc->fn_moe_gu_geglu_f32,          "g4_moe_gu_geglu_f32" },
-      { &gc->fn_moe_dn_reduce_f32,         "g4_moe_dn_reduce_f32" },
-      { &gc->fn_softcap_f32,               "g4_softcap_f32" },
-      { &gc->fn_argmax_part,               "g4_argmax_part" },
-      { &gc->fn_argmax_merge_256,          "g4_argmax_merge_256" },
-      { &gc->fn_repack_q6ks_to_bp3_2816,   "g4_repack_q6ks_to_bp3_2816" },
-      { &gc->fn_lm_bp3_screen_m1,          "g4_lm_bp3_screen_m1" },
-      { &gc->fn_lm_bp3_tau,                "g4_lm_bp3_tau" },
-      { &gc->fn_lm_bp3_refine,             "g4_lm_bp3_refine" },
-      { &gc->fn_lm_q6ks_argmax_m1,         "g4_lm_q6ks_argmax_m1" },
-      { &gc->fn_gemm_q5k_imma,             "g4_gemm_q5k_imma" },
-      { &gc->fn_gemm_q6ks_imma,            "g4_gemm_q6ks_imma" },
-      { &gc->fn_gemm_q8s_imma,             "g4_gemm_q8s_imma" },
-      { &gc->fn_gemm_q5_1_imma,            "g4_gemm_q5_1_imma" },
-      { &gc->fn_moe_build_tiles64,         "g4_moe_build_tiles64" },
-      { &gc->fn_moe_gu_geglu_imma_grouped, "g4_moe_gu_geglu_imma_grouped" },
-      { &gc->fn_moe_dn_imma_grouped,       "g4_moe_dn_imma_grouped" },
-      { &gc->fn_moe_reduce_slots,          "g4_moe_reduce_slots" },
-      { &gc->fn_qkv_norm_rope_kv_folded,      "g4_qkv_norm_rope_kv_folded" },
-      { &gc->fn_qkv_norm_rope_kv_folded_dpos, "g4_qkv_norm_rope_kv_folded_dpos" },
-      { &gc->fn_flash_decode_512_folded_dpos, "g4_flash_decode_512_folded_dpos" },
-      { &gc->fn_flash_prefill_folded_512,     "g4_flash_prefill_folded_512" },
-      { &gc->fn_swa_ring_copy_batch,          "g4_swa_ring_copy_batch" },
-      { &gc->fn_set_pos_and_frame,            "g4_set_pos_and_frame" },
-      { &gc->fn_lora_a_bf16,                  "g4_lora_a_bf16" },
-      { &gc->fn_lora_b_bf16,                  "g4_lora_b_bf16" },
-      { &gc->fn_shexp_gu_geglu_f32_m1_lora,   "g4_shexp_gu_geglu_f32_m1_lora" },
-      { &gc->fn_router_topk8_bias_w32,        "g4_router_topk8_bias_w32" },
+      { &tmp.fn_embed_scale,                  "g4_embed_scale" },
+      { &tmp.fn_inc_pos,                      "g4_inc_pos" },
+      { &tmp.fn_quantize_q8_1,                "g4_quantize_q8_1" },
+      { &tmp.fn_rmsnorm_q8,                   "g4_rmsnorm_q8" },
+      { &tmp.fn_post_attn_prep_ffn,           "g4_post_attn_prep_ffn" },
+      { &tmp.fn_post_ffn_combine_scale,       "g4_post_ffn_combine_scale" },
+      { &tmp.fn_linear_f32,                   "g4_linear_f32" },
+      { &tmp.fn_linear_q8,                    "g4_linear_q8" },
+      { &tmp.fn_qkv_proj_m1,                  "g4_qkv_proj_m1" },
+      { &tmp.fn_qkv_norm_rope_kv,             "g4_qkv_norm_rope_kv" },
+      { &tmp.fn_qkv_norm_rope_kv_dpos,        "g4_qkv_norm_rope_kv_dpos" },
+      { &tmp.fn_flash_decode_256_dpos,        "g4_flash_decode_256_dpos" },
+      { &tmp.fn_flash_decode_512_dpos,        "g4_flash_decode_512_dpos" },
+      { &tmp.fn_flash_reduce_q8,              "g4_flash_reduce_q8" },
+      { &tmp.fn_flash_prefill,                "g4_flash_prefill" },
+      { &tmp.fn_flash_prefill_tc_256,         "g4_flash_prefill_tc_256" },
+      { &tmp.fn_flash_prefill_tc_512,         "g4_flash_prefill_tc_512" },
+      { &tmp.fn_router_gemv_f32,              "g4_router_gemv_f32" },
+      { &tmp.fn_router_gemm_f32,              "g4_router_gemm_f32" },
+      { &tmp.fn_router_topk8_w32,             "g4_router_topk8_w32" },
+      { &tmp.fn_geglu_mul,                    "g4_geglu_mul" },
+      { &tmp.fn_geglu_mul_inplace,            "g4_geglu_mul_inplace" },
+      { &tmp.fn_shexp_gu_geglu_f32_m1,        "g4_shexp_gu_geglu_f32_m1" },
+      { &tmp.fn_moe_gu_geglu_f32_m1,          "g4_moe_gu_geglu_f32_m1" },
+      { &tmp.fn_shexp_gu_geglu_q8_m1,         "g4_shexp_gu_geglu_q8_m1" },
+      { &tmp.fn_moe_gu_geglu_q8,              "g4_moe_gu_geglu_q8" },
+      { &tmp.fn_moe_dn_reduce_q8,             "g4_moe_dn_reduce_q8" },
+      { &tmp.fn_moe_gu_geglu_f32,             "g4_moe_gu_geglu_f32" },
+      { &tmp.fn_moe_dn_reduce_f32,            "g4_moe_dn_reduce_f32" },
+      { &tmp.fn_softcap_f32,                  "g4_softcap_f32" },
+      { &tmp.fn_argmax_part,                  "g4_argmax_part" },
+      { &tmp.fn_argmax_merge_256,             "g4_argmax_merge_256" },
+      { &tmp.fn_repack_q6ks_to_bp3_2816,      "g4_repack_q6ks_to_bp3_2816" },
+      { &tmp.fn_lm_bp3_screen_m1,             "g4_lm_bp3_screen_m1" },
+      { &tmp.fn_lm_bp3_tau,                   "g4_lm_bp3_tau" },
+      { &tmp.fn_lm_bp3_refine,                "g4_lm_bp3_refine" },
+      { &tmp.fn_lm_q6ks_argmax_m1,            "g4_lm_q6ks_argmax_m1" },
+      { &tmp.fn_gemm_q5k_imma,                "g4_gemm_q5k_imma" },
+      { &tmp.fn_gemm_q6ks_imma,               "g4_gemm_q6ks_imma" },
+      { &tmp.fn_gemm_q8s_imma,                "g4_gemm_q8s_imma" },
+      { &tmp.fn_gemm_q5_1_imma,               "g4_gemm_q5_1_imma" },
+      { &tmp.fn_moe_build_tiles64,            "g4_moe_build_tiles64" },
+      { &tmp.fn_moe_gu_geglu_imma_grouped,    "g4_moe_gu_geglu_imma_grouped" },
+      { &tmp.fn_moe_dn_imma_grouped,          "g4_moe_dn_imma_grouped" },
+      { &tmp.fn_moe_reduce_slots,             "g4_moe_reduce_slots" },
+      { &tmp.fn_qkv_norm_rope_kv_folded,      "g4_qkv_norm_rope_kv_folded" },
+      { &tmp.fn_qkv_norm_rope_kv_folded_dpos, "g4_qkv_norm_rope_kv_folded_dpos" },
+      { &tmp.fn_flash_decode_512_folded_dpos, "g4_flash_decode_512_folded_dpos" },
+      { &tmp.fn_flash_prefill_folded_512,     "g4_flash_prefill_folded_512" },
+      { &tmp.fn_swa_ring_copy_batch,          "g4_swa_ring_copy_batch" },
+      { &tmp.fn_set_pos_and_frame,            "g4_set_pos_and_frame" },
+      { &tmp.fn_lora_a_bf16,                  "g4_lora_a_bf16" },
+      { &tmp.fn_lora_b_bf16,                  "g4_lora_b_bf16" },
+      { &tmp.fn_shexp_gu_geglu_f32_m1_lora,           "g4_shexp_gu_geglu_f32_m1_lora" },
+      { &tmp.fn_router_topk8_bias_w32,                "g4_router_topk8_bias_w32" },
+      { &tmp.fn_qkv_norm_rope_kv_paged,               "g4_qkv_norm_rope_kv_paged" },
+      { &tmp.fn_qkv_norm_rope_kv_paged_dpos,          "g4_qkv_norm_rope_kv_paged_dpos" },
+      { &tmp.fn_qkv_norm_rope_kv_folded_paged,        "g4_qkv_norm_rope_kv_folded_paged" },
+      { &tmp.fn_qkv_norm_rope_kv_folded_paged_dpos,   "g4_qkv_norm_rope_kv_folded_paged_dpos" },
+      { &tmp.fn_flash_decode_256_paged_dpos,          "g4_flash_decode_256_paged_dpos" },
+      { &tmp.fn_flash_decode_512_paged_dpos,          "g4_flash_decode_512_paged_dpos" },
+      { &tmp.fn_flash_decode_512_folded_paged_dpos,   "g4_flash_decode_512_folded_paged_dpos" },
+      { &tmp.fn_flash_prefill_paged,                  "g4_flash_prefill_paged" },
+      { &tmp.fn_flash_prefill_tc_256_paged,           "g4_flash_prefill_tc_256_paged" },
+      { &tmp.fn_flash_prefill_folded_512_paged,       "g4_flash_prefill_folded_512_paged" },
+      { &tmp.fn_flash_prefill_folded_tc_512,          "g4_flash_prefill_folded_tc_512" },
+      { &tmp.fn_flash_prefill_folded_tc_512_paged,    "g4_flash_prefill_folded_tc_512_paged" },
+      { &tmp.fn_paged_set_active_frame,               "g4_paged_set_active_frame" },
+      { &tmp.fn_paged_copy_page_u4,                   "g4_paged_copy_page_u4" },
+      { &tmp.fn_paged_pack_q8_0_pages,                "g4_paged_pack_q8_0_pages" },
+      { &tmp.fn_paged_unpack_q8_0_pages,              "g4_paged_unpack_q8_0_pages" },
     };
     for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
-      if (cuModuleGetFunction(syms[i].fn, gc->mod, syms[i].name) != CUDA_SUCCESS) {
+      if (cuModuleGetFunction(syms[i].fn, new_mod, syms[i].name) != CUDA_SUCCESS) {
+        cuModuleUnload(new_mod);
         snprintf(err, err_cap, "missing gemma4 kernel: %s", syms[i].name);
         return -1;
       }
     }
+    if (gc->mod) cuModuleUnload(gc->mod);
+    *gc = tmp;
+  }
+  return 0;
+}
+
+static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_cap) {
+  memset(gc, 0, sizeof *gc);
+  if (cuInit(0) != CUDA_SUCCESS || cuDeviceGet(&gc->dev, 0) != CUDA_SUCCESS) {
+    snprintf(err, err_cap, "cuInit/cuDeviceGet failed");
+    return -1;
+  }
+  CUresult current = cuCtxGetCurrent(&gc->ctx);
+  if (current != CUDA_SUCCESS || gc->ctx == NULL) {
+    unsigned pflags = 0;
+    int pactive = 0;
+    if (cuDevicePrimaryCtxGetState(gc->dev, &pflags, &pactive) == CUDA_SUCCESS && !pactive) {
+      (void)cuDevicePrimaryCtxSetFlags(gc->dev, CU_CTX_SCHED_SPIN);
+    }
+    if (cuDevicePrimaryCtxRetain(&gc->ctx, gc->dev) != CUDA_SUCCESS || cuCtxSetCurrent(gc->ctx) != CUDA_SUCCESS) {
+      snprintf(err, err_cap, "cuDevicePrimaryCtxRetain failed");
+      return -1;
+    }
+  }
+  if (cuStreamCreate(&gc->stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) {
+    snprintf(err, err_cap, "cuStreamCreate failed");
+    return -1;
+  }
+  cuDeviceGetAttribute(&gc->sm_maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, gc->dev);
+  cuDeviceGetAttribute(&gc->sm_min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, gc->dev);
+  if (g4_cuda_load_module(gc, fast_math, err, err_cap) != 0) {
+    if (gc->stream) { cuStreamDestroy(gc->stream); gc->stream = NULL; }
+    return -1;
   }
   return 0;
 }
@@ -766,6 +861,7 @@ static inline void g4_rt_free(G4Runtime* rt) {
   g4_dfree(&rt->d_ids);
   g4_dfree(&rt->d_pos);
   g4_dfree(&rt->d_x);
+  g4_dfree(&rt->d_tap_x);
   g4_dfree(&rt->d_x_norm);
   g4_dfree(&rt->d_x_q8);
   g4_dfree(&rt->d_q);
@@ -834,10 +930,12 @@ static inline int g4_next_pow2_checked(int64_t want, int* out_cap) {
 }
 
 // ---- Runtime Init & Offset-Sorted Zero-OOM Weight Loading -------------------
-static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_cap,
-                                int exact_mode, int graph_disabled, int bp3_disabled,
-                                int fold_global_kv, char* err, size_t err_cap) {
+static inline int g4_rt_init_opts(G4Runtime* rt, const char* gguf_path, int ctx_cap,
+                                  int exact_mode, int graph_disabled, int bp3_disabled,
+                                  int fold_global_kv, int skip_flat_kv,
+                                  char* err, size_t err_cap) {
   memset(rt, 0, sizeof *rt);
+  rt->tap_layer_idx = -1;
   rt->exact_mode = exact_mode;
   rt->graph_disabled = graph_disabled;
   rt->bp3_disabled = bp3_disabled;
@@ -935,14 +1033,17 @@ static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_ca
       double inv = pow((double)hp->rope_base_swa, -2.0 * (double)p / (double)hp->rope_dim_swa);
       h_swa[p] = (float)inv;
     }
+    int p64_only = (rh_ful == 256) ? 1 : 0;
     for (int p = 0; p < rh_ful; p++) {
       if (rf_w[p] >= 1.0e20f) {
         h_ful[p] = 0.0f;
       } else {
         double inv = pow((double)hp->rope_base_full, -2.0 * (double)p / (double)hp->rope_dim_full) / (double)rf_w[p];
         h_ful[p] = (float)inv;
+        if (p >= 64 && h_ful[p] != 0.0f) p64_only = 0;
       }
     }
+    rt->full_rope_p64_only = p64_only;
     int ok = (g4_dalloc(&rt->d_rope_inv_swa, (size_t)rh_swa * 4) == 0 &&
               g4_dalloc(&rt->d_rope_inv_full, (size_t)rh_ful * 4) == 0 &&
               cuMemcpyHtoD(rt->d_rope_inv_swa, h_swa, (size_t)rh_swa * 4) == CUDA_SUCCESS &&
@@ -1016,10 +1117,13 @@ static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_ca
   rt->fold_global_kv = (fold_global_kv && rt->all_global_knorm_scalar && rt->n_global_knorm_verified > 0) ? 1 : 0;
   rt->global_kv_saved_bytes = 0;
   rt->n_swa_layers = 0;
+  rt->n_glob_layers = 0;
   uint64_t tot_kv = 0;
   uint64_t h_swa_rk[G4_MAX_LAYERS] = {0}, h_swa_rv[G4_MAX_LAYERS] = {0};
   for (int i = 0; i < hp->n_layer; i++) {
     G4LayerDev* L = &rt->layers[i];
+    L->swa_idx = -1;
+    L->glob_idx = -1;
     if (L->is_swa) {
       int64_t want = (int64_t)ctx_cap;
       if (hp->sliding_window > 0) {
@@ -1042,33 +1146,43 @@ static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_ca
     if (!L->is_swa && rt->fold_global_kv && L->k_norm_is_scalar) {
       L->kv_folded = 1;
       L->kv_k = 0;
-      if (g4_dalloc(&L->kv_v, kv_bytes) != 0) {
-        snprintf(err, err_cap, "OOM allocating folded KV cache layer %d (ctx=%d)", i, ctx_cap);
-        g4_rt_free(rt);
-        return -1;
+      if (!skip_flat_kv) {
+        if (g4_dalloc(&L->kv_v, kv_bytes) != 0) {
+          snprintf(err, err_cap, "OOM allocating folded KV cache layer %d (ctx=%d)", i, ctx_cap);
+          g4_rt_free(rt);
+          return -1;
+        }
+        tot_kv += (uint64_t)kv_bytes;
+        rt->global_kv_saved_bytes += (uint64_t)kv_bytes;
       }
-      tot_kv += (uint64_t)kv_bytes;
-      rt->global_kv_saved_bytes += (uint64_t)kv_bytes;
     } else {
       L->kv_folded = 0;
-      if (g4_dalloc(&L->kv_k, kv_bytes) != 0 || g4_dalloc(&L->kv_v, kv_bytes) != 0) {
-        snprintf(err, err_cap, "OOM allocating KV cache layer %d (ctx=%d)", i, ctx_cap);
-        g4_rt_free(rt);
-        return -1;
+      if (!skip_flat_kv) {
+        if (g4_dalloc(&L->kv_k, kv_bytes) != 0 || g4_dalloc(&L->kv_v, kv_bytes) != 0) {
+          snprintf(err, err_cap, "OOM allocating KV cache layer %d (ctx=%d)", i, ctx_cap);
+          g4_rt_free(rt);
+          return -1;
+        }
+        tot_kv += 2ull * (uint64_t)kv_bytes;
       }
-      tot_kv += 2ull * (uint64_t)kv_bytes;
     }
     if (L->is_swa) {
       int si = rt->n_swa_layers++;
+      L->swa_idx = si;
       rt->swa_layer_map[si] = i;
       rt->swa_kv_cap = L->kv_cap;
       rt->swa_kv_mask = L->kv_cap_mask;
       rt->swa_row_bytes = L->n_kv * L->head_dim * 2;
       h_swa_rk[si] = (uint64_t)L->kv_k;
       h_swa_rv[si] = (uint64_t)L->kv_v;
+    } else {
+      int gi = rt->n_glob_layers++;
+      L->glob_idx = gi;
+      rt->glob_layer_map[gi] = i;
+      rt->glob_row_bytes = L->n_kv * L->head_dim * 2;
     }
   }
-  if (rt->n_swa_layers > 0) {
+  if (!skip_flat_kv && rt->n_swa_layers > 0) {
     size_t pt_sz = (size_t)rt->n_swa_layers * sizeof(uint64_t);
     if (g4_dalloc(&rt->d_swa_ring_k_ptrs, pt_sz) != 0 ||
         g4_dalloc(&rt->d_swa_ring_v_ptrs, pt_sz) != 0 ||
@@ -1142,8 +1256,9 @@ static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_ca
   s_ok &= (g4_dalloc(&rt->d_lora_h,       M * G4_LORA_MAX_RANK * 4) == 0);
   s_ok &= (g4_dalloc(&rt->d_lora_g,       FF * 4) == 0);
   s_ok &= (g4_dalloc(&rt->d_lora_u,       FF * 4) == 0);
-  if (!s_ok) {
-    snprintf(err, err_cap, "OOM allocating GPU scratch buffers");
+  // Initial allocations and uploads use the default stream. Hand them off once.
+  if (!s_ok || cuStreamSynchronize(NULL) != CUDA_SUCCESS) {
+    snprintf(err, err_cap, "GPU scratch initialization failed");
     g4_rt_free(rt);
     return -1;
   }
@@ -1160,7 +1275,8 @@ static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_ca
           g4_dalloc(&rt->d_bp3_ub,      V * 4u) == 0 &&
           g4_dalloc(&rt->d_bp3_tau,     16) == 0 &&
           g4_dalloc(&rt->d_bp3_tau_val, 16) == 0 &&
-          g4_dalloc(&rt->d_bp3_tau_id,  16) == 0) {
+          g4_dalloc(&rt->d_bp3_tau_id,  16) == 0 &&
+          cuStreamSynchronize(NULL) == CUDA_SUCCESS) {
         int vi = (int)V;
         void* args[] = { &rt->tok_embd.ptr, &rt->d_bp3_hi, &rt->d_bp3_lo, &rt->d_bp3_erow, &vi };
         if (g4_launch(rt->gc.fn_repack_q6ks_to_bp3_2816, rt->gc.stream,
@@ -1182,21 +1298,71 @@ static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_ca
   return 0;
 }
 
+static inline int g4_rt_init_ex(G4Runtime* rt, const char* gguf_path, int ctx_cap,
+                                int exact_mode, int graph_disabled, int bp3_disabled,
+                                int fold_global_kv, char* err, size_t err_cap) {
+  return g4_rt_init_opts(rt, gguf_path, ctx_cap, exact_mode, graph_disabled, bp3_disabled,
+                         fold_global_kv, 0, err, err_cap);
+}
+
 static inline int g4_rt_init(G4Runtime* rt, const char* gguf_path, int ctx_cap,
                              int exact_mode, int graph_disabled, int bp3_disabled,
                              char* err, size_t err_cap) {
   return g4_rt_init_ex(rt, gguf_path, ctx_cap, exact_mode, graph_disabled, bp3_disabled, 0, err, err_cap);
 }
 
-static inline void g4_rt_reset(G4Runtime* rt) {
-  if (!rt) return;
+static inline int g4_rt_reset_checked(G4Runtime* rt) {
+  if (!rt) return -1;
   rt->pos = 0;
   for (int f = 0; f < G4_MINSKY_MAX_DEPTH; f++) rt->minsky_stack[f].active = 0;
   rt->minsky_depth = 0;
   if (rt->d_pos && rt->gc.stream) {
-    int zero = 0;
-    cuMemcpyHtoDAsync(rt->d_pos, &zero, 4, rt->gc.stream);
+    if (cuMemsetD32Async(rt->d_pos, 0, 1, rt->gc.stream) != CUDA_SUCCESS) return -1;
   }
+  return 0;
+}
+
+static inline void g4_rt_reset(G4Runtime* rt) {
+  (void)g4_rt_reset_checked(rt);
+}
+
+static inline int g4_rt_set_exact_mode(G4Runtime* rt, int exact_mode, char* err, size_t err_cap) {
+  if (!rt) return -1;
+  int want_exact = exact_mode ? 1 : 0;
+  int want_fm = want_exact ? 0 : 1;
+  if (rt->gc.stream && cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) {
+    if (err && err_cap) snprintf(err, err_cap, "cuStreamSynchronize failed before exact mode switch");
+    return -1;
+  }
+  g4_rt_free_graphs(rt);
+  if (rt->gc.fast_math != want_fm || rt->gc.mod == NULL) {
+    char local_err[256] = {0};
+    char* ebuf = (err && err_cap) ? err : local_err;
+    size_t ecap = (err && err_cap) ? err_cap : sizeof local_err;
+    if (g4_cuda_load_module(&rt->gc, want_fm, ebuf, ecap) != 0) return -1;
+  }
+  rt->exact_mode = want_exact;
+  return 0;
+}
+
+static inline int g4_rt_set_hidden_tap(G4Runtime* rt, int layer_idx, float* host_dst, int max_toks) {
+  if (!rt) return -1;
+  if (layer_idx < 0 || !host_dst || max_toks <= 0) {
+    rt->tap_layer_idx = -1;
+    rt->tap_host_dst = NULL;
+    rt->tap_host_cap = rt->tap_host_n = 0;
+    return 0;
+  }
+  if (layer_idx >= rt->meta.hp.n_layer) return -1;
+  if (!rt->d_tap_x) {
+    size_t bytes = (size_t)rt->m_max * (size_t)rt->meta.hp.n_embd * sizeof(float);
+    if (cuMemAlloc(&rt->d_tap_x, bytes) != CUDA_SUCCESS) return -1;
+  }
+  rt->tap_layer_idx = layer_idx;
+  rt->tap_host_dst = host_dst;
+  rt->tap_host_cap = max_toks;
+  rt->tap_host_n = 0;
+  return 0;
 }
 
 static inline int g4_rt_set_fold_mode(G4Runtime* rt, int enable_fold) {
@@ -1243,9 +1409,13 @@ static inline int g4_minsky_reserve_frame(G4Runtime* rt, int depth_idx, int max_
   G4MinskyFrame* f = &rt->minsky_stack[depth_idx];
   if (f->d_snap_slab && f->max_snap_toks >= max_toks) return 0;
 
+  if (f->d_snap_slab || f->d_snap_k_ptrs || f->d_snap_v_ptrs) {
+    if (cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
+  }
   g4_dfree(&f->d_snap_slab);
   g4_dfree(&f->d_snap_k_ptrs);
   g4_dfree(&f->d_snap_v_ptrs);
+  f->max_snap_toks = 0;
   size_t per_layer_kv = (size_t)max_toks * (size_t)rt->swa_row_bytes;
   size_t slab_bytes = (size_t)rt->n_swa_layers * 2u * per_layer_kv;
   size_t pt_sz = (size_t)rt->n_swa_layers * sizeof(uint64_t);
@@ -1263,8 +1433,10 @@ static inline int g4_minsky_reserve_frame(G4Runtime* rt, int depth_idx, int max_
     hk[si] = base;
     hv[si] = base + (uint64_t)per_layer_kv;
   }
-  if (cuMemcpyHtoD(f->d_snap_k_ptrs, hk, pt_sz) != CUDA_SUCCESS ||
-      cuMemcpyHtoD(f->d_snap_v_ptrs, hv, pt_sz) != CUDA_SUCCESS) {
+  if (cuMemcpyHtoDAsync(f->d_snap_k_ptrs, hk, pt_sz, rt->gc.stream) != CUDA_SUCCESS ||
+      cuMemcpyHtoDAsync(f->d_snap_v_ptrs, hv, pt_sz, rt->gc.stream) != CUDA_SUCCESS ||
+      cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) {
+    (void)cuStreamSynchronize(rt->gc.stream);
     g4_dfree(&f->d_snap_slab);
     g4_dfree(&f->d_snap_k_ptrs);
     g4_dfree(&f->d_snap_v_ptrs);
@@ -1435,6 +1607,247 @@ static inline int g4_bf16_array_all_finite(const uint16_t* p, size_t n) {
   return 1;
 }
 
+// ---- Lifetime III Self-Contained FIPS 180-4 SHA-256 & CWRF Adapter Integrity ----
+#ifndef G4_SHA256_DEFINED
+#define G4_SHA256_DEFINED 1
+
+typedef struct {
+  uint32_t h[8];
+  uint8_t  buf[64];
+  size_t   blen;
+  uint64_t total;
+} G4Sha256Ctx;
+
+static inline uint32_t g4_sha256_rotr(uint32_t x, unsigned n) {
+  return (x >> n) | (x << (32u - n));
+}
+
+static inline void g4_sha256_init(G4Sha256Ctx* s) {
+  s->h[0] = 0x6a09e667u; s->h[1] = 0xbb67ae85u; s->h[2] = 0x3c6ef372u; s->h[3] = 0xa54ff53au;
+  s->h[4] = 0x510e527fu; s->h[5] = 0x9b05688cu; s->h[6] = 0x1f83d9abu; s->h[7] = 0x5be0cd19u;
+  s->blen = 0u;
+  s->total = 0ull;
+}
+
+static inline void g4_sha256_block(uint32_t h[8], const uint8_t b[64]) {
+  static const uint32_t K[64] = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+  };
+  uint32_t w[64];
+  for (int i = 0; i < 16; i++) {
+    w[i] = ((uint32_t)b[4 * i] << 24) | ((uint32_t)b[4 * i + 1] << 16) |
+           ((uint32_t)b[4 * i + 2] << 8) | (uint32_t)b[4 * i + 3];
+  }
+  for (int i = 16; i < 64; i++) {
+    uint32_t s0 = g4_sha256_rotr(w[i - 15], 7) ^ g4_sha256_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+    uint32_t s1 = g4_sha256_rotr(w[i - 2], 17) ^ g4_sha256_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+    w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+  }
+  uint32_t a = h[0], bb = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
+  for (int i = 0; i < 64; i++) {
+    uint32_t s1 = g4_sha256_rotr(e, 6) ^ g4_sha256_rotr(e, 11) ^ g4_sha256_rotr(e, 25);
+    uint32_t ch = (e & f) ^ ((~e) & g);
+    uint32_t t1 = hh + s1 + ch + K[i] + w[i];
+    uint32_t s0 = g4_sha256_rotr(a, 2) ^ g4_sha256_rotr(a, 13) ^ g4_sha256_rotr(a, 22);
+    uint32_t mj = (a & bb) ^ (a & c) ^ (bb & c);
+    uint32_t t2 = s0 + mj;
+    hh = g; g = f; f = e; e = d + t1;
+    d = c; c = bb; bb = a; a = t1 + t2;
+  }
+  h[0] += a; h[1] += bb; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+}
+
+static inline void g4_sha256_update(G4Sha256Ctx* s, const void* data, size_t len) {
+  if (!s || (!data && len > 0u)) return;
+  const uint8_t* p = (const uint8_t*)data;
+  s->total += (uint64_t)len;
+  if (s->blen > 0u) {
+    size_t need = 64u - s->blen;
+    if (len < need) {
+      memcpy(s->buf + s->blen, p, len);
+      s->blen += len;
+      return;
+    }
+    memcpy(s->buf + s->blen, p, need);
+    g4_sha256_block(s->h, s->buf);
+    s->blen = 0u;
+    p += need;
+    len -= need;
+  }
+  while (len >= 64u) {
+    g4_sha256_block(s->h, p);
+    p += 64u;
+    len -= 64u;
+  }
+  if (len > 0u) {
+    memcpy(s->buf, p, len);
+    s->blen = len;
+  }
+}
+
+static inline void g4_sha256_final_hex(G4Sha256Ctx* s, char out_hex[65]) {
+  static const char H[] = "0123456789abcdef";
+  uint64_t bits = s->total * 8ull;
+  s->buf[s->blen++] = 0x80u;
+  if (s->blen > 56u) {
+    memset(s->buf + s->blen, 0, 64u - s->blen);
+    g4_sha256_block(s->h, s->buf);
+    s->blen = 0u;
+  }
+  memset(s->buf + s->blen, 0, 56u - s->blen);
+  for (int i = 0; i < 8; i++) s->buf[56 + i] = (uint8_t)(bits >> (56 - 8 * i));
+  g4_sha256_block(s->h, s->buf);
+  for (int i = 0; i < 8; i++) {
+    uint8_t b0 = (uint8_t)(s->h[i] >> 24);
+    uint8_t b1 = (uint8_t)(s->h[i] >> 16);
+    uint8_t b2 = (uint8_t)(s->h[i] >> 8);
+    uint8_t b3 = (uint8_t)(s->h[i]);
+    out_hex[8 * i + 0] = H[(b0 >> 4) & 0xFu]; out_hex[8 * i + 1] = H[b0 & 0xFu];
+    out_hex[8 * i + 2] = H[(b1 >> 4) & 0xFu]; out_hex[8 * i + 3] = H[b1 & 0xFu];
+    out_hex[8 * i + 4] = H[(b2 >> 4) & 0xFu]; out_hex[8 * i + 5] = H[b2 & 0xFu];
+    out_hex[8 * i + 6] = H[(b3 >> 4) & 0xFu]; out_hex[8 * i + 7] = H[b3 & 0xFu];
+  }
+  out_hex[64] = '\0';
+}
+
+static inline void g4_sha256_hex_bytes(const void* data, size_t len, char out_hex[65]) {
+  G4Sha256Ctx ctx;
+  g4_sha256_init(&ctx);
+  if (data && len > 0u) g4_sha256_update(&ctx, data, len);
+  g4_sha256_final_hex(&ctx, out_hex);
+}
+
+static inline int g4_sha256_hex_file(const char* path, char out_hex[65]) {
+  if (!path || !path[0] || !out_hex) return -1;
+  int fd = open(path, O_RDONLY);
+  if (fd < 0) return -1;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return -1;
+  }
+  uint8_t buf[65536];
+  G4Sha256Ctx ctx;
+  g4_sha256_init(&ctx);
+  for (;;) {
+    ssize_t nr = read(fd, buf, sizeof buf);
+    if (nr < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return -1;
+    }
+    if (nr == 0) break;
+    g4_sha256_update(&ctx, buf, (size_t)nr);
+  }
+  close(fd);
+  g4_sha256_final_hex(&ctx, out_hex);
+  return 0;
+}
+
+static inline int g4_sha256_hex_nibble(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+static inline int g4_sha256_is_hex64(const char* s) {
+  if (!s) return 0;
+  for (int i = 0; i < 64; i++) {
+    if (g4_sha256_hex_nibble(s[i]) < 0) return 0;
+  }
+  return s[64] == '\0';
+}
+
+static inline int g4_sha256_hex_eq(const char* a, const char* b) {
+  if (!g4_sha256_is_hex64(a) || !g4_sha256_is_hex64(b)) return 0;
+  unsigned diff = 0u;
+  for (int i = 0; i < 64; i++) {
+    diff |= (unsigned)(g4_sha256_hex_nibble(a[i]) ^ g4_sha256_hex_nibble(b[i]));
+  }
+  return diff == 0u;
+}
+
+// Parse companion `.sha256` file ("<64-hex>" or sha256sum "<64-hex>  filename\n").
+// Returns: 0 = valid digest parsed into out_hex, 1 = file absent (ENOENT), -1 = malformed/unreadable (fail closed).
+static inline int g4_read_sha256_file(const char* sha_path, char out_hex[65]) {
+  if (!sha_path || !sha_path[0] || !out_hex) return -1;
+  out_hex[0] = '\0';
+  int fd = open(sha_path, O_RDONLY);
+  if (fd < 0) return (errno == ENOENT) ? 1 : -1;
+  struct stat st;
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+    close(fd);
+    return -1;
+  }
+  char buf[256];
+  ssize_t nr = read(fd, buf, sizeof buf - 1u);
+  close(fd);
+  if (nr < 64) return -1;
+  buf[nr] = '\0';
+  const char* p = buf;
+  while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
+  for (int i = 0; i < 64; i++) {
+    int nib = g4_sha256_hex_nibble(p[i]);
+    if (nib < 0) return -1;
+    out_hex[i] = (p[i] >= 'A' && p[i] <= 'F') ? (char)(p[i] - 'A' + 'a') : p[i];
+  }
+  char tail = p[64];
+  if (tail != '\0' && tail != ' ' && tail != '\t' && tail != '\r' && tail != '\n') {
+    out_hex[0] = '\0';
+    return -1;
+  }
+  out_hex[64] = '\0';
+  return 0;
+}
+
+static inline int g4_lora_require_sha256_env(void) {
+  const char* req = getenv("G4_LORA_REQUIRE_SHA256");
+  return (req && strcmp(req, "1") == 0) ? 1 : 0;
+}
+
+// Lifetime III Read-Only CWRF (.cowrie) NVMe Adapter Pack verification via Cowrie v2 C-ABI.
+static inline int g4_lora_verify_cwrf_pack_ex(
+    const char* path, const char* expected_base_model_sha,
+    uint8_t out_merkle_root_34[34], uint32_t* out_tensor_count) {
+  if (!path || !path[0] || !g4_sha256_is_hex64(expected_base_model_sha)) return -1;
+  char lower_sha[65];
+  for (int i = 0; i < 64; i++) {
+    char c = expected_base_model_sha[i];
+    lower_sha[i] = (c >= 'A' && c <= 'F') ? (char)(c - 'A' + 'a') : c;
+  }
+  lower_sha[64] = '\0';
+  const EurekaCowrieApi* api = eureka_cowrie_get();
+  if (!api || !api->adapter_pack_verify_file) {
+    fprintf(stderr, "g4_lora: CWRF adapter pack verification unavailable (Cowrie v2 libcowrie_core required)\n");
+    return -1;
+  }
+  uint8_t root_tmp[34];
+  uint32_t tc = 0u;
+  int rc = api->adapter_pack_verify_file(path, lower_sha, root_tmp, &tc);
+  if (rc != EUREKA_COWRIE_OK || tc == 0u) {
+    fprintf(stderr, "g4_lora: CWRF adapter pack rejected (%s): %s (rc=%d, tensors=%u)\n",
+            path, eureka_cowrie_err_str(api, rc), rc, (unsigned)tc);
+    return -1;
+  }
+  if (out_merkle_root_34) memcpy(out_merkle_root_34, root_tmp, 34u);
+  if (out_tensor_count)   *out_tensor_count = tc;
+  return 0;
+}
+
+static inline int g4_lora_verify_cwrf_pack(const char* path, const char* expected_base_model_sha) {
+  return g4_lora_verify_cwrf_pack_ex(path, expected_base_model_sha, NULL, NULL);
+}
+
+#endif // G4_SHA256_DEFINED
+
 typedef struct {
   uint32_t magic;
   uint32_t version;
@@ -1540,6 +1953,10 @@ static inline int g4_lora_init_from_host_ex(
       return -1;
     }
   }
+  if (cuStreamSynchronize(NULL) != CUDA_SUCCESS) {
+    g4_lora_free(ad);
+    return -1;
+  }
   if (out_h2d_ms) *out_h2d_ms = g4_now_ms() - t0;
   ad->active = 1;
   return 0;
@@ -1609,6 +2026,11 @@ static inline int g4_lora_load_file(
   double t0 = g4_now_ms();
   int fd = open(path, O_RDONLY);
   if (fd < 0) return -1;
+  struct stat fst;
+  if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+    close(fd);
+    return -1;
+  }
   G4LoraFileHeader hdr;
   if (g4_pread_exact(fd, &hdr, sizeof hdr, 0) != 0 ||
       hdr.magic != G4_LORA_FILE_MAGIC || hdr.version != 1 ||
@@ -1628,7 +2050,8 @@ static inline int g4_lora_load_file(
   G4LoraAdapter check;
   if (g4_lora_calc_layout(rt, (int)hdr.rank, &check) != 0 ||
       hdr.total_lora_bytes != check.total_lora_bytes ||
-      (hdr.router_bias_bytes != 0 && hdr.router_bias_bytes != check.router_bias_bytes)) {
+      (hdr.router_bias_bytes != 0 && hdr.router_bias_bytes != check.router_bias_bytes) ||
+      (uint64_t)fst.st_size != (uint64_t)sizeof hdr + hdr.total_lora_bytes + hdr.router_bias_bytes) {
     close(fd);
     return -1;
   }
@@ -1644,6 +2067,40 @@ static inline int g4_lora_load_file(
   close(fd);
   double io_ms = g4_now_ms() - t0;
   if (!rok) { free(h_lora); free(h_bias); return -1; }
+
+  // Optional companion <path>.sha256 + G4_LORA_REQUIRE_SHA256=1 fail-closed gate (zero TOCTOU: hashes read buffers!)
+  char sha_path[4096];
+  char exp_sha[65] = {0};
+  int sha_rc = (snprintf(sha_path, sizeof sha_path, "%s.sha256", path) < (int)sizeof sha_path)
+      ? g4_read_sha256_file(sha_path, exp_sha) : -1;
+  if (sha_rc < 0) {
+    fprintf(stderr, "g4_lora: malformed or unreadable SHA-256 sidecar %s\n", sha_path);
+    free(h_lora); free(h_bias);
+    return -1;
+  }
+  if (sha_rc == 0) {
+    G4Sha256Ctx sctx;
+    char got_sha[65];
+    g4_sha256_init(&sctx);
+    g4_sha256_update(&sctx, &hdr, sizeof hdr);
+    g4_sha256_update(&sctx, h_lora, (size_t)hdr.total_lora_bytes);
+    if (h_bias) g4_sha256_update(&sctx, h_bias, (size_t)hdr.router_bias_bytes);
+    g4_sha256_final_hex(&sctx, got_sha);
+    if (!g4_sha256_hex_eq(got_sha, exp_sha)) {
+      fprintf(stderr, "g4_lora: SHA-256 mismatch on %s (expected %.16s..., got %.16s...)\n",
+              path, exp_sha, got_sha);
+      free(h_lora); free(h_bias);
+      return -1;
+    }
+  } else {
+    if (g4_lora_require_sha256_env()) {
+      fprintf(stderr, "g4_lora: G4_LORA_REQUIRE_SHA256=1 but missing %s\n", sha_path);
+      free(h_lora); free(h_bias);
+      return -1;
+    }
+    fprintf(stderr, "g4_lora: warning: %s verified with legacy non-cryptographic payload_fnv64 only (no .sha256 sidecar)\n", path);
+  }
+
   uint64_t h = g4_fnv64((const char*)h_lora, (size_t)hdr.total_lora_bytes);
   if (h_bias) h ^= g4_fnv64((const char*)h_bias, (size_t)hdr.router_bias_bytes) * 0x9e3779b97f4a7c15ull;
   if (h != hdr.payload_fnv64) {
@@ -1689,8 +2146,19 @@ static inline int g4_lora_read_lane_b_host(
     return -1;
   }
 
-  char* mtxt = json_read_file(mpath);
-  if (!mtxt) return -1;
+  int mfd = open(mpath, O_RDONLY);
+  if (mfd < 0) return -1;
+  struct stat mst;
+  if (fstat(mfd, &mst) || !S_ISREG(mst.st_mode) || mst.st_size <= 0 || (uint64_t)mst.st_size >= SIZE_MAX) {
+    close(mfd);
+    return -1;
+  }
+  size_t len = (size_t)mst.st_size;
+  char* mtxt = (char*)malloc(len + 1);
+  int read_ok = mtxt && g4_pread_exact(mfd, mtxt, len, 0) == 0 && !memchr(mtxt, 0, len);
+  close(mfd);
+  if (!read_ok) { free(mtxt); return -1; }
+  mtxt[len] = 0;
   const char* jerr = NULL;
   jv* root = json_parse(mtxt, &jerr);
   free(mtxt);
@@ -1702,11 +2170,39 @@ static inline int g4_lora_read_lane_b_host(
   const jv* j_pre   = json_get(root, "pre_applied_scaling_in_B");
   const jv* j_bytes = json_get(root, "lora_bf16_bytes");
   const jv* j_tens  = json_get(root, "tensors");
+  const jv* j_lsha  = json_get(root, "lora_bf16_sha256");
+  if (!j_lsha) j_lsha = json_get(root, "lora_sha256");
+  const jv* j_bsha  = json_get(root, "router_bias_bf16_sha256");
+  if (!j_bsha) j_bsha = json_get(root, "router_bias_sha256");
+  const jv* j_msha  = json_get(root, "base_model_sha");
+  if (!j_msha) j_msha = json_get(root, "base_model_sha256");
+  int require_bias  = (json_get(root, "router_bias") != NULL);
+
+  // Extract optional cryptographic SHA-256 digests from manifest.json (fail closed if malformed!)
+  char man_lora_sha[65] = {0}, man_bias_sha[65] = {0}, man_model_sha[65] = {0};
+  int has_man_lora_sha = 0, has_man_bias_sha = 0, has_man_model_sha = 0;
+  if (j_lsha) {
+    if (j_lsha->type != J_STR || !g4_sha256_is_hex64(j_lsha->str)) { json_free(root); return -1; }
+    memcpy(man_lora_sha, j_lsha->str, 65u);
+    has_man_lora_sha = 1;
+  }
+  if (j_bsha) {
+    if (j_bsha->type != J_STR || !g4_sha256_is_hex64(j_bsha->str)) { json_free(root); return -1; }
+    memcpy(man_bias_sha, j_bsha->str, 65u);
+    has_man_bias_sha = 1;
+  }
+  if (j_msha) {
+    if (j_msha->type != J_STR || !g4_sha256_is_hex64(j_msha->str)) { json_free(root); return -1; }
+    memcpy(man_model_sha, j_msha->str, 65u);
+    has_man_model_sha = 1;
+  }
 
   if (!j_fmt || j_fmt->type != J_STR || strcmp(j_fmt->str, "eureka_gemma4_26b_shared_lora_bf_v1") != 0 ||
       !j_r || j_r->type != J_NUM || !isfinite(j_r->num) || j_r->num < 1.0 || j_r->num > (double)G4_LORA_MAX_RANK ||
       !j_alpha || j_alpha->type != J_NUM || !isfinite(j_alpha->num) ||
-      !j_bytes || j_bytes->type != J_NUM || !isfinite(j_bytes->num) || j_bytes->num <= 0.0) {
+      !j_bytes || j_bytes->type != J_NUM || !isfinite(j_bytes->num) || j_bytes->num <= 0.0 ||
+      j_r->num != (int)j_r->num || !isfinite((float)j_alpha->num) ||
+      (j_pre && j_pre->type != J_NUM) || (j_tens && j_tens->type != J_ARR)) {
     json_free(root);
     return -1;
   }
@@ -1728,7 +2224,7 @@ static inline int g4_lora_read_lane_b_host(
 
   G4LoraAdapter check;
   if (g4_lora_calc_layout(rt, rank, &check) != 0 ||
-      (uint64_t)j_bytes->num != check.total_lora_bytes) {
+      j_bytes->num != (double)check.total_lora_bytes) {
     json_free(root);
     return -1;
   }
@@ -1758,26 +2254,27 @@ static inline int g4_lora_read_lane_b_host(
         json_free(root);
         return -1;
       }
+      if (!(jl->num >= 0 && jl->num < check.n_layer) || jl->num != (int)jl->num) {
+        json_free(root);
+        return -1;
+      }
       int il = (int)jl->num;
       int pi = g4_lora_proj_name_to_idx(jp->str);
-      if (il < 0 || il >= check.n_layer || pi < 0 || check.proj[il][pi].in_dim <= 0) {
+      if (pi < 0 || check.proj[il][pi].in_dim <= 0) {
         json_free(root);
         return -1;
       }
       int is_a = (strcmp(jm->str, "A") == 0);
-      int is_b = (strcmp(jm->str, "B_scaled") == 0 || strcmp(jm->str, "B") == 0);
+      const char* b_name = (flags & G4_LORA_FLAG_B_PRESCALED) ? "B_scaled" : "B";
+      int is_b = (strcmp(jm->str, b_name) == 0);
       if (!is_a && !is_b) { json_free(root); return -1; }
-      if (is_b && (flags & G4_LORA_FLAG_B_PRESCALED) && strcmp(jm->str, "B_scaled") != 0) {
-        json_free(root);
-        return -1;
-      }
       if (seen[il][pi][is_b ? 1 : 0]) { json_free(root); return -1; }
       seen[il][pi][is_b ? 1 : 0] = 1;
-      if (js && js->type == J_ARR && js->n == 2 &&
-          js->items[0]->type == J_NUM && js->items[1]->type == J_NUM) {
+      if (js) {
         int exp_r = is_a ? rank : check.proj[il][pi].out_dim;
         int exp_c = is_a ? check.proj[il][pi].in_dim : rank;
-        if ((int)js->items[0]->num != exp_r || (int)js->items[1]->num != exp_c) {
+        if (js->type != J_ARR || js->n != 2 || js->items[0]->type != J_NUM || js->items[1]->type != J_NUM ||
+            js->items[0]->num != exp_r || js->items[1]->num != exp_c) {
           json_free(root);
           return -1;
         }
@@ -1786,13 +2283,56 @@ static inline int g4_lora_read_lane_b_host(
       uint64_t exp_nb  = is_a
           ? ((uint64_t)rank * (uint64_t)check.proj[il][pi].in_dim * 2ull)
           : ((uint64_t)check.proj[il][pi].out_dim * (uint64_t)rank * 2ull);
-      if ((uint64_t)jo->num != exp_off || (uint64_t)jn->num != exp_nb) {
+      if (jo->num != (double)exp_off || jn->num != (double)exp_nb) {
         json_free(root);
         return -1;
       }
     }
   }
   json_free(root);
+
+  // Resolve companion .sha256 sidecars & base_model_sha binding BEFORE mapping/loading weights
+  char lsha_path[4096], bsha_path[4096];
+  if (snprintf(lsha_path, sizeof lsha_path, "%s/lora_bf16.bin.sha256", dir_path) >= (int)sizeof lsha_path ||
+      snprintf(bsha_path, sizeof bsha_path, "%s/router_bias_bf16.bin.sha256", dir_path) >= (int)sizeof bsha_path) {
+    return -1;
+  }
+  char file_lora_sha[65] = {0}, file_bias_sha[65] = {0};
+  int fls_rc = g4_read_sha256_file(lsha_path, file_lora_sha);
+  int fbs_rc = g4_read_sha256_file(bsha_path, file_bias_sha);
+  if (fls_rc < 0 || fbs_rc < 0) return -1;
+
+  // Fail closed if manifest.json and companion .sha256 sidecar disagree
+  if (has_man_lora_sha && fls_rc == 0 && !g4_sha256_hex_eq(man_lora_sha, file_lora_sha)) return -1;
+  if (has_man_bias_sha && fbs_rc == 0 && !g4_sha256_hex_eq(man_bias_sha, file_bias_sha)) return -1;
+
+  const char* exp_lora_sha = has_man_lora_sha ? man_lora_sha : (fls_rc == 0 ? file_lora_sha : NULL);
+  const char* exp_bias_sha = has_man_bias_sha ? man_bias_sha : (fbs_rc == 0 ? file_bias_sha : NULL);
+  int req_sha = g4_lora_require_sha256_env();
+  if (req_sha && !exp_lora_sha) {
+    fprintf(stderr, "g4_lora: G4_LORA_REQUIRE_SHA256=1 but no SHA-256 found for %s\n", lpath);
+    return -1;
+  }
+
+  // Verify base_model_sha binding when G4_BASE_MODEL_SHA or manifest.base_model_sha is present
+  const char* env_base_sha = getenv("G4_BASE_MODEL_SHA");
+  if (env_base_sha && env_base_sha[0]) {
+    if (!g4_sha256_is_hex64(env_base_sha) || !has_man_model_sha ||
+        !g4_sha256_hex_eq(man_model_sha, env_base_sha)) {
+      fprintf(stderr, "g4_lora: base_model_sha mismatch or missing for %s\n", dir_path);
+      return -1;
+    }
+  } else if (has_man_model_sha && rt->meta.paths[0] && rt->meta.paths[0][0]) {
+    char actual_model_sha[65] = {0};
+    const EurekaCowrieApi* cw = eureka_cowrie_get();
+    int fp_ok = (cw && cw->model_fingerprint_full &&
+                 cw->model_fingerprint_full(rt->meta.paths[0], actual_model_sha) == EUREKA_COWRIE_OK);
+    if (!fp_ok) fp_ok = (g4_sha256_hex_file(rt->meta.paths[0], actual_model_sha) == 0);
+    if (!fp_ok || !g4_sha256_hex_eq(man_model_sha, actual_model_sha)) {
+      fprintf(stderr, "g4_lora: base_model_sha mismatch vs loaded GGUF %s\n", rt->meta.paths[0]);
+      return -1;
+    }
+  }
 
   struct stat lst;
   int lfd = open(lpath, O_RDONLY);
@@ -1807,9 +2347,27 @@ static inline int g4_lora_read_lane_b_host(
   }
   close(lfd);
 
+  // Verify exact SHA-256 over loaded h_lora buffer (zero TOCTOU) BEFORE mapping/returning weights
+  if (exp_lora_sha) {
+    char got_lsha[65];
+    g4_sha256_hex_bytes(h_lora, (size_t)check.total_lora_bytes, got_lsha);
+    if (!g4_sha256_hex_eq(got_lsha, exp_lora_sha)) {
+      fprintf(stderr, "g4_lora: SHA-256 mismatch on %s (expected %.16s..., got %.16s...)\n",
+              lpath, exp_lora_sha, got_lsha);
+      free(h_lora);
+      return -1;
+    }
+  } else {
+    fprintf(stderr, "g4_lora: warning: loading %s without SHA-256 manifest/sidecar (set G4_LORA_REQUIRE_SHA256=1 to enforce)\n", lpath);
+  }
+
   uint16_t* h_bias = NULL;
   struct stat bst;
   int bfd = open(bpath, O_RDONLY);
+  if (bfd < 0 && (require_bias || exp_bias_sha != NULL)) {
+    free(h_lora);
+    return -1;
+  }
   if (bfd >= 0) {
     if (fstat(bfd, &bst) != 0 || (uint64_t)bst.st_size != check.router_bias_bytes) {
       close(bfd); free(h_lora); return -1;
@@ -1819,6 +2377,21 @@ static inline int g4_lora_read_lane_b_host(
       close(bfd); free(h_lora); free(h_bias); return -1;
     }
     close(bfd);
+    if ((req_sha || exp_lora_sha != NULL) && !exp_bias_sha) {
+      fprintf(stderr, "g4_lora: SHA-256 verification required but missing digest for %s\n", bpath);
+      free(h_lora); free(h_bias);
+      return -1;
+    }
+    if (exp_bias_sha) {
+      char got_bsha[65];
+      g4_sha256_hex_bytes(h_bias, (size_t)check.router_bias_bytes, got_bsha);
+      if (!g4_sha256_hex_eq(got_bsha, exp_bias_sha)) {
+        fprintf(stderr, "g4_lora: SHA-256 mismatch on %s (expected %.16s..., got %.16s...)\n",
+                bpath, exp_bias_sha, got_bsha);
+        free(h_lora); free(h_bias);
+        return -1;
+      }
+    }
   }
 
   double io_ms = g4_now_ms() - t0;
@@ -1860,13 +2433,19 @@ static inline int g4_lora_convert_lane_b_to_g4la(
 
 static inline void g4_rt_attach_lora(G4Runtime* rt, const G4LoraAdapter* ad) {
   if (!rt) return;
-  if (rt->lora != ad) g4_rt_free_graphs(rt);
+  if (rt->lora != ad || ad != NULL) {
+    g4_rt_free_graphs(rt);
+    g4_rt_reset(rt);
+  }
   rt->lora = ad;
 }
 
 static inline void g4_rt_detach_lora(G4Runtime* rt) {
   if (!rt) return;
-  if (rt->lora != NULL) g4_rt_free_graphs(rt);
+  if (rt->lora != NULL) {
+    g4_rt_free_graphs(rt);
+    g4_rt_reset(rt);
+  }
   rt->lora = NULL;
 }
 
@@ -1970,10 +2549,55 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
     }
 
     // 2c. Q-norm+RoPE, K-norm+RoPE, V-unweighted-norm (V=K if !has_v), store FP16 KV
-    //     When use_fold=1: scalar-folded single-buffer Global K=V (stores ONLY kv_v; kv_k untouched!)
+    //     Supports both flat KV ring AND persistent FrameRoot Paged-SWA-CoW!
     {
       unsigned gx = (unsigned)(n_head + n_kv);
-      if (use_fold) {
+      if (rt->paged.enabled) {
+        G4PagedHook* ph = &rt->paged;
+        if (use_fold) {
+          float fc = L->k_norm_scalar;
+          int v_off = L->glob_idx * ph->glob_layer_page_u16s;
+          if (use_dpos) {
+            void* args[] = { &rt->d_q, &rt->d_k, (void*)&L->attn_q_norm.ptr, &rope_inv,
+                             &ph->d_glob_slabs, &ph->d_active_glob_pt_ptr,
+                             &ph->glob_slab_shift, &ph->glob_slab_mask, &ph->glob_page_u16s, &v_off,
+                             &rt->d_pos, &n_head, &n_kv, &hd_l, &fc, &eps };
+            if (g4_launch(rt->gc.fn_qkv_norm_rope_kv_folded_paged_dpos, st, gx, 1, 1, 256, 1, 1, args) != 0) return -1;
+          } else {
+            void* args[] = { &rt->d_q, &rt->d_k, (void*)&L->attn_q_norm.ptr, &rope_inv,
+                             &ph->d_glob_slabs, &ph->d_cur_glob_pt,
+                             &ph->glob_slab_shift, &ph->glob_slab_mask, &ph->glob_page_u16s, &v_off,
+                             &pos0, &M, &n_head, &n_kv, &hd_l, &fc, &eps };
+            if (g4_launch(rt->gc.fn_qkv_norm_rope_kv_folded_paged, st, gx, (unsigned)M, 1, 256, 1, 1, args) != 0) return -1;
+          }
+        } else {
+          CUdeviceptr v_src = has_v ? rt->d_v : null_p;
+          CUdeviceptr slabs = L->is_swa ? ph->d_swa_slabs : ph->d_glob_slabs;
+          int s_shift = L->is_swa ? ph->swa_slab_shift : ph->glob_slab_shift;
+          int s_mask  = L->is_swa ? ph->swa_slab_mask  : ph->glob_slab_mask;
+          int p_u16s  = L->is_swa ? ph->swa_page_u16s  : ph->glob_page_u16s;
+          int lp_u16s = L->is_swa ? ph->swa_layer_page_u16s : ph->glob_layer_page_u16s;
+          int lidx    = L->is_swa ? L->swa_idx : L->glob_idx;
+          int k_off   = (lidx * 2 + 0) * lp_u16s;
+          int v_off   = (lidx * 2 + 1) * lp_u16s;
+          int pt_mask = L->is_swa ? ph->swa_pt_mask : 0;
+          if (use_dpos) {
+            CUdeviceptr pt_ptr = L->is_swa ? ph->d_active_swa_pt_ptr : ph->d_active_glob_pt_ptr;
+            void* args[] = { &rt->d_q, &rt->d_k, &v_src, (void*)&L->attn_q_norm.ptr, (void*)&L->attn_k_norm.ptr,
+                             &rope_inv, &slabs, &pt_ptr,
+                             &s_shift, &s_mask, &p_u16s, &k_off, &v_off, &pt_mask,
+                             &rt->d_pos, &n_head, &n_kv, &hd_l, &eps };
+            if (g4_launch(rt->gc.fn_qkv_norm_rope_kv_paged_dpos, st, gx, 1, 1, 256, 1, 1, args) != 0) return -1;
+          } else {
+            CUdeviceptr cur_pt = L->is_swa ? ph->d_cur_swa_pt : ph->d_cur_glob_pt;
+            void* args[] = { &rt->d_q, &rt->d_k, &v_src, (void*)&L->attn_q_norm.ptr, (void*)&L->attn_k_norm.ptr,
+                             &rope_inv, &slabs, &cur_pt,
+                             &s_shift, &s_mask, &p_u16s, &k_off, &v_off, &pt_mask,
+                             &pos0, &M, &n_head, &n_kv, &hd_l, &eps };
+            if (g4_launch(rt->gc.fn_qkv_norm_rope_kv_paged, st, gx, (unsigned)M, 1, 256, 1, 1, args) != 0) return -1;
+          }
+        }
+      } else if (use_fold) {
         float fc = L->k_norm_scalar;
         if (use_dpos) {
           void* args[] = { &rt->d_q, &rt->d_k, (void*)&L->attn_q_norm.ptr, &rope_inv,
@@ -2006,7 +2630,31 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
       int swa_win = L->is_swa ? hp->sliding_window : 0;
       int kv_mask = L->kv_cap_mask;
       int sk = L->is_swa ? G4_SPLIT_K_SWA : G4_SPLIT_K_FUL;
-      if (hd_l == 256) {
+      if (rt->paged.enabled) {
+        G4PagedHook* ph = &rt->paged;
+        if (hd_l == 256) {
+          int k_off = (L->swa_idx * 2 + 0) * ph->swa_layer_page_u16s;
+          int v_off = (L->swa_idx * 2 + 1) * ph->swa_layer_page_u16s;
+          void* args[] = { &rt->d_q, &ph->d_swa_slabs, &ph->d_active_swa_pt_ptr,
+                           &ph->swa_slab_shift, &ph->swa_slab_mask, &ph->swa_page_u16s,
+                           &k_off, &v_off, &ph->swa_pt_mask,
+                           &rt->d_part_o, &rt->d_part_ml, &rt->d_pos, &n_head, &n_kv, &swa_win, &sk };
+          if (g4_launch(rt->gc.fn_flash_decode_256_paged_dpos, st, (unsigned)n_kv, (unsigned)sk, 1, 64, 1, 1, args) != 0) return -1;
+        } else if (use_fold) {
+          int v_off = L->glob_idx * ph->glob_layer_page_u16s;
+          void* args[] = { &rt->d_q, &ph->d_glob_slabs, &ph->d_active_glob_pt_ptr,
+                           &ph->glob_slab_shift, &ph->glob_slab_mask, &ph->glob_page_u16s, &v_off,
+                           &rope_inv, &rt->d_part_o, &rt->d_part_ml, &rt->d_pos, &n_head, &n_kv, &sk };
+          if (g4_launch(rt->gc.fn_flash_decode_512_folded_paged_dpos, st, (unsigned)n_kv, (unsigned)sk, 1, 256, 1, 1, args) != 0) return -1;
+        } else {
+          int k_off = (L->glob_idx * 2 + 0) * ph->glob_layer_page_u16s;
+          int v_off = (L->glob_idx * 2 + 1) * ph->glob_layer_page_u16s;
+          void* args[] = { &rt->d_q, &ph->d_glob_slabs, &ph->d_active_glob_pt_ptr,
+                           &ph->glob_slab_shift, &ph->glob_slab_mask, &ph->glob_page_u16s, &k_off, &v_off,
+                           &rt->d_part_o, &rt->d_part_ml, &rt->d_pos, &n_head, &n_kv, &sk };
+          if (g4_launch(rt->gc.fn_flash_decode_512_paged_dpos, st, (unsigned)n_kv, (unsigned)sk, 1, 256, 1, 1, args) != 0) return -1;
+        }
+      } else if (hd_l == 256) {
         void* args[] = { &rt->d_q, (void*)&L->kv_k, (void*)&L->kv_v, &rt->d_part_o, &rt->d_part_ml,
                          &rt->d_pos, &n_head, &n_kv, &swa_win, &kv_mask, &sk };
         if (g4_launch(rt->gc.fn_flash_decode_256_dpos, st, (unsigned)n_kv, (unsigned)sk, 1, 64, 1, 1, args) != 0) return -1;
@@ -2026,10 +2674,53 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
     } else {
       int swa_win = L->is_swa ? hp->sliding_window : 0;
       int kv_mask = L->kv_cap_mask;
-      if (use_fold) {
+      if (rt->paged.enabled) {
+        G4PagedHook* ph = &rt->paged;
+        if (use_fold) {
+          int v_off = L->glob_idx * ph->glob_layer_page_u16s;
+          void* args[] = { &rt->d_q, &ph->d_glob_slabs, &ph->d_cur_glob_pt,
+                           &ph->glob_slab_shift, &ph->glob_slab_mask, &ph->glob_page_u16s, &v_off,
+                           &rope_inv, &rt->d_attn_out, &pos0, &M, &n_head, &n_kv };
+          if (!exact && rt->gc.sm_maj >= 8 && M >= 8 && rt->full_rope_p64_only) {
+            unsigned gy = (unsigned)((M + 15) / 16);
+            if (g4_launch(rt->gc.fn_flash_prefill_folded_tc_512_paged, st, (unsigned)n_head, gy, 1, 256, 1, 1, args) != 0) return -1;
+          } else {
+            if (g4_launch(rt->gc.fn_flash_prefill_folded_512_paged, st, (unsigned)n_head, (unsigned)M, 1, 128, 1, 1, args) != 0) return -1;
+          }
+        } else if (!exact && rt->gc.sm_maj >= 8 && M >= 8 && hd_l == 256) {
+          int k_off = (L->swa_idx * 2 + 0) * ph->swa_layer_page_u16s;
+          int v_off = (L->swa_idx * 2 + 1) * ph->swa_layer_page_u16s;
+          void* args[] = { &rt->d_q, &ph->d_swa_slabs, &ph->d_cur_swa_pt,
+                           &ph->swa_slab_shift, &ph->swa_slab_mask, &ph->swa_page_u16s,
+                           &k_off, &v_off, &ph->swa_pt_mask,
+                           &rt->d_attn_out, &pos0, &M, &n_head, &n_kv, &swa_win };
+          unsigned gy = (unsigned)((M + 15) / 16);
+          if (g4_launch(rt->gc.fn_flash_prefill_tc_256_paged, st, (unsigned)n_head, gy, 1, 128, 1, 1, args) != 0) return -1;
+        } else {
+          CUdeviceptr slabs  = L->is_swa ? ph->d_swa_slabs : ph->d_glob_slabs;
+          CUdeviceptr cur_pt = L->is_swa ? ph->d_cur_swa_pt : ph->d_cur_glob_pt;
+          int s_shift = L->is_swa ? ph->swa_slab_shift : ph->glob_slab_shift;
+          int s_mask  = L->is_swa ? ph->swa_slab_mask  : ph->glob_slab_mask;
+          int p_u16s  = L->is_swa ? ph->swa_page_u16s  : ph->glob_page_u16s;
+          int lp_u16s = L->is_swa ? ph->swa_layer_page_u16s : ph->glob_layer_page_u16s;
+          int lidx    = L->is_swa ? L->swa_idx : L->glob_idx;
+          int k_off   = (lidx * 2 + 0) * lp_u16s;
+          int v_off   = (lidx * 2 + 1) * lp_u16s;
+          int pt_mask = L->is_swa ? ph->swa_pt_mask : 0;
+          void* args[] = { &rt->d_q, &slabs, &cur_pt,
+                           &s_shift, &s_mask, &p_u16s, &k_off, &v_off, &pt_mask,
+                           &rt->d_attn_out, &pos0, &M, &n_head, &n_kv, &hd_l, &swa_win };
+          if (g4_launch(rt->gc.fn_flash_prefill_paged, st, (unsigned)n_head, (unsigned)M, 1, 128, 1, 1, args) != 0) return -1;
+        }
+      } else if (use_fold) {
         void* args[] = { &rt->d_q, (void*)&L->kv_v, &rope_inv, &rt->d_attn_out,
                          &pos0, &M, &n_head, &n_kv };
-        if (g4_launch(rt->gc.fn_flash_prefill_folded_512, st, (unsigned)n_head, (unsigned)M, 1, 128, 1, 1, args) != 0) return -1;
+        if (!exact && rt->gc.sm_maj >= 8 && M >= 8 && rt->full_rope_p64_only) {
+          unsigned gy = (unsigned)((M + 15) / 16);
+          if (g4_launch(rt->gc.fn_flash_prefill_folded_tc_512, st, (unsigned)n_head, gy, 1, 256, 1, 1, args) != 0) return -1;
+        } else {
+          if (g4_launch(rt->gc.fn_flash_prefill_folded_512, st, (unsigned)n_head, (unsigned)M, 1, 128, 1, 1, args) != 0) return -1;
+        }
       } else if (!exact && rt->gc.sm_maj >= 8 && M >= 8 && (hd_l == 256 || hd_l == 512)) {
         void* args[] = { &rt->d_q, (void*)&L->kv_k, (void*)&L->kv_v, &rt->d_attn_out,
                          &pos0, &M, &n_head, &n_kv, &swa_win, &kv_mask };
@@ -2191,6 +2882,9 @@ static inline int g4_emit_forward(G4Runtime* rt, int M, int pos0, int use_dpos,
                        (void*)&L->post_ffw_norm.ptr, &lsc, &rt->d_x, &M, &H, &eps };
       if (g4_launch(rt->gc.fn_post_ffn_combine_scale, st, (unsigned)M, 1, 1, 256, 1, 1, args) != 0) return -1;
     }
+    if (rt->tap_layer_idx == il && rt->d_tap_x) {
+      if (cuMemcpyDtoDAsync(rt->d_tap_x, rt->d_x, (size_t)M * (size_t)H * 4u, st) != CUDA_SUCCESS) return -1;
+    }
   }
 
   // 3. Final Output Norm + Tied LM Head (only last token m = M - 1!)
@@ -2252,16 +2946,23 @@ static inline int g4_forward_chunk(G4Runtime* rt, const int32_t* ids, int M,
   if (!rt) return -1;
   int pos0 = rt->pos;
   if (M <= 0 || M > rt->m_max || pos0 < 0 || pos0 > rt->ctx_cap || M > rt->ctx_cap - pos0) return -1;
-  if (g4_validate_swa_batch(rt, pos0, M) != 0) return -1;
+  if (!rt->paged.enabled) {
+    if (g4_validate_swa_batch(rt, pos0, M) != 0) return -1;
+  }
   int n_vocab = rt->meta.hp.n_vocab;
   for (int i = 0; i < M; i++) {
     if (ids[i] < 0 || ids[i] >= n_vocab) return -1;
   }
-  // Preserve any parent SWA ring slots about to be overwritten by [pos0 .. pos0 + M - 1]!
-  if (g4_minsky_on_pre_write(rt, pos0, M) != 0) return -1;
+  if (rt->paged.enabled) {
+    if (rt->paged.on_pre_write && rt->paged.on_pre_write(rt->paged.pool, pos0, M) != 0) return -1;
+  } else {
+    // Preserve any parent SWA ring slots about to be overwritten by [pos0 .. pos0 + M - 1]!
+    if (g4_minsky_on_pre_write(rt, pos0, M) != 0) return -1;
+  }
 
   int gidx = rt->exact_mode ? 1 : 0;
-  int can_graph = (M == 1 && out_logits_h == NULL && !rt->graph_disabled);
+  // A one-token prefill tail must also visit the tap and its host copy.
+  int can_graph = (M == 1 && out_logits_h == NULL && !rt->graph_disabled && rt->tap_layer_idx < 0);
   CUstream st = rt->gc.stream;
 
   if (can_graph) {
@@ -2293,6 +2994,9 @@ static inline int g4_forward_chunk(G4Runtime* rt, const int32_t* ids, int M,
       }
       if (cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
       rt->pos = pos0 + 1;
+      if (rt->paged.enabled && rt->paged.on_post_write) {
+        if (rt->paged.on_post_write(rt->paged.pool, rt->pos) != 0) return -1;
+      }
       return 0;
     }
     // Fallback if graph capture wasn't possible
@@ -2300,6 +3004,9 @@ static inline int g4_forward_chunk(G4Runtime* rt, const int32_t* ids, int M,
     if (out_argmax && cuMemcpyDtoHAsync(out_argmax, rt->d_argmax_id, 4, st) != CUDA_SUCCESS) return -1;
     if (cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
     rt->pos = pos0 + 1;
+    if (rt->paged.enabled && rt->paged.on_post_write) {
+      if (rt->paged.on_post_write(rt->paged.pool, rt->pos) != 0) return -1;
+    }
     return 0;
   }
 
@@ -2312,8 +3019,49 @@ static inline int g4_forward_chunk(G4Runtime* rt, const int32_t* ids, int M,
   if (out_logits_h) {
     if (cuMemcpyDtoHAsync(out_logits_h, rt->d_logits, (size_t)rt->meta.hp.n_vocab * 4, st) != CUDA_SUCCESS) return -1;
   }
+  if (rt->tap_layer_idx >= 0 && rt->d_tap_x && rt->tap_host_dst && M <= rt->tap_host_cap - rt->tap_host_n) {
+    size_t h_elems = (size_t)rt->meta.hp.n_embd;
+    if (cuMemcpyDtoHAsync(rt->tap_host_dst + (size_t)rt->tap_host_n * h_elems,
+                          rt->d_tap_x, (size_t)M * h_elems * 4u, st) != CUDA_SUCCESS) return -1;
+    rt->tap_host_n += M;
+  }
   if (cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
   rt->pos = new_pos;
+  if (rt->paged.enabled && rt->paged.on_post_write) {
+    if (rt->paged.on_post_write(rt->paged.pool, rt->pos) != 0) return -1;
+  }
+  return 0;
+}
+
+// Single-token teacher-forced decode exercising the production use_dpos=1 decode kernels
+// (fn_qkv_norm_rope_kv[_folded]_dpos + fn_flash_decode_{256,512,512_folded}_dpos + fn_inc_pos)
+// while optionally copying full softcapped logits to host.
+static inline int g4_forward_decode_dpos(G4Runtime* rt, int32_t tok,
+                                         int32_t* out_argmax, float* out_logits_h) {
+  if (!rt) return -1;
+  int pos0 = rt->pos;
+  if (pos0 < 0 || pos0 >= rt->ctx_cap) return -1;
+  if (!rt->paged.enabled) {
+    if (g4_validate_swa_batch(rt, pos0, 1) != 0) return -1;
+  }
+  if (tok < 0 || tok >= rt->meta.hp.n_vocab) return -1;
+  if (rt->paged.enabled) {
+    if (rt->paged.on_pre_write && rt->paged.on_pre_write(rt->paged.pool, pos0, 1) != 0) return -1;
+  } else {
+    if (g4_minsky_on_pre_write(rt, pos0, 1) != 0) return -1;
+  }
+  CUstream st = rt->gc.stream;
+  if (cuMemcpyHtoDAsync(rt->d_ids, &tok, 4, st) != CUDA_SUCCESS) return -1;
+  if (g4_emit_forward(rt, 1, pos0, 1, out_logits_h != NULL) != 0) return -1;
+  if (out_argmax && cuMemcpyDtoHAsync(out_argmax, rt->d_argmax_id, 4, st) != CUDA_SUCCESS) return -1;
+  if (out_logits_h) {
+    if (cuMemcpyDtoHAsync(out_logits_h, rt->d_logits, (size_t)rt->meta.hp.n_vocab * 4, st) != CUDA_SUCCESS) return -1;
+  }
+  if (cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
+  rt->pos = pos0 + 1;
+  if (rt->paged.enabled && rt->paged.on_post_write) {
+    if (rt->paged.on_post_write(rt->paged.pool, rt->pos) != 0) return -1;
+  }
   return 0;
 }
 
@@ -2424,7 +3172,7 @@ static inline int g4_run_selfcheck(void) {
     CUdeviceptr dw = 0, dx = 0, dxq = 0, dy = 0;
     g4_dalloc(&dw, w_bytes); g4_dalloc(&dx, (size_t)M * (size_t)K * 4);
     g4_dalloc(&dxq, (size_t)M * (size_t)nb * 40); g4_dalloc(&dy, (size_t)M * (size_t)N * 4);
-    cuMemcpyHtoD(dw, hw, w_bytes); cuMemcpyHtoD(dx, hx, (size_t)M * (size_t)K * 4);
+    cuMemcpyHtoDAsync(dw, hw, w_bytes, gc.stream); cuMemcpyHtoDAsync(dx, hx, (size_t)M * (size_t)K * 4, gc.stream);
 
     int ty = G4_TY_Q5_1;
     void* a1[] = { &dw, &ty, &dx, &dy, &M, &N, &K };
@@ -2489,7 +3237,7 @@ static inline int g4_run_selfcheck(void) {
     g4_dalloc(&der, (size_t)V * 4); g4_dalloc(&dub, (size_t)V * 4);
     g4_dalloc(&dpv, 512 * 4); g4_dalloc(&dpi, 512 * 4);
     g4_dalloc(&dtau, 16); g4_dalloc(&dtv, 16); g4_dalloc(&dti, 16); g4_dalloc(&did, 16); g4_dalloc(&dval, 16);
-    cuMemcpyHtoD(dw, h_sp, (size_t)V * sp_rb); cuMemcpyHtoD(dx, hx, (size_t)K * 4);
+    cuMemcpyHtoDAsync(dw, h_sp, (size_t)V * sp_rb, gc.stream); cuMemcpyHtoDAsync(dx, hx, (size_t)K * 4, gc.stream);
 
     int one = 1, ty = G4_TY_Q6K_SPLIT, nsc = 64, nrf = 64;
     void* aq[] = { &dx, &dxq, &one, &K };
@@ -2538,7 +3286,7 @@ static inline int g4_run_selfcheck(void) {
     CUdeviceptr dl = 0, dds = 0, dids = 0, dw = 0;
     g4_dalloc(&dl, (size_t)E * 4); g4_dalloc(&dds, (size_t)E * 4);
     g4_dalloc(&dids, (size_t)K_used * 4); g4_dalloc(&dw, (size_t)K_used * 4);
-    cuMemcpyHtoD(dl, hl, (size_t)E * 4); cuMemcpyHtoD(dds, hds, (size_t)E * 4);
+    cuMemcpyHtoDAsync(dl, hl, (size_t)E * 4, gc.stream); cuMemcpyHtoDAsync(dds, hds, (size_t)E * 4, gc.stream);
     void* rt_a[] = { &dl, &dds, &dids, &dw, &one, &E, &K_used };
     g4_launch(gc.fn_router_topk8_w32, gc.stream, 1, 1, 1, 32, 1, 1, rt_a);
     int32_t gids[8]; float gw[8];
@@ -2597,8 +3345,8 @@ static inline int g4_run_selfcheck(void) {
     g4_dalloc(&dout, (size_t)M * n_head * hd * 4); g4_dalloc(&ddec, (size_t)n_head * hd * 4);
     g4_dalloc(&dpo, (size_t)n_head * G4_SPLIT_K_FUL * hd * 4); g4_dalloc(&dpml, (size_t)n_head * G4_SPLIT_K_FUL * 8);
     g4_dalloc(&dpos, 16);
-    cuMemcpyHtoD(dq, hq, (size_t)M * n_head * hd * 4); cuMemcpyHtoD(dk, hk, (size_t)M * n_kv * hd * 4);
-    cuMemcpyHtoD(dqn, hqn, (size_t)hd * 4); cuMemcpyHtoD(dkn, hkn, (size_t)hd * 4); cuMemcpyHtoD(drf, hrf, (size_t)(hd / 2) * 4);
+    cuMemcpyHtoDAsync(dq, hq, (size_t)M * n_head * hd * 4, gc.stream); cuMemcpyHtoDAsync(dk, hk, (size_t)M * n_kv * hd * 4, gc.stream);
+    cuMemcpyHtoDAsync(dqn, hqn, (size_t)hd * 4, gc.stream); cuMemcpyHtoDAsync(dkn, hkn, (size_t)hd * 4, gc.stream); cuMemcpyHtoDAsync(drf, hrf, (size_t)(hd / 2) * 4, gc.stream);
 
     void* na[] = { &dq, &dk, &null_p, &dqn, &dkn, &drf, &dkkv, &dvkv, &pos0, &M, &n_head, &n_kv, &hd, &kv_mask, &eps };
     g4_launch(gc.fn_qkv_norm_rope_kv, gc.stream, (unsigned)(n_head + n_kv), (unsigned)M, 1, 256, 1, 1, na);
@@ -2647,7 +3395,7 @@ static inline int g4_run_selfcheck(void) {
     for (int i = 0; i < N; i++) { hg[i] = -6.0f + 12.0f * (float)i / (float)N; hu[i] = 1.5f * cosf((float)i * 0.3f); }
     CUdeviceptr dg = 0, du = 0, dout = 0;
     g4_dalloc(&dg, (size_t)N * 4); g4_dalloc(&du, (size_t)N * 4); g4_dalloc(&dout, (size_t)N * 4);
-    cuMemcpyHtoD(dg, hg, (size_t)N * 4); cuMemcpyHtoD(du, hu, (size_t)N * 4);
+    cuMemcpyHtoDAsync(dg, hg, (size_t)N * 4, gc.stream); cuMemcpyHtoDAsync(du, hu, (size_t)N * 4, gc.stream);
     void* ga[] = { &dg, &du, &dout, &N };
     g4_launch(gc.fn_geglu_mul, gc.stream, 1, 1, 1, 256, 1, 1, ga);
     float cap = 30.0f;
@@ -2703,8 +3451,8 @@ static inline int g4_run_selfcheck(void) {
     g4_dalloc(&dw5, (size_t)N * rb5); g4_dalloc(&dw8, (size_t)N * rb8);
     g4_dalloc(&dx, (size_t)M * (size_t)K5 * 4); g4_dalloc(&dxq, (size_t)M * (size_t)(K5 / 32) * 40);
     g4_dalloc(&dy1, (size_t)M * (size_t)N * 4); g4_dalloc(&dy2, (size_t)M * (size_t)N * 4);
-    cuMemcpyHtoD(dw5, hw5, (size_t)N * rb5); cuMemcpyHtoD(dw8, hw8, (size_t)N * rb8);
-    cuMemcpyHtoD(dx, hx, (size_t)M * (size_t)K5 * 4);
+    cuMemcpyHtoDAsync(dw5, hw5, (size_t)N * rb5, gc.stream); cuMemcpyHtoDAsync(dw8, hw8, (size_t)N * rb8, gc.stream);
+    cuMemcpyHtoDAsync(dx, hx, (size_t)M * (size_t)K5 * 4, gc.stream);
     int nb5 = K5 / 32, nb8 = K8 / 32, ty5 = G4_TY_Q5_K, ty8 = G4_TY_Q8_SPLIT;
     void* aq5[] = { &dx, &dxq, &M, &K5 };
     g4_launch(gc.fn_quantize_q8_1, gc.stream, (unsigned)((nb5 + 7) / 8), (unsigned)M, 1, 256, 1, 1, aq5);
@@ -2782,9 +3530,9 @@ static inline int g4_run_selfcheck(void) {
     g4_dalloc(&do1, (size_t)M * (size_t)H * 4); g4_dalloc(&do2, (size_t)M * (size_t)H * 4);
     g4_dalloc(&dte, (size_t)max_t * 4); g4_dalloc(&dtc, (size_t)max_t * 4);
     g4_dalloc(&dtt, (size_t)max_t * 256); g4_dalloc(&dts, (size_t)max_t * 256); g4_dalloc(&dnt, 16);
-    cuMemcpyHtoD(dwgu, wgu, (size_t)E * (size_t)str_gu); cuMemcpyHtoD(dwdn, wdn, (size_t)E * (size_t)str_dn);
-    cuMemcpyHtoD(dx, hx, (size_t)M * (size_t)H * 4);
-    cuMemcpyHtoD(dtids, tids, (size_t)M * (size_t)Ku * 4); cuMemcpyHtoD(dtw, tw, (size_t)M * (size_t)Ku * 4);
+    cuMemcpyHtoDAsync(dwgu, wgu, (size_t)E * (size_t)str_gu, gc.stream); cuMemcpyHtoDAsync(dwdn, wdn, (size_t)E * (size_t)str_dn, gc.stream);
+    cuMemcpyHtoDAsync(dx, hx, (size_t)M * (size_t)H * 4, gc.stream);
+    cuMemcpyHtoDAsync(dtids, tids, (size_t)M * (size_t)Ku * 4, gc.stream); cuMemcpyHtoDAsync(dtw, tw, (size_t)M * (size_t)Ku * 4, gc.stream);
 
     int ty_gu = G4_TY_Q5_K, ty_dn = G4_TY_Q5_1;
     void* aq[] = { &dx, &dxq, &M, &H };
@@ -2861,9 +3609,9 @@ static inline int g4_run_selfcheck(void) {
     g4_dalloc(&dkk, (size_t)kv_cap * n_kv * hd * 2); g4_dalloc(&dkv, (size_t)kv_cap * n_kv * hd * 2);
     g4_dalloc(&dpo, (size_t)n_head * sk * hd * 4); g4_dalloc(&dpml, (size_t)n_head * sk * 8);
     g4_dalloc(&dpos, 16); g4_dalloc(&dout, (size_t)n_head * hd * 4);
-    cuMemcpyHtoD(dq, hq, (size_t)n_head * hd * 4);
-    cuMemcpyHtoD(dkk, hk, (size_t)kv_cap * n_kv * hd * 2); cuMemcpyHtoD(dkv, hv, (size_t)kv_cap * n_kv * hd * 2);
-    cuMemcpyHtoD(dpos, &pos, 4);
+    cuMemcpyHtoDAsync(dq, hq, (size_t)n_head * hd * 4, gc.stream);
+    cuMemcpyHtoDAsync(dkk, hk, (size_t)kv_cap * n_kv * hd * 2, gc.stream); cuMemcpyHtoDAsync(dkv, hv, (size_t)kv_cap * n_kv * hd * 2, gc.stream);
+    cuMemcpyHtoDAsync(dpos, &pos, 4, gc.stream);
     void* da[] = { &dq, &dkk, &dkv, &dpo, &dpml, &dpos, &n_head, &n_kv, &swa_win, &kv_mask, &sk };
     g4_launch(gc.fn_flash_decode_256_dpos, gc.stream, (unsigned)n_kv, (unsigned)sk, 1, 64, 1, 1, da);
     void* ra[] = { &dpo, &dpml, &dout, &null_p, &n_head, &hd, &sk };
@@ -2927,8 +3675,8 @@ static inline int g4_run_selfcheck(void) {
         g4_dalloc(&dq, (size_t)M * n_head * hd * 4);
         g4_dalloc(&dkk, (size_t)kv_cap * n_kv * hd * 2); g4_dalloc(&dkv, (size_t)kv_cap * n_kv * hd * 2);
         g4_dalloc(&do1, (size_t)M * n_head * hd * 4); g4_dalloc(&do2, (size_t)M * n_head * hd * 4);
-        cuMemcpyHtoD(dq, hq, (size_t)M * n_head * hd * 4);
-        cuMemcpyHtoD(dkk, hk, (size_t)kv_cap * n_kv * hd * 2); cuMemcpyHtoD(dkv, hv, (size_t)kv_cap * n_kv * hd * 2);
+        cuMemcpyHtoDAsync(dq, hq, (size_t)M * n_head * hd * 4, gc.stream);
+        cuMemcpyHtoDAsync(dkk, hk, (size_t)kv_cap * n_kv * hd * 2, gc.stream); cuMemcpyHtoDAsync(dkv, hv, (size_t)kv_cap * n_kv * hd * 2, gc.stream);
         void* a1[] = { &dq, &dkk, &dkv, &do1, &pos0, &M, &n_head, &n_kv, &hd, &swa_win, &kv_mask };
         g4_launch(gc.fn_flash_prefill, gc.stream, (unsigned)n_head, (unsigned)M, 1, 128, 1, 1, a1);
         void* a2[] = { &dq, &dkk, &dkv, &do2, &pos0, &M, &n_head, &n_kv, &swa_win, &kv_mask };
@@ -2956,7 +3704,7 @@ static inline int g4_run_selfcheck(void) {
         CUdeviceptr dw = 0, dx = 0, dy1 = 0, dy2 = 0;
         g4_dalloc(&dw, (size_t)E * H * 4); g4_dalloc(&dx, (size_t)M * H * 4);
         g4_dalloc(&dy1, (size_t)M * E * 4); g4_dalloc(&dy2, (size_t)M * E * 4);
-        cuMemcpyHtoD(dw, hw, (size_t)E * H * 4); cuMemcpyHtoD(dx, hx, (size_t)M * H * 4);
+        cuMemcpyHtoDAsync(dw, hw, (size_t)E * H * 4, gc.stream); cuMemcpyHtoDAsync(dx, hx, (size_t)M * H * 4, gc.stream);
         void* a1[] = { &dw, &dx, &dy1, &M, &E, &H };
         g4_launch(gc.fn_router_gemv_f32, gc.stream, (unsigned)((E + 1) / 2), (unsigned)M, 1, 64, 1, 1, a1);
         void* a2[] = { &dw, &dx, &dy2, &M, &E, &H };
@@ -2992,7 +3740,7 @@ static inline int g4_run_selfcheck(void) {
         g4_dalloc(&dw, (size_t)V * sp_rb); g4_dalloc(&dx, (size_t)M * K * 4);
         g4_dalloc(&dxq, (size_t)M * nb * 40); g4_dalloc(&dy1, (size_t)M * V * 4); g4_dalloc(&dy2, (size_t)M * V * 4);
         g4_dalloc(&dpv, 512 * 4); g4_dalloc(&dpi, 512 * 4); g4_dalloc(&did, 16); g4_dalloc(&dval, 16);
-        cuMemcpyHtoD(dw, h_sp, (size_t)V * sp_rb); cuMemcpyHtoD(dx, hx, (size_t)M * K * 4);
+        cuMemcpyHtoDAsync(dw, h_sp, (size_t)V * sp_rb, gc.stream); cuMemcpyHtoDAsync(dx, hx, (size_t)M * K * 4, gc.stream);
         int ty = G4_TY_Q6K_SPLIT, nparts = 64;
         void* aq[] = { &dx, &dxq, &M, &K };
         g4_launch(gc.fn_quantize_q8_1, gc.stream, (unsigned)((nb + 7) / 8), (unsigned)M, 1, 256, 1, 1, aq);
@@ -3069,7 +3817,7 @@ static inline int g4_run_selfcheck(void) {
     CUdeviceptr dw = 0, dx = 0, dxq = 0, dy = 0;
     g4_dalloc(&dw, (size_t)N * rb); g4_dalloc(&dx, (size_t)M * K * 4);
     g4_dalloc(&dxq, (size_t)M * nb * 40); g4_dalloc(&dy, (size_t)M * N * 4);
-    cuMemcpyHtoD(dw, hw, (size_t)N * rb); cuMemcpyHtoD(dx, hx, (size_t)M * K * 4);
+    cuMemcpyHtoDAsync(dw, hw, (size_t)N * rb, gc.stream); cuMemcpyHtoDAsync(dx, hx, (size_t)M * K * 4, gc.stream);
     int ty = G4_TY_Q4_K;
     void* a1[] = { &dw, &ty, &dx, &dy, &M, &N, &K };
     g4_launch(gc.fn_linear_f32, gc.stream, (unsigned)((N + 3) / 4), (unsigned)M, 1, 128, 1, 1, a1);
@@ -3123,9 +3871,9 @@ static inline int g4_run_selfcheck(void) {
     g4_dalloc(&do_dec, (size_t)n_head * hd * 4);
     g4_dalloc(&dpo, (size_t)n_head * G4_SPLIT_K_FUL * hd * 4); g4_dalloc(&dpml, (size_t)n_head * G4_SPLIT_K_FUL * 8);
     g4_dalloc(&dpos, 16);
-    cuMemcpyHtoD(dq1, hq, (size_t)M * n_head * hd * 4); cuMemcpyHtoD(dq2, hq, (size_t)M * n_head * hd * 4);
-    cuMemcpyHtoD(dk, hk, (size_t)M * n_kv * hd * 4);
-    cuMemcpyHtoD(dqn, hqn, (size_t)hd * 4); cuMemcpyHtoD(dkn, hkn, (size_t)hd * 4); cuMemcpyHtoD(drf, hrf, (size_t)(hd / 2) * 4);
+    cuMemcpyHtoDAsync(dq1, hq, (size_t)M * n_head * hd * 4, gc.stream); cuMemcpyHtoDAsync(dq2, hq, (size_t)M * n_head * hd * 4, gc.stream);
+    cuMemcpyHtoDAsync(dk, hk, (size_t)M * n_kv * hd * 4, gc.stream);
+    cuMemcpyHtoDAsync(dqn, hqn, (size_t)hd * 4, gc.stream); cuMemcpyHtoDAsync(dkn, hkn, (size_t)hd * 4, gc.stream); cuMemcpyHtoDAsync(drf, hrf, (size_t)(hd / 2) * 4, gc.stream);
 
     void* na1[] = { &dq1, &dk, &null_p, &dqn, &dkn, &drf, &dkk, &dkv1, &pos0, &M, &n_head, &n_kv, &hd, &kv_mask, &eps };
     g4_launch(gc.fn_qkv_norm_rope_kv, gc.stream, (unsigned)(n_head + n_kv), (unsigned)M, 1, 256, 1, 1, na1);
@@ -3202,8 +3950,8 @@ static inline int g4_run_selfcheck(void) {
     CUdeviceptr dA = 0, dB = 0, dx = 0, dh = 0, dy = 0;
     g4_dalloc(&dA, (size_t)R * K * 2); g4_dalloc(&dB, (size_t)N * R * 2);
     g4_dalloc(&dx, (size_t)M * K * 4); g4_dalloc(&dh, (size_t)M * R * 4); g4_dalloc(&dy, (size_t)M * N * 4);
-    cuMemcpyHtoD(dA, hA, (size_t)R * K * 2); cuMemcpyHtoD(dB, hB, (size_t)N * R * 2);
-    cuMemcpyHtoD(dx, hx, (size_t)M * K * 4); cuMemcpyHtoD(dy, hy0, (size_t)M * N * 4);
+    cuMemcpyHtoDAsync(dA, hA, (size_t)R * K * 2, gc.stream); cuMemcpyHtoDAsync(dB, hB, (size_t)N * R * 2, gc.stream);
+    cuMemcpyHtoDAsync(dx, hx, (size_t)M * K * 4, gc.stream); cuMemcpyHtoDAsync(dy, hy0, (size_t)M * N * 4, gc.stream);
     int add1 = 1;
     void* la[] = { &dA, &dx, &dh, &M, &R, &K };
     g4_launch(gc.fn_lora_a_bf16, gc.stream, (unsigned)((R + 3) / 4), (unsigned)M, 1, 128, 1, 1, la);
@@ -3239,8 +3987,8 @@ static inline int g4_run_selfcheck(void) {
     g4_dalloc(&dids_u, (size_t)Ku * 4); g4_dalloc(&dw_u, (size_t)Ku * 4);
     g4_dalloc(&dids_b, (size_t)Ku * 4); g4_dalloc(&dw_b, (size_t)Ku * 4);
     g4_dalloc(&dids_n, (size_t)Ku * 4); g4_dalloc(&dw_n, (size_t)Ku * 4);
-    cuMemcpyHtoD(dl, hl, (size_t)E * 4); cuMemcpyHtoD(dl_nan, hl_nan, (size_t)E * 4);
-    cuMemcpyHtoD(dbf, hbf, (size_t)E * 2); cuMemcpyHtoD(dds, hds, (size_t)E * 4);
+    cuMemcpyHtoDAsync(dl, hl, (size_t)E * 4, gc.stream); cuMemcpyHtoDAsync(dl_nan, hl_nan, (size_t)E * 4, gc.stream);
+    cuMemcpyHtoDAsync(dbf, hbf, (size_t)E * 2, gc.stream); cuMemcpyHtoDAsync(dds, hds, (size_t)E * 4, gc.stream);
     int one = 1;
     void* ru[] = { &dl, &dds, &dids_u, &dw_u, &one, &E, &Ku };
     g4_launch(gc.fn_router_topk8_w32, gc.stream, 1, 1, 1, 32, 1, 1, ru);
@@ -3322,15 +4070,15 @@ static inline int g4_run_selfcheck(void) {
     for (int l = 0; l < n_swa; l++) {
       g4_dalloc(&rk[l], ring_sz); g4_dalloc(&rv[l], ring_sz);
       g4_dalloc(&sk[l], snap_sz); g4_dalloc(&sv[l], snap_sz);
-      cuMemcpyHtoD(rk[l], h_orig, ring_sz); cuMemcpyHtoD(rv[l], h_orig, ring_sz);
+      cuMemcpyHtoDAsync(rk[l], h_orig, ring_sz, gc.stream); cuMemcpyHtoDAsync(rv[l], h_orig, ring_sz, gc.stream);
       hrk[l] = (uint64_t)rk[l]; hrv[l] = (uint64_t)rv[l];
       hsk[l] = (uint64_t)sk[l]; hsv[l] = (uint64_t)sv[l];
     }
     CUdeviceptr drk = 0, drv = 0, dsk = 0, dsv = 0, dpos = 0, dmeta = 0, dbank = 0;
     g4_dalloc(&drk, 32); g4_dalloc(&drv, 32); g4_dalloc(&dsk, 32); g4_dalloc(&dsv, 32);
     g4_dalloc(&dpos, 16); g4_dalloc(&dmeta, 16); g4_dalloc(&dbank, 16);
-    cuMemcpyHtoD(drk, hrk, 32); cuMemcpyHtoD(drv, hrv, 32);
-    cuMemcpyHtoD(dsk, hsk, 32); cuMemcpyHtoD(dsv, hsv, 32);
+    cuMemcpyHtoDAsync(drk, hrk, 32, gc.stream); cuMemcpyHtoDAsync(drv, hrv, 32, gc.stream);
+    cuMemcpyHtoDAsync(dsk, hsk, 32, gc.stream); cuMemcpyHtoDAsync(dsv, hsv, 32, gc.stream);
 
     int dir0 = 0, dir1 = 1;
     void* ca0[] = { &drk, &drv, &dsk, &dsv, &n_swa, &n_tok, &pos_start, &dst0, &kv_mask, &row_u4, &dir0 };
@@ -3376,20 +4124,48 @@ static inline int g4_run_selfcheck(void) {
 static volatile sig_atomic_t g4_gpu_cancelled = 0;
 static void g4_gpu_sigusr1(int sig) { (void)sig; g4_gpu_cancelled = 1; }
 
-static inline void g4_json_escape_print(FILE* f, const char* s) {
+static inline void g4_json_escape_print_n(FILE* f, const char* s, size_t n) {
+  const unsigned char* p = (const unsigned char*)s;
   fputc('"', f);
-  for (const unsigned char* p = (const unsigned char*)s; *p; p++) {
-    if (*p == '"')       fputs("\\\"", f);
-    else if (*p == '\\') fputs("\\\\", f);
-    else if (*p == '\n') fputs("\\n", f);
-    else if (*p == '\r') fputs("\\r", f);
-    else if (*p == '\t') fputs("\\t", f);
-    else if (*p < 0x20)  fprintf(f, "\\u%04x", *p);
-    else                 fputc(*p, f);
+  for (size_t i = 0; i < n; ) {
+    unsigned char c = p[i];
+    if (c == '"')       { fputs("\\\"", f); i++; }
+    else if (c == '\\') { fputs("\\\\", f); i++; }
+    else if (c == '\n') { fputs("\\n", f);  i++; }
+    else if (c == '\r') { fputs("\\r", f);  i++; }
+    else if (c == '\t') { fputs("\\t", f);  i++; }
+    else if (c < 0x20)  { fprintf(f, "\\u%04x", c); i++; }
+    else if (c < 0x80)  { fputc(c, f); i++; }
+    else if (c >= 0xC2 && c <= 0xDF && i + 1 < n && (p[i + 1] & 0xC0) == 0x80) {
+      fwrite(p + i, 1, 2, f); i += 2;
+    } else if (c >= 0xE0 && c <= 0xEF && i + 2 < n &&
+               (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80 &&
+               !(c == 0xE0 && p[i + 1] < 0xA0) &&
+               !(c == 0xED && p[i + 1] > 0x9F)) {
+      fwrite(p + i, 1, 3, f); i += 3;
+    } else if (c >= 0xF0 && c <= 0xF4 && i + 3 < n &&
+               (p[i + 1] & 0xC0) == 0x80 && (p[i + 2] & 0xC0) == 0x80 && (p[i + 3] & 0xC0) == 0x80 &&
+               !(c == 0xF0 && p[i + 1] < 0x90) &&
+               !(c == 0xF4 && p[i + 1] > 0x8F)) {
+      fwrite(p + i, 1, 4, f); i += 4;
+    } else {
+      fputs("\\ufffd", f); i++;
+    }
   }
   fputc('"', f);
 }
 
+static inline void g4_json_escape_print(FILE* f, const char* s) {
+  g4_json_escape_print_n(f, s ? s : "", s ? strlen(s) : 0);
+}
+
+#ifndef G4_MAX_LINE_BYTES
+#define G4_MAX_LINE_BYTES (64u * 1024u * 1024u)
+#endif
+
+// Reads one line dynamically up to G4_MAX_LINE_BYTES.
+// Returns >0 byte count on success, -1 on EOF/OOM, -2 if line exceeds G4_MAX_LINE_BYTES
+// (draining through '\n'/EOF to preserve stream framing), -3 if line contained a raw NUL byte.
 static inline ssize_t g4_readline(char** line, size_t* cap, FILE* f) {
   if (!*line || *cap == 0) {
     *cap = 4096;
@@ -3397,10 +4173,16 @@ static inline ssize_t g4_readline(char** line, size_t* cap, FILE* f) {
     if (!*line) return -1;
   }
   size_t n = 0;
-  int ch;
+  int ch, has_nul = 0;
   while ((ch = fgetc(f)) != EOF) {
+    if (ch == '\0') has_nul = 1;
+    if (n >= G4_MAX_LINE_BYTES) {
+      while (ch != '\n' && ch != EOF) ch = fgetc(f);
+      (*line)[0] = 0;
+      return -2;
+    }
     if (n + 2 > *cap) {
-      size_t nc = *cap * 2;
+      size_t nc = (*cap <= G4_MAX_LINE_BYTES / 2u) ? (*cap * 2u) : (G4_MAX_LINE_BYTES + 2u);
       char* nl = (char*)realloc(*line, nc);
       if (!nl) return -1;
       *line = nl;
@@ -3410,12 +4192,271 @@ static inline ssize_t g4_readline(char** line, size_t* cap, FILE* f) {
     if (ch == '\n') break;
   }
   if (n == 0 && ch == EOF) return -1;
+  if (has_nul) { (*line)[0] = 0; return -3; }
   (*line)[n] = 0;
   return (ssize_t)n;
 }
 
+// Stdio continuations keep the next greedy token alongside each saved KV position.
+// An empty reset=false prompt can then resume without replaying the last token.
+typedef struct {
+  int32_t next;
+  int32_t saved[G4_MINSKY_MAX_DEPTH];
+} G4CliCursor;
+
+static inline const char* g4_req_str(const jv* req, const char* key, const char* fallback) {
+  const jv* v = json_get(req, key);
+  return !v ? fallback : v->type == J_STR ? v->str : NULL;
+}
+
+static inline int g4_req_bool(const jv* req, const char* key, int fallback) {
+  const jv* v = json_get(req, key);
+  return !v ? fallback : v->type == J_BOOL ? !!v->b : -1;
+}
+
+static inline int g4_req_count(const jv* req, const char* key, int fallback) {
+  const jv* v = json_get(req, key);
+  if (!v) return fallback;
+  if (v->type != J_NUM || !isfinite(v->num) || v->num < 0 || v->num > INT32_MAX ||
+      (int)v->num != v->num) return -1;
+  return (int)v->num;
+}
+
+static inline int g4_cli_extract(G4Runtime* rt, const jv* req, int32_t* ids, int cap, G4CliCursor* cursor) {
+  // Frozen K-Line router expects stock base-model L25 hidden states; fail-closed if LoRA is attached.
+  if (rt->lora != NULL) return -1;
+  const char* prompt = g4_req_str(req, "prompt", NULL);
+  int layer = g4_req_count(req, "layer", 25);
+  const G4Tokenizer* tok = &rt->meta.tok;
+  if (!prompt || layer < 0 || layer >= rt->meta.hp.n_layer || tok->bos < 0) return -1;
+  // Mirror Lane C preprocessing: strip ASCII whitespace and head/tail truncate to 896 content tokens.
+  const char* p0 = prompt;
+  while (*p0 == ' ' || *p0 == '\t' || *p0 == '\n' || *p0 == '\r') p0++;
+  size_t plen = strlen(p0);
+  while (plen > 0 && (p0[plen - 1] == ' ' || p0[plen - 1] == '\t' || p0[plen - 1] == '\n' || p0[plen - 1] == '\r')) plen--;
+  char* trimmed = (char*)malloc(plen + 1);
+  if (!trimmed) return -1;
+  if (plen > 0) memcpy(trimmed, p0, plen);
+  trimmed[plen] = 0;
+
+  ids[0] = tok->bos;
+  int u0 = 1 + g4_tok_encode_ex(tok, "<|turn>user\n", 0, 1, ids + 1, cap - 1);
+  int n_user = plen ? g4_tok_encode_ex(tok, trimmed, 0, 0, ids + u0, cap - u0) : 0;
+  free(trimmed);
+  if (n_user > 896) {
+    memmove(ids + u0 + 448, ids + u0 + n_user - 448, 448 * sizeof(int32_t));
+    n_user = 896;
+  }
+  int u1 = u0 + n_user;
+  int pn = u1 + g4_tok_encode_ex(tok, "<turn|>\n", 0, 1, ids + u1, cap - u1);
+  if (u0 <= 1 || (plen > 0 && u1 == u0) || pn <= u1 || pn >= cap || pn > rt->ctx_cap) return -1;
+
+  size_t H = (size_t)rt->meta.hp.n_embd;
+  float* tap = (float*)malloc((size_t)pn * H * sizeof(float));
+  if (!tap) return -1;
+  if (g4_rt_reset_checked(rt) != 0) { free(tap); return -1; }
+  cursor->next = -1;
+  int32_t next = -1;
+  int ok = g4_rt_set_hidden_tap(rt, layer, tap, pn) == 0 &&
+           g4_prefill_ids(rt, ids, pn, &next, NULL) == 0 && rt->tap_host_n == pn;
+  g4_rt_set_hidden_tap(rt, -1, NULL, 0);
+  if (!ok) {
+    cuStreamSynchronize(rt->gc.stream);
+    free(tap);
+    return -1;
+  }
+  int lo = u1 > u0 ? u0 : 0, hi = u1 > u0 ? u1 : pn;
+  for (size_t i = (size_t)lo * H; i < (size_t)hi * H; i++) {
+    if (!isfinite(tap[i])) { free(tap); return -1; }
+  }
+  cursor->next = next;
+  printf("{\"ok\":true,\"layer\":%d,\"n_tokens\":%d,\"user_span\":[%d,%d],\"hidden_size\":%zu,\"mT\":[",
+         layer, pn, u0, u1, H);
+  for (size_t d = 0; d < H; d++) {
+    double sum = 0;
+    for (int t = lo; t < hi; t++) sum += tap[(size_t)t * H + d];
+    printf("%s%.6g", d ? "," : "", sum / (hi - lo));
+  }
+  fputs("],\"hQ\":[", stdout);
+  for (size_t d = 0; d < H; d++) printf("%s%.6g", d ? "," : "", tap[(size_t)(hi - 1) * H + d]);
+  puts("]}");
+  free(tap);
+  return 0;
+}
+
+static inline int g4_buf_append(sb* buf, const char* s, size_t n) {
+  if (n > SIZE_MAX - buf->n - 1) return -1;
+  size_t need = buf->n + n + 1;
+  if (need > buf->cap) {
+    size_t cap = need < 1024 ? 1024 : need * 2;
+    if (cap < need) return -1;
+    char* p = (char*)realloc(buf->p, cap);
+    if (!p) return -1;
+    buf->p = p;
+    buf->cap = cap;
+  }
+  memcpy(buf->p + buf->n, s, n);
+  buf->n += n;
+  buf->p[buf->n] = 0;
+  return 0;
+}
+
+static inline int g4_cli_generate_rf(G4Runtime* rt, const jv* req, int32_t* ids, int cap, G4CliCursor* cursor) {
+  const G4Tokenizer* tokenizer = &rt->meta.tok;
+  const char* prompt = g4_req_str(req, "prompt", "");
+  const char* sys = g4_req_str(req, "sys", "");
+  const char* suffix = g4_req_str(req, "rf_suffix", "<channel|>\nFinal Answer:");
+  int reset = g4_req_bool(req, "reset", 1), think = g4_req_bool(req, "think", 1);
+  int budget[2] = { g4_req_count(req, "max_think_tokens", 256), g4_req_count(req, "max_answer_tokens", 128) };
+  int32_t ch_end = -1, tok = cursor->next;
+  if (!prompt || !sys || !suffix || reset < 0 || think < 0 || budget[0] < 0 || budget[1] < 0 ||
+      g4_tok_encode_ex(tokenizer, "<channel|>", 0, 1, &ch_end, 1) != 1 ||
+      ch_end < 0 || ch_end >= tokenizer->n_vocab ||
+      tokenizer->len[ch_end] != sizeof("<channel|>") - 1 ||
+      memcmp(tokenizer->buf + tokenizer->off[ch_end], "<channel|>", sizeof("<channel|>") - 1)) return -1;
+
+  int32_t suffix_ids[512];
+  int suffix_n = think ? g4_tok_encode_ex(tokenizer, suffix, 0, 1, suffix_ids, 512) : 0;
+  if (think && (suffix_n <= 0 || suffix_n >= 512)) return -1;
+
+  int pn = reset ? g4_encode_chat_turn(tokenizer, sys, prompt, think, ids, cap)
+                 : g4_tok_encode_ex(tokenizer, prompt, 0, 0, ids, cap);
+  int start_pos = reset ? 0 : rt->pos;
+  if (pn >= cap || pn + suffix_n > rt->ctx_cap - start_pos ||
+      (!pn && (reset || *prompt || tok < 0))) return -1;
+  if (reset && g4_rt_reset_checked(rt) != 0) return -1;
+  cursor->next = -1;
+  if (pn && g4_prefill_ids(rt, ids, pn, &tok, NULL) != 0) return -1;
+
+  sb text[2] = {0}, full = {0};
+  int counts[2] = {0}, seen_end = 0, triggered = 0, hit_eog = 0, rc = -1;
+  int32_t* generated = NULL;
+  if (g4_req_bool(req, "return_ids", 0) == 1) {
+    generated = (int32_t*)malloc((size_t)rt->ctx_cap * sizeof *generated);
+    if (!generated) goto cleanup;
+  }
+  // Consume each emitted token exactly once, including the natural channel delimiter.
+  // Suffix tokens are prefills and do not count against either generation budget.
+  for (int stage = think ? 0 : 1; stage < 2 && !g4_gpu_cancelled && !hit_eog; stage++) {
+    if (stage == 1 && think && !seen_end) {
+      if (suffix_n > rt->ctx_cap - rt->pos) goto cleanup;
+      if (g4_prefill_ids(rt, suffix_ids, suffix_n, &tok, NULL) != 0 ||
+          g4_buf_append(&full, suffix, strlen(suffix))) goto cleanup;
+      triggered = 1;
+    }
+    int pos_lim = (stage == 0 && think) ? (rt->ctx_cap - suffix_n) : rt->ctx_cap;
+    while (counts[stage] < budget[stage] && rt->pos < pos_lim && !g4_gpu_cancelled) {
+      if (g4_tok_is_eog(tokenizer, tok)) { hit_eog = 1; break; }
+      if (stage == 1 && tok == ch_end) { hit_eog = 1; break; }
+      if (tok < 0 || tok >= tokenizer->n_vocab) goto cleanup;
+      char piece[1024];
+      if (tokenizer->len[tok] >= sizeof piece) goto cleanup;
+      int n = g4_tok_piece(tokenizer, tok, piece, sizeof piece, 1);
+      int delimiter = stage == 0 && tok == ch_end;
+      if (g4_buf_append(&full, piece, (size_t)n) ||
+          (!delimiter && g4_buf_append(&text[stage], piece, (size_t)n))) goto cleanup;
+      if (generated) generated[counts[0] + counts[1]] = tok;
+      counts[stage]++;
+      if (g4_forward_chunk(rt, &tok, 1, &tok, NULL) != 0) goto cleanup;
+      if (delimiter) { seen_end = 1; break; }
+    }
+  }
+  cursor->next = tok;
+  printf("{\"ok\":true,\"stage1_tokens\":%d,\"stage2_triggered\":%s,\"stage2_tokens\":%d,\"thought_text\":",
+         counts[0], triggered ? "true" : "false", counts[1]);
+  g4_json_escape_print_n(stdout, text[0].p ? text[0].p : "", text[0].n);
+  fputs(",\"answer_text\":", stdout);
+  g4_json_escape_print_n(stdout, text[1].p ? text[1].p : "", text[1].n);
+  fputs(",\"full_text\":", stdout);
+  g4_json_escape_print_n(stdout, full.p ? full.p : "", full.n);
+  if (generated) {
+    fputs(",\"ids\":[", stdout);
+    for (int i = 0; i < counts[0] + counts[1]; i++) printf("%s%d", i ? "," : "", generated[i]);
+    putchar(']');
+  }
+  printf(",\"pos\":%d,\"finish\":\"%s\"}\n", rt->pos, g4_gpu_cancelled ? "cancelled" : hit_eog ? "stop" : "length");
+  rc = 0;
+cleanup:
+  free(generated);
+  free(text[0].p);
+  free(text[1].p);
+  free(full.p);
+  return rc;
+}
+
+// Return 1 to let the original streaming protocol handle the request.
+static inline int g4_cli_command(G4Runtime* rt, const jv* req, const char* mode, int32_t* ids,
+                                 int cap, G4CliCursor* cursor, G4LoraAdapter* ad) {
+  if (!strcmp(mode, "reset")) {
+    if (g4_rt_reset_checked(rt) != 0 || cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
+    cursor->next = -1;
+    for (int i = 0; i < G4_MINSKY_MAX_DEPTH; i++) cursor->saved[i] = -1;
+    puts("{\"ok\":true,\"pos\":0}");
+  } else if (!strcmp(mode, "minsky_push")) {
+    int eager = g4_req_bool(req, "eager", 0), fid;
+    if (eager < 0 || g4_minsky_push(rt, eager, &fid) ||
+        cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
+    int d = rt->minsky_depth - 1;
+    cursor->saved[d] = cursor->next;
+    printf("{\"ok\":true,\"frame_id\":%d,\"pos\":%d,\"depth\":%d,\"saved_bytes\":%llu}\n",
+           fid, rt->pos, rt->minsky_depth, (unsigned long long)rt->minsky_stack[d].saved_bytes);
+  } else if (!strcmp(mode, "minsky_pop")) {
+    uint64_t bytes;
+    if (g4_minsky_pop(rt, &bytes) || cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
+    cursor->next = cursor->saved[rt->minsky_depth];
+    printf("{\"ok\":true,\"pos\":%d,\"depth\":%d,\"restored_bytes\":%llu}\n",
+           rt->pos, rt->minsky_depth, (unsigned long long)bytes);
+  } else if (!strcmp(mode, "minsky_commit")) {
+    if (g4_minsky_commit(rt)) return -1;
+    printf("{\"ok\":true,\"pos\":%d,\"depth\":%d}\n", rt->pos, rt->minsky_depth);
+  } else if (!strcmp(mode, "load_lora_dir") || !strcmp(mode, "load_lora_file") || !strcmp(mode, "detach_lora")) {
+    // HIGH-5: Invalidate/reset live KV, pending token cursor, and active Minsky frames on any
+    // weight transition (including failed adapter replacement) so mixed-weight KV can never occur.
+    cursor->next = -1;
+    for (int i = 0; i < G4_MINSKY_MAX_DEPTH; i++) cursor->saved[i] = -1;
+    g4_rt_detach_lora(rt);
+    g4_lora_free(ad);
+    if (g4_rt_reset_checked(rt) != 0 || cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
+    if (!strcmp(mode, "detach_lora")) {
+      puts("{\"ok\":true,\"pos\":0,\"depth\":0}");
+      return 0;
+    }
+    const char* path = g4_req_str(req, "path", NULL);
+    if (!path || !*path) return -1;
+    double io = 0, h2d = 0;
+    int rc = !strcmp(mode, "load_lora_dir") ? g4_lora_load_lane_b_dir(path, rt, ad, &io, &h2d)
+                                            : g4_lora_load_file(path, rt, ad, &io, &h2d);
+    if (rc) {
+      g4_lora_free(ad);
+      (void)g4_rt_reset_checked(rt);
+      (void)cuStreamSynchronize(rt->gc.stream);
+      return -1;
+    }
+    g4_rt_attach_lora(rt, ad);
+    if (cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
+    printf("{\"ok\":true,\"pos\":0,\"depth\":0,\"rank\":%d,\"alpha\":%.9g,\"scale\":%.9g,\"flags\":%u,\"io_ms\":%.6f,\"h2d_ms\":%.6f}\n",
+           ad->rank, ad->alpha, ad->scale, ad->flags, io, h2d);
+  } else if (!strcmp(mode, "prefill_continue")) {
+    const char* prompt = g4_req_str(req, "prompt", NULL);
+    int special = g4_req_bool(req, "parse_special", 0);
+    if (!prompt || special < 0) return -1;
+    int n = g4_tok_encode_ex(&rt->meta.tok, prompt, 0, special, ids, cap);
+    if (n <= 0 || n >= cap || n > rt->ctx_cap - rt->pos) return -1;
+    cursor->next = -1;
+    if (g4_prefill_ids(rt, ids, n, &cursor->next, NULL)) return -1;
+    printf("{\"ok\":true,\"added_tokens\":%d,\"pos\":%d,\"next_token\":%d}\n", n, rt->pos, cursor->next);
+  } else if (!strcmp(mode, "extract_l25")) {
+    return g4_cli_extract(rt, req, ids, cap, cursor);
+  } else if (!strcmp(mode, "generate_rf")) {
+    return g4_cli_generate_rf(rt, req, ids, cap, cursor);
+  } else {
+    return 1;
+  }
+  return 0;
+}
+
 // ---- Unified CLI Entry Point (`engine_gpu --gemma4 ...`) --------------------
-static inline int llb_gemma4_main(int argc, char** argv) {
+static inline int g4_run_cli(int argc, char** argv) {
   const char* gguf_path = getenv("LLB_GGUF");
   const char* mmproj_path = NULL;
   const char* prompt = NULL;
@@ -3647,12 +4688,46 @@ static inline int llb_gemma4_main(int argc, char** argv) {
   int32_t* gids = (int32_t*)malloc(65536 * sizeof(int32_t));
   if (!pids || !gids) { free(pids); free(gids); g4_rt_free(rt); free(rt); return 1; }
 
-  while (g4_readline(&line, &lcap, stdin) > 0) {
+  G4LoraAdapter cli_lora = {0};
+  G4CliCursor cursor = { .next = -1 };
+  ssize_t nread;
+  while ((nread = g4_readline(&line, &lcap, stdin)) != -1) {
+    if (nread == -2) {
+      puts("{\"ok\":false,\"error\":\"request line exceeds max size\"}");
+      fflush(stdout);
+      continue;
+    }
+    if (nread == -3) {
+      puts("{\"ok\":false,\"error\":\"embedded NUL byte in json request\"}");
+      fflush(stdout);
+      continue;
+    }
     g4_gpu_cancelled = 0;
     const char* jerr = NULL;
     jv* req = json_parse(line, &jerr);
-    if (!req || req->type != J_OBJ) { json_free(req); continue; }
+    if (!req || req->type != J_OBJ) {
+      json_free(req);
+      fputs("{\"ok\":false,\"error\":", stdout);
+      g4_json_escape_print(stdout, jerr ? jerr : "invalid json request");
+      fputs("}\n", stdout);
+      fflush(stdout);
+      continue;
+    }
     const jv* mode_j = json_get(req, "mode");
+    if (mode_j && mode_j->type == J_STR) {
+      int rc = g4_cli_command(rt, req, mode_j->str, pids, 131072, &cursor, &cli_lora);
+      if (rc <= 0) {
+        if (rc < 0) {
+          fputs("{\"ok\":false,\"error\":\"command failed\",\"mode\":", stdout);
+          g4_json_escape_print(stdout, mode_j->str);
+          fputs("}\n", stdout);
+        }
+        fflush(stdout);
+        json_free(req);
+        continue;
+      }
+    }
+    cursor.next = -1;
     if (mode_j && mode_j->type == J_STR && !strcmp(mode_j->str, "bench")) {
       const jv* pp_j = json_get(req, "pp");
       const jv* tg_j = json_get(req, "tg");
@@ -3671,7 +4746,11 @@ static inline int llb_gemma4_main(int argc, char** argv) {
         json_free(req); continue;
       }
       int sv_ex = rt->exact_mode;
-      if (tier_b && tier_b->type == J_STR && !strcmp(tier_b->str, "exact")) rt->exact_mode = 1;
+      int want_ex = (tier_b && tier_b->type == J_STR && !strcmp(tier_b->str, "exact")) ? 1 : sv_ex;
+      if (g4_rt_set_exact_mode(rt, want_ex, err, sizeof err) != 0) {
+        fputs("{\"error\":\"exact mode switch failed\"}\n", stdout); fflush(stdout);
+        json_free(req); continue;
+      }
       pids[0] = rt->meta.hp.bos_token_id;
       for (int i = 1; i < bpp; i++) pids[i] = 1000 + (i % 500);
       int32_t tok = 0;
@@ -3701,7 +4780,7 @@ static inline int llb_gemma4_main(int argc, char** argv) {
       }
       int gr = rt->dec_graph_ready[rt->exact_mode ? 1 : 0];
       int ex = rt->exact_mode;
-      rt->exact_mode = sv_ex;
+      (void)g4_rt_set_exact_mode(rt, sv_ex, err, sizeof err);
       if (!w_ok) {
         fputs("{\"error\":\"bench failed\"}\n", stdout);
       } else {
@@ -3757,12 +4836,16 @@ static inline int llb_gemma4_main(int argc, char** argv) {
     }
 
     int saved_exact = rt->exact_mode;
-    if (tier_j && tier_j->type == J_STR && !strcmp(tier_j->str, "exact")) rt->exact_mode = 1;
+    int req_exact = (tier_j && tier_j->type == J_STR && !strcmp(tier_j->str, "exact")) ? 1 : saved_exact;
+    if (g4_rt_set_exact_mode(rt, req_exact, err, sizeof err) != 0) {
+      fputs("{\"error\":\"exact mode switch failed\"}\n", stdout); fflush(stdout);
+      json_free(req); continue;
+    }
 
     g4_rt_reset(rt);
     int32_t next_tok = 0;
     if (g4_prefill_ids(rt, pids, pn, &next_tok, NULL) != 0) {
-      rt->exact_mode = saved_exact;
+      (void)g4_rt_set_exact_mode(rt, saved_exact, err, sizeof err);
       fputs("{\"error\":\"prefill failed\"}\n", stdout); fflush(stdout);
       json_free(req); continue;
     }
@@ -3771,7 +4854,7 @@ static inline int llb_gemma4_main(int argc, char** argv) {
     const char* finish = "length";
     size_t full_cap = 4096, full_n = 0;
     char* full = (char*)malloc(full_cap);
-    if (!full) { rt->exact_mode = saved_exact; json_free(req); break; }
+    if (!full) { (void)g4_rt_set_exact_mode(rt, saved_exact, err, sizeof err); json_free(req); break; }
     full[0] = 0;
 
     while (gn < max_n) {
@@ -3805,7 +4888,7 @@ static inline int llb_gemma4_main(int argc, char** argv) {
       if (g4_forward_chunk(rt, &next_tok, 1, &nxt, NULL) != 0) break;
       next_tok = nxt;
     }
-    rt->exact_mode = saved_exact;
+    (void)g4_rt_set_exact_mode(rt, saved_exact, err, sizeof err);
 
     fputs("{\"prompt_ids\":[", stdout);
     for (int i = 0; i < pn; i++) fprintf(stdout, i ? ",%d" : "%d", pids[i]);
@@ -3819,10 +4902,16 @@ static inline int llb_gemma4_main(int argc, char** argv) {
     json_free(req);
   }
 
+  g4_rt_detach_lora(rt);
+  g4_lora_free(&cli_lora);
   free(pids); free(gids); free(line);
   g4_rt_free(rt);
   free(rt);
   return 0;
+}
+
+static inline int llb_gemma4_main(int argc, char** argv) {
+  return g4_run_cli(argc, argv);
 }
 
 #endif // LLB_GEMMA4_H

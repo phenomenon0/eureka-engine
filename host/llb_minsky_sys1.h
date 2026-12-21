@@ -398,37 +398,63 @@ static inline int q4_msys_cand_cmp_desc(const void* a, const void* b) {
   return (ia < ib) ? -1 : (ia > ib ? 1 : 0);
 }
 
+static inline int q4_msys_grow_ids(int32_t** buf, int* cap, int need) {
+  if (need < 0) return -1;
+  if (need <= *cap) return 0;
+  int nc = (*cap > 0) ? *cap : 64;
+  while (nc < need) {
+    if (nc > INT_MAX / 2) { nc = need; break; }
+    nc *= 2;
+  }
+  int32_t* nb = (int32_t*)realloc(*buf, (size_t)nc * sizeof(int32_t));
+  if (!nb) return -1;
+  *buf = nb;
+  *cap = nc;
+  return 0;
+}
+
 static inline int32_t q4_msys_sample_logits(const float* logits, int V,
                                             double temp, int top_k, double top_p,
                                             uint64_t* rng_state) {
   if (!logits || V <= 0) return 0;
   if (temp <= 1e-6) {
     int32_t best_id = 0;
-    float best_v = logits[0];
-    for (int i = 1; i < V; i++) {
-      if (logits[i] > best_v) { best_v = logits[i]; best_id = i; }
+    float best_v = -INFINITY;
+    int found = 0;
+    for (int i = 0; i < V; i++) {
+      float v = logits[i];
+      if (!isfinite(v)) continue;
+      if (!found || v > best_v) { best_v = v; best_id = (int32_t)i; found = 1; }
     }
     return best_id;
   }
 
   double inv_t = 1.0 / temp;
   if (top_k <= 0 && top_p >= 1.0) {
-    float max_l = logits[0];
-    for (int i = 1; i < V; i++) if (logits[i] > max_l) max_l = logits[i];
-    double sum = 0.0;
+    float max_l = -INFINITY;
+    int found = 0;
     for (int i = 0; i < V; i++) {
-      double p = exp(((double)logits[i] - (double)max_l) * inv_t);
-      if (isfinite(p)) sum += p;
+      float v = logits[i];
+      if (isfinite(v) && (!found || v > max_l)) { max_l = v; found = 1; }
     }
-    if (!(sum > 0.0)) return 0;
+    if (!found) return 0;
+    double sum = 0.0;
+    int32_t last_fin = 0;
+    for (int i = 0; i < V; i++) {
+      if (!isfinite(logits[i])) continue;
+      double p = exp(((double)logits[i] - (double)max_l) * inv_t);
+      if (isfinite(p)) { sum += p; last_fin = (int32_t)i; }
+    }
+    if (!(sum > 0.0)) return last_fin;
     double r = ((double)(q4_msys_rng_next(rng_state) >> 11) * (1.0 / 9007199254740992.0)) * sum;
     double acc = 0.0;
     for (int i = 0; i < V; i++) {
+      if (!isfinite(logits[i])) continue;
       double p = exp(((double)logits[i] - (double)max_l) * inv_t);
       if (isfinite(p)) acc += p;
       if (acc >= r) return (int32_t)i;
     }
-    return (int32_t)(V - 1);
+    return last_fin;
   }
 
   // Top-K / Top-P nucleus sampling using bounded top-K heap/scan (K <= 1024)
@@ -441,9 +467,10 @@ static inline int32_t q4_msys_sample_logits(const float* logits, int V,
   }
   int n = 0;
   int min_idx = 0;
-  float min_val = 1e30f;
+  float min_val = INFINITY;
   for (int i = 0; i < V; i++) {
     float v = logits[i];
+    if (!isfinite(v)) continue;
     if (n < K) {
       cands[n].id = (int32_t)i;
       cands[n].val = v;
@@ -458,6 +485,7 @@ static inline int32_t q4_msys_sample_logits(const float* logits, int V,
       }
     }
   }
+  if (n == 0) { free(cands); return 0; }
   qsort(cands, (size_t)n, sizeof(Q4MsysCand), q4_msys_cand_cmp_desc);
 
   double max_l = (double)cands[0].val;
@@ -529,7 +557,8 @@ static inline ssize_t q4_msys_find_stop(const char* buf, size_t len, size_t prev
     size_t sl = strlen(s);
     if (sl == 0 || sl > len) continue;
     size_t start = (prev_len >= sl - 1u) ? (prev_len - (sl - 1u)) : 0u;
-    const char* m = strstr(buf + start, s);
+    if (start > len - sl) continue;
+    const char* m = (const char*)memmem(buf + start, len - start, s, sl);
     if (m) {
       ssize_t pos = (ssize_t)(m - buf);
       if (best < 0 || pos < best) best = pos;
@@ -611,6 +640,15 @@ static inline void q4_msys_op_reset(Q4Runtime* rt, Q4MinskySession* s, const jv*
       q4_minsky_stack_free(&s->stack);
       s->initialized = 0;
     }
+    // Always wipe KV and logical session state before attempting stack realloc so a failed
+    // realloc can never leave stale pre-reset KV state alive on the next lazy init.
+    q4_rt_reset(rt);
+    s->tok_len         = 0;
+    s->next_tok        = 0;
+    s->has_next_tok    = 0;
+    s->has_last_logits = 0;
+    memset(s->saved_next_tok, 0, sizeof(s->saved_next_tok));
+    memset(s->saved_has_next_tok, 0, sizeof(s->saved_has_next_tok));
     int rc = q4_msys_stack_init_adapter(s, rt, max_depth, tier, snap_fmt);
     if (rc != LLB_MR_OK) {
       q4_msys_emit_err(fp, rc == LLB_MR_ERR_OOM ? 503 : 400,
@@ -620,16 +658,15 @@ static inline void q4_msys_op_reset(Q4Runtime* rt, Q4MinskySession* s, const jv*
     }
   } else {
     q4_minsky_stack_reset(&s->stack);
+    q4_rt_reset(rt);
+    s->tok_len         = 0;
+    s->next_tok        = 0;
+    s->has_next_tok    = 0;
+    s->has_last_logits = 0;
+    memset(s->saved_next_tok, 0, sizeof(s->saved_next_tok));
+    memset(s->saved_has_next_tok, 0, sizeof(s->saved_has_next_tok));
   }
-
-  q4_rt_reset(rt);
-  s->invalidated     = 0;
-  s->tok_len         = 0;
-  s->next_tok        = 0;
-  s->has_next_tok    = 0;
-  s->has_last_logits = 0;
-  memset(s->saved_next_tok, 0, sizeof(s->saved_next_tok));
-  memset(s->saved_has_next_tok, 0, sizeof(s->saved_has_next_tok));
+  s->invalidated = 0;
 
   sb o = {0};
   sb_fmt(&o, "{\"ok\":true,\"pos\":%d,\"depth\":%d,\"max_depth\":%d,\"ctx_cap\":%d,\"tier\":",
@@ -690,7 +727,7 @@ static inline void q4_msys_op_prefill(Q4Runtime* rt, Q4MinskySession* s, const j
                      erc == -2 ? "prefill text exceeds max allowed length" : "tokenization failed");
     return;
   }
-  if (s->tok_len + n_ids > rt->opts.ctx_cap) {
+  if ((int64_t)s->tok_len + (int64_t)n_ids > (int64_t)rt->opts.ctx_cap) {
     free(ids);
     q4_msys_emit_err(fp, 400, "prefill exceeds ctx_cap");
     return;
@@ -787,7 +824,7 @@ static inline void q4_msys_op_push(Q4Runtime* rt, Q4MinskySession* s, const jv* 
       q4_msys_emit_err(fp, erc == -2 ? 413 : 500, "failed tokenizing prefill_text");
       return;
     }
-    if (s->tok_len + p_n > rt->opts.ctx_cap) {
+    if ((int64_t)s->tok_len + (int64_t)p_n > (int64_t)rt->opts.ctx_cap) {
       free(p_ids);
       q4_msys_emit_err(fp, 400, "push prefill_text exceeds ctx_cap");
       return;
@@ -911,7 +948,7 @@ static inline void q4_msys_op_pop(Q4Runtime* rt, Q4MinskySession* s, const jv* r
       q4_msys_emit_err(fp, erc == -2 ? 413 : 500, "failed tokenizing commit_text");
       return;
     }
-    if (saved_pos + commit_n > rt->opts.ctx_cap) {
+    if ((int64_t)saved_pos + (int64_t)commit_n > (int64_t)rt->opts.ctx_cap) {
       free(commit_ids);
       q4_msys_emit_err(fp, 400, "commit_text exceeds ctx_cap");
       return;
@@ -1123,6 +1160,8 @@ static inline void q4_msys_op_spill_load(Q4Runtime* rt, Q4MinskySession* s, cons
       return;
     }
     saved_pos = rt->pos;
+    int32_t prev_next = s->next_tok;
+    int prev_has_next = s->has_next_tok;
     int pushed = 0;
     int d_idx = s->stack.depth;
     if (push_recovery) {
@@ -1152,6 +1191,15 @@ static inline void q4_msys_op_spill_load(Q4Runtime* rt, Q4MinskySession* s, cons
         s->tok_len         = saved_pos;
         s->next_tok        = s->saved_next_tok[d_idx];
         s->has_next_tok    = s->saved_has_next_tok[d_idx];
+        s->has_last_logits = 0;
+      } else {
+        s->tok_len = rt->pos;
+        if (rt->pos == saved_pos) {
+          s->next_tok     = prev_next;
+          s->has_next_tok = prev_has_next;
+        } else {
+          s->has_next_tok = 0;
+        }
         s->has_last_logits = 0;
       }
       free(text); free(copy_toks);
@@ -1561,6 +1609,11 @@ static inline void q4_msys_op_generate_structured(Q4Runtime* rt, Q4MinskySession
       q4_msys_emit_err(fp, 400, "invalid n_items structured parameters");
       return;
     }
+    if (reg_rem == reg_id || reg_rem == reg_budget || reg_rem == reg_count ||
+        reg_id == reg_budget || reg_id == reg_count || reg_budget == reg_count) {
+      q4_msys_emit_err(fp, 400, "n_items registers (reg_rem, reg_id, reg_budget, reg_count) must be distinct");
+      return;
+    }
     if (q4_mj_build_n_items_prog(&prog, &rt->meta.tok, reg_rem, reg_id, reg_budget, reg_count,
                                  slot_budget, min_tokens) != LLB_MJ_OK) {
       q4_msys_emit_err(fp, 500, "failed building n_items automaton");
@@ -1610,6 +1663,9 @@ static inline void q4_msys_op_generate_structured(Q4Runtime* rt, Q4MinskySession
   }
 
   if (res.n_tokens > 0 && q4_msys_tok_append(s, res.out_tokens, res.n_tokens) != 0) {
+    if (s->tok_len < rt->pos) s->invalidated = 1;
+    s->has_next_tok    = 0;
+    s->has_last_logits = 0;
     q4_mj_result_free(&res);
     q4_msys_emit_err(fp, 503, "OOM recording structured output tokens");
     return;
@@ -1868,6 +1924,13 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
     return;
   }
 
+  if (temperature > 0.0 && !flushed_logits_ready && !(s->has_last_logits && s->last_logits)) {
+    free(sample_logits);
+    q4_msys_emit_err(fp, 400,
+                     "temperature > 0 requires prefill with capture_logits=true (or unsynced tokens) to sample token 0");
+    return;
+  }
+
   if (wrapup_on && has_budget_init) {
     (void)llb_minsky_set(&s->stack.vm, budget_reg, budget_init);
   }
@@ -1893,11 +1956,9 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
   sb out_text = {0};
   int32_t cur_tok = s->next_tok;
   if (temperature > 0.0) {
-    if (flushed_logits_ready) {
-      cur_tok = q4_msys_sample_logits(sample_logits, V, temperature, top_k, top_p, &rng_state);
-    } else if (s->has_last_logits && s->last_logits) {
-      cur_tok = q4_msys_sample_logits(s->last_logits, V, temperature, top_k, top_p, &rng_state);
-    }
+    cur_tok = flushed_logits_ready
+        ? q4_msys_sample_logits(sample_logits, V, temperature, top_k, top_p, &rng_state)
+        : q4_msys_sample_logits(s->last_logits, V, temperature, top_k, top_p, &rng_state);
   }
 
   int need_forward_before_cur = 0; // 1 once we've emitted a token into s->tokens and need next pred
@@ -1995,15 +2056,22 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
         }
         out_text.n = keep_len;
         if (out_text.p) out_text.p[keep_len] = '\0';
-        // Keep only the retained prefix tokens in session state if stop matched mid-token
+        // Keep only the retained prefix tokens in session state if stop matched mid-token.
+        // Note: if keep_len < prev_tlen (multi-token stop spanned an already-forwarded token),
+        // out_text is trimmed for display while s->tokens/rt->pos retain the committed token.
         if (keep_len > prev_tlen) {
           int32_t* pfx_ids = NULL; int pfx_n = 0;
           if (q4_msys_encode_alloc(&rt->meta.tok, out_text.p + prev_tlen, 0, &pfx_ids, &pfx_n) == 0 && pfx_n > 0) {
-            if (s->tok_len + pfx_n <= rt->opts.ctx_cap) {
-              (void)q4_msys_tok_append(s, pfx_ids, pfx_n);
-              for (int pi = 0; pi < pfx_n && out_n < out_cap; pi++) out_ids[out_n++] = pfx_ids[pi];
+            if ((int64_t)s->tok_len + (int64_t)pfx_n <= (int64_t)rt->opts.ctx_cap &&
+                out_n <= INT_MAX - pfx_n &&
+                q4_msys_grow_ids(&out_ids, &out_cap, out_n + pfx_n) == 0 &&
+                q4_msys_tok_append(s, pfx_ids, pfx_n) == 0) {
+              for (int pi = 0; pi < pfx_n; pi++) out_ids[out_n++] = pfx_ids[pi];
               free_n += pfx_n;
               s->has_next_tok = 0;
+            } else {
+              out_text.n = prev_tlen;
+              if (out_text.p) out_text.p[prev_tlen] = '\0';
             }
           }
           free(pfx_ids);
@@ -2013,15 +2081,15 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
       }
     }
 
-    if (out_n >= out_cap) {
-      out_cap *= 2;
-      int32_t* ni = (int32_t*)realloc(out_ids, (size_t)out_cap * sizeof(int32_t));
-      if (!ni) { finish_reason = "oom"; break; }
-      out_ids = ni;
+    if (out_n >= INT_MAX || q4_msys_grow_ids(&out_ids, &out_cap, out_n + 1) != 0 ||
+        q4_msys_tok_append(s, &cur_tok, 1) != 0) {
+      out_text.n = prev_tlen;
+      if (out_text.p) out_text.p[prev_tlen] = '\0';
+      finish_reason = "oom";
+      break;
     }
     out_ids[out_n++] = cur_tok;
     free_n++;
-    if (q4_msys_tok_append(s, &cur_tok, 1) != 0) { finish_reason = "oom"; break; }
     s->has_next_tok    = 0;
     s->has_last_logits = 0;
     need_forward_before_cur = 1;
@@ -2032,12 +2100,15 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
     finish_reason = "budget_wrapup";
     // Find the LAST occurrence of only_if_unclosed (e.g. "</think>") in out_text
     const char* closed_ptr = NULL;
-    if (only_if_unclosed && *only_if_unclosed && out_text.p) {
+    if (only_if_unclosed && *only_if_unclosed && out_text.p && out_text.n > 0) {
       size_t ulen = strlen(only_if_unclosed);
       const char* scan = out_text.p;
-      while ((scan = strstr(scan, only_if_unclosed)) != NULL) {
-        closed_ptr = scan;
-        scan += ulen;
+      const char* end = out_text.p + out_text.n;
+      while (scan + ulen <= end) {
+        const char* hit = (const char*)memmem(scan, (size_t)(end - scan), only_if_unclosed, ulen);
+        if (!hit) break;
+        closed_ptr = hit;
+        scan = hit + ulen;
       }
     }
     const char* inject_str = NULL;
@@ -2045,18 +2116,21 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
     if (!closed_ptr) {
       inject_str = wrapup_text;
     } else {
+      const char* end = out_text.p + out_text.n;
       const char* after_think = closed_ptr + strlen(only_if_unclosed);
       // Find the LAST \boxed{ after </think> and verify balanced brace depth == 0
       // (so nested LaTeX like \boxed{\frac{1}{2 is NOT mistaken for a closed \boxed{...}!)
       const char* last_bx = NULL;
       const char* bscan = after_think;
-      while ((bscan = strstr(bscan, "\\boxed{")) != NULL) {
-        last_bx = bscan;
-        bscan += 7;
+      while (bscan + 7u <= end) {
+        const char* hit = (const char*)memmem(bscan, (size_t)(end - bscan), "\\boxed{", 7u);
+        if (!hit) break;
+        last_bx = hit;
+        bscan = hit + 7u;
       }
       if (last_bx) {
         int bdepth = 1;
-        for (const char* q = last_bx + 7; *q; q++) {
+        for (const char* q = last_bx + 7; q < end; q++) {
           if (*q == '{') bdepth++;
           else if (*q == '}') {
             bdepth--;
@@ -2072,11 +2146,12 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
       int32_t* w_ids = NULL;
       int w_n = 0;
       if (q4_msys_encode_alloc(&rt->meta.tok, inject_str, 1, &w_ids, &w_n) == 0 && w_n > 0) {
-        if (s->tok_len + w_n <= rt->opts.ctx_cap) {
-          if (out_n + w_n > out_cap) {
-            out_cap = out_n + w_n + wrapup_tokens + 32;
-            int32_t* ni = (int32_t*)realloc(out_ids, (size_t)out_cap * sizeof(int32_t));
-            if (ni) out_ids = ni;
+        if ((int64_t)s->tok_len + (int64_t)w_n <= (int64_t)rt->opts.ctx_cap &&
+            out_n <= INT_MAX - w_n) {
+          int64_t want64 = (int64_t)out_n + (int64_t)w_n + (int64_t)wrapup_tokens + 32;
+          int want = (want64 > (int64_t)INT_MAX) ? (out_n + w_n) : (int)want64;
+          if (q4_msys_grow_ids(&out_ids, &out_cap, want) != 0) {
+            (void)q4_msys_grow_ids(&out_ids, &out_cap, out_n + w_n);
           }
           if (out_n + w_n <= out_cap && q4_msys_tok_append(s, w_ids, w_n) == 0) {
             for (int i = 0; i < w_n; i++) {
@@ -2159,11 +2234,16 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
               if (keep_len > prev_tlen) {
                 int32_t* pfx_ids = NULL; int pfx_n = 0;
                 if (q4_msys_encode_alloc(&rt->meta.tok, out_text.p + prev_tlen, 0, &pfx_ids, &pfx_n) == 0 && pfx_n > 0) {
-                  if (s->tok_len + pfx_n <= rt->opts.ctx_cap) {
-                    (void)q4_msys_tok_append(s, pfx_ids, pfx_n);
-                    for (int pi = 0; pi < pfx_n && out_n < out_cap; pi++) out_ids[out_n++] = pfx_ids[pi];
+                  if ((int64_t)s->tok_len + (int64_t)pfx_n <= (int64_t)rt->opts.ctx_cap &&
+                      out_n <= INT_MAX - pfx_n &&
+                      q4_msys_grow_ids(&out_ids, &out_cap, out_n + pfx_n) == 0 &&
+                      q4_msys_tok_append(s, pfx_ids, pfx_n) == 0) {
+                    for (int pi = 0; pi < pfx_n; pi++) out_ids[out_n++] = pfx_ids[pi];
                     wrapup_free_n += pfx_n;
                     s->has_next_tok = 0;
+                  } else {
+                    out_text.n = prev_tlen;
+                    if (out_text.p) out_text.p[prev_tlen] = '\0';
                   }
                 }
                 free(pfx_ids);
@@ -2172,15 +2252,15 @@ static inline void q4_msys_op_generate(Q4Runtime* rt, Q4MinskySession* s, const 
             }
           }
 
-          if (out_n >= out_cap) {
-            out_cap *= 2;
-            int32_t* ni = (int32_t*)realloc(out_ids, (size_t)out_cap * sizeof(int32_t));
-            if (!ni) break;
-            out_ids = ni;
+          if (out_n >= INT_MAX || q4_msys_grow_ids(&out_ids, &out_cap, out_n + 1) != 0 ||
+              q4_msys_tok_append(s, &wtok, 1) != 0) {
+            out_text.n = prev_tlen;
+            if (out_text.p) out_text.p[prev_tlen] = '\0';
+            finish_reason = "oom";
+            break;
           }
           out_ids[out_n++] = wtok;
           wrapup_free_n++;
-          if (q4_msys_tok_append(s, &wtok, 1) != 0) break;
           s->has_next_tok    = 0;
           s->has_last_logits = 0;
           wu_need_fwd = 1;

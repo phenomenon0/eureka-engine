@@ -7,7 +7,7 @@ typedef struct jv {
     int b;              // J_BOOL
     double num;         // J_NUM
     char *raw;          // J_NUM: the literal text as written (kev renders numbers with dump())
-    char *str;          // J_STR (utf-8, NUL terminated; \u0000 not supported)
+    char *str;          // J_STR (utf-8, NUL terminated; \u0000 and lone surrogates mapped to U+FFFD)
     size_t n;           // J_ARR / J_OBJ: item count
     struct jv **items;  // J_ARR / J_OBJ values
     char **keys;        // J_OBJ keys, insertion order

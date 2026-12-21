@@ -22,6 +22,12 @@ extern "C" {
 #define LLB_MINSKY_MAX_FRAMES     64
 #define LLB_MINSKY_SPILL_INIT_CAP 64
 
+#ifndef COWRIE_QUARANTINE_PROPAGATED
+#define COWRIE_QUARANTINE_PROPAGATED              0u
+#define COWRIE_QUARANTINE_LEVEL1_ATTENTION        1u
+#define COWRIE_QUARANTINE_LEVEL2_NON_INTERFERENCE 2u
+#endif
+
 typedef enum {
   LLB_MR_OK              =  0,
   LLB_MR_ERR_ARG         = -1,
@@ -41,6 +47,11 @@ typedef struct {
   uint32_t offset;     // starting index in LlbMinskyVM::spill_tokens
   uint32_t length;     // number of int32_t tokens stored
   uint32_t tag;        // caller-assigned frame tag
+  // Optional Cowrie v2 provenance (zero-initialized by llb_minsky_spill_store)
+  uint8_t  cowrie_cid[34];
+  uint8_t  cowrie_authority;
+  uint64_t cwwal_seq;
+  uint8_t  has_cowrie_meta;
 } LlbMinskySpillEntry;
 
 // ---- Bounded LIFO Call-Stack Frame Metadata ---------------------------------
@@ -56,6 +67,12 @@ typedef struct {
 // ---- Standalone C11 Minsky Register Machine VM ------------------------------
 typedef struct {
   int64_t R[LLB_MINSKY_NUM_REGS];
+
+  // Two-Level Physical Quarantine taint tracking (bit r => R[r] tainted)
+  uint32_t R_taint_mask;
+  uint32_t R_taint_stack[LLB_MINSKY_MAX_FRAMES];
+  uint8_t  frame_tainted[LLB_MINSKY_MAX_FRAMES];
+  uint8_t  root_tainted;
 
   LlbMinskyFrameMeta frames[LLB_MINSKY_MAX_FRAMES];
   int                sp;
@@ -110,6 +127,10 @@ static inline void llb_minsky_vm_free(LlbMinskyVM* vm) {
 static inline void llb_minsky_vm_reset(LlbMinskyVM* vm) {
   if (!vm) return;
   memset(vm->R, 0, sizeof(vm->R));
+  vm->R_taint_mask         = 0u;
+  memset(vm->R_taint_stack, 0, sizeof(vm->R_taint_stack));
+  memset(vm->frame_tainted, 0, sizeof(vm->frame_tainted));
+  vm->root_tainted         = 0u;
   memset(vm->frames, 0, sizeof(vm->frames));
   vm->sp                   = 0;
   vm->next_frame_id        = 1u;
@@ -127,10 +148,21 @@ static inline int llb_minsky_reg_valid(int reg) {
   return reg >= 0 && reg < LLB_MINSKY_NUM_REGS;
 }
 
+static inline int llb_minsky_active_frame_tainted(const LlbMinskyVM* vm) {
+  if (!vm) return 0;
+  if (vm->sp > 0 && vm->sp <= LLB_MINSKY_MAX_FRAMES) {
+    return vm->frame_tainted[vm->sp - 1] != 0u;
+  }
+  return vm->root_tainted != 0u;
+}
+
 static inline int llb_minsky_set(LlbMinskyVM* vm, int reg, int64_t val) {
   if (!vm) return LLB_MR_ERR_ARG;
   if (!llb_minsky_reg_valid(reg)) return LLB_MR_ERR_BAD_REG;
   vm->R[reg] = val;
+  if (llb_minsky_active_frame_tainted(vm)) {
+    vm->R_taint_mask |= (1u << (unsigned)reg);
+  }
   vm->ops_executed++;
   return LLB_MR_OK;
 }
@@ -150,6 +182,9 @@ static inline int llb_minsky_inc(LlbMinskyVM* vm, int reg) {
     return LLB_MR_ERR_OVERFLOW;
   }
   vm->R[reg] = next;
+  if (llb_minsky_active_frame_tainted(vm)) {
+    vm->R_taint_mask |= (1u << (unsigned)reg);
+  }
   vm->ops_executed++;
   return LLB_MR_OK;
 }
@@ -161,6 +196,9 @@ static inline int llb_minsky_decjz(LlbMinskyVM* vm, int reg, int* out_is_zero) {
   if (!llb_minsky_reg_valid(reg)) return LLB_MR_ERR_BAD_REG;
   if (vm->R[reg] > 0) {
     vm->R[reg]--;
+    if (llb_minsky_active_frame_tainted(vm)) {
+      vm->R_taint_mask |= (1u << (unsigned)reg);
+    }
     *out_is_zero = 0;
   } else {
     *out_is_zero = 1;
@@ -184,6 +222,9 @@ static inline int llb_minsky_add(LlbMinskyVM* vm, int dst, int src) {
     return LLB_MR_ERR_OVERFLOW;
   }
   vm->R[dst] = next;
+  if (((vm->R_taint_mask >> (unsigned)src) & 1u) != 0u || llb_minsky_active_frame_tainted(vm)) {
+    vm->R_taint_mask |= (1u << (unsigned)dst);
+  }
   vm->ops_executed++;
   return LLB_MR_OK;
 }
@@ -196,6 +237,9 @@ static inline int llb_minsky_add_imm(LlbMinskyVM* vm, int dst, int64_t imm) {
     return LLB_MR_ERR_OVERFLOW;
   }
   vm->R[dst] = next;
+  if (llb_minsky_active_frame_tainted(vm)) {
+    vm->R_taint_mask |= (1u << (unsigned)dst);
+  }
   vm->ops_executed++;
   return LLB_MR_OK;
 }
@@ -208,6 +252,9 @@ static inline int llb_minsky_sub(LlbMinskyVM* vm, int dst, int src) {
     return LLB_MR_ERR_OVERFLOW;
   }
   vm->R[dst] = next;
+  if (((vm->R_taint_mask >> (unsigned)src) & 1u) != 0u || llb_minsky_active_frame_tainted(vm)) {
+    vm->R_taint_mask |= (1u << (unsigned)dst);
+  }
   vm->ops_executed++;
   return LLB_MR_OK;
 }
@@ -220,6 +267,9 @@ static inline int llb_minsky_sub_imm(LlbMinskyVM* vm, int dst, int64_t imm) {
     return LLB_MR_ERR_OVERFLOW;
   }
   vm->R[dst] = next;
+  if (llb_minsky_active_frame_tainted(vm)) {
+    vm->R_taint_mask |= (1u << (unsigned)dst);
+  }
   vm->ops_executed++;
   return LLB_MR_OK;
 }
@@ -253,15 +303,90 @@ static inline int llb_minsky_meta_push(LlbMinskyVM* vm, int32_t saved_pos, int32
   f->frame_id         = vm->next_frame_id++;
   f->tag              = tag;
   f->callee_save_mask = callee_save_mask;
-  if (callee_save_mask != 0u) {
-    memcpy(f->saved_regs, vm->R, sizeof(f->saved_regs));
-  } else {
-    memset(f->saved_regs, 0, sizeof(f->saved_regs));
-  }
+  memcpy(f->saved_regs, vm->R, sizeof(f->saved_regs));
+  vm->R_taint_stack[vm->sp] = vm->R_taint_mask;
+  vm->frame_tainted[vm->sp] = 0u;
   vm->sp++;
   vm->total_pushes++;
   vm->ops_executed++;
   return LLB_MR_OK;
+}
+
+// ---- Two-Level Physical Quarantine Helpers (Cowrie v2 Seam) -----------------
+static inline int llb_minsky_vm_taint_reg(LlbMinskyVM* vm, int reg) {
+  if (!vm) return LLB_MR_ERR_ARG;
+  if (!llb_minsky_reg_valid(reg)) return LLB_MR_ERR_BAD_REG;
+  vm->R_taint_mask |= (1u << (unsigned)reg);
+  return LLB_MR_OK;
+}
+
+static inline int llb_minsky_vm_mark_frame_tainted(LlbMinskyVM* vm) {
+  if (!vm) return LLB_MR_ERR_ARG;
+  if (vm->sp > 0 && vm->sp <= LLB_MINSKY_MAX_FRAMES) {
+    vm->frame_tainted[vm->sp - 1] = 1u;
+  } else {
+    vm->root_tainted = 1u;
+  }
+  return LLB_MR_OK;
+}
+
+// Evaluate Two-Level Physical Quarantine for the active top frame (vm->sp - 1) BEFORE llb_minsky_meta_pop:
+//   - Any newly tainted register outside callee_save_mask, or any already-tainted register outside
+//     callee_save_mask whose value was mutated during the child frame, forces regs_clean = 0.
+//   - If (cap_empty && regs_clean && world_clean): physically restores R[r] for callee_save_mask,
+//     restores R_taint_mask from R_taint_stack[top], clears frame_tainted[top], and returns
+//     COWRIE_QUARANTINE_LEVEL2_NON_INTERFERENCE (2) iff (budget_isolated && handle_opaque),
+//     else COWRIE_QUARANTINE_LEVEL1_ATTENTION (1).
+//   - Otherwise propagates taint into parent frame (frame_tainted[top-1] or root_tainted),
+//     preserves sticky R_taint_mask union, and returns COWRIE_QUARANTINE_PROPAGATED (0).
+static inline int llb_minsky_vm_pop_quarantine_verdict(
+    LlbMinskyVM* vm, uint32_t callee_save_mask,
+    int cap_empty, int world_clean, int budget_isolated, int handle_opaque) {
+  if (!vm || vm->sp <= 0 || vm->sp > LLB_MINSKY_MAX_FRAMES) {
+    return (int)COWRIE_QUARANTINE_PROPAGATED;
+  }
+  int idx = vm->sp - 1;
+  const LlbMinskyFrameMeta* f = &vm->frames[idx];
+  uint32_t saved_taint  = vm->R_taint_stack[idx];
+  uint32_t exposed_mask = ~callee_save_mask;
+  uint32_t newly_tainted = vm->R_taint_mask & ~saved_taint;
+
+  int regs_clean = 1;
+  if ((newly_tainted & exposed_mask) != 0u) {
+    regs_clean = 0;
+  }
+  for (int r = 0; r < LLB_MINSKY_NUM_REGS; r++) {
+    if (((exposed_mask >> (unsigned)r) & 1u) == 0u) continue;
+    if (vm->R[r] != f->saved_regs[r] &&
+        ((((vm->R_taint_mask >> (unsigned)r) & 1u) != 0u) || vm->frame_tainted[idx] != 0u)) {
+      regs_clean = 0;
+      vm->R_taint_mask |= (1u << (unsigned)r);
+    }
+  }
+
+  if (cap_empty && regs_clean && world_clean) {
+    if (callee_save_mask != 0u) {
+      for (int r = 0; r < LLB_MINSKY_NUM_REGS; r++) {
+        if (((callee_save_mask >> (unsigned)r) & 1u) != 0u) {
+          vm->R[r] = f->saved_regs[r];
+        }
+      }
+    }
+    vm->R_taint_mask       = saved_taint;
+    vm->frame_tainted[idx] = 0u;
+    return (budget_isolated && handle_opaque)
+        ? (int)COWRIE_QUARANTINE_LEVEL2_NON_INTERFERENCE
+        : (int)COWRIE_QUARANTINE_LEVEL1_ATTENTION;
+  }
+
+  // Quarantine failed -> propagate taint monotonically into parent frame
+  if (vm->frame_tainted[idx] != 0u || newly_tainted != 0u || !regs_clean) {
+    if (idx > 0) vm->frame_tainted[idx - 1] = 1u;
+    else         vm->root_tainted = 1u;
+  }
+  vm->R_taint_mask |= saved_taint;
+  vm->frame_tainted[idx] = 0u;
+  return (int)COWRIE_QUARANTINE_PROPAGATED;
 }
 
 static inline int llb_minsky_meta_pop(LlbMinskyVM* vm, LlbMinskyFrameMeta* out_meta) {
@@ -275,6 +400,13 @@ static inline int llb_minsky_meta_pop(LlbMinskyVM* vm, LlbMinskyFrameMeta* out_m
         vm->R[r] = f->saved_regs[r];
       }
     }
+  }
+  // Fail-closed: if caller popped without clearing frame_tainted via pop_quarantine_verdict,
+  // propagate child taint monotonically into parent frame.
+  if (vm->frame_tainted[vm->sp] != 0u) {
+    if (vm->sp > 0) vm->frame_tainted[vm->sp - 1] = 1u;
+    else            vm->root_tainted = 1u;
+    vm->frame_tainted[vm->sp] = 0u;
   }
   if (out_meta) *out_meta = *f;
   vm->total_pops++;
@@ -337,6 +469,7 @@ static inline int llb_minsky_spill_store(LlbMinskyVM* vm, const int32_t* tokens,
 
   int64_t handle = vm->next_handle++;
   LlbMinskySpillEntry* e = &vm->spill_entries[vm->spill_entry_len++];
+  memset(e, 0, sizeof(*e));
   e->handle    = handle;
   e->saved_pos = saved_pos;
   e->offset    = off;
@@ -344,9 +477,30 @@ static inline int llb_minsky_spill_store(LlbMinskyVM* vm, const int32_t* tokens,
   e->tag       = tag;
 
   vm->total_spilled_tokens += (uint64_t)n_tokens;
-  if (dst_reg >= 0) vm->R[dst_reg] = handle;
+  if (dst_reg >= 0) {
+    vm->R[dst_reg] = handle;
+    if (llb_minsky_active_frame_tainted(vm)) {
+      vm->R_taint_mask |= (1u << (unsigned)dst_reg);
+    }
+  }
   if (out_handle) *out_handle = handle;
   vm->ops_executed++;
+  return LLB_MR_OK;
+}
+
+static inline int llb_minsky_vm_spill_bind_cowrie(
+    LlbMinskyVM* vm, int64_t handle, const uint8_t cid_34[34],
+    uint8_t authority, uint64_t cwwal_seq) {
+  if (!vm || !cid_34) return LLB_MR_ERR_ARG;
+  if (handle <= 0) return LLB_MR_ERR_BAD_HANDLE;
+  uint64_t idx = (uint64_t)(handle - 1);
+  if (idx >= (uint64_t)vm->spill_entry_len) return LLB_MR_ERR_BAD_HANDLE;
+  LlbMinskySpillEntry* e = &vm->spill_entries[idx];
+  if (e->handle != handle) return LLB_MR_ERR_BAD_HANDLE;
+  memcpy(e->cowrie_cid, cid_34, 34u);
+  e->cowrie_authority = authority;
+  e->cwwal_seq        = cwwal_seq;
+  e->has_cowrie_meta  = 1u;
   return LLB_MR_OK;
 }
 

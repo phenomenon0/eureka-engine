@@ -340,13 +340,12 @@ static int run_memcheck_smoke(const char* gguf_path, int ctx_cap) {
   if (g4_forward_chunk(rt, &tok, 1, &tok, NULL) != 0) { fprintf(stderr, "[memcheck-smoke] post-pop graph dec fail\n"); goto cleanup; }
 
   // 3. Exact FP32 prefill (M=8) + Scalar-Folded single-buffer global K=V (with NaN-poisoned kv_k!)
-  rt->exact_mode = 1;
-  g4_rt_free_graphs(rt);
+  if (g4_rt_set_exact_mode(rt, 1, NULL, 0) != 0) { fprintf(stderr, "[memcheck-smoke] set_exact_mode(1) fail\n"); goto cleanup; }
   if (g4_rt_set_fold_mode(rt, 1) != 0) { fprintf(stderr, "[memcheck-smoke] fold mode fail\n"); goto cleanup; }
   for (int i = 0; i < rt->meta.hp.n_layer; i++) {
     if (!rt->layers[i].is_swa) {
       size_t gb = (size_t)rt->layers[i].kv_cap * (size_t)rt->layers[i].n_kv * (size_t)rt->layers[i].head_dim * 2u;
-      if (cuMemsetD16(rt->layers[i].kv_k, 0x7E00u, gb / 2u) != CUDA_SUCCESS) goto cleanup;
+      if (cuMemsetD16Async(rt->layers[i].kv_k, 0x7E00u, gb / 2u, rt->gc.stream) != CUDA_SUCCESS) goto cleanup;
     }
   }
   g4_rt_reset(rt);
@@ -355,15 +354,14 @@ static int run_memcheck_smoke(const char* gguf_path, int ctx_cap) {
   for (int i = 0; i < rt->meta.hp.n_layer; i++) {
     if (!rt->layers[i].is_swa) {
       size_t gb = (size_t)rt->layers[i].kv_cap * (size_t)rt->layers[i].n_kv * (size_t)rt->layers[i].head_dim * 2u;
-      if (cuMemsetD8(rt->layers[i].kv_k, 0, gb) != CUDA_SUCCESS) goto cleanup;
+      if (cuMemsetD8Async(rt->layers[i].kv_k, 0, gb, rt->gc.stream) != CUDA_SUCCESS) goto cleanup;
     }
   }
   if (g4_rt_set_fold_mode(rt, 0) != 0) goto cleanup;
 
   // 4. Immutable W_0 Shared-LoRA (r=64, 148.685 MB) + 7,680 B b_f loaded via Lane B flat export dir:
   //    Exercises g4_lora_a_bf16, g4_lora_b_bf16, g4_geglu_mul_inplace, g4_shexp_gu_geglu_f32_m1_lora, g4_router_topk8_bias_w32!
-  rt->exact_mode = 0;
-  g4_rt_free_graphs(rt);
+  if (g4_rt_set_exact_mode(rt, 0, NULL, 0) != 0) goto cleanup;
   G4LoraAdapter lay;
   if (g4_lora_calc_layout(rt, 64, &lay) != 0) goto cleanup;
   h_lora = (uint16_t*)calloc((size_t)(lay.total_lora_bytes / 2ull), sizeof(uint16_t));
@@ -543,8 +541,7 @@ int main(int argc, char** argv) {
                            g4_validate_swa_batch(rt, -1, 1) == -1 &&
                            g4_validate_swa_batch(rt, 1500, 0) == -1);
 
-  rt->exact_mode = 1;
-  g4_rt_free_graphs(rt);
+  if (g4_rt_set_exact_mode(rt, 1, NULL, 0) != 0) goto cleanup;
   int32_t tok_tmp = 0;
   // 1a. Oracle: prefill 0..1499, then 64 single-token B=1 steps (1500..1563)
   g4_rt_reset(rt);
@@ -613,8 +610,7 @@ int main(int argc, char** argv) {
   LogitDiff d1_m512_buggy = compare_logits(log_a, log_c, V);
 
   // 1e. Same-precision fast-mode M=512 vs 8x M=64 at pos0=1500 (both using TC-FA2 + IMMA on C=2048!)
-  rt->exact_mode = 0;
-  g4_rt_free_graphs(rt);
+  if (g4_rt_set_exact_mode(rt, 0, NULL, 0) != 0) goto cleanup;
   g4_rt_reset(rt);
   if (g4_prefill_ids(rt, prompt_ids, 1500, &tok_tmp, NULL) != 0) goto cleanup;
   for (int c = 0; c < 8; c++) {
@@ -645,8 +641,7 @@ int main(int argc, char** argv) {
   if (g4_minsky_reserve_frame(rt, 1, W) != 0) { fprintf(stderr, "reserve frame 1 (W=%d) fail\n", W); goto cleanup; }
 
   // 2a. Oracle at pos=1500: FULL native W=1024 KV hash + 16-step teacher-forced RET + 16-step greedy AR RET!
-  rt->exact_mode = 0;
-  g4_rt_free_graphs(rt);
+  if (g4_rt_set_exact_mode(rt, 0, NULL, 0) != 0) goto cleanup;
   g4_rt_reset(rt);
   if (g4_prefill_ids(rt, prompt_ids, 1500, &tok_tmp, NULL) != 0) goto cleanup;
   uint64_t h_glob_ora = hash_global_kv_prefix(rt, 1500);
@@ -839,9 +834,8 @@ int main(int argc, char** argv) {
   int chat_len = g4_encode_chat_turn(&rt->meta.tok, NULL, chat_q, 0, chat_ids, 512);
   if (chat_len < 16) { memcpy(chat_ids, prompt_ids, 64 * sizeof(int32_t)); chat_len = 64; }
 
-  rt->exact_mode = 1;
+  if (g4_rt_set_exact_mode(rt, 1, NULL, 0) != 0) goto cleanup;
   if (g4_rt_set_fold_mode(rt, 0) != 0) goto cleanup;
-  g4_rt_free_graphs(rt);
   g4_rt_reset(rt);
   int32_t dual_ar[32], fold_ar[32];
   if (g4_prefill_ids(rt, chat_ids, chat_len, &dual_ar[0], log_a) != 0) goto cleanup;
@@ -871,7 +865,7 @@ int main(int argc, char** argv) {
       free(h_exp);
       kv_k_poison_expected = (kv_k_poison_expected ^ exp_layer_h) * 1099511628211ull;
 
-      if (cuMemsetD16(L->kv_k, 0x7E00u, gbytes / 2u) != CUDA_SUCCESS) {
+      if (cuMemsetD16Async(L->kv_k, 0x7E00u, gbytes / 2u, rt->gc.stream) != CUDA_SUCCESS) {
         fprintf(stderr, "cuMemsetD16 poison failed layer %d\n", i);
         goto cleanup;
       }
@@ -906,8 +900,7 @@ int main(int argc, char** argv) {
   int exact_ar_match = 0;
   for (int s = 0; s < 32; s++) if (dual_ar[s] == fold_ar[s]) exact_ar_match++;
 
-  rt->exact_mode = 0;
-  g4_rt_free_graphs(rt);
+  if (g4_rt_set_exact_mode(rt, 0, NULL, 0) != 0) goto cleanup;
   g4_rt_reset(rt);
   if (g4_prefill_ids(rt, prompt_ids, 1500, &tok_tmp, NULL) != 0) goto cleanup;
   for (int w = 0; w < 3; w++) if (g4_forward_chunk(rt, &tok_tmp, 1, &tok_tmp, NULL) != 0) goto cleanup;
@@ -923,7 +916,7 @@ int main(int argc, char** argv) {
     if (!L->is_swa) {
       size_t gbytes = (size_t)L->kv_cap * (size_t)L->n_kv * (size_t)L->head_dim * 2u;
       kv_k_poison_after = (kv_k_poison_after ^ hash_device_range(L->kv_k, gbytes, rt->gc.stream)) * 1099511628211ull;
-      if (cuMemsetD8(L->kv_k, 0, gbytes) != CUDA_SUCCESS) goto cleanup;
+      if (cuMemsetD8Async(L->kv_k, 0, gbytes, rt->gc.stream) != CUDA_SUCCESS) goto cleanup;
     }
   }
   int kv_k_untouched = (kv_k_poison_before == kv_k_poison_expected &&
