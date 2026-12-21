@@ -654,6 +654,54 @@ static inline void ec_port_k_wn_vae_attn_1h(
   ec_hal_mark_host_dirty(out_bf16);
 }
 
+// --- 6. Z-Image-Turbo 6.15B S3-DiT Portable Helpers (Vulkan & Metal Un-Stub) ---
+static inline void ec_port_k_zi_post_rmsnorm_res(
+    cudaStream_t s, float *x, const float *sub_out,
+    const float *norm2_w, const float *gate_v, int N, int D, float eps) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(row, N)
+    const float *sr = sub_out + (long)row * D;
+    float *xr = x + (long)row * D;
+    float ss = 0.0f;
+    for (int c = 0; c < D; c++) ss += sr[c] * sr[c];
+    float inv = rsqrtf(ss / (float)D + eps);
+    for (int c = 0; c < D; c++) {
+      float o = sr[c] * inv * norm2_w[c];
+      if (gate_v) o *= tanhf(gate_v[c]);
+      xr[c] += o;
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(x);
+}
+
+static inline void ec_port_k_zi_precompute_rope_3d(
+    cudaStream_t s, const float *pos3, float *cos_out, float *sin_out, int N_tot, double theta) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(tok, N_tot)
+    for (int p = 0; p < 64; p++) {
+      float coord; int local, axis_dim;
+      if (p < 16)      { coord = pos3[tok * 3 + 0]; local = p;      axis_dim = 32; }
+      else if (p < 40) { coord = pos3[tok * 3 + 1]; local = p - 16; axis_dim = 48; }
+      else             { coord = pos3[tok * 3 + 2]; local = p - 40; axis_dim = 48; }
+      double freq = 1.0 / pow(theta, (double)(2 * local) / (double)axis_dim);
+      double ang = (double)coord * freq;
+      cos_out[(long)tok * 64 + p] = (float)cos(ang);
+      sin_out[(long)tok * 64 + p] = (float)sin(ang);
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(cos_out);
+  ec_hal_mark_host_dirty(sin_out);
+}
+
+static inline void ec_port_k_zi_pack_qkv_rope_bf16(
+    cudaStream_t s, const float *qkv,
+    const float *qn_w, const float *kn_w,
+    const float *rc, const float *rs,
+    uint16_t *Q_b, uint16_t *K_b, uint16_t *V_b,
+    int N, int N_pad, int H, int D, float eps) {
+  ec_port_k_flux2_pack_qkv_rope_bf16(s, qkv, 3 * H * D, qn_w, kn_w, rc, rs, Q_b, K_b, V_b, N, 0, N_pad, H, D, eps);
+}
+
 #endif // !__CUDACC__
 
 #ifdef __CUDACC__

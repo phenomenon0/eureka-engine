@@ -12,11 +12,11 @@
 #include "ec_media.h"
 #include "ec_ops.h"
 #include "ec_safetensors.h"
+#include "ec_hal.h"
 #include "ec_dit_common.cuh"
 #include "ec_dit_blocks.cuh"
 #include "ec_av_turbo.cuh"
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
+#include "backends/ec_model_kernels_portable.h"
 
 #define zi_now_ms ec_now_ms
 #define zi_f32_to_bf16_h ec_f32_to_bf16_h
@@ -29,6 +29,7 @@
 // 1. CUDA Kernels (Z-Image S3-DiT NextDiT & FLUX.1 16ch NHWC VAE)
 // ===========================================================================
 // Vectorized single-global-read post-RMSNorm2 + optional tanh(gate) residual add (DIM <= 4096 in registers!)
+#ifdef __CUDACC__
 __global__ void __launch_bounds__(256) k_zi_post_rmsnorm_res(
     float *__restrict__ x, const float *__restrict__ sub_out,
     const float *__restrict__ norm2_w, const float *__restrict__ gate_v,
@@ -129,6 +130,7 @@ __global__ void k_zi_pack_qkv_rope_bf16(
     vo[d1] = zi_f32_to_bf16_d(vs[d1]);
   }
 }
+#endif // __CUDACC__
 
 __global__ void k_zi_patchify_bf16(const float *x_chw, uint16_t *tok_bf16, int Hp, int Wp) {
   long idx = (long)blockIdx.x * blockDim.x + threadIdx.x;
@@ -723,7 +725,7 @@ static int run_zimage_dit(
   }
   cudaMemcpyAsync(pos_d, pos_h, (size_t)N_tot * 3 * 4, cudaMemcpyHostToDevice, s);
   free(pos_h);
-  k_zi_precompute_rope_3d<<<N_tot, 64, 0, s>>>(pos_d, rope_cos, rope_sin, N_tot, 256.0);
+  EC_DISPATCH_PORT(k_zi_precompute_rope_3d, N_tot, 64, 0, s, pos_d, rope_cos, rope_sin, N_tot, 256.0);
 
   auto run_block = [&](const zi_block_t *B, float *x_buf, int N, int rope_off) {
     int N_pad_loc = (N + 63) & ~63;
@@ -750,7 +752,7 @@ static int run_zimage_dit(
 
     // QK-RMSNorm + 3D RoPE + Native BF16 SageAttn-I8 (or Exact FA2)
     int nw = N * H;
-    k_zi_pack_qkv_rope_bf16<<<(nw + 7) / 8, 256, 0, s>>>(
+    EC_DISPATCH_PORT(k_zi_pack_qkv_rope_bf16, (nw + 7) / 8, 256, 0, s,
         qkv_d, B->q_norm_w, B->k_norm_w, rope_cos + (long)rope_off * 64, rope_sin + (long)rope_off * 64,
         Q_b, K_b, V_b, N, N_pad_loc, H, D, 1e-5f);
     if (use_sage && N >= 128) {
@@ -779,7 +781,7 @@ static int run_zimage_dit(
     } else {
       ec_ops_gemm_bf16(ao_bf, B->out.bf16, NULL, sub_d, NULL, N, DIM, DIM, s);
     }
-    k_zi_post_rmsnorm_res<<<N, 256, 0, s>>>(x_buf, sub_d, B->anorm2_w, g_msa, N, DIM, 1e-5f);
+    EC_DISPATCH_PORT(k_zi_post_rmsnorm_res, N, 256, 0, s, x_buf, sub_d, B->anorm2_w, g_msa, N, DIM, 1e-5f);
 
     // SwiGLU FFN: w1 & w3 SHARE 1 fused RMSNorm+INT8 quant pass; w2 uses fused SwiGLU+Q8_G64!
     if (B->w1.q8 && B->w1.sc && B->w3.q8 && B->w3.sc) {
@@ -805,14 +807,14 @@ static int run_zimage_dit(
       ec_ops_silu_mul_bf16(w1_d, w3_d, mlp_bf, (long)N * FFN, s);
       ec_ops_gemm_bf16(mlp_bf, B->w2.bf16, NULL, sub_d, NULL, N, DIM, FFN, s);
     }
-    k_zi_post_rmsnorm_res<<<N, 256, 0, s>>>(x_buf, sub_d, B->fnorm2_w, g_mlp, N, DIM, 1e-5f);
+    EC_DISPATCH_PORT(k_zi_post_rmsnorm_res, N, 256, 0, s, x_buf, sub_d, B->fnorm2_w, g_mlp, N, DIM, 1e-5f);
   };
 
   // 2. Embed & refine caption ONCE across all steps!
   ec_ops_rmsnorm_adaln(cap_2560_d, d->cap_norm_w, NULL, NULL, NULL, cap_in_bf, L_cap, 2560, 1e-5f, s);
   ec_ops_gemm_bf16(cap_in_bf, d->cap_lin_w, d->cap_lin_b, cap_ref_d, NULL, L_cap, DIM, 2560, s);
   if (L_cap_pad > L_cap) {
-    k_zi_fill_pad_rows<<<((long)(L_cap_pad - L_cap) * DIM + 255) / 256, 256, 0, s>>>(
+    EC_LAUNCH_1D(k_zi_fill_pad_rows, (int)(((long)(L_cap_pad - L_cap) * DIM + 255) / 256), 256, s,
         cap_ref_d, d->cap_pad_tok, L_cap, L_cap_pad - L_cap, DIM);
   }
   run_block(&d->ctx_ref[0], cap_ref_d, L_cap_pad, 0);
@@ -845,10 +847,10 @@ static int run_zimage_dit(
     ec_ops_silu_f32_to_bf16(t_1024, t_1024_bf, 1024, s);
     ec_ops_gemm_bf16(t_1024_bf, d->t_mlp2_w, d->t_mlp2_b, adaln_256, adaln_bf, 1, 256, 1024, s);
 
-    k_zi_patchify_bf16<<<((long)N_img * 64 + 255) / 256, 256, 0, s>>>(x_lat_d, x_in_bf, Hp, Wp);
+    EC_LAUNCH_1D(k_zi_patchify_bf16, (int)(((long)N_img * 64 + 255) / 256), 256, s, x_lat_d, x_in_bf, Hp, Wp);
     ec_ops_gemm_bf16(x_in_bf, d->x_emb_w, d->x_emb_b, x_tok_d, NULL, N_img, DIM, 64, s);
     if (N_img_pad > N_img) {
-      k_zi_fill_pad_rows<<<((long)(N_img_pad - N_img) * DIM + 255) / 256, 256, 0, s>>>(
+      EC_LAUNCH_1D(k_zi_fill_pad_rows, (int)(((long)(N_img_pad - N_img) * DIM + 255) / 256), 256, s,
           x_tok_d, d->x_pad_tok, N_img, N_img_pad - N_img, DIM);
     }
     run_block(&d->noise_ref[0], x_tok_d, N_img_pad, L_cap_pad);
@@ -862,7 +864,7 @@ static int run_zimage_dit(
     ec_ops_gemm_bf16(t_256_bf, d->fin_mod_w, d->fin_mod_b, fin_scale, NULL, 1, DIM, 256, s);
     ec_ops_layernorm_adaln(h_cat + (size_t)L_cap_pad * DIM, NULL, NULL, fin_scale, NULL, NULL, xn_bf, N_img, DIM, 1e-6f, s);
     ec_ops_gemm_bf16(xn_bf, d->fin_lin_w, d->fin_lin_b, fin_out64, NULL, N_img, 64, DIM, s);
-    k_zi_unpatchify_neg<<<((long)N_img * 64 + 255) / 256, 256, 0, s>>>(fin_out64, v_chw, Hp, Wp);
+    EC_LAUNCH_1D(k_zi_unpatchify_neg, (int)(((long)N_img * 64 + 255) / 256), 256, s, fin_out64, v_chw, Hp, Wp);
   };
 
   // Live CUDA Graph Capture & Replay for S3-DiT step (eliminates ~550 kernel launches per step!)
@@ -1009,7 +1011,7 @@ static int run_flux1_vae_decode(
   #define SWAP_NHWC() do { float *_t = cur; cur = nxt; nxt = _t; } while (0)
 
   // conv_in: 16 -> pad32 -> 512 via implicit GEMM (zero im2col!)
-  k_zi_vae_latent_scale_pad32_bf16<<<((long)H * W * 32 + 255) / 256, 256, 0, s>>>(z_chw_d, tmp_bf, H, W);
+  EC_LAUNCH_1D(k_zi_vae_latent_scale_pad32_bf16, (int)(((long)H * W * 32 + 255) / 256), 256, s, z_chw_d, tmp_bf, H, W);
   if (zi_vae_conv3x3_nhwc(zi, "decoder.conv_in", tmp_bf, NULL, cur, H, W, 16, 512, 32, s) != 0) return -1;
 
   // Mid: block_1 -> Split-D FA2 attn_1 -> block_2

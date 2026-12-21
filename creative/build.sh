@@ -67,8 +67,8 @@ C_OBJS=(
   "$OUT/obj/ec_recipes.o"
 )
 
-PORTABLE_CUS=(ec_av_turbo ec_dit ec_vram_pool ec_models ec_lora ec_flux2 ec_acestep ec_trellis2 ec_wan22)
-CUDA_FRONTIER_CUS=(ec_zimage ec_idol ec_ltx2)
+PORTABLE_CUS=(ec_av_turbo ec_dit ec_vram_pool ec_models ec_lora ec_flux2 ec_zimage ec_acestep ec_trellis2 ec_wan22)
+CUDA_FRONTIER_CUS=(ec_idol ec_ltx2)
 
 if [ "$EC_BACKEND" = "cuda" ]; then
   NVCC=${NVCC:-/usr/local/cuda/bin/nvcc}
@@ -99,7 +99,7 @@ if [ "$EC_BACKEND" = "cuda" ]; then
   wait_jobs
 
 elif [ "$EC_BACKEND" = "vulkan" ]; then
-  run_job "$CC" -std=c11 -O3 -fopenmp -DEC_BACKEND_VULKAN=1 -I"$SRC" \
+  run_job "$CC" -std=c11 -O3 -Wall -Wextra -Wno-unused-parameter -fopenmp -DEC_BACKEND_VULKAN=1 -I"$SRC" \
     -c "$SRC/backends/ec_backend_vulkan.c" -o "$OUT/obj/ec_backend_vulkan.o"
   run_job "$CC" "${C_FLAGS[@]}" -DEC_BACKEND_VULKAN=1 \
     -c "$SRC/backends/ec_frontier_stubs.c" -o "$OUT/obj/ec_frontier_stubs.o"
@@ -115,7 +115,7 @@ elif [ "$EC_BACKEND" = "vulkan" ]; then
     "$OUT/obj/ec_frontier_stubs.o"
     "$OUT/obj/ec_av_turbo.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
-    "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
+    "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_zimage.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
   )
 
   if [ "$(uname -s)" = "Darwin" ]; then
@@ -131,7 +131,6 @@ elif [ "$EC_BACKEND" = "vulkan" ]; then
 
 elif [ "$EC_BACKEND" = "metal" ]; then
   CLANGXX=${CLANGXX:-clang++}
-  OMP_FLAGS=()
   OMP_FLAGS=()
   if [ "${EC_DARWIN_OMP:-0}" = "1" ] && [ -d /opt/homebrew/opt/libomp/lib ]; then
     OMP_FLAGS=(-Xpreprocessor -fopenmp -I/opt/homebrew/opt/libomp/include -L/opt/homebrew/opt/libomp/lib -lomp)
@@ -174,7 +173,7 @@ elif [ "$EC_BACKEND" = "metal" ]; then
     "$OUT/obj/ec_frontier_stubs.o"
     "$OUT/obj/ec_av_turbo.o"
     "$OUT/obj/ec_dit.o" "$OUT/obj/ec_vram_pool.o" "$OUT/obj/ec_models.o" "$OUT/obj/ec_lora.o"
-    "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
+    "$OUT/obj/ec_flux2.o" "$OUT/obj/ec_zimage.o" "$OUT/obj/ec_acestep.o" "$OUT/obj/ec_trellis2.o" "$OUT/obj/ec_wan22.o"
   )
 
   run_job "$CLANGXX" -O3 "${OMP_FLAGS[@]+"${OMP_FLAGS[@]}"}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \

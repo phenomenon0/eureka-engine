@@ -15,6 +15,7 @@
 #endif
 
 #include "../ec_hal.h"
+#include "../../host/llb_ee_dispatch_v2.h"
 #include "ec_av_backend.h"
 #include "ec_ops_common.h"
 #include "generated/ec_vulkan_spv.h"
@@ -147,15 +148,24 @@ static struct {
   // T4 capability flags
   int                              has_vk13;
   int                              has_sub_ctrl;
+  int                              has_sub_arith;
   int                              has_coop_f16;
   int                              has_coop_bf16;
   int                              has_coop_i8;
   uint32_t                         sub_size;
+  uint32_t                         min_sub_size;
+  int                              atexit_registered;
 
   // T5 pipeline cache
   VkPipelineCache                  pipe_cache;
   char                             cache_path[512];
   int                              cache_dirty;
+
+  // Effortless Eureka proof-carrying dispatch table v2 (LLB_EE_DISPATCH_TABLE)
+  LlbEeDispatchV2                  ee_d2;
+  int                              ee_d2_loaded;
+  uint32_t                         ee_pipes_loaded;
+  uint32_t                         ee_pipes_fallback;
 
   VkCommandPool                    cmd_pool;
   VkCommandBuffer                  cmd;
@@ -388,8 +398,8 @@ static void ec_vk_save_pipe_cache_locked(void) {
   void *buf = malloc(sz);
   if (!buf) return;
   if (vkGetPipelineCacheData(g_vk.dev, g_vk.pipe_cache, &sz, buf) == VK_SUCCESS) {
-    char tmp[540];
-    snprintf(tmp, sizeof tmp, "%s.tmp", g_vk.cache_path);
+    char tmp[560];
+    snprintf(tmp, sizeof tmp, "%s.%ld.tmp", g_vk.cache_path, (long)getpid());
     FILE *f = fopen(tmp, "wb");
     if (f) {
       if (fwrite(buf, 1, sz, f) == sz) {
@@ -403,6 +413,35 @@ static void ec_vk_save_pipe_cache_locked(void) {
     }
   }
   free(buf);
+}
+
+static void ec_vk_atexit_cleanup(void) {
+  pthread_mutex_lock(&g_vk.mu);
+  if (g_vk.init_ok) {
+    ec_vk_save_pipe_cache_locked();
+    if (g_vk.ee_d2_loaded) {
+      llb_ee_d2_destroy(&g_vk.ee_d2);
+      g_vk.ee_d2_loaded = 0;
+    }
+    if (g_vk.dev != VK_NULL_HANDLE) {
+      vkDeviceWaitIdle(g_vk.dev);
+      for (int i = 0; i < VK_PIPE_COUNT; i++) {
+        if (g_vk.pipes[i] != VK_NULL_HANDLE) {
+          vkDestroyPipeline(g_vk.dev, g_vk.pipes[i], NULL);
+          g_vk.pipes[i] = VK_NULL_HANDLE;
+        }
+        if (g_vk.shaders[i] != VK_NULL_HANDLE) {
+          vkDestroyShaderModule(g_vk.dev, g_vk.shaders[i], NULL);
+          g_vk.shaders[i] = VK_NULL_HANDLE;
+        }
+      }
+      if (g_vk.pipe_cache != VK_NULL_HANDLE) {
+        vkDestroyPipelineCache(g_vk.dev, g_vk.pipe_cache, NULL);
+        g_vk.pipe_cache = VK_NULL_HANDLE;
+      }
+    }
+  }
+  pthread_mutex_unlock(&g_vk.mu);
 }
 
 // ===========================================================================
@@ -566,6 +605,91 @@ static int ec_dev_has_ext(VkPhysicalDevice phys, const char *name) {
   return found;
 }
 
+typedef struct {
+  const char     *ee_key;
+  const uint32_t *code;
+  size_t          bytes;
+  const char     *entry;
+  int             pin_sub32;
+} ec_vk_pipe_spec_t;
+
+static const ec_vk_pipe_spec_t g_vk_pipe_specs[VK_PIPE_COUNT] = {
+  [VK_PIPE_GEMM_BF16]           = { "ec_gemm_bf16",           ec_spv_vk_gemm_bf16_f32,        sizeof ec_spv_vk_gemm_bf16_f32,        "vk_gemm_bf16_f32",        0 },
+  [VK_PIPE_GEMM_F16]            = { "ec_gemm_f16",            ec_spv_vk_gemm_f16_f32,         sizeof ec_spv_vk_gemm_f16_f32,         "vk_gemm_f16_f32",         0 },
+  [VK_PIPE_QUANT_Q8]            = { "ec_quant_q8",            ec_spv_vk_quantize_bf16_q8g64,  sizeof ec_spv_vk_quantize_bf16_q8g64,  "vk_quantize_bf16_q8g64",  0 },
+  [VK_PIPE_GEMM_Q8]             = { "ec_gemm_q8",             ec_spv_vk_gemm_q8g64_f32,       sizeof ec_spv_vk_gemm_q8g64_f32,       "vk_gemm_q8g64_f32",       0 },
+  [VK_PIPE_FA2_BF16]            = { "ec_fa2_bf16",            ec_spv_vk_fa2_bf16,             sizeof ec_spv_vk_fa2_bf16,             "vk_fa2_bf16",             0 },
+  [VK_PIPE_FA2_F16]             = { "ec_fa2_f16",             ec_spv_vk_fa2_f16,              sizeof ec_spv_vk_fa2_f16,              "vk_fa2_f16",              0 },
+  [VK_PIPE_CONV3X3]             = { "ec_conv3x3",             ec_spv_vk_conv2d_3x3_nhwc_bf16, sizeof ec_spv_vk_conv2d_3x3_nhwc_bf16, "vk_conv2d_3x3_nhwc_bf16", 0 },
+  [VK_PIPE_PACK16X2]            = { "ec_pack16x2",            ec_spv_vk_pack_f32_to_16x2,     sizeof ec_spv_vk_pack_f32_to_16x2,     "vk_pack_f32_to_16x2",     0 },
+  [VK_PIPE_GEMM_I8]             = { "ec_gemm_i8",             ec_spv_vk_gemm_i8_f32,          sizeof ec_spv_vk_gemm_i8_f32,          "vk_gemm_i8_f32",          0 },
+  // T3 GPU glue shaders (GLSL -> SPIR-V 1.3, entry "main")
+  [VK_PIPE_NORM_ADALN]          = { "ec_norm_adaln",          ec_spv_norm_adaln,              sizeof ec_spv_norm_adaln,              "main",                    0 },
+  [VK_PIPE_GATED_RES]           = { "ec_gated_res",           ec_spv_gated_res,               sizeof ec_spv_gated_res,               "main",                    0 },
+  [VK_PIPE_ELEMWISE]            = { "ec_elemwise",            ec_spv_elemwise,                sizeof ec_spv_elemwise,                "main",                    0 },
+  [VK_PIPE_FLUX2_PACK_QKV_ROPE] = { "ec_flux2_pack_qkv_rope", ec_spv_flux2_pack_qkv_rope,     sizeof ec_spv_flux2_pack_qkv_rope,     "main",                    0 },
+  [VK_PIPE_FLUX2_SINGLE_CAT_Q8] = { "ec_flux2_single_cat_q8", ec_spv_flux2_single_cat_q8g64,  sizeof ec_spv_flux2_single_cat_q8g64,  "main",                    0 },
+  [VK_PIPE_NHWC_GN_STATS]       = { "ec_nhwc_gn_stats",       ec_spv_nhwc_gn_stats,           sizeof ec_spv_nhwc_gn_stats,           "main",                    0 },
+  [VK_PIPE_NHWC_GN_APPLY]       = { "ec_nhwc_gn_apply",       ec_spv_nhwc_gn_apply_bf16,      sizeof ec_spv_nhwc_gn_apply_bf16,      "main",                    0 },
+  [VK_PIPE_UPSAMPLE2X_NHWC]     = { "ec_upsample2x_nhwc",     ec_spv_upsample2x_nhwc_bf16,    sizeof ec_spv_upsample2x_nhwc_bf16,    "main",                    0 },
+  [VK_PIPE_VAE_MID_ATTN]        = { "ec_vae_mid_attn",        ec_spv_vae_mid_attn_d512,       sizeof ec_spv_vae_mid_attn_d512,       "main",                    0 },
+  [VK_PIPE_QWEN3_QK_ROPE]       = { "ec_qwen3_qk_rope",       ec_spv_qwen3_qk_rope,           sizeof ec_spv_qwen3_qk_rope,           "main",                    0 },
+  [VK_PIPE_QWEN3_GQA_ATTN]      = { "ec_qwen3_gqa_attn",      ec_spv_qwen3_gqa_attn,          sizeof ec_spv_qwen3_gqa_attn,          "main",                    0 },
+  [VK_PIPE_GROUPNORM_SILU]      = { "ec_groupnorm_silu",      ec_spv_groupnorm_silu,          sizeof ec_spv_groupnorm_silu,          "main",                    0 },
+  // Wave 2 cross-platform A/V & Sana SPIR-V 1.3 GPU shaders
+  [VK_PIPE_SANA_KV_ACCUM]       = { "ec_sana_kv_accum",       ec_spv_sana_kv_accum,           sizeof ec_spv_sana_kv_accum,           "main",                    0 },
+  [VK_PIPE_SANA_Q_APPLY]        = { "ec_sana_q_apply",        ec_spv_sana_q_apply,            sizeof ec_spv_sana_q_apply,            "main",                    0 },
+  [VK_PIPE_AXIAL_ROPE_QK_NORM]  = { "ec_axial_rope_qk_norm",  ec_spv_axial_rope_qk_norm,      sizeof ec_spv_axial_rope_qk_norm,      "main",                    0 },
+  [VK_PIPE_AV_CROSS_ATTN_F16]   = { "ec_av_cross_attn_f16",   ec_spv_av_cross_attn_f16,       sizeof ec_spv_av_cross_attn_f16,       "main",                    0 },
+  [VK_PIPE_DWCONV3X3_SILU_F16]  = { "ec_dwconv3x3_silu_f16",  ec_spv_dwconv3x3_silu_f16,      sizeof ec_spv_dwconv3x3_silu_f16,      "main",                    0 },
+  [VK_PIPE_QUANT_ROW_I8]        = { "ec_quant_row_i8",        ec_spv_quant_row_i8,            sizeof ec_spv_quant_row_i8,            "main",                    0 },
+  [VK_PIPE_CAUSAL_CONV1D_SNAKE] = { "ec_causal_conv1d_snake", ec_spv_causal_conv1d_snake,     sizeof ec_spv_causal_conv1d_snake,     "main",                    0 },
+  [VK_PIPE_ISTFT_OVERLAP_ADD]   = { "ec_istft_overlap_add",   ec_spv_istft_overlap_add,       sizeof ec_spv_istft_overlap_add,       "main",                    0 },
+  [VK_PIPE_CAUSAL_CONV3D_TILED] = { "ec_causal_conv3d_tiled", ec_spv_causal_conv3d_tiled,     sizeof ec_spv_causal_conv3d_tiled,     "main",                    0 },
+  [VK_PIPE_VEL_BLEND_F32]       = { "ec_vel_blend_f32",       ec_spv_vel_blend_f32,           sizeof ec_spv_vel_blend_f32,           "main",                    0 },
+  [VK_PIPE_L1_REL_DELTA_F32]    = { "ec_l1_rel_delta_f32",    ec_spv_l1_rel_delta_f32,        sizeof ec_spv_l1_rel_delta_f32,        "main",                    0 },
+  [VK_PIPE_RF_SAMPLER_STEP_F32] = { "ec_rf_sampler_step_f32", ec_spv_rf_sampler_step_f32,     sizeof ec_spv_rf_sampler_step_f32,     "main",                    0 },
+  // Wave 5 realtime 5x-12x SPIR-V 1.3 GPU shaders
+  [VK_PIPE_QUANT_W4_G64]        = { "ec_quant_w4_g64",        ec_spv_quant_w4_g64,            sizeof ec_spv_quant_w4_g64,            "main",                    0 },
+  [VK_PIPE_GEMM_W4A8]           = { "ec_gemm_w4a8",           ec_spv_gemm_w4a8,               sizeof ec_spv_gemm_w4a8,               "main",                    0 },
+  [VK_PIPE_TAYLORSEER_PREDICT]  = { "ec_taylorseer_predict",  ec_spv_taylorseer_predict,      sizeof ec_spv_taylorseer_predict,      "main",                    0 },
+  [VK_PIPE_SPARGE_POOL16]       = { "ec_sparge_pool16",       ec_spv_sparge_pool16,           sizeof ec_spv_sparge_pool16,           "main",                    0 },
+  [VK_PIPE_SPARGE_MASK_F16]     = { "ec_sparge_mask_f16",     ec_spv_sparge_mask_f16,         sizeof ec_spv_sparge_mask_f16,         "main",                    0 },
+  [VK_PIPE_CAUSVID_KV_APPEND]   = { "ec_causvid_kv_append",   ec_spv_causvid_kv_append,       sizeof ec_spv_causvid_kv_append,       "main",                    0 },
+  [VK_PIPE_CONV3D_CAUSAL_TC_F16]= { "ec_conv3d_causal_tc_f16",ec_spv_conv3d_causal_tc_f16,    sizeof ec_spv_conv3d_causal_tc_f16,    "main",                    0 },
+  [VK_PIPE_TAE_STAGE1_CONV]     = { "ec_tae_stage1_conv",     ec_spv_tae_stage1_conv,         sizeof ec_spv_tae_stage1_conv,         "main",                    0 },
+  [VK_PIPE_TAE_STAGE2_RGB8]     = { "ec_tae_stage2_rgb8",     ec_spv_tae_stage2_rgb8,         sizeof ec_spv_tae_stage2_rgb8,         "main",                    0 },
+  // T4 Cooperative Matrix shaders (GLSL -> SPIR-V 1.6, entry "main", wave32)
+  [VK_PIPE_COOP_GEMM_BF16]      = { "ec_coop_gemm_bf16",      ec_spv_coop_gemm_bf16,          sizeof ec_spv_coop_gemm_bf16,          "main",                    1 },
+  [VK_PIPE_COOP_GEMM_F16]       = { "ec_coop_gemm_f16",       ec_spv_coop_gemm_f16,           sizeof ec_spv_coop_gemm_f16,           "main",                    1 },
+  [VK_PIPE_COOP_GEMM_I8]        = { "ec_coop_gemm_i8",        ec_spv_coop_gemm_i8,            sizeof ec_spv_coop_gemm_i8,            "main",                    1 },
+  [VK_PIPE_COOP_GEMM_Q8]        = { "ec_coop_gemm_q8",        ec_spv_coop_gemm_q8g64,         sizeof ec_spv_coop_gemm_q8g64,         "main",                    1 },
+  [VK_PIPE_COOP_GEMM_W4A8]      = { "ec_coop_gemm_w4a8",      ec_spv_coop_gemm_w4a8,          sizeof ec_spv_coop_gemm_w4a8,          "main",                    1 },
+  [VK_PIPE_COOP_CONV3X3]        = { "ec_coop_conv3x3",        ec_spv_coop_conv3x3_bf16,       sizeof ec_spv_coop_conv3x3_bf16,       "main",                    1 },
+  [VK_PIPE_COOP_FA2_F16]        = { "ec_coop_fa2_f16",        ec_spv_coop_fa2_f16,            sizeof ec_spv_coop_fa2_f16,            "main",                    1 },
+  [VK_PIPE_COOP_FA2_BF16]       = { "ec_coop_fa2_bf16",       ec_spv_coop_fa2_bf16,           sizeof ec_spv_coop_fa2_bf16,           "main",                    1 },
+};
+
+static int vk_pipe_supported_locked(ec_vk_pipe_id_t pid) {
+  switch (pid) {
+    case VK_PIPE_COOP_GEMM_BF16:
+    case VK_PIPE_COOP_CONV3X3:
+    case VK_PIPE_COOP_FA2_BF16:
+      return g_vk.has_coop_bf16;
+    case VK_PIPE_COOP_GEMM_F16:
+    case VK_PIPE_COOP_FA2_F16:
+      return g_vk.has_coop_f16;
+    case VK_PIPE_COOP_GEMM_I8:
+    case VK_PIPE_COOP_GEMM_Q8:
+    case VK_PIPE_COOP_GEMM_W4A8:
+      return g_vk.has_coop_i8;
+    default:
+      return 1;
+  }
+}
+
+static int vk_ensure_pipe_locked(ec_vk_pipe_id_t pid);
+
 int ec_hal_init(void) {
   pthread_mutex_lock(&g_vk.mu);
   if (g_vk.init_done) {
@@ -663,6 +787,11 @@ int ec_hal_init(void) {
   };
   vkGetPhysicalDeviceProperties2(g_vk.phys, &props2);
   g_vk.sub_size = sub_props.subgroupSize;
+  g_vk.min_sub_size = (g_vk.has_vk13 && sub_ctrl_props.minSubgroupSize > 0u)
+                        ? sub_ctrl_props.minSubgroupSize
+                        : g_vk.sub_size;
+  g_vk.has_sub_arith = ((sub_props.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+                        (sub_props.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT)) ? 1 : 0;
 
   VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES };
   VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &f11 };
@@ -786,6 +915,8 @@ int ec_hal_init(void) {
     en_f12.shaderInt8 = VK_TRUE;
     en_f13.subgroupSizeControl = g_vk.has_sub_ctrl ? VK_TRUE : VK_FALSE;
     en_pnext = &en_f13;
+  } else {
+    g_vk.has_sub_ctrl = 0;
   }
 
 #ifdef VK_KHR_cooperative_matrix
@@ -821,6 +952,7 @@ int ec_hal_init(void) {
   if (vkCreateDevice(g_vk.phys, &dci, NULL, &g_vk.dev) != VK_SUCCESS) {
     // Graceful retry with bare Vulkan 1.2 device (guaranteed portable Tier-0!)
     g_vk.has_coop_f16 = g_vk.has_coop_bf16 = g_vk.has_coop_i8 = 0;
+    g_vk.has_sub_ctrl = 0;
     VkDeviceCreateInfo dci_min = {
       .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
       .queueCreateInfoCount = 1, .pQueueCreateInfos = &qci,
@@ -833,6 +965,39 @@ int ec_hal_init(void) {
   vkGetDeviceQueue(g_vk.dev, g_vk.qfam, 0, &g_vk.queue);
 
   ec_vk_init_pipe_cache_locked();
+
+  {
+    const char *ee_env = getenv(LLB_EE_D2_ENV_VAR);
+    if (ee_env && ee_env[0]) {
+      llb_ee_d2_init(&g_vk.ee_d2);
+      int drc = llb_ee_d2_load(&g_vk.ee_d2, ee_env);
+      if (drc == EE_D2_OK && g_vk.ee_d2.active_is_candidate) {
+        const char *exp_lean = getenv("EC_EE_EXPECTED_LEAN_HASH");
+        if (exp_lean && exp_lean[0] &&
+            (!llb_ee_is_lower_hex64(exp_lean) || !llb_ee_ct_eq_hex64(g_vk.ee_d2.lean_proof_hash, exp_lean))) {
+          g_vk.ee_pipes_fallback++;
+          fprintf(stderr, "[ee-creative-vk] REJECTED %s (lean_proof_hash_mismatch) -> fail-closed stock Vulkan fallback\n",
+                  ee_env);
+          llb_ee_d2_destroy(&g_vk.ee_d2);
+          g_vk.ee_d2_loaded = 0;
+        } else {
+          g_vk.ee_d2_loaded = 1;
+          fprintf(stderr, "[ee-creative-vk] loaded verified %s (%zu entries, lean=%.16s)\n",
+                  LLB_EE_D2_SCHEMA_VERSION, g_vk.ee_d2.entry_count, g_vk.ee_d2.lean_proof_hash);
+        }
+      } else if (drc == EE_D2_FALLBACK_BASELINE) {
+        fprintf(stderr, "[ee-creative-vk] baseline retained by CertifiedGate (%s) -> stock Vulkan\n", ee_env);
+        llb_ee_d2_destroy(&g_vk.ee_d2);
+        g_vk.ee_d2_loaded = 0;
+      } else {
+        g_vk.ee_pipes_fallback++;
+        fprintf(stderr, "[ee-creative-vk] REJECTED %s (%s, rc=%d) -> fail-closed stock Vulkan fallback\n",
+                ee_env, g_vk.ee_d2.last_reason[0] ? g_vk.ee_d2.last_reason : "invalid", drc);
+        llb_ee_d2_destroy(&g_vk.ee_d2);
+        g_vk.ee_d2_loaded = 0;
+      }
+    }
+  }
 
   VkCommandPoolCreateInfo cpci = {
     .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -891,93 +1056,130 @@ int ec_hal_init(void) {
   vkAllocateDescriptorSets(g_vk.dev, &dsai, g_vk.desc_sets);
 
   g_vk.init_ok = 1;
+  if (!g_vk.atexit_registered) {
+    atexit(ec_vk_atexit_cleanup);
+    g_vk.atexit_registered = 1;
+  }
+  if (g_vk.ee_d2_loaded) {
+    // Pre-warm only supported verified EE SPIR-V entries once at init so timed loops never pay cold driver
+    // compile latency and any driver-incompatible override fails closed to stock before first dispatch.
+    for (int pid = 0; pid < VK_PIPE_COUNT; pid++) {
+      if (vk_pipe_supported_locked((ec_vk_pipe_id_t)pid) &&
+          g_vk_pipe_specs[pid].ee_key &&
+          llb_ee_d2_find_entry_const(&g_vk.ee_d2, g_vk_pipe_specs[pid].ee_key) != NULL) {
+        (void)vk_ensure_pipe_locked((ec_vk_pipe_id_t)pid);
+      }
+    }
+  }
   pthread_mutex_unlock(&g_vk.mu);
   return 0;
 }
 
 static int vk_ensure_pipe_locked(ec_vk_pipe_id_t pid) {
   if (g_vk.pipes[pid] != VK_NULL_HANDLE) return 0;
-  static const struct { const uint32_t *code; size_t bytes; const char *entry; int pin_sub32; } specs[VK_PIPE_COUNT] = {
-    [VK_PIPE_GEMM_BF16]           = { ec_spv_vk_gemm_bf16_f32,        sizeof ec_spv_vk_gemm_bf16_f32,        "vk_gemm_bf16_f32",        0 },
-    [VK_PIPE_GEMM_F16]            = { ec_spv_vk_gemm_f16_f32,         sizeof ec_spv_vk_gemm_f16_f32,         "vk_gemm_f16_f32",         0 },
-    [VK_PIPE_QUANT_Q8]            = { ec_spv_vk_quantize_bf16_q8g64,  sizeof ec_spv_vk_quantize_bf16_q8g64,  "vk_quantize_bf16_q8g64",  0 },
-    [VK_PIPE_GEMM_Q8]             = { ec_spv_vk_gemm_q8g64_f32,       sizeof ec_spv_vk_gemm_q8g64_f32,       "vk_gemm_q8g64_f32",       0 },
-    [VK_PIPE_FA2_BF16]            = { ec_spv_vk_fa2_bf16,             sizeof ec_spv_vk_fa2_bf16,             "vk_fa2_bf16",             0 },
-    [VK_PIPE_FA2_F16]             = { ec_spv_vk_fa2_f16,              sizeof ec_spv_vk_fa2_f16,              "vk_fa2_f16",              0 },
-    [VK_PIPE_CONV3X3]             = { ec_spv_vk_conv2d_3x3_nhwc_bf16, sizeof ec_spv_vk_conv2d_3x3_nhwc_bf16, "vk_conv2d_3x3_nhwc_bf16", 0 },
-    [VK_PIPE_PACK16X2]            = { ec_spv_vk_pack_f32_to_16x2,     sizeof ec_spv_vk_pack_f32_to_16x2,     "vk_pack_f32_to_16x2",     0 },
-    [VK_PIPE_GEMM_I8]             = { ec_spv_vk_gemm_i8_f32,          sizeof ec_spv_vk_gemm_i8_f32,          "vk_gemm_i8_f32",          0 },
-    // T3 GPU glue shaders (GLSL -> SPIR-V 1.3, entry "main")
-    [VK_PIPE_NORM_ADALN]          = { ec_spv_norm_adaln,              sizeof ec_spv_norm_adaln,              "main",                    0 },
-    [VK_PIPE_GATED_RES]           = { ec_spv_gated_res,               sizeof ec_spv_gated_res,               "main",                    0 },
-    [VK_PIPE_ELEMWISE]            = { ec_spv_elemwise,                sizeof ec_spv_elemwise,                "main",                    0 },
-    [VK_PIPE_FLUX2_PACK_QKV_ROPE] = { ec_spv_flux2_pack_qkv_rope,     sizeof ec_spv_flux2_pack_qkv_rope,     "main",                    0 },
-    [VK_PIPE_FLUX2_SINGLE_CAT_Q8] = { ec_spv_flux2_single_cat_q8g64,  sizeof ec_spv_flux2_single_cat_q8g64,  "main",                    0 },
-    [VK_PIPE_NHWC_GN_STATS]       = { ec_spv_nhwc_gn_stats,           sizeof ec_spv_nhwc_gn_stats,           "main",                    0 },
-    [VK_PIPE_NHWC_GN_APPLY]       = { ec_spv_nhwc_gn_apply_bf16,      sizeof ec_spv_nhwc_gn_apply_bf16,      "main",                    0 },
-    [VK_PIPE_UPSAMPLE2X_NHWC]     = { ec_spv_upsample2x_nhwc_bf16,    sizeof ec_spv_upsample2x_nhwc_bf16,    "main",                    0 },
-    [VK_PIPE_VAE_MID_ATTN]        = { ec_spv_vae_mid_attn_d512,       sizeof ec_spv_vae_mid_attn_d512,       "main",                    0 },
-    [VK_PIPE_QWEN3_QK_ROPE]       = { ec_spv_qwen3_qk_rope,           sizeof ec_spv_qwen3_qk_rope,           "main",                    0 },
-    [VK_PIPE_QWEN3_GQA_ATTN]      = { ec_spv_qwen3_gqa_attn,          sizeof ec_spv_qwen3_gqa_attn,          "main",                    0 },
-    [VK_PIPE_GROUPNORM_SILU]      = { ec_spv_groupnorm_silu,          sizeof ec_spv_groupnorm_silu,          "main",                    0 },
-    // Wave 2 cross-platform A/V & Sana SPIR-V 1.3 GPU shaders
-    [VK_PIPE_SANA_KV_ACCUM]       = { ec_spv_sana_kv_accum,           sizeof ec_spv_sana_kv_accum,           "main",                    0 },
-    [VK_PIPE_SANA_Q_APPLY]        = { ec_spv_sana_q_apply,            sizeof ec_spv_sana_q_apply,            "main",                    0 },
-    [VK_PIPE_AXIAL_ROPE_QK_NORM]  = { ec_spv_axial_rope_qk_norm,      sizeof ec_spv_axial_rope_qk_norm,      "main",                    0 },
-    [VK_PIPE_AV_CROSS_ATTN_F16]   = { ec_spv_av_cross_attn_f16,       sizeof ec_spv_av_cross_attn_f16,       "main",                    0 },
-    [VK_PIPE_DWCONV3X3_SILU_F16]  = { ec_spv_dwconv3x3_silu_f16,      sizeof ec_spv_dwconv3x3_silu_f16,      "main",                    0 },
-    [VK_PIPE_QUANT_ROW_I8]        = { ec_spv_quant_row_i8,            sizeof ec_spv_quant_row_i8,            "main",                    0 },
-    [VK_PIPE_CAUSAL_CONV1D_SNAKE] = { ec_spv_causal_conv1d_snake,     sizeof ec_spv_causal_conv1d_snake,     "main",                    0 },
-    [VK_PIPE_ISTFT_OVERLAP_ADD]   = { ec_spv_istft_overlap_add,       sizeof ec_spv_istft_overlap_add,       "main",                    0 },
-    [VK_PIPE_CAUSAL_CONV3D_TILED] = { ec_spv_causal_conv3d_tiled,     sizeof ec_spv_causal_conv3d_tiled,     "main",                    0 },
-    [VK_PIPE_VEL_BLEND_F32]       = { ec_spv_vel_blend_f32,           sizeof ec_spv_vel_blend_f32,           "main",                    0 },
-    [VK_PIPE_L1_REL_DELTA_F32]    = { ec_spv_l1_rel_delta_f32,        sizeof ec_spv_l1_rel_delta_f32,        "main",                    0 },
-    [VK_PIPE_RF_SAMPLER_STEP_F32] = { ec_spv_rf_sampler_step_f32,     sizeof ec_spv_rf_sampler_step_f32,     "main",                    0 },
-    // Wave 5 realtime 5x-12x SPIR-V 1.3 GPU shaders
-    [VK_PIPE_QUANT_W4_G64]        = { ec_spv_quant_w4_g64,            sizeof ec_spv_quant_w4_g64,            "main",                    0 },
-    [VK_PIPE_GEMM_W4A8]           = { ec_spv_gemm_w4a8,               sizeof ec_spv_gemm_w4a8,               "main",                    0 },
-    [VK_PIPE_TAYLORSEER_PREDICT]  = { ec_spv_taylorseer_predict,      sizeof ec_spv_taylorseer_predict,      "main",                    0 },
-    [VK_PIPE_SPARGE_POOL16]       = { ec_spv_sparge_pool16,           sizeof ec_spv_sparge_pool16,           "main",                    0 },
-    [VK_PIPE_SPARGE_MASK_F16]     = { ec_spv_sparge_mask_f16,         sizeof ec_spv_sparge_mask_f16,         "main",                    0 },
-    [VK_PIPE_CAUSVID_KV_APPEND]   = { ec_spv_causvid_kv_append,       sizeof ec_spv_causvid_kv_append,       "main",                    0 },
-    [VK_PIPE_CONV3D_CAUSAL_TC_F16]= { ec_spv_conv3d_causal_tc_f16,    sizeof ec_spv_conv3d_causal_tc_f16,    "main",                    0 },
-    [VK_PIPE_TAE_STAGE1_CONV]     = { ec_spv_tae_stage1_conv,         sizeof ec_spv_tae_stage1_conv,         "main",                    0 },
-    [VK_PIPE_TAE_STAGE2_RGB8]     = { ec_spv_tae_stage2_rgb8,         sizeof ec_spv_tae_stage2_rgb8,         "main",                    0 },
-    // T4 Cooperative Matrix shaders (GLSL -> SPIR-V 1.6, entry "main", wave32)
-    [VK_PIPE_COOP_GEMM_BF16]      = { ec_spv_coop_gemm_bf16,          sizeof ec_spv_coop_gemm_bf16,          "main",                    1 },
-    [VK_PIPE_COOP_GEMM_F16]       = { ec_spv_coop_gemm_f16,           sizeof ec_spv_coop_gemm_f16,           "main",                    1 },
-    [VK_PIPE_COOP_GEMM_I8]        = { ec_spv_coop_gemm_i8,            sizeof ec_spv_coop_gemm_i8,            "main",                    1 },
-    [VK_PIPE_COOP_GEMM_Q8]        = { ec_spv_coop_gemm_q8g64,         sizeof ec_spv_coop_gemm_q8g64,         "main",                    1 },
-    [VK_PIPE_COOP_GEMM_W4A8]      = { ec_spv_coop_gemm_w4a8,          sizeof ec_spv_coop_gemm_w4a8,          "main",                    1 },
-    [VK_PIPE_COOP_CONV3X3]        = { ec_spv_coop_conv3x3_bf16,       sizeof ec_spv_coop_conv3x3_bf16,       "main",                    1 },
-    [VK_PIPE_COOP_FA2_F16]        = { ec_spv_coop_fa2_f16,            sizeof ec_spv_coop_fa2_f16,            "main",                    1 },
-    [VK_PIPE_COOP_FA2_BF16]       = { ec_spv_coop_fa2_bf16,           sizeof ec_spv_coop_fa2_bf16,           "main",                    1 },
-  };
-  VkShaderModuleCreateInfo smci = {
-    .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-    .codeSize = specs[pid].bytes, .pCode = specs[pid].code,
-  };
-  if (vkCreateShaderModule(g_vk.dev, &smci, NULL, &g_vk.shaders[pid]) != VK_SUCCESS) return -1;
+  if (!vk_pipe_supported_locked(pid)) return -1;
+  const ec_vk_pipe_spec_t *spec = &g_vk_pipe_specs[pid];
+  uint32_t *ee_words = NULL;
+  size_t ee_nwords = 0;
+  const uint32_t *spv_code = spec->code;
+  size_t spv_bytes = spec->bytes;
+  const char *spv_entry = spec->entry;
+  int ee_candidate = 0;
+  if (g_vk.ee_d2_loaded && spec->ee_key) {
+    if (llb_ee_d2_load_spv(&g_vk.ee_d2, spec->ee_key, &ee_words, &ee_nwords)) {
+      uint32_t spv_ver = (ee_nwords >= 2u) ? ee_words[1] : 0u;
+      int cap_ok = 1;
+      if (spv_ver >= 0x00010500u) {
+        // SPIR-V 1.5 subgroup overrides require Vulkan 1.2 + compute subgroup arithmetic + minSubgroupSize >= 4
+        cap_ok = (g_vk.props.apiVersion >= VK_API_VERSION_1_2 && g_vk.has_sub_arith && g_vk.min_sub_size >= 4u);
+      } else if (spv_ver >= 0x00010300u) {
+        cap_ok = (g_vk.props.apiVersion >= VK_API_VERSION_1_1);
+      }
+      const char *ep = llb_ee_d2_slot_entry_point(&g_vk.ee_d2, spec->ee_key);
+      if (!cap_ok || !ep || !ep[0]) {
+        free(ee_words);
+        ee_words = NULL;
+        g_vk.ee_pipes_fallback++;
+        fprintf(stderr, "[ee-creative-vk] device capability gate skipped EE SPIR-V '%s' (spv=%#x, sub_arith=%d, min_sg=%u) -> stock fallback\n",
+                spec->ee_key, spv_ver, g_vk.has_sub_arith, g_vk.min_sub_size);
+      } else {
+        spv_code = ee_words;
+        spv_bytes = ee_nwords * sizeof(uint32_t);
+        spv_entry = ep;
+        ee_candidate = 1;
+      }
+    } else if (llb_ee_d2_find_entry_const(&g_vk.ee_d2, spec->ee_key) != NULL) {
+      g_vk.ee_pipes_fallback++;
+      fprintf(stderr, "[ee-creative-vk] REJECTED tampered/invalid EE SPIR-V '%s' -> stock fallback\n", spec->ee_key);
+    }
+  }
 
   VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub_ci = {
     .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
     .requiredSubgroupSize = 32u,
   };
-  int pin = specs[pid].pin_sub32 && g_vk.has_sub_ctrl;
-  VkComputePipelineCreateInfo cp = {
-    .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
-    .stage = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-      .pNext = pin ? &sub_ci : NULL,
-      .flags = pin ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
-      .stage = VK_SHADER_STAGE_COMPUTE_BIT,
-      .module = g_vk.shaders[pid], .pName = specs[pid].entry,
-    },
-    .layout = g_vk.pipe_layout,
-  };
-  if (vkCreateComputePipelines(g_vk.dev, g_vk.pipe_cache, 1, &cp, NULL, &g_vk.pipes[pid]) != VK_SUCCESS) return -1;
-  g_vk.cache_dirty = 1;
-  return 0;
+  int pin = spec->pin_sub32 && g_vk.has_sub_ctrl;
+
+  for (int attempt = 0; attempt < 2; attempt++) {
+    int trying_ee = (attempt == 0 && ee_candidate);
+    const uint32_t *use_code = trying_ee ? spv_code : spec->code;
+    size_t use_bytes = trying_ee ? spv_bytes : spec->bytes;
+    const char *use_entry = trying_ee ? spv_entry : spec->entry;
+
+    VkShaderModuleCreateInfo smci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = use_bytes, .pCode = use_code,
+    };
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkResult rc = vkCreateShaderModule(g_vk.dev, &smci, NULL, &mod);
+    if (trying_ee && ee_words) {
+      free(ee_words);
+      ee_words = NULL;
+    }
+    if (rc == VK_SUCCESS) {
+      VkComputePipelineCreateInfo cp = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+          .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+          .pNext = pin ? &sub_ci : NULL,
+          .flags = pin ? VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT : 0,
+          .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+          .module = mod, .pName = use_entry,
+        },
+        .layout = g_vk.pipe_layout,
+      };
+      VkPipeline pipe = VK_NULL_HANDLE;
+      rc = vkCreateComputePipelines(g_vk.dev, g_vk.pipe_cache, 1, &cp, NULL, &pipe);
+      if (rc == VK_SUCCESS) {
+        g_vk.shaders[pid] = mod;
+        g_vk.pipes[pid] = pipe;
+        g_vk.cache_dirty = 1;
+        if (trying_ee) {
+          g_vk.ee_pipes_loaded++;
+          fprintf(stderr, "[ee-creative-vk] active verified EE SPIR-V: %s (%zu B)\n", spec->ee_key, use_bytes);
+        }
+        return 0;
+      }
+      vkDestroyShaderModule(g_vk.dev, mod, NULL);
+    }
+    if (trying_ee) {
+      g_vk.ee_pipes_fallback++;
+      fprintf(stderr, "[ee-creative-vk] driver rejected EE SPIR-V '%s' (rc=%d) -> fail-closed stock fallback\n",
+              spec->ee_key, (int)rc);
+      continue;
+    }
+    break;
+  }
+  if (ee_words) free(ee_words);
+  return -1;
+}
+
+void ec_vk_ee_dispatch_stats(int *loaded, uint32_t *ee_hits, uint32_t *ee_fallbacks) {
+  pthread_mutex_lock(&g_vk.mu);
+  if (loaded) *loaded = g_vk.ee_d2_loaded;
+  if (ee_hits) *ee_hits = g_vk.ee_pipes_loaded;
+  if (ee_fallbacks) *ee_fallbacks = g_vk.ee_pipes_fallback;
+  pthread_mutex_unlock(&g_vk.mu);
 }
 
 static int lookup_vk_ptr_locked(const void *ptr, size_t elem_bytes,
@@ -2123,6 +2325,7 @@ int ec_vk_k_flux2_pack_qkv_rope(
     __half *Q_out, __half *K_out, __half *V_out,
     int n_tok, int tok_off, int n_pad, int H, int D, float eps) {
   if (ec_hal_init() != 0 || D > 128 || (D & 1)) return -1;
+  if ((((uintptr_t)Q_out) & 3u) || (((uintptr_t)K_out) & 3u) || (((uintptr_t)V_out) & 3u)) return -1;
   pthread_mutex_lock(&g_vk.mu);
   uint32_t pairs = (uint32_t)n_tok * (uint32_t)H;
   ec_vk_params_t pq = { (uint32_t)n_tok, (uint32_t)tok_off, (uint32_t)n_pad, (uint32_t)H, (uint32_t)D, (uint32_t)row_stride, 0u, 0u, 0,0,0,0,0,0,0,0, eps,0,0,0 };
@@ -2221,7 +2424,7 @@ int ec_vk_k_qwen3_qk_rope(
 int ec_vk_k_qwen3_gqa_attn(
     const float *Q, const float *K, const float *V, const uint8_t *mask,
     uint16_t *O_bf16, int L, int Hq, int Hkv, int D, float scale) {
-  if (ec_hal_init() != 0 || D > 128 || (D & 1) || (((uintptr_t)O_bf16) & 3u) || (((uintptr_t)mask) & 3u)) return -1;
+  if (!mask || ec_hal_init() != 0 || D > 128 || (D & 1) || (((uintptr_t)O_bf16) & 3u) || (((uintptr_t)mask) & 3u)) return -1;
   pthread_mutex_lock(&g_vk.mu);
   ec_vk_params_t p = { .p0 = (uint32_t)L, .p1 = (uint32_t)Hq, .p2 = (uint32_t)Hkv, .p3 = (uint32_t)D, .f0 = scale };
   int rc = vk_dispatch_locked(VK_PIPE_QWEN3_GQA_ATTN, &p, Q, 4, K, 4, V, 4, mask, 4, NULL, 4, O_bf16, 4,
@@ -2439,6 +2642,9 @@ int ec_backend_av_cross_attn_f16(
     int H, int D, float scale, cudaStream_t stream) {
   (void)stream;
   if (!Qv_h || !Ka_h || !Va_h || Lv <= 0 || La <= 0 || H <= 0 || (D != 64 && D != 128)) return -1;
+  if ((((uintptr_t)Qv_h) & 3u) || (((uintptr_t)Ka_h) & 3u) || (((uintptr_t)Va_h) & 3u) ||
+      (Ov_f16 && (((uintptr_t)Ov_f16) & 3u)) || (Oa_f16 && (((uintptr_t)Oa_f16) & 3u)) ||
+      (Qa_h && (((uintptr_t)Qa_h) & 3u)) || (Kv_h && (((uintptr_t)Kv_h) & 3u)) || (Vv_h && (((uintptr_t)Vv_h) & 3u))) return -1;
   if (ec_hal_init() != 0) return -1;
   int rc = 0;
   pthread_mutex_lock(&g_vk.mu);

@@ -1,64 +1,15 @@
-// ec_frontier_stubs.c — Portable Non-CUDA Stubs for CUDA-Only v18 Frontier Engines
+// ec_frontier_stubs.c — Portable Non-CUDA Stubs for Remaining CUDA-Only v18 Frontier Engines
 // Compiled on EC_BACKEND_VULKAN and EC_BACKEND_METAL so ec_studio.cu links cleanly
 // with zero CUDA runtime dependency while reporting these engines as unavailable.
+// Note: Z-Image-Turbo 6.15B (ec_zimage.cu) is now natively compiled on Vulkan & Metal!
 
 #include "../ec_idol.h"
 #include "../ec_ltx2.h"
-#include "../ec_zimage.h"
 
 #include <stdio.h>
 #include <string.h>
 
-// --- Z-Image-Turbo 6.15B (CUDA-only) ---
-ec_zimage_t *ec_zimage_create(const ec_zimage_paths_t *paths) {
-  (void)paths;
-  return NULL;
-}
-
-void ec_zimage_destroy(ec_zimage_t *zi) {
-  (void)zi;
-}
-
-int ec_zimage_is_ready(const ec_zimage_t *zi) {
-  (void)zi;
-  return 0;
-}
-
-void ec_zimage_unload_vram(ec_zimage_t *zi) {
-  (void)zi;
-}
-
-int ec_zimage_generate_rgb(
-    ec_zimage_t *zi,
-    const ec_zimage_req_t *req,
-    uint8_t **out_rgb,
-    const char *out_png_path,
-    ec_zimage_progress_fn cb, void *cb_ctx,
-    ec_zimage_res_t *res) {
-  (void)zi; (void)req; (void)out_png_path; (void)cb; (void)cb_ctx;
-  if (out_rgb) *out_rgb = NULL;
-  if (res) {
-    memset(res, 0, sizeof *res);
-    snprintf(res->error, sizeof res->error, "z_image engine requires CUDA backend");
-  }
-  return -1;
-}
-
-int ec_zimage_generate_png(
-    ec_zimage_t *zi,
-    const ec_zimage_req_t *req,
-    const char *out_png_path,
-    ec_zimage_progress_fn cb, void *cb_ctx,
-    ec_zimage_res_t *res) {
-  (void)zi; (void)req; (void)out_png_path; (void)cb; (void)cb_ctx;
-  if (res) {
-    memset(res, 0, sizeof *res);
-    snprintf(res->error, sizeof res->error, "z_image engine requires CUDA backend");
-  }
-  return -1;
-}
-
-// --- LTX-2.3 22B Joint A/V (CUDA-only) ---
+// --- LTX-2.3 22B Joint A/V (CUDA-only; Wave 3 portable target) ---
 ec_ltx2_t *ec_ltx2_create(const ec_ltx2_paths_t *paths) {
   (void)paths;
   return NULL;
