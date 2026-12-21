@@ -1,4 +1,4 @@
-// ec_model_kernels_portable.h — Barrier-Free Portable Implementations of the 25 Warp/Shared Model Helpers
+// ec_model_kernels_portable.h — Barrier-Free Portable Implementations of the 33 Warp/Shared Model Helpers
 // Used ONLY when compiling without nvcc (EC_BACKEND_METAL & EC_BACKEND_VULKAN).
 // Routes norms & GQA/FA2 attention through GPU ec_ops_* where applicable, and marks CPU-written
 // outputs via ec_hal_mark_host_dirty so discrete Vulkan DEVICE_LOCAL VRAM mirrors stay coherent.
@@ -700,6 +700,216 @@ static inline void ec_port_k_zi_pack_qkv_rope_bf16(
     uint16_t *Q_b, uint16_t *K_b, uint16_t *V_b,
     int N, int N_pad, int H, int D, float eps) {
   ec_port_k_flux2_pack_qkv_rope_bf16(s, qkv, 3 * H * D, qn_w, kn_w, rc, rs, Q_b, K_b, V_b, N, 0, N_pad, H, D, eps);
+}
+
+// --- 7. Idol 1M-3DGS Portable Helpers (Vulkan & Metal Un-Stub) ---
+static inline void ec_port_k_id_repo_qknorm_unpack(
+    cudaStream_t s, const float *qkv, const float *delta_pos,
+    const float *f0, const float *f1, const float *f2,
+    const float *q_gamma, const float *k_gamma,
+    uint16_t *Q, uint16_t *K, uint16_t *V, int L, int L_pad) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(idx, (long)L * 16)
+    int tok = (int)(idx >> 4), h = (int)(idx & 15);
+    const float *base = qkv + (long)tok * 3072;
+    const float *qs = base + h * 64, *ks = base + 1024 + h * 64, *vs = base + 2048 + h * 64;
+    const float *dp = delta_pos + ((long)tok * 16 + h) * 3;
+    const float *qg = q_gamma + h * 64, *kg = k_gamma + h * 64;
+    float rq[64], rk[64];
+    float sq = 0.0f, sk = 0.0f;
+    for (int lane = 0; lane < 32; lane++) {
+      float ang;
+      if (lane < 10)      ang = dp[0] * f0[lane] * 3.14159265358979323846f;
+      else if (lane < 20) ang = dp[1] * f1[lane - 10] * 3.14159265358979323846f;
+      else                ang = dp[2] * f2[lane - 20] * 3.14159265358979323846f;
+      float cs = cosf(ang), sn = sinf(ang);
+      int d0 = lane * 2, d1 = d0 + 1;
+      rq[d0] = qs[d0] * cs - qs[d1] * sn;
+      rq[d1] = qs[d0] * sn + qs[d1] * cs;
+      rk[d0] = ks[d0] * cs - ks[d1] * sn;
+      rk[d1] = ks[d0] * sn + ks[d1] * cs;
+      sq += rq[d0] * rq[d0] + rq[d1] * rq[d1];
+      sk += rk[d0] * rk[d0] + rk[d1] * rk[d1];
+    }
+    float inv_q = rsqrtf(sq + 1e-12f) * 8.0f;
+    float inv_k = rsqrtf(sk + 1e-12f) * 8.0f;
+    uint16_t *qo = Q + ((long)h * L_pad + tok) * 64;
+    uint16_t *ko = K + ((long)h * L_pad + tok) * 64;
+    uint16_t *vo = V + ((long)h * L_pad + tok) * 64;
+    for (int d = 0; d < 64; d++) {
+      qo[d] = ecp_f32_to_bf16(rq[d] * inv_q * qg[d]);
+      ko[d] = ecp_f32_to_bf16(rk[d] * inv_k * kg[d]);
+      vo[d] = ecp_f32_to_bf16(vs[d]);
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(Q);
+  ec_hal_mark_host_dirty(K);
+  ec_hal_mark_host_dirty(V);
+}
+
+static inline void ec_port_k_id_dec_self_qkv(
+    cudaStream_t s, const float *qkv, const float *q_gamma, const float *k_gamma,
+    uint16_t *Q, uint16_t *K, uint16_t *V, int L, int L_pad) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(idx, (long)L * 16)
+    int tok = (int)(idx >> 4), h = (int)(idx & 15);
+    const float *base = qkv + (long)tok * 3072;
+    const float *qs = base + h * 64, *ks = base + 1024 + h * 64, *vs = base + 2048 + h * 64;
+    const float *qg = q_gamma + h * 64, *kg = k_gamma + h * 64;
+    float sq = 0.0f, sk = 0.0f;
+    for (int d = 0; d < 64; d++) { sq += qs[d] * qs[d]; sk += ks[d] * ks[d]; }
+    float inv_q = rsqrtf(sq + 1e-12f) * 8.0f;
+    float inv_k = rsqrtf(sk + 1e-12f) * 8.0f;
+    uint16_t *qo = Q + ((long)h * L_pad + tok) * 64;
+    uint16_t *ko = K + ((long)h * L_pad + tok) * 64;
+    uint16_t *vo = V + ((long)h * L_pad + tok) * 64;
+    for (int d = 0; d < 64; d++) {
+      qo[d] = ecp_f32_to_bf16(qs[d] * inv_q * qg[d]);
+      ko[d] = ecp_f32_to_bf16(ks[d] * inv_k * kg[d]);
+      vo[d] = ecp_f32_to_bf16(vs[d]);
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(Q);
+  ec_hal_mark_host_dirty(K);
+  ec_hal_mark_host_dirty(V);
+}
+
+static inline void ec_port_k_id_dec_cross_q(
+    cudaStream_t s, const float *q_in, const float *q_gamma,
+    uint16_t *Q, int L, int L_pad) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(idx, (long)L * 16)
+    int tok = (int)(idx >> 4), h = (int)(idx & 15);
+    const float *qs = q_in + ((long)tok * 16 + h) * 64;
+    const float *qg = q_gamma + h * 64;
+    float sq = 0.0f;
+    for (int d = 0; d < 64; d++) sq += qs[d] * qs[d];
+    float inv_q = rsqrtf(sq + 1e-12f) * 8.0f;
+    uint16_t *qo = Q + ((long)h * L_pad + tok) * 64;
+    for (int d = 0; d < 64; d++) qo[d] = ecp_f32_to_bf16(qs[d] * inv_q * qg[d]);
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(Q);
+}
+
+static inline void ec_port_k_id_dec_cross_kv(
+    cudaStream_t s, const float *kv_in, const float *k_gamma,
+    uint16_t *K, uint16_t *V, int S) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(idx, (long)S * 16)
+    int tok = (int)(idx >> 4), h = (int)(idx & 15);
+    const float *ks = kv_in + (long)tok * 2048 + h * 64;
+    const float *vs = kv_in + (long)tok * 2048 + 1024 + h * 64;
+    const float *kg = k_gamma + h * 64;
+    float sk = 0.0f;
+    for (int d = 0; d < 64; d++) sk += ks[d] * ks[d];
+    float inv_k = rsqrtf(sk + 1e-12f) * 8.0f;
+    uint16_t *ko = K + ((long)h * S + tok) * 64;
+    uint16_t *vo = V + ((long)h * S + tok) * 64;
+    for (int d = 0; d < 64; d++) {
+      ko[d] = ecp_f32_to_bf16(ks[d] * inv_k * kg[d]);
+      vo[d] = ecp_f32_to_bf16(vs[d]);
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(K);
+  ec_hal_mark_host_dirty(V);
+}
+
+// --- 8. LTX-2.3 22B Joint Audio+Video + Gemma-3-12B Portable Helpers (Vulkan & Metal Un-Stub) ---
+static inline void ec_port_k_gemma3_rmsnorm(
+    cudaStream_t s, const float *x, const float *w,
+    float *y_f32, uint16_t *y_bf16, int rows, int cols, float eps) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(r, rows)
+    const float *xr = x + (size_t)r * cols;
+    float sum = 0.0f;
+    for (int c = 0; c < cols; c++) sum += xr[c] * xr[c];
+    float inv = rsqrtf(sum / (float)cols + eps);
+    float *yf = y_f32 ? (y_f32 + (size_t)r * cols) : NULL;
+    uint16_t *yb = y_bf16 ? (y_bf16 + (size_t)r * cols) : NULL;
+    for (int c = 0; c < cols; c++) {
+      float v = xr[c] * inv * (1.0f + w[c]);
+      if (yf) yf[c] = v;
+      if (yb) yb[c] = ecp_f32_to_bf16(v);
+    }
+  EC_PAR_FOR_END
+  if (y_f32)  ec_hal_mark_host_dirty(y_f32);
+  if (y_bf16) ec_hal_mark_host_dirty(y_bf16);
+}
+
+static inline void ec_port_k_gemma3_causal_gqa(
+    cudaStream_t s, const float *Q, const float *K_, const float *V,
+    float *O_f32, uint16_t *O_bf16,
+    int S, int HQ, int HKV, int D, float scale) {
+  if (S <= 0 || HQ <= 0 || HKV <= 0 || HQ < HKV || D <= 0) return;
+  ec_hal_sync_all_for_cpu(s);
+  const int gqa_grp = HQ / HKV;
+  EC_PAR_FOR_BEGIN(pair, (long)S * HQ)
+    int q_pos = (int)(pair / HQ), h = (int)(pair % HQ);
+    int hkv = h / gqa_grp;
+    const float *qp = Q + ((size_t)q_pos * HQ + h) * D;
+    float acc_stack[256];
+    float *acc = (D <= 256) ? acc_stack : (float *)calloc((size_t)D, sizeof(float));
+    if (acc) {
+      if (D <= 256) { for (int d = 0; d < D; d++) acc[d] = 0.0f; }
+      float m_max = -1e30f, l_sum = 0.0f;
+      for (int k_pos = 0; k_pos <= q_pos; k_pos++) {
+        const float *kp = K_ + ((size_t)k_pos * HKV + hkv) * D;
+        float dot = 0.0f;
+        for (int d = 0; d < D; d++) dot += qp[d] * kp[d];
+        float score = dot * scale;
+        float new_m = fmaxf(m_max, score);
+        float alpha = expf(m_max - new_m);
+        float p = expf(score - new_m);
+        l_sum = l_sum * alpha + p;
+        const float *vp = V + ((size_t)k_pos * HKV + hkv) * D;
+        for (int d = 0; d < D; d++) acc[d] = acc[d] * alpha + p * vp[d];
+        m_max = new_m;
+      }
+      float inv = 1.0f / (l_sum + 1e-12f);
+      size_t off = ((size_t)q_pos * HQ + h) * D;
+      for (int d = 0; d < D; d++) {
+        float out = acc[d] * inv;
+        if (O_f32)  O_f32[off + d] = out;
+        if (O_bf16) O_bf16[off + d] = ecp_f32_to_bf16(out);
+      }
+      if (D > 256) free(acc);
+    }
+  EC_PAR_FOR_END
+  if (O_f32)  ec_hal_mark_host_dirty(O_f32);
+  if (O_bf16) ec_hal_mark_host_dirty(O_bf16);
+}
+
+static inline void ec_port_k_ltx_layer_tok_inv_rms(
+    cudaStream_t s, const float *hs_all, float *inv_rms, int K) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(idx, (long)49 * K)
+    int l = (int)(idx / K), t = (int)(idx % K);
+    const float *p = hs_all + ((size_t)l * K + t) * 3840;
+    float sum = 0.0f;
+    for (int d = 0; d < 3840; d++) sum += p[d] * p[d];
+    inv_rms[l * K + t] = rsqrtf(sum / 3840.0f + 1e-6f);
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(inv_rms);
+}
+
+static inline void ec_port_k_pixelnorm_silu_bf16(
+    cudaStream_t s, const uint16_t *x, uint16_t *y, int N, int C) {
+  ec_hal_sync_all_for_cpu(s);
+  EC_PAR_FOR_BEGIN(r, N)
+    const uint16_t *xr = x + (size_t)r * C;
+    uint16_t *yr = y + (size_t)r * C;
+    float sum = 0.0f;
+    for (int c = 0; c < C; c++) {
+      float v = ecp_bf16_to_f32(xr[c]);
+      sum += v * v;
+    }
+    float inv = rsqrtf(sum / (float)C + 1e-8f);
+    for (int c = 0; c < C; c++) {
+      float v = ecp_bf16_to_f32(xr[c]) * inv;
+      yr[c] = ecp_f32_to_bf16(ecp_silu(v));
+    }
+  EC_PAR_FOR_END
+  ec_hal_mark_host_dirty(y);
 }
 
 #endif // !__CUDACC__

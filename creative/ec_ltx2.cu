@@ -17,11 +17,11 @@
 #include "ec_nvenc.h"
 #include "ec_ops.h"
 #include "ec_safetensors.h"
+#include "ec_hal.h"
 #include "ec_dit_common.cuh"
 #include "ec_av_turbo.cuh"
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
-#ifndef _WIN32
+#include "backends/ec_model_kernels_portable.h"
+#if defined(__CUDACC__) && !defined(_WIN32)
 #include <pthread.h>
 #endif
 
@@ -46,6 +46,7 @@
 
 // Gemma-3 zero-centered RMSNorm: y = x * rsqrt(mean(x^2) + eps) * (1.0f + w)
 // Note: called in-place (x == y_f32) at several Gemma-3 call sites, so x and y_f32 omit __restrict__.
+#ifdef __CUDACC__
 __global__ void k_gemma3_rmsnorm(
     const float *x, const float *__restrict__ w,
     float *y_f32, uint16_t *__restrict__ y_bf16,
@@ -72,6 +73,7 @@ __global__ void k_gemma3_rmsnorm(
     if (y_bf16) y_bf16[(size_t)r * cols + c] = d_f32_to_bf16(v);
   }
 }
+#endif // __CUDACC__
 
 // Gemma-3 split-half RoPE on [K, H*D] (D=256)
 __global__ void k_gemma3_rope_inplace(float *__restrict__ x, int K, int H, int D, double theta, double pos_scale) {
@@ -91,6 +93,7 @@ __global__ void k_gemma3_rope_inplace(float *__restrict__ x, int K, int H, int D
 }
 
 // Gemma-3 exact causal GQA attention (HQ=16, HKV=8, D=256, K <= 1024, scale = 1/16)
+#ifdef __CUDACC__
 __global__ void k_gemma3_causal_gqa(
     const float *__restrict__ Q, const float *__restrict__ K_, const float *__restrict__ V,
     float *__restrict__ O_f32, uint16_t *__restrict__ O_bf16,
@@ -130,6 +133,7 @@ __global__ void k_gemma3_causal_gqa(
   if (O_f32)  O_f32[off] = out;
   if (O_bf16) O_bf16[off] = d_f32_to_bf16(out);
 }
+#endif // __CUDACC__
 
 // LTX FeatureExtractorV2: per-token per-layer RMSNorm + interleave (d, l) + rescale
 // hs_all: [49, K, 3840] F32 -> out_bf16 [K, 188160] BF16 (d*49 + l)
@@ -159,6 +163,7 @@ __global__ void k_scatter_cols_f32(
   dst[(size_t)t * N_out + r0 + c] = src[idx];
 }
 
+#ifdef __CUDACC__
 __global__ void k_ltx_layer_tok_inv_rms(const float *__restrict__ hs_all, float *__restrict__ inv_rms, int K) {
   int l = blockIdx.y;
   int t = blockIdx.x;
@@ -172,6 +177,7 @@ __global__ void k_ltx_layer_tok_inv_rms(const float *__restrict__ hs_all, float 
   for (int k = 128; k > 0; k >>= 1) { if (threadIdx.x < k) sm[threadIdx.x] += sm[threadIdx.x + k]; __syncthreads(); }
   if (threadIdx.x == 0) inv_rms[l * K + t] = rsqrtf(sm[0] / 3840.0f + 1e-6f);
 }
+#endif // __CUDACC__
 
 // Modulate context tensor: dst_bf16[t, c] = ctx[t, c] * (1 + scale[c]) + shift[c]
 __global__ void k_ltx_modulate_bf16(
@@ -523,7 +529,7 @@ static int run_ltx_connector_8l(
     } else {
       ec_ops_fa2_bf16(qp_b, kp_b, vp_b, tmp_f, NULL, S, S, S_pad, S_pad, H, H, D, scale, 0, eng->stream);
     }
-    k_ltx_apply_head_gate_bf16<<<((size_t)S * dim + 255) / 256, 256, 0, eng->stream>>>(tmp_f, g_f, ob_b, S, H, D);
+    EC_LAUNCH_1D(k_ltx_apply_head_gate_bf16, (unsigned int)(((size_t)S * dim + 255) / 256), 256, eng->stream, (const float *)tmp_f, (const float *)g_f, ob_b, S, H, D);
     ltx_run_lin(eng, &eng->main_st, &lo, ob_b, tmp_f, NULL, S);
     ec_ops_add_inplace(x_d, tmp_f, (long)S * dim, eng->stream);
     cudaStreamSynchronize(eng->stream);
@@ -647,30 +653,30 @@ static int run_gemma3_and_connectors(
     snprintf(nm, sizeof nm, "%s.mlp.down_proj", pfx);    ltx_find_lin(&eng->gemma_st, nm, &ld);
 
     // 1. Attention
-    k_gemma3_rmsnorm<<<K, 256, 0, eng->stream>>>(x_d, w_in, NULL, xn_b, K, DIM, 1e-6f);
+    EC_DISPATCH_PORT(k_gemma3_rmsnorm, K, 256, 0, eng->stream, x_d, w_in, NULL, xn_b, K, DIM, 1e-6f);
     ltx_run_lin(eng, &eng->gemma_st, &lq, xn_b, q_f, NULL, K);
     ltx_run_lin(eng, &eng->gemma_st, &lk, xn_b, k_f, NULL, K);
     ltx_run_lin(eng, &eng->gemma_st, &lv, xn_b, v_f, NULL, K);
-    k_gemma3_rmsnorm<<<K * HQ,  256, 0, eng->stream>>>(q_f, w_qn, q_f, NULL, K * HQ,  D, 1e-6f);
-    k_gemma3_rmsnorm<<<K * HKV, 256, 0, eng->stream>>>(k_f, w_kn, k_f, NULL, K * HKV, D, 1e-6f);
+    EC_DISPATCH_PORT(k_gemma3_rmsnorm, K * HQ,  256, 0, eng->stream, q_f, w_qn, q_f, NULL, K * HQ,  D, 1e-6f);
+    EC_DISPATCH_PORT(k_gemma3_rmsnorm, K * HKV, 256, 0, eng->stream, k_f, w_kn, k_f, NULL, K * HKV, D, 1e-6f);
 
     int is_global = (((l + 1) % 6) == 0);
     double r_theta = is_global ? 1000000.0 : 10000.0;
     double r_scale = is_global ? (1.0 / 8.0) : 1.0;
-    k_gemma3_rope_inplace<<<dim3(K, HQ),  D / 2, 0, eng->stream>>>(q_f, K, HQ,  D, r_theta, r_scale);
-    k_gemma3_rope_inplace<<<dim3(K, HKV), D / 2, 0, eng->stream>>>(k_f, K, HKV, D, r_theta, r_scale);
-    k_gemma3_causal_gqa<<<dim3(K, HQ), D, 0, eng->stream>>>(q_f, k_f, v_f, NULL, ao_b, K, HQ, HKV, D, attn_scale);
+    EC_LAUNCH_1D(k_gemma3_rope_inplace, dim3(K, HQ),  D / 2, eng->stream, q_f, K, HQ,  D, r_theta, r_scale);
+    EC_LAUNCH_1D(k_gemma3_rope_inplace, dim3(K, HKV), D / 2, eng->stream, k_f, K, HKV, D, r_theta, r_scale);
+    EC_DISPATCH_PORT(k_gemma3_causal_gqa, dim3(K, HQ), D, 0, eng->stream, q_f, k_f, v_f, NULL, ao_b, K, HQ, HKV, D, attn_scale);
     ltx_run_lin(eng, &eng->gemma_st, &lo, ao_b, tmp_f, NULL, K);
-    k_gemma3_rmsnorm<<<K, 256, 0, eng->stream>>>(tmp_f, w_pa, tmp_f, NULL, K, DIM, 1e-6f);
+    EC_DISPATCH_PORT(k_gemma3_rmsnorm, K, 256, 0, eng->stream, tmp_f, w_pa, tmp_f, NULL, K, DIM, 1e-6f);
     ec_ops_add_inplace(x_d, tmp_f, (long)K * DIM, eng->stream);
 
     // 2. MLP (GeGLU with gelu_pytorch_tanh)
-    k_gemma3_rmsnorm<<<K, 256, 0, eng->stream>>>(x_d, w_pf, NULL, xn_b, K, DIM, 1e-6f);
+    EC_DISPATCH_PORT(k_gemma3_rmsnorm, K, 256, 0, eng->stream, x_d, w_pf, NULL, xn_b, K, DIM, 1e-6f);
     ltx_run_lin(eng, &eng->gemma_st, &lg, xn_b, g_f, NULL, K);
     ltx_run_lin(eng, &eng->gemma_st, &lu, xn_b, u_f, NULL, K);
     ec_av_geglu_pair_bf16(g_f, u_f, ff_b, (size_t)K * FFN, eng->stream);
     ltx_run_lin(eng, &eng->gemma_st, &ld, ff_b, tmp_f, NULL, K);
-    k_gemma3_rmsnorm<<<K, 256, 0, eng->stream>>>(tmp_f, w_pof, tmp_f, NULL, K, DIM, 1e-6f);
+    EC_DISPATCH_PORT(k_gemma3_rmsnorm, K, 256, 0, eng->stream, tmp_f, w_pof, tmp_f, NULL, K, DIM, 1e-6f);
     ec_ops_add_inplace(x_d, tmp_f, (long)K * DIM, eng->stream);
 
     if (l < 47) {
@@ -678,7 +684,7 @@ static int run_gemma3_and_connectors(
     } else {
       // HF Gemma3TextModel applies final model.norm before appending hidden_states[48]!
       float *w_fn = ltx_upload_vec_f32(&eng->gemma_st, "model.norm.weight", eng->stream);
-      k_gemma3_rmsnorm<<<K, 256, 0, eng->stream>>>(x_d, w_fn, hs_all_d + (size_t)48 * K * DIM, NULL, K, DIM, 1e-6f);
+      EC_DISPATCH_PORT(k_gemma3_rmsnorm, K, 256, 0, eng->stream, x_d, w_fn, hs_all_d + (size_t)48 * K * DIM, NULL, K, DIM, 1e-6f);
       cudaStreamSynchronize(eng->stream);
       cudaFree(w_fn);
     }
@@ -696,7 +702,7 @@ static int run_gemma3_and_connectors(
   cudaMalloc(&inv_rms_d, (size_t)49 * K * 4);
   cudaMalloc(&v_feats_d, (size_t)K * 4096 * 4);
   cudaMalloc(&a_feats_d, (size_t)K * 2048 * 4);
-  k_ltx_layer_tok_inv_rms<<<dim3(K, 49), 256, 0, eng->stream>>>(hs_all_d, inv_rms_d, K);
+  EC_DISPATCH_PORT(k_ltx_layer_tok_inv_rms, dim3(K, 49), 256, 0, eng->stream, hs_all_d, inv_rms_d, K);
 
   const int TOTAL_C = 188160;
   const int ROW_CH  = 512; // 512 * 188160 * 2 = 192.6 MB contiguous BF16 per chunk!
@@ -711,13 +717,13 @@ static int run_gemma3_and_connectors(
     const uint16_t *wbase = (const uint16_t *)ec_st_ptr(&eng->main_st, we);
     float *bd = ltx_upload_vec_f32(&eng->main_st, bname, eng->stream);
     float rescale = sqrtf((float)N_out / 3840.0f);
-    k_ltx_fev2_full<<<((size_t)K * TOTAL_C + 255) / 256, 256, 0, eng->stream>>>(
-        hs_all_d, inv_rms_d, x_full_b, K, rescale);
+    EC_LAUNCH_1D(k_ltx_fev2_full, (unsigned int)(((size_t)K * TOTAL_C + 255) / 256), 256, eng->stream,
+        (const float *)hs_all_d, (const float *)inv_rms_d, x_full_b, K, rescale);
     for (int r0 = 0; r0 < N_out; r0 += ROW_CH) {
       int rc = (r0 + ROW_CH <= N_out) ? ROW_CH : (N_out - r0);
       cudaMemcpyAsync(w_ch_b, wbase + (size_t)r0 * TOTAL_C, (size_t)rc * TOTAL_C * 2, cudaMemcpyHostToDevice, eng->stream);
       ec_ops_gemm_bf16(x_full_b, w_ch_b, bd ? (bd + r0) : NULL, part_f, NULL, K, rc, TOTAL_C, eng->stream);
-      k_scatter_cols_f32<<<((size_t)K * rc + 255) / 256, 256, 0, eng->stream>>>(part_f, dst_f, K, r0, rc, N_out);
+      EC_LAUNCH_1D(k_scatter_cols_f32, (unsigned int)(((size_t)K * rc + 255) / 256), 256, eng->stream, (const float *)part_f, dst_f, K, r0, rc, N_out);
     }
     cudaStreamSynchronize(eng->stream);
     if (bd) cudaFree(bd);
@@ -952,7 +958,7 @@ static void ltx_run_attention(
   } else {
     ec_ops_fa2_bf16(ws->qp_b, ws->kp_b, ws->vp_b, ws->ao_f, NULL, Lq, Lkv, Lq_pad, Lkv_pad, H, H, D, scale, 0, eng->stream);
   }
-  k_ltx_apply_head_gate_bf16<<<((size_t)Lq * inner + 255) / 256, 256, 0, eng->stream>>>(ws->ao_f, ws->g_f, ws->ao_b, Lq, H, D);
+  EC_LAUNCH_1D(k_ltx_apply_head_gate_bf16, (unsigned int)(((size_t)Lq * inner + 255) / 256), 256, eng->stream, (const float *)ws->ao_f, (const float *)ws->g_f, ws->ao_b, Lq, H, D);
   ltx_run_lin(eng, &eng->main_st, lo, ws->ao_b, out_f32, NULL, Lq);
 }
 
@@ -1173,8 +1179,8 @@ static int run_ltx2_dit_8step(
 
           ec_ops_rmsnorm_adaln(vx_d, NULL, ada_v_d + 7 * VD, ada_v_d + 6 * VD, NULL, v_n_b, Nv, VD, 1e-6f, eng->stream);
           ec_ops_add_vec(blk->psst_v, vp_mod_d, ada_p_d, 2 * VD, eng->stream);
-          k_ltx_modulate_bf16<<<((size_t)S_ctx * VD + 255) / 256, 256, 0, eng->stream>>>(
-              video_ctx_d, ada_p_d + 1 * VD, ada_p_d + 0 * VD, ctx_mod_b, S_ctx, VD);
+          EC_LAUNCH_1D(k_ltx_modulate_bf16, (unsigned int)(((size_t)S_ctx * VD + 255) / 256), 256, eng->stream,
+              video_ctx_d, (const float *)(ada_p_d + 1 * VD), (const float *)(ada_p_d + 0 * VD), ctx_mod_b, S_ctx, VD);
           ltx_run_attention(eng, &blk->a2_q, &blk->a2_k, &blk->a2_v, &blk->a2_g, &blk->a2_o,
                             blk->a2_qn, blk->a2_kn, v_n_b, ctx_mod_b, Nv, S_ctx, 32, 128,
                             NULL, NULL, NULL, NULL, &aws, v_tmp_d);
@@ -1190,8 +1196,8 @@ static int run_ltx2_dit_8step(
 
           ec_ops_rmsnorm_adaln(ax_d, NULL, ada_a_d + 7 * AD, ada_a_d + 6 * AD, NULL, a_n_b, Na, AD, 1e-6f, eng->stream);
           ec_ops_add_vec(blk->psst_a, ap_mod_d, ada_p_d, 2 * AD, eng->stream);
-          k_ltx_modulate_bf16<<<((size_t)S_ctx * AD + 255) / 256, 256, 0, eng->stream>>>(
-              audio_ctx_d, ada_p_d + 1 * AD, ada_p_d + 0 * AD, ctx_mod_b, S_ctx, AD);
+          EC_LAUNCH_1D(k_ltx_modulate_bf16, (unsigned int)(((size_t)S_ctx * AD + 255) / 256), 256, eng->stream,
+              audio_ctx_d, (const float *)(ada_p_d + 1 * AD), (const float *)(ada_p_d + 0 * AD), ctx_mod_b, S_ctx, AD);
           ltx_run_attention(eng, &blk->aa2_q, &blk->aa2_k, &blk->aa2_v, &blk->aa2_g, &blk->aa2_o,
                             blk->aa2_qn, blk->aa2_kn, a_n_b, ctx_mod_b, Na, S_ctx, 32, 64,
                             NULL, NULL, NULL, NULL, &aws, a_tmp_d);
@@ -1293,6 +1299,7 @@ __global__ void k_vvae_unnorm_bf16(
 }
 
 // PixelNorm (eps=1e-8) + SiLU on channel-last [N, C] BF16 -> BF16
+#ifdef __CUDACC__
 __global__ void k_pixelnorm_silu_bf16(const uint16_t *__restrict__ x, uint16_t *__restrict__ y, int N, int C) {
   int r = blockIdx.x;
   if (r >= N) return;
@@ -1313,6 +1320,7 @@ __global__ void k_pixelnorm_silu_bf16(const uint16_t *__restrict__ x, uint16_t *
     yr[c] = d_f32_to_bf16(d_silu(v));
   }
 }
+#endif // __CUDACC__
 
 // Non-causal 3x3x3 im2col for 1 output temporal slice f:
 // Temporal padding: edge-frame replication (front=1, back=1); Spatial padding: zeros (pad=1)!
@@ -1433,7 +1441,7 @@ static int ltx_vvae_conv3d(
   int HW = H * W;
   size_t col_elems = (size_t)HW * k_dim;
   for (int f = 0; f < F; f++) {
-    k_conv3d_im2col_frame_bf16<<<(col_elems + 255) / 256, 256, 0, eng->stream>>>(x_d, col_scratch_d, F, H, W, Cin, f);
+    EC_LAUNCH_1D(k_conv3d_im2col_frame_bf16, (unsigned int)((col_elems + 255) / 256), 256, eng->stream, x_d, col_scratch_d, F, H, W, Cin, f);
     ec_ops_gemm_bf16(col_scratch_d, wd, bd, NULL, y_d + (size_t)f * HW * Cout, HW, Cout, (int)k_dim, eng->stream);
   }
   cudaStreamSynchronize(eng->stream);
@@ -1462,7 +1470,7 @@ static int run_ltx2_video_decoder(
   float *mean_d = ltx_upload_vec_f32(&eng->main_st, "vae.per_channel_statistics.mean-of-means", eng->stream);
   uint16_t *cur_d = NULL;
   cudaMalloc(&cur_d, (size_t)F * H * W * 128 * 2);
-  k_vvae_unnorm_bf16<<<((size_t)F * H * W * 128 + 255) / 256, 256, 0, eng->stream>>>(v_lat_d, std_d, mean_d, cur_d, F * H * W, 128);
+  EC_LAUNCH_1D(k_vvae_unnorm_bf16, (unsigned int)(((size_t)F * H * W * 128 + 255) / 256), 256, eng->stream, v_lat_d, (const float *)std_d, (const float *)mean_d, cur_d, F * H * W, 128);
   cudaStreamSynchronize(eng->stream);
   cudaFree(std_d); cudaFree(mean_d);
 
@@ -1481,11 +1489,11 @@ static int run_ltx2_video_decoder(
       char p1[128], p2[128];
       snprintf(p1, sizeof p1, "vae.decoder.up_blocks.%d.res_blocks.%d.conv1", ub_idx, r);
       snprintf(p2, sizeof p2, "vae.decoder.up_blocks.%d.res_blocks.%d.conv2", ub_idx, r);
-      k_pixelnorm_silu_bf16<<<(int)n_vox, 128, 0, eng->stream>>>(cur_d, h1, (int)n_vox, C);
+      EC_DISPATCH_PORT(k_pixelnorm_silu_bf16, (int)n_vox, 128, 0, eng->stream, cur_d, h1, (int)n_vox, C);
       ltx_vvae_conv3d(eng, p1, h1, h2, F, H, W, C, C, col_d);
-      k_pixelnorm_silu_bf16<<<(int)n_vox, 128, 0, eng->stream>>>(h2, h1, (int)n_vox, C);
+      EC_DISPATCH_PORT(k_pixelnorm_silu_bf16, (int)n_vox, 128, 0, eng->stream, h2, h1, (int)n_vox, C);
       ltx_vvae_conv3d(eng, p2, h1, h2, F, H, W, C, C, col_d);
-      k_bf16_add_inplace<<<(n_vox * C + 255) / 256, 256, 0, eng->stream>>>(cur_d, h2, n_vox * C);
+      EC_LAUNCH_1D(k_bf16_add_inplace, (unsigned int)((n_vox * C + 255) / 256), 256, eng->stream, cur_d, (const uint16_t *)h2, n_vox * C);
     }
     cudaStreamSynchronize(eng->stream);
     cudaFree(h1); cudaFree(h2);
@@ -1505,7 +1513,7 @@ static int run_ltx2_video_decoder(
     cudaFree(cur_d);
     cudaMalloc(&up_o, (size_t)F_out * H_out * W_out * c_out * 2);
     size_t tot = (size_t)F_out * H_out * W_out * c_out;
-    k_d2s_3d_bf16<<<(tot + 255) / 256, 256, 0, eng->stream>>>(conv_o, up_o, F, H, W, c_out, p1, p2, p3);
+    EC_LAUNCH_1D(k_d2s_3d_bf16, (unsigned int)((tot + 255) / 256), 256, eng->stream, (const uint16_t *)conv_o, up_o, F, H, W, c_out, p1, p2, p3);
     cudaStreamSynchronize(eng->stream);
     cudaFree(conv_o);
     cur_d = up_o; F = F_out; H = H_out; W = W_out; C = c_out;
@@ -1527,7 +1535,7 @@ static int run_ltx2_video_decoder(
   uint16_t *norm_d = NULL, *out48_d = NULL;
   cudaMalloc(&norm_d,  n_vox * 128 * 2);
   cudaMalloc(&out48_d, n_vox * 48 * 2);
-  k_pixelnorm_silu_bf16<<<(int)n_vox, 128, 0, eng->stream>>>(cur_d, norm_d, (int)n_vox, 128);
+  EC_DISPATCH_PORT(k_pixelnorm_silu_bf16, (int)n_vox, 128, 0, eng->stream, cur_d, norm_d, (int)n_vox, 128);
   cudaFree(cur_d);
   ltx_vvae_conv3d(eng, "vae.decoder.conv_out", norm_d, out48_d, F, H, W, 128, 48, col_d);
   cudaFree(norm_d); cudaFree(col_d);
@@ -1536,7 +1544,7 @@ static int run_ltx2_video_decoder(
   size_t rgb_bytes = (size_t)F * H_px * W_px * 3;
   uint8_t *rgb_d = NULL;
   cudaMalloc(&rgb_d, rgb_bytes);
-  k_vvae_unpatchify_rgb24<<<(rgb_bytes + 255) / 256, 256, 0, eng->stream>>>(out48_d, rgb_d, F, H, W);
+  EC_LAUNCH_1D(k_vvae_unpatchify_rgb24, (unsigned int)((rgb_bytes + 255) / 256), 256, eng->stream, (const uint16_t *)out48_d, rgb_d, F, H, W);
   uint8_t *rgb_h = (uint8_t *)malloc(rgb_bytes);
   cudaMemcpyAsync(rgb_h, rgb_d, rgb_bytes, cudaMemcpyDeviceToHost, eng->stream);
   cudaStreamSynchronize(eng->stream);
@@ -1639,7 +1647,7 @@ static int ltx_avae_conv2d(
     cudaMalloc(&col, (size_t)TF * k_dim * 2);
     cudaMemcpyAsync(wd, wh, (size_t)Cout * k_dim * 2, cudaMemcpyHostToDevice, as);
     free(wh);
-    k_avae_causal_im2col<<<((size_t)TF * k_dim + 255) / 256, 256, 0, as>>>(x_d, col, T, F, Cin);
+    EC_LAUNCH_1D(k_avae_causal_im2col, (unsigned int)(((size_t)TF * k_dim + 255) / 256), 256, as, x_d, col, T, F, Cin);
     ec_ops_gemm_bf16(col, wd, bd, NULL, y_d, TF, Cout, (int)k_dim, as);
     cudaStreamSynchronize(as);
     cudaFree(wd); cudaFree(col);
@@ -1814,9 +1822,9 @@ static int ltx_voc_conv1d_f32(
     cudaFree(wd); cudaFree(col); cudaFree(ylc); cudaFree(bd); return -1;
   }
   int pad = (K * dil - dil) / 2;
-  k_voc_conv1d_im2col_f32<<<((size_t)L * k_dim + 255) / 256, 256, 0, as>>>(x_d, col, Cin, L, K, dil, pad);
+  EC_LAUNCH_1D(k_voc_conv1d_im2col_f32, (unsigned int)(((size_t)L * k_dim + 255) / 256), 256, as, x_d, col, Cin, L, K, dil, pad);
   ec_ops_gemm_f32(col, wd, bd, ylc, L, Cout, (int)k_dim, as);
-  k_f32_transpose_2d<<<((size_t)L * Cout + 255) / 256, 256, 0, as>>>(ylc, y_d, L, Cout);
+  EC_LAUNCH_1D(k_f32_transpose_2d, (unsigned int)(((size_t)L * Cout + 255) / 256), 256, as, (const float *)ylc, y_d, L, Cout);
   cudaStreamSynchronize(as);
   cudaFree(wd); cudaFree(col); cudaFree(ylc); cudaFree(bd);
   return 0;
@@ -1837,10 +1845,10 @@ static int ltx_voc_convt1d_f32(
       cudaMalloc(&ylck, (size_t)L_in * ck * 4u) != cudaSuccess) {
     cudaFree(wd); cudaFree(xlc); cudaFree(ylck); cudaFree(bd); return -1;
   }
-  k_f32_transpose_2d<<<((size_t)Cin * L_in + 255) / 256, 256, 0, as>>>(x_d, xlc, Cin, L_in);
+  EC_LAUNCH_1D(k_f32_transpose_2d, (unsigned int)(((size_t)Cin * L_in + 255) / 256), 256, as, x_d, xlc, Cin, L_in);
   ec_ops_gemm_f32(xlc, wd, NULL, ylck, L_in, (int)ck, Cin, as);
-  k_voc_convt1d_gather_f32<<<((size_t)Cout * L_out + 255) / 256, 256, 0, as>>>(
-      ylck, bd, y_d, L_in, Cout, K, stride, pad, L_out);
+  EC_LAUNCH_1D(k_voc_convt1d_gather_f32, (unsigned int)(((size_t)Cout * L_out + 255) / 256), 256, as,
+      (const float *)ylck, (const float *)bd, y_d, L_in, Cout, K, stride, pad, L_out);
   cudaStreamSynchronize(as);
   cudaFree(wd); cudaFree(xlc); cudaFree(ylck); cudaFree(bd);
   return 0;
@@ -1866,9 +1874,9 @@ static int ltx_voc_activation1d_f32(
   int L2 = L * 2;
   float *up_d = NULL;
   cudaMalloc(&up_d, (size_t)C * L2 * 4);
-  k_voc_upsample1d_f32<<<((size_t)C * L2 + 255) / 256, 256, 0, as>>>(x_d, f_up, up_d, C, L, 2, 12, 5, 15);
-  k_voc_snakebeta_f32<<<((size_t)C * L2 + 255) / 256, 256, 0, as>>>(up_d, al_d, be_d, C, L2);
-  k_voc_downsample1d_f32<<<((size_t)C * L + 255) / 256, 256, 0, as>>>(up_d, f_dn, y_d, C, L2, 2, 12);
+  EC_LAUNCH_1D(k_voc_upsample1d_f32, (unsigned int)(((size_t)C * L2 + 255) / 256), 256, as, x_d, (const float *)f_up, up_d, C, L, 2, 12, 5, 15);
+  EC_LAUNCH_1D(k_voc_snakebeta_f32, (unsigned int)(((size_t)C * L2 + 255) / 256), 256, as, up_d, (const float *)al_d, (const float *)be_d, C, L2);
+  EC_LAUNCH_1D(k_voc_downsample1d_f32, (unsigned int)(((size_t)C * L + 255) / 256), 256, as, (const float *)up_d, (const float *)f_dn, y_d, C, L2, 2, 12);
   cudaStreamSynchronize(as);
   cudaFree(up_d); cudaFree(f_up); cudaFree(f_dn); cudaFree(al_d); cudaFree(be_d);
   return 0;
@@ -1941,7 +1949,7 @@ static int ltx_run_bigvgan_amp1_f32(
   ltx_voc_conv1d_f32(eng, p, post_d, wav_d, C, 2, L, 7, 1);
   cudaFree(post_d);
   if (apply_final_clamp) {
-    k_f32_clamp<<<((size_t)2 * L + 255) / 256, 256, 0, as>>>(wav_d, -1.0f, 1.0f, (size_t)2 * L);
+    EC_LAUNCH_1D(k_f32_clamp, (unsigned int)(((size_t)2 * L + 255) / 256), 256, as, wav_d, -1.0f, 1.0f, (size_t)2 * L);
   }
   cudaStreamSynchronize(as);
   *out_wav2_d = wav_d;
@@ -2037,7 +2045,7 @@ static int run_ltx2_audio_decoder_and_vocoder(
   float *mean_d = ltx_upload_vec_f32(&eng->main_st, "audio_vae.per_channel_statistics.mean-of-means", as);
   uint16_t *cur_d = NULL;
   cudaMalloc(&cur_d, (size_t)T * F * C * 2);
-  k_avae_unnorm_unpatch<<<((size_t)T * 128 + 255) / 256, 256, 0, as>>>(a_lat_d, std_d, mean_d, cur_d, T_a);
+  EC_LAUNCH_1D(k_avae_unnorm_unpatch, (unsigned int)(((size_t)T * 128 + 255) / 256), 256, as, a_lat_d, (const float *)std_d, (const float *)mean_d, cur_d, T_a);
   cudaStreamSynchronize(as);
   cudaFree(std_d); cudaFree(mean_d);
 
@@ -2052,23 +2060,23 @@ static int run_ltx2_audio_decoder_and_vocoder(
     uint16_t *h1 = NULL, *h2 = NULL, *sc = NULL;
     cudaMalloc(&h1, tf * cin * 2);
     cudaMalloc(&h2, tf * cout * 2);
-    k_pixelnorm_silu_bf16<<<(int)tf, 128, 0, as>>>(cur_d, h1, (int)tf, cin);
+    EC_DISPATCH_PORT(k_pixelnorm_silu_bf16, (int)tf, 128, 0, as, cur_d, h1, (int)tf, cin);
     char p1[160], p2[160], psc[160];
     snprintf(p1, sizeof p1, "%s.conv1", pfx);
     snprintf(p2, sizeof p2, "%s.conv2", pfx);
     ltx_avae_conv2d(eng, p1, 0, h1, h2, T, F, cin, cout);
     cudaFree(h1);
     cudaMalloc(&h1, tf * cout * 2);
-    k_pixelnorm_silu_bf16<<<(int)tf, 128, 0, as>>>(h2, h1, (int)tf, cout);
+    EC_DISPATCH_PORT(k_pixelnorm_silu_bf16, (int)tf, 128, 0, as, h2, h1, (int)tf, cout);
     ltx_avae_conv2d(eng, p2, 0, h1, h2, T, F, cout, cout);
     if (cin != cout) {
       cudaMalloc(&sc, tf * cout * 2);
       snprintf(psc, sizeof psc, "%s.nin_shortcut", pfx);
       ltx_avae_conv2d(eng, psc, 1, cur_d, sc, T, F, cin, cout);
-      k_bf16_add_inplace<<<(tf * cout + 255) / 256, 256, 0, as>>>(sc, h2, tf * cout);
+      EC_LAUNCH_1D(k_bf16_add_inplace, (unsigned int)((tf * cout + 255) / 256), 256, as, sc, (const uint16_t *)h2, tf * cout);
       cudaFree(cur_d); cur_d = sc; C = cout;
     } else {
-      k_bf16_add_inplace<<<(tf * cout + 255) / 256, 256, 0, as>>>(cur_d, h2, tf * cout);
+      EC_LAUNCH_1D(k_bf16_add_inplace, (unsigned int)((tf * cout + 255) / 256), 256, as, cur_d, (const uint16_t *)h2, tf * cout);
     }
     cudaStreamSynchronize(as);
     cudaFree(h1); cudaFree(h2);
@@ -2079,7 +2087,7 @@ static int run_ltx2_audio_decoder_and_vocoder(
     uint16_t *u1 = NULL, *u2 = NULL, *dr = NULL;
     cudaMalloc(&u1, (size_t)T2 * F2 * C * 2);
     cudaMalloc(&u2, (size_t)T2 * F2 * C * 2);
-    k_avae_upsample2x_nearest<<<((size_t)T2 * F2 * C + 255) / 256, 256, 0, as>>>(cur_d, u1, T, F, C);
+    EC_LAUNCH_1D(k_avae_upsample2x_nearest, (unsigned int)(((size_t)T2 * F2 * C + 255) / 256), 256, as, (const uint16_t *)cur_d, u1, T, F, C);
     cudaFree(cur_d);
     char pu[160];
     snprintf(pu, sizeof pu, "audio_vae.decoder.up.%d.upsample.conv", level);
@@ -2111,7 +2119,7 @@ static int run_ltx2_audio_decoder_and_vocoder(
   uint16_t *fn_d = NULL, *mel2_d = NULL;
   cudaMalloc(&fn_d,   tf_fin * 128 * 2);
   cudaMalloc(&mel2_d, tf_fin * 2 * 2);
-  k_pixelnorm_silu_bf16<<<(int)tf_fin, 128, 0, as>>>(cur_d, fn_d, (int)tf_fin, 128);
+  EC_DISPATCH_PORT(k_pixelnorm_silu_bf16, (int)tf_fin, 128, 0, as, cur_d, fn_d, (int)tf_fin, 128);
   cudaFree(cur_d);
   ltx_avae_conv2d(eng, "audio_vae.decoder.conv_out", 0, fn_d, mel2_d, T, F, 128, 2);
   cudaFree(fn_d);
@@ -2191,10 +2199,10 @@ static int run_ltx2_audio_decoder_and_vocoder(
   cudaMalloc(&hann_d, 43 * 4);
   cudaMalloc(&skip48_d, (size_t)2 * L48_pad * 4);
   cudaMemcpyAsync(hann_d, hann_h, 43 * 4, cudaMemcpyHostToDevice, as);
-  k_voc_upsample1d_f32<<<((size_t)2 * L48_pad + 255) / 256, 256, 0, as>>>(
-      wav16_pad_d, hann_d, skip48_d, 2, L16_pad, 3, 43, 7, 42);
+  EC_LAUNCH_1D(k_voc_upsample1d_f32, (unsigned int)(((size_t)2 * L48_pad + 255) / 256), 256, as,
+      (const float *)wav16_pad_d, (const float *)hann_d, skip48_d, 2, L16_pad, 3, 43, 7, 42);
   ec_ops_add_inplace(res48_d, skip48_d, (long)2 * L48_pad, as);
-  k_f32_clamp<<<((size_t)2 * L48_pad + 255) / 256, 256, 0, as>>>(res48_d, -1.0f, 1.0f, (size_t)2 * L48_pad);
+  EC_LAUNCH_1D(k_f32_clamp, (unsigned int)(((size_t)2 * L48_pad + 255) / 256), 256, as, res48_d, -1.0f, 1.0f, (size_t)2 * L48_pad);
 
   float *ch_h = (float *)malloc((size_t)2 * L48_pad * 4);
   if (!ch_h) {
@@ -2363,7 +2371,7 @@ extern "C" int ec_ltx2_generate(
   };
   ltx_audio_job_t ajob = { eng, a_lat_d, T_a, NULL, 0, 0.0, -1 };
   int ath_started = 0;
-#ifndef _WIN32
+#if defined(__CUDACC__) && !defined(_WIN32)
   auto audio_worker = [](void *arg) -> void * {
     ltx_audio_job_t *j = (ltx_audio_job_t *)arg;
     j->rc = run_ltx2_audio_decoder_and_vocoder(j->eng, j->a_lat_d, j->T_a, &j->pcm48_lr, &j->n_samples, &j->ms);
@@ -2395,7 +2403,7 @@ extern "C" int ec_ltx2_generate(
   char wav_tmp[512] = {0};
   const char *wav_use = NULL;
   if (ath_started) {
-#ifndef _WIN32
+#if defined(__CUDACC__) && !defined(_WIN32)
     pthread_join(ath, NULL);
 #endif
     avae_ms = ajob.ms;

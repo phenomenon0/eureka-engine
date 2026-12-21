@@ -7,9 +7,9 @@
 #include "ec_media.h"
 #include "ec_ops.h"
 #include "ec_safetensors.h"
+#include "ec_hal.h"
 #include "ec_dit_blocks.cuh"
-#include <cuda_bf16.h>
-#include <cuda_runtime.h>
+#include "backends/ec_model_kernels_portable.h"
 
 #define id_now_ms        ec_now_ms
 #define id_f32_to_bf16_d ec_f32_to_bf16_d
@@ -36,6 +36,7 @@ __global__ void k_id_cfg_euler(float *x, const float *vp, const float *vn, long 
 // 3. Idol RePo 3D RoPE + MultiHeadRMSNorm + Decoder Q/KV Kernels (H=16, D=64)
 // ===========================================================================
 // Exact layers.py:251-256: apply_rotary_emb FIRST (interleaved pairs 2p,2p+1), THEN MultiHeadRMSNorm!
+#ifdef __CUDACC__
 __global__ void k_id_repo_qknorm_unpack(
     const float *__restrict__ qkv,         // [L, 3 * 1024]
     const float *__restrict__ delta_pos,   // [L, 16 * 3]
@@ -148,6 +149,7 @@ __global__ void k_id_dec_cross_kv(
   ko[d0] = id_f32_to_bf16_d(k0 * inv_k * kg[d0]); ko[d1] = id_f32_to_bf16_d(k1 * inv_k * kg[d1]);
   vo[d0] = id_f32_to_bf16_d(vs[d0]);              vo[d1] = id_f32_to_bf16_d(vs[d1]);
 }
+#endif // __CUDACC__
 
 // Exact PcdAbsolutePositionEmbedder (mode=0: denoiser 2^i / res * 2pi) & v2 (mode=1: decoder 2^linspace(0,10) * pi)
 __global__ void k_id_pcd_pos_embed(
@@ -914,7 +916,7 @@ static void run_unified_block(
     ec_ops_layernorm_adaln(x_d, blk->norm1_w, blk->norm1_b, NULL, NULL, NULL, ws->h_bf, L, C, 1e-6f, s);
   }
   ec_ops_gemm_bf16(ws->h_bf, blk->qkv_w, blk->qkv_b, ws->qkv_d, NULL, L, 3072, C, s);
-  k_id_repo_qknorm_unpack<<<(int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s>>>(
+  EC_DISPATCH_PORT(k_id_repo_qknorm_unpack, (int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s,
       ws->qkv_d, ws->delta_d, repo->f0, repo->f1, repo->f2,
       blk->q_norm, blk->k_norm, ws->Q_d, ws->K_d, ws->V_d, L, L_pad);
   ec_ops_fa2_bf16(ws->Q_d, ws->K_d, ws->V_d, NULL, ws->ao_bf, L, L, L_pad, L_pad, 16, 16, 64, 1.0f / 8.0f, 0, s);
@@ -997,7 +999,7 @@ static int run_idol_flow(
   cudaMemsetAsync(ws.V_d, 0, (size_t)16 * LPAD * 64 * 2, s);
 
   // 1. Precompute invariant pos_emb [8192, 1024] & context_refiner(cond_pos / cond_neg) ONCE!
-  k_id_pcd_pos_embed<<<(int)(((long)LZ * C + 255) / 256), 256, 0, s>>>(d->pos_pe, pos_emb_d, LZ, 0, 0);
+  EC_LAUNCH_1D(k_id_pcd_pos_embed, (int)(((long)LZ * C + 255) / 256), 256, s, (const float *)d->pos_pe, pos_emb_d, LZ, 0, 0);
   ec_ops_f32_to_bf16(feat1_d, f1_bf, (long)LC * 1280, s);
   ec_ops_f32_to_bf16(feat2_d, f2_bf, (long)LC * 128, s);
   ec_ops_gemm_bf16(f1_bf, d->c1_w, d->c1_b, h_cpos_d, NULL, LC, C, 1280, s);
@@ -1006,7 +1008,7 @@ static int run_idol_flow(
   for (int i = 0; i < 2; i++) run_unified_block(h_cpos_d, LC, NULL, &d->ctx_ref[i], &d->ctx_repo[i], &ws, s);
 
   if (cfg > 0.0f) {
-    k_id_fill_row_bias<<<(int)(((long)LC * C + 255) / 256), 256, 0, s>>>(h_cneg_d, d->c1_b, d->c2_b, LC, C);
+    EC_LAUNCH_1D(k_id_fill_row_bias, (int)(((long)LC * C + 255) / 256), 256, s, h_cneg_d, (const float *)d->c1_b, (const float *)d->c2_b, LC, C);
     for (int i = 0; i < 2; i++) run_unified_block(h_cneg_d, LC, NULL, &d->ctx_ref[i], &d->ctx_repo[i], &ws, s);
   }
 
@@ -1081,8 +1083,8 @@ static int run_idol_flow(
       ec_ops_gemm_bf16(t_mid_bf, d->cam_out_w, d->cam_out_b, pass == 0 ? vc_p : vc_n, NULL, 1, 5, C, s);
     }
 
-    k_id_cfg_euler<<<(LZ * 16 + 255) / 256, 256, 0, s>>>(z_d, vz_p, cfg > 0.0f ? vz_n : NULL, LZ * 16, cfg, dt);
-    k_id_cfg_euler<<<1, 32, 0, s>>>(cam_d, vc_p, cfg > 0.0f ? vc_n : NULL, 5, cfg, dt);
+    EC_LAUNCH_1D(k_id_cfg_euler, (LZ * 16 + 255) / 256, 256, s, z_d, (const float *)vz_p, (const float *)(cfg > 0.0f ? vz_n : NULL), LZ * 16, cfg, dt);
+    EC_LAUNCH_1D(k_id_cfg_euler, 1, 32, s, cam_d, (const float *)vc_p, (const float *)(cfg > 0.0f ? vc_n : NULL), 5, cfg, dt);
   }
 
   cudaMemcpyAsync(out_cam_h, cam_d, 5 * 4, cudaMemcpyDeviceToHost, s);
@@ -1134,7 +1136,7 @@ static int run_idol_octree_sample(
       cudaFree(lat_bf); cudaFree(kv_tmp); return -1;
     }
     ec_ops_gemm_bf16(lat_bf, o->blocks[b].ca_kv_w, o->blocks[b].ca_kv_b, kv_tmp, NULL, S, 2048, 16, s);
-    k_id_dec_cross_kv<<<(S * 16 * 32 + 255) / 256, 256, 0, s>>>(kv_tmp, o->blocks[b].ca_kn, Kc[b], Vc[b], S);
+    EC_DISPATCH_PORT(k_id_dec_cross_kv, (S * 16 * 32 + 255) / 256, 256, 0, s, kv_tmp, o->blocks[b].ca_kn, Kc[b], Vc[b], S);
   }
   cudaFree(lat_bf); cudaFree(kv_tmp);
 
@@ -1183,7 +1185,7 @@ static int run_idol_octree_sample(
       cudaMemcpyAsync(coords_d, coords_h, (size_t)cur_n * 3 * 4, cudaMemcpyHostToDevice, s);
       ec_ops_f32_to_bf16(coords_d, coords_bf, cur_n * 3, s);
       ec_ops_gemm_bf16(coords_bf, o->in_w, o->in_b, tmp_d, NULL, cur_n, C, 3, s);
-      k_id_pcd_pos_embed<<<(int)(((long)cur_n * C + 255) / 256), 256, 0, s>>>(coords_d, tmp_d, cur_n, 1, 1);
+      EC_LAUNCH_1D(k_id_pcd_pos_embed, (int)(((long)cur_n * C + 255) / 256), 256, s, (const float *)coords_d, tmp_d, cur_n, 1, 1);
       ec_ops_f32_to_bf16(tmp_d, h_bf, (long)cur_n * C, s);
       ec_ops_gemm_bf16(h_bf, o->inp_w, o->inp_b, x_d, NULL, cur_n, C, C, s);
 
@@ -1203,7 +1205,7 @@ static int run_idol_octree_sample(
         const id_oct_blk_t *B = &o->blocks[b];
         ec_ops_layernorm_adaln(x_d, NULL, NULL, sc1, sh1, NULL, h_bf, cur_n, C, 1e-6f, s);
         ec_ops_gemm_bf16(h_bf, B->ca_q_w, B->ca_q_b, q_d, NULL, cur_n, C, C, s);
-        k_id_dec_cross_q<<<(int)(((long)cur_n * 16 * 32 + 255) / 256), 256, 0, s>>>(q_d, B->ca_qn, Q_d, cur_n, np_pad);
+        EC_DISPATCH_PORT(k_id_dec_cross_q, (int)(((long)cur_n * 16 * 32 + 255) / 256), 256, 0, s, q_d, B->ca_qn, Q_d, cur_n, np_pad);
         ec_ops_fa2_bf16(Q_d, Kc[b], Vc[b], NULL, ao_bf, cur_n, S, np_pad, S, 16, 16, 64, 1.0f / 8.0f, 0, s);
         ec_ops_gemm_bf16(ao_bf, B->ca_out_w, B->ca_out_b, tmp_d, NULL, cur_n, C, C, s);
         ec_ops_add_scaled_vec(x_d, tmp_d, gt1, cur_n, C, s);
@@ -1330,7 +1332,7 @@ static int run_idol_gs_decode(
   cudaMemcpyAsync(anc_d, anchors_h, (size_t)L * 3 * 4, cudaMemcpyHostToDevice, s);
   ec_ops_f32_to_bf16(anc_d, anc_bf, L * 3, s);
   ec_ops_gemm_bf16(anc_bf, g->in_w, g->in_b, tmp_d, NULL, L, C, 3, s);
-  k_id_pcd_pos_embed<<<(int)(((long)L * C + 255) / 256), 256, 0, s>>>(anc_d, tmp_d, L, 1, 1);
+  EC_LAUNCH_1D(k_id_pcd_pos_embed, (int)(((long)L * C + 255) / 256), 256, s, (const float *)anc_d, tmp_d, L, 1, 1);
   ec_ops_f32_to_bf16(tmp_d, h_bf, (long)L * C, s);
   ec_ops_gemm_bf16(h_bf, g->inp_w, g->inp_b, x_d, NULL, L, C, C, s);
 
@@ -1339,7 +1341,7 @@ static int run_idol_gs_decode(
     // 1. Self-attention (norm1 no affine)
     ec_ops_layernorm_adaln(x_d, NULL, NULL, NULL, NULL, NULL, h_bf, L, C, 1e-6f, s);
     ec_ops_gemm_bf16(h_bf, B->sa_qkv_w, B->sa_qkv_b, qkv_d, NULL, L, 3072, C, s);
-    k_id_dec_self_qkv<<<(int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s>>>(qkv_d, B->sa_qn, B->sa_kn, Q_d, K_d, V_d, L, L_pad);
+    EC_DISPATCH_PORT(k_id_dec_self_qkv, (int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s, qkv_d, B->sa_qn, B->sa_kn, Q_d, K_d, V_d, L, L_pad);
     ec_ops_fa2_bf16(Q_d, K_d, V_d, NULL, ao_bf, L, L, L_pad, L_pad, 16, 16, 64, 1.0f / 8.0f, 0, s);
     ec_ops_gemm_bf16(ao_bf, B->sa_out_w, B->sa_out_b, tmp_d, NULL, L, C, C, s);
     ec_ops_add_inplace(x_d, tmp_d, (long)L * C, s);
@@ -1347,9 +1349,9 @@ static int run_idol_gs_decode(
     // 2. Cross-attention (norm2 AFFINE!)
     ec_ops_layernorm_adaln(x_d, B->norm2_w, B->norm2_b, NULL, NULL, NULL, h_bf, L, C, 1e-6f, s);
     ec_ops_gemm_bf16(h_bf, B->ca_q_w, B->ca_q_b, tmp_d, NULL, L, C, C, s);
-    k_id_dec_cross_q<<<(int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s>>>(tmp_d, B->ca_qn, Q_d, L, L_pad);
+    EC_DISPATCH_PORT(k_id_dec_cross_q, (int)(((long)L * 16 * 32 + 255) / 256), 256, 0, s, tmp_d, B->ca_qn, Q_d, L, L_pad);
     ec_ops_gemm_bf16(lat_bf, B->ca_kv_w, B->ca_kv_b, kv_tmp, NULL, S, 2048, 16, s);
-    k_id_dec_cross_kv<<<(S * 16 * 32 + 255) / 256, 256, 0, s>>>(kv_tmp, B->ca_kn, Kc_d, Vc_d, S);
+    EC_DISPATCH_PORT(k_id_dec_cross_kv, (S * 16 * 32 + 255) / 256, 256, 0, s, kv_tmp, B->ca_kn, Kc_d, Vc_d, S);
     ec_ops_fa2_bf16(Q_d, Kc_d, Vc_d, NULL, ao_bf, L, S, L_pad, S, 16, 16, 64, 1.0f / 8.0f, 0, s);
     ec_ops_gemm_bf16(ao_bf, B->ca_out_w, B->ca_out_b, tmp_d, NULL, L, C, C, s);
     ec_ops_add_inplace(x_d, tmp_d, (long)L * C, s);
