@@ -153,7 +153,8 @@ typedef struct {
 typedef struct {
   int       n_vocab;
   int       n_merges;
-  int32_t   bos, eos, pad, unk, eot, tool_resp;
+  int32_t   bos, eos, eos_lit, pad, unk, eot, tool_resp;
+  int       has_eos_lit;
   int       add_bos;
   uint8_t*  buf;
   uint32_t* off;
@@ -486,7 +487,9 @@ static inline int32_t g4_tok_find_rank(const G4Tokenizer* tok,
 }
 
 static inline int g4_tok_is_eog(const G4Tokenizer* tok, int32_t id) {
+  if (id < 0) return 0;
   if (id == tok->eos || id == tok->eot) return 1;
+  if (tok->has_eos_lit && id == tok->eos_lit) return 1;
   if (tok->tool_resp >= 0 && id == tok->tool_resp) return 1;
   return 0;
 }
@@ -541,6 +544,16 @@ static inline void g4_tok_finalize(G4Tokenizer* tok, G4HParams* hp) {
         }
         if (!dup) tok->rank_ht[h] = i;
       }
+    }
+  }
+
+  // Resolve literal "<eos>" independently of GGUF tokenizer.ggml.eos_token_id
+  // (Gemma-4 GGUF sets eos_token_id=106 (<turn|>), so <eos>=1 must also be EOG).
+  {
+    int32_t id_eos_lit = g4_tok_lookup(tok, (const uint8_t*)"<eos>", 5);
+    if (id_eos_lit >= 0) {
+      tok->eos_lit = id_eos_lit;
+      tok->has_eos_lit = 1;
     }
   }
 
@@ -686,7 +699,7 @@ static inline int g4_bpe_encode_word(const G4Tokenizer* tok, const uint8_t* word
 
   // Split into UTF-8 codepoint symbols
   size_t sym_cap = wlen + 1;
-  G4Sym* syms = (G4Sym*)malloc(sym_cap * sizeof(G4Sym));
+  G4Sym* syms = (G4Sym*)calloc(sym_cap, sizeof(G4Sym));
   if (!syms) return 0;
   int32_t nsym = 0;
   size_t pos = 0;
@@ -1348,6 +1361,8 @@ static inline int g4_model_open(G4ModelMeta* m, const char* gguf_path, char* err
   g4_hp_defaults(&m->hp);
   m->tok.bos = m->hp.bos_token_id;
   m->tok.eos = m->hp.eos_token_id;
+  m->tok.eos_lit = -1;
+  m->tok.has_eos_lit = 0;
   m->tok.pad = m->hp.pad_token_id;
   m->tok.unk = m->hp.unk_token_id;
   m->tok.eot = m->hp.eot_token_id;

@@ -541,6 +541,173 @@ static void test_q8_0_pack_unpack_and_edge_cases(void) {
   }
 }
 
+static void test_two_level_quarantine_and_spill_cowrie_meta(void) {
+  LlbMinskyVM vm;
+  llb_minsky_vm_init(&vm);
+
+  // Null / bounds guards
+  CHECK(llb_minsky_vm_taint_reg(NULL, 0) == LLB_MR_ERR_ARG);
+  CHECK(llb_minsky_vm_taint_reg(&vm, -1) == LLB_MR_ERR_BAD_REG);
+  CHECK(llb_minsky_vm_taint_reg(&vm, LLB_MINSKY_NUM_REGS) == LLB_MR_ERR_BAD_REG);
+  CHECK(llb_minsky_vm_mark_frame_tainted(NULL) == LLB_MR_ERR_ARG);
+  CHECK(llb_minsky_vm_pop_quarantine_verdict(NULL, 0u, 1, 1, 1, 1) == (int)COWRIE_QUARANTINE_PROPAGATED);
+  CHECK(llb_minsky_vm_pop_quarantine_verdict(&vm, 0xFFFFFFFFu, 1, 1, 1, 1) == (int)COWRIE_QUARANTINE_PROPAGATED);
+
+  // Case 1: Level 2 Non-Interference quarantine (all mutated/tainted regs inside callee_save_mask)
+  uint32_t save_mask = (1u << 4) | (1u << 5);
+  CHECK(llb_minsky_set(&vm, 4, 111) == LLB_MR_OK);
+  CHECK(llb_minsky_set(&vm, 5, 222) == LLB_MR_OK);
+  CHECK(llb_minsky_set(&vm, 6, 333) == LLB_MR_OK);
+  CHECK(llb_minsky_meta_push(&vm, 128, 0, 10u, save_mask) == LLB_MR_OK);
+  CHECK(vm.R_taint_stack[0] == 0u && vm.frame_tainted[0] == 0u);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(vm.frame_tainted[0] == 1u);
+  CHECK(llb_minsky_set(&vm, 4, 9999) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_taint_reg(&vm, 4) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_taint_reg(&vm, 5) == LLB_MR_OK);
+  CHECK(vm.R_taint_mask == save_mask);
+
+  int v = llb_minsky_vm_pop_quarantine_verdict(&vm, save_mask, 1, 1, 1, 1);
+  CHECK(v == (int)COWRIE_QUARANTINE_LEVEL2_NON_INTERFERENCE);
+  CHECK(vm.R_taint_mask == 0u);
+  CHECK(vm.frame_tainted[0] == 0u);
+  CHECK(vm.root_tainted == 0u);
+  CHECK(vm.R[4] == 111 && vm.R[5] == 222 && vm.R[6] == 333);
+  LlbMinskyFrameMeta out = {0};
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+  CHECK(vm.sp == 0 && vm.R[4] == 111 && vm.root_tainted == 0u);
+
+  // Case 2: Level 1 Attention quarantine (clean regs/cap/world, but budget_isolated == 0 or handle_opaque == 0)
+  CHECK(llb_minsky_meta_push(&vm, 256, 0, 11u, save_mask) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_taint_reg(&vm, 4) == LLB_MR_OK);
+  v = llb_minsky_vm_pop_quarantine_verdict(&vm, save_mask, 1, 1, 0, 1);
+  CHECK(v == (int)COWRIE_QUARANTINE_LEVEL1_ATTENTION);
+  CHECK(vm.R_taint_mask == 0u && vm.frame_tainted[0] == 0u && vm.root_tainted == 0u);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  CHECK(llb_minsky_meta_push(&vm, 300, 0, 12u, save_mask) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  v = llb_minsky_vm_pop_quarantine_verdict(&vm, save_mask, 1, 1, 1, 0);
+  CHECK(v == (int)COWRIE_QUARANTINE_LEVEL1_ATTENTION);
+  CHECK(vm.R_taint_mask == 0u && vm.root_tainted == 0u);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  // Case 3: Leaky register outside callee_save_mask -> PROPAGATED (0) + taint propagated into parent frame
+  CHECK(llb_minsky_meta_push(&vm, 400, 0, 13u, save_mask) == LLB_MR_OK); // parent frame 0
+  CHECK(llb_minsky_meta_push(&vm, 500, 0, 14u, save_mask) == LLB_MR_OK); // child frame 1
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(llb_minsky_set(&vm, 4, 777) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_taint_reg(&vm, 4) == LLB_MR_OK);
+  // Dataflow propagation: adding tainted R[4] into non-callee-saved R[6] taints R[6]!
+  CHECK(llb_minsky_add(&vm, 6, 4) == LLB_MR_OK);
+  CHECK(((vm.R_taint_mask >> 6) & 1u) == 1u);
+  v = llb_minsky_vm_pop_quarantine_verdict(&vm, save_mask, 1, 1, 1, 1);
+  CHECK(v == (int)COWRIE_QUARANTINE_PROPAGATED);
+  CHECK(vm.frame_tainted[0] == 1u); // propagated into parent frame!
+  CHECK(((vm.R_taint_mask >> 6) & 1u) == 1u);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  // Case 4: Parent already has R[6] tainted; nested child does NOT touch R[6] -> clean Level 2 restores parent taint!
+  CHECK(llb_minsky_meta_push(&vm, 600, 0, 15u, save_mask) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_taint_reg(&vm, 5) == LLB_MR_OK);
+  v = llb_minsky_vm_pop_quarantine_verdict(&vm, save_mask, 1, 1, 1, 1);
+  CHECK(v == (int)COWRIE_QUARANTINE_LEVEL2_NON_INTERFERENCE);
+  CHECK(((vm.R_taint_mask >> 6) & 1u) == 1u); // pre-existing parent taint preserved
+  CHECK(((vm.R_taint_mask >> 5) & 1u) == 0u); // child-only taint scrubbed
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  // Case 5: Child mutates pre-existing tainted register R[6] outside callee_save_mask -> PROPAGATED!
+  CHECK(llb_minsky_meta_push(&vm, 650, 0, 16u, save_mask) == LLB_MR_OK);
+  CHECK(llb_minsky_inc(&vm, 6) == LLB_MR_OK);
+  v = llb_minsky_vm_pop_quarantine_verdict(&vm, save_mask, 1, 1, 1, 1);
+  CHECK(v == (int)COWRIE_QUARANTINE_PROPAGATED);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  // Case 6: cap_empty == 0 or world_clean == 0 -> PROPAGATED!
+  CHECK(llb_minsky_meta_push(&vm, 700, 0, 17u, save_mask) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_pop_quarantine_verdict(&vm, save_mask, 0, 1, 1, 1) == (int)COWRIE_QUARANTINE_PROPAGATED);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  CHECK(llb_minsky_meta_push(&vm, 750, 0, 18u, save_mask) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_pop_quarantine_verdict(&vm, save_mask, 1, 0, 1, 1) == (int)COWRIE_QUARANTINE_PROPAGATED);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  // Pop parent frame 0 without calling verdict -> fail-closed propagation into root_tainted
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+  CHECK(vm.sp == 0 && vm.root_tainted == 1u);
+
+  // Reset clears R_taint_mask, R_taint_stack, frame_tainted, and root_tainted
+  llb_minsky_vm_reset(&vm);
+  CHECK(vm.R_taint_mask == 0u && vm.root_tainted == 0u);
+  for (int i = 0; i < LLB_MINSKY_MAX_FRAMES; i++) {
+    CHECK(vm.R_taint_stack[i] == 0u && vm.frame_tainted[i] == 0u);
+  }
+
+  // Case 7: Spill Arena Cowrie CID provenance binding (backward-compatible zero-init + bind)
+  int32_t toks[4] = { 101, 202, 303, 404 };
+  int64_t h1 = 0;
+  CHECK(llb_minsky_spill_store(&vm, toks, 4, 512, 99u, 0, &h1) == LLB_MR_OK);
+  LlbMinskySpillEntry ent = {0};
+  CHECK(llb_minsky_spill_load(&vm, h1, NULL, NULL, &ent) == LLB_MR_OK);
+  CHECK(ent.has_cowrie_meta == 0u && ent.cowrie_authority == 0u && ent.cwwal_seq == 0ull);
+  for (int i = 0; i < 34; i++) CHECK(ent.cowrie_cid[i] == 0u);
+
+  uint8_t cid[34];
+  cid[0] = 0x12u; cid[1] = 0x20u;
+  for (int i = 2; i < 34; i++) cid[i] = (uint8_t)(0xA0u + i);
+  CHECK(llb_minsky_vm_spill_bind_cowrie(NULL, h1, cid, 0x84u, 77ull) == LLB_MR_ERR_ARG);
+  CHECK(llb_minsky_vm_spill_bind_cowrie(&vm, h1, NULL, 0x84u, 77ull) == LLB_MR_ERR_ARG);
+  CHECK(llb_minsky_vm_spill_bind_cowrie(&vm, 0, cid, 0x84u, 77ull) == LLB_MR_ERR_BAD_HANDLE);
+  CHECK(llb_minsky_vm_spill_bind_cowrie(&vm, h1 + 1, cid, 0x84u, 77ull) == LLB_MR_ERR_BAD_HANDLE);
+  CHECK(llb_minsky_vm_spill_bind_cowrie(&vm, h1, cid, 0x84u, 77ull) == LLB_MR_OK);
+
+  CHECK(llb_minsky_spill_load(&vm, h1, NULL, NULL, &ent) == LLB_MR_OK);
+  CHECK(ent.has_cowrie_meta == 1u && ent.cowrie_authority == 0x84u && ent.cwwal_seq == 77ull);
+  CHECK(memcmp(ent.cowrie_cid, cid, 34u) == 0);
+
+  // Case 8 (Socratic Pass 3 regression): Register-channel quarantine bypass defense!
+  // Any write to an exposed register inside a tainted frame (SET/INC/DECJZ/ADD_IMM/SUB_IMM/SPILL_STORE
+  // or direct struct mutation) MUST taint that register and force PROPAGATED (0), NEVER Level 2!
+  llb_minsky_vm_reset(&vm);
+  CHECK(llb_minsky_meta_push(&vm, 100, 0, 20u, 0x0001u) == LLB_MR_OK); // only R[0] saved; R[1..31] exposed
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(llb_minsky_set(&vm, 1, 0xDEADBEEFLL) == LLB_MR_OK); // no explicit taint_reg call!
+  CHECK(((vm.R_taint_mask >> 1) & 1u) == 1u);
+  CHECK(llb_minsky_vm_pop_quarantine_verdict(&vm, 0x0001u, 1, 1, 1, 1) == (int)COWRIE_QUARANTINE_PROPAGATED);
+  CHECK(vm.root_tainted == 1u && ((vm.R_taint_mask >> 1) & 1u) == 1u);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  // Direct vm.R[2] mutation bypassing llb_minsky_set inside tainted frame -> STILL caught & tainted!
+  llb_minsky_vm_reset(&vm);
+  CHECK(llb_minsky_meta_push(&vm, 110, 0, 21u, 0x0001u) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  vm.R[2] = 0xCAFEBABELL;
+  CHECK(llb_minsky_vm_pop_quarantine_verdict(&vm, 0x0001u, 1, 1, 1, 1) == (int)COWRIE_QUARANTINE_PROPAGATED);
+  CHECK(vm.root_tainted == 1u && ((vm.R_taint_mask >> 2) & 1u) == 1u);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  // All other register-writing ops inside a tainted frame propagate taint into R_taint_mask
+  llb_minsky_vm_reset(&vm);
+  CHECK(llb_minsky_set(&vm, 11, 5) == LLB_MR_OK);
+  CHECK(llb_minsky_meta_push(&vm, 120, 0, 22u, 0xFFFFFFFFu) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(llb_minsky_inc(&vm, 10) == LLB_MR_OK && (((vm.R_taint_mask >> 10) & 1u) == 1u));
+  CHECK(llb_minsky_decjz_branch(&vm, 11) == 0 && (((vm.R_taint_mask >> 11) & 1u) == 1u));
+  CHECK(llb_minsky_add_imm(&vm, 12, 3) == LLB_MR_OK && (((vm.R_taint_mask >> 12) & 1u) == 1u));
+  CHECK(llb_minsky_sub_imm(&vm, 13, 3) == LLB_MR_OK && (((vm.R_taint_mask >> 13) & 1u) == 1u));
+  CHECK(llb_minsky_spill_store(&vm, toks, 2, 120, 22u, 14, NULL) == LLB_MR_OK && (((vm.R_taint_mask >> 14) & 1u) == 1u));
+  // Because all 32 regs are callee-saved (0xFFFFFFFFu), clean Level 2 still scrubs all child taint & restores values!
+  CHECK(llb_minsky_vm_pop_quarantine_verdict(&vm, 0xFFFFFFFFu, 1, 1, 1, 1) == (int)COWRIE_QUARANTINE_LEVEL2_NON_INTERFERENCE);
+  CHECK(vm.R_taint_mask == 0u && vm.R[11] == 5 && vm.R[10] == 0 && vm.root_tainted == 0u);
+  CHECK(llb_minsky_meta_pop(&vm, &out) == LLB_MR_OK);
+
+  llb_minsky_vm_free(&vm);
+}
+
 int main(void) {
   test_lifecycle_and_null_guards();
   test_basic_regs_and_decjz();
@@ -552,6 +719,7 @@ int main(void) {
   test_snap_fmt_parse_and_layout();
   test_f16_conversion_edge_cases();
   test_q8_0_pack_unpack_and_edge_cases();
+  test_two_level_quarantine_and_spill_cowrie_meta();
 
   if (g_fails == 0) {
     printf("PASS test_minsky_reg (%d checks, 0 failures)\n", g_checks);
