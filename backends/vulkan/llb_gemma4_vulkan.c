@@ -32,6 +32,7 @@
 #include "llb_gemma4_vulkan.h"
 #include "generated/llb_gemma4_vk_spv.h"
 #include "../../host/llb_gemma4_fmt.h"
+#include "../../host/llb_ee_dispatch_v2.h"
 #include "../../tools/clef3/json.h"
 
 #define G4_VK_MAX_SLABS   192
@@ -680,12 +681,52 @@ static int g4_vk_init(G4VkCtx* vk, int allow_coopmat, char* err, size_t err_cap)
   };
 
   int n_pipes = vk->has_coopmat ? G4P_COUNT : G4P_CORE_COUNT;
+  LlbEeDispatchV2 ee_d2;
+  int ee_d2_active = 0;
+  {
+    const char* ee_dt = getenv(LLB_EE_D2_ENV_VAR);
+    if (ee_dt && *ee_dt) {
+      ee_d2_active = (llb_ee_d2_load(&ee_d2, ee_dt) == EE_D2_OK);
+    }
+  }
   for (int i = 0; i < n_pipes; i++) {
+    if (ee_d2_active) {
+      char slot_key[128];
+      uint32_t* ov_words = NULL;
+      size_t ov_nwords = 0u;
+      snprintf(slot_key, sizeof slot_key, "gemma4_vulkan_spv:%s", spvs[i].name);
+      if (llb_ee_d2_load_spv(&ee_d2, slot_key, &ov_words, &ov_nwords)) {
+        VkShaderModuleCreateInfo ov_smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        ov_smci.codeSize = ov_nwords * sizeof(uint32_t);
+        ov_smci.pCode = ov_words;
+        VkShaderModule ov_sm = VK_NULL_HANDLE;
+        VkPipeline ov_pipe = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(vk->dev, &ov_smci, NULL, &ov_sm) == VK_SUCCESS) {
+          const char* ep = llb_ee_d2_slot_entry_point(&ee_d2, slot_key);
+          VkComputePipelineCreateInfo ov_pci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+          ov_pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+          ov_pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+          ov_pci.stage.module = ov_sm;
+          ov_pci.stage.pName = (ep && *ep) ? ep : "main";
+          ov_pci.layout = vk->layout;
+          if (vkCreateComputePipelines(vk->dev, vk->pcache, 1, &ov_pci, NULL, &ov_pipe) != VK_SUCCESS) {
+            ov_pipe = VK_NULL_HANDLE;
+          }
+          vkDestroyShaderModule(vk->dev, ov_sm, NULL);
+        }
+        free(ov_words);
+        if (ov_pipe != VK_NULL_HANDLE) {
+          vk->pipes[i] = ov_pipe;
+          continue;
+        }
+      }
+    }
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     smci.codeSize = spvs[i].bytes;
     smci.pCode = spvs[i].spv;
     VkShaderModule sm = VK_NULL_HANDLE;
     if (vkCreateShaderModule(vk->dev, &smci, NULL, &sm) != VK_SUCCESS) {
+      if (ee_d2_active) llb_ee_d2_destroy(&ee_d2);
       snprintf(err, err_cap, "vkCreateShaderModule(%s) failed", spvs[i].name);
       g4_vk_free(vk);
       return -1;
@@ -703,11 +744,13 @@ static int g4_vk_init(G4VkCtx* vk, int allow_coopmat, char* err, size_t err_cap)
         vk->has_coopmat = 0;
         break;
       }
+      if (ee_d2_active) llb_ee_d2_destroy(&ee_d2);
       snprintf(err, err_cap, "vkCreateComputePipelines(%s) failed (%d)", spvs[i].name, (int)pr);
       g4_vk_free(vk);
       return -1;
     }
   }
+  if (ee_d2_active) llb_ee_d2_destroy(&ee_d2);
 
   vk->stage_cap = G4_VK_STAGE_BYTES;
   if (g4_vk_create_buf(vk, vk->stage_cap,

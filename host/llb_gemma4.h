@@ -26,6 +26,7 @@
 #include <unistd.h>
 
 #include "llb_gemma4_fmt.h"
+#include "llb_ee_dispatch_v2.h"
 #include "../tools/clef3/json.h"
 
 #ifndef LLB_G4_DEV_EXTERNAL_CUH
@@ -312,6 +313,19 @@ static inline int g4_cuda_init(G4Cuda* gc, int fast_math, char* err, size_t err_
   size_t src_len = 0;
   char* ext_buf = NULL;
   const char* cuh_env = getenv("LLB_G4_CUH_PATH");
+  char ee_cuh_buf[LLB_EE_D2_MAX_PATH];
+  ee_cuh_buf[0] = '\0';
+  if (!cuh_env || !*cuh_env) {
+    const char* ee_dt = getenv(LLB_EE_D2_ENV_VAR);
+    if (ee_dt && *ee_dt) {
+      LlbEeDispatchV2 ee_d2;
+      if (llb_ee_d2_load(&ee_d2, ee_dt) == EE_D2_OK &&
+          llb_ee_d2_resolve_overlay(&ee_d2, "gemma4_cuda_overlay", ee_cuh_buf, sizeof ee_cuh_buf)) {
+        cuh_env = ee_cuh_buf;
+      }
+      llb_ee_d2_destroy(&ee_d2);
+    }
+  }
 #ifdef LLB_G4_DEV_EXTERNAL_CUH
   if (!cuh_env || !*cuh_env) cuh_env = LLB_G4_DEV_EXTERNAL_CUH;
 #endif

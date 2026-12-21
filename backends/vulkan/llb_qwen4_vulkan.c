@@ -28,6 +28,7 @@
 #include "llb_qwen4_vulkan.h"
 #include "generated/llb_qwen4_vk_spv.h"
 #include "../../host/llb_qwen4_fmt.h"
+#include "../../host/llb_ee_dispatch_v2.h"
 #include "../../tools/clef3/json.h"
 
 // ---- Shared IQ LUTs uploaded once to GPU (11 KiB total) ---------------------
@@ -847,13 +848,53 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
     { q4_vk_spv_cm_q6_k_sp,       sizeof q4_vk_spv_cm_q6_k_sp,       "cm_q6_k_sp" },
   };
   int n_pipes = vk->has_coopmat_i8 ? Q4P_COUNT : Q4P_CORE_COUNT;
+  LlbEeDispatchV2 ee_d2;
+  int ee_d2_active = 0;
+  {
+    const char* ee_dt = getenv(LLB_EE_D2_ENV_VAR);
+    if (ee_dt && *ee_dt) {
+      ee_d2_active = (llb_ee_d2_load(&ee_d2, ee_dt) == EE_D2_OK);
+    }
+  }
   for (int i = 0; i < n_pipes; i++) {
+    if (ee_d2_active) {
+      char slot_key[128];
+      uint32_t* ov_words = NULL;
+      size_t ov_nwords = 0u;
+      snprintf(slot_key, sizeof slot_key, "qwen4_vulkan_spv:%s", spvs[i].name);
+      if (llb_ee_d2_load_spv(&ee_d2, slot_key, &ov_words, &ov_nwords)) {
+        VkShaderModuleCreateInfo ov_smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        ov_smci.codeSize = ov_nwords * sizeof(uint32_t);
+        ov_smci.pCode = ov_words;
+        VkShaderModule ov_sm = VK_NULL_HANDLE;
+        VkPipeline ov_pipe = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(vk->dev, &ov_smci, NULL, &ov_sm) == VK_SUCCESS) {
+          const char* ep = llb_ee_d2_slot_entry_point(&ee_d2, slot_key);
+          VkComputePipelineCreateInfo ov_cp = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+          ov_cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+          ov_cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+          ov_cp.stage.module = ov_sm;
+          ov_cp.stage.pName = (ep && *ep) ? ep : "main";
+          ov_cp.layout = vk->layout;
+          if (vkCreateComputePipelines(vk->dev, vk->pcache, 1, &ov_cp, NULL, &ov_pipe) != VK_SUCCESS) {
+            ov_pipe = VK_NULL_HANDLE;
+          }
+          vkDestroyShaderModule(vk->dev, ov_sm, NULL);
+        }
+        free(ov_words);
+        if (ov_pipe != VK_NULL_HANDLE) {
+          vk->pipes[i] = ov_pipe;
+          continue;
+        }
+      }
+    }
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     smci.codeSize = spvs[i].bytes;
     smci.pCode = spvs[i].spv;
     VkShaderModule sm = VK_NULL_HANDLE;
     if (vkCreateShaderModule(vk->dev, &smci, NULL, &sm) != VK_SUCCESS) {
       if (i >= Q4P_CORE_COUNT) { vk->has_coopmat_i8 = 0; break; }
+      if (ee_d2_active) llb_ee_d2_destroy(&ee_d2);
       snprintf(err, err_cap, "vkCreateShaderModule(%s) failed", spvs[i].name); return -1;
     }
     VkComputePipelineCreateInfo cp = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
@@ -866,9 +907,11 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
     vkDestroyShaderModule(vk->dev, sm, NULL);
     if (pr != VK_SUCCESS) {
       if (i >= Q4P_CORE_COUNT) { vk->has_coopmat_i8 = 0; break; }
+      if (ee_d2_active) llb_ee_d2_destroy(&ee_d2);
       snprintf(err, err_cap, "vkCreateComputePipelines(%s) failed (rc=%d)", spvs[i].name, (int)pr); return -1;
     }
   }
+  if (ee_d2_active) llb_ee_d2_destroy(&ee_d2);
   if (cpath[0] && !csz) {
     size_t sz = 0;
     if (vkGetPipelineCacheData(vk->dev, vk->pcache, &sz, NULL) == VK_SUCCESS && sz > 0) {
