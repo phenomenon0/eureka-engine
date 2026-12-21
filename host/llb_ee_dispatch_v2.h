@@ -78,8 +78,25 @@ extern "C" {
 #define LLB_EE_D2_MAX_OBJ_KEYS       64u
 #define LLB_EE_D2_MAX_JSON_DEPTH     8
 #define LLB_EE_D2_MAX_PATH           4096u
-#define LLB_EE_D2_SPV_MAGIC          0x07230203u
-#define LLB_EE_D2_SPV_MIN_BYTES      20u
+#define LLB_EE_D2_SPV_MAGIC             0x07230203u
+#define LLB_EE_D2_SPV_MIN_BYTES         20u
+#define LLB_EE_D2_METALLIB_MAGIC_0      'M'
+#define LLB_EE_D2_METALLIB_MAGIC_1      'T'
+#define LLB_EE_D2_METALLIB_MAGIC_2      'L'
+#define LLB_EE_D2_METALLIB_MAGIC_3      'B'
+#define LLB_EE_D2_METALLIB_MIN_BYTES    16u
+#define LLB_EE_D2_ELF_MAGIC_0           0x7fu
+#define LLB_EE_D2_ELF_MAGIC_1           'E'
+#define LLB_EE_D2_ELF_MAGIC_2           'L'
+#define LLB_EE_D2_ELF_MAGIC_3           'F'
+#define LLB_EE_D2_ELFCLASS64            2u
+#define LLB_EE_D2_ELFDATA2LSB           1u
+#define LLB_EE_D2_EM_AMDGPU             224u
+#define LLB_EE_D2_HSACO_MIN_BYTES       64u
+#define LLB_EE_D2_VISION_SLOT_CONV2D_TC "ec_conv2d_tc"
+#define LLB_EE_D2_VISION_SLOT_FA2       "ec_fa2"
+#define LLB_EE_D2_VISION_SLOT_GEMM_W4A8 "ec_gemm_w4a8"
+#define LLB_EE_D2_VISION_SLOT_SAM3_ROI  "ec_sam3_roi"
 
 enum LlbEeDispatchV2Status {
   EE_D2_OK                    = 0,
@@ -1435,6 +1452,63 @@ static inline int llb_ee_d2_resolve_overlay(const LlbEeDispatchV2* d2,
   return 1;
 }
 
+/* Internal fail-closed verified slot reader (zero TOCTOU):
+ * resolves `slot_key` inside `bundle_root`, reads the regular file once with
+ * O_NONBLOCK|O_NOFOLLOW (<= LLB_EE_D2_MAX_ARTIFACT_BYTES), verifies optional
+ * `size_bytes` and exact FIPS-180-4 SHA-256 over the returned buffer.
+ * When `add_nul_terminator != 0`, allocates `nbytes + 1` and appends '\0'
+ * while preserving exact byte count in `*out_len`. */
+static inline int llb_ee_d2_read_verified_slot(const LlbEeDispatchV2* d2,
+                                               const char* slot_key,
+                                               int add_nul_terminator,
+                                               uint8_t** out_bytes,
+                                               size_t* out_len) {
+  if (out_bytes) *out_bytes = NULL;
+  if (out_len) *out_len = 0u;
+  if (!d2 || !slot_key || !slot_key[0] || !out_bytes || !out_len) return 0;
+  if (!llb_ee_d2_atomic_load_int(&d2->active_is_candidate)) return 0;
+
+  const LlbEeDispatchV2Entry* e = llb_ee_d2_find_entry_const(d2, slot_key);
+  if (!e) return 0;
+
+  char resolved[LLB_EE_D2_MAX_PATH];
+  if (llb_ee_d2_resolve_artifact_path(d2->bundle_root, e->artifact_relpath,
+                                      resolved, sizeof resolved) != EE_D2_OK) {
+    return 0;
+  }
+
+  uint8_t* bytes = NULL;
+  size_t nbytes = 0u;
+  if (llb_ee_d2_read_reg_file(resolved, LLB_EE_D2_MAX_ARTIFACT_BYTES, &bytes, &nbytes) != EE_D2_OK) {
+    return 0;
+  }
+  if (e->has_size_bytes && (uint64_t)nbytes != e->size_bytes) {
+    free(bytes);
+    return 0;
+  }
+
+  char actual_hex[65];
+  llb_ee_sha256_hex(bytes, nbytes, actual_hex);
+  if (!llb_ee_ct_eq_hex64(actual_hex, e->sha256)) {
+    free(bytes);
+    return 0;
+  }
+
+  if (add_nul_terminator) {
+    uint8_t* grown = (uint8_t*)realloc(bytes, nbytes + 1u);
+    if (!grown) {
+      free(bytes);
+      return 0;
+    }
+    grown[nbytes] = '\0';
+    bytes = grown;
+  }
+
+  *out_bytes = bytes;
+  *out_len = nbytes;
+  return 1;
+}
+
 /* Loads verified SPIR-V override words for `slot_key`.
  * Reads file once into memory, verifies 4-byte alignment, SPIR-V magic 0x07230203,
  * optional `size_bytes`, and exact SHA-256 over the returned buffer (zero TOCTOU).
@@ -1447,34 +1521,12 @@ static inline int llb_ee_d2_load_spv(const LlbEeDispatchV2* d2,
   if (out_words) *out_words = NULL;
   if (out_word_count) *out_word_count = 0u;
   if (!d2 || !slot_key || !out_words || !out_word_count) return 0;
-  if (!llb_ee_d2_atomic_load_int(&d2->active_is_candidate)) return 0;
-
-  const LlbEeDispatchV2Entry* e = llb_ee_d2_find_entry_const(d2, slot_key);
-  if (!e) return 0;
-
-  char resolved[LLB_EE_D2_MAX_PATH];
-  if (llb_ee_d2_resolve_artifact_path(d2->bundle_root, e->artifact_relpath, resolved, sizeof resolved) != EE_D2_OK) {
-    return 0;
-  }
 
   uint8_t* bytes = NULL;
   size_t nbytes = 0u;
-  if (llb_ee_d2_read_reg_file(resolved, LLB_EE_D2_MAX_ARTIFACT_BYTES, &bytes, &nbytes) != EE_D2_OK) {
-    return 0;
-  }
+  if (!llb_ee_d2_read_verified_slot(d2, slot_key, 0, &bytes, &nbytes)) return 0;
 
   if (nbytes < LLB_EE_D2_SPV_MIN_BYTES || (nbytes & 3u) != 0u) {
-    free(bytes);
-    return 0;
-  }
-  if (e->has_size_bytes && (uint64_t)nbytes != e->size_bytes) {
-    free(bytes);
-    return 0;
-  }
-
-  char actual_hex[65];
-  llb_ee_sha256_hex(bytes, nbytes, actual_hex);
-  if (!llb_ee_ct_eq_hex64(actual_hex, e->sha256)) {
     free(bytes);
     return 0;
   }
@@ -1505,6 +1557,164 @@ static inline int llb_ee_d2_load_spv(const LlbEeDispatchV2* d2,
   *out_words = words;
   *out_word_count = nwords;
   return 1;
+}
+
+/* Strict RFC 3629 UTF-8 validator requiring non-empty input and zero embedded NUL bytes. */
+static inline int llb_ee_d2_valid_utf8_no_nul(const uint8_t* data, size_t len) {
+  if (!data || len == 0u) return 0;
+  size_t i = 0u;
+  while (i < len) {
+    uint8_t b0 = data[i];
+    if (b0 == 0x00u) return 0;
+    if (b0 <= 0x7fu) {
+      i += 1u;
+    } else if (b0 >= 0xc2u && b0 <= 0xdfu) {
+      if (len - i < 2u) return 0;
+      uint8_t b1 = data[i + 1u];
+      if (b1 < 0x80u || b1 > 0xbfu) return 0;
+      i += 2u;
+    } else if (b0 >= 0xe0u && b0 <= 0xefu) {
+      if (len - i < 3u) return 0;
+      uint8_t b1 = data[i + 1u];
+      uint8_t b2 = data[i + 2u];
+      uint8_t b1_lo = (b0 == 0xe0u) ? 0xa0u : 0x80u;
+      uint8_t b1_hi = (b0 == 0xedu) ? 0x9fu : 0xbfu;
+      if (b1 < b1_lo || b1 > b1_hi || b2 < 0x80u || b2 > 0xbfu) return 0;
+      i += 3u;
+    } else if (b0 >= 0xf0u && b0 <= 0xf4u) {
+      if (len - i < 4u) return 0;
+      uint8_t b1 = data[i + 1u];
+      uint8_t b2 = data[i + 2u];
+      uint8_t b3 = data[i + 3u];
+      uint8_t b1_lo = (b0 == 0xf0u) ? 0x90u : 0x80u;
+      uint8_t b1_hi = (b0 == 0xf4u) ? 0x8fu : 0xbfu;
+      if (b1 < b1_lo || b1 > b1_hi || b2 < 0x80u || b2 > 0xbfu || b3 < 0x80u || b3 > 0xbfu) {
+        return 0;
+      }
+      i += 4u;
+    } else {
+      return 0;
+    }
+  }
+  return 1;
+}
+
+/* Loads verified Apple Metal `.metallib` bytes for `slot_key`.
+ * Validates bundle-root containment, O_NONBLOCK|O_NOFOLLOW regular file
+ * (<= LLB_EE_D2_MAX_ARTIFACT_BYTES), exact SHA-256, minimum 16-byte MetalLib header,
+ * and 4-byte `"MTLB"` magic (zero TOCTOU).
+ * Returns 1 with heap-allocated `*out_bytes` (caller frees with `free()`) and `*out_size`
+ * on verified override; returns 0 with `*out_bytes = NULL, *out_size = 0` otherwise. */
+static inline int llb_ee_d2_load_metallib(const LlbEeDispatchV2* d2,
+                                          const char* slot_key,
+                                          uint8_t** out_bytes,
+                                          size_t* out_size) {
+  if (out_bytes) *out_bytes = NULL;
+  if (out_size) *out_size = 0u;
+  if (!d2 || !slot_key || !out_bytes || !out_size) return 0;
+
+  uint8_t* bytes = NULL;
+  size_t nbytes = 0u;
+  if (!llb_ee_d2_read_verified_slot(d2, slot_key, 0, &bytes, &nbytes)) return 0;
+  if (nbytes < LLB_EE_D2_METALLIB_MIN_BYTES ||
+      bytes[0] != (uint8_t)LLB_EE_D2_METALLIB_MAGIC_0 ||
+      bytes[1] != (uint8_t)LLB_EE_D2_METALLIB_MAGIC_1 ||
+      bytes[2] != (uint8_t)LLB_EE_D2_METALLIB_MAGIC_2 ||
+      bytes[3] != (uint8_t)LLB_EE_D2_METALLIB_MAGIC_3) {
+    free(bytes);
+    return 0;
+  }
+
+  *out_bytes = bytes;
+  *out_size = nbytes;
+  return 1;
+}
+
+/* Loads verified AMD HIP `.hsaco` ELF64 AMDGPU code object bytes for `slot_key`.
+ * Validates bundle-root containment, O_NONBLOCK|O_NOFOLLOW regular file
+ * (<= LLB_EE_D2_MAX_ARTIFACT_BYTES), exact SHA-256, >= 64-byte ELF64 header,
+ * ELF magic (`0x7f 'E' 'L' 'F'`), ELFCLASS64 (2), ELFDATA2LSB (1), and
+ * `e_machine == EM_AMDGPU (224)` (zero TOCTOU).
+ * Returns 1 with heap-allocated `*out_bytes` (caller frees with `free()`) and `*out_size`
+ * on verified override; returns 0 with `*out_bytes = NULL, *out_size = 0` otherwise. */
+static inline int llb_ee_d2_load_hsaco(const LlbEeDispatchV2* d2,
+                                       const char* slot_key,
+                                       uint8_t** out_bytes,
+                                       size_t* out_size) {
+  if (out_bytes) *out_bytes = NULL;
+  if (out_size) *out_size = 0u;
+  if (!d2 || !slot_key || !out_bytes || !out_size) return 0;
+
+  uint8_t* bytes = NULL;
+  size_t nbytes = 0u;
+  if (!llb_ee_d2_read_verified_slot(d2, slot_key, 0, &bytes, &nbytes)) return 0;
+  uint16_t e_machine = (nbytes >= LLB_EE_D2_HSACO_MIN_BYTES)
+    ? (uint16_t)((uint16_t)bytes[18] | ((uint16_t)bytes[19] << 8))
+    : 0u;
+  if (nbytes < LLB_EE_D2_HSACO_MIN_BYTES ||
+      bytes[0] != (uint8_t)LLB_EE_D2_ELF_MAGIC_0 ||
+      bytes[1] != (uint8_t)LLB_EE_D2_ELF_MAGIC_1 ||
+      bytes[2] != (uint8_t)LLB_EE_D2_ELF_MAGIC_2 ||
+      bytes[3] != (uint8_t)LLB_EE_D2_ELF_MAGIC_3 ||
+      bytes[4] != (uint8_t)LLB_EE_D2_ELFCLASS64 ||
+      bytes[5] != (uint8_t)LLB_EE_D2_ELFDATA2LSB ||
+      e_machine != (uint16_t)LLB_EE_D2_EM_AMDGPU) {
+    free(bytes);
+    return 0;
+  }
+
+  *out_bytes = bytes;
+  *out_size = nbytes;
+  return 1;
+}
+
+/* Loads verified WebGPU `.wgsl` UTF-8 shader source for `slot_key`.
+ * Validates bundle-root containment, O_NONBLOCK|O_NOFOLLOW regular file
+ * (<= LLB_EE_D2_MAX_ARTIFACT_BYTES), exact SHA-256, non-empty strict RFC 3629 UTF-8,
+ * and zero embedded NUL bytes (zero TOCTOU). `*out_src` is NUL-terminated at `[*out_len]`.
+ * Returns 1 with heap-allocated `*out_src` (caller frees with `free()`) and `*out_len`
+ * on verified override; returns 0 with `*out_src = NULL, *out_len = 0` otherwise. */
+static inline int llb_ee_d2_load_wgsl(const LlbEeDispatchV2* d2,
+                                      const char* slot_key,
+                                      char** out_src,
+                                      size_t* out_len) {
+  if (out_src) *out_src = NULL;
+  if (out_len) *out_len = 0u;
+  if (!d2 || !slot_key || !out_src || !out_len) return 0;
+
+  uint8_t* bytes = NULL;
+  size_t nbytes = 0u;
+  if (!llb_ee_d2_read_verified_slot(d2, slot_key, 1, &bytes, &nbytes)) return 0;
+  if (!llb_ee_d2_valid_utf8_no_nul(bytes, nbytes)) {
+    free(bytes);
+    return 0;
+  }
+
+  *out_src = (char*)bytes;
+  *out_len = nbytes;
+  return 1;
+}
+
+static inline int llb_ee_d2_is_vision_slot(const char* slot_key) {
+  if (!slot_key) return 0;
+  return strcmp(slot_key, LLB_EE_D2_VISION_SLOT_CONV2D_TC) == 0 ||
+         strcmp(slot_key, LLB_EE_D2_VISION_SLOT_FA2) == 0 ||
+         strcmp(slot_key, LLB_EE_D2_VISION_SLOT_GEMM_W4A8) == 0 ||
+         strcmp(slot_key, LLB_EE_D2_VISION_SLOT_SAM3_ROI) == 0;
+}
+
+/* Resolves a verified Vision perception override slot (`ec_conv2d_tc`, `ec_fa2`,
+ * `ec_gemm_w4a8`, `ec_sam3_roi`) cleanly through the manifest & on-disk SHA-256 gate.
+ * Rejects any unrecognized slot key fail-closed. Re-verifies bundle-root containment,
+ * O_NONBLOCK|O_NOFOLLOW regular-file check, optional `size_bytes`, and FIPS-180-4 SHA-256.
+ * Returns 1 and populates `out_path` iff candidate is active & verified; else 0. */
+static inline int llb_ee_d2_resolve_vision_slot(const LlbEeDispatchV2* d2,
+                                                const char* slot_key,
+                                                char* out_path,
+                                                size_t cap) {
+  if (out_path && cap > 0u) out_path[0] = '\0';
+  if (!llb_ee_d2_is_vision_slot(slot_key)) return 0;
+  return llb_ee_d2_resolve_overlay(d2, slot_key, out_path, cap);
 }
 
 /* Executes verified candidate `.so` symbol via dlopen(RTLD_NOW|RTLD_LOCAL) + dlsym,
