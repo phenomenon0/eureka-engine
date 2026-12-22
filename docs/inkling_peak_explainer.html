@@ -431,7 +431,7 @@
   <section id="sec-baselines">
     <h2><span class="secno">1</span>Baselines on a single RTX 3090</h2>
     <p>Throughput claims mean little without an anchored baseline on the same GPU. Inkling-2-Mini is a 26.4B-parameter sparse Mixture-of-Experts model with an unusual execution graph: 24 physical layers run for 48 logical visits per token because layers 6 through 17 execute three times in a recurrent core, routing each visit to 8 of 128 experts. On an RTX 3090 (23.56 GiB usable VRAM, 936.2 GB/s theoretical GDDR6X peak), every unbatched token streams weights through memory bandwidth rather than tensor-core FLOPs.</p>
-    <p>Table 1 places our starting point beside both locally measured baselines on this exact GPU and published community ranges. Numbers labeled <strong>Measured</strong> ran on the same RTX 3090 under dual GPU locks (with MIT Strata baselines recorded on an earlier three-prompt oracle harness on the same card); numbers labeled <strong>Sourced</strong> come from community reports with different quantizations and prompt suites and provide external context only. Throughout this report, batch-size-one single-token decode (<code>B = 1</code>) corresponds to verification width <code>M = 1</code>. Unmodified <code>Inkling-2-Mini-SQ-20.strata</code> leaves only 2.69 GiB of VRAM free and runs at 103.05 tok/s in M=1 CUDA-Graph decode (97.12 to 100.23 tok/s end-to-end across five prompts), while MIT Strata on the same card measures 79.3 to 81.4 tok/s plain and 65.8 to 101.7 tok/s with DSpark (Inkling's built-in lightweight speculative draft head) at Tree-8.</p>
+    <p>Table 1 places our starting point beside both widely used single-card serving engines at the same ~10–12 GiB footprint and locally measured baselines on this exact GPU. Numbers labeled <strong>Sourced</strong> come from published community 1× RTX 3090 reports with different quantizations and prompt suites and provide external context only: <code>llama.cpp</code> (~10 GiB GGUF) runs 77–131 tok/s plain and 183–231 tok/s drafted, while <code>vLLM</code> (1× 3090 overlay) runs 100–140 tok/s plain and 130–242 tok/s with DSpark (333+ tok/s requires 2× 3090 TP2). Numbers labeled <strong>Measured</strong> ran on this exact RTX 3090 under dual GPU locks (with MIT Strata baselines recorded on an earlier three-prompt oracle harness on the same card). Throughout this report, batch-size-one single-token decode (<code>B = 1</code>) corresponds to verification width <code>M = 1</code>. Unmodified <code>Inkling-2-Mini-SQ-20.strata</code> leaves only 2.69 GiB of VRAM free and runs at 103.05 tok/s in M=1 CUDA-Graph decode (97.12 to 100.23 tok/s end-to-end across five prompts), while MIT Strata on the same card measures 79.3 to 81.4 tok/s plain and 65.8 to 101.7 tok/s with DSpark (Inkling's built-in lightweight speculative draft head) at Tree-8.</p>
 
     <figure class="jp-table">
       <figcaption><span class="fig-label">Table 1.</span>RTX 3090 baseline-to-peak comparison for Inkling-2-Mini. Plain B=1 reports M=1 CUDA-Graph decode; the final three columns report peak speculative decode per domain (note that plain B=1 prose outperforms speculative prose on SQ-20, QUALITY, and BALANCED).</figcaption>
@@ -529,16 +529,18 @@
 
     <figure>
       <div class="svg-host" id="fig1-host">
-        <svg id="fig1-svg" viewBox="0 0 740 350" role="img" aria-label="Horizontal comparison chart showing RTX 3090 throughput rising from MIT Strata SQ-20 and Eureka SQ-20 baselines to EUQ-LoopMix BALANCED and TURBO across plain decode, math, code, and prose.">
-          <text x="16" y="24" font-size="14" class="svg-title">RTX 3090 throughput progression (tok/s, same GPU)</text>
-          <text x="16" y="48" font-size="13" class="svg-muted">Plain B=1: Strata 81.4 -> SQ-20 103.05 -> BALANCED 158.32 -> TURBO 162.71 tok/s</text>
-          <text x="16" y="72" font-size="13" class="svg-muted">Math 128: Strata 69.5 -> SQ-20 134.17 -> BALANCED Tree-8 228.09 tok/s (3.28x Strata)</text>
-          <text x="16" y="96" font-size="13" class="svg-muted">Code Long 256: SQ-20 119.57 -> TURBO Tree-5 224.70 tok/s (+87.9%)</text>
-          <text x="16" y="120" font-size="13" class="svg-muted">Code BinSearch: SQ-20 152.38 -> TURBO Tree-5 218.01 tok/s (+43.1%)</text>
-          <text x="16" y="144" font-size="13" class="svg-muted">Prose 128: Strata 65.8 -> SQ-20 91.47 (loss) -> TURBO Tree-5 163.51 tok/s (win)</text>
+        <svg id="fig1-svg" viewBox="0 0 740 460" role="img" aria-label="Horizontal comparison chart placing external single-RTX-3090 llama.cpp and vLLM sourced ranges alongside locally measured MIT Strata SQ-20, Eureka SQ-20, and EUQ-LoopMix BALANCED and TURBO across plain decode, math, code, and prose.">
+          <text x="16" y="24" font-size="14" class="svg-title">RTX 3090 throughput (tok/s, sourced 1x 3090 context + same-GPU measured)</text>
+          <text x="16" y="48" font-size="13" class="svg-muted">llama.cpp (~10 GiB GGUF, Sourced 1x 3090): 77-131 plain · 183-231 drafted</text>
+          <text x="16" y="72" font-size="13" class="svg-muted">vLLM (1x 3090 overlay, Sourced): 100-140 plain · 130-242 DSpark (333+ is 2x TP2)</text>
+          <text x="16" y="96" font-size="13" class="svg-muted">Plain B=1 (Measured): Strata 81.4 -> SQ-20 103.05 -> BALANCED 158.32 -> TURBO 162.71 tok/s</text>
+          <text x="16" y="120" font-size="13" class="svg-muted">Math 128: Strata 69.5 -> SQ-20 134.17 -> BALANCED Tree-8 228.09 tok/s (3.28x Strata)</text>
+          <text x="16" y="144" font-size="13" class="svg-muted">Code Long 256: SQ-20 119.57 -> TURBO Tree-5 224.70 tok/s (+87.9%)</text>
+          <text x="16" y="168" font-size="13" class="svg-muted">Code BinSearch: SQ-20 152.38 -> TURBO Tree-5 218.01 tok/s (+43.1%)</text>
+          <text x="16" y="192" font-size="13" class="svg-muted">Prose 128: Strata 65.8 -> SQ-20 91.47 (loss) -> TURBO Tree-5 163.51 tok/s (win)</text>
         </svg>
       </div>
-      <figcaption><span class="fig-label">Figure 1.</span>Measured RTX 3090 throughput progression from MIT Strata and unmodified Eureka <code>SQ-20.strata</code> to <code>EUQ-LoopMix</code>. Peak speculation reaches 228.09 tok/s on math (3.28× Strata SQ-20), 224.70 tok/s on long code, and flips prose from a speculative loss (91.47 vs 99.73 plain) into a gain (163.51 vs 156.43 plain).</figcaption>
+      <figcaption><span class="fig-label">Figure 1.</span>Single-RTX-3090 throughput landscape: dashed range bars show external community 1× 3090 ranges for <code>llama.cpp</code> (~10 GiB GGUF) and <code>vLLM</code> (Sourced, different prompt suites); solid bars show same-GPU measured progression from MIT Strata and unmodified Eureka <code>SQ-20.strata</code> to <code>EUQ-LoopMix</code>. Plain decode clears both external ceilings at 162.71 tok/s, while peak speculation reaches 228.09 tok/s on math, 224.70 tok/s on long code, and flips prose from a speculative loss (91.47 vs 99.73 plain) into a gain (163.51 vs 156.43 plain).</figcaption>
     </figure>
   </section>
 
@@ -868,12 +870,16 @@ flock -w 60 /tmp/bend-bench.lock flock -w 60 /tmp/llb-gpu-bench.lock \
   };
 
   // ---------------------------------------------------------------------------
-  // FIGURE 1: Baseline-to-Peak RTX 3090 grouped horizontal bars (1:1 responsive)
+  // FIGURE 1: Sourced 1x 3090 (llama.cpp, vLLM) + Measured Baseline-to-Peak
   // ---------------------------------------------------------------------------
   function drawFig1() {
     const svg = document.getElementById("fig1-svg");
     const W = hostW("fig1-host");
     const compact = W < 540;
+    const extRows = [
+      { label: "llama.cpp (1×)", plainLo: 77,  plainHi: 131, specLo: 183, specHi: 231 },
+      { label: "vLLM (1× 3090)", plainLo: 100, plainHi: 140, specLo: 130, specHi: 242 },
+    ];
     const rows = [
       { label: "Plain B=1",     strata: 81.4,  sq20: 103.05, peak: 162.71, tag: "TURBO" },
       { label: "Math 128",      strata: 69.5,  sq20: 134.17, peak: 228.09, tag: "BAL T8" },
@@ -882,51 +888,101 @@ flock -w 60 /tmp/bend-bench.lock flock -w 60 /tmp/llb-gpu-bench.lock \
       { label: "Code 128",      strata: 101.7, sq20: 126.11, peak: 176.03, tag: "TUR T5" },
       { label: "Prose 128",     strata: 65.8,  sq20: 91.47,  peak: 163.51, tag: "TUR T5", lossSq: true },
     ];
-    const padL = compact ? 10 : 122;
-    const padR = compact ? 58 : 88;
-    const topY = compact ? 74 : 48;
+    const padL = compact ? 10 : 136;
+    const padR = compact ? 76 : 110;
+    const topY = compact ? 114 : 92;
+    const extRowH = compact ? 58 : 42;
+    const dividerGap = 32;
     const rowH = compact ? 64 : 50;
-    const H = topY + rows.length * rowH + 34;
-    const maxV = 250;
+    const measStartY = topY + extRows.length * extRowH + dividerGap;
+    const H = measStartY + rows.length * rowH + 34;
+    const maxV = 260;
     const plotW = Math.max(150, W - padL - padR);
     const sx = (v) => padL + (v / maxV) * plotW;
 
     clearSvg(svg, W, H);
     svg.appendChild(el("text", { x: 4, y: 18, "font-size": 14, class: "svg-title" }, "RTX 3090 throughput (tok/s, higher is faster)"));
 
-    // Clean legend above chart (wraps into 2 rows on mobile so zero clipping at 354px)
-    const items = [
-      { c: "var(--mono-bar-2)", lbl: "MIT Strata SQ-20" },
-      { c: "var(--mono-bar)",   lbl: "Eureka SQ-20" },
-      { c: "var(--s2)",         lbl: "EUQ-LoopMix Peak" },
-    ];
+    // Clean 2-3 row legend (zero overlap at both 740px and 354px)
     if (compact) {
-      svg.appendChild(el("rect", { x: 4, y: 29, width: 10, height: 10, rx: 1, fill: items[0].c }));
-      svg.appendChild(el("text", { x: 18, y: 38, "font-size": 12.5, class: "svg-muted" }, items[0].lbl));
-      svg.appendChild(el("rect", { x: 162, y: 29, width: 10, height: 10, rx: 1, fill: items[1].c }));
-      svg.appendChild(el("text", { x: 176, y: 38, "font-size": 12.5, class: "svg-muted" }, items[1].lbl));
-      svg.appendChild(el("rect", { x: 4, y: 49, width: 10, height: 10, rx: 1, fill: items[2].c }));
-      svg.appendChild(el("text", { x: 18, y: 58, "font-size": 12.5, class: "svg-s2" }, items[2].lbl));
+      svg.appendChild(el("rect", { x: 4, y: 29, width: 10, height: 10, rx: 1, fill: "none", stroke: "var(--mono-bar)", "stroke-width": 1.5, "stroke-dasharray": "3 2" }));
+      svg.appendChild(el("text", { x: 18, y: 38, "font-size": 12, class: "svg-muted" }, "Sourced Plain"));
+      svg.appendChild(el("rect", { x: 132, y: 29, width: 10, height: 10, rx: 1, fill: "none", stroke: "var(--s2)", "stroke-width": 1.5, "stroke-dasharray": "3 2" }));
+      svg.appendChild(el("text", { x: 146, y: 38, "font-size": 12, class: "svg-s2" }, "Sourced Spec"));
+
+      svg.appendChild(el("rect", { x: 4, y: 49, width: 10, height: 10, rx: 1, fill: "var(--mono-bar-2)" }));
+      svg.appendChild(el("text", { x: 18, y: 58, "font-size": 12, class: "svg-muted" }, "Strata SQ-20"));
+      svg.appendChild(el("rect", { x: 132, y: 49, width: 10, height: 10, rx: 1, fill: "var(--mono-bar)" }));
+      svg.appendChild(el("text", { x: 146, y: 58, "font-size": 12, class: "svg-muted" }, "Eureka SQ-20"));
+
+      svg.appendChild(el("rect", { x: 4, y: 69, width: 10, height: 10, rx: 1, fill: "var(--s2)" }));
+      svg.appendChild(el("text", { x: 18, y: 78, "font-size": 12, class: "svg-s2" }, "EUQ-LoopMix Peak (Measured)"));
     } else {
+      const mItems = [
+        { c: "var(--mono-bar-2)", lbl: "MIT Strata SQ-20 (Measured)" },
+        { c: "var(--mono-bar)",   lbl: "Eureka SQ-20 (Measured)" },
+        { c: "var(--s2)",         lbl: "EUQ-LoopMix Peak (Measured)" },
+      ];
       let lx = 4;
-      items.forEach((it) => {
+      mItems.forEach((it) => {
         svg.appendChild(el("rect", { x: lx, y: 27, width: 10, height: 10, rx: 1, fill: it.c }));
-        svg.appendChild(el("text", { x: lx + 14, y: 36, "font-size": 12.5, class: "svg-muted" }, it.lbl));
-        lx += it.lbl.length * 7.4 + 28;
+        svg.appendChild(el("text", { x: lx + 14, y: 36, "font-size": 12, class: it.c === "var(--s2)" ? "svg-s2" : "svg-muted" }, it.lbl));
+        lx += it.lbl.length * 7.2 + 24;
       });
+      svg.appendChild(el("rect", { x: 4, y: 47, width: 12, height: 10, rx: 1, fill: "none", stroke: "var(--mono-bar)", "stroke-width": 1.6, "stroke-dasharray": "3 2" }));
+      svg.appendChild(el("text", { x: 20, y: 56, "font-size": 12, class: "svg-muted" }, "Sourced 1× 3090 Plain range"));
+      svg.appendChild(el("rect", { x: 224, y: 47, width: 12, height: 10, rx: 1, fill: "none", stroke: "var(--s2)", "stroke-width": 1.6, "stroke-dasharray": "3 2" }));
+      svg.appendChild(el("text", { x: 240, y: 56, "font-size": 12, class: "svg-s2" }, "Sourced 1× 3090 Spec range (non-identical prompts)"));
     }
 
-    // Subtle vertical gridlines (faint, never colliding with text)
+    // Group 1 header
+    svg.appendChild(el("text", { x: 4, y: topY - 10, "font-size": 12, class: "svg-dim" }, compact ? "EXTERNAL 1× 3090 CONTEXT (SOURCED)" : "EXTERNAL 1× 3090 CONTEXT (SOURCED RANGES · ~10–12 GiB)"));
+
+    // Subtle vertical gridlines
     [0, 50, 100, 150, 200, 250].forEach((tick) => {
       const gx = sx(tick);
-      svg.appendChild(el("line", { x1: gx, y1: topY - 4, x2: gx, y2: H - 22, stroke: "var(--grid)", "stroke-width": 1 }));
+      svg.appendChild(el("line", { x1: gx, y1: topY - 2, x2: gx, y2: H - 22, stroke: "var(--grid)", "stroke-width": 1 }));
       if (!compact || tick % 100 === 0 || tick === 250) {
         svg.appendChild(el("text", { x: gx, y: H - 6, "font-size": 12.5, "text-anchor": "middle", class: "svg-dim" }, String(tick)));
       }
     });
 
+    // External sourced range bars (hollow dashed rectangles so they are never confused with same-GPU measured bars)
+    extRows.forEach((er, idx) => {
+      const y0 = topY + idx * extRowH;
+      if (compact) {
+        svg.appendChild(el("text", { x: 4, y: y0 + 13, "font-size": 13, class: "svg-label" }, er.label));
+      } else {
+        svg.appendChild(el("text", { x: padL - 10, y: y0 + 22, "font-size": 13, "text-anchor": "end", class: "svg-label" }, er.label));
+      }
+      const pY = compact ? y0 + 20 : y0 + 4;
+      const sY = pY + 14;
+      const bh = 10;
+
+      // Plain range
+      const px1 = sx(er.plainLo), px2 = sx(er.plainHi);
+      svg.appendChild(el("rect", {
+        x: px1, y: pY, width: Math.max(4, px2 - px1), height: bh, rx: 1,
+        fill: "var(--surface)", stroke: "var(--mono-bar)", "stroke-width": 1.5, "stroke-dasharray": "4 2",
+      }));
+      svg.appendChild(el("text", { x: px2 + 6, y: pY + bh - 1, "font-size": 12, class: "svg-dim" }, compact ? `${er.plainLo}–${er.plainHi}` : `${er.plainLo}–${er.plainHi} plain`));
+
+      // Spec range
+      const sx1 = sx(er.specLo), sx2 = sx(er.specHi);
+      svg.appendChild(el("rect", {
+        x: sx1, y: sY, width: Math.max(4, sx2 - sx1), height: bh, rx: 1,
+        fill: "var(--s2-soft)", stroke: "var(--s2)", "stroke-width": 1.5, "stroke-dasharray": "4 2",
+      }));
+      svg.appendChild(el("text", { x: sx2 + 6, y: sY + bh - 1, "font-size": 12, class: "svg-s2" }, compact ? `${er.specLo}–${er.specHi}` : `${er.specLo}–${er.specHi} spec`));
+    });
+
+    // Divider before same-GPU measured rows
+    const divY = measStartY - 22;
+    svg.appendChild(el("line", { x1: 4, y1: divY, x2: W - 4, y2: divY, stroke: "var(--hair)", "stroke-width": 1, "stroke-dasharray": "4 3" }));
+    svg.appendChild(el("text", { x: 4, y: measStartY - 6, "font-size": 12, class: "svg-dim" }, compact ? "MEASURED ON THIS 1× RTX 3090" : "MEASURED ON THIS EXACT 1× RTX 3090 (SAME 5-PROMPT HARNESS)"));
+
     rows.forEach((r, idx) => {
-      const y0 = topY + idx * rowH;
+      const y0 = measStartY + idx * rowH;
       if (compact) {
         svg.appendChild(el("text", { x: 4, y: y0 + 13, "font-size": 13, class: "svg-label" }, r.label));
       } else {

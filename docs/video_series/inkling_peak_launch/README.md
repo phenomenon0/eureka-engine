@@ -1,58 +1,58 @@
-# Breaking the 24 GB Ceiling on Inkling-2-Mini — 4-Minute Launch Video Pack
+# Inkling-2-Mini — Breaking the 24 GB Ceiling
 
-- **Target Runtime:** ~4:10 (`9` scenes, `~7,500` frames @ `1920x1080`, `30 fps`, calm ~140 wpm documentary narration)
-- **Editorial Register:** Clean technical paper voice matching [`docs/inkling_peak_explainer.html`](../../inkling_peak_explainer.html) — baseline comparisons first, zero baby analogies, zero jargon walls, honest negative results (`Tree-16` fanout drop, untrained `4L` self-draft `56.11–70.25 tok/s`, `1`-ULP `--verify-exact` determinism flag, disjoint CoW boundary).
-- **Visual System:** Video Cortex 2D *Interface Studies* hand-inked architectural minimalism (`#0E1216` matte obsidian, strict 3-zone grid, 4-accent semantic ink: `#4ED8A8` Mint wins/headroom, `#E8C55A` Yellow compute/active path, `#8B9CF4` Periwinkle CoW/Q8/registers, `#E56B6F` Coral failures/KL cliff/4L loss/OOM).
-- **Source Truth:** 100% locked to [`receipts/inkling-peak/peak_results.json`](../../../receipts/inkling-peak/peak_results.json), [`receipts/quant-research/llm_euq_report.md`](../../../receipts/quant-research/llm_euq_report.md), [`receipts/CAMPAIGN_CHRONICLE.md`](../../../receipts/CAMPAIGN_CHRONICLE.md), and [`docs/inkling_peak_claims.json`](../../inkling_peak_claims.json).
+Nine scenes for a single RTX 3090. The opening die becomes four glass throughput columns. The same socket returns under the shared-prefix crystal, then carries the three closing numbers.
 
-## Scene-by-Scene Storyboard & Provenance Map
+## Render
 
-| # | Scene ID | Beat Title | Core Visual Mechanism | Grounded Receipts |
-|---:|---|---|---|---|
-| 1 | `s01_baselines` | Starting from measured baselines | RTX 3090 baseline bars (`MIT Strata 81.4 / 65.8`, `Eureka SQ-20 103.05 / 91.5 loss`) + `18.02 GiB` VRAM squeeze (`2.69 GiB` free) | `C1`, `C2`, `peak_results.json` |
-| 2 | `s02_looped_cliff` | Why uniform quantization fails a looped core | 24 physical layers -> 48 visits (`L06..L17` 3x loop = 75% traffic) + `6.59x` KL blowup bar (`0.028` vs `0.186`) | `C5`, `llm_euq_report.md` |
-| 3 | `s03_euq_loopmix` | Sensitivity-tiered EUQ-LoopMix | Online `0.0000 ms` overhead `Block-FWHT-64` + 3-tier bit map (`LM4/H4` core `835.5 GB/s`, `Q3H`/`Q2.5H` outer) + in-flight SSE4.2 CRC32C (`6.63 s`) | `C6`, `C16`, `quant/euq_llm.c` |
-| 4 | `s04_plain_vram_jump` | Plain decode, prefill, and headroom | Plain `B=1` jump (`81.4 -> 103.05 -> 158.32 -> 162.71 tok/s`), `pp44-52` `3.2x-3.6x` jump, and VRAM headroom bars (`2.69 -> 8.48 -> 10.20 GiB`) | `C3`, `C4`, `C11` |
-| 5 | `s05_moe_fanout` | The sparse MoE fanout inversion | 128-expert coupon-collector fanout (`8 -> 35 -> 52 -> 82`) + verify curve (`6.32 -> 20.31 ms`) + `Tree-16` math inversion (`228.09 -> 189.67 tok/s`) | `C10`, `peak_results.json` |
-| 6 | `s06_dspark_flip` | DSpark-EUQ and flipping prose to a win | `0.620 ms` DSpark-EUQ vs `1.89-2.00 ms` Strata + `alpha* = 2.15` break-even line showing Prose flip (`91.47 -> 163.51`), Code `224.70`, Math `228.09` | `C7`, `C8`, `C9`, `C14` |
-| 7 | `s07_honest_boundaries` | Two honest limits: 4L self-draft and 1-ULP ties | Split negative-result plate: `draft_4l_k4` (`alpha=1.02-1.22`, `56.11-70.25 tok/s`) beside `3.7e-9` IMMA-vs-DP4A tie fixed to `128/128` via `--verify-exact` | `C12`, `C18` |
-| 8 | `s08_minsky_cow` | 48-visit Minsky Paged-SWA-CoW rollback | 64 sessions -> `40 SWA + 8 Global` shared pool (`6,144 -> 96.00 MiB`, `98.44%` savings) + `3.66 MiB` ShortConv4 + `3.80 us` O(1) rollback (`0.00e+00` err) | `C13`, `peak_results.json` |
-| 9 | `s09_summary_gates` | Verified receipts and engineering gates | Full 3090 baseline-to-peak scorecard + `702/702` 6-arch zero-spill + `0` `compute-sanitizer memcheck` / ASan / `cppcheck` errors | `C15`, `commit 6d24aa0` |
-
-## Voice Selection & Full Broadcast Render Pipeline
-
-Default voice in `cast_script.json` is the verified **Enceladus** calm documentary narrator (`/var/tmp/fish-s2-cuda-build/ref_enceladus_44k.wav`). To switch to the owner's cloned voice before synthesis, swap `ref_audio` to `/var/tmp/fish-s2-cuda-build/user_clone_work/ref_take1_clean44.wav`.
+Run this from the film directory on the production host.
 
 ```bash
-WORK=/tmp/inkling-peak-launch
-DIR=/home/omen/worktrees/eureka-inkling-peak/docs/video_series/inkling_peak_launch
-mkdir -p "$WORK/audio" "$WORK/storyboard"
-
-# 1. Pure-CUDA Fish Audio S2 Pro voice synthesis + faster-whisper-base word alignment (dual GPU lock)
-flock -w 60 /tmp/bend-bench.lock flock -w 60 /tmp/llb-gpu-bench.lock \
-  python3 /home/omen/video-cortex/plugin/tools/voice_cast.py \
-    --script "$DIR/cast_script.json" \
-    --out-dir "$WORK/audio" \
-    --temp 0.68 --top-p 0.72 --top-k 30 --rep-penalty 1.08
-
-# 2. Compile JSX -> FilmIr JSON & validate (reads $WORK/audio/{timeline,voice_tracks}.json if present)
-INK_VIDEO_AUDIO_DIR="$WORK/audio" \
-  node /home/omen/video-cortex/crates/vello-motion/bridge/tsx_to_ir.mjs \
-    --in "$DIR/film.jsx" --out "$WORK/film.json"
-video-cortex validate --ir "$WORK/film.json"
-
-# 3. Mandatory GPU visual storyboard check (inspect $WORK/storyboard/storyboard_sheet.png)
-flock -w 60 /tmp/bend-bench.lock flock -w 60 /tmp/llb-gpu-bench.lock \
-  video-cortex storyboard --ir "$WORK/film.json" --out-dir "$WORK/storyboard" \
-    --frames-per-scene 3 --preview-width 960
-
-# 4. Final NVENC render + broadcast QA gate
-flock -w 60 /tmp/bend-bench.lock flock -w 60 /tmp/llb-gpu-bench.lock bash -lc "
-  video-cortex compile --ir '$WORK/film.json' --out '$WORK/film.cowrie' &&
-  video-cortex render --ir '$WORK/film.cowrie' --out '/home/omen/Videos/Inkling-2-Mini - Breaking the 24 GB Ceiling.mp4' \
-    --encoder nvenc --cq 16 --aa area
-"
-python3 /home/omen/video-cortex/plugin/tools/qa_frames.py \
-  --video "/home/omen/Videos/Inkling-2-Mini - Breaking the 24 GB Ceiling.mp4" \
-  --sheet "$WORK/final_qa_sheet.png" --json
+./render.sh
 ```
+
+The script writes the finished H.264 MP4 to `/home/omen/Videos/Inkling-2-Mini - Breaking the 24 GB Ceiling.mp4`. The IR, compiled bundle, previews, temporary audio, encoder launcher and QA files stay under `/tmp/inkling-peak-launch/`. A full run replaces the output there and in Videos.
+
+For a separate visual review, run `./render.sh storyboard`, inspect `/tmp/inkling-peak-launch/storyboard/index.html` and the three PNGs for each scene, then run `./render.sh render`. The second command regenerates the IR and checks it against the reviewed storyboard hashes. Use `./render.sh qa` to repeat the delivery checks on the existing export.
+
+The host needs the Video Cortex executable and checkout at `/home/omen/video-cortex`, Node, Python with Pillow and NumPy, FFmpeg with NVENC, FFprobe, Bubblewrap, util-linux flock, the Inter Display, Inter and Iosevka Term fonts configured in [film.jsx](film.jsx), and Vulkan on the RTX 3090. This Video Cortex release uses `compile --in` and `validate --ir`. The script takes `/tmp/bend-bench.lock` then `/tmp/llb-gpu-bench.lock` with a 60-second wait per lock and releases both between GPU stages.
+
+## Timing and sound
+
+[direction.mjs](direction.mjs) loads the original Enceladus tracks from `$INK_VIDEO_AUDIO_DIR/voice_tracks.json`. The directory defaults to `/tmp/inkling-peak-launch/audio` and must also contain the matching `timeline.json`. The WAV paths in the manifest must resolve on this host. The render uses those files directly. Keep the voice directory with the source when archiving the project, since scratch storage is temporary.
+
+The [approved timeline](timeline.json) and [cast](cast_script.json) determine the entire edit. At 30 fps the 274.922-second timeline occupies 8,248 frames, or 274.933 seconds. Each phrase must match a single contiguous run of Whisper tokens, including any split decimal or recognition error. Screen text uses the actual names and receipt values. The first animation key is the ceiling of the absolute word time times 30, with no accumulated scene rounding. Intentional holds and interpolation follow those keys. The eight scene overlaps occupy speech gaps. Outgoing type clears before the optical transition and incoming type waits for the new voice.
+
+`cues.json` records the matched words, indices, times, local frames, global frames and display values. The mixer retains every track's gain, pan, profile and absolute start. The 48 kHz stereo mix uses the 76 BPM minimal pulse at 73.42 Hz with sidechain ducking. The five Foley sounds have individual word anchors. Automatic transition sounds are disabled. [direction.mjs](direction.mjs) defines all mix levels and cue assignments.
+
+## Picture and evidence
+
+[film.jsx](film.jsx) composes the optical layer and live text with Video Cortex. [optics.wgsl](shaders/optics.wgsl), [silicon.wgsl](shaders/silicon.wgsl) and [glass.wgsl](shaders/glass.wgsl) share projected geometry, material shading, floor reflections, laser planes and PCB traces. The scene shaders use four animated channels per shot. The closing luma dissolve shares the same memory and die clocks on both sides. The grade is AgX Clean with 0.34 halation and 0.10 grain. The encoder converts RGBA to limited-range BT.709 in the NVENC CQ16 pass with area antialiasing.
+
+Performance and memory values load from [peak_results.json](../../../receipts/inkling-peak/peak_results.json) and [inkling_peak_claims.json](../../inkling_peak_claims.json). The table uses the claim IDs from the latter. The displayed decimals use half-up rounding. Ratios use the original values before rounding.
+
+| Shot and shader | What to look for | Evidence and scope |
+| --- | --- | --- |
+| 01 · [baselines](shaders/baselines.wgsl) | The luminous part of each sourced column spans the reported interval. | C1, C2, C17. The 10–12 GiB target is context. Community llama.cpp and vLLM reports vary in quantization, prompts and sampling. MIT Strata and Eureka SQ-20 ran locally. |
+| 02 · [recurrence](shaders/recurrence.wgsl) | Three passes around the middle bank explain the heat column. | C5 compares the looped core and L00 at equal precision. The KL ratio uses the receipt directly. |
+| 03 · [loopmix](shaders/loopmix.wgsl) | A 64-point lattice redistributes outliers before the tier and CRC reveals. | C5, C6, C16. The bandwidth is the EUQ-H4 kernel result. The load time is for BALANCED. |
+| 04 · [headroom](shaders/headroom.wgsl) | The laser marks the reported plain high. File size and free VRAM move independently. | C1, C3, C4, C17 and each tier's `micro.m1_graph_tok_s`, `file_gib`, `vram_free_gib` and `logit_quality_vs_sq20`. Top-1 compares 64 positions. |
+| 05 · [fanout](shaders/fanout.wgsl) | The grid lights 8, 35, 52 and 82 of 128 positions. | C10 and `model_checks.moe_coupon_collector_m8_uniform`. The grid shows a rounded uniform-routing estimate. The milliseconds come from BALANCED `micro`. The throughput and accepted-token changes come from live `math_128`. |
+| 06 · [dspark](shaders/dspark.wgsl) | The comparison pedestals become math, code and prose peaks. | C2, C7–C9, C14, C17. Math uses BALANCED EUQ T8. Code uses TURBO Q8 T5 with a near-tie at token 147 on the 256-token prompt. The exact labels apply to math and prose. |
+| 07 · [limits](shaders/limits.wgsl) | The bypass loses speed. The twin beams converge with `--verify-exact`. | C12 and C18. The parity result is BALANCED `prose_128` with per-token DP4A verification. |
+| 08 · [memory](shaders/memory.wgsl) | Cloned rings collapse into a shared page and the rollback pulse. | C4, C13 and `minsky_balanced_live`. The 96 MiB and 98.44% refer to shared-prefix KV. The 3.66 MiB ShortConv4 state is separate. Disjoint prefixes have no deduplication benefit. |
+| 09 · [resolve](shaders/resolve.wgsl) | The original die seats into its socket as the build results arrive. | C3, C7, C13, C15. The build count spans six architectures. Dynamic compute-sanitizer ran on sm_86. |
+
+The supplied direction and [companion explainer](../../inkling_peak_explainer.md) provide architecture labels omitted from the two measurement JSONs, including the approximate GGUF size, 4.25 and 3.25 bits per weight, and the 40 sliding-window plus 8 global visits. The hybrid CoW comparison follows the supplied narration and applies specifically to this model and serving path.
+
+## Delivery checks
+
+All paths below are relative to `/tmp/inkling-peak-launch/`.
+
+- `render.log` contains input fingerprints, validation, bundle CID, device, render speed and delivery results. `storyboard/storyboard_sheet.png` shows the middle views. `storyboard/frames/` contains all 27 source previews.
+- The stock `qa_frames.py` produces `qa_report.json` and `final_qa_sheet.png` from the exported file. It decodes both streams and reports FFmpeg volume levels and sampled image measurements.
+- [verify.py](verify.py) writes `probe.json` and `verification.json`. It scans decoded full-resolution luma on every frame, checks the audio clock against three windows in each WAV, tests the rendered expert pattern, and verifies timing, format, color and the owner's level limits. The blank rule requires both a mean below 3 and standard deviation below 2. Mean volume must be between −24 and −14 dB and the peak at most −0.3 dB.
+- `highlights.png` collects twelve actual MP4 frames across the nine scenes. `sha256sum --check delivery.sha256` from the scratch directory verifies the movie and primary receipts.
+
+## SUMMARY
+
+The master is 1920×1080 at 30 fps with stereo AAC. Run `./render.sh` to reproduce the full build and QA from the existing aligned narration.

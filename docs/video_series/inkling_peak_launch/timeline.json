@@ -2,3459 +2,3600 @@
   "fps": 30,
   "width": 1920,
   "height": 1080,
-  "voice": "Preview cadence (148 wpm) \u2014 replaced with millisecond Whisper cues by voice_cast.py",
-  "totalSec": 274.3351,
-  "totalFrames": 8230,
+  "voice": "Video Cortex Fish S2 Pro (fish_s2_batch)",
+  "totalSec": 274.922,
+  "totalFrames": 8248,
   "scenes": [
     {
       "index": 0,
       "id": "s01_baselines",
-      "title": "Starting from measured baselines",
+      "title": "The single-3090 baseline",
       "speaker": "narrator",
-      "startSec": 0.7,
-      "speechStartSec": 0.7,
-      "speechEndSec": 29.0784,
-      "endSec": 29.9284,
-      "durationSec": 29.2284,
-      "wavDurationSec": 28.3784,
-      "startFrame": 21,
-      "speechStartFrame": 21,
-      "speechEndFrame": 872,
-      "endFrame": 898,
-      "durationInFrames": 877,
-      "spokenText": "Throughput claims mean little without a baseline on the same GPU. On one twenty-four gigabyte RTX thirty-ninety, shipping Inkling-2-Mini SQ-20 takes eighteen point zero two gibibytes, leaving two point six nine gibibytes free. MIT Strata runs it at eighty-one point four tokens per second plain and sixty-five point eight on prose. Our unmodified baseline hits one hundred three plain, yet still slows to ninety-one point five when speculating on prose.",
-      "words": [
-        {
-          "w": "Throughput",
-          "t": 0.0,
-          "f": 0
-        },
-        {
-          "w": "claims",
-          "t": 0.426,
-          "f": 13
-        },
-        {
-          "w": "mean",
-          "t": 0.816,
-          "f": 24
-        },
-        {
-          "w": "little",
-          "t": 1.196,
-          "f": 36
-        },
-        {
-          "w": "without",
-          "t": 1.585,
-          "f": 48
-        },
-        {
-          "w": "a",
-          "t": 1.984,
-          "f": 60
-        },
-        {
-          "w": "baseline",
-          "t": 2.364,
-          "f": 71
-        },
-        {
-          "w": "on",
-          "t": 2.772,
-          "f": 83
-        },
-        {
-          "w": "the",
-          "t": 3.153,
-          "f": 95
-        },
-        {
-          "w": "same",
-          "t": 3.533,
-          "f": 106
-        },
-        {
-          "w": "GPU.",
-          "t": 3.913,
-          "f": 117
-        },
-        {
-          "w": "On",
-          "t": 4.484,
-          "f": 135
-        },
-        {
-          "w": "one",
-          "t": 4.864,
-          "f": 146
-        },
-        {
-          "w": "twenty-four",
-          "t": 5.245,
-          "f": 157
-        },
-        {
-          "w": "gigabyte",
-          "t": 5.671,
-          "f": 170
-        },
-        {
-          "w": "RTX",
-          "t": 6.079,
-          "f": 182
-        },
-        {
-          "w": "thirty-ninety,",
-          "t": 6.459,
-          "f": 194
-        },
-        {
-          "w": "shipping",
-          "t": 6.987,
-          "f": 210
-        },
-        {
-          "w": "Inkling-2-Mini",
-          "t": 7.395,
-          "f": 222
-        },
-        {
-          "w": "SQ-20",
-          "t": 7.839,
-          "f": 235
-        },
-        {
-          "w": "takes",
-          "t": 8.219,
-          "f": 247
-        },
-        {
-          "w": "eighteen",
-          "t": 8.6,
-          "f": 258
-        },
-        {
-          "w": "point",
-          "t": 9.008,
-          "f": 270
-        },
-        {
-          "w": "zero",
-          "t": 9.388,
-          "f": 282
-        },
-        {
-          "w": "two",
-          "t": 9.768,
-          "f": 293
-        },
-        {
-          "w": "gibibytes,",
-          "t": 10.149,
-          "f": 304
-        },
-        {
-          "w": "leaving",
-          "t": 10.649,
-          "f": 319
-        },
-        {
-          "w": "two",
-          "t": 11.048,
-          "f": 331
-        },
-        {
-          "w": "point",
-          "t": 11.428,
-          "f": 343
-        },
-        {
-          "w": "six",
-          "t": 11.809,
-          "f": 354
-        },
-        {
-          "w": "nine",
-          "t": 12.189,
-          "f": 366
-        },
-        {
-          "w": "gibibytes",
-          "t": 12.57,
-          "f": 377
-        },
-        {
-          "w": "free.",
-          "t": 12.986,
-          "f": 390
-        },
-        {
-          "w": "MIT",
-          "t": 13.557,
-          "f": 407
-        },
-        {
-          "w": "Strata",
-          "t": 13.937,
-          "f": 418
-        },
-        {
-          "w": "runs",
-          "t": 14.327,
-          "f": 430
-        },
-        {
-          "w": "it",
-          "t": 14.707,
-          "f": 441
-        },
-        {
-          "w": "at",
-          "t": 15.088,
-          "f": 453
-        },
-        {
-          "w": "eighty-one",
-          "t": 15.468,
-          "f": 464
-        },
-        {
-          "w": "point",
-          "t": 15.885,
-          "f": 477
-        },
-        {
-          "w": "four",
-          "t": 16.265,
-          "f": 488
-        },
-        {
-          "w": "tokens",
-          "t": 16.646,
-          "f": 499
-        },
-        {
-          "w": "per",
-          "t": 17.035,
-          "f": 511
-        },
-        {
-          "w": "second",
-          "t": 17.416,
-          "f": 522
-        },
-        {
-          "w": "plain",
-          "t": 17.805,
-          "f": 534
-        },
-        {
-          "w": "and",
-          "t": 18.186,
-          "f": 546
-        },
-        {
-          "w": "sixty-five",
-          "t": 18.566,
-          "f": 557
-        },
-        {
-          "w": "point",
-          "t": 18.983,
-          "f": 569
-        },
-        {
-          "w": "eight",
-          "t": 19.363,
-          "f": 581
-        },
-        {
-          "w": "on",
-          "t": 19.744,
-          "f": 592
-        },
-        {
-          "w": "prose.",
-          "t": 20.124,
-          "f": 604
-        },
-        {
-          "w": "Our",
-          "t": 20.695,
-          "f": 621
-        },
-        {
-          "w": "unmodified",
-          "t": 21.075,
-          "f": 632
-        },
-        {
-          "w": "baseline",
-          "t": 21.501,
-          "f": 645
-        },
-        {
-          "w": "hits",
-          "t": 21.909,
-          "f": 657
-        },
-        {
-          "w": "one",
-          "t": 22.289,
-          "f": 669
-        },
-        {
-          "w": "hundred",
-          "t": 22.67,
-          "f": 680
-        },
-        {
-          "w": "three",
-          "t": 23.068,
-          "f": 692
-        },
-        {
-          "w": "plain,",
-          "t": 23.449,
-          "f": 703
-        },
-        {
-          "w": "yet",
-          "t": 23.913,
-          "f": 717
-        },
-        {
-          "w": "still",
-          "t": 24.293,
-          "f": 729
-        },
-        {
-          "w": "slows",
-          "t": 24.673,
-          "f": 740
-        },
-        {
-          "w": "to",
-          "t": 25.054,
-          "f": 752
-        },
-        {
-          "w": "ninety-one",
-          "t": 25.434,
-          "f": 763
-        },
-        {
-          "w": "point",
-          "t": 25.851,
-          "f": 776
-        },
-        {
-          "w": "five",
-          "t": 26.231,
-          "f": 787
-        },
-        {
-          "w": "when",
-          "t": 26.612,
-          "f": 798
-        },
-        {
-          "w": "speculating",
-          "t": 26.992,
-          "f": 810
-        },
-        {
-          "w": "on",
-          "t": 27.427,
-          "f": 823
-        },
-        {
-          "w": "prose.",
-          "t": 27.808,
-          "f": 834
-        }
-      ]
-    },
-    {
-      "index": 1,
-      "id": "s02_looped_cliff",
-      "title": "Why uniform quantization fails a looped core",
-      "speaker": "narrator",
-      "startSec": 29.9284,
-      "speechStartSec": 29.9284,
-      "speechEndSec": 55.0635,
-      "endSec": 55.9135,
-      "durationSec": 25.9851,
-      "wavDurationSec": 25.1351,
-      "startFrame": 898,
-      "speechStartFrame": 898,
-      "speechEndFrame": 1652,
-      "endFrame": 1677,
-      "durationInFrames": 780,
-      "spokenText": "Uniform two or three bit quantization breaks on Inkling-2-Mini because twenty-four physical layers execute forty-eight visits per token. Layers six through seventeen loop three times, carrying seventy-five percent of weight traffic and feeding rounding error back twice. Quantizing that looped core to two point seven five bits inflates output KL divergence six point five nine times higher than in outer layer zero.",
-      "words": [
-        {
-          "w": "Uniform",
-          "t": 0.0,
-          "f": 0
-        },
-        {
-          "w": "two",
-          "t": 0.402,
-          "f": 12
-        },
-        {
-          "w": "or",
-          "t": 0.785,
-          "f": 24
-        },
-        {
-          "w": "three",
-          "t": 1.168,
-          "f": 35
-        },
-        {
-          "w": "bit",
-          "t": 1.551,
-          "f": 47
-        },
-        {
-          "w": "quantization",
-          "t": 1.934,
-          "f": 58
-        },
-        {
-          "w": "breaks",
-          "t": 2.382,
-          "f": 71
-        },
-        {
-          "w": "on",
-          "t": 2.774,
-          "f": 83
-        },
-        {
-          "w": "Inkling-2-Mini",
-          "t": 3.158,
-          "f": 95
-        },
-        {
-          "w": "because",
-          "t": 3.605,
-          "f": 108
-        },
-        {
-          "w": "twenty-four",
-          "t": 4.007,
-          "f": 120
-        },
-        {
-          "w": "physical",
-          "t": 4.436,
-          "f": 133
-        },
-        {
-          "w": "layers",
-          "t": 4.847,
-          "f": 145
-        },
-        {
-          "w": "execute",
-          "t": 5.239,
-          "f": 157
-        },
-        {
-          "w": "forty-eight",
-          "t": 5.641,
-          "f": 169
-        },
-        {
-          "w": "visits",
-          "t": 6.07,
-          "f": 182
-        },
-        {
-          "w": "per",
-          "t": 6.462,
-          "f": 194
-        },
-        {
-          "w": "token.",
-          "t": 6.846,
-          "f": 205
-        },
-        {
-          "w": "Layers",
-          "t": 7.42,
-          "f": 223
-        },
-        {
-          "w": "six",
-          "t": 7.813,
-          "f": 234
-        },
-        {
-          "w": "through",
-          "t": 8.196,
-          "f": 246
-        },
-        {
-          "w": "seventeen",
-          "t": 8.598,
-          "f": 258
-        },
-        {
-          "w": "loop",
-          "t": 9.018,
-          "f": 271
-        },
-        {
-          "w": "three",
-          "t": 9.401,
-          "f": 282
-        },
-        {
-          "w": "times,",
-          "t": 9.784,
-          "f": 294
-        },
-        {
-          "w": "carrying",
-          "t": 10.251,
-          "f": 308
-        },
-        {
-          "w": "seventy-five",
-          "t": 10.662,
-          "f": 320
-        },
-        {
-          "w": "percent",
-          "t": 11.101,
-          "f": 333
-        },
-        {
-          "w": "of",
-          "t": 11.502,
-          "f": 345
-        },
-        {
-          "w": "weight",
-          "t": 11.885,
-          "f": 357
-        },
-        {
-          "w": "traffic",
-          "t": 12.278,
-          "f": 368
-        },
-        {
-          "w": "and",
-          "t": 12.679,
-          "f": 380
-        },
-        {
-          "w": "feeding",
-          "t": 13.063,
-          "f": 392
-        },
-        {
-          "w": "rounding",
-          "t": 13.464,
-          "f": 404
-        },
-        {
-          "w": "error",
-          "t": 13.875,
-          "f": 416
-        },
-        {
-          "w": "back",
-          "t": 14.258,
-          "f": 428
-        },
-        {
-          "w": "twice.",
-          "t": 14.641,
-          "f": 439
-        },
-        {
-          "w": "Quantizing",
-          "t": 15.216,
-          "f": 456
-        },
-        {
-          "w": "that",
-          "t": 15.645,
-          "f": 469
-        },
-        {
-          "w": "looped",
-          "t": 16.029,
-          "f": 481
-        },
-        {
-          "w": "core",
-          "t": 16.421,
-          "f": 493
-        },
-        {
-          "w": "to",
-          "t": 16.804,
-          "f": 504
-        },
-        {
-          "w": "two",
-          "t": 17.187,
-          "f": 516
-        },
-        {
-          "w": "point",
-          "t": 17.571,
-          "f": 527
-        },
-        {
-          "w": "seven",
-          "t": 17.954,
-          "f": 539
-        },
-        {
-          "w": "five",
-          "t": 18.337,
-          "f": 550
-        },
-        {
-          "w": "bits",
-          "t": 18.72,
-          "f": 562
-        },
-        {
-          "w": "inflates",
-          "t": 19.103,
-          "f": 573
-        },
-        {
-          "w": "output",
-          "t": 19.514,
-          "f": 585
-        },
-        {
-          "w": "KL",
-          "t": 19.907,
-          "f": 597
-        },
-        {
-          "w": "divergence",
-          "t": 20.29,
-          "f": 609
-        },
-        {
-          "w": "six",
-          "t": 20.719,
-          "f": 622
-        },
-        {
-          "w": "point",
-          "t": 21.102,
-          "f": 633
-        },
-        {
-          "w": "five",
-          "t": 21.485,
-          "f": 645
-        },
-        {
-          "w": "nine",
-          "t": 21.869,
-          "f": 656
-        },
-        {
-          "w": "times",
-          "t": 22.252,
-          "f": 668
-        },
-        {
-          "w": "higher",
-          "t": 22.635,
-          "f": 679
-        },
-        {
-          "w": "than",
-          "t": 23.028,
-          "f": 691
-        },
-        {
-          "w": "in",
-          "t": 23.411,
-          "f": 702
-        },
-        {
-          "w": "outer",
-          "t": 23.794,
-          "f": 714
-        },
-        {
-          "w": "layer",
-          "t": 24.177,
-          "f": 725
-        },
-        {
-          "w": "zero.",
-          "t": 24.56,
-          "f": 737
-        }
-      ]
-    },
-    {
-      "index": 2,
-      "id": "s03_euq_loopmix",
-      "title": "Sensitivity-tiered EUQ-LoopMix",
-      "speaker": "narrator",
-      "startSec": 55.9135,
-      "speechStartSec": 55.9135,
-      "speechEndSec": 85.9135,
-      "endSec": 86.7635,
-      "durationSec": 30.85,
-      "wavDurationSec": 30.0,
-      "startFrame": 1677,
-      "speechStartFrame": 1677,
-      "speechEndFrame": 2577,
-      "endFrame": 2603,
-      "durationInFrames": 925,
-      "spokenText": "EUQ-LoopMix matches bit precision to that gradient. Online sixty-four-element Hadamard rotation runs in three point one microseconds with zero overhead, Gaussianizing outlier blocks. The looped core and final layers stay at four point two five bits, hitting eight hundred thirty-five point five gigabytes per second on GDDR6X. Sub-four-bit tiers stay in single-visit outer experts, while hardware CRC32C verifies all twelve point four nine gibibytes in flight during the six point six three second load.",
-      "words": [
-        {
-          "w": "EUQ-LoopMix",
-          "t": 0.0,
-          "f": 0
-        },
-        {
-          "w": "matches",
-          "t": 0.425,
-          "f": 13
-        },
-        {
-          "w": "bit",
-          "t": 0.823,
-          "f": 25
-        },
-        {
-          "w": "precision",
-          "t": 1.203,
-          "f": 36
-        },
-        {
-          "w": "to",
-          "t": 1.619,
-          "f": 49
-        },
-        {
-          "w": "that",
-          "t": 1.999,
-          "f": 60
-        },
-        {
-          "w": "gradient.",
-          "t": 2.378,
-          "f": 71
-        },
-        {
-          "w": "Online",
-          "t": 2.975,
-          "f": 89
-        },
-        {
-          "w": "sixty-four-element",
-          "t": 3.364,
-          "f": 101
-        },
-        {
-          "w": "Hadamard",
-          "t": 3.844,
-          "f": 115
-        },
-        {
-          "w": "rotation",
-          "t": 4.251,
-          "f": 128
-        },
-        {
-          "w": "runs",
-          "t": 4.658,
-          "f": 140
-        },
-        {
-          "w": "in",
-          "t": 5.038,
-          "f": 151
-        },
-        {
-          "w": "three",
-          "t": 5.417,
-          "f": 163
-        },
-        {
-          "w": "point",
-          "t": 5.797,
-          "f": 174
-        },
-        {
-          "w": "one",
-          "t": 6.177,
-          "f": 185
-        },
-        {
-          "w": "microseconds",
-          "t": 6.556,
-          "f": 197
-        },
-        {
-          "w": "with",
-          "t": 7.0,
-          "f": 210
-        },
-        {
-          "w": "zero",
-          "t": 7.38,
-          "f": 221
-        },
-        {
-          "w": "overhead,",
-          "t": 7.759,
-          "f": 233
-        },
-        {
-          "w": "Gaussianizing",
-          "t": 8.25,
-          "f": 247
-        },
-        {
-          "w": "outlier",
-          "t": 8.702,
-          "f": 261
-        },
-        {
-          "w": "blocks.",
-          "t": 9.1,
-          "f": 273
-        },
-        {
-          "w": "The",
-          "t": 9.679,
-          "f": 290
-        },
-        {
-          "w": "looped",
-          "t": 10.059,
-          "f": 302
-        },
-        {
-          "w": "core",
-          "t": 10.448,
-          "f": 313
-        },
-        {
-          "w": "and",
-          "t": 10.827,
-          "f": 325
-        },
-        {
-          "w": "final",
-          "t": 11.207,
-          "f": 336
-        },
-        {
-          "w": "layers",
-          "t": 11.587,
-          "f": 348
-        },
-        {
-          "w": "stay",
-          "t": 11.975,
-          "f": 359
-        },
-        {
-          "w": "at",
-          "t": 12.355,
-          "f": 371
-        },
-        {
-          "w": "four",
-          "t": 12.735,
-          "f": 382
-        },
-        {
-          "w": "point",
-          "t": 13.114,
-          "f": 393
-        },
-        {
-          "w": "two",
-          "t": 13.494,
-          "f": 405
-        },
-        {
-          "w": "five",
-          "t": 13.874,
-          "f": 416
-        },
-        {
-          "w": "bits,",
-          "t": 14.254,
-          "f": 428
-        },
-        {
-          "w": "hitting",
-          "t": 14.717,
-          "f": 442
-        },
-        {
-          "w": "eight",
-          "t": 15.115,
-          "f": 453
-        },
-        {
-          "w": "hundred",
-          "t": 15.494,
-          "f": 465
-        },
-        {
-          "w": "thirty-five",
-          "t": 15.892,
-          "f": 477
-        },
-        {
-          "w": "point",
-          "t": 16.318,
-          "f": 490
-        },
-        {
-          "w": "five",
-          "t": 16.697,
-          "f": 501
-        },
-        {
-          "w": "gigabytes",
-          "t": 17.077,
-          "f": 512
-        },
-        {
-          "w": "per",
-          "t": 17.493,
-          "f": 525
-        },
-        {
-          "w": "second",
-          "t": 17.873,
-          "f": 536
-        },
-        {
-          "w": "on",
-          "t": 18.262,
-          "f": 548
-        },
-        {
-          "w": "GDDR6X.",
-          "t": 18.641,
-          "f": 559
-        },
-        {
-          "w": "Sub-four-bit",
-          "t": 19.22,
-          "f": 577
-        },
-        {
-          "w": "tiers",
-          "t": 19.645,
-          "f": 589
-        },
-        {
-          "w": "stay",
-          "t": 20.025,
-          "f": 601
-        },
-        {
-          "w": "in",
-          "t": 20.404,
-          "f": 612
-        },
-        {
-          "w": "single-visit",
-          "t": 20.784,
-          "f": 624
-        },
-        {
-          "w": "outer",
-          "t": 21.219,
-          "f": 637
-        },
-        {
-          "w": "experts,",
-          "t": 21.598,
-          "f": 648
-        },
-        {
-          "w": "while",
-          "t": 22.08,
-          "f": 662
-        },
-        {
-          "w": "hardware",
-          "t": 22.459,
-          "f": 674
-        },
-        {
-          "w": "CRC32C",
-          "t": 22.866,
-          "f": 686
-        },
-        {
-          "w": "verifies",
-          "t": 23.255,
-          "f": 698
-        },
-        {
-          "w": "all",
-          "t": 23.662,
-          "f": 710
-        },
-        {
-          "w": "twelve",
-          "t": 24.042,
-          "f": 721
-        },
-        {
-          "w": "point",
-          "t": 24.431,
-          "f": 733
-        },
-        {
-          "w": "four",
-          "t": 24.81,
-          "f": 744
-        },
-        {
-          "w": "nine",
-          "t": 25.19,
-          "f": 756
-        },
-        {
-          "w": "gibibytes",
-          "t": 25.57,
-          "f": 767
-        },
-        {
-          "w": "in",
-          "t": 25.986,
-          "f": 780
-        },
-        {
-          "w": "flight",
-          "t": 26.366,
-          "f": 791
-        },
-        {
-          "w": "during",
-          "t": 26.754,
-          "f": 803
-        },
-        {
-          "w": "the",
-          "t": 27.143,
-          "f": 814
-        },
-        {
-          "w": "six",
-          "t": 27.523,
-          "f": 826
-        },
-        {
-          "w": "point",
-          "t": 27.903,
-          "f": 837
-        },
-        {
-          "w": "six",
-          "t": 28.282,
-          "f": 848
-        },
-        {
-          "w": "three",
-          "t": 28.662,
-          "f": 860
-        },
-        {
-          "w": "second",
-          "t": 29.042,
-          "f": 871
-        },
-        {
-          "w": "load.",
-          "t": 29.43,
-          "f": 883
-        }
-      ]
-    },
-    {
-      "index": 3,
-      "id": "s04_plain_vram_jump",
-      "title": "Plain decode, prefill, and headroom",
-      "speaker": "narrator",
-      "startSec": 86.7635,
-      "speechStartSec": 86.7635,
-      "speechEndSec": 114.3311,
-      "endSec": 115.1811,
-      "durationSec": 28.4176,
-      "wavDurationSec": 27.5676,
-      "startFrame": 2603,
-      "speechStartFrame": 2603,
-      "speechEndFrame": 3430,
-      "endFrame": 3455,
-      "durationInFrames": 853,
-      "spokenText": "Before touching speculation, that layout shifts every baseline metric. Plain M-equals-one CUDA-Graph decode rises from one hundred three on SQ-20 to one hundred fifty-eight point three on BALANCED, with ninety point six percent top-one agreement and eight point four eight gibibytes free. TURBO reaches one hundred sixty-two point seven tokens per second, twice Strata, with ten point two zero gibibytes free and short prefill over three times faster.",
+      "startSec": 0.65,
+      "speechStartSec": 0.65,
+      "speechEndSec": 31.73,
+      "endSec": 32.8005,
+      "durationSec": 32.1505,
+      "wavDurationSec": 31.3005,
+      "startFrame": 20,
+      "speechStartFrame": 20,
+      "speechEndFrame": 952,
+      "endFrame": 985,
+      "durationInFrames": 965,
+      "spokenText": "Before looking at any new numbers, here is where Inkling-2-Mini actually stands on one twenty-four gigabyte RTX thirty-ninety. At the ten to twelve gigabyte size, llama dot C P P runs between seventy-seven and one hundred thirty-one tokens per second plain. V L L M on one thirty-ninety hits one hundred to one hundred forty. MIT Strata sits back at eighty-one. Our unmodified baseline hits one hundred three, and leaves less than three gigabytes of memory free.",
       "words": [
         {
           "w": "Before",
           "t": 0.0,
+          "e": 0.26,
           "f": 0
         },
         {
-          "w": "touching",
-          "t": 0.392,
-          "f": 12
+          "w": "looking",
+          "t": 0.26,
+          "e": 0.68,
+          "f": 8
         },
         {
-          "w": "speculation,",
-          "t": 0.803,
-          "f": 24
+          "w": "at",
+          "t": 0.68,
+          "e": 0.9,
+          "f": 20
         },
         {
-          "w": "that",
-          "t": 1.325,
-          "f": 40
+          "w": "any",
+          "t": 0.9,
+          "e": 1.14,
+          "f": 27
         },
         {
-          "w": "layout",
-          "t": 1.708,
-          "f": 51
-        },
-        {
-          "w": "shifts",
-          "t": 2.1,
-          "f": 63
-        },
-        {
-          "w": "every",
-          "t": 2.492,
-          "f": 75
-        },
-        {
-          "w": "baseline",
-          "t": 2.875,
-          "f": 86
-        },
-        {
-          "w": "metric.",
-          "t": 3.286,
-          "f": 99
-        },
-        {
-          "w": "Plain",
-          "t": 3.869,
-          "f": 116
-        },
-        {
-          "w": "M-equals-one",
-          "t": 4.252,
-          "f": 128
-        },
-        {
-          "w": "CUDA-Graph",
-          "t": 4.681,
-          "f": 140
-        },
-        {
-          "w": "decode",
-          "t": 5.101,
-          "f": 153
-        },
-        {
-          "w": "rises",
-          "t": 5.493,
-          "f": 165
-        },
-        {
-          "w": "from",
-          "t": 5.876,
-          "f": 176
-        },
-        {
-          "w": "one",
-          "t": 6.259,
-          "f": 188
-        },
-        {
-          "w": "hundred",
-          "t": 6.642,
-          "f": 199
-        },
-        {
-          "w": "three",
-          "t": 7.043,
-          "f": 211
-        },
-        {
-          "w": "on",
-          "t": 7.426,
-          "f": 223
-        },
-        {
-          "w": "SQ-20",
-          "t": 7.809,
-          "f": 234
-        },
-        {
-          "w": "to",
-          "t": 8.192,
-          "f": 246
-        },
-        {
-          "w": "one",
-          "t": 8.575,
-          "f": 257
-        },
-        {
-          "w": "hundred",
-          "t": 8.958,
-          "f": 269
-        },
-        {
-          "w": "fifty-eight",
-          "t": 9.359,
-          "f": 281
-        },
-        {
-          "w": "point",
-          "t": 9.788,
-          "f": 294
-        },
-        {
-          "w": "three",
-          "t": 10.171,
-          "f": 305
-        },
-        {
-          "w": "on",
-          "t": 10.554,
-          "f": 317
-        },
-        {
-          "w": "BALANCED,",
-          "t": 10.937,
-          "f": 328
-        },
-        {
-          "w": "with",
-          "t": 11.432,
-          "f": 343
-        },
-        {
-          "w": "ninety",
-          "t": 11.815,
-          "f": 354
-        },
-        {
-          "w": "point",
-          "t": 12.207,
-          "f": 366
-        },
-        {
-          "w": "six",
-          "t": 12.59,
-          "f": 378
-        },
-        {
-          "w": "percent",
-          "t": 12.973,
-          "f": 389
-        },
-        {
-          "w": "top-one",
-          "t": 13.374,
-          "f": 401
-        },
-        {
-          "w": "agreement",
-          "t": 13.766,
-          "f": 413
-        },
-        {
-          "w": "and",
-          "t": 14.186,
-          "f": 426
-        },
-        {
-          "w": "eight",
-          "t": 14.569,
-          "f": 437
-        },
-        {
-          "w": "point",
-          "t": 14.952,
-          "f": 449
-        },
-        {
-          "w": "four",
-          "t": 15.335,
-          "f": 460
-        },
-        {
-          "w": "eight",
-          "t": 15.718,
-          "f": 472
-        },
-        {
-          "w": "gibibytes",
-          "t": 16.101,
-          "f": 483
-        },
-        {
-          "w": "free.",
-          "t": 16.52,
-          "f": 496
-        },
-        {
-          "w": "TURBO",
-          "t": 17.095,
-          "f": 513
-        },
-        {
-          "w": "reaches",
-          "t": 17.478,
-          "f": 524
-        },
-        {
-          "w": "one",
-          "t": 17.879,
-          "f": 536
-        },
-        {
-          "w": "hundred",
-          "t": 18.262,
-          "f": 548
-        },
-        {
-          "w": "sixty-two",
-          "t": 18.663,
-          "f": 560
-        },
-        {
-          "w": "point",
-          "t": 19.074,
-          "f": 572
-        },
-        {
-          "w": "seven",
-          "t": 19.457,
-          "f": 584
-        },
-        {
-          "w": "tokens",
-          "t": 19.84,
-          "f": 595
-        },
-        {
-          "w": "per",
-          "t": 20.232,
-          "f": 607
-        },
-        {
-          "w": "second,",
-          "t": 20.615,
-          "f": 618
-        },
-        {
-          "w": "twice",
-          "t": 21.091,
-          "f": 633
-        },
-        {
-          "w": "Strata,",
-          "t": 21.474,
-          "f": 644
-        },
-        {
-          "w": "with",
-          "t": 21.951,
-          "f": 659
-        },
-        {
-          "w": "ten",
-          "t": 22.333,
-          "f": 670
-        },
-        {
-          "w": "point",
-          "t": 22.716,
-          "f": 681
-        },
-        {
-          "w": "two",
-          "t": 23.099,
-          "f": 693
-        },
-        {
-          "w": "zero",
-          "t": 23.482,
-          "f": 704
-        },
-        {
-          "w": "gibibytes",
-          "t": 23.865,
-          "f": 716
-        },
-        {
-          "w": "free",
-          "t": 24.285,
-          "f": 729
-        },
-        {
-          "w": "and",
-          "t": 24.668,
-          "f": 740
-        },
-        {
-          "w": "short",
-          "t": 25.051,
-          "f": 752
-        },
-        {
-          "w": "prefill",
-          "t": 25.434,
-          "f": 763
-        },
-        {
-          "w": "over",
-          "t": 25.835,
-          "f": 775
-        },
-        {
-          "w": "three",
-          "t": 26.218,
-          "f": 787
-        },
-        {
-          "w": "times",
-          "t": 26.601,
-          "f": 798
-        },
-        {
-          "w": "faster.",
-          "t": 26.984,
-          "f": 810
-        }
-      ]
-    },
-    {
-      "index": 4,
-      "id": "s05_moe_fanout",
-      "title": "The sparse MoE fanout inversion",
-      "speaker": "narrator",
-      "startSec": 115.1811,
-      "speechStartSec": 115.1811,
-      "speechEndSec": 147.6135,
-      "endSec": 148.5135,
-      "durationSec": 33.3324,
-      "wavDurationSec": 32.4324,
-      "startFrame": 3455,
-      "speechStartFrame": 3455,
-      "speechEndFrame": 4428,
-      "endFrame": 4455,
-      "durationInFrames": 1000,
-      "spokenText": "Next is the sparse Mixture-of-Experts fanout law. Verifying M tokens across one hundred twenty-eight experts with top-eight routing loads the union of active experts, up to eighty-two at M equals sixteen. On BALANCED, isolated verify latency climbs from six point three to twenty point three milliseconds. Widening math from Tree-8 to Tree-16 raises accepted tokens from three point seven four to four point one zero, yet cuts net speed seventeen percent, from two hundred twenty-eight down to one hundred ninety.",
-      "words": [
-        {
-          "w": "Next",
-          "t": 0.0,
-          "f": 0
-        },
-        {
-          "w": "is",
-          "t": 0.382,
-          "f": 11
-        },
-        {
-          "w": "the",
-          "t": 0.763,
-          "f": 23
-        },
-        {
-          "w": "sparse",
-          "t": 1.145,
+          "w": "new",
+          "t": 1.14,
+          "e": 1.42,
           "f": 34
         },
         {
-          "w": "Mixture-of-Experts",
-          "t": 1.536,
-          "f": 46
-        },
-        {
-          "w": "fanout",
-          "t": 2.018,
-          "f": 61
-        },
-        {
-          "w": "law.",
-          "t": 2.409,
-          "f": 72
-        },
-        {
-          "w": "Verifying",
-          "t": 2.981,
-          "f": 89
-        },
-        {
-          "w": "M",
-          "t": 3.399,
-          "f": 102
-        },
-        {
-          "w": "tokens",
-          "t": 3.781,
-          "f": 113
-        },
-        {
-          "w": "across",
-          "t": 4.172,
-          "f": 125
-        },
-        {
-          "w": "one",
-          "t": 4.562,
-          "f": 137
-        },
-        {
-          "w": "hundred",
-          "t": 4.944,
-          "f": 148
-        },
-        {
-          "w": "twenty-eight",
-          "t": 5.344,
-          "f": 160
-        },
-        {
-          "w": "experts",
-          "t": 5.78,
-          "f": 173
-        },
-        {
-          "w": "with",
-          "t": 6.18,
-          "f": 185
-        },
-        {
-          "w": "top-eight",
-          "t": 6.562,
-          "f": 197
-        },
-        {
-          "w": "routing",
-          "t": 6.971,
-          "f": 209
-        },
-        {
-          "w": "loads",
-          "t": 7.371,
-          "f": 221
-        },
-        {
-          "w": "the",
-          "t": 7.752,
-          "f": 233
-        },
-        {
-          "w": "union",
-          "t": 8.134,
-          "f": 244
-        },
-        {
-          "w": "of",
-          "t": 8.516,
-          "f": 255
-        },
-        {
-          "w": "active",
-          "t": 8.897,
-          "f": 267
-        },
-        {
-          "w": "experts,",
-          "t": 9.288,
-          "f": 279
-        },
-        {
-          "w": "up",
-          "t": 9.772,
-          "f": 293
-        },
-        {
-          "w": "to",
-          "t": 10.153,
-          "f": 305
-        },
-        {
-          "w": "eighty-two",
-          "t": 10.535,
-          "f": 316
-        },
-        {
-          "w": "at",
-          "t": 10.953,
-          "f": 329
-        },
-        {
-          "w": "M",
-          "t": 11.335,
-          "f": 340
-        },
-        {
-          "w": "equals",
-          "t": 11.716,
-          "f": 351
-        },
-        {
-          "w": "sixteen.",
-          "t": 12.107,
-          "f": 363
-        },
-        {
-          "w": "On",
-          "t": 12.698,
-          "f": 381
-        },
-        {
-          "w": "BALANCED,",
-          "t": 13.08,
-          "f": 392
-        },
-        {
-          "w": "isolated",
-          "t": 13.573,
-          "f": 407
-        },
-        {
-          "w": "verify",
-          "t": 13.982,
-          "f": 419
-        },
-        {
-          "w": "latency",
-          "t": 14.372,
-          "f": 431
-        },
-        {
-          "w": "climbs",
-          "t": 14.772,
-          "f": 443
-        },
-        {
-          "w": "from",
-          "t": 15.163,
-          "f": 455
-        },
-        {
-          "w": "six",
-          "t": 15.545,
-          "f": 466
-        },
-        {
-          "w": "point",
-          "t": 15.926,
-          "f": 478
-        },
-        {
-          "w": "three",
-          "t": 16.308,
-          "f": 489
-        },
-        {
-          "w": "to",
-          "t": 16.689,
-          "f": 501
-        },
-        {
-          "w": "twenty",
-          "t": 17.071,
-          "f": 512
-        },
-        {
-          "w": "point",
-          "t": 17.462,
-          "f": 524
-        },
-        {
-          "w": "three",
-          "t": 17.843,
-          "f": 535
-        },
-        {
-          "w": "milliseconds.",
-          "t": 18.225,
-          "f": 547
-        },
-        {
-          "w": "Widening",
-          "t": 18.861,
-          "f": 566
-        },
-        {
-          "w": "math",
-          "t": 19.27,
-          "f": 578
-        },
-        {
-          "w": "from",
-          "t": 19.652,
-          "f": 590
-        },
-        {
-          "w": "Tree-8",
-          "t": 20.034,
-          "f": 601
-        },
-        {
-          "w": "to",
-          "t": 20.415,
-          "f": 612
-        },
-        {
-          "w": "Tree-16",
-          "t": 20.797,
-          "f": 624
-        },
-        {
-          "w": "raises",
-          "t": 21.188,
-          "f": 636
-        },
-        {
-          "w": "accepted",
-          "t": 21.578,
-          "f": 647
-        },
-        {
-          "w": "tokens",
-          "t": 21.987,
-          "f": 660
-        },
-        {
-          "w": "from",
-          "t": 22.378,
-          "f": 671
-        },
-        {
-          "w": "three",
-          "t": 22.76,
-          "f": 683
-        },
-        {
-          "w": "point",
-          "t": 23.141,
-          "f": 694
-        },
-        {
-          "w": "seven",
-          "t": 23.523,
-          "f": 706
-        },
-        {
-          "w": "four",
-          "t": 23.905,
-          "f": 717
-        },
-        {
-          "w": "to",
-          "t": 24.286,
-          "f": 729
-        },
-        {
-          "w": "four",
-          "t": 24.668,
-          "f": 740
-        },
-        {
-          "w": "point",
-          "t": 25.049,
-          "f": 751
-        },
-        {
-          "w": "one",
-          "t": 25.431,
-          "f": 763
-        },
-        {
-          "w": "zero,",
-          "t": 25.813,
-          "f": 774
-        },
-        {
-          "w": "yet",
-          "t": 26.278,
-          "f": 788
-        },
-        {
-          "w": "cuts",
-          "t": 26.66,
-          "f": 800
-        },
-        {
-          "w": "net",
-          "t": 27.041,
-          "f": 811
-        },
-        {
-          "w": "speed",
-          "t": 27.423,
-          "f": 823
-        },
-        {
-          "w": "seventeen",
-          "t": 27.804,
-          "f": 834
-        },
-        {
-          "w": "percent,",
-          "t": 28.223,
-          "f": 847
-        },
-        {
-          "w": "from",
-          "t": 28.707,
-          "f": 861
-        },
-        {
-          "w": "two",
-          "t": 29.088,
-          "f": 873
-        },
-        {
-          "w": "hundred",
-          "t": 29.47,
-          "f": 884
-        },
-        {
-          "w": "twenty-eight",
-          "t": 29.87,
-          "f": 896
-        },
-        {
-          "w": "down",
-          "t": 30.306,
-          "f": 909
-        },
-        {
-          "w": "to",
-          "t": 30.688,
-          "f": 921
-        },
-        {
-          "w": "one",
-          "t": 31.069,
-          "f": 932
-        },
-        {
-          "w": "hundred",
-          "t": 31.451,
-          "f": 944
-        },
-        {
-          "w": "ninety.",
-          "t": 31.851,
-          "f": 956
-        }
-      ]
-    },
-    {
-      "index": 5,
-      "id": "s06_dspark_flip",
-      "title": "DSpark-EUQ and flipping prose to a win",
-      "speaker": "narrator",
-      "startSec": 148.5135,
-      "speechStartSec": 148.5135,
-      "speechEndSec": 185.4054,
-      "endSec": 186.3054,
-      "durationSec": 37.7919,
-      "wavDurationSec": 36.8919,
-      "startFrame": 4455,
-      "speechStartFrame": 4455,
-      "speechEndFrame": 5562,
-      "endFrame": 5589,
-      "durationInFrames": 1134,
-      "spokenText": "Speculation wins only when accepted tokens beat the step-time ratio alpha-star. Compressing DSpark onto zero-sync GPU graphs cuts live two-bit draft time to zero point six two milliseconds, over three times faster than Strata. Capping width at Tree-5 drops the TURBO prose threshold to two point one five, flipping prose from a ninety-one point five loss into a one hundred sixty-three point five win with exact parity. Long code reaches two hundred twenty-four point seven, and BALANCED math peaks at two hundred twenty-eight point one, over three point two times Strata.",
-      "words": [
-        {
-          "w": "Speculation",
-          "t": 0.0,
-          "f": 0
-        },
-        {
-          "w": "wins",
-          "t": 0.441,
-          "f": 13
-        },
-        {
-          "w": "only",
-          "t": 0.826,
-          "f": 25
-        },
-        {
-          "w": "when",
-          "t": 1.211,
-          "f": 36
-        },
-        {
-          "w": "accepted",
-          "t": 1.596,
-          "f": 48
-        },
-        {
-          "w": "tokens",
-          "t": 2.009,
-          "f": 60
-        },
-        {
-          "w": "beat",
-          "t": 2.403,
-          "f": 72
-        },
-        {
-          "w": "the",
-          "t": 2.788,
-          "f": 84
-        },
-        {
-          "w": "step-time",
-          "t": 3.173,
-          "f": 95
-        },
-        {
-          "w": "ratio",
-          "t": 3.586,
-          "f": 108
-        },
-        {
-          "w": "alpha-star.",
-          "t": 3.971,
-          "f": 119
-        },
-        {
-          "w": "Compressing",
-          "t": 4.586,
-          "f": 138
-        },
-        {
-          "w": "DSpark",
-          "t": 5.026,
-          "f": 151
-        },
-        {
-          "w": "onto",
-          "t": 5.421,
-          "f": 163
-        },
-        {
-          "w": "zero-sync",
-          "t": 5.806,
-          "f": 174
-        },
-        {
-          "w": "GPU",
-          "t": 6.218,
-          "f": 187
-        },
-        {
-          "w": "graphs",
-          "t": 6.604,
-          "f": 198
-        },
-        {
-          "w": "cuts",
-          "t": 6.998,
-          "f": 210
-        },
-        {
-          "w": "live",
-          "t": 7.383,
-          "f": 221
-        },
-        {
-          "w": "two-bit",
-          "t": 7.768,
-          "f": 233
-        },
-        {
-          "w": "draft",
-          "t": 8.162,
-          "f": 245
-        },
-        {
-          "w": "time",
-          "t": 8.548,
-          "f": 256
-        },
-        {
-          "w": "to",
-          "t": 8.933,
-          "f": 268
-        },
-        {
-          "w": "zero",
-          "t": 9.318,
-          "f": 280
-        },
-        {
-          "w": "point",
-          "t": 9.703,
-          "f": 291
-        },
-        {
-          "w": "six",
-          "t": 10.088,
-          "f": 303
-        },
-        {
-          "w": "two",
-          "t": 10.473,
-          "f": 314
-        },
-        {
-          "w": "milliseconds,",
-          "t": 10.858,
-          "f": 326
-        },
-        {
-          "w": "over",
-          "t": 11.393,
-          "f": 342
-        },
-        {
-          "w": "three",
-          "t": 11.778,
-          "f": 353
-        },
-        {
-          "w": "times",
-          "t": 12.163,
-          "f": 365
-        },
-        {
-          "w": "faster",
-          "t": 12.548,
-          "f": 376
-        },
-        {
-          "w": "than",
-          "t": 12.942,
-          "f": 388
-        },
-        {
-          "w": "Strata.",
-          "t": 13.327,
-          "f": 400
-        },
-        {
-          "w": "Capping",
-          "t": 13.914,
-          "f": 417
-        },
-        {
-          "w": "width",
-          "t": 14.318,
-          "f": 430
-        },
-        {
-          "w": "at",
-          "t": 14.703,
-          "f": 441
-        },
-        {
-          "w": "Tree-5",
-          "t": 15.088,
-          "f": 453
-        },
-        {
-          "w": "drops",
-          "t": 15.473,
-          "f": 464
-        },
-        {
-          "w": "the",
-          "t": 15.858,
-          "f": 476
-        },
-        {
-          "w": "TURBO",
-          "t": 16.243,
-          "f": 487
-        },
-        {
-          "w": "prose",
-          "t": 16.628,
-          "f": 499
-        },
-        {
-          "w": "threshold",
-          "t": 17.013,
-          "f": 510
-        },
-        {
-          "w": "to",
-          "t": 17.435,
-          "f": 523
-        },
-        {
-          "w": "two",
-          "t": 17.821,
-          "f": 535
-        },
-        {
-          "w": "point",
-          "t": 18.206,
-          "f": 546
-        },
-        {
-          "w": "one",
-          "t": 18.591,
-          "f": 558
-        },
-        {
-          "w": "five,",
-          "t": 18.976,
-          "f": 569
-        },
-        {
-          "w": "flipping",
-          "t": 19.446,
-          "f": 583
-        },
-        {
-          "w": "prose",
-          "t": 19.858,
-          "f": 596
-        },
-        {
-          "w": "from",
-          "t": 20.244,
-          "f": 607
-        },
-        {
-          "w": "a",
-          "t": 20.629,
-          "f": 619
-        },
-        {
-          "w": "ninety-one",
-          "t": 21.014,
-          "f": 630
-        },
-        {
-          "w": "point",
-          "t": 21.436,
-          "f": 643
-        },
-        {
-          "w": "five",
-          "t": 21.821,
-          "f": 655
-        },
-        {
-          "w": "loss",
-          "t": 22.206,
-          "f": 666
-        },
-        {
-          "w": "into",
-          "t": 22.591,
-          "f": 678
-        },
-        {
-          "w": "a",
-          "t": 22.976,
-          "f": 689
-        },
-        {
-          "w": "one",
-          "t": 23.361,
-          "f": 701
-        },
-        {
-          "w": "hundred",
-          "t": 23.746,
-          "f": 712
-        },
-        {
-          "w": "sixty-three",
-          "t": 24.15,
-          "f": 724
-        },
-        {
-          "w": "point",
-          "t": 24.581,
-          "f": 737
-        },
-        {
-          "w": "five",
-          "t": 24.966,
-          "f": 749
-        },
-        {
-          "w": "win",
-          "t": 25.351,
-          "f": 761
-        },
-        {
-          "w": "with",
-          "t": 25.737,
-          "f": 772
-        },
-        {
-          "w": "exact",
-          "t": 26.122,
-          "f": 784
-        },
-        {
-          "w": "parity.",
-          "t": 26.507,
-          "f": 795
-        },
-        {
-          "w": "Long",
-          "t": 27.094,
-          "f": 813
-        },
-        {
-          "w": "code",
-          "t": 27.479,
-          "f": 824
-        },
-        {
-          "w": "reaches",
-          "t": 27.864,
-          "f": 836
-        },
-        {
-          "w": "two",
-          "t": 28.267,
-          "f": 848
-        },
-        {
-          "w": "hundred",
-          "t": 28.652,
-          "f": 860
-        },
-        {
-          "w": "twenty-four",
-          "t": 29.056,
-          "f": 872
-        },
-        {
-          "w": "point",
-          "t": 29.487,
-          "f": 885
-        },
-        {
-          "w": "seven,",
-          "t": 29.872,
-          "f": 896
-        },
-        {
-          "w": "and",
-          "t": 30.342,
-          "f": 910
-        },
-        {
-          "w": "BALANCED",
-          "t": 30.727,
-          "f": 922
-        },
-        {
-          "w": "math",
-          "t": 31.14,
-          "f": 934
-        },
-        {
-          "w": "peaks",
-          "t": 31.525,
-          "f": 946
-        },
-        {
-          "w": "at",
-          "t": 31.91,
-          "f": 957
-        },
-        {
-          "w": "two",
-          "t": 32.295,
-          "f": 969
-        },
-        {
-          "w": "hundred",
-          "t": 32.681,
-          "f": 980
-        },
-        {
-          "w": "twenty-eight",
-          "t": 33.084,
-          "f": 993
-        },
-        {
-          "w": "point",
-          "t": 33.525,
-          "f": 1006
-        },
-        {
-          "w": "one,",
-          "t": 33.91,
-          "f": 1017
-        },
-        {
-          "w": "over",
-          "t": 34.38,
-          "f": 1031
-        },
-        {
-          "w": "three",
-          "t": 34.765,
-          "f": 1043
-        },
-        {
-          "w": "point",
-          "t": 35.15,
-          "f": 1054
-        },
-        {
-          "w": "two",
-          "t": 35.535,
-          "f": 1066
-        },
-        {
-          "w": "times",
-          "t": 35.92,
-          "f": 1078
-        },
-        {
-          "w": "Strata.",
-          "t": 36.305,
-          "f": 1089
-        }
-      ]
-    },
-    {
-      "index": 6,
-      "id": "s07_honest_boundaries",
-      "title": "Two honest limits: 4L self-draft and 1-ULP ties",
-      "speaker": "narrator",
-      "startSec": 186.3054,
-      "speechStartSec": 186.3054,
-      "speechEndSec": 214.6838,
-      "endSec": 215.5838,
-      "durationSec": 29.2784,
-      "wavDurationSec": 28.3784,
-      "startFrame": 5589,
-      "speechStartFrame": 5589,
-      "speechEndFrame": 6441,
-      "endFrame": 6468,
-      "durationInFrames": 878,
-      "spokenText": "Two negative results mark the boundaries. First, untrained four-layer self-drafting averages barely one point one accepted tokens and drops speed to fifty-six through seventy tokens per second, proving a trained head is mandatory. Second, matrix-core verification and single-token dot products sum floats in different orders, which can flip a near-tie logit by one unit in the last place. Passing verify-exact restores one hundred twenty-eight of one hundred twenty-eight bit-exact parity.",
-      "words": [
-        {
-          "w": "Two",
-          "t": 0.0,
-          "f": 0
-        },
-        {
-          "w": "negative",
-          "t": 0.376,
-          "f": 11
-        },
-        {
-          "w": "results",
-          "t": 0.778,
-          "f": 23
-        },
-        {
-          "w": "mark",
-          "t": 1.172,
-          "f": 35
-        },
-        {
-          "w": "the",
-          "t": 1.548,
-          "f": 46
-        },
-        {
-          "w": "boundaries.",
-          "t": 1.923,
-          "f": 58
-        },
-        {
-          "w": "First,",
-          "t": 2.532,
-          "f": 76
-        },
-        {
-          "w": "untrained",
-          "t": 2.99,
-          "f": 90
-        },
-        {
-          "w": "four-layer",
-          "t": 3.402,
-          "f": 102
-        },
-        {
-          "w": "self-drafting",
-          "t": 3.814,
-          "f": 114
-        },
-        {
-          "w": "averages",
-          "t": 4.252,
-          "f": 128
-        },
-        {
-          "w": "barely",
-          "t": 4.655,
-          "f": 140
-        },
-        {
-          "w": "one",
-          "t": 5.04,
-          "f": 151
-        },
-        {
-          "w": "point",
-          "t": 5.415,
-          "f": 162
-        },
-        {
-          "w": "one",
-          "t": 5.791,
-          "f": 174
-        },
-        {
-          "w": "accepted",
-          "t": 6.167,
-          "f": 185
-        },
-        {
-          "w": "tokens",
-          "t": 6.569,
-          "f": 197
-        },
-        {
-          "w": "and",
-          "t": 6.954,
-          "f": 209
-        },
-        {
-          "w": "drops",
-          "t": 7.33,
-          "f": 220
-        },
-        {
-          "w": "speed",
-          "t": 7.705,
-          "f": 231
-        },
-        {
-          "w": "to",
-          "t": 8.081,
-          "f": 242
-        },
-        {
-          "w": "fifty-six",
-          "t": 8.457,
-          "f": 254
-        },
-        {
-          "w": "through",
-          "t": 8.859,
-          "f": 266
-        },
-        {
-          "w": "seventy",
-          "t": 9.253,
-          "f": 278
-        },
-        {
-          "w": "tokens",
-          "t": 9.647,
-          "f": 289
-        },
-        {
-          "w": "per",
-          "t": 10.031,
-          "f": 301
-        },
-        {
-          "w": "second,",
-          "t": 10.407,
-          "f": 312
-        },
-        {
-          "w": "proving",
-          "t": 10.874,
-          "f": 326
-        },
-        {
-          "w": "a",
-          "t": 11.268,
-          "f": 338
-        },
-        {
-          "w": "trained",
-          "t": 11.644,
-          "f": 349
-        },
-        {
-          "w": "head",
-          "t": 12.037,
-          "f": 361
+          "w": "numbers,",
+          "t": 1.42,
+          "e": 1.82,
+          "f": 43
+        },
+        {
+          "w": "here",
+          "t": 2.14,
+          "e": 2.3,
+          "f": 64
         },
         {
           "w": "is",
-          "t": 12.413,
-          "f": 372
-        },
-        {
-          "w": "mandatory.",
-          "t": 12.789,
-          "f": 384
-        },
-        {
-          "w": "Second,",
-          "t": 13.388,
-          "f": 402
-        },
-        {
-          "w": "matrix-core",
-          "t": 13.856,
-          "f": 416
-        },
-        {
-          "w": "verification",
-          "t": 14.276,
-          "f": 428
-        },
-        {
-          "w": "and",
-          "t": 14.715,
-          "f": 441
-        },
-        {
-          "w": "single-token",
-          "t": 15.091,
-          "f": 453
-        },
-        {
-          "w": "dot",
-          "t": 15.521,
-          "f": 466
-        },
-        {
-          "w": "products",
-          "t": 15.896,
-          "f": 477
-        },
-        {
-          "w": "sum",
-          "t": 16.299,
-          "f": 489
-        },
-        {
-          "w": "floats",
-          "t": 16.675,
-          "f": 500
-        },
-        {
-          "w": "in",
-          "t": 17.059,
-          "f": 512
-        },
-        {
-          "w": "different",
-          "t": 17.435,
-          "f": 523
-        },
-        {
-          "w": "orders,",
-          "t": 17.847,
-          "f": 535
-        },
-        {
-          "w": "which",
-          "t": 18.314,
-          "f": 549
-        },
-        {
-          "w": "can",
-          "t": 18.69,
-          "f": 561
-        },
-        {
-          "w": "flip",
-          "t": 19.065,
-          "f": 572
-        },
-        {
-          "w": "a",
-          "t": 19.441,
-          "f": 583
-        },
-        {
-          "w": "near-tie",
-          "t": 19.816,
-          "f": 594
-        },
-        {
-          "w": "logit",
-          "t": 20.21,
-          "f": 606
-        },
-        {
-          "w": "by",
-          "t": 20.586,
-          "f": 618
-        },
-        {
-          "w": "one",
-          "t": 20.961,
-          "f": 629
-        },
-        {
-          "w": "unit",
-          "t": 21.337,
-          "f": 640
-        },
-        {
-          "w": "in",
-          "t": 21.713,
-          "f": 651
-        },
-        {
-          "w": "the",
-          "t": 22.088,
-          "f": 663
-        },
-        {
-          "w": "last",
-          "t": 22.464,
-          "f": 674
-        },
-        {
-          "w": "place.",
-          "t": 22.84,
-          "f": 685
-        },
-        {
-          "w": "Passing",
-          "t": 23.403,
-          "f": 702
-        },
-        {
-          "w": "verify-exact",
-          "t": 23.797,
-          "f": 714
-        },
-        {
-          "w": "restores",
-          "t": 24.227,
-          "f": 727
-        },
-        {
-          "w": "one",
-          "t": 24.629,
-          "f": 739
-        },
-        {
-          "w": "hundred",
-          "t": 25.005,
-          "f": 750
-        },
-        {
-          "w": "twenty-eight",
-          "t": 25.399,
-          "f": 762
-        },
-        {
-          "w": "of",
-          "t": 25.828,
-          "f": 775
-        },
-        {
-          "w": "one",
-          "t": 26.204,
-          "f": 786
-        },
-        {
-          "w": "hundred",
-          "t": 26.58,
-          "f": 797
-        },
-        {
-          "w": "twenty-eight",
-          "t": 26.973,
-          "f": 809
-        },
-        {
-          "w": "bit-exact",
-          "t": 27.403,
-          "f": 822
-        },
-        {
-          "w": "parity.",
-          "t": 27.806,
-          "f": 834
-        }
-      ]
-    },
-    {
-      "index": 7,
-      "id": "s08_minsky_cow",
-      "title": "48-visit Minsky Paged-SWA-CoW rollback",
-      "speaker": "narrator",
-      "startSec": 215.5838,
-      "speechStartSec": 215.5838,
-      "speechEndSec": 245.9892,
-      "endSec": 246.8892,
-      "durationSec": 31.3054,
-      "wavDurationSec": 30.4054,
-      "startFrame": 6468,
-      "speechStartFrame": 6468,
-      "speechEndFrame": 7380,
-      "endFrame": 7407,
-      "durationInFrames": 939,
-      "spokenText": "With eight point four eight gibibytes freed on BALANCED, we split Inkling's forty-eight visits into forty sliding-window caches, eight global caches, and three point six six mebibytes of ShortConv4 history. Cloning sixty-four sessions naively takes six thousand one hundred forty-four mebibytes. Our Minsky copy-on-write pool deduplicates shared prefixes into ninety-six mebibytes, a ninety-eight point four four percent cut leaving seven point eight six gibibytes free, with three point eight microsecond rollback and zero logit error.",
-      "words": [
-        {
-          "w": "With",
-          "t": 0.0,
-          "f": 0
-        },
-        {
-          "w": "eight",
-          "t": 0.379,
-          "f": 11
-        },
-        {
-          "w": "point",
-          "t": 0.758,
-          "f": 23
-        },
-        {
-          "w": "four",
-          "t": 1.136,
-          "f": 34
-        },
-        {
-          "w": "eight",
-          "t": 1.515,
-          "f": 45
-        },
-        {
-          "w": "gibibytes",
-          "t": 1.894,
-          "f": 57
-        },
-        {
-          "w": "freed",
-          "t": 2.309,
+          "t": 2.3,
+          "e": 2.48,
           "f": 69
         },
         {
-          "w": "on",
-          "t": 2.688,
-          "f": 81
+          "w": "where",
+          "t": 2.48,
+          "e": 2.72,
+          "f": 74
         },
         {
-          "w": "BALANCED,",
-          "t": 3.067,
-          "f": 92
+          "w": "Inkling",
+          "t": 2.72,
+          "e": 3.18,
+          "f": 82
         },
         {
-          "w": "we",
-          "t": 3.556,
-          "f": 107
+          "w": "2",
+          "t": 3.18,
+          "e": 3.48,
+          "f": 95
         },
         {
-          "w": "split",
-          "t": 3.935,
-          "f": 118
-        },
-        {
-          "w": "Inkling's",
-          "t": 4.314,
-          "f": 129
-        },
-        {
-          "w": "forty-eight",
-          "t": 4.72,
-          "f": 142
-        },
-        {
-          "w": "visits",
-          "t": 5.144,
-          "f": 154
-        },
-        {
-          "w": "into",
-          "t": 5.532,
-          "f": 166
-        },
-        {
-          "w": "forty",
-          "t": 5.911,
-          "f": 177
-        },
-        {
-          "w": "sliding-window",
-          "t": 6.29,
-          "f": 189
-        },
-        {
-          "w": "caches,",
-          "t": 6.741,
-          "f": 202
-        },
-        {
-          "w": "eight",
-          "t": 7.213,
-          "f": 216
-        },
-        {
-          "w": "global",
-          "t": 7.592,
-          "f": 228
-        },
-        {
-          "w": "caches,",
-          "t": 7.979,
-          "f": 239
-        },
-        {
-          "w": "and",
-          "t": 8.451,
-          "f": 254
-        },
-        {
-          "w": "three",
-          "t": 8.829,
-          "f": 265
-        },
-        {
-          "w": "point",
-          "t": 9.208,
-          "f": 276
-        },
-        {
-          "w": "six",
-          "t": 9.587,
-          "f": 288
-        },
-        {
-          "w": "six",
-          "t": 9.966,
-          "f": 299
-        },
-        {
-          "w": "mebibytes",
-          "t": 10.345,
-          "f": 310
-        },
-        {
-          "w": "of",
-          "t": 10.76,
-          "f": 323
-        },
-        {
-          "w": "ShortConv4",
-          "t": 11.139,
-          "f": 334
-        },
-        {
-          "w": "history.",
-          "t": 11.563,
-          "f": 347
-        },
-        {
-          "w": "Cloning",
-          "t": 12.149,
-          "f": 364
-        },
-        {
-          "w": "sixty-four",
-          "t": 12.546,
-          "f": 376
-        },
-        {
-          "w": "sessions",
-          "t": 12.962,
-          "f": 389
-        },
-        {
-          "w": "naively",
-          "t": 13.368,
-          "f": 401
-        },
-        {
-          "w": "takes",
-          "t": 13.765,
-          "f": 413
-        },
-        {
-          "w": "six",
-          "t": 14.144,
-          "f": 424
-        },
-        {
-          "w": "thousand",
-          "t": 14.522,
-          "f": 436
-        },
-        {
-          "w": "one",
-          "t": 14.928,
-          "f": 448
-        },
-        {
-          "w": "hundred",
-          "t": 15.307,
-          "f": 459
-        },
-        {
-          "w": "forty-four",
-          "t": 15.704,
-          "f": 471
-        },
-        {
-          "w": "mebibytes.",
-          "t": 16.119,
-          "f": 484
-        },
-        {
-          "w": "Our",
-          "t": 16.724,
-          "f": 502
-        },
-        {
-          "w": "Minsky",
-          "t": 17.103,
-          "f": 513
-        },
-        {
-          "w": "copy-on-write",
-          "t": 17.491,
-          "f": 525
-        },
-        {
-          "w": "pool",
-          "t": 17.924,
-          "f": 538
-        },
-        {
-          "w": "deduplicates",
-          "t": 18.303,
-          "f": 549
-        },
-        {
-          "w": "shared",
-          "t": 18.745,
-          "f": 562
-        },
-        {
-          "w": "prefixes",
-          "t": 19.133,
-          "f": 574
-        },
-        {
-          "w": "into",
-          "t": 19.539,
-          "f": 586
-        },
-        {
-          "w": "ninety-six",
-          "t": 19.918,
-          "f": 598
-        },
-        {
-          "w": "mebibytes,",
-          "t": 20.333,
-          "f": 610
-        },
-        {
-          "w": "a",
-          "t": 20.832,
-          "f": 625
-        },
-        {
-          "w": "ninety-eight",
-          "t": 21.211,
-          "f": 636
-        },
-        {
-          "w": "point",
-          "t": 21.644,
-          "f": 649
-        },
-        {
-          "w": "four",
-          "t": 22.023,
-          "f": 661
-        },
-        {
-          "w": "four",
-          "t": 22.402,
-          "f": 672
-        },
-        {
-          "w": "percent",
-          "t": 22.781,
-          "f": 683
-        },
-        {
-          "w": "cut",
-          "t": 23.178,
-          "f": 695
-        },
-        {
-          "w": "leaving",
-          "t": 23.556,
-          "f": 707
-        },
-        {
-          "w": "seven",
-          "t": 23.953,
-          "f": 719
-        },
-        {
-          "w": "point",
-          "t": 24.332,
-          "f": 730
-        },
-        {
-          "w": "eight",
-          "t": 24.711,
-          "f": 741
-        },
-        {
-          "w": "six",
-          "t": 25.09,
-          "f": 753
-        },
-        {
-          "w": "gibibytes",
-          "t": 25.469,
-          "f": 764
-        },
-        {
-          "w": "free,",
-          "t": 25.884,
-          "f": 777
-        },
-        {
-          "w": "with",
-          "t": 26.346,
-          "f": 790
-        },
-        {
-          "w": "three",
-          "t": 26.725,
-          "f": 802
-        },
-        {
-          "w": "point",
-          "t": 27.104,
-          "f": 813
-        },
-        {
-          "w": "eight",
-          "t": 27.482,
-          "f": 824
-        },
-        {
-          "w": "microsecond",
-          "t": 27.861,
-          "f": 836
-        },
-        {
-          "w": "rollback",
-          "t": 28.295,
-          "f": 849
-        },
-        {
-          "w": "and",
-          "t": 28.701,
-          "f": 861
-        },
-        {
-          "w": "zero",
-          "t": 29.08,
-          "f": 872
-        },
-        {
-          "w": "logit",
-          "t": 29.458,
-          "f": 884
-        },
-        {
-          "w": "error.",
-          "t": 29.837,
-          "f": 895
-        }
-      ]
-    },
-    {
-      "index": 8,
-      "id": "s09_summary_gates",
-      "title": "Verified receipts and engineering gates",
-      "speaker": "narrator",
-      "startSec": 246.8892,
-      "speechStartSec": 246.8892,
-      "speechEndSec": 272.8351,
-      "endSec": 274.3351,
-      "durationSec": 27.4459,
-      "wavDurationSec": 25.9459,
-      "startFrame": 7407,
-      "speechStartFrame": 7407,
-      "speechEndFrame": 8185,
-      "endFrame": 8230,
-      "durationInFrames": 823,
-      "spokenText": "Every number comes from the same five-prompt harness on one RTX thirty-ninety: one hundred sixty-two point seven plain, two hundred twenty-eight point one peak math, and sixty-four warm slots rolling back in under four microseconds. All one hundred seventeen CUDA kernels build across six GPU architectures with zero register spills and zero compute-sanitizer errors. Code, claims, and raw JSON receipts are in the repository.",
-      "words": [
-        {
-          "w": "Every",
-          "t": 0.0,
-          "f": 0
-        },
-        {
-          "w": "number",
-          "t": 0.378,
-          "f": 11
-        },
-        {
-          "w": "comes",
-          "t": 0.766,
-          "f": 23
-        },
-        {
-          "w": "from",
-          "t": 1.144,
-          "f": 34
-        },
-        {
-          "w": "the",
-          "t": 1.522,
-          "f": 46
-        },
-        {
-          "w": "same",
-          "t": 1.9,
-          "f": 57
-        },
-        {
-          "w": "five-prompt",
-          "t": 2.279,
-          "f": 68
-        },
-        {
-          "w": "harness",
-          "t": 2.702,
-          "f": 81
-        },
-        {
-          "w": "on",
-          "t": 3.099,
-          "f": 93
-        },
-        {
-          "w": "one",
-          "t": 3.477,
+          "w": "Mini",
+          "t": 3.48,
+          "e": 3.8,
           "f": 104
         },
         {
+          "w": "actually",
+          "t": 3.8,
+          "e": 4.32,
+          "f": 114
+        },
+        {
+          "w": "stands",
+          "t": 4.32,
+          "e": 4.92,
+          "f": 130
+        },
+        {
+          "w": "on",
+          "t": 4.92,
+          "e": 5.22,
+          "f": 148
+        },
+        {
+          "w": "124",
+          "t": 5.22,
+          "e": 6.26,
+          "f": 157
+        },
+        {
+          "w": "Gigabyte",
+          "t": 6.26,
+          "e": 6.66,
+          "f": 188
+        },
+        {
           "w": "RTX",
-          "t": 3.855,
-          "f": 116
+          "t": 6.66,
+          "e": 7.18,
+          "f": 200
         },
         {
-          "w": "thirty-ninety:",
-          "t": 4.234,
-          "f": 127
-        },
-        {
-          "w": "one",
-          "t": 4.759,
-          "f": 143
-        },
-        {
-          "w": "hundred",
-          "t": 5.137,
-          "f": 154
-        },
-        {
-          "w": "sixty-two",
-          "t": 5.533,
-          "f": 166
-        },
-        {
-          "w": "point",
-          "t": 5.939,
-          "f": 178
-        },
-        {
-          "w": "seven",
-          "t": 6.317,
-          "f": 190
-        },
-        {
-          "w": "plain,",
-          "t": 6.695,
-          "f": 201
-        },
-        {
-          "w": "two",
-          "t": 7.157,
+          "w": "3090.",
+          "t": 7.18,
+          "e": 8.14,
           "f": 215
         },
         {
-          "w": "hundred",
-          "t": 7.535,
-          "f": 226
+          "w": "At",
+          "t": 8.4,
+          "e": 8.5,
+          "f": 252
         },
         {
-          "w": "twenty-eight",
-          "t": 7.931,
-          "f": 238
+          "w": "the",
+          "t": 8.5,
+          "e": 8.62,
+          "f": 255
         },
         {
-          "w": "point",
-          "t": 8.364,
-          "f": 251
+          "w": "10",
+          "t": 8.62,
+          "e": 8.9,
+          "f": 259
         },
         {
-          "w": "one",
-          "t": 8.742,
-          "f": 262
+          "w": "-12",
+          "t": 8.9,
+          "e": 9.34,
+          "f": 267
         },
         {
-          "w": "peak",
-          "t": 9.121,
-          "f": 274
+          "w": "Gigabyte",
+          "t": 9.34,
+          "e": 9.88,
+          "f": 280
         },
         {
-          "w": "math,",
-          "t": 9.499,
-          "f": 285
+          "w": "size,",
+          "t": 9.88,
+          "e": 10.4,
+          "f": 296
         },
         {
-          "w": "and",
-          "t": 9.96,
-          "f": 299
-        },
-        {
-          "w": "sixty-four",
-          "t": 10.339,
-          "f": 310
-        },
-        {
-          "w": "warm",
-          "t": 10.753,
+          "w": "Lama",
+          "t": 10.76,
+          "e": 10.96,
           "f": 323
         },
         {
-          "w": "slots",
-          "t": 11.132,
-          "f": 334
+          "w": ".cpp",
+          "t": 10.96,
+          "e": 12.08,
+          "f": 329
         },
         {
-          "w": "rolling",
-          "t": 11.51,
-          "f": 345
+          "w": "runs",
+          "t": 12.08,
+          "e": 12.48,
+          "f": 362
+        },
+        {
+          "w": "between",
+          "t": 12.48,
+          "e": 12.94,
+          "f": 374
+        },
+        {
+          "w": "77",
+          "t": 12.94,
+          "e": 13.78,
+          "f": 388
+        },
+        {
+          "w": "and",
+          "t": 13.78,
+          "e": 14.16,
+          "f": 413
+        },
+        {
+          "w": "131",
+          "t": 14.16,
+          "e": 15.34,
+          "f": 425
+        },
+        {
+          "w": "tokens",
+          "t": 15.34,
+          "e": 15.82,
+          "f": 460
+        },
+        {
+          "w": "per",
+          "t": 15.82,
+          "e": 16.14,
+          "f": 475
+        },
+        {
+          "w": "second",
+          "t": 16.14,
+          "e": 16.46,
+          "f": 484
+        },
+        {
+          "w": "plane.",
+          "t": 16.46,
+          "e": 16.9,
+          "f": 494
+        },
+        {
+          "w": "VLLM",
+          "t": 17.68,
+          "e": 18.48,
+          "f": 530
+        },
+        {
+          "w": "on",
+          "t": 18.48,
+          "e": 18.66,
+          "f": 554
+        },
+        {
+          "w": "13090",
+          "t": 18.66,
+          "e": 19.78,
+          "f": 560
+        },
+        {
+          "w": "hits",
+          "t": 19.78,
+          "e": 20.1,
+          "f": 593
+        },
+        {
+          "w": "100",
+          "t": 20.1,
+          "e": 20.78,
+          "f": 603
+        },
+        {
+          "w": "-140.",
+          "t": 20.78,
+          "e": 21.92,
+          "f": 623
+        },
+        {
+          "w": "MIT",
+          "t": 21.92,
+          "e": 22.6,
+          "f": 658
+        },
+        {
+          "w": "Stratas",
+          "t": 22.6,
+          "e": 23.48,
+          "f": 678
+        },
+        {
+          "w": "sits",
+          "t": 23.48,
+          "e": 23.7,
+          "f": 704
         },
         {
           "w": "back",
-          "t": 11.906,
+          "t": 23.7,
+          "e": 23.98,
+          "f": 711
+        },
+        {
+          "w": "at",
+          "t": 23.98,
+          "e": 24.2,
+          "f": 719
+        },
+        {
+          "w": "81,",
+          "t": 24.2,
+          "e": 24.7,
+          "f": 726
+        },
+        {
+          "w": "our",
+          "t": 25.1,
+          "e": 25.22,
+          "f": 753
+        },
+        {
+          "w": "unmodified",
+          "t": 25.22,
+          "e": 26.04,
+          "f": 757
+        },
+        {
+          "w": "bass",
+          "t": 26.04,
+          "e": 26.36,
+          "f": 781
+        },
+        {
+          "w": "line",
+          "t": 26.36,
+          "e": 26.68,
+          "f": 791
+        },
+        {
+          "w": "hits",
+          "t": 26.68,
+          "e": 26.98,
+          "f": 800
+        },
+        {
+          "w": "103",
+          "t": 26.98,
+          "e": 27.9,
+          "f": 809
+        },
+        {
+          "w": "and",
+          "t": 27.9,
+          "e": 28.38,
+          "f": 837
+        },
+        {
+          "w": "leaves",
+          "t": 28.38,
+          "e": 28.62,
+          "f": 851
+        },
+        {
+          "w": "less",
+          "t": 28.62,
+          "e": 28.96,
+          "f": 859
+        },
+        {
+          "w": "than",
+          "t": 28.96,
+          "e": 29.2,
+          "f": 869
+        },
+        {
+          "w": "3",
+          "t": 29.2,
+          "e": 29.54,
+          "f": 876
+        },
+        {
+          "w": "Gigabytes",
+          "t": 29.54,
+          "e": 30.04,
+          "f": 886
+        },
+        {
+          "w": "of",
+          "t": 30.04,
+          "e": 30.24,
+          "f": 901
+        },
+        {
+          "w": "memory",
+          "t": 30.24,
+          "e": 30.56,
+          "f": 907
+        },
+        {
+          "w": "free.",
+          "t": 30.56,
+          "e": 30.98,
+          "f": 917
+        }
+      ],
+      "whisperText": "Before looking at any new numbers, here is where Inkling 2 Mini actually stands on 124 Gigabyte RTX 3090. At the 10-12 Gigabyte size, Lama.cpp runs between 77 and 131 tokens per second plane. VLLM on 13090 hits 100-140. MIT Stratas sits back at 81, our unmodified bass line hits 103 and leaves less than 3 Gigabytes of memory free."
+    },
+    {
+      "index": 1,
+      "id": "s02_looped_cliff",
+      "title": "Why 24 layers act like 48",
+      "speaker": "narrator",
+      "startSec": 32.8005,
+      "speechStartSec": 32.8005,
+      "speechEndSec": 57.4205,
+      "endSec": 58.6352,
+      "durationSec": 25.8347,
+      "wavDurationSec": 24.9847,
+      "startFrame": 984,
+      "speechStartFrame": 984,
+      "speechEndFrame": 1723,
+      "endFrame": 1759,
+      "durationInFrames": 775,
+      "spokenText": "To beat one hundred forty plain, you have to shrink weight traffic without breaking accuracy. That is harder on Inkling because its twenty-four physical layers execute forty-eight visits per token. The twelve middle layers loop three times, carrying seventy-five percent of all reads. If you quantize that looped core to two point seven five bits, output error jumps six point six times higher than in the outer layers.",
+      "words": [
+        {
+          "w": "To",
+          "t": 0.0,
+          "e": 0.1,
+          "f": 0
+        },
+        {
+          "w": "beat",
+          "t": 0.1,
+          "e": 0.28,
+          "f": 3
+        },
+        {
+          "w": "140",
+          "t": 0.28,
+          "e": 1.14,
+          "f": 8
+        },
+        {
+          "w": "plane,",
+          "t": 1.14,
+          "e": 1.7,
+          "f": 34
+        },
+        {
+          "w": "you",
+          "t": 1.92,
+          "e": 1.98,
+          "f": 58
+        },
+        {
+          "w": "have",
+          "t": 1.98,
+          "e": 2.14,
+          "f": 59
+        },
+        {
+          "w": "to",
+          "t": 2.14,
+          "e": 2.34,
+          "f": 64
+        },
+        {
+          "w": "shrink",
+          "t": 2.34,
+          "e": 2.62,
+          "f": 70
+        },
+        {
+          "w": "weight",
+          "t": 2.62,
+          "e": 2.94,
+          "f": 79
+        },
+        {
+          "w": "traffic",
+          "t": 2.94,
+          "e": 3.42,
+          "f": 88
+        },
+        {
+          "w": "without",
+          "t": 3.42,
+          "e": 3.76,
+          "f": 103
+        },
+        {
+          "w": "breaking",
+          "t": 3.76,
+          "e": 4.2,
+          "f": 113
+        },
+        {
+          "w": "accuracy.",
+          "t": 4.2,
+          "e": 4.82,
+          "f": 126
+        },
+        {
+          "w": "That",
+          "t": 5.34,
+          "e": 5.66,
+          "f": 160
+        },
+        {
+          "w": "is",
+          "t": 5.66,
+          "e": 5.84,
+          "f": 170
+        },
+        {
+          "w": "harder",
+          "t": 5.84,
+          "e": 6.16,
+          "f": 175
+        },
+        {
+          "w": "on",
+          "t": 6.16,
+          "e": 6.42,
+          "f": 185
+        },
+        {
+          "w": "inkling",
+          "t": 6.42,
+          "e": 6.72,
+          "f": 193
+        },
+        {
+          "w": "because",
+          "t": 6.72,
+          "e": 7.04,
+          "f": 202
+        },
+        {
+          "w": "it's",
+          "t": 7.04,
+          "e": 7.28,
+          "f": 211
+        },
+        {
+          "w": "24",
+          "t": 7.28,
+          "e": 7.74,
+          "f": 218
+        },
+        {
+          "w": "physical",
+          "t": 7.74,
+          "e": 8.26,
+          "f": 232
+        },
+        {
+          "w": "layers",
+          "t": 8.26,
+          "e": 8.68,
+          "f": 248
+        },
+        {
+          "w": "execute",
+          "t": 8.68,
+          "e": 9.16,
+          "f": 260
+        },
+        {
+          "w": "48",
+          "t": 9.16,
+          "e": 9.84,
+          "f": 275
+        },
+        {
+          "w": "visits",
+          "t": 9.84,
+          "e": 10.3,
+          "f": 295
+        },
+        {
+          "w": "per",
+          "t": 10.3,
+          "e": 10.58,
+          "f": 309
+        },
+        {
+          "w": "token.",
+          "t": 10.58,
+          "e": 10.94,
+          "f": 317
+        },
+        {
+          "w": "The",
+          "t": 11.46,
+          "e": 11.54,
+          "f": 344
+        },
+        {
+          "w": "12",
+          "t": 11.54,
+          "e": 11.9,
+          "f": 346
+        },
+        {
+          "w": "-middle",
+          "t": 11.9,
+          "e": 12.24,
           "f": 357
         },
         {
+          "w": "layers",
+          "t": 12.24,
+          "e": 12.62,
+          "f": 367
+        },
+        {
+          "w": "loop",
+          "t": 12.62,
+          "e": 12.86,
+          "f": 379
+        },
+        {
+          "w": "three",
+          "t": 12.86,
+          "e": 13.26,
+          "f": 386
+        },
+        {
+          "w": "times,",
+          "t": 13.26,
+          "e": 13.68,
+          "f": 398
+        },
+        {
+          "w": "carrying",
+          "t": 13.9,
+          "e": 14.14,
+          "f": 417
+        },
+        {
+          "w": "75",
+          "t": 14.14,
+          "e": 14.78,
+          "f": 424
+        },
+        {
+          "w": "%",
+          "t": 14.78,
+          "e": 15.26,
+          "f": 443
+        },
+        {
+          "w": "of",
+          "t": 15.26,
+          "e": 15.5,
+          "f": 458
+        },
+        {
+          "w": "all",
+          "t": 15.5,
+          "e": 15.7,
+          "f": 465
+        },
+        {
+          "w": "reads.",
+          "t": 15.7,
+          "e": 16.0,
+          "f": 471
+        },
+        {
+          "w": "If",
+          "t": 16.42,
+          "e": 16.56,
+          "f": 493
+        },
+        {
+          "w": "you",
+          "t": 16.56,
+          "e": 16.68,
+          "f": 497
+        },
+        {
+          "w": "quantize",
+          "t": 16.68,
+          "e": 17.34,
+          "f": 500
+        },
+        {
+          "w": "that",
+          "t": 17.34,
+          "e": 17.58,
+          "f": 520
+        },
+        {
+          "w": "looped",
+          "t": 17.58,
+          "e": 18.06,
+          "f": 527
+        },
+        {
+          "w": "core",
+          "t": 18.06,
+          "e": 18.28,
+          "f": 542
+        },
+        {
+          "w": "to",
+          "t": 18.28,
+          "e": 18.52,
+          "f": 548
+        },
+        {
+          "w": "2",
+          "t": 18.52,
+          "e": 18.82,
+          "f": 556
+        },
+        {
+          "w": ".75",
+          "t": 18.82,
+          "e": 19.4,
+          "f": 565
+        },
+        {
+          "w": "bits,",
+          "t": 19.4,
+          "e": 20.1,
+          "f": 582
+        },
+        {
+          "w": "output",
+          "t": 20.68,
+          "e": 20.98,
+          "f": 620
+        },
+        {
+          "w": "error",
+          "t": 20.98,
+          "e": 21.34,
+          "f": 629
+        },
+        {
+          "w": "jumps",
+          "t": 21.34,
+          "e": 21.64,
+          "f": 640
+        },
+        {
+          "w": "6",
+          "t": 21.64,
+          "e": 22.16,
+          "f": 649
+        },
+        {
+          "w": ".6",
+          "t": 22.16,
+          "e": 22.74,
+          "f": 665
+        },
+        {
+          "w": "times",
+          "t": 22.74,
+          "e": 23.04,
+          "f": 682
+        },
+        {
+          "w": "higher",
+          "t": 23.04,
+          "e": 23.48,
+          "f": 691
+        },
+        {
+          "w": "than",
+          "t": 23.48,
+          "e": 23.68,
+          "f": 704
+        },
+        {
           "w": "in",
-          "t": 12.285,
-          "f": 369
+          "t": 23.68,
+          "e": 23.8,
+          "f": 710
         },
         {
-          "w": "under",
-          "t": 12.663,
-          "f": 380
+          "w": "the",
+          "t": 23.8,
+          "e": 23.94,
+          "f": 714
         },
         {
-          "w": "four",
-          "t": 13.041,
-          "f": 391
+          "w": "outer",
+          "t": 23.94,
+          "e": 24.22,
+          "f": 718
         },
         {
-          "w": "microseconds.",
-          "t": 13.419,
+          "w": "layers.",
+          "t": 24.22,
+          "e": 24.62,
+          "f": 727
+        }
+      ],
+      "whisperText": "To beat 140 plane, you have to shrink weight traffic without breaking accuracy. That is harder on inkling because it's 24 physical layers execute 48 visits per token. The 12-middle layers loop three times, carrying 75% of all reads. If you quantize that looped core to 2.75 bits, output error jumps 6.6 times higher than in the outer layers."
+    },
+    {
+      "index": 2,
+      "id": "s03_euq_loopmix",
+      "title": "Matching precision to loop depth",
+      "speaker": "narrator",
+      "startSec": 58.6352,
+      "speechStartSec": 58.6352,
+      "speechEndSec": 89.9952,
+      "endSec": 91.0179,
+      "durationSec": 32.3827,
+      "wavDurationSec": 31.5327,
+      "startFrame": 1759,
+      "speechStartFrame": 1759,
+      "speechEndFrame": 2700,
+      "endFrame": 2730,
+      "durationInFrames": 971,
+      "spokenText": "Our EUQ-LoopMix format matches bit width directly to that loop depth. First, a sixty-four-point Hadamard rotation spreads out outlier channels in three microseconds with zero extra overhead. Then we protect the looped core and exit at four point two five bits, running at eight hundred thirty-five gigabytes per second on GDDR6X. Only single-visit outer experts drop to three and two point seven five bits, while hardware CRC verifies every byte during load.",
+      "words": [
+        {
+          "w": "Our",
+          "t": 0.0,
+          "e": 0.12,
+          "f": 0
+        },
+        {
+          "w": "EUQ",
+          "t": 0.12,
+          "e": 0.86,
+          "f": 4
+        },
+        {
+          "w": "Loop",
+          "t": 0.86,
+          "e": 1.16,
+          "f": 26
+        },
+        {
+          "w": "Mix",
+          "t": 1.16,
+          "e": 1.44,
+          "f": 35
+        },
+        {
+          "w": "format",
+          "t": 1.44,
+          "e": 1.94,
+          "f": 43
+        },
+        {
+          "w": "matches",
+          "t": 1.94,
+          "e": 2.42,
+          "f": 58
+        },
+        {
+          "w": "bit",
+          "t": 2.42,
+          "e": 2.76,
+          "f": 73
+        },
+        {
+          "w": "width",
+          "t": 2.76,
+          "e": 3.02,
+          "f": 83
+        },
+        {
+          "w": "directly",
+          "t": 3.02,
+          "e": 3.44,
+          "f": 91
+        },
+        {
+          "w": "to",
+          "t": 3.44,
+          "e": 3.8,
+          "f": 103
+        },
+        {
+          "w": "that",
+          "t": 3.8,
+          "e": 3.98,
+          "f": 114
+        },
+        {
+          "w": "loop",
+          "t": 3.98,
+          "e": 4.24,
+          "f": 119
+        },
+        {
+          "w": "depth.",
+          "t": 4.24,
+          "e": 4.58,
+          "f": 127
+        },
+        {
+          "w": "First,",
+          "t": 5.06,
+          "e": 5.22,
+          "f": 152
+        },
+        {
+          "w": "a",
+          "t": 5.54,
+          "e": 5.62,
+          "f": 166
+        },
+        {
+          "w": "64",
+          "t": 5.62,
+          "e": 6.02,
+          "f": 169
+        },
+        {
+          "w": "-point",
+          "t": 6.02,
+          "e": 6.62,
+          "f": 181
+        },
+        {
+          "w": "Hadamard",
+          "t": 6.62,
+          "e": 7.22,
+          "f": 199
+        },
+        {
+          "w": "rotation",
+          "t": 7.22,
+          "e": 7.8,
+          "f": 217
+        },
+        {
+          "w": "spreads",
+          "t": 7.8,
+          "e": 8.28,
+          "f": 234
+        },
+        {
+          "w": "out",
+          "t": 8.28,
+          "e": 8.62,
+          "f": 248
+        },
+        {
+          "w": "outlier",
+          "t": 8.62,
+          "e": 9.12,
+          "f": 259
+        },
+        {
+          "w": "channels",
+          "t": 9.12,
+          "e": 9.6,
+          "f": 274
+        },
+        {
+          "w": "in",
+          "t": 9.6,
+          "e": 9.84,
+          "f": 288
+        },
+        {
+          "w": "three",
+          "t": 9.84,
+          "e": 10.16,
+          "f": 295
+        },
+        {
+          "w": "microseconds",
+          "t": 10.16,
+          "e": 10.94,
+          "f": 305
+        },
+        {
+          "w": "with",
+          "t": 10.94,
+          "e": 11.26,
+          "f": 328
+        },
+        {
+          "w": "zero",
+          "t": 11.26,
+          "e": 11.66,
+          "f": 338
+        },
+        {
+          "w": "extra",
+          "t": 11.66,
+          "e": 12.14,
+          "f": 350
+        },
+        {
+          "w": "overhead.",
+          "t": 12.14,
+          "e": 12.72,
+          "f": 364
+        },
+        {
+          "w": "Then",
+          "t": 13.12,
+          "e": 13.42,
+          "f": 394
+        },
+        {
+          "w": "we",
+          "t": 13.42,
+          "e": 13.62,
           "f": 403
         },
         {
-          "w": "All",
-          "t": 14.05,
+          "w": "protect",
+          "t": 13.62,
+          "e": 13.94,
+          "f": 409
+        },
+        {
+          "w": "the",
+          "t": 13.94,
+          "e": 14.24,
+          "f": 418
+        },
+        {
+          "w": "looped",
+          "t": 14.24,
+          "e": 14.62,
+          "f": 427
+        },
+        {
+          "w": "core",
+          "t": 14.62,
+          "e": 14.88,
+          "f": 439
+        },
+        {
+          "w": "and",
+          "t": 14.88,
+          "e": 15.14,
+          "f": 446
+        },
+        {
+          "w": "exit",
+          "t": 15.14,
+          "e": 15.46,
+          "f": 454
+        },
+        {
+          "w": "at",
+          "t": 15.46,
+          "e": 15.68,
+          "f": 464
+        },
+        {
+          "w": "4",
+          "t": 15.68,
+          "e": 15.96,
+          "f": 470
+        },
+        {
+          "w": ".25",
+          "t": 15.96,
+          "e": 16.8,
+          "f": 479
+        },
+        {
+          "w": "bits",
+          "t": 16.8,
+          "e": 17.24,
+          "f": 504
+        },
+        {
+          "w": "running",
+          "t": 17.24,
+          "e": 17.72,
+          "f": 517
+        },
+        {
+          "w": "at",
+          "t": 17.72,
+          "e": 17.94,
+          "f": 532
+        },
+        {
+          "w": "835GB",
+          "t": 17.94,
+          "e": 19.58,
+          "f": 538
+        },
+        {
+          "w": "per",
+          "t": 19.58,
+          "e": 20.02,
+          "f": 587
+        },
+        {
+          "w": "second",
+          "t": 20.02,
+          "e": 20.38,
+          "f": 601
+        },
+        {
+          "w": "on",
+          "t": 20.38,
+          "e": 20.66,
+          "f": 611
+        },
+        {
+          "w": "GDDER6X.",
+          "t": 20.66,
+          "e": 22.5,
+          "f": 620
+        },
+        {
+          "w": "Only",
+          "t": 22.5,
+          "e": 23.02,
+          "f": 675
+        },
+        {
+          "w": "single",
+          "t": 23.02,
+          "e": 23.46,
+          "f": 691
+        },
+        {
+          "w": "visit",
+          "t": 23.46,
+          "e": 23.84,
+          "f": 704
+        },
+        {
+          "w": "outer",
+          "t": 23.84,
+          "e": 24.2,
+          "f": 715
+        },
+        {
+          "w": "experts",
+          "t": 24.2,
+          "e": 24.64,
+          "f": 726
+        },
+        {
+          "w": "drop",
+          "t": 24.64,
+          "e": 25.04,
+          "f": 739
+        },
+        {
+          "w": "to",
+          "t": 25.04,
+          "e": 25.28,
+          "f": 751
+        },
+        {
+          "w": "3",
+          "t": 25.28,
+          "e": 25.6,
+          "f": 758
+        },
+        {
+          "w": ".2",
+          "t": 25.6,
+          "e": 26.12,
+          "f": 768
+        },
+        {
+          "w": ".75",
+          "t": 26.12,
+          "e": 27.04,
+          "f": 784
+        },
+        {
+          "w": "bits",
+          "t": 27.04,
+          "e": 27.48,
+          "f": 811
+        },
+        {
+          "w": "while",
+          "t": 27.48,
+          "e": 27.86,
+          "f": 824
+        },
+        {
+          "w": "hardware",
+          "t": 27.86,
+          "e": 28.34,
+          "f": 836
+        },
+        {
+          "w": "CRC",
+          "t": 28.34,
+          "e": 29.1,
+          "f": 850
+        },
+        {
+          "w": "verifies",
+          "t": 29.1,
+          "e": 29.72,
+          "f": 873
+        },
+        {
+          "w": "every",
+          "t": 29.72,
+          "e": 30.2,
+          "f": 892
+        },
+        {
+          "w": "bite",
+          "t": 30.2,
+          "e": 30.54,
+          "f": 906
+        },
+        {
+          "w": "during",
+          "t": 30.54,
+          "e": 30.86,
+          "f": 916
+        },
+        {
+          "w": "load.",
+          "t": 30.86,
+          "e": 31.2,
+          "f": 926
+        }
+      ],
+      "whisperText": "Our EUQ Loop Mix format matches bit width directly to that loop depth. First, a 64-point Hadamard rotation spreads out outlier channels in three microseconds with zero extra overhead. Then we protect the looped core and exit at 4.25 bits running at 835GB per second on GDDER6X. Only single visit outer experts drop to 3.2.75 bits while hardware CRC verifies every bite during load."
+    },
+    {
+      "index": 3,
+      "id": "s04_plain_vram_jump",
+      "title": "Clearing the plain decode ceiling",
+      "speaker": "narrator",
+      "startSec": 91.0179,
+      "speechStartSec": 91.0179,
+      "speechEndSec": 119.2979,
+      "endSec": 120.4284,
+      "durationSec": 29.4105,
+      "wavDurationSec": 28.5605,
+      "startFrame": 2731,
+      "speechStartFrame": 2731,
+      "speechEndFrame": 3579,
+      "endFrame": 3613,
+      "durationInFrames": 882,
+      "spokenText": "Without any speculation at all, that breaks past every single-card baseline at the same footprint. At twelve point five gigabytes, our balanced tier hits one hundred fifty-eight tokens per second plain with ninety point six percent top-one agreement. At ten point nine gigabytes, turbo reaches one hundred sixty-two point seven tokens per second, clearing llama dot C P P and v L L M while freeing ten point two gigabytes of VRAM.",
+      "words": [
+        {
+          "w": "Without",
+          "t": 0.0,
+          "e": 0.28,
+          "f": 0
+        },
+        {
+          "w": "any",
+          "t": 0.28,
+          "e": 0.64,
+          "f": 8
+        },
+        {
+          "w": "speculation",
+          "t": 0.64,
+          "e": 1.4,
+          "f": 19
+        },
+        {
+          "w": "at",
+          "t": 1.4,
+          "e": 1.6,
+          "f": 42
+        },
+        {
+          "w": "all,",
+          "t": 1.6,
+          "e": 1.86,
+          "f": 48
+        },
+        {
+          "w": "that",
+          "t": 2.1,
+          "e": 2.2,
+          "f": 63
+        },
+        {
+          "w": "breaks",
+          "t": 2.2,
+          "e": 2.5,
+          "f": 66
+        },
+        {
+          "w": "past",
+          "t": 2.5,
+          "e": 2.84,
+          "f": 75
+        },
+        {
+          "w": "every",
+          "t": 2.84,
+          "e": 3.34,
+          "f": 85
+        },
+        {
+          "w": "single",
+          "t": 3.34,
+          "e": 3.76,
+          "f": 100
+        },
+        {
+          "w": "card",
+          "t": 3.76,
+          "e": 4.12,
+          "f": 113
+        },
+        {
+          "w": "baseline",
+          "t": 4.12,
+          "e": 4.68,
+          "f": 124
+        },
+        {
+          "w": "at",
+          "t": 4.68,
+          "e": 4.94,
+          "f": 140
+        },
+        {
+          "w": "the",
+          "t": 4.94,
+          "e": 5.06,
+          "f": 148
+        },
+        {
+          "w": "same",
+          "t": 5.06,
+          "e": 5.36,
+          "f": 152
+        },
+        {
+          "w": "footprint.",
+          "t": 5.36,
+          "e": 5.86,
+          "f": 161
+        },
+        {
+          "w": "At",
+          "t": 6.24,
+          "e": 6.32,
+          "f": 187
+        },
+        {
+          "w": "12",
+          "t": 6.32,
+          "e": 6.74,
+          "f": 190
+        },
+        {
+          "w": ".5",
+          "t": 6.74,
+          "e": 7.48,
+          "f": 202
+        },
+        {
+          "w": "gigabytes,",
+          "t": 7.48,
+          "e": 7.96,
+          "f": 224
+        },
+        {
+          "w": "our",
+          "t": 8.42,
+          "e": 8.5,
+          "f": 253
+        },
+        {
+          "w": "balanced",
+          "t": 8.5,
+          "e": 8.92,
+          "f": 255
+        },
+        {
+          "w": "tier",
+          "t": 8.92,
+          "e": 9.34,
+          "f": 268
+        },
+        {
+          "w": "hits",
+          "t": 9.34,
+          "e": 9.64,
+          "f": 280
+        },
+        {
+          "w": "158",
+          "t": 9.64,
+          "e": 10.84,
+          "f": 289
+        },
+        {
+          "w": "tokens",
+          "t": 10.84,
+          "e": 11.24,
+          "f": 325
+        },
+        {
+          "w": "per",
+          "t": 11.24,
+          "e": 11.56,
+          "f": 337
+        },
+        {
+          "w": "second",
+          "t": 11.56,
+          "e": 11.9,
+          "f": 347
+        },
+        {
+          "w": "plane",
+          "t": 11.9,
+          "e": 12.26,
+          "f": 357
+        },
+        {
+          "w": "with",
+          "t": 12.26,
+          "e": 12.54,
+          "f": 368
+        },
+        {
+          "w": "90",
+          "t": 12.54,
+          "e": 12.92,
+          "f": 376
+        },
+        {
+          "w": ".6",
+          "t": 12.92,
+          "e": 13.64,
+          "f": 388
+        },
+        {
+          "w": "%",
+          "t": 13.64,
+          "e": 14.06,
+          "f": 409
+        },
+        {
+          "w": "top",
+          "t": 14.06,
+          "e": 14.4,
           "f": 422
         },
         {
           "w": "one",
-          "t": 14.429,
-          "f": 433
+          "t": 14.4,
+          "e": 14.68,
+          "f": 432
         },
         {
-          "w": "hundred",
-          "t": 14.807,
-          "f": 444
+          "w": "agreement.",
+          "t": 14.68,
+          "e": 15.12,
+          "f": 440
         },
         {
-          "w": "seventeen",
-          "t": 15.203,
-          "f": 456
+          "w": "At",
+          "t": 15.54,
+          "e": 15.62,
+          "f": 466
         },
         {
-          "w": "CUDA",
-          "t": 15.618,
+          "w": "10",
+          "t": 15.62,
+          "e": 15.94,
           "f": 469
         },
         {
-          "w": "kernels",
-          "t": 15.996,
-          "f": 480
+          "w": ".9",
+          "t": 15.94,
+          "e": 16.52,
+          "f": 478
         },
         {
-          "w": "build",
-          "t": 16.392,
-          "f": 492
+          "w": "gigabytes,",
+          "t": 16.52,
+          "e": 17.04,
+          "f": 496
         },
         {
-          "w": "across",
-          "t": 16.771,
-          "f": 503
+          "w": "Turbo",
+          "t": 17.6,
+          "e": 17.86,
+          "f": 528
         },
         {
-          "w": "six",
-          "t": 17.158,
-          "f": 515
+          "w": "reaches",
+          "t": 17.86,
+          "e": 18.32,
+          "f": 536
         },
         {
-          "w": "GPU",
-          "t": 17.536,
-          "f": 526
+          "w": "162",
+          "t": 18.32,
+          "e": 19.72,
+          "f": 550
         },
         {
-          "w": "architectures",
-          "t": 17.915,
-          "f": 537
+          "w": ".7",
+          "t": 19.72,
+          "e": 20.46,
+          "f": 592
         },
         {
-          "w": "with",
-          "t": 18.366,
-          "f": 551
+          "w": "tokens",
+          "t": 20.46,
+          "e": 20.88,
+          "f": 614
         },
         {
-          "w": "zero",
-          "t": 18.744,
-          "f": 562
+          "w": "per",
+          "t": 20.88,
+          "e": 21.2,
+          "f": 626
         },
         {
-          "w": "register",
-          "t": 19.122,
-          "f": 574
+          "w": "second,",
+          "t": 21.2,
+          "e": 21.64,
+          "f": 636
         },
         {
-          "w": "spills",
-          "t": 19.528,
-          "f": 586
+          "w": "clearing",
+          "t": 22.04,
+          "e": 22.32,
+          "f": 661
         },
         {
-          "w": "and",
-          "t": 19.915,
-          "f": 597
+          "w": "llama",
+          "t": 22.32,
+          "e": 22.78,
+          "f": 670
         },
         {
-          "w": "zero",
-          "t": 20.293,
-          "f": 609
-        },
-        {
-          "w": "compute-sanitizer",
-          "t": 20.671,
-          "f": 620
-        },
-        {
-          "w": "errors.",
-          "t": 21.15,
-          "f": 634
-        },
-        {
-          "w": "Code,",
-          "t": 21.726,
-          "f": 652
-        },
-        {
-          "w": "claims,",
-          "t": 22.188,
-          "f": 666
+          "w": ".cpp",
+          "t": 22.78,
+          "e": 23.94,
+          "f": 683
         },
         {
           "w": "and",
-          "t": 22.658,
-          "f": 680
+          "t": 23.94,
+          "e": 24.36,
+          "f": 718
         },
         {
-          "w": "raw",
-          "t": 23.036,
-          "f": 691
+          "w": "VLLM",
+          "t": 24.36,
+          "e": 25.52,
+          "f": 731
         },
         {
-          "w": "JSON",
-          "t": 23.415,
-          "f": 702
+          "w": "while",
+          "t": 25.52,
+          "e": 25.7,
+          "f": 766
         },
         {
-          "w": "receipts",
-          "t": 23.793,
-          "f": 714
+          "w": "freeing",
+          "t": 25.7,
+          "e": 26.2,
+          "f": 771
         },
         {
-          "w": "are",
-          "t": 24.198,
-          "f": 726
+          "w": "10",
+          "t": 26.2,
+          "e": 26.5,
+          "f": 786
+        },
+        {
+          "w": ".2",
+          "t": 26.5,
+          "e": 27.04,
+          "f": 795
+        },
+        {
+          "w": "gigabytes",
+          "t": 27.04,
+          "e": 27.5,
+          "f": 811
+        },
+        {
+          "w": "of",
+          "t": 27.5,
+          "e": 27.82,
+          "f": 825
+        },
+        {
+          "w": "VRAM.",
+          "t": 27.82,
+          "e": 28.36,
+          "f": 835
+        }
+      ],
+      "whisperText": "Without any speculation at all, that breaks past every single card baseline at the same footprint. At 12.5 gigabytes, our balanced tier hits 158 tokens per second plane with 90.6% top one agreement. At 10.9 gigabytes, Turbo reaches 162.7 tokens per second, clearing llama.cpp and VLLM while freeing 10.2 gigabytes of VRAM."
+    },
+    {
+      "index": 4,
+      "id": "s05_moe_fanout",
+      "title": "Why wider trees lose on sparse MoE",
+      "speaker": "narrator",
+      "startSec": 120.4284,
+      "speechStartSec": 120.4284,
+      "speechEndSec": 148.8084,
+      "endSec": 149.9354,
+      "durationSec": 29.507,
+      "wavDurationSec": 28.607,
+      "startFrame": 3613,
+      "speechStartFrame": 3613,
+      "speechEndFrame": 4464,
+      "endFrame": 4498,
+      "durationInFrames": 885,
+      "spokenText": "Next is speculative decoding, where dense-model intuition fails on a one hundred twenty-eight expert MoE. Verifying sixteen tokens at once does not read weights once; it pulls in up to eighty-two different experts per visit, tripling verify time to twenty milliseconds. Widening math from Tree-8 to Tree-16 accepts more tokens per step, yet drops net speed seventeen percent, from two hundred twenty-eight down to one hundred ninety.",
+      "words": [
+        {
+          "w": "Next",
+          "t": 0.0,
+          "e": 0.2,
+          "f": 0
+        },
+        {
+          "w": "is",
+          "t": 0.2,
+          "e": 0.42,
+          "f": 6
+        },
+        {
+          "w": "speculative",
+          "t": 0.42,
+          "e": 1.0,
+          "f": 13
+        },
+        {
+          "w": "decoding,",
+          "t": 1.0,
+          "e": 1.58,
+          "f": 30
+        },
+        {
+          "w": "where",
+          "t": 1.88,
+          "e": 1.98,
+          "f": 56
+        },
+        {
+          "w": "dense",
+          "t": 1.98,
+          "e": 2.26,
+          "f": 59
+        },
+        {
+          "w": "-model",
+          "t": 2.26,
+          "e": 2.7,
+          "f": 68
+        },
+        {
+          "w": "intuition",
+          "t": 2.7,
+          "e": 3.08,
+          "f": 81
+        },
+        {
+          "w": "fails",
+          "t": 3.08,
+          "e": 3.72,
+          "f": 92
+        },
+        {
+          "w": "on",
+          "t": 3.72,
+          "e": 4.1,
+          "f": 112
+        },
+        {
+          "w": "a",
+          "t": 4.1,
+          "e": 4.22,
+          "f": 123
+        },
+        {
+          "w": "128",
+          "t": 4.22,
+          "e": 5.12,
+          "f": 127
+        },
+        {
+          "w": "-expert",
+          "t": 5.12,
+          "e": 5.98,
+          "f": 154
+        },
+        {
+          "w": "maye.",
+          "t": 5.98,
+          "e": 6.52,
+          "f": 179
+        },
+        {
+          "w": "Verifying",
+          "t": 6.74,
+          "e": 7.22,
+          "f": 202
+        },
+        {
+          "w": "16",
+          "t": 7.22,
+          "e": 7.88,
+          "f": 217
+        },
+        {
+          "w": "tokens",
+          "t": 7.88,
+          "e": 8.36,
+          "f": 236
+        },
+        {
+          "w": "at",
+          "t": 8.36,
+          "e": 8.6,
+          "f": 251
+        },
+        {
+          "w": "once",
+          "t": 8.6,
+          "e": 8.86,
+          "f": 258
+        },
+        {
+          "w": "does",
+          "t": 8.86,
+          "e": 9.16,
+          "f": 266
+        },
+        {
+          "w": "not",
+          "t": 9.16,
+          "e": 9.42,
+          "f": 275
+        },
+        {
+          "w": "read",
+          "t": 9.42,
+          "e": 9.7,
+          "f": 283
+        },
+        {
+          "w": "weights",
+          "t": 9.7,
+          "e": 10.16,
+          "f": 291
+        },
+        {
+          "w": "once.",
+          "t": 10.16,
+          "e": 10.52,
+          "f": 305
+        },
+        {
+          "w": "It",
+          "t": 10.84,
+          "e": 10.94,
+          "f": 325
+        },
+        {
+          "w": "pulls",
+          "t": 10.94,
+          "e": 11.18,
+          "f": 328
         },
         {
           "w": "in",
-          "t": 24.577,
-          "f": 737
+          "t": 11.18,
+          "e": 11.44,
+          "f": 335
+        },
+        {
+          "w": "up",
+          "t": 11.44,
+          "e": 11.68,
+          "f": 343
+        },
+        {
+          "w": "to",
+          "t": 11.68,
+          "e": 11.84,
+          "f": 350
+        },
+        {
+          "w": "82",
+          "t": 11.84,
+          "e": 12.38,
+          "f": 355
+        },
+        {
+          "w": "different",
+          "t": 12.38,
+          "e": 12.84,
+          "f": 371
+        },
+        {
+          "w": "experts",
+          "t": 12.84,
+          "e": 13.32,
+          "f": 385
+        },
+        {
+          "w": "per",
+          "t": 13.32,
+          "e": 13.66,
+          "f": 400
+        },
+        {
+          "w": "visit,",
+          "t": 13.66,
+          "e": 14.02,
+          "f": 410
+        },
+        {
+          "w": "tripling",
+          "t": 14.32,
+          "e": 14.56,
+          "f": 430
+        },
+        {
+          "w": "verify",
+          "t": 14.56,
+          "e": 15.08,
+          "f": 437
+        },
+        {
+          "w": "time",
+          "t": 15.08,
+          "e": 15.56,
+          "f": 452
+        },
+        {
+          "w": "to",
+          "t": 15.56,
+          "e": 15.78,
+          "f": 467
+        },
+        {
+          "w": "20",
+          "t": 15.78,
+          "e": 16.16,
+          "f": 473
+        },
+        {
+          "w": "milliseconds.",
+          "t": 16.16,
+          "e": 16.76,
+          "f": 485
+        },
+        {
+          "w": "Widening",
+          "t": 17.46,
+          "e": 17.86,
+          "f": 524
+        },
+        {
+          "w": "math",
+          "t": 17.86,
+          "e": 18.22,
+          "f": 536
+        },
+        {
+          "w": "from",
+          "t": 18.22,
+          "e": 18.54,
+          "f": 547
+        },
+        {
+          "w": "tree",
+          "t": 18.54,
+          "e": 18.82,
+          "f": 556
+        },
+        {
+          "w": "8",
+          "t": 18.82,
+          "e": 19.14,
+          "f": 565
+        },
+        {
+          "w": "to",
+          "t": 19.14,
+          "e": 19.36,
+          "f": 574
+        },
+        {
+          "w": "tree",
+          "t": 19.36,
+          "e": 19.58,
+          "f": 581
+        },
+        {
+          "w": "16",
+          "t": 19.58,
+          "e": 20.16,
+          "f": 587
+        },
+        {
+          "w": "accepts",
+          "t": 20.16,
+          "e": 20.6,
+          "f": 605
+        },
+        {
+          "w": "more",
+          "t": 20.6,
+          "e": 21.02,
+          "f": 618
+        },
+        {
+          "w": "tokens",
+          "t": 21.02,
+          "e": 21.44,
+          "f": 631
+        },
+        {
+          "w": "per",
+          "t": 21.44,
+          "e": 21.76,
+          "f": 643
+        },
+        {
+          "w": "step,",
+          "t": 21.76,
+          "e": 22.1,
+          "f": 653
+        },
+        {
+          "w": "yet",
+          "t": 22.4,
+          "e": 22.52,
+          "f": 672
+        },
+        {
+          "w": "drops",
+          "t": 22.52,
+          "e": 22.96,
+          "f": 676
+        },
+        {
+          "w": "net",
+          "t": 22.96,
+          "e": 23.26,
+          "f": 689
+        },
+        {
+          "w": "speed",
+          "t": 23.26,
+          "e": 23.62,
+          "f": 698
+        },
+        {
+          "w": "17",
+          "t": 23.62,
+          "e": 24.22,
+          "f": 709
+        },
+        {
+          "w": "%",
+          "t": 24.22,
+          "e": 24.78,
+          "f": 727
+        },
+        {
+          "w": "from",
+          "t": 24.78,
+          "e": 25.42,
+          "f": 743
+        },
+        {
+          "w": "228",
+          "t": 25.42,
+          "e": 26.74,
+          "f": 763
+        },
+        {
+          "w": "down",
+          "t": 26.74,
+          "e": 27.04,
+          "f": 802
+        },
+        {
+          "w": "to",
+          "t": 27.04,
+          "e": 27.28,
+          "f": 811
+        },
+        {
+          "w": "190.",
+          "t": 27.28,
+          "e": 27.88,
+          "f": 818
+        }
+      ],
+      "whisperText": "Next is speculative decoding, where dense-model intuition fails on a 128-expert maye. Verifying 16 tokens at once does not read weights once. It pulls in up to 82 different experts per visit, tripling verify time to 20 milliseconds. Widening math from tree 8 to tree 16 accepts more tokens per step, yet drops net speed 17% from 228 down to 190."
+    },
+    {
+      "index": 5,
+      "id": "s06_dspark_flip",
+      "title": "Sub-millisecond drafting and real peaks",
+      "speaker": "narrator",
+      "startSec": 149.9354,
+      "speechStartSec": 149.9354,
+      "speechEndSec": 183.1154,
+      "endSec": 184.2257,
+      "durationSec": 34.2903,
+      "wavDurationSec": 33.3903,
+      "startFrame": 4498,
+      "speechStartFrame": 4498,
+      "speechEndFrame": 5493,
+      "endFrame": 5527,
+      "durationInFrames": 1029,
+      "spokenText": "So we keep trees narrow and compress the built-in DSpark drafter onto zero-sync GPU graphs, cutting live draft time to zero point six two milliseconds. On one thirty-ninety, where llama dot C P P tops out around two thirty-one and single-card v L L M around two forty-two, our five-prompt suite hits two hundred twenty-eight on math and two hundred twenty-five on code, while Tree-5 flips high-entropy prose from a ninety-one token loss into a one hundred sixty-three point five exact win.",
+      "words": [
+        {
+          "w": "So",
+          "t": 0.0,
+          "e": 0.16,
+          "f": 0
+        },
+        {
+          "w": "we",
+          "t": 0.16,
+          "e": 0.34,
+          "f": 5
+        },
+        {
+          "w": "keep",
+          "t": 0.34,
+          "e": 0.6,
+          "f": 10
+        },
+        {
+          "w": "trees",
+          "t": 0.6,
+          "e": 0.96,
+          "f": 18
+        },
+        {
+          "w": "narrow",
+          "t": 0.96,
+          "e": 1.4,
+          "f": 29
+        },
+        {
+          "w": "and",
+          "t": 1.4,
+          "e": 1.64,
+          "f": 42
+        },
+        {
+          "w": "compress",
+          "t": 1.64,
+          "e": 2.02,
+          "f": 49
         },
         {
           "w": "the",
-          "t": 24.955,
-          "f": 749
+          "t": 2.02,
+          "e": 2.32,
+          "f": 61
         },
         {
-          "w": "repository.",
-          "t": 25.333,
-          "f": 760
+          "w": "built",
+          "t": 2.32,
+          "e": 2.56,
+          "f": 70
+        },
+        {
+          "w": "-in",
+          "t": 2.56,
+          "e": 2.78,
+          "f": 77
+        },
+        {
+          "w": "D",
+          "t": 2.78,
+          "e": 3.0,
+          "f": 83
+        },
+        {
+          "w": "-Spark",
+          "t": 3.0,
+          "e": 3.4,
+          "f": 90
+        },
+        {
+          "w": "drafter",
+          "t": 3.4,
+          "e": 3.9,
+          "f": 102
+        },
+        {
+          "w": "onto",
+          "t": 3.9,
+          "e": 4.28,
+          "f": 117
+        },
+        {
+          "w": "zero",
+          "t": 4.28,
+          "e": 4.7,
+          "f": 128
+        },
+        {
+          "w": "sink",
+          "t": 4.7,
+          "e": 5.06,
+          "f": 141
+        },
+        {
+          "w": "GPU",
+          "t": 5.06,
+          "e": 5.54,
+          "f": 152
+        },
+        {
+          "w": "graphs,",
+          "t": 5.54,
+          "e": 6.12,
+          "f": 166
+        },
+        {
+          "w": "cutting",
+          "t": 6.52,
+          "e": 6.84,
+          "f": 196
+        },
+        {
+          "w": "live",
+          "t": 6.84,
+          "e": 7.22,
+          "f": 205
+        },
+        {
+          "w": "draft",
+          "t": 7.22,
+          "e": 7.56,
+          "f": 217
+        },
+        {
+          "w": "time",
+          "t": 7.56,
+          "e": 7.94,
+          "f": 227
+        },
+        {
+          "w": "to",
+          "t": 7.94,
+          "e": 8.14,
+          "f": 238
+        },
+        {
+          "w": "0",
+          "t": 8.14,
+          "e": 8.48,
+          "f": 244
+        },
+        {
+          "w": ".62",
+          "t": 8.48,
+          "e": 9.26,
+          "f": 254
+        },
+        {
+          "w": "milliseconds.",
+          "t": 9.26,
+          "e": 10.2,
+          "f": 278
+        },
+        {
+          "w": "On",
+          "t": 10.64,
+          "e": 11.06,
+          "f": 319
+        },
+        {
+          "w": "13090,",
+          "t": 11.06,
+          "e": 12.14,
+          "f": 332
+        },
+        {
+          "w": "where",
+          "t": 12.44,
+          "e": 12.52,
+          "f": 373
+        },
+        {
+          "w": "llama",
+          "t": 12.52,
+          "e": 12.9,
+          "f": 376
+        },
+        {
+          "w": ".cpp",
+          "t": 12.9,
+          "e": 13.96,
+          "f": 387
+        },
+        {
+          "w": "tops",
+          "t": 13.96,
+          "e": 14.38,
+          "f": 419
+        },
+        {
+          "w": "out",
+          "t": 14.38,
+          "e": 14.7,
+          "f": 431
+        },
+        {
+          "w": "around",
+          "t": 14.7,
+          "e": 14.96,
+          "f": 441
+        },
+        {
+          "w": "231",
+          "t": 14.96,
+          "e": 15.88,
+          "f": 449
+        },
+        {
+          "w": "in",
+          "t": 15.88,
+          "e": 16.06,
+          "f": 476
+        },
+        {
+          "w": "single",
+          "t": 16.06,
+          "e": 16.38,
+          "f": 482
+        },
+        {
+          "w": "-card",
+          "t": 16.38,
+          "e": 16.68,
+          "f": 491
+        },
+        {
+          "w": "VLLM",
+          "t": 16.68,
+          "e": 17.92,
+          "f": 500
+        },
+        {
+          "w": "around",
+          "t": 17.92,
+          "e": 18.22,
+          "f": 538
+        },
+        {
+          "w": "242,",
+          "t": 18.22,
+          "e": 19.26,
+          "f": 547
+        },
+        {
+          "w": "our",
+          "t": 19.6,
+          "e": 19.8,
+          "f": 588
+        },
+        {
+          "w": "5",
+          "t": 19.8,
+          "e": 20.24,
+          "f": 594
+        },
+        {
+          "w": "-promp",
+          "t": 20.24,
+          "e": 20.48,
+          "f": 607
+        },
+        {
+          "w": "suite",
+          "t": 20.48,
+          "e": 20.88,
+          "f": 614
+        },
+        {
+          "w": "hits",
+          "t": 20.88,
+          "e": 21.18,
+          "f": 626
+        },
+        {
+          "w": "228",
+          "t": 21.18,
+          "e": 22.44,
+          "f": 635
+        },
+        {
+          "w": "on",
+          "t": 22.44,
+          "e": 22.74,
+          "f": 673
+        },
+        {
+          "w": "math",
+          "t": 22.74,
+          "e": 23.0,
+          "f": 682
+        },
+        {
+          "w": "and",
+          "t": 23.0,
+          "e": 23.34,
+          "f": 690
+        },
+        {
+          "w": "225",
+          "t": 23.34,
+          "e": 24.48,
+          "f": 700
+        },
+        {
+          "w": "on",
+          "t": 24.48,
+          "e": 24.82,
+          "f": 734
+        },
+        {
+          "w": "code,",
+          "t": 24.82,
+          "e": 25.18,
+          "f": 745
+        },
+        {
+          "w": "while",
+          "t": 25.18,
+          "e": 25.56,
+          "f": 755
+        },
+        {
+          "w": "tree",
+          "t": 25.56,
+          "e": 25.88,
+          "f": 767
+        },
+        {
+          "w": "5",
+          "t": 25.88,
+          "e": 26.32,
+          "f": 776
+        },
+        {
+          "w": "flips",
+          "t": 26.32,
+          "e": 26.64,
+          "f": 790
+        },
+        {
+          "w": "high",
+          "t": 26.64,
+          "e": 27.02,
+          "f": 799
+        },
+        {
+          "w": "entropy",
+          "t": 27.02,
+          "e": 27.42,
+          "f": 811
+        },
+        {
+          "w": "pros",
+          "t": 27.42,
+          "e": 27.92,
+          "f": 823
+        },
+        {
+          "w": "from",
+          "t": 27.92,
+          "e": 28.18,
+          "f": 838
+        },
+        {
+          "w": "a",
+          "t": 28.18,
+          "e": 28.3,
+          "f": 845
+        },
+        {
+          "w": "91",
+          "t": 28.3,
+          "e": 28.82,
+          "f": 849
+        },
+        {
+          "w": "token",
+          "t": 28.82,
+          "e": 29.32,
+          "f": 865
+        },
+        {
+          "w": "loss",
+          "t": 29.32,
+          "e": 29.66,
+          "f": 880
+        },
+        {
+          "w": "into",
+          "t": 29.66,
+          "e": 30.06,
+          "f": 890
+        },
+        {
+          "w": "a",
+          "t": 30.06,
+          "e": 30.24,
+          "f": 902
+        },
+        {
+          "w": "163",
+          "t": 30.24,
+          "e": 31.6,
+          "f": 907
+        },
+        {
+          "w": ".5",
+          "t": 31.6,
+          "e": 32.26,
+          "f": 948
+        },
+        {
+          "w": "exact",
+          "t": 32.26,
+          "e": 32.68,
+          "f": 968
+        },
+        {
+          "w": "win.",
+          "t": 32.68,
+          "e": 33.08,
+          "f": 980
         }
-      ]
+      ],
+      "whisperText": "So we keep trees narrow and compress the built-in D-Spark drafter onto zero sink GPU graphs, cutting live draft time to 0.62 milliseconds. On 13090, where llama.cpp tops out around 231 in single-card VLLM around 242, our 5-promp suite hits 228 on math and 225 on code, while tree 5 flips high entropy pros from a 91 token loss into a 163.5 exact win."
+    },
+    {
+      "index": 6,
+      "id": "s07_honest_limits",
+      "title": "Two honest limits",
+      "speaker": "narrator",
+      "startSec": 184.2257,
+      "speechStartSec": 184.2257,
+      "speechEndSec": 214.5857,
+      "endSec": 215.5867,
+      "durationSec": 31.361,
+      "wavDurationSec": 30.511,
+      "startFrame": 5527,
+      "speechStartFrame": 5527,
+      "speechEndFrame": 6438,
+      "endFrame": 6468,
+      "durationInFrames": 941,
+      "spokenText": "Two limits are worth stating plainly. First, untrained four-layer self-drafting with zero extra weights drops throughput to fifty-six through seventy tokens per second, proving that skipping the looped core requires a trained head. Second, matrix-core verification and single-token dot products round floats slightly differently on near-ties; passing verify-exact switches verification to per-token dot products and restores one hundred twenty-eight of one hundred twenty-eight exact parity.",
+      "words": [
+        {
+          "w": "Two",
+          "t": 0.0,
+          "e": 0.18,
+          "f": 0
+        },
+        {
+          "w": "limits",
+          "t": 0.18,
+          "e": 0.52,
+          "f": 5
+        },
+        {
+          "w": "are",
+          "t": 0.52,
+          "e": 0.76,
+          "f": 16
+        },
+        {
+          "w": "worth",
+          "t": 0.76,
+          "e": 1.02,
+          "f": 23
+        },
+        {
+          "w": "stating",
+          "t": 1.02,
+          "e": 1.38,
+          "f": 31
+        },
+        {
+          "w": "plainly.",
+          "t": 1.38,
+          "e": 2.06,
+          "f": 41
+        },
+        {
+          "w": "First,",
+          "t": 2.42,
+          "e": 2.58,
+          "f": 73
+        },
+        {
+          "w": "untrained",
+          "t": 2.88,
+          "e": 3.32,
+          "f": 86
+        },
+        {
+          "w": "four",
+          "t": 3.32,
+          "e": 3.74,
+          "f": 100
+        },
+        {
+          "w": "-layer",
+          "t": 3.74,
+          "e": 4.1,
+          "f": 112
+        },
+        {
+          "w": "self",
+          "t": 4.1,
+          "e": 4.48,
+          "f": 123
+        },
+        {
+          "w": "-drafting",
+          "t": 4.48,
+          "e": 4.94,
+          "f": 134
+        },
+        {
+          "w": "with",
+          "t": 4.94,
+          "e": 5.18,
+          "f": 148
+        },
+        {
+          "w": "zero",
+          "t": 5.18,
+          "e": 5.56,
+          "f": 155
+        },
+        {
+          "w": "extra",
+          "t": 5.56,
+          "e": 6.08,
+          "f": 167
+        },
+        {
+          "w": "weights",
+          "t": 6.08,
+          "e": 6.38,
+          "f": 182
+        },
+        {
+          "w": "drops",
+          "t": 6.38,
+          "e": 6.78,
+          "f": 191
+        },
+        {
+          "w": "throughput",
+          "t": 6.78,
+          "e": 7.38,
+          "f": 203
+        },
+        {
+          "w": "to",
+          "t": 7.38,
+          "e": 7.6,
+          "f": 221
+        },
+        {
+          "w": "56",
+          "t": 7.6,
+          "e": 8.14,
+          "f": 228
+        },
+        {
+          "w": "through",
+          "t": 8.14,
+          "e": 8.54,
+          "f": 244
+        },
+        {
+          "w": "70",
+          "t": 8.54,
+          "e": 9.0,
+          "f": 256
+        },
+        {
+          "w": "tokens",
+          "t": 9.0,
+          "e": 9.4,
+          "f": 270
+        },
+        {
+          "w": "per",
+          "t": 9.4,
+          "e": 9.72,
+          "f": 282
+        },
+        {
+          "w": "second,",
+          "t": 9.72,
+          "e": 10.1,
+          "f": 292
+        },
+        {
+          "w": "proving",
+          "t": 10.56,
+          "e": 10.8,
+          "f": 317
+        },
+        {
+          "w": "that",
+          "t": 10.8,
+          "e": 11.06,
+          "f": 324
+        },
+        {
+          "w": "skipping",
+          "t": 11.06,
+          "e": 11.42,
+          "f": 332
+        },
+        {
+          "w": "the",
+          "t": 11.42,
+          "e": 11.7,
+          "f": 343
+        },
+        {
+          "w": "looped",
+          "t": 11.7,
+          "e": 12.08,
+          "f": 351
+        },
+        {
+          "w": "core",
+          "t": 12.08,
+          "e": 12.34,
+          "f": 362
+        },
+        {
+          "w": "requires",
+          "t": 12.34,
+          "e": 12.84,
+          "f": 370
+        },
+        {
+          "w": "a",
+          "t": 12.84,
+          "e": 13.12,
+          "f": 385
+        },
+        {
+          "w": "trained",
+          "t": 13.12,
+          "e": 13.46,
+          "f": 394
+        },
+        {
+          "w": "head.",
+          "t": 13.46,
+          "e": 13.84,
+          "f": 404
+        },
+        {
+          "w": "Second,",
+          "t": 14.14,
+          "e": 14.5,
+          "f": 424
+        },
+        {
+          "w": "matrix",
+          "t": 14.92,
+          "e": 15.2,
+          "f": 448
+        },
+        {
+          "w": "core",
+          "t": 15.2,
+          "e": 15.64,
+          "f": 456
+        },
+        {
+          "w": "verification",
+          "t": 15.64,
+          "e": 16.28,
+          "f": 469
+        },
+        {
+          "w": "and",
+          "t": 16.28,
+          "e": 16.68,
+          "f": 488
+        },
+        {
+          "w": "single",
+          "t": 16.68,
+          "e": 17.06,
+          "f": 500
+        },
+        {
+          "w": "token",
+          "t": 17.06,
+          "e": 17.48,
+          "f": 512
+        },
+        {
+          "w": "dot",
+          "t": 17.48,
+          "e": 17.76,
+          "f": 524
+        },
+        {
+          "w": "products",
+          "t": 17.76,
+          "e": 18.34,
+          "f": 533
+        },
+        {
+          "w": "round",
+          "t": 18.34,
+          "e": 18.6,
+          "f": 550
+        },
+        {
+          "w": "floats",
+          "t": 18.6,
+          "e": 19.0,
+          "f": 558
+        },
+        {
+          "w": "slightly",
+          "t": 19.0,
+          "e": 19.52,
+          "f": 570
+        },
+        {
+          "w": "differently",
+          "t": 19.52,
+          "e": 20.02,
+          "f": 586
+        },
+        {
+          "w": "on",
+          "t": 20.02,
+          "e": 20.36,
+          "f": 601
+        },
+        {
+          "w": "nearties,",
+          "t": 20.36,
+          "e": 21.04,
+          "f": 611
+        },
+        {
+          "w": "passing",
+          "t": 21.52,
+          "e": 21.84,
+          "f": 646
+        },
+        {
+          "w": "verify",
+          "t": 21.84,
+          "e": 22.22,
+          "f": 655
+        },
+        {
+          "w": "exact",
+          "t": 22.22,
+          "e": 22.92,
+          "f": 667
+        },
+        {
+          "w": "switches",
+          "t": 22.92,
+          "e": 23.54,
+          "f": 688
+        },
+        {
+          "w": "verification",
+          "t": 23.54,
+          "e": 24.14,
+          "f": 706
+        },
+        {
+          "w": "to",
+          "t": 24.14,
+          "e": 24.58,
+          "f": 724
+        },
+        {
+          "w": "per",
+          "t": 24.58,
+          "e": 24.76,
+          "f": 737
+        },
+        {
+          "w": "token",
+          "t": 24.76,
+          "e": 25.12,
+          "f": 743
+        },
+        {
+          "w": "dot",
+          "t": 25.12,
+          "e": 25.38,
+          "f": 754
+        },
+        {
+          "w": "products",
+          "t": 25.38,
+          "e": 25.88,
+          "f": 761
+        },
+        {
+          "w": "and",
+          "t": 25.88,
+          "e": 26.08,
+          "f": 776
+        },
+        {
+          "w": "restores",
+          "t": 26.08,
+          "e": 26.6,
+          "f": 782
+        },
+        {
+          "w": "128",
+          "t": 26.6,
+          "e": 27.6,
+          "f": 798
+        },
+        {
+          "w": "of",
+          "t": 27.6,
+          "e": 28.06,
+          "f": 828
+        },
+        {
+          "w": "128",
+          "t": 28.06,
+          "e": 29.02,
+          "f": 842
+        },
+        {
+          "w": "exact",
+          "t": 29.02,
+          "e": 29.66,
+          "f": 871
+        },
+        {
+          "w": "parity.",
+          "t": 29.66,
+          "e": 30.2,
+          "f": 890
+        }
+      ],
+      "whisperText": "Two limits are worth stating plainly. First, untrained four-layer self-drafting with zero extra weights drops throughput to 56 through 70 tokens per second, proving that skipping the looped core requires a trained head. Second, matrix core verification and single token dot products round floats slightly differently on nearties, passing verify exact switches verification to per token dot products and restores 128 of 128 exact parity."
+    },
+    {
+      "index": 7,
+      "id": "s08_minsky_cow",
+      "title": "Sixty-four live sessions in 96 megabytes",
+      "speaker": "narrator",
+      "startSec": 215.5867,
+      "speechStartSec": 215.6667,
+      "speechEndSec": 250.0667,
+      "endSec": 251.1309,
+      "durationSec": 35.5442,
+      "wavDurationSec": 34.6442,
+      "startFrame": 6468,
+      "speechStartFrame": 6470,
+      "speechEndFrame": 7502,
+      "endFrame": 7534,
+      "durationInFrames": 1066,
+      "spokenText": "Finally, freeing eight and a half gigabytes unlocks multi-branch serving that neither llama dot C P P nor v L L M handles natively on this hybrid. Inkling mixes forty sliding-window caches, eight global caches, and three point seven megabytes of convolution state. Cloning sixty-four sessions takes over six gigabytes. Our Minsky copy-on-write pool deduplicates shared prefixes into ninety-six megabytes, rolling back in three point eight microseconds with zero logit error.",
+      "words": [
+        {
+          "w": "Finally,",
+          "t": 0.0,
+          "e": 0.42,
+          "f": 0
+        },
+        {
+          "w": "freeing",
+          "t": 0.68,
+          "e": 1.02,
+          "f": 20
+        },
+        {
+          "w": "eight",
+          "t": 1.02,
+          "e": 1.32,
+          "f": 31
+        },
+        {
+          "w": "and",
+          "t": 1.32,
+          "e": 1.52,
+          "f": 40
+        },
+        {
+          "w": "a",
+          "t": 1.52,
+          "e": 1.62,
+          "f": 46
+        },
+        {
+          "w": "half",
+          "t": 1.62,
+          "e": 1.92,
+          "f": 49
+        },
+        {
+          "w": "gigabytes",
+          "t": 1.92,
+          "e": 2.38,
+          "f": 58
+        },
+        {
+          "w": "unlocks",
+          "t": 2.38,
+          "e": 3.18,
+          "f": 71
+        },
+        {
+          "w": "multi",
+          "t": 3.18,
+          "e": 3.7,
+          "f": 95
+        },
+        {
+          "w": "-branch",
+          "t": 3.7,
+          "e": 4.02,
+          "f": 111
+        },
+        {
+          "w": "serving",
+          "t": 4.02,
+          "e": 4.5,
+          "f": 121
+        },
+        {
+          "w": "that",
+          "t": 4.5,
+          "e": 4.74,
+          "f": 135
+        },
+        {
+          "w": "neither",
+          "t": 4.74,
+          "e": 5.08,
+          "f": 142
+        },
+        {
+          "w": "llama",
+          "t": 5.08,
+          "e": 5.54,
+          "f": 152
+        },
+        {
+          "w": ".cpp",
+          "t": 5.54,
+          "e": 6.72,
+          "f": 166
+        },
+        {
+          "w": "nor",
+          "t": 6.72,
+          "e": 7.12,
+          "f": 202
+        },
+        {
+          "w": "VLLM",
+          "t": 7.12,
+          "e": 8.46,
+          "f": 214
+        },
+        {
+          "w": "handles",
+          "t": 8.46,
+          "e": 8.84,
+          "f": 254
+        },
+        {
+          "w": "natively",
+          "t": 8.84,
+          "e": 9.52,
+          "f": 265
+        },
+        {
+          "w": "on",
+          "t": 9.52,
+          "e": 9.76,
+          "f": 286
+        },
+        {
+          "w": "this",
+          "t": 9.76,
+          "e": 9.96,
+          "f": 293
+        },
+        {
+          "w": "hybrid.",
+          "t": 9.96,
+          "e": 10.4,
+          "f": 299
+        },
+        {
+          "w": "Inkling",
+          "t": 10.94,
+          "e": 11.28,
+          "f": 328
+        },
+        {
+          "w": "mixes",
+          "t": 11.28,
+          "e": 11.68,
+          "f": 338
+        },
+        {
+          "w": "40",
+          "t": 11.68,
+          "e": 12.16,
+          "f": 350
+        },
+        {
+          "w": "sliding",
+          "t": 12.16,
+          "e": 12.8,
+          "f": 365
+        },
+        {
+          "w": "window",
+          "t": 12.8,
+          "e": 13.28,
+          "f": 384
+        },
+        {
+          "w": "caches,",
+          "t": 13.28,
+          "e": 13.84,
+          "f": 398
+        },
+        {
+          "w": "eight",
+          "t": 14.38,
+          "e": 14.6,
+          "f": 431
+        },
+        {
+          "w": "global",
+          "t": 14.6,
+          "e": 15.04,
+          "f": 438
+        },
+        {
+          "w": "caches,",
+          "t": 15.04,
+          "e": 15.62,
+          "f": 451
+        },
+        {
+          "w": "and",
+          "t": 15.84,
+          "e": 16.14,
+          "f": 475
+        },
+        {
+          "w": "3",
+          "t": 16.14,
+          "e": 16.48,
+          "f": 484
+        },
+        {
+          "w": ".7",
+          "t": 16.48,
+          "e": 17.22,
+          "f": 494
+        },
+        {
+          "w": "megabytes",
+          "t": 17.22,
+          "e": 17.8,
+          "f": 517
+        },
+        {
+          "w": "of",
+          "t": 17.8,
+          "e": 18.04,
+          "f": 534
+        },
+        {
+          "w": "convolution",
+          "t": 18.04,
+          "e": 18.58,
+          "f": 541
+        },
+        {
+          "w": "state.",
+          "t": 18.58,
+          "e": 19.24,
+          "f": 557
+        },
+        {
+          "w": "Cloning",
+          "t": 19.8,
+          "e": 20.06,
+          "f": 594
+        },
+        {
+          "w": "64",
+          "t": 20.06,
+          "e": 20.72,
+          "f": 602
+        },
+        {
+          "w": "sessions",
+          "t": 20.72,
+          "e": 21.48,
+          "f": 622
+        },
+        {
+          "w": "takes",
+          "t": 21.48,
+          "e": 21.72,
+          "f": 644
+        },
+        {
+          "w": "over",
+          "t": 21.72,
+          "e": 22.08,
+          "f": 652
+        },
+        {
+          "w": "six",
+          "t": 22.08,
+          "e": 22.5,
+          "f": 662
+        },
+        {
+          "w": "gigabytes.",
+          "t": 22.5,
+          "e": 22.98,
+          "f": 675
+        },
+        {
+          "w": "Our",
+          "t": 22.98,
+          "e": 23.7,
+          "f": 689
+        },
+        {
+          "w": "minskie",
+          "t": 23.7,
+          "e": 24.24,
+          "f": 711
+        },
+        {
+          "w": "copy",
+          "t": 24.24,
+          "e": 24.6,
+          "f": 727
+        },
+        {
+          "w": "on",
+          "t": 24.6,
+          "e": 24.88,
+          "f": 738
+        },
+        {
+          "w": "right",
+          "t": 24.88,
+          "e": 25.1,
+          "f": 746
+        },
+        {
+          "w": "pool",
+          "t": 25.1,
+          "e": 25.5,
+          "f": 753
+        },
+        {
+          "w": "deduplicates",
+          "t": 25.5,
+          "e": 26.54,
+          "f": 765
+        },
+        {
+          "w": "shared",
+          "t": 26.54,
+          "e": 26.86,
+          "f": 796
+        },
+        {
+          "w": "prefixes",
+          "t": 26.86,
+          "e": 27.58,
+          "f": 806
+        },
+        {
+          "w": "into",
+          "t": 27.58,
+          "e": 27.96,
+          "f": 827
+        },
+        {
+          "w": "96",
+          "t": 27.96,
+          "e": 28.72,
+          "f": 839
+        },
+        {
+          "w": "megabytes,",
+          "t": 28.72,
+          "e": 29.5,
+          "f": 862
+        },
+        {
+          "w": "rolling",
+          "t": 29.86,
+          "e": 30.22,
+          "f": 896
+        },
+        {
+          "w": "back",
+          "t": 30.22,
+          "e": 30.54,
+          "f": 907
+        },
+        {
+          "w": "in",
+          "t": 30.54,
+          "e": 30.82,
+          "f": 916
+        },
+        {
+          "w": "3",
+          "t": 30.82,
+          "e": 31.16,
+          "f": 925
+        },
+        {
+          "w": ".8",
+          "t": 31.16,
+          "e": 31.78,
+          "f": 935
+        },
+        {
+          "w": "microseconds",
+          "t": 31.78,
+          "e": 32.68,
+          "f": 953
+        },
+        {
+          "w": "with",
+          "t": 32.68,
+          "e": 32.94,
+          "f": 980
+        },
+        {
+          "w": "zero",
+          "t": 32.94,
+          "e": 33.38,
+          "f": 988
+        },
+        {
+          "w": "low",
+          "t": 33.38,
+          "e": 33.72,
+          "f": 1001
+        },
+        {
+          "w": "jit",
+          "t": 33.72,
+          "e": 34.08,
+          "f": 1012
+        },
+        {
+          "w": "error.",
+          "t": 34.08,
+          "e": 34.36,
+          "f": 1022
+        }
+      ],
+      "whisperText": "Finally, freeing eight and a half gigabytes unlocks multi-branch serving that neither llama.cpp nor VLLM handles natively on this hybrid. Inkling mixes 40 sliding window caches, eight global caches, and 3.7 megabytes of convolution state. Cloning 64 sessions takes over six gigabytes. Our minskie copy on right pool deduplicates shared prefixes into 96 megabytes, rolling back in 3.8 microseconds with zero low jit error."
+    },
+    {
+      "index": 8,
+      "id": "s09_summary_gates",
+      "title": "One card, zero spills, full receipts",
+      "speaker": "narrator",
+      "startSec": 251.1309,
+      "speechStartSec": 251.1309,
+      "speechEndSec": 273.1909,
+      "endSec": 274.922,
+      "durationSec": 23.7912,
+      "wavDurationSec": 22.2912,
+      "startFrame": 7534,
+      "speechStartFrame": 7534,
+      "speechEndFrame": 8196,
+      "endFrame": 8248,
+      "durationInFrames": 714,
+      "spokenText": "On one RTX thirty-ninety: one hundred sixty-two point seven plain, two hundred twenty-eight speculative, and sixty-four warm slots rolling back in under four microseconds. Every kernel builds across six GPU architectures with zero register spills and zero memory errors. Full code and raw JSON receipts are in the repo.",
+      "words": [
+        {
+          "w": "On",
+          "t": 0.0,
+          "e": 0.12,
+          "f": 0
+        },
+        {
+          "w": "one",
+          "t": 0.12,
+          "e": 0.44,
+          "f": 4
+        },
+        {
+          "w": "RTX",
+          "t": 0.44,
+          "e": 0.98,
+          "f": 13
+        },
+        {
+          "w": "3090,",
+          "t": 0.98,
+          "e": 2.0,
+          "f": 29
+        },
+        {
+          "w": "162",
+          "t": 2.32,
+          "e": 3.6,
+          "f": 70
+        },
+        {
+          "w": ".7",
+          "t": 3.6,
+          "e": 4.34,
+          "f": 108
+        },
+        {
+          "w": "plane,",
+          "t": 4.34,
+          "e": 4.74,
+          "f": 130
+        },
+        {
+          "w": "228",
+          "t": 5.08,
+          "e": 6.16,
+          "f": 152
+        },
+        {
+          "w": "speculative,",
+          "t": 6.16,
+          "e": 6.88,
+          "f": 185
+        },
+        {
+          "w": "and",
+          "t": 7.14,
+          "e": 7.22,
+          "f": 214
+        },
+        {
+          "w": "64",
+          "t": 7.22,
+          "e": 7.84,
+          "f": 217
+        },
+        {
+          "w": "warm",
+          "t": 7.84,
+          "e": 8.28,
+          "f": 235
+        },
+        {
+          "w": "slots",
+          "t": 8.28,
+          "e": 8.84,
+          "f": 248
+        },
+        {
+          "w": "rolling",
+          "t": 8.84,
+          "e": 9.24,
+          "f": 265
+        },
+        {
+          "w": "back",
+          "t": 9.24,
+          "e": 9.54,
+          "f": 277
+        },
+        {
+          "w": "in",
+          "t": 9.54,
+          "e": 9.78,
+          "f": 286
+        },
+        {
+          "w": "under",
+          "t": 9.78,
+          "e": 10.06,
+          "f": 293
+        },
+        {
+          "w": "four",
+          "t": 10.06,
+          "e": 10.38,
+          "f": 302
+        },
+        {
+          "w": "microseconds,",
+          "t": 10.38,
+          "e": 11.26,
+          "f": 311
+        },
+        {
+          "w": "every",
+          "t": 11.72,
+          "e": 12.04,
+          "f": 352
+        },
+        {
+          "w": "kernel",
+          "t": 12.04,
+          "e": 12.42,
+          "f": 361
+        },
+        {
+          "w": "builds",
+          "t": 12.42,
+          "e": 12.8,
+          "f": 373
+        },
+        {
+          "w": "across",
+          "t": 12.8,
+          "e": 13.14,
+          "f": 384
+        },
+        {
+          "w": "6",
+          "t": 13.14,
+          "e": 13.6,
+          "f": 394
+        },
+        {
+          "w": "GPU",
+          "t": 13.6,
+          "e": 14.14,
+          "f": 408
+        },
+        {
+          "w": "architectures",
+          "t": 14.14,
+          "e": 15.02,
+          "f": 424
+        },
+        {
+          "w": "with",
+          "t": 15.02,
+          "e": 15.28,
+          "f": 451
+        },
+        {
+          "w": "zero",
+          "t": 15.28,
+          "e": 15.7,
+          "f": 458
+        },
+        {
+          "w": "register",
+          "t": 15.7,
+          "e": 16.3,
+          "f": 471
+        },
+        {
+          "w": "spills",
+          "t": 16.3,
+          "e": 16.84,
+          "f": 489
+        },
+        {
+          "w": "and",
+          "t": 16.84,
+          "e": 17.1,
+          "f": 505
+        },
+        {
+          "w": "zero",
+          "t": 17.1,
+          "e": 17.52,
+          "f": 513
+        },
+        {
+          "w": "memory",
+          "t": 17.52,
+          "e": 17.96,
+          "f": 526
+        },
+        {
+          "w": "errors.",
+          "t": 17.96,
+          "e": 18.42,
+          "f": 539
+        },
+        {
+          "w": "Full",
+          "t": 18.98,
+          "e": 19.22,
+          "f": 569
+        },
+        {
+          "w": "code",
+          "t": 19.22,
+          "e": 19.62,
+          "f": 577
+        },
+        {
+          "w": "and",
+          "t": 19.62,
+          "e": 19.88,
+          "f": 589
+        },
+        {
+          "w": "raw",
+          "t": 19.88,
+          "e": 20.16,
+          "f": 596
+        },
+        {
+          "w": "JSON",
+          "t": 20.16,
+          "e": 20.6,
+          "f": 605
+        },
+        {
+          "w": "receipts",
+          "t": 20.6,
+          "e": 21.26,
+          "f": 618
+        },
+        {
+          "w": "are",
+          "t": 21.26,
+          "e": 21.36,
+          "f": 638
+        },
+        {
+          "w": "in",
+          "t": 21.36,
+          "e": 21.48,
+          "f": 641
+        },
+        {
+          "w": "the",
+          "t": 21.48,
+          "e": 21.6,
+          "f": 644
+        },
+        {
+          "w": "repo.",
+          "t": 21.6,
+          "e": 21.94,
+          "f": 648
+        }
+      ],
+      "whisperText": "On one RTX 3090, 162.7 plane, 228 speculative, and 64 warm slots rolling back in under four microseconds, every kernel builds across 6 GPU architectures with zero register spills and zero memory errors. Full code and raw JSON receipts are in the repo."
     }
   ]
 }
