@@ -33,13 +33,17 @@ jobs:
       - name: Run Rust CLI tests
         run: |
           CARGO_TARGET_DIR=/tmp/eureka-ci-cargo cargo test --manifest-path cli/eureka/Cargo.toml
-      - name: Run Effortless Eureka dispatch_table_v2 C11 tests (ASan/UBSan + GCC -Werror)
+      - name: Run C11 dispatch_table_v2 & Minsky tests (ASan/UBSan + GCC -Werror)
         run: |
-          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-            -Ihost tests/test_ee_dispatch_v2.c -lm -ldl -o /tmp/test_ee_dispatch_v2_asan
-          /tmp/test_ee_dispatch_v2_asan
-          gcc -std=c11 -O2 -Wall -Wextra -Werror -Ihost tests/test_ee_dispatch_v2.c -lm -ldl -o /tmp/test_ee_dispatch_v2_gcc
-          /tmp/test_ee_dispatch_v2_gcc
+          for t in test_ee_dispatch_v2 test_minsky_reg test_minsky_jump; do
+            clang -std=c11 -O1 -g -Wall -Wextra -Werror -Wno-unused-function \
+              -fsanitize=address,undefined -fno-sanitize-recover=all \
+              -Ihost "tests/${t}.c" -lm -ldl -o "/tmp/${t}_asan"
+            "/tmp/${t}_asan"
+            gcc -std=c11 -O2 -Wall -Wextra -Werror -Wno-unused-function \
+              -Ihost "tests/${t}.c" -lm -ldl -o "/tmp/${t}_gcc"
+            "/tmp/${t}_gcc"
+          done
       - name: Verify Windows build.ps1 source manifest integrity
         run: |
           python3 - <<'PYEOF'
