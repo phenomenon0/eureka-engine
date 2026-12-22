@@ -11,6 +11,7 @@
 //   - Explicit prefix_boundary_tokens / LLB_PREFIX_BOUNDARY support + O(1) directory-indexed lookup
 #ifndef LLB_COWRIE_H
 #define LLB_COWRIE_H
+#define LLB_COWRIE_INCLUDED 1
 
 #include "eureka_cowrie.h"
 #include <dirent.h>
@@ -81,8 +82,20 @@ static CowrieIdxEntry cowrie_idx_entries[COWRIE_IDX_MAX_FILES];
 static u32 cowrie_idx_n;
 static u32 cowrie_idx_ks[COWRIE_IDX_MAX_KS]; // sorted descending
 static u32 cowrie_idx_nk;
-static time_t cowrie_idx_mtime;
+static struct timespec cowrie_idx_mtim;
 static int cowrie_idx_loaded;
+
+static inline struct timespec cowrie_stat_mtim(const struct stat* st) {
+#if defined(__APPLE__)
+  return st->st_mtimespec;
+#else
+  return st->st_mtim;
+#endif
+}
+
+static inline int cowrie_timespec_eq(struct timespec a, struct timespec b) {
+  return a.tv_sec == b.tv_sec && a.tv_nsec == b.tv_nsec;
+}
 
 typedef struct {
   char magic[4];      // "EUSP"
@@ -250,8 +263,9 @@ static bool cowrie_parse_sp_filename(const char* name, char out_pfx16[17], u32* 
 static void cowrie_idx_refresh(const char* dir) {
   struct stat dst;
   if (stat(dir, &dst) != 0) return;
+  struct timespec cur_mtim = cowrie_stat_mtim(&dst);
   pthread_mutex_lock(&cowrie_idx_mu);
-  if (cowrie_idx_loaded && dst.st_mtime == cowrie_idx_mtime) {
+  if (cowrie_idx_loaded && cowrie_timespec_eq(cur_mtim, cowrie_idx_mtim)) {
     pthread_mutex_unlock(&cowrie_idx_mu);
     return;
   }
@@ -269,7 +283,7 @@ static void cowrie_idx_refresh(const char* dir) {
     }
     closedir(dp);
   }
-  cowrie_idx_mtime = dst.st_mtime;
+  cowrie_idx_mtim = cur_mtim;
   cowrie_idx_loaded = 1;
   pthread_mutex_unlock(&cowrie_idx_mu);
 }
@@ -279,7 +293,7 @@ static void cowrie_idx_record(const char* dir, u32 K, const char* doc_cid) {
   int have_st = (stat(dir, &dst) == 0);
   pthread_mutex_lock(&cowrie_idx_mu);
   cowrie_idx_insert_locked(K, doc_cid);
-  if (have_st) cowrie_idx_mtime = dst.st_mtime;
+  if (have_st) cowrie_idx_mtim = cowrie_stat_mtim(&dst);
   cowrie_idx_loaded = 1;
   pthread_mutex_unlock(&cowrie_idx_mu);
 }
@@ -341,7 +355,14 @@ static bool cowrie_try_arm_candidate(
   }
   EurekaStateHdr hdr;
   memcpy(&hdr, data, sizeof hdr);
-  if (memcmp(hdr.magic, "EUSP", 4) != 0 || hdr.version != 1 || hdr.pos != K) {
+  if (memcmp(hdr.magic, "EUSP", 4) != 0 || hdr.version != 1 || hdr.pos != K
+      || hdr.nl != cowrie_nl || hdr.kv_type != llb_kv_type) {
+    cowrie_api->sp_close(h);
+    return false;
+  }
+  size_t meta_min = sizeof(EurekaStateHdr) + (size_t)K * sizeof(u32)
+      + (size_t)hdr.nl + (size_t)hdr.nl * sizeof(u32);
+  if (dlen < meta_min) {
     cowrie_api->sp_close(h);
     return false;
   }
@@ -354,7 +375,7 @@ static bool cowrie_try_arm_candidate(
   cowrie_arm_h = h;
   cowrie_arm_K = K;
   cowrie_arm_t0 = t0;
-  cowrie_arm_layer_off = sizeof(EurekaStateHdr) + (size_t)K * sizeof(u32) + hdr.nl + (size_t)hdr.nl * sizeof(u32);
+  cowrie_arm_layer_off = meta_min;
   snprintf(cowrie_arm_path, sizeof cowrie_arm_path, "%s", path);
   return true;
 }
@@ -534,33 +555,82 @@ static void cowrie_pfx_plan_save(const u32* ids, u32 n, u32 restored_start) {
   cowrie_save_K = K;
 }
 
+static void cowrie_disarm_restore(const char* reason) {
+  fprintf(stderr, "cowrie: %s — disarming StatePage restore and falling back cleanly\n",
+          reason ? reason : "invalid StatePage");
+  if (cowrie_arm_h) {
+    if (cowrie_api && cowrie_api->sp_close) {
+      cowrie_api->sp_close(cowrie_arm_h);
+    }
+    cowrie_arm_h = NULL;
+  }
+  cowrie_arm_K = 0;
+  cowrie_arm_layer_off = 0;
+}
+
+// Disarm any armed restore handle and abort any partial multi-layer save accumulator
+// when Minsky stack rewinding (POP / RESET) invalidates in-flight layer positions.
+static inline void cowrie_on_minsky_rewind(void) {
+  if (cowrie_arm_h) {
+    if (cowrie_api && cowrie_api->sp_close) {
+      cowrie_api->sp_close(cowrie_arm_h);
+    }
+    cowrie_arm_h = NULL;
+  }
+  cowrie_arm_K = 0;
+  cowrie_arm_layer_off = 0;
+  if (cowrie_save_buf) {
+    free(cowrie_save_buf);
+    cowrie_save_buf = NULL;
+  }
+  cowrie_save_len = 0;
+  cowrie_save_K = 0;
+  cowrie_save_layers_done = 0;
+}
+
 static void cowrie_restore_layer(u32 i, bool full, u32 pos, LlbShape sh) {
   if (!cowrie_arm_h || pos != cowrie_arm_K) return;
   const uint8_t* data = cowrie_api->sp_data(cowrie_arm_h);
   size_t dlen = cowrie_api->sp_len(cowrie_arm_h);
+  if (!data || dlen < sizeof(EurekaStateHdr)) {
+    cowrie_disarm_restore("StatePage truncated (header)");
+    return;
+  }
   EurekaStateHdr hdr;
   memcpy(&hdr, data, sizeof hdr);
-  if (hdr.nl != cowrie_nl || hdr.kv_type != llb_kv_type
+  if (hdr.nl != cowrie_nl || i >= hdr.nl || hdr.kv_type != llb_kv_type
       || hdr.d != sh.d || hdr.nh != sh.nh || hdr.nkv != sh.nkv || hdr.hd != sh.hd
       || hdr.lkh != sh.lkh || hdr.lvh != sh.lvh || hdr.sd != sh.sd) {
-    err_fail("cowrie: StatePage shape or kv_type mismatch");
+    cowrie_disarm_restore("StatePage shape or kv_type mismatch");
+    return;
+  }
+  size_t meta_min = sizeof(EurekaStateHdr) + (size_t)hdr.pos * sizeof(u32)
+      + (size_t)hdr.nl + (size_t)hdr.nl * sizeof(u32);
+  if (dlen < meta_min) {
+    cowrie_disarm_restore("StatePage truncated (metadata)");
+    return;
   }
   const uint8_t* is_full_arr = data + sizeof(EurekaStateHdr) + (size_t)hdr.pos * sizeof(u32);
-  const u32* r_arr = (const u32*)(is_full_arr + hdr.nl);
+  const uint8_t* r_arr_bytes = is_full_arr + hdr.nl;
   if ((is_full_arr[i] != 0) != full) {
-    err_fail("cowrie: StatePage layer type mismatch");
+    cowrie_disarm_restore("StatePage layer type mismatch");
+    return;
   }
 
   if (full) {
     pass_kv(i, pos, sh);
     size_t rbytes = llb_kv_row_bytes((size_t)sh.nkv * sh.hd);
     size_t kv_bytes = (size_t)hdr.pos * rbytes;
-    if (cowrie_arm_layer_off + 2 * kv_bytes > dlen) err_fail("cowrie: StatePage truncated (KV)");
+    if (kv_bytes > dlen / 2u || cowrie_arm_layer_off > dlen - 2u * kv_bytes) {
+      cowrie_disarm_restore("StatePage truncated (KV)");
+      return;
+    }
     if (!llb_write(pass_kc[i], data + cowrie_arm_layer_off, kv_bytes)
         || !llb_write(pass_vc[i], data + cowrie_arm_layer_off + kv_bytes, kv_bytes)) {
-      err_fail("cowrie: StatePage DMA restore failed (KV)");
+      cowrie_disarm_restore("StatePage DMA restore failed (KV)");
+      return;
     }
-    cowrie_arm_layer_off += 2 * kv_bytes;
+    cowrie_arm_layer_off += 2u * kv_bytes;
   } else {
     u32 cv = 2 * sh.lkh * sh.sd + sh.lvh * sh.sd;
     size_t nb = 4 * (size_t)cv * 4;
@@ -569,12 +639,18 @@ static void cowrie_restore_layer(u32 i, bool full, u32 pos, LlbShape sh) {
       pass_b[i] = pass_zero(4 * (size_t)cv);
       pass_S[i] = pass_zero((size_t)sh.lvh * sh.sd * sh.sd);
     }
-    if (cowrie_arm_layer_off + nb + ns > dlen) err_fail("cowrie: StatePage truncated (GDN)");
+    if (nb > dlen || ns > dlen - nb || cowrie_arm_layer_off > dlen - (nb + ns)) {
+      cowrie_disarm_restore("StatePage truncated (GDN)");
+      return;
+    }
     if (!llb_write(pass_b[i], data + cowrie_arm_layer_off, nb)
         || !llb_write(pass_S[i], data + cowrie_arm_layer_off + nb, ns)) {
-      err_fail("cowrie: StatePage DMA restore failed (GDN)");
+      cowrie_disarm_restore("StatePage DMA restore failed (GDN)");
+      return;
     }
-    pass_r[i] = r_arr[i];
+    u32 r_val = 0;
+    memcpy(&r_val, r_arr_bytes + (size_t)i * sizeof(u32), sizeof(u32));
+    pass_r[i] = r_val;
     cowrie_arm_layer_off += nb + ns;
   }
   pass_on[i] = true;
@@ -588,6 +664,7 @@ static void cowrie_restore_layer(u32 i, bool full, u32 pos, LlbShape sh) {
     cowrie_api->sp_close(cowrie_arm_h);
     cowrie_arm_h = NULL;
     cowrie_arm_K = 0;
+    cowrie_arm_layer_off = 0;
   }
 }
 
@@ -668,9 +745,10 @@ static void cowrie_save_layer(u32 i, bool full, u32 pos, LlbShape sh) {
   if (!cowrie_save_buf) return;
 
   uint8_t* is_full_arr = cowrie_save_buf + cowrie_save_meta_off;
-  u32* r_arr = (u32*)(is_full_arr + cowrie_nl);
+  uint8_t* r_arr_bytes = is_full_arr + cowrie_nl;
   is_full_arr[i] = full ? 1 : 0;
-  r_arr[i] = full ? 0 : pass_r[i];
+  u32 r_val = full ? 0u : pass_r[i];
+  memcpy(r_arr_bytes + (size_t)i * sizeof(u32), &r_val, sizeof(u32));
 
   if (full) {
     size_t kv_bytes = (size_t)pos * llb_kv_row_bytes((size_t)sh.nkv * sh.hd);

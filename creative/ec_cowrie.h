@@ -27,9 +27,9 @@ extern "C" {
 #define EC_COWRIE_BIT_TAINTED        0x80u
 #define EC_COWRIE_EPI_OBSERVED       0x01u
 
-// StatePage kv_quant domain tags matching cowrie.h + Creative Engine tensor domains
-#define EC_COWRIE_KV_BF16            0u
-#define EC_COWRIE_KV_DAG_NODEVAL     1u
+// StatePage kv_quant domain tags matching cowrie.h (SPEC.md §3.3) + Creative Engine tensor domains
+#define EC_COWRIE_KV_BF16            10u
+#define EC_COWRIE_KV_DAG_NODEVAL     14u
 #define EC_COWRIE_KV_F32             3u
 
 // Plane B lens tiers (0..3 match cowrie_project_lens; 4 selects cowrie_project_r2_compact)

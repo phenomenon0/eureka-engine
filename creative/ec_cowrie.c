@@ -51,7 +51,7 @@ static int     g_has_owner_pk = 0;
 static uint8_t g_hr_pk[32];
 static int     g_has_hr_pk    = 0;
 
-// Bounded single-use CAP_V2 nonce replay ledger (skew-guarded expiry pruning)
+// Bounded single-use CAP_V2 nonce replay ledger (fail-closed RAM fallback + durable CWNL0002)
 #define EC_NONCE_MAX 1024
 typedef struct {
   int      used;
@@ -60,7 +60,9 @@ typedef struct {
 } burned_nonce_t;
 
 static burned_nonce_t g_nonces[EC_NONCE_MAX];
-static int            g_nonce_next = 0;
+static void          *g_nonce_ledger          = NULL;
+static char           g_nonce_ledger_path[512] = {0};
+static int            g_cw_atexit_registered  = 0;
 
 #define EC_TRUST_MAX 4096
 typedef struct {
@@ -90,6 +92,7 @@ static void cw_bytes_to_hex(const uint8_t *in, size_t n, char *out);
 static void cw_mkdir_p(const char *path);
 static void cw_wal_ensure_open_locked(int create_if_missing);
 static void cw_load_owner_keys_from_env_or_dir_locked(void);
+static void cw_cleanup_atexit(void);
 
 // ===========================================================================
 // 2. Real FIPS 180-4 SHA-256 Fallback (used ONLY when libcowrie_core absent)
@@ -254,8 +257,27 @@ static void cw_load_once(void) {
   g_cw_api    = a;
   g_cw_loaded = 1;
   g_cw_shani  = a->has_shani ? (int)a->has_shani() : 0;
+  if (!g_cw_atexit_registered) {
+    g_cw_atexit_registered = 1;
+    atexit(cw_cleanup_atexit);
+  }
   cw_load_owner_keys_from_env_or_dir_locked();
   cw_wal_ensure_open_locked(0); // Replay existing <cache_dir>/trust.cwwal on startup if present
+}
+
+static void cw_cleanup_atexit(void) {
+  pthread_mutex_lock(&g_cw_mu);
+  if (g_nonce_ledger && g_cw_api && g_cw_api->nonce_ledger_close) {
+    g_cw_api->nonce_ledger_close(g_nonce_ledger);
+    g_nonce_ledger = NULL;
+    g_nonce_ledger_path[0] = '\0';
+  }
+  if (g_trust_wal && g_cw_api && g_cw_api->wal_close) {
+    g_cw_api->wal_close(g_trust_wal);
+    g_trust_wal = NULL;
+    g_trust_wal_dir[0] = '\0';
+  }
+  pthread_mutex_unlock(&g_cw_mu);
 }
 
 int ec_cowrie_init(void) {
@@ -836,12 +858,12 @@ int ec_cowrie_lease_v1_sign_json(
   CowrieBuf ob = {0};
   int rc = g_cw_api->lease_v1_sign_json(seed_32, high_risk_seed_32_or_null, (const uint8_t *)spec_json, slen, &ob);
   if (rc != 0 || !ob.data || ob.len + 1 > out_cap) {
-    if (ob.data) g_cw_api->buf_free(ob);
+    if (ob.data) eureka_cowrie_lease_buf_free(g_cw_api, ob);
     return rc > 0 ? -rc : -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
   memcpy(out_json, ob.data, ob.len);
   out_json[ob.len] = '\0';
-  g_cw_api->buf_free(ob);
+  eureka_cowrie_lease_buf_free(g_cw_api, ob);
   return 0;
 }
 
@@ -1213,36 +1235,109 @@ static const char *cw_canonical_lease_action(const char *action) {
   return action;
 }
 
-static int cw_nonce_is_burned_locked(const uint8_t nonce[16], uint64_t now_secs) {
+// Fail-closed non-evicting RAM nonce fallback:
+//   0  = fresh nonce accepted and recorded
+//  -1  = replay detected
+//  -2  = all EC_NONCE_MAX (1024) slots hold unexpired nonces (FAIL CLOSED, never evict active nonces!)
+static int cw_nonce_consume_ram_locked(
+    const uint8_t nonce[16], uint64_t expiry_unix_secs, uint64_t now_secs) {
+  int free_slot = -1;
   for (int i = 0; i < EC_NONCE_MAX; i++) {
-    if (!g_nonces[i].used) continue;
-    if (g_nonces[i].expiry_unix_secs + 30ULL < now_secs) {
-      g_nonces[i].used = 0;
+    if (!g_nonces[i].used) {
+      if (free_slot < 0) free_slot = i;
       continue;
     }
-    if (memcmp(g_nonces[i].nonce, nonce, 16) == 0) return 1;
+    if (g_nonces[i].expiry_unix_secs <= UINT64_MAX - 30ULL &&
+        g_nonces[i].expiry_unix_secs + 30ULL < now_secs) {
+      g_nonces[i].used = 0;
+      if (free_slot < 0) free_slot = i;
+      continue;
+    }
+    if (memcmp(g_nonces[i].nonce, nonce, 16) == 0) {
+      return -1;
+    }
   }
+  if (free_slot < 0) {
+    return -2;
+  }
+  g_nonces[free_slot].used = 1;
+  memcpy(g_nonces[free_slot].nonce, nonce, 16);
+  g_nonces[free_slot].expiry_unix_secs = expiry_unix_secs;
   return 0;
 }
 
-static void cw_nonce_burn_locked(const uint8_t nonce[16], uint64_t expiry_unix_secs) {
-  int slot = -1;
-  for (int i = 0; i < EC_NONCE_MAX; i++) {
-    if (!g_nonces[i].used) { slot = i; break; }
+// Durable CWNL0002 NonceLedger (when COWRIE_NONCE_LEDGER_PATH or default cache_dir ledger is available)
+// with fail-closed non-evicting RAM fallback when durable ledger symbols are absent.
+static int cw_nonce_consume_locked(
+    const uint8_t nonce[16], uint64_t expiry_unix_secs, uint64_t now_secs,
+    char *err_detail, size_t err_cap) {
+  const char *env_path = getenv("COWRIE_NONCE_LEDGER_PATH");
+  int explicit_env = (env_path && env_path[0]) ? 1 : 0;
+  int have_cwnl_api = (g_cw_loaded && g_cw_api &&
+                       g_cw_api->nonce_ledger_open &&
+                       g_cw_api->nonce_ledger_consume &&
+                       g_cw_api->nonce_ledger_close) ? 1 : 0;
+
+  if (explicit_env && !have_cwnl_api) {
+    snprintf(err_detail, err_cap, "cap_v2_nonce_ledger_unavailable");
+    return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
-  if (slot < 0) {
-    slot = g_nonce_next % EC_NONCE_MAX;
-    g_nonce_next = (slot + 1) % EC_NONCE_MAX;
+
+  if (have_cwnl_api && (explicit_env || g_cache_dir[0])) {
+    char target_path[512] = {0};
+    if (explicit_env) {
+      if (snprintf(target_path, sizeof target_path, "%s", env_path) >= (int)sizeof target_path) {
+        snprintf(err_detail, err_cap, "cap_v2_nonce_ledger_path_too_long");
+        return -EC_COWRIE_ERR_INVALID_CONTRACT;
+      }
+    } else {
+      cw_mkdir_p(g_cache_dir);
+      if (snprintf(target_path, sizeof target_path, "%s/nonces.cwnl", g_cache_dir) >= (int)sizeof target_path) {
+        snprintf(err_detail, err_cap, "cap_v2_nonce_ledger_path_too_long");
+        return -EC_COWRIE_ERR_INVALID_CONTRACT;
+      }
+    }
+
+    if (g_nonce_ledger && strcmp(g_nonce_ledger_path, target_path) != 0) {
+      g_cw_api->nonce_ledger_close(g_nonce_ledger);
+      g_nonce_ledger = NULL;
+      g_nonce_ledger_path[0] = '\0';
+    }
+    if (!g_nonce_ledger) {
+      void *lh = NULL;
+      int orc = g_cw_api->nonce_ledger_open(target_path, now_secs, &lh);
+      if (orc != 0 || !lh) {
+        snprintf(err_detail, err_cap, "cap_v2_nonce_ledger_open_failed");
+        return orc > 0 ? -orc : -EC_COWRIE_ERR_IO;
+      }
+      g_nonce_ledger = lh;
+      snprintf(g_nonce_ledger_path, sizeof g_nonce_ledger_path, "%s", target_path);
+    }
+    int crc = g_cw_api->nonce_ledger_consume(g_nonce_ledger, nonce, expiry_unix_secs, now_secs);
+    if (crc == 0) return 0;
+    if (crc == EC_COWRIE_ERR_AUTH_MAC_MISMATCH) {
+      snprintf(err_detail, err_cap, "cap_v2_nonce_replayed");
+    } else {
+      snprintf(err_detail, err_cap, "cap_v2_nonce_ledger_rejected");
+    }
+    return crc > 0 ? -crc : -EC_COWRIE_ERR_AUTH_MAC_MISMATCH;
   }
-  g_nonces[slot].used = 1;
-  memcpy(g_nonces[slot].nonce, nonce, 16);
-  g_nonces[slot].expiry_unix_secs = expiry_unix_secs;
+
+  int rrc = cw_nonce_consume_ram_locked(nonce, expiry_unix_secs, now_secs);
+  if (rrc == 0) return 0;
+  if (rrc == -2) {
+    snprintf(err_detail, err_cap, "cap_v2_nonce_ledger_full");
+  } else {
+    snprintf(err_detail, err_cap, "cap_v2_nonce_replayed");
+  }
+  return -EC_COWRIE_ERR_AUTH_MAC_MISMATCH;
 }
 
 static int cw_verify_cap_v2_auth(
     const ec_cowrie_gate_auth_t *auth,
     int act_code,
     const uint8_t *tainted_cids_flat, size_t n_tainted_cids,
+    const uint8_t session_root_32[32],
     const uint8_t session_root_cid_34[34],
     uint64_t now_secs,
     char *err_detail, size_t err_cap) {
@@ -1280,15 +1375,16 @@ static int cw_verify_cap_v2_auth(
   memcpy(cbuf, auth->cap_v2_json, clen);
   cbuf[clen] = '\0';
 
-  char cid_hex[80] = {0}, nonce_hex[40] = {0}, sig_hex[144] = {0};
+  char cid_hex[80] = {0}, str_root_hex[80] = {0}, nonce_hex[40] = {0}, sig_hex[144] = {0};
   char cap_tool[128] = {0}, cap_dest[128] = {0}, cap_sess[128] = {0};
-  ec_json_get_str(cbuf, "target_cid", cid_hex, sizeof cid_hex, "");
-  ec_json_get_str(cbuf, "nonce",      nonce_hex, sizeof nonce_hex, "");
-  ec_json_get_str(cbuf, "signature",  sig_hex, sizeof sig_hex, "");
-  ec_json_get_str(cbuf, "tool",       cap_tool, sizeof cap_tool, "");
-  ec_json_get_str(cbuf, "dest",       cap_dest, sizeof cap_dest, "");
+  ec_json_get_str(cbuf, "target_cid",         cid_hex,      sizeof cid_hex,      "");
+  ec_json_get_str(cbuf, "session_taint_root", str_root_hex, sizeof str_root_hex, "");
+  ec_json_get_str(cbuf, "nonce",              nonce_hex,    sizeof nonce_hex,    "");
+  ec_json_get_str(cbuf, "signature",          sig_hex,      sizeof sig_hex,      "");
+  ec_json_get_str(cbuf, "tool",               cap_tool,     sizeof cap_tool,     "");
+  ec_json_get_str(cbuf, "dest",               cap_dest,     sizeof cap_dest,     "");
   if (!cap_dest[0]) ec_json_get_str(cbuf, "destination", cap_dest, sizeof cap_dest, "");
-  ec_json_get_str(cbuf, "sess",       cap_sess, sizeof cap_sess, "");
+  ec_json_get_str(cbuf, "sess",               cap_sess,     sizeof cap_sess,     "");
   if (!cap_sess[0]) ec_json_get_str(cbuf, "session_id", cap_sess, sizeof cap_sess, "");
   uint64_t issued_at = ec_json_get_u64(cbuf, "issued_at", 0);
   uint64_t expiry    = ec_json_get_u64(cbuf, "expiry", 0);
@@ -1310,6 +1406,28 @@ static int cw_verify_cap_v2_auth(
     return -EC_COWRIE_ERR_INVALID_CONTRACT;
   }
 
+  // Validate optional "session_taint_root" (accepts 68-hex 0x5320 CID or 64-hex raw SHA-256 root)
+  int has_session_root_claim = 0;
+  if (str_root_hex[0]) {
+    uint8_t claim_cid34[34], claim_root32[32];
+    if (cw_hex_to_bytes(str_root_hex, claim_cid34, 34)) {
+      if (memcmp(claim_cid34, session_root_cid_34, 34) != 0) {
+        snprintf(err_detail, err_cap, "cap_v2_session_taint_root_mismatch");
+        return -EC_COWRIE_ERR_AUTH_MAC_MISMATCH;
+      }
+      has_session_root_claim = 1;
+    } else if (cw_hex_to_bytes(str_root_hex, claim_root32, 32)) {
+      if (memcmp(claim_root32, session_root_32, 32) != 0) {
+        snprintf(err_detail, err_cap, "cap_v2_session_taint_root_mismatch");
+        return -EC_COWRIE_ERR_AUTH_MAC_MISMATCH;
+      }
+      has_session_root_claim = 1;
+    } else {
+      snprintf(err_detail, err_cap, "cap_v2_bad_session_taint_root");
+      return -EC_COWRIE_ERR_INVALID_CONTRACT;
+    }
+  }
+
   uint8_t target_cid[34] = {0};
   if (cid_hex[0]) {
     if (!cw_hex_to_bytes(cid_hex, target_cid, 34)) {
@@ -1322,6 +1440,8 @@ static int cw_verify_cap_v2_auth(
       snprintf(err_detail, err_cap, "cap_v2_target_cid_mismatch");
       return -EC_COWRIE_ERR_AUTH_MAC_MISMATCH;
     }
+  } else if (has_session_root_claim) {
+    memcpy(target_cid, session_root_cid_34, 34);
   } else {
     memcpy(target_cid, (n_tainted_cids == 1) ? tainted_cids_flat : session_root_cid_34, 34);
   }
@@ -1340,14 +1460,7 @@ static int cw_verify_cap_v2_auth(
     return -ah_rc;
   }
 
-  pthread_mutex_lock(&g_cw_mu);
-  int replayed = cw_nonce_is_burned_locked(nonce, now_secs);
-  pthread_mutex_unlock(&g_cw_mu);
-  if (replayed) {
-    snprintf(err_detail, err_cap, "cap_v2_nonce_replayed");
-    return -EC_COWRIE_ERR_AUTH_MAC_MISMATCH;
-  }
-
+  // Verify cryptographic signature + expiry BEFORE touching nonce ledger (prevents unauthenticated DoS)
   int vrc = g_cw_api->cap_v2_verify(
       owner_pk, target_cid, (uint8_t)act_code,
       (const uint8_t *)use_tool, strlen(use_tool),
@@ -1362,14 +1475,9 @@ static int cw_verify_cap_v2_auth(
   }
 
   pthread_mutex_lock(&g_cw_mu);
-  if (cw_nonce_is_burned_locked(nonce, now_secs)) {
-    pthread_mutex_unlock(&g_cw_mu);
-    snprintf(err_detail, err_cap, "cap_v2_nonce_replayed");
-    return -EC_COWRIE_ERR_AUTH_MAC_MISMATCH;
-  }
-  cw_nonce_burn_locked(nonce, expiry);
+  int nrc = cw_nonce_consume_locked(nonce, expiry, now_secs, err_detail, err_cap);
   pthread_mutex_unlock(&g_cw_mu);
-  return 0;
+  return nrc;
 }
 
 static int cw_verify_lease_v1_auth(
@@ -1480,7 +1588,7 @@ static int cw_verify_lease_v1_auth(
             free(pstr);
           }
         }
-        if (cp_out.data) g_cw_api->buf_free(cp_out);
+        if (cp_out.data) eureka_cowrie_lease_buf_free(g_cw_api, cp_out);
         if (!path_ok) {
           free(lbuf);
           snprintf(err_detail, err_cap, "lease_v1_path_confined");
@@ -1588,7 +1696,7 @@ int ec_cowrie_trust_gate_json(
       }
       if (auth->cap_v2_json && auth->cap_v2_json[0]) {
         if (cw_verify_cap_v2_auth(auth, act_code, tainted_cids, n_tainted_cids,
-                                  sess_root_cid_34, now_secs, auth_err, sizeof auth_err) == 0) {
+                                  sess_root_32, sess_root_cid_34, now_secs, auth_err, sizeof auth_err) == 0) {
           granted = 1;
           auth_kind = "cap_v2";
         }
