@@ -1,0 +1,394 @@
+{
+  "article_id": "inkling-2-mini-rtx3090-peak",
+  "title": "Breaking the 24 GB Ceiling on Inkling-2-Mini: Sensitivity-Tiered Quantization, MoE Speculation Width, and Microsecond CoW Rollback on RTX 3090",
+  "register": "paper",
+  "edit_kind": "descriptive",
+  "created": "2026-12-22",
+  "claims": [
+    {
+      "id": "C1",
+      "claim": "Unmodified Inkling-2-Mini-SQ-20.strata occupies 18.02 GiB on disk, leaves 2.69 GiB free VRAM on a 24 GB RTX 3090 (23.56 GiB usable), and decodes at 103.05 tok/s in M=1 CUDA-Graph microbenchmark (9.704 ms/tok) and 97.12-100.23 tok/s across five real prompts.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "warmup + median of 3 post-edit runs via bench_inkling_peak under dual GPU locks",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "103.05",
+      "counter_evidence": "Earlier SQ-20 runs on shorter synthetic harnesses reached 111.44-111.99 tok/s before unified 5-prompt harness overhead; the paired comparison uses the same binary and prompts.",
+      "falsifier": "Re-running bench_inkling_peak on Inkling-2-Mini-SQ-20.strata on RTX 3090 and observing plain M=1 CUDA-Graph throughput outside 98-108 tok/s."
+    },
+    {
+      "id": "C2",
+      "claim": "MIT Strata reference runtime on the same RTX 3090 measures 79.3-81.4 tok/s plain and 101.7 / 69.5 / 65.8 tok/s DSpark Tree-8 (Code / Math / Prose) on SQ-20.strata, and 99.8-100.0 tok/s plain with 125.2 / 112.0 / 81.1 tok/s Tree-8 on SQ-10.strata.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-06",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "locally measured MIT Strata reference baseline recorded in Eureka Campaign Chronicle",
+      "source": "./../receipts/CAMPAIGN_CHRONICLE.md",
+      "prose_token": "81.4",
+      "counter_evidence": "MIT Strata upstream updates after December 2026 may narrow the baseline gap; prompt phrasing in the earlier oracle harness differs slightly from the 5-prompt suite.",
+      "falsifier": "Re-running MIT Strata on SQ-20.strata on RTX 3090 and measuring higher baseline throughput on identical prompts."
+    },
+    {
+      "id": "C3",
+      "claim": "EUQ-LoopMix-TURBO.eukc shrinks the cartridge from 18.02 GiB to 10.86 GiB, expands free RTX 3090 VRAM from 2.69 GiB to 10.20 GiB, and raises M=1 CUDA-Graph plain decode to 162.71 tok/s (6.146 ms/tok, +57.9% over SQ-20 and 2.00x MIT Strata SQ-20).",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "warmup + median of 3 runs via bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "162.71",
+      "counter_evidence": "TURBO trades logit fidelity (64-position mean KL 0.3018 vs SQ-20, 87.50% Top-1 agreement) for speed; BALANCED (158.32 tok/s, 90.62% Top-1, KL 0.2153) is preferred when fidelity dominates.",
+      "falsifier": "Measuring M=1 CUDA-Graph throughput below 155 tok/s on TURBO.eukc on an unthrottled RTX 3090."
+    },
+    {
+      "id": "C4",
+      "claim": "EUQ-LoopMix-BALANCED.eukc occupies 12.49 GiB (8.48 GiB free VRAM), achieves 20.025 dB mean SQNR and 90.62% Top-1 agreement against SQ-20 across 64 positions (mean KL 0.2153), and decodes at 158.32 tok/s in M=1 CUDA-Graph mode.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "warmup + median of 3 runs via bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "158.32",
+      "counter_evidence": "Top-1 agreement is measured on 64 positions against SQ-20 rather than full downstream benchmark suites (HumanEval/MATH), which remain unmeasured.",
+      "falsifier": "Evaluating BALANCED.eukc against SQ-20 on the same 64-position harness and finding Top-1 agreement below 85% or KL above 0.25."
+    },
+    {
+      "id": "C5",
+      "claim": "Quantizing Inkling-2-Mini's 3x looped core (L06..L17, 36 of 48 visits = 75% of token traffic) with 2.75 bpw EUQ-Q2.5H causes 6.59x higher logit KL divergence (0.18611) than applying the same format to 1x-visited early outer layer L00 (0.02822).",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-06",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "real-weight 3x recurrence propagation sweep (M=64 embedded hidden states -> V=201,024 exact BF16 unembed)",
+      "source": "./../receipts/quant-research/llm_euq_report.md",
+      "prose_token": "6.59x",
+      "counter_evidence": "The 6.59x factor is measured across a representative 4-stage recurrence chain (L00 -> 3x L10 -> L20 -> L23); full 48-visit amplification varies by layer norm scale.",
+      "falsifier": "Observing equal or lower KL divergence when quantizing L06..L17 vs L00..L05 at 2.75 bpw."
+    },
+    {
+      "id": "C6",
+      "claim": "Online 0-SMEM warp-butterfly Block-FWHT-64 activation rotation adds 0.0000 ms overhead at K=2304 (0.0031 ms vs 0.0031 ms without rotation) while enabling 0-LDS 4-register PRMT LM4 decoding at 799.3 GB/s and DP4A-direct EUQ-H4 at 835.5 GB/s on RTX 3090.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-06",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "median of 120 CUDA-event iterations after 25 warmups in single nvcc sm_86 binary",
+      "source": "./../receipts/quant-research/llm_euq_report.md",
+      "prose_token": "835.5",
+      "counter_evidence": "At K=128 block size (Block-FWHT-128), rotation adds 0.0010 ms (0.0041 ms vs 0.0031 ms); total model bandwidth is lower than peak single-kernel Shape D bandwidth due to MoE dispatch and attention.",
+      "falsifier": "Timing euq_fwht64_q8_1_kernel on RTX 3090 at K=2304 and measuring > 0.005 ms."
+    },
+    {
+      "id": "C7",
+      "claim": "On math_128, BALANCED.eukc with DSpark-EUQ Tree-8 (Q2H K=256) reaches 228.09 tok/s (4.384 ms/tok, alpha=3.735, draft=0.620 ms, verify=15.556 ms, commit=187.9 us) with 128/128 bit-exact greedy parity against BALANCED plain decode (+70.0% over SQ-20 best 134.17 tok/s and 3.28x MIT Strata SQ-20 Math 69.5 tok/s).",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "warmup + median of 3 runs via bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "228.09",
+      "counter_evidence": "Math prompts exhibit high token predictability (alpha=3.735); high-entropy prose achieves lower acceptance (alpha=2.02-2.25) and lower speculative speedups.",
+      "falsifier": "Running bench_inkling_peak on BALANCED.eukc math_128 and observing throughput below 215 tok/s or non-matching greedy tokens."
+    },
+    {
+      "id": "C8",
+      "claim": "On code_long_256, TURBO.eukc with DSpark Q8 Tree-5 reaches 224.70 tok/s (alpha=3.312, +87.9% over SQ-20 best 119.57 tok/s), and on code_binsearch_128 reaches 218.01 tok/s with Q8 Tree-5 (216.43 tok/s with EUQ Tree-5).",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "warmup + median of 3 runs via bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "224.70",
+      "counter_evidence": "On code_long_256 without --verify-exact, fast M>1 IMMA verify diverges from M=1 DP4A plain decode at token 147/256 due to a 1-ULP FP32 sum-order tie in Q8_1 activation rounding; --verify-exact enforces 100% parity at slightly lower speed.",
+      "falsifier": "Measuring code_long_256 below 210 tok/s on TURBO.eukc dspark_q8_t5 on RTX 3090."
+    },
+    {
+      "id": "C9",
+      "claim": "Capping verification width at Tree-5 on TURBO.eukc flips high-entropy prose_128 from a speculative regression on SQ-20 (91.47 vs 99.73 tok/s plain) into a net gain at 163.51 tok/s (alpha=2.250, 128/128 bit-exact, +78.8% over SQ-20 speculative and 2.48x MIT Strata SQ-20 Prose 65.8 tok/s).",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "warmup + median of 3 runs via bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "163.51",
+      "counter_evidence": "On BALANCED and QUALITY, prose_128 speculative Tree-5 (140.89 and 138.95 tok/s) still trails plain B=1 decode (150.90 and 149.51 tok/s) because alpha (1.85-2.05) falls just below the Tree-5 break-even threshold (~2.16).",
+      "falsifier": "Observing TURBO prose_128 dspark_euq_t5_q2h run slower than TURBO plain_b1 prose_128 (156.43 tok/s)."
+    },
+    {
+      "id": "C10",
+      "claim": "Widening the speculative verification tree from Tree-8 to Tree-16 increases mean accepted tokens on BALANCED math_128 from 3.735 to 4.097 yet drops net throughput from 228.09 tok/s to 189.67 tok/s (-16.8%) because MoE expert fanout raises verify latency from 15.556 ms to 20.782 ms.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "paired Tree-5 / Tree-8 / Tree-16 measurements in bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "189.67",
+      "counter_evidence": "On dense non-MoE models, verifying M=16 tokens costs almost the same weight bandwidth as M=8, so Tree-16 can win there; the inversion is specific to sparse MoE expert fanout.",
+      "falsifier": "Observing Tree-16 outperform Tree-8 or Tree-5 on Inkling-2-Mini on any of the five benchmark prompts on RTX 3090."
+    },
+    {
+      "id": "C11",
+      "claim": "EUQ-LoopMix accelerates short prompt prefill (44-52 tokens) by 3.2x-3.6x on RTX 3090, rising from 314.7-321.7 tok/s on SQ-20 to 1,011-1,089 tok/s on BALANCED and 1,068-1,139 tok/s on TURBO.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "warmup + median of 3 runs via bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "1,089",
+      "counter_evidence": "At prompt length 75 tokens (code_long_256), SQ-20 crosses into its batched prefill path (999.9 tok/s), narrowing TURBO's prefill lead to 1,280.2 tok/s (+28.0%).",
+      "falsifier": "Measuring pp44-52 prefill below 950 tok/s on BALANCED.eukc."
+    },
+    {
+      "id": "C12",
+      "claim": "Untrained 4-layer KV-borrowing self-drafting (draft_4l_k4, 0 B extra weights, 0 B extra KV) yields only 1.016-1.215 mean accepted tokens per step and degrades throughput to 56.11-70.25 tok/s across QUALITY, BALANCED, and TURBO.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "warmup + median of 3 runs via bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "56.11",
+      "counter_evidence": "The same 4L KV-borrowing infrastructure supports a trained assistant head (Mode B1) with zero KV duplication; only untrained self-drafting (Mode B2) fails on Inkling's looped core.",
+      "falsifier": "Achieving alpha > 2.0 on Inkling-2-Mini using untrained early-exit layers without a trained head."
+    },
+    {
+      "id": "C13",
+      "claim": "Live 64-slot Minsky Paged-SWA-CoW on BALANCED.eukc serves 64 concurrent sessions in 96.00 MiB of live KV memory versus 6,144.00 MiB virtual (98.44% CoW reduction) plus 3.66 MiB ShortConv4 state, leaving 7.86 GiB VRAM free, with 10.51 us fork, 0.08 us push, 3.80 us rollback, and 100/100 bit-exact real-model rollback (0.00e+00 max logit error).",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "live BALANCED.eukc 64-slot CoW + real-model rollback verification in bench_inkling_peak",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "98.44%",
+      "counter_evidence": "98.44% savings measures prefix-sharing workloads (64 branches sharing a common prompt/system prefix); 64 completely disjoint sessions with zero shared pages receive 0% CoW deduplication.",
+      "falsifier": "Observing non-zero logit error after Minsky rollback or live KV exceeding 128 MiB under the 64-slot shared-prefix test."
+    },
+    {
+      "id": "C14",
+      "claim": "In live end-to-end decoding on RTX 3090, DSpark-EUQ Q2H (K=256) drafts in 0.620-0.662 ms (0.620-0.640 ms on 128-token prompts) versus 1.89-2.00 ms on MIT Strata RTX 3090, while isolated Q1H-1bit microbenchmarking (tests/test_inkling_4l_dspark.c) drafts an 8-token block in 0.399 ms.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "live E2E draft timings in bench_inkling_peak and isolated CUDA-event microbench in test_inkling_4l_dspark",
+      "source": "./../receipts/inkling-peak/peak_results.json",
+      "prose_token": "0.620",
+      "counter_evidence": "In live end-to-end decoding, Q1H-1bit loses 0.07-0.67 accepted tokens relative to Q2H across all 15 (tier x prompt) Tree-8 cells so Q2H always beats Q1H; meanwhile exact Q8 screening (0.770-0.809 ms) beats Q2H on 10 of 15 cells, primarily on code prompts.",
+      "falsifier": "Timing live Q2H Tree-8 drafting above 0.75 ms or observing Q1H beat Q2H end-to-end on BALANCED/TURBO."
+    },
+    {
+      "id": "C15",
+      "claim": "All 117 production CUDA kernels across 6 GPU architectures (sm_75 through sm_120, 702 nvcc compilations) compile with 0 B local stack and 0 B register spills, and pass Clang-21 -Werror, ASan/UBSan/LSan, cppcheck, and compute-sanitizer memcheck with 0 errors.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 + nvcc sm_75..sm_120 toolchain",
+      "method": "independent Socratic & QA audit (ink-socratic-qa #399) on commit 6d24aa0",
+      "source": "./../host/llb_inkling_euq.cuh",
+      "prose_token": "702",
+      "counter_evidence": "Dynamic compute-sanitizer memcheck executes on sm_86 hardware only; sm_75/80/89/90/120 verification is compile-time cubin + ptxas register/spill analysis.",
+      "falsifier": "Any nvcc compilation reporting >0 B stack frame or spill stores, or any memcheck/ASan error."
+    },
+    {
+      "id": "C16",
+      "claim": "In-flight SSE4.2 CRC32C payload verification overlapped with pinned H2D DMA validates the entire 12.49 GiB BALANCED.eukc cartridge during the 6.63 s load and fails closed on single-bit arena corruption and malformed headers.",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 + host x86_64 SSE4.2",
+      "method": "crafted hostile .eukc tests (B1 bounds, B2 block_size=0/plane sizes, H1 1-bit flip) + live load timing",
+      "source": "./../host/llb_inkling.h",
+      "prose_token": "6.63",
+      "counter_evidence": "CRC32C detects accidental corruption and single/burst bit flips, not cryptographic tampering by an adversary who can recompute CRC32C checksums.",
+      "falsifier": "Loading a 1-bit flipped .eukc payload without returning a non-zero error exit code."
+    },
+    {
+      "id": "C17",
+      "claim": "Community RTX 3090 reports for Inkling-2-Mini cite roughly 77-131 tok/s plain (183-231 tok/s drafted) on llama.cpp sub-4-bit GGUFs and roughly 100-140 tok/s plain (130-242 tok/s DSpark) on single-GPU vLLM overlays, while 333+ tok/s figures come from 2x RTX 3090 tensor-parallel setups.",
+      "grade": "sourced",
+      "confidence": "medium",
+      "date": "2026-12-22",
+      "hardware": "1x RTX 3090 (external community reports; 2x RTX 3090 for 333+ TP2)",
+      "method": "published community benchmark ranges (non-identical prompts and quant formats; cited strictly as external context)",
+      "source": "External community benchmark survey (llama.cpp / vLLM 3090 overlay / MIT Strata RTX 5090 release notes, surveyed 2026-12-22)",
+      "prose_token": "242",
+      "counter_evidence": "External figures use different prompt suites, sampling settings, and quantizations than our 5-prompt harness; only MIT Strata and Eureka SQ-20 were executed locally on the same GPU.",
+      "falsifier": "Direct head-to-head execution of current llama.cpp or vLLM on this exact 5-prompt harness on the same RTX 3090."
+    },
+    {
+      "id": "C18",
+      "claim": "Passing --verify-exact replaces M>1 IMMA verification with per-token M=1 DP4A verification, eliminating 1-ULP FP32 sum-order Q8_1 tie flips and restoring 128/128 bit-exact greedy parity on BALANCED prose_128 (from 14/128 without the flag).",
+      "grade": "measured",
+      "confidence": "high",
+      "date": "2026-12-22",
+      "hardware": "1x NVIDIA GeForce RTX 3090 (24 GB GDDR6X, sm_86)",
+      "method": "live differential comparison of BALANCED plain_b1 vs EUQ-T8 --verify-exact on prose_128",
+      "source": "./../host/llb_inkling.h",
+      "prose_token": "128/128",
+      "counter_evidence": "Using --verify-exact forfeits the M>1 IMMA batching speedup on verification, trading speed for bit-identical greedy trajectories.",
+      "falsifier": "Observing any token mismatch between plain B=1 and --verify-exact speculative decode on BALANCED prose_128."
+    }
+  ],
+  "competing_hypotheses": [
+    {
+      "phenomenon": "Tree-16 achieves higher mean accepted tokens (alpha=4.097) than Tree-8 (3.735) on BALANCED math_128 yet runs 16.8% slower (189.67 vs 228.09 tok/s).",
+      "hypotheses": [
+        {
+          "name": "MoE 128-expert fanout increases unique active expert weights read per verify pass",
+          "status": "supported",
+          "discriminating_evidence": "Isolated verify microbenchmarks show BALANCED verify latency climbing from 6.316 ms (M=1) to 12.140 ms (M=5), 14.467 ms (M=8), and 20.312 ms (M=16) (+40.4% from M=8 to M=16), while alpha grows only +9.7%."
+        },
+        {
+          "name": "DSpark drafting overhead dominates Tree-16",
+          "status": "ruled_out",
+          "discriminating_evidence": "Measured live draft time changes by only +0.014 ms between Tree-8 (0.620 ms) and Tree-16 (0.634 ms), accounting for less than 0.3% of the 5.228 ms total step-time increase (16.364 ms to 21.592 ms)."
+        }
+      ]
+    },
+    {
+      "phenomenon": "BALANCED prose_128 speculative Tree-8 matches plain decode for 13 tokens and diverges at token 14 (14/128) without --verify-exact.",
+      "hypotheses": [
+        {
+          "name": "1-ULP FP32 sum-order difference between M>1 IMMA and M=1 DP4A flips one near-tie Q8_1 quantized activation element",
+          "status": "supported",
+          "discriminating_evidence": "Single-kernel parity checks show <= 7.15e-7 error; a 3.7e-9 FP32 reduction delta flips 1/2304 Q8_1 int8 entries by +/-1 at a near-tie logit pair; switching verification to per-token DP4A (--verify-exact) restores 128/128 bit-exact parity immediately."
+        },
+        {
+          "name": "Out-of-bounds memory corruption or stale KV state in Tree-8 verification",
+          "status": "ruled_out",
+          "discriminating_evidence": "compute-sanitizer --tool memcheck reports 0 errors across all speculative paths, and 15/15 plain B=1 runs + BALANCED math_128/code_128 and TURBO code/math/prose are 100% bit-exact."
+        }
+      ]
+    },
+    {
+      "phenomenon": "Untrained 4-layer self-drafting (draft_4l_k4) runs at 56.11-70.25 tok/s (~0.42x of plain decode).",
+      "hypotheses": [
+        {
+          "name": "Skipping 36 looped-core visits destroys next-token logit alignment without a trained projection head",
+          "status": "supported",
+          "discriminating_evidence": "Mean accepted tokens per step is only alpha=1.016-1.215 across all five prompts and all three tiers, so each 16.5-18.4 ms draft+verify step emits barely one token."
+        },
+        {
+          "name": "4L KV-borrowing commit overhead bottlenecks the loop",
+          "status": "ruled_out",
+          "discriminating_evidence": "Measured 4L commit time is 41.7-47.0 us (0.25% of step time); the loss comes from paying 3.3 ms draft + 13.5 ms verify for ~1.1 accepted tokens."
+        }
+      ]
+    }
+  ],
+  "regime_kill_switches": [
+    {
+      "regime": "High-entropy decode where acceptance falls below break-even alpha*",
+      "threshold": "alpha < (t_draft + t_verify(M) + t_commit) / t_plain_m1 (e.g., alpha < 2.16 on BALANCED Tree-5)",
+      "consequence": "Speculative decoding runs slower than plain B=1 CUDA-Graph decode (observed on SQ-20 prose_128: 91.47 vs 99.73 tok/s, and BALANCED prose_128: 140.89 vs 150.90 tok/s). Disable speculation or use TURBO Tree-5."
+    },
+    {
+      "regime": "Oversized verification trees on sparse MoE (Tree-16)",
+      "threshold": "M > 8 on 128-expert Top-8 MoE",
+      "consequence": "Marginal unique-expert weight traffic rises faster than marginal acceptance alpha, cutting net throughput by 17-29% relative to Tree-5/Tree-8."
+    },
+    {
+      "regime": "Sub-3-bit quantization inside 3x looped core [L06..L17]",
+      "threshold": "bpw <= 2.75 inside layers visited 3x per token",
+      "consequence": "Recurrent depth amplifies KL divergence by 6.59x (0.1861 vs 0.0282 in outer L00), degrading token accuracy and DSpark agreement."
+    },
+    {
+      "regime": "Disjoint multi-session serving with zero shared prefixes",
+      "threshold": "Shared prefix fraction -> 0 across 64 sessions",
+      "consequence": "Minsky CoW deduplication drops from 98.44% (96 MiB) toward 0% (6,144 MiB), requiring fewer concurrent warm slots or host-tier paging."
+    },
+    {
+      "regime": "Strict bit-exact greedy parity requirement across all prompts",
+      "threshold": "Zero tolerance for 1-ULP IMMA-vs-DP4A tie flips",
+      "consequence": "Enable --verify-exact (per-token DP4A verification) or run plain B=1 CUDA-Graph decode; fast M>1 IMMA verify is slightly non-associative with M=1 DP4A."
+    }
+  ],
+  "model_checks": [
+    {
+      "name": "balanced_math_t8_throughput",
+      "expr": "1000.0 * alpha / (t_draft + t_verify + t_commit_ms)",
+      "inputs": {
+        "alpha": 3.735,
+        "t_draft": 0.620,
+        "t_verify": 15.556,
+        "t_commit_ms": 0.1879
+      },
+      "expected": 228.246,
+      "tol_rel": 0.015,
+      "notes": "Matches measured BALANCED math_128 dspark_euq_t8_q2h = 228.09 tok/s (within 0.07% of step formula)."
+    },
+    {
+      "name": "turbo_prose_t5_throughput",
+      "expr": "1000.0 * alpha / (t_draft + t_verify + t_commit_ms)",
+      "inputs": {
+        "alpha": 2.250,
+        "t_draft": 0.627,
+        "t_verify": 12.941,
+        "t_commit_ms": 0.1733
+      },
+      "expected": 163.74,
+      "tol_rel": 0.015,
+      "notes": "Matches measured TURBO prose_128 dspark_euq_t5_q2h = 163.51 tok/s (within 0.14% of step formula)."
+    },
+    {
+      "name": "balanced_t5_breakeven_alpha",
+      "expr": "(t_draft + t_verify + t_commit_ms) / t_m1",
+      "inputs": {
+        "t_draft": 0.623,
+        "t_verify": 13.543,
+        "t_commit_ms": 0.1373,
+        "t_m1": 6.627
+      },
+      "expected": 2.1583,
+      "tol_rel": 0.01,
+      "notes": "Break-even acceptance alpha* on BALANCED prose_128 Tree-5 (2.16 > measured 2.016, explaining why BALANCED prose trails plain decode)."
+    },
+    {
+      "name": "turbo_t5_breakeven_alpha",
+      "expr": "(t_draft + t_verify + t_commit_ms) / t_m1",
+      "inputs": {
+        "t_draft": 0.627,
+        "t_verify": 12.941,
+        "t_commit_ms": 0.1733,
+        "t_m1": 6.393
+      },
+      "expected": 2.1494,
+      "tol_rel": 0.01,
+      "notes": "Break-even acceptance alpha* on TURBO prose_128 Tree-5 (2.15 < measured 2.250, explaining the Prose loss-to-win flip)."
+    },
+    {
+      "name": "moe_coupon_collector_m8_uniform",
+      "expr": "E * (1.0 - pow(1.0 - k / E, M))",
+      "inputs": {
+        "E": 128.0,
+        "k": 8.0,
+        "M": 8.0
+      },
+      "expected": 51.620,
+      "tol_rel": 0.005,
+      "notes": "Uniform independent upper bound on unique active experts per visit for M=8 draft tokens across 128 experts Top-8 (exact 51.6199)."
+    },
+    {
+      "name": "minsky_cow_savings_pct",
+      "expr": "100.0 * (1.0 - kv_live_mib / kv_virtual_mib)",
+      "inputs": {
+        "kv_live_mib": 96.0,
+        "kv_virtual_mib": 6144.0
+      },
+      "expected": 98.4375,
+      "tol_rel": 0.002,
+      "notes": "Matches live 64-slot Minsky CoW savings = 98.44% on BALANCED.eukc."
+    }
+  ]
+}

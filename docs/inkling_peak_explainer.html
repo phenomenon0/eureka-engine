@@ -1,0 +1,1484 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Breaking the 24 GB Ceiling on Inkling-2-Mini: Sensitivity-Tiered Quantization, MoE Speculation Width, and Microsecond CoW Rollback on RTX 3090</title>
+<meta name="description" content="Empirical study of Inkling-2-Mini (26.4B, 24 physical layers, 48 visits, 128 experts Top-8) on a single 24 GB RTX 3090 combining EUQ-LoopMix quantization, DSpark-EUQ tree-width control, and 48-visit Minsky Paged-SWA-CoW rollback.">
+<link rel="alternate" type="text/markdown" href="inkling_peak_explainer.md" title="Markdown version">
+<style>
+  :root, html[data-theme="dark"] {
+    --paper: #121211;
+    --surface: #181816;
+    --ink: #ecebe6;
+    --ink-2: #c6c3ba;
+    --muted: #8f8c84;
+    --rule: #ecebe6;
+    --hair: #2f2e2b;
+    --grid: #262624;
+    --axis: #4b4944;
+    --link: #e39b82;
+    --code-bg: #1c1c1a;
+    --s2: #fa8858;
+    --s2-soft: rgba(250, 136, 88, 0.16);
+    --critical: #fb7777;
+    --crit-soft: rgba(251, 119, 119, 0.14);
+    --mono-bar: #6b6962;
+    --mono-bar-2: #484641;
+    --serif: "Iowan Old Style", "Charter", "Bitstream Charter", Georgia, "Times New Roman", "Liberation Serif", serif;
+    --sans: system-ui, -apple-system, "Segoe UI", "Helvetica Neue", sans-serif;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+    --measure: 740px;
+    --wide: 740px;
+    --r: 3px;
+    color-scheme: dark;
+  }
+
+  html[data-theme="light"] {
+    --paper: #fbfaf6;
+    --surface: #f4f2ea;
+    --ink: #1b1a17;
+    --ink-2: #47453f;
+    --muted: #656159;
+    --rule: #1b1a17;
+    --hair: #dedace;
+    --grid: #e7e4da;
+    --axis: #a5a195;
+    --link: #7a2e1d;
+    --code-bg: #f0ede4;
+    --s2: #b6471c;
+    --s2-soft: rgba(182, 71, 28, 0.12);
+    --critical: #bd3232;
+    --crit-soft: rgba(189, 50, 50, 0.10);
+    --mono-bar: #8c887e;
+    --mono-bar-2: #bcb7ab;
+    color-scheme: light;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; background: var(--paper); color: var(--ink); scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font: 18px/1.64 var(--serif);
+    font-kerning: normal;
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+    overflow-x: clip;
+  }
+  a { color: var(--link); text-decoration: underline; text-decoration-thickness: 0.06em; text-underline-offset: 0.16em; }
+  code, pre { font-family: var(--mono); font-size: 0.8em; font-variant-numeric: lining-nums tabular-nums; }
+  code { overflow-wrap: anywhere; padding: 0.06em 0.28em; border-radius: var(--r); background: var(--code-bg); }
+  pre { background: var(--code-bg); padding: 14px 16px; border-radius: var(--r); overflow-x: auto; line-height: 1.5; margin: 1.2em auto; border: 1px solid var(--hair); }
+  pre code { padding: 0; background: none; font-size: 0.94em; }
+  strong { font-weight: 650; }
+  :focus-visible { outline: 2px solid var(--s2); outline-offset: 2px; border-radius: 2px; }
+
+  article.journal-paper {
+    display: block;
+    max-width: calc(var(--wide) + 36px);
+    margin: 0 auto;
+    padding: 28px 18px 80px;
+  }
+  article.journal-paper > header > *,
+  article.journal-paper > nav,
+  article.journal-paper section > *,
+  article.journal-paper > footer > * {
+    max-width: var(--measure);
+    margin-left: auto;
+    margin-right: auto;
+  }
+
+  .jp-venue {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    font: 500 12px/1.4 var(--sans);
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--muted);
+    border-bottom: 1px solid var(--hair);
+    padding-bottom: 10px;
+    margin-bottom: 28px;
+  }
+  .venue-actions { display: flex; align-items: center; gap: 10px; }
+  .md-link {
+    font: 500 12px/1.2 var(--sans);
+    letter-spacing: 0.03em;
+    text-transform: none;
+    color: var(--ink-2);
+    text-decoration: none;
+    border-bottom: 1px solid var(--hair);
+    padding-bottom: 1px;
+  }
+  .md-link:hover { color: var(--ink); border-color: var(--ink-2); }
+  .theme-btn {
+    font: 500 12px/1.2 var(--sans);
+    letter-spacing: 0.03em;
+    color: var(--ink-2);
+    background: none;
+    border: 1px solid var(--hair);
+    border-radius: var(--r);
+    padding: 6px 11px;
+    cursor: pointer;
+    text-transform: none;
+  }
+  .theme-btn:hover { border-color: var(--ink-2); color: var(--ink); }
+
+  h1 {
+    font: 600 clamp(27px, 4.2vw, 37px)/1.16 var(--serif);
+    letter-spacing: -0.012em;
+    margin: 0 auto 14px;
+    text-wrap: balance;
+  }
+  .jp-byline { font-size: 0.98em; color: var(--ink-2); margin: 0 auto 22px; }
+  .jp-byline strong { color: var(--ink); font-weight: 600; }
+
+  dl.jp-meta {
+    display: grid;
+    grid-template-columns: max-content 1fr;
+    gap: 5px 20px;
+    margin: 0 auto 26px;
+    padding: 13px 0;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--hair);
+    font: 13.5px/1.5 var(--sans);
+  }
+  dl.jp-meta dt { color: var(--muted); font-size: 11.5px; letter-spacing: 0.07em; text-transform: uppercase; padding-top: 2px; }
+  dl.jp-meta dd { margin: 0; min-width: 0; color: var(--ink-2); }
+  dl.jp-meta code { font-size: 12.5px; background: none; padding: 0; color: var(--ink); }
+
+  .jp-teaser { margin: -4px auto 26px; padding: 0 0 14px; border-bottom: 1px solid var(--hair); font-family: var(--sans); }
+  .jp-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .jp-stats > div { padding: 0 14px; min-width: 0; }
+  .jp-stats > div:first-child { padding-left: 0; }
+  .jp-stats > div + div { border-left: 1px solid var(--hair); }
+  .jp-stats p { margin: 0; }
+  .jp-num { font: 600 1.26em/1.25 var(--serif); color: var(--ink); font-variant-numeric: lining-nums tabular-nums; }
+  .jp-num span { display: block; font: 400 12.5px/1.4 var(--sans); color: var(--muted); margin-top: 3px; }
+  .jp-cap { font-size: 12.5px; line-height: 1.45; color: var(--ink-2); margin-top: 5px; }
+
+  .jp-abstract { margin: 0 auto 28px; padding: 0 18px; }
+  .jp-abstract h2 {
+    display: block;
+    font: 600 12px/1.4 var(--sans);
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+    text-align: center;
+    margin: 0 0 12px;
+    color: var(--ink-2);
+  }
+  .jp-abstract p { font-size: 0.95em; line-height: 1.62; margin: 0 0 0.85em; color: var(--ink); }
+
+  nav.jp-toc {
+    margin-bottom: 36px;
+    padding: 12px 0 10px;
+    border-top: 1px solid var(--hair);
+    border-bottom: 1px solid var(--hair);
+    font: 14px/1.55 var(--sans);
+  }
+  .toc-label { font-size: 11.5px; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); margin-bottom: 8px; }
+  nav.jp-toc ol { list-style: none; margin: 0; padding: 0; columns: 2 240px; column-gap: 28px; }
+  nav.jp-toc li { margin: 4px 0; break-inside: avoid; }
+  nav.jp-toc a { color: var(--ink-2); text-decoration: none; }
+  nav.jp-toc a:hover { color: var(--link); text-decoration: underline; }
+  nav.jp-toc .n { display: inline-block; min-width: 1.8em; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  section { margin-top: 2.7em; }
+  section h2 { font: 600 1.38em/1.26 var(--serif); margin: 0 0 0.72em; letter-spacing: -0.005em; display: flex; gap: 0.52em; }
+  section h3 { font: 600 1.08em/1.32 var(--serif); margin: 1.75em 0 0.55em; display: flex; gap: 0.52em; }
+  .secno { color: var(--muted); font-weight: 500; font-variant-numeric: lining-nums; flex-shrink: 0; }
+  p { margin: 0 0 1em; }
+  ul.plain-list { padding-left: 1.25em; margin: 0 0 1.1em; }
+  ul.plain-list li { margin: 0 0 0.5em; }
+
+  .eq-block {
+    font-family: var(--serif);
+    font-style: italic;
+    font-size: 1.02em;
+    line-height: 1.5;
+    padding: 11px 16px;
+    margin: 1.2em auto;
+    border-left: 2px solid var(--axis);
+    color: var(--ink);
+    font-variant-numeric: lining-nums tabular-nums;
+  }
+  .eq-block span.eq-rm { font-style: normal; font-size: 0.9em; color: var(--ink-2); }
+
+  figure { margin: 2em auto 2.3em; }
+  .svg-host { width: 100%; overflow: visible; }
+  figure svg { display: block; width: 100%; height: auto; max-width: 100%; }
+  figcaption { font: 13.8px/1.54 var(--sans); color: var(--ink-2); margin-top: 10px; }
+  figure.jp-table > figcaption { margin: 0 auto 10px; }
+  .fig-label { font-weight: 650; color: var(--ink); margin-right: 0.35em; }
+
+  .table-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  table {
+    border-collapse: collapse;
+    width: 100%;
+    font: 14.5px/1.44 var(--serif);
+    font-variant-numeric: lining-nums tabular-nums;
+    border-block: 2px solid var(--rule);
+    margin: 0;
+  }
+  thead th {
+    border-bottom: 1px solid var(--ink-2);
+    font: 600 12px/1.35 var(--sans);
+    letter-spacing: 0.02em;
+    color: var(--ink-2);
+    vertical-align: bottom;
+    padding: 8px 8px 7px;
+    text-align: left;
+  }
+  tbody td, tbody th { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid var(--hair); }
+  tbody tr:last-child td, tbody tr:last-child th { border-bottom: 0; padding-bottom: 8px; }
+  .num { text-align: right; white-space: nowrap; }
+  tr.group-row td { font: 600 12.2px/1.4 var(--sans); color: var(--muted); padding-top: 11px; border-bottom: 1px solid var(--hair); }
+  tr.lead td { font-weight: 650; color: var(--ink); }
+  tr.accent-row td:first-child { color: var(--s2); font-weight: 650; }
+  tr.warn-row td { color: var(--critical); }
+  td.best { font-weight: 700; color: var(--s2); }
+  td.warn { color: var(--critical); }
+
+  /* Interactive Bench (optional enhancement below unfolded static figures) */
+  .lab-wrap {
+    margin: 1.6em auto 2em;
+    padding: 16px 0 6px;
+    border-top: 1px solid var(--rule);
+    border-bottom: 1px solid var(--hair);
+    font-family: var(--sans);
+  }
+  .predict-box {
+    padding: 12px 14px;
+    margin-bottom: 16px;
+    background: var(--surface);
+    border: 1px solid var(--hair);
+    border-radius: var(--r);
+  }
+  .predict-q { font: 600 14px/1.45 var(--sans); color: var(--ink); margin: 0 0 10px; }
+  .btn-row { display: flex; flex-wrap: wrap; gap: 8px; }
+  .lab-btn {
+    font: 500 13px/1.2 var(--sans);
+    color: var(--ink-2);
+    background: var(--paper);
+    border: 1px solid var(--hair);
+    border-radius: var(--r);
+    padding: 9px 12px;
+    min-height: 40px;
+    cursor: pointer;
+    font-variant-numeric: tabular-nums;
+  }
+  .lab-btn:hover { border-color: var(--ink-2); color: var(--ink); }
+  .lab-btn[aria-pressed="true"] { border-color: var(--s2); color: var(--ink); background: var(--s2-soft); }
+  .predict-ans { font: 13.5px/1.5 var(--sans); color: var(--ink-2); margin: 10px 0 0; }
+
+  .preset-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+  .controls-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 20px;
+    margin-bottom: 16px;
+  }
+  .ctrl-item label {
+    display: flex;
+    justify-content: space-between;
+    font: 500 13px/1.35 var(--sans);
+    color: var(--ink-2);
+    margin-bottom: 5px;
+    font-variant-numeric: tabular-nums;
+  }
+  .ctrl-item label strong { color: var(--ink); font-weight: 600; }
+  .ctrl-item input[type="range"] {
+    width: 100%;
+    height: 36px;
+    accent-color: var(--s2);
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .metrics-row {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    border-top: 1px solid var(--hair);
+    border-bottom: 1px solid var(--hair);
+    padding: 10px 0;
+    margin-bottom: 12px;
+  }
+  .metrics-row > div { padding: 0 10px; min-width: 0; }
+  .metrics-row > div:first-child { padding-left: 0; }
+  .metrics-row > div + div { border-left: 1px solid var(--hair); }
+  .m-k { font: 500 11.5px/1.3 var(--sans); color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+  .m-v { font: 600 18px/1.3 var(--serif); color: var(--ink); font-variant-numeric: lining-nums tabular-nums; margin-top: 2px; }
+  .m-s { font: 12px/1.35 var(--sans); color: var(--ink-2); margin-top: 2px; }
+
+  .formula-strip {
+    font: 13px/1.5 var(--mono);
+    color: var(--ink-2);
+    background: var(--surface);
+    padding: 9px 12px;
+    border-radius: var(--r);
+    margin-bottom: 10px;
+    overflow-x: auto;
+  }
+  .regime-banner {
+    font: 500 13.5px/1.48 var(--sans);
+    padding: 10px 12px;
+    border-left: 3px solid var(--s2);
+    background: var(--surface);
+    color: var(--ink);
+    margin-bottom: 14px;
+  }
+  .regime-banner.is-warn { border-left-color: var(--critical); background: var(--crit-soft); }
+
+  /* Explicit SVG text styles */
+  .svg-title  { fill: var(--ink); font-family: var(--sans); font-weight: 600; }
+  .svg-label  { fill: var(--ink); font-family: var(--sans); font-weight: 500; }
+  .svg-muted  { fill: var(--ink-2); font-family: var(--sans); font-weight: 400; }
+  .svg-dim    { fill: var(--muted); font-family: var(--sans); font-weight: 400; }
+  .svg-mono   { fill: var(--ink-2); font-family: var(--mono); font-weight: 400; }
+  .svg-s2     { fill: var(--s2); font-family: var(--sans); font-weight: 600; }
+  .svg-crit   { fill: var(--critical); font-family: var(--sans); font-weight: 600; }
+  .svg-halo   { paint-order: stroke; stroke: var(--paper); stroke-width: 5px; stroke-linejoin: round; }
+
+  footer.jp-foot {
+    margin-top: 3em;
+    padding-top: 16px;
+    border-top: 1px solid var(--hair);
+    font: 13.5px/1.55 var(--sans);
+    color: var(--muted);
+  }
+
+  @media (max-width: 640px) {
+    .jp-stats { grid-template-columns: 1fr; gap: 12px; }
+    .jp-stats > div { padding: 0; }
+    .jp-stats > div + div { border-left: 0; border-top: 1px solid var(--hair); padding-top: 10px; }
+    .jp-abstract { padding: 0; }
+    dl.jp-meta { grid-template-columns: 1fr; gap: 2px 0; }
+    dl.jp-meta dd { margin-bottom: 8px; }
+    .controls-grid { grid-template-columns: 1fr; }
+    .metrics-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 0; }
+    .metrics-row > div:nth-child(3) { border-left: 0; padding-left: 0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    html { scroll-behavior: auto; }
+    * { transition: none !important; animation: none !important; }
+  }
+</style>
+</head>
+<body>
+<article class="journal-paper">
+  <header>
+    <div class="jp-venue">
+      <span>Eureka Engine Technical Report · RTX 3090 Empirical Study</span>
+      <div class="venue-actions">
+        <a class="md-link" href="inkling_peak_explainer.md">Markdown</a>
+        <button type="button" class="theme-btn" id="themeToggle">Paper mode</button>
+      </div>
+    </div>
+
+    <h1>Breaking the 24 GB Ceiling on Inkling-2-Mini: Sensitivity-Tiered Quantization, MoE Speculation Width, and Microsecond CoW Rollback on RTX 3090</h1>
+    <p class="jp-byline"><strong>Eureka Systems Group</strong> · Measured on 1× NVIDIA GeForce RTX 3090 (24 GB GDDR6X, <code>sm_86</code>), December 2026</p>
+
+    <dl class="jp-meta">
+      <dt>Code</dt><dd><code>feat/inkling-euq-minsky-peak</code> (commit <code>6d24aa0</code>; <code>quant/euq_inkling_repack.c</code>, <code>host/llb_inkling_euq.cuh</code>, <code>host/llb_inkling_minsky.h</code>, <code>host/llb_inkling_dspark_euq.cuh</code>)</dd>
+      <dt>Model</dt><dd><code>Inkling-2-Mini-SQ-20.strata</code> (26.4B parameters, 24 physical layers, 48 visits: 40 SWA + 8 Global, 128 experts Top-8)</dd>
+      <dt>Receipts</dt><dd><code>receipts/inkling-peak/peak_results.json</code>, <code>receipts/quant-research/llm_euq_report.md</code>, <code>receipts/CAMPAIGN_CHRONICLE.md</code>, <code>docs/inkling_peak_claims.json</code></dd>
+      <dt>Gates</dt><dd>702/702 <code>nvcc</code> <code>sm_75..sm_120</code> builds 0 B spills · Clang-21 <code>-Werror</code>, ASan/UBSan/LSan, <code>cppcheck</code>, and <code>compute-sanitizer memcheck</code> 0 errors</dd>
+    </dl>
+
+    <div class="jp-teaser">
+      <div class="jp-stats">
+        <div>
+          <p class="jp-num">162.71 tok/s<span>vs 103.05 SQ-20 · 81.4 Strata</span></p>
+          <p class="jp-cap">Plain M=1 CUDA-Graph decode on <code>TURBO.eukc</code> (+57.9% over SQ-20; 10.20 GiB free VRAM).</p>
+        </div>
+        <div>
+          <p class="jp-num">228.09 tok/s<span>Math · 224.70 Code · 163.51 Prose</span></p>
+          <p class="jp-cap">Speculative peak on 1× RTX 3090 (128/128 bit-exact on BALANCED math and TURBO prose).</p>
+        </div>
+        <div>
+          <p class="jp-num">98.44% CoW<span>3.80 µs rollback · 64 live slots</span></p>
+          <p class="jp-cap">96.00 MiB live KV vs 6,144.00 MiB virtual on <code>BALANCED.eukc</code> (100/100 bit-exact rollback).</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="jp-abstract">
+      <h2>Abstract</h2>
+      <p>Running Inkling-2-Mini on a single 24 GB RTX 3090 hits three coupled limits in its shipping <code>SQ-20.strata</code> layout. The file occupies 18.02 GiB on disk, leaving 2.69 GiB of free VRAM for KV caches, streams 4.68 GB of weights per token across 48 recurrent layer visits (103.05 tok/s plain CUDA-Graph decode; 81.4 tok/s on MIT Strata), and suffers a net slowdown when speculating on high-entropy prose (91.47 vs 99.73 tok/s plain) because verifying M tokens fans out across 128 sparse experts.</p>
+      <p>We implement and evaluate three coordinated changes in Eureka Engine: (1) Eureka Quantization (<code>EUQ-LoopMix</code>), a sensitivity-tiered <code>.eukc v1</code> cartridge layout with online zero-overhead Block-FWHT-64 (Fast Walsh-Hadamard Transform) rotation and in-flight SSE4.2 CRC32C checks; (2) tree-width control paired with a compressed <code>DSpark-EUQ</code> speculative drafter (0.620 ms live Tree-8); and (3) a 48-visit Minsky copy-on-write (CoW) paged runtime (<code>Paged-SWA-CoW</code>) covering 40 sliding-window visits, 8 global visits, and 3.66 MiB (3.83 MB) of ShortConv4 state. On the same five-prompt RTX 3090 harness, plain decode reaches 158.32 tok/s on <code>BALANCED</code> (90.62% Top-1 agreement vs SQ-20, 8.48 GiB free) and 162.71 tok/s on <code>TURBO</code> (10.20 GiB free); speculative decode reaches 228.09 tok/s on math, 224.70 tok/s on long code, and 163.51 tok/s on prose; 64 prefix-sharing sessions occupy 96.00 MiB of live KV with 3.80 µs rollback. We also report two negative findings: widening speculation to Tree-16 drops math throughput from 228.09 to 189.67 tok/s despite higher acceptance, and untrained 4-layer self-drafting drops throughput to 56.11–70.25 tok/s. Full downstream benchmark suites (HumanEval, MATH) and multi-GPU scaling remain unmeasured.</p>
+    </div>
+  </header>
+
+  <nav class="jp-toc" aria-label="Contents">
+    <div class="toc-label">Contents</div>
+    <ol>
+      <li><a href="#sec-baselines"><span class="n">1</span>Baselines on a single RTX 3090</a></li>
+      <li><a href="#sec-loopmix"><span class="n">2</span>Looped-core sensitivity and EUQ-LoopMix</a></li>
+      <li><a href="#sec-moe-spec"><span class="n">3</span>MoE expert fanout, DSpark-EUQ, and 4L</a></li>
+      <li><a href="#sec-minsky"><span class="n">4</span>48-visit Minsky Paged-SWA-CoW rollback</a></li>
+      <li><a href="#sec-lab"><span class="n">5</span>Interactive RTX 3090 roofline and MoE lab</a></li>
+      <li><a href="#sec-results"><span class="n">6</span>Full five-prompt scoreboard and limits</a></li>
+      <li><a href="#sources"><span class="n">7</span>Reproducibility, sources, and receipts</a></li>
+    </ol>
+  </nav>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 1: BASELINES FIRST                                             -->
+  <!-- ====================================================================== -->
+  <section id="sec-baselines">
+    <h2><span class="secno">1</span>Baselines on a single RTX 3090</h2>
+    <p>Throughput claims mean little without an anchored baseline on the same GPU. Inkling-2-Mini is a 26.4B-parameter sparse Mixture-of-Experts model with an unusual execution graph: 24 physical layers run for 48 logical visits per token because layers 6 through 17 execute three times in a recurrent core, routing each visit to 8 of 128 experts. On an RTX 3090 (23.56 GiB usable VRAM, 936.2 GB/s theoretical GDDR6X peak), every unbatched token streams weights through memory bandwidth rather than tensor-core FLOPs.</p>
+    <p>Table 1 places our starting point beside both locally measured baselines on this exact GPU and published community ranges. Numbers labeled <strong>Measured</strong> ran on the same RTX 3090 under dual GPU locks (with MIT Strata baselines recorded on an earlier three-prompt oracle harness on the same card); numbers labeled <strong>Sourced</strong> come from community reports with different quantizations and prompt suites and provide external context only. Throughout this report, batch-size-one single-token decode (<code>B = 1</code>) corresponds to verification width <code>M = 1</code>. Unmodified <code>Inkling-2-Mini-SQ-20.strata</code> leaves only 2.69 GiB of VRAM free and runs at 103.05 tok/s in M=1 CUDA-Graph decode (97.12 to 100.23 tok/s end-to-end across five prompts), while MIT Strata on the same card measures 79.3 to 81.4 tok/s plain and 65.8 to 101.7 tok/s with DSpark (Inkling's built-in lightweight speculative draft head) at Tree-8.</p>
+
+    <figure class="jp-table">
+      <figcaption><span class="fig-label">Table 1.</span>RTX 3090 baseline-to-peak comparison for Inkling-2-Mini. Plain B=1 reports M=1 CUDA-Graph decode; the final three columns report peak speculative decode per domain (note that plain B=1 prose outperforms speculative prose on SQ-20, QUALITY, and BALANCED).</figcaption>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Stack and cartridge</th>
+              <th>Grade</th>
+              <th class="num">Size / Free</th>
+              <th class="num">Plain B=1</th>
+              <th class="num">Spec. Math</th>
+              <th class="num">Spec. Code</th>
+              <th class="num">Spec. Prose</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="group-row"><td colspan="7">External community context (non-identical prompts and quant formats)</td></tr>
+            <tr>
+              <td><code>llama.cpp</code> GGUF (community 1× 3090)</td>
+              <td>Sourced</td>
+              <td class="num">~10 GiB / —</td>
+              <td class="num">77–131</td>
+              <td class="num" colspan="3">183–231 (community draft)</td>
+            </tr>
+            <tr>
+              <td><code>vLLM</code> 3090 overlay (1× 3090; 333+ is 2× TP2)</td>
+              <td>Sourced</td>
+              <td class="num">varies</td>
+              <td class="num">100–140</td>
+              <td class="num" colspan="3">130–242 (DSpark, single 3090)</td>
+            </tr>
+            <tr class="group-row"><td colspan="7">Measured on this exact 1× RTX 3090 (local baselines)</td></tr>
+            <tr>
+              <td>MIT Strata <code>SQ-20.strata</code> (ref)</td>
+              <td>Measured</td>
+              <td class="num">18.02 / —</td>
+              <td class="num">81.4</td>
+              <td class="num">69.5</td>
+              <td class="num">101.7</td>
+              <td class="num">65.8</td>
+            </tr>
+            <tr>
+              <td>MIT Strata <code>SQ-10.strata</code> (ref)</td>
+              <td>Measured</td>
+              <td class="num">9.75 / —</td>
+              <td class="num">100.0</td>
+              <td class="num">112.0</td>
+              <td class="num">125.2</td>
+              <td class="num">81.1</td>
+            </tr>
+            <tr>
+              <td>Eureka unmodified <code>SQ-20.strata</code></td>
+              <td>Measured</td>
+              <td class="num">18.02 / 2.69</td>
+              <td class="num">103.05</td>
+              <td class="num">134.17</td>
+              <td class="num">152.38</td>
+              <td class="num">91.47</td>
+            </tr>
+            <tr class="group-row"><td colspan="7">Measured on this exact 1× RTX 3090 (same 5-prompt harness, median of 3 runs)</td></tr>
+            <tr>
+              <td>Eureka <code>EUQ-LoopMix-QUALITY.eukc</code></td>
+              <td>Measured</td>
+              <td class="num">12.61 / 8.45</td>
+              <td class="num">154.18</td>
+              <td class="num">209.18</td>
+              <td class="num">209.23</td>
+              <td class="num">138.95</td>
+            </tr>
+            <tr class="accent-row lead">
+              <td>Eureka <code>EUQ-LoopMix-BALANCED.eukc</code></td>
+              <td>Measured</td>
+              <td class="num">12.49 / 8.48</td>
+              <td class="num">158.32</td>
+              <td class="num">228.09</td>
+              <td class="num">207.14</td>
+              <td class="num">140.89</td>
+            </tr>
+            <tr class="accent-row lead">
+              <td>Eureka <code>EUQ-LoopMix-TURBO.eukc</code></td>
+              <td>Measured</td>
+              <td class="num">10.86 / 10.20</td>
+              <td class="num">162.71</td>
+              <td class="num">212.90</td>
+              <td class="num">224.70</td>
+              <td class="num">163.51</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </figure>
+
+    <p>Three operational defects show up immediately in the baseline rows. First, <code>SQ-20.strata</code> consumes 18.02 GiB for weights alone (16-bit BF16 attention trunk and unembed, 8-bit MX8 late experts, and 4.5-bit SF4 early experts), starving multi-session KV memory down to 2.69 GiB. Second, short prompt prefill (44 to 52 tokens) stalls at 314.7 to 321.7 tok/s before crossing the engine's batched prefill threshold at longer prompts (at 75 tokens on <code>code_long_256</code>, <code>SQ-20</code> jumps to 999.9 tok/s versus 1,280.2 tok/s on <code>TURBO</code>). Third, speculative decoding on <code>SQ-20</code> loses speed on prose (91.47 tok/s vs 99.73 tok/s plain) because verifying even five draft tokens triggers too many unique experts per layer. Figure 1 plots the full before-and-after shift across all workloads.</p>
+
+    <figure>
+      <div class="svg-host" id="fig1-host">
+        <svg id="fig1-svg" viewBox="0 0 740 350" role="img" aria-label="Horizontal comparison chart showing RTX 3090 throughput rising from MIT Strata SQ-20 and Eureka SQ-20 baselines to EUQ-LoopMix BALANCED and TURBO across plain decode, math, code, and prose.">
+          <text x="16" y="24" font-size="14" class="svg-title">RTX 3090 throughput progression (tok/s, same GPU)</text>
+          <text x="16" y="48" font-size="13" class="svg-muted">Plain B=1: Strata 81.4 -> SQ-20 103.05 -> BALANCED 158.32 -> TURBO 162.71 tok/s</text>
+          <text x="16" y="72" font-size="13" class="svg-muted">Math 128: Strata 69.5 -> SQ-20 134.17 -> BALANCED Tree-8 228.09 tok/s (3.28x Strata)</text>
+          <text x="16" y="96" font-size="13" class="svg-muted">Code Long 256: SQ-20 119.57 -> TURBO Tree-5 224.70 tok/s (+87.9%)</text>
+          <text x="16" y="120" font-size="13" class="svg-muted">Code BinSearch: SQ-20 152.38 -> TURBO Tree-5 218.01 tok/s (+43.1%)</text>
+          <text x="16" y="144" font-size="13" class="svg-muted">Prose 128: Strata 65.8 -> SQ-20 91.47 (loss) -> TURBO Tree-5 163.51 tok/s (win)</text>
+        </svg>
+      </div>
+      <figcaption><span class="fig-label">Figure 1.</span>Measured RTX 3090 throughput progression from MIT Strata and unmodified Eureka <code>SQ-20.strata</code> to <code>EUQ-LoopMix</code>. Peak speculation reaches 228.09 tok/s on math (3.28× Strata SQ-20), 224.70 tok/s on long code, and flips prose from a speculative loss (91.47 vs 99.73 plain) into a gain (163.51 vs 156.43 plain).</figcaption>
+    </figure>
+  </section>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 2: LOOPED-CORE SENSITIVITY & EUQ-LOOPMIX                       -->
+  <!-- ====================================================================== -->
+  <section id="sec-loopmix">
+    <h2><span class="secno">2</span>Looped-core sensitivity and EUQ-LoopMix</h2>
+    <p>The naive fix for an 18.02 GiB weight file is uniform aggressive quantization, which is what <code>SQ-10.strata</code> does using unrotated 3.19-bit (<code>S3_K</code>) and 2.19-bit (<code>S2_K</code>) superblocks. That cuts disk size to 9.75 GiB (10.47 GB), but on a looped architecture uniform low-bit quantization damages logits far worse than on a flat stack. Because physical layers 6 through 17 execute three times per token, they carry 36 of the 48 visits (75% of active traffic) and feed their own quantization error back through the residual stream twice.</p>
+    <p>To measure this effect directly, we propagated 64 real embedded hidden states from <code>SQ-20.strata</code> through the four-stage recurrence chain (<code>L00</code> once, <code>L10</code> three times, <code>L20</code> once, <code>L23</code> once) into exact BF16 unembed logits (<code>V = 201,024</code>). Quantizing early outer layer <code>L00</code> with 2.75 bpw <code>EUQ-Q2.5H</code> produced a mean KL divergence of 0.02822 (90.62% Top-1). Applying the exact same 2.75 bpw format to the 3× looped core layer <code>L10</code> raised mean KL divergence to 0.18611, a <strong>6.59×</strong> amplification. Even 3.25 bpw <code>EUQ-Q3H</code> amplified KL by 6.11× inside the core (0.09422 vs 0.01542), whereas 4.25 bpw <code>EUQ-LM4</code> held core KL to 0.02231.</p>
+
+    <h3><span class="secno">2.1</span>Zero-overhead Block-FWHT-64 and aligned codebooks</h3>
+    <p>Quantizing non-power-of-two dimensions (<code>K = 2304, 1152, 3072</code>) without rotation leaves heavy-tailed channels that force wide quantization scales. In <code>quant/euq_inkling_repack.c</code> and <code>host/llb_inkling_euq.cuh</code>, we apply a deterministic Rademacher Block-FWHT-64 (64-element Fast Walsh-Hadamard Transform) offline to weights and online to activations inside a zero-shared-memory (0-SMEM) warp butterfly. On RTX 3090 at <code>K = 2304</code>, <code>euq_fwht64_q8_1_kernel</code> takes 0.0031 ms, matching unrotated activation quantization (0.0031 ms, 0.0000 ms overhead). Because Block-FWHT-64 Gaussianizes weight blocks (reducing Inkling unembed kurtosis from 5.48 to 3.05), two 4-bit kernels cover the high-sensitivity tiers cleanly: <code>EUQ-LM4</code> (group size 64, 4.25 bpw) decodes a 16-level Max-Lloyd Gaussian codebook in four registers using zero shared memory via PTX byte-permute (<code>PRMT</code>) instructions (21.53 dB Signal-to-Quantization-Noise Ratio, SQNR, at 799.3 GB/s), while <code>EUQ-H4</code> (4.25 bpw at group size 64, <code>G64</code>; 4.125 bpw at group size 128, <code>G128</code>) pre-packs byte lanes directly for 4-way INT8 dot-product (<code>dp4a.s32.s32</code>) and INT8 Tensor-Core matrix multiply-accumulate (<code>m16n8k32.s8</code> IMMA) without permute transposes (835.5 GB/s at <code>G128</code>, 98.2% of BF16 GDDR6X bandwidth).</p>
+    <p>Sub-4-bit tiers use 100% 16-byte-aligned split planes rather than misaligned superblocks. <code>EUQ-Q3H</code> (3.25 bpw) decodes four 3-bit Max-Lloyd levels in one <code>PRMT</code> instruction at 742.6 GB/s (beating <code>.strata S3_K</code> by 2.0 to 6.9 dB and 131 GB/s). <code>EUQ-Q2.5H</code> (2.75 bpw) pairs adjacent weights under a 1-bit inner/outer Gaussian zone selector and runs at 715.0 GB/s, restricted strictly to 1×-visited early outer MoE down-projections (<code>DN</code>; paired Gate+Up projections are denoted <code>GU</code> in Figure 2) in <code>BALANCED</code>. Embeddings, norms, controllers, ShortConv4 filters, MoE routers, and DSpark weights remain verbatim lossless, and the unembed matrix uses <code>EUQ-LM4</code> (21.54 dB SQNR in <code>llm_euq_report.md</code>).</p>
+
+    <figure>
+      <div class="svg-host" id="fig2-host">
+        <svg id="fig2-svg" viewBox="0 0 740 340" role="img" aria-label="Physical 24-layer to 48-visit execution map of Inkling-2-Mini showing the 3x looped core (L06 to L17), its 6.59x KL sensitivity cliff, and the BALANCED EUQ-LoopMix mixed-precision tier allocation.">
+          <text x="16" y="24" font-size="14" class="svg-title">Inkling-2-Mini 48-visit sensitivity cliff and BALANCED.eukc layout</text>
+          <text x="16" y="50" font-size="13" class="svg-muted">Entry L00..L05 (1x, 6 visits): Q2.5H outer KL = 0.0282 -> Attn H4, GU Q3H, DN Q2.5H</text>
+          <text x="16" y="76" font-size="13" class="svg-crit">Looped Core L06..L17 (3x, 36 visits = 75% traffic): Q2.5H KL = 0.1861 (6.59x) -> Attn LM4, GU H4, DN Q3H</text>
+          <text x="16" y="102" font-size="13" class="svg-muted">Exit L18..L19 + Final L20..L23 (1x, 6 visits): Final protected at LM4 / H4; Unembed LM4 (21.54 dB)</text>
+          <text x="16" y="128" font-size="13" class="svg-s2">Cartridge shrinks 18.02 GiB (2.69 GiB free) -> 12.49 GiB BALANCED (8.48 GiB free, 90.62% Top-1)</text>
+        </svg>
+      </div>
+      <figcaption><span class="fig-label">Figure 2.</span>How looped depth dictates bit allocation. Because layers 6 through 17 execute three times per token (75% of weight reads), putting 2.75 bpw inside the core inflates logit KL by 6.59×. <code>BALANCED.eukc</code> protects core attention at 4.25 bpw <code>LM4</code> and core gate/up at 4.25 bpw <code>H4</code>, confining 2.75 bpw <code>Q2.5H</code> to single-visit early outer down-projections.</figcaption>
+    </figure>
+
+    <h3><span class="secno">2.2</span>Fail-closed cartridge loading and in-flight CRC32C</h3>
+    <p>Compressing weights into a custom binary format creates an integrity and parser-safety surface. Our loader in <code>host/llb_inkling.h</code> validates every parsed dimension, plane byte count, and <code>meta.tokenizer_json</code> boundary before allocation or device copies, and streams the tensor arena through pinned host buffers while computing hardware SSE4.2 CRC32C in flight overlapped with asynchronous H2D DMA. Loading and CRC-verifying the entire 12.49 GiB <code>BALANCED.eukc</code> cartridge takes 6.63 s (faster than <code>SQ-20.strata</code> at 9.96 s without payload CRC). Crafted malformed files with out-of-bounds tokenizer sizes, zero block sizes, undersized planes, or a single flipped bit in tensor 0 all fail closed with exit code 1 and zero crashes.</p>
+    <p>Across the three tiers, <code>EUQ-LoopMix</code> raises short prompt prefill (44 to 52 tokens) from 314.7–321.7 tok/s on <code>SQ-20</code> to 1,011–1,089 tok/s on <code>BALANCED</code> (3.2× to 3.4× faster) and 1,068–1,139 tok/s on <code>TURBO</code> (3.4× to 3.6× faster), while raising plain M=1 CUDA-Graph decode from 103.05 tok/s to 154.18 (<code>QUALITY</code>), 158.32 (<code>BALANCED</code>), and 162.71 tok/s (<code>TURBO</code>).</p>
+  </section>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 3: MOE EXPERT FANOUT, DSPARK-EUQ, AND 4L                       -->
+  <!-- ====================================================================== -->
+  <section id="sec-moe-spec">
+    <h2><span class="secno">3</span>MoE expert fanout, DSpark-EUQ, and 4L</h2>
+    <p>A common assumption from dense models is that widening a speculative verification tree always helps until compute saturates. On Inkling-2-Mini, the data shows the opposite. On <code>BALANCED math_128</code>, widening DSpark from Tree-8 to Tree-16 raises mean accepted tokens per step from 3.735 to 4.097, yet net throughput drops by 16.8% from 228.09 tok/s down to 189.67 tok/s. Every one of the five prompts slows down under Tree-16 across all three EUQ tiers.</p>
+    <p>The cause is sparse MoE expert fanout. Each visit routes every token to <code>k = 8</code> of <code>E = 128</code> experts. On a dense model, verifying <code>M = 16</code> tokens reads the same weights once and amortizes memory bandwidth nearly 16×. On a 128-expert MoE, verifying <code>M</code> tokens activates the union of their routed expert sets. Under independent uniform routing, the expected number of unique experts loaded per visit follows a coupon-collector bound:</p>
+
+    <div class="eq-block">
+      E<sub>active</sub>(M) &le; E &middot; (1 &minus; (1 &minus; k / E)<sup>M</sup>)
+      <span class="eq-rm">&nbsp;&nbsp;&nbsp;[E = 128, k = 8: M=1 &rarr; 8.0, M=5 &rarr; 35.3, M=8 &rarr; 51.6, M=16 &rarr; 82.4]</span>
+    </div>
+
+    <p>Coherent draft trees share some experts across sibling tokens, so real fanout sits below the independent upper bound, yet verify latency still climbs steeply with <code>M</code>. On <code>BALANCED.eukc</code>, isolated verify time rises from 6.316 ms at <code>M = 1</code> to 12.140 ms at <code>M = 5</code>, 14.467 ms at <code>M = 8</code>, and 20.312 ms at <code>M = 16</code> (on <code>TURBO.eukc</code>: 6.146, 11.697, 13.747, and 19.123 ms). Net speculative throughput is governed by the step ratio:</p>
+
+    <div class="eq-block">
+      T<sub>spec</sub>(M) = 1000 &middot; &alpha;(M) / (t<sub>draft</sub>(M) + t<sub>verify</sub>(M) + t<sub>commit</sub>)
+      <span class="eq-rm">&nbsp;&nbsp;&nbsp;&mdash;&nbsp;beats plain M=1 iff&nbsp;&alpha;(M) &gt; &alpha;*(M) = (t<sub>draft</sub> + t<sub>verify</sub> + t<sub>commit</sub>) / t<sub>M=1</sub></span>
+    </div>
+
+    <p>Plug in the measured numbers for <code>prose_128</code> and the break-even flip becomes transparent. On <code>BALANCED Tree-5</code>, break-even requires <code>&alpha;* = (0.623 + 13.543 + 0.137) / 6.627 = 2.16</code>; measured acceptance is 2.016, so speculation trails plain decode (140.88 vs 150.90 tok/s). On <code>TURBO Tree-5</code>, lower weight traffic brings verify time down to 12.941 ms (<code>&alpha;* = 2.15</code>) while measured acceptance reaches 2.250, flipping prose into a clear win at 163.51 tok/s (128/128 bit-exact, +78.8% above <code>SQ-20</code> speculative 91.47 tok/s and 2.48× MIT Strata <code>SQ-20</code> prose 65.8 tok/s). For <code>BALANCED math_128</code>, Tree-8 hits <code>&alpha; = 3.735</code> against a 16.364 ms step (0.620 ms draft + 15.556 ms verify + 0.188 ms commit; live verify rises to 20.782 ms at Tree-16), delivering 228.09 tok/s (step formula predicts 228.25 tok/s, 0.07% error).</p>
+
+    <figure>
+      <div class="svg-host" id="fig3-host">
+        <svg id="fig3-svg" viewBox="0 0 740 330" role="img" aria-label="Dual-panel chart of RTX 3090 MoE verify latency scaling across tree widths M=1, 5, 8, 16 alongside net throughput peaking at Tree-5 for prose and code and Tree-8 for math, then dropping at Tree-16 and untrained 4L.">
+          <text x="16" y="24" font-size="14" class="svg-title">MoE expert fanout law: verify latency vs net throughput</text>
+          <text x="16" y="50" font-size="13" class="svg-muted">BALANCED verify: M=1 6.32 ms -> M=5 12.14 ms -> M=8 14.47 ms -> M=16 20.31 ms</text>
+          <text x="16" y="76" font-size="13" class="svg-s2">BALANCED math_128: Plain 151.6 -> T5 213.6 -> T8 peak 228.09 -> T16 drops to 189.67 tok/s</text>
+          <text x="16" y="102" font-size="13" class="svg-muted">TURBO prose_128: Plain 156.4 -> T5 peak 163.51 -> T8 155.0 -> T16 118.8 tok/s</text>
+          <text x="16" y="128" font-size="13" class="svg-crit">Untrained 4L self-draft (draft_4l_k4): alpha=1.02-1.22 -> 56.11-70.25 tok/s (negative result)</text>
+        </svg>
+      </div>
+      <figcaption><span class="fig-label">Figure 3.</span>Why sparse MoE speculation peaks at narrow trees (<code>M = 5</code> for prose and code, <code>M = 8</code> for math) and regresses at <code>M = 16</code>. Widening from Tree-8 to Tree-16 raises unique expert loads faster than it raises acceptance <code>&alpha;</code>; untrained 4-layer self-drafting sits far below the break-even line.</figcaption>
+    </figure>
+
+    <h3><span class="secno">3.1</span>DSpark-EUQ drafting latency vs candidate quality</h3>
+    <p>In <code>host/llb_inkling_dspark_euq.cuh</code>, we compress Inkling's native DSpark draft head and its 200K vocabulary screening step onto GPU-resident graphs with zero host synchronization. In isolated RTX 3090 microbenchmarks (<code>tests/test_inkling_4l_dspark.c</code>), 1-bit <code>Q1H</code> screening drafts an 8-token block in 0.399 ms (beating MIT Strata's 0.45 ms RTX 5090 target on an older GPU), while 2-bit <code>Q2H</code> runs in 0.462 ms. End-to-end on real prompts, however, <code>Q1H</code> loses 0.07 to 0.67 accepted tokens relative to <code>Q2H</code> across all 15 tier-by-prompt Tree-8 cells (for example, 195.21 vs 228.09 tok/s on <code>BALANCED math_128</code>), whereas live <code>Q2H</code> costs 0.620 to 0.662 ms (0.620 to 0.640 ms on 128-token prompts, over 3× faster than MIT Strata's 1.89 to 2.00 ms on RTX 3090) and beats <code>Q1H</code> on every prompt. Comparing against exact 8-bit <code>Q8</code> screening (0.770 to 0.809 ms live), <code>Q2H</code> wins on <code>BALANCED math_128</code> (228.09 tok/s) and <code>TURBO prose_128</code> (163.51 tok/s), while <code>Q8</code> wins 10 of 15 tier-by-prompt cells overall (most code prompts, adding +0.07 to +0.41 accepted tokens on Tree-5), yielding our 224.70 tok/s <code>code_long_256</code> and 218.01 tok/s <code>code_binsearch_128</code> peaks on <code>TURBO Tree-5</code>.</p>
+
+    <h3><span class="secno">3.2</span>Negative result: untrained 4-layer KV-borrowing self-drafting</h3>
+    <p>In <code>host/llb_inkling_4l_spec.h</code>, we also implemented zero-extra-KV 4-layer drafting (<code>draft_4l_k4</code>, generating <code>k = 4</code> draft tokens for <code>M = 5</code> verification) supporting both a trained assistant head (Mode B1) and a zero-extra-weight self-drafter running early layers plus the final exit layer (Mode B2). Because Inkling-2-Mini ships without a trained 4-layer head, we benchmarked Mode B2 directly. Across all five prompts and all three EUQ tiers, untrained 4L self-drafting achieved only 1.016 to 1.215 accepted tokens per step while spending 3.27 to 3.44 ms drafting and 13.09 to 15.01 ms verifying, cutting throughput to 56.11–70.25 tok/s (~0.42× of plain decode). Commit overhead was negligible (41.7 to 47.0 µs); the failure is strictly representational: skipping the 36 looped-core visits breaks next-token alignment without a trained projection head.</p>
+  </section>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 4: 48-VISIT MINSKY PAGED-SWA-COW                               -->
+  <!-- ====================================================================== -->
+  <section id="sec-minsky">
+    <h2><span class="secno">4</span>48-visit Minsky Paged-SWA-CoW rollback</h2>
+    <p>Speculative decoding and multi-branch agent serving both require fast state rollback and multi-session KV sharing. On Inkling-2-Mini, state management is harder than on a uniform Transformer because the 48 visits split into three distinct structures: 40 sliding-window attention visits (<code>win = 1024</code>), 8 global attention visits (visits 5, 11, 17, 23, 29, 35, 41, and 47), and 48 per-visit ShortConv4 recurrent buffers (width-4 causal convolution requires 3 history slots per visit: <code>48 × 3 × 6656 × 4 B = 3,833,856 B = 3.66 MiB</code>, or 3.83 MB decimal).</p>
+    <p>Naively duplicating KV state for 64 concurrent sessions requires 6,144.00 MiB of KV VRAM alone, which cannot fit inside <code>SQ-20.strata</code>'s 2.69 GiB free budget. Freeing 8.48 GiB via <code>BALANCED.eukc</code> opens the headroom, and <code>host/llb_inkling_minsky.h</code> eliminates duplication by separating the 40 sliding-window ring page tables from the 8 unbounded global page tables under copy-on-write reference counts, paired with a compact ShortConv4 checkpoint stack for O(1) rollback.</p>
+
+    <figure>
+      <div class="svg-host" id="fig4-host">
+        <svg id="fig4-svg" viewBox="0 0 740 310" role="img" aria-label="Memory architecture of the 48-visit Minsky Paged-SWA-CoW runtime showing 64 concurrent sessions sharing 96.00 MiB of physical KV pages versus 6,144.00 MiB virtual, 3.66 MiB ShortConv4 checkpoints, and 3.80 us O(1) rollback.">
+          <text x="16" y="24" font-size="14" class="svg-title">48-visit Minsky Paged-SWA-CoW on BALANCED.eukc (64 live slots)</text>
+          <text x="16" y="50" font-size="13" class="svg-muted">40 Sliding-Window visits (win=1024) + 8 Global visits (5,11,17,23,29,35,41,47) + 48 ShortConv4 buffers</text>
+          <text x="16" y="76" font-size="13" class="svg-s2">64 prefix-sharing sessions: 96.00 MiB live KV vs 6,144.00 MiB virtual (98.44% CoW savings)</text>
+          <text x="16" y="102" font-size="13" class="svg-muted">Operations: fork 10.51 us · push 0.08 us · rollback 3.80 us · real-model rollback 100/100 (0.00e+00 err)</text>
+          <text x="16" y="128" font-size="13" class="svg-muted">VRAM after 64 live sessions on BALANCED.eukc: 7.86 GiB still free</text>
+        </svg>
+      </div>
+      <figcaption><span class="fig-label">Figure 4.</span>Live 64-slot Minsky Paged-SWA-CoW state on <code>BALANCED.eukc</code>. Reference-counted pages deduplicate shared prompt prefixes across all 40 SWA and 8 Global visits, shrinking 6,144.00 MiB of virtual KV to 96.00 MiB physical (98.44% savings) while keeping ShortConv4 checkpoints in 3.66 MiB and rolling back in 3.80 µs with 0.00e+00 logit error.</figcaption>
+    </figure>
+
+    <p>Measured directly inside <code>bench_inkling_peak</code> on live <code>BALANCED.eukc</code> weights, all 64 slots allocate cleanly (64/64), consume 96.00 MiB of live KV plus 3.66 MiB of ShortConv4 state, and leave 7.86 GiB of VRAM free (down 54 MiB from the 7.91 GiB pre-Minsky baseline, which already held the runtime's default single-slot KV allocation). Forking a session takes 10.51 µs, pushing a rollback checkpoint takes 0.08 µs, rolling back takes 3.80 µs, and real-model differential checks after rollback match 100/100 tokens with <code>0.00e+00</code> maximum logit error. Note the boundary condition: 98.44% reduction applies to prefix-sharing workloads (agent trees, shared system prompts, tool-call branches); 64 completely disjoint conversations with zero shared prefix pages receive 0% CoW deduplication and require host-tier paging or fewer active slots.</p>
+  </section>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 5: INTERACTIVE PREDICT-BEFORE-REVEAL LAB                       -->
+  <!-- ====================================================================== -->
+  <section id="sec-lab">
+    <h2><span class="secno">5</span>Interactive RTX 3090 roofline and MoE lab</h2>
+    <p>Every static measurement above follows directly from two simple equations: the MoE speculative step ratio and the Minsky CoW VRAM budget. The interactive bench below uses the exact measured RTX 3090 constants from <code>receipts/inkling-peak/peak_results.json</code> so you can probe where speculation wins, where narrow trees beat wide trees, and where VRAM exhausts.</p>
+
+    <div class="lab-wrap" id="moelab">
+      <div class="predict-box">
+        <p class="predict-q">Predict before checking: On <code>BALANCED.eukc</code> with high-entropy prose (<code>&alpha; &approx; 2.02</code>), which tree width delivers the highest net throughput on RTX 3090?</p>
+        <div class="btn-row" role="group" aria-label="Prediction choices">
+          <button type="button" class="lab-btn" data-guess="m1">Plain M=1 (no speculation)</button>
+          <button type="button" class="lab-btn" data-guess="m5">Tree-5 (narrow tree)</button>
+          <button type="button" class="lab-btn" data-guess="m8">Tree-8 (standard tree)</button>
+          <button type="button" class="lab-btn" data-guess="m16">Tree-16 (widest tree)</button>
+        </div>
+        <p class="predict-ans" id="predictOut" aria-live="polite">Choose an option above to compare against the measured RTX 3090 receipt.</p>
+      </div>
+
+      <div class="preset-bar" role="group" aria-label="Measured presets">
+        <button type="button" class="lab-btn" data-preset="bal-math" aria-pressed="true">BALANCED Math (T8 peak)</button>
+        <button type="button" class="lab-btn" data-preset="turbo-prose" aria-pressed="false">TURBO Prose (T5 flip)</button>
+        <button type="button" class="lab-btn" data-preset="sq20-prose" aria-pressed="false">SQ-20 Prose (loss)</button>
+        <button type="button" class="lab-btn" data-preset="bal-t16" aria-pressed="false">BALANCED Math T16 (fanout drop)</button>
+        <button type="button" class="lab-btn" data-preset="bal-cow64" aria-pressed="false">BALANCED 64-Slot CoW</button>
+        <button type="button" class="lab-btn" data-preset="sq20-disjoint" aria-pressed="false">SQ-20 64 Disjoint (OOM)</button>
+      </div>
+
+      <div class="controls-grid">
+        <div class="ctrl-item">
+          <label for="slTier">Cartridge tier <strong id="valTier">BALANCED (12.49 GiB)</strong></label>
+          <input id="slTier" type="range" min="0" max="3" step="1" value="2">
+        </div>
+        <div class="ctrl-item">
+          <label for="slTree">Verification width M <strong id="valTree">Tree-8 (M=8)</strong></label>
+          <input id="slTree" type="range" min="0" max="3" step="1" value="2">
+        </div>
+        <div class="ctrl-item">
+          <label for="slAlpha">Mean accepted tokens &alpha; <strong id="valAlpha">3.74</strong></label>
+          <input id="slAlpha" type="range" min="1.00" max="4.50" step="0.01" value="3.74">
+        </div>
+        <div class="ctrl-item">
+          <label for="slSess">Concurrent sessions <strong id="valSess">64 slots</strong></label>
+          <input id="slSess" type="range" min="1" max="64" step="1" value="64">
+        </div>
+        <div class="ctrl-item">
+          <label for="slShare">Shared prefix fraction <strong id="valShare">100% shared (98.4% CoW)</strong></label>
+          <input id="slShare" type="range" min="0" max="100" step="5" value="100">
+        </div>
+      </div>
+
+      <div class="metrics-row">
+        <div>
+          <div class="m-k">Predicted decode</div>
+          <div class="m-v" data-bind="toks">228.5 tok/s</div>
+          <div class="m-s" data-bind="vsPlain">+51.5% vs M=1</div>
+        </div>
+        <div>
+          <div class="m-k">Break-even &alpha;*</div>
+          <div class="m-v" data-bind="alphaStar">2.47</div>
+          <div class="m-s" data-bind="margin">margin +1.27 tok</div>
+        </div>
+        <div>
+          <div class="m-k">Expert fanout bound</div>
+          <div class="m-v" data-bind="experts">51.6 / 128</div>
+          <div class="m-s" data-bind="vMs">verify 15.56 ms</div>
+        </div>
+        <div>
+          <div class="m-k">VRAM headroom</div>
+          <div class="m-v" data-bind="vramFree">8.38 GiB</div>
+          <div class="m-s" data-bind="kvLive">96 MiB live / 6144 virt</div>
+        </div>
+      </div>
+
+      <div class="formula-strip" data-bind="formula">T_spec = 1000 * 3.74 / (0.620 + 15.556 + 0.188) = 228.5 tok/s</div>
+      <div class="regime-banner" id="regimeBanner" data-bind="regime">Operating in the positive speculative regime: acceptance exceeds break-even alpha* and 64 shared-prefix slots stay comfortably inside 23.56 GiB VRAM.</div>
+
+      <figure style="margin: 0.8em 0 0.4em;">
+        <div class="svg-host" id="fig5-host">
+          <svg id="fig5-svg" viewBox="0 0 740 240" role="img" aria-label="Interactive throughput curve plotting speculative decode speed across M=1, 5, 8, and 16 against the plain decode break-even line for the selected cartridge and acceptance rate.">
+            <text x="16" y="24" font-size="14" class="svg-title">Live RTX 3090 throughput vs tree width (selected cartridge and alpha)</text>
+            <text x="16" y="50" font-size="13" class="svg-muted">Use the presets or sliders above to inspect break-even crossover and VRAM headroom.</text>
+          </svg>
+        </div>
+        <figcaption><span class="fig-label">Figure 5.</span>Interactive RTX 3090 throughput model anchored to measured verify times and VRAM footprints from <code>peak_results.json</code>. Adjusting tier, tree width, or acceptance updates the break-even line and active regime kill-switch live.</figcaption>
+      </figure>
+    </div>
+  </section>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 6: FULL RESULTS, DETERMINISM & LIMITATIONS                     -->
+  <!-- ====================================================================== -->
+  <section id="sec-results">
+    <h2><span class="secno">6</span>Full five-prompt scoreboard and limits</h2>
+    <p>Table 2 records the complete post-audit five-prompt RTX 3090 measurements across all four cartridges (warmup plus median of three runs under dual GPU locks, <code>receipts/inkling-peak/peak_results.json</code>). Every <code>plain_b1</code> trajectory across all three EUQ cartridges (15 of 15 runs) is 100% self-deterministic. Relative to <code>SQ-20.strata</code> across 64 positions, <code>BALANCED.eukc</code> achieves the highest Top-1 agreement at 90.62% (58/64, mean KL 0.2153, cosine 0.9676), <code>QUALITY.eukc</code> records the lowest mean KL at 0.2094 (87.50% Top-1, cosine 0.9679), and <code>TURBO.eukc</code> trades higher KL (0.3018, 87.50% Top-1, cosine 0.9457) for 10.20 GiB free VRAM and top speed on code and prose.</p>
+
+    <figure class="jp-table">
+      <figcaption><span class="fig-label">Table 2.</span>Complete post-audit RTX 3090 five-prompt scoreboard (tok/s, median of 3 runs). Best mode per cartridge and prompt is bold; speculative regressions below plain B=1 are shown in error ink.</figcaption>
+      <div class="table-scroll">
+        <table>
+          <thead>
+            <tr>
+              <th>Cartridge / mode</th>
+              <th class="num"><code>code_128</code></th>
+              <th class="num"><code>math_128</code></th>
+              <th class="num"><code>prose_128</code></th>
+              <th class="num"><code>code_long</code></th>
+              <th class="num"><code>binsearch</code></th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr class="group-row"><td colspan="6">Unmodified <code>SQ-20.strata</code> baseline (18.02 GiB, 2.69 GiB free, M=1 Graph 103.05 tok/s)</td></tr>
+            <tr><td><code>plain_b1</code></td><td class="num">100.19</td><td class="num">100.23</td><td class="num best">99.73</td><td class="num">97.12</td><td class="num">99.82</td></tr>
+            <tr><td><code>dspark_q8_t8</code></td><td class="num">113.21</td><td class="num">125.69</td><td class="num warn">85.28</td><td class="num">100.94</td><td class="num">127.82</td></tr>
+            <tr><td><code>dspark_q8_t5</code></td><td class="num best">126.11</td><td class="num best">134.17</td><td class="num warn">91.47</td><td class="num best">119.57</td><td class="num best">152.38</td></tr>
+
+            <tr class="group-row"><td colspan="6"><code>EUQ-LoopMix-QUALITY.eukc</code> (12.61 GiB, 8.45 GiB free, KL 0.2094, 87.50% Top-1)</td></tr>
+            <tr><td><code>plain_b1</code></td><td class="num">149.98</td><td class="num">150.07</td><td class="num best">149.51</td><td class="num">143.37</td><td class="num">149.72</td></tr>
+            <tr><td><code>dspark_q8_t5</code></td><td class="num best">172.23</td><td class="num">198.00</td><td class="num warn">124.77</td><td class="num best">160.03</td><td class="num best">209.23</td></tr>
+            <tr><td><code>dspark_euq_t5_q2h</code></td><td class="num">166.16</td><td class="num best">209.18</td><td class="num warn">138.95</td><td class="num">153.10</td><td class="num">196.85</td></tr>
+            <tr><td><code>dspark_euq_t16_q2h</code></td><td class="num warn">117.93</td><td class="num">158.44</td><td class="num warn">100.04</td><td class="num warn">111.52</td><td class="num">156.48</td></tr>
+            <tr><td><code>draft_4l_k4</code> (untrained)</td><td class="num warn">58.70</td><td class="num warn">63.55</td><td class="num warn">56.11</td><td class="num warn">61.27</td><td class="num warn">63.04</td></tr>
+
+            <tr class="group-row"><td colspan="6"><code>EUQ-LoopMix-BALANCED.eukc</code> (12.49 GiB, 8.48 GiB free, KL 0.2153, 90.62% Top-1)</td></tr>
+            <tr><td><code>plain_b1</code></td><td class="num">151.43</td><td class="num">151.62</td><td class="num best">150.90</td><td class="num">144.54</td><td class="num">151.07</td></tr>
+            <tr><td><code>dspark_q8_t5</code></td><td class="num best">174.16</td><td class="num">215.84</td><td class="num warn">140.89</td><td class="num best">201.49</td><td class="num best">207.14</td></tr>
+            <tr><td><code>dspark_euq_t5_q2h</code></td><td class="num">166.83</td><td class="num">213.56</td><td class="num warn">140.88</td><td class="num">192.24</td><td class="num">196.67</td></tr>
+            <tr><td><code>dspark_euq_t8_q2h</code></td><td class="num">153.95</td><td class="num best">228.09</td><td class="num warn">133.28</td><td class="num">181.21</td><td class="num">191.12</td></tr>
+            <tr><td><code>dspark_euq_t16_q2h</code></td><td class="num warn">120.55</td><td class="num">189.67</td><td class="num warn">108.85</td><td class="num">146.39</td><td class="num">160.60</td></tr>
+            <tr><td><code>draft_4l_k4</code> (untrained)</td><td class="num warn">60.30</td><td class="num warn">67.56</td><td class="num warn">57.98</td><td class="num warn">61.95</td><td class="num warn">62.38</td></tr>
+
+            <tr class="group-row"><td colspan="6"><code>EUQ-LoopMix-TURBO.eukc</code> (10.86 GiB, 10.20 GiB free, KL 0.3018, 87.50% Top-1)</td></tr>
+            <tr><td><code>plain_b1</code></td><td class="num">157.13</td><td class="num">157.29</td><td class="num">156.43</td><td class="num">149.55</td><td class="num">156.49</td></tr>
+            <tr><td><code>dspark_q8_t5</code></td><td class="num">170.20</td><td class="num best">212.90</td><td class="num warn">150.89</td><td class="num best">224.70</td><td class="num best">218.01</td></tr>
+            <tr><td><code>dspark_euq_t5_q2h</code></td><td class="num best">176.03</td><td class="num">202.77</td><td class="num best">163.51</td><td class="num">199.08</td><td class="num">216.43</td></tr>
+            <tr><td><code>dspark_euq_t16_q2h</code></td><td class="num warn">124.84</td><td class="num">159.30</td><td class="num warn">118.77</td><td class="num">155.93</td><td class="num">165.62</td></tr>
+            <tr><td><code>draft_4l_k4</code> (untrained)</td><td class="num warn">65.02</td><td class="num warn">69.63</td><td class="num warn">64.29</td><td class="num warn">70.25</td><td class="num warn">65.14</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </figure>
+
+    <h3><span class="secno">6.1</span>1-ULP IMMA-vs-DP4A tie divergence and <code>--verify-exact</code></h3>
+    <p>In greedy decoding, fast <code>M &gt; 1</code> <code>m16n8k32.s8</code> IMMA verification and <code>M = 1</code> DP4A plain decode accumulate FP32 sums in slightly different orders. Single-kernel parity stays within <code>7.15e-7</code>, yet on <code>BALANCED prose_128</code> a <code>3.7e-9</code> rounding delta flips one of 2,304 block-quantized 8-bit activation (<code>Q8_1</code>, hidden size <code>H = 2,304</code>) bins by &plusmn;1 at a near-tie logit pair, causing trajectories to diverge at token 14/128 (similarly at 147/256 on <code>TURBO code_long_256</code> and 127/128 on <code>TURBO code_binsearch_128</code>). We confirmed zero memory errors with <code>compute-sanitizer</code> and wired <code>--verify-exact</code> in <code>host/llb_inkling.h</code> to verify each tree node via the exact <code>M = 1</code> DP4A path. Under <code>--verify-exact</code>, <code>BALANCED prose_128</code> matches plain decode <strong>128/128 bit-exact</strong> (empty <code>diff -u</code>).</p>
+
+    <h3><span class="secno">6.2</span>Known boundaries and unmeasured scope</h3>
+    <p>Four regime boundaries govern deployment. First, when high-entropy prompts drop acceptance below <code>&alpha;*</code> (about 2.16 on <code>BALANCED Tree-5</code>), disable speculation or switch to <code>TURBO Tree-5</code>. Second, avoid <code>Tree-16</code> on sparse 128-expert MoE models where fanout outpaces acceptance. Third, Minsky CoW saves 98.44% only on shared prefixes; completely disjoint sessions require host-tier paging. Fourth, our fidelity checks measure 64-position logit KL, cosine similarity, Top-1 agreement against <code>SQ-20.strata</code>, and greedy trajectory parity; full downstream evaluations (HumanEval, GSM8K, MATH) and multi-GPU tensor parallelism remain unmeasured.</p>
+  </section>
+
+  <!-- ====================================================================== -->
+  <!-- SECTION 7: REPRODUCIBILITY, SOURCES & RECEIPTS                         -->
+  <!-- ====================================================================== -->
+  <section id="sources" aria-label="Reproducibility, sources, and receipts">
+    <h2><span class="secno">7</span>Reproducibility, sources, and receipts</h2>
+    <p>All 117 production CUDA kernels across six architectures (<code>sm_75</code>, <code>sm_80</code>, <code>sm_86</code>, <code>sm_89</code>, <code>sm_90</code>, and <code>sm_120</code>, totaling 702 <code>nvcc</code> compilations) compile with 0 B local stack and 0 B register spills. Independent post-edit verification passed Clang-21 <code>-Wall -Wextra -Werror</code> across all six binaries, CPU ASan/UBSan/LSan (994/994 Minsky unit checks, 0 EUQ failures), <code>cppcheck --error-exitcode=1</code> across all eight source files, and <code>compute-sanitizer --tool memcheck</code> with 0 errors across plain, Tree-8, Tree-16 verify, 4L, and 64-slot Minsky paths.</p>
+
+<pre><code># 1. Repack SQ-20.strata into BALANCED.eukc (CRC32C-verified .eukc v1)
+./euq_inkling_repack --tier balanced \
+  Inkling-2-Mini-SQ-20.strata Inkling-2-Mini-EUQ-LoopMix-BALANCED.eukc
+
+# 2. Run the paired 4-cartridge x 5-prompt x 3-rep RTX 3090 suite + live 64-slot Minsky
+flock -w 60 /tmp/bend-bench.lock flock -w 60 /tmp/llb-gpu-bench.lock \
+  ./bench_inkling_peak --reps 3 --models-dir /var/tmp/inkling-peak-models \
+  --out-json receipts/inkling-peak/peak_results.json
+
+# 3. Verify strict bit-exact greedy parity on BALANCED prose_128
+./ink_cli --inkling Inkling-2-Mini-EUQ-LoopMix-BALANCED.eukc \
+  --dspark-euq --dspark-tree --dspark-tree-n 8 --verify-exact -n 128</code></pre>
+
+    <ul class="plain-list">
+      <li><code>receipts/inkling-peak/peak_results.json</code> and <code>receipts/inkling-peak/peak_verbatim.txt</code> — Post-audit 5-prompt × 3-rep RTX 3090 measurements and live 64-slot Minsky CoW verification (December 22, 2026).</li>
+      <li><code>receipts/quant-research/llm_euq_report.md</code> — Real-weight 3× looped-core KL sensitivity sweep (6.59× cliff), online Block-FWHT-64 timing (0.0031 ms), and Shape D bandwidth measurements (835.5 GB/s).</li>
+      <li><code>receipts/CAMPAIGN_CHRONICLE.md</code> — Locally measured MIT Strata RTX 3090 reference baselines (<code>SQ-20</code> 81.4 plain / 65.8–101.7 Tree-8; <code>SQ-10</code> 100.0 plain / 81.1–125.2 Tree-8).</li>
+      <li><code>docs/inkling_peak_claims.json</code> — Machine-checked claims register, competing hypotheses, regime kill-switches, and numerical model checks.</li>
+      <li>External community context (surveyed December 22, 2026): <code>llama.cpp</code> single-3090 GGUF reports (77–131 plain, 183–231 drafted), <code>vLLM</code> 3090 overlay reports (100–140 plain, 130–242 DSpark; 333+ on 2× 3090 TP2), and MIT Strata RTX 5090 release notes (~198.9–250 tok/s, 0.45 ms draft target).</li>
+    </ul>
+  </section>
+
+  <footer class="jp-foot">
+    Synchronized companion Markdown: <a href="inkling_peak_explainer.md">inkling_peak_explainer.md</a> · Claims register: <a href="inkling_peak_claims.json">inkling_peak_claims.json</a>. All local receipts reproduced on commit <code>6d24aa0</code>.
+  </footer>
+</article>
+
+<script>
+(() => {
+  // ---------------------------------------------------------------------------
+  // Theme toggle
+  // ---------------------------------------------------------------------------
+  const root = document.documentElement;
+  const themeBtn = document.getElementById("themeToggle");
+  const syncThemeBtn = () => {
+    themeBtn.textContent = root.getAttribute("data-theme") === "light" ? "Dark mode" : "Paper mode";
+  };
+  themeBtn.addEventListener("click", () => {
+    root.setAttribute("data-theme", root.getAttribute("data-theme") === "light" ? "dark" : "light");
+    syncThemeBtn();
+  });
+  syncThemeBtn();
+
+  // ---------------------------------------------------------------------------
+  // Canonical measured RTX 3090 data (1:1 with receipts/inkling-peak/peak_results.json)
+  // ---------------------------------------------------------------------------
+  const TIERS = [
+    { id: "SQ-20",    name: "SQ-20.strata", sizeGib: 18.02, freeGib: 2.69, m1Ms: 10.027, vMs: [10.027, 18.378, 22.986, 34.422], dMs: [0, 0.806, 0.811, 0.810], cMs: 0.213, kl: 0.000, top1: 100.0 },
+    { id: "QUALITY",  name: "QUALITY.eukc", sizeGib: 12.61, freeGib: 8.45, m1Ms: 6.689,  vMs: [6.689,  13.800, 16.154, 21.693], dMs: [0, 0.634, 0.640, 0.647], cMs: 0.179, kl: 0.209, top1: 87.50 },
+    { id: "BALANCED", name: "BALANCED.eukc",sizeGib: 12.49, freeGib: 8.48, m1Ms: 6.627,  vMs: [6.627,  13.543, 15.556, 20.782], dMs: [0, 0.623, 0.620, 0.634], cMs: 0.188, kl: 0.215, top1: 90.62 },
+    { id: "TURBO",    name: "TURBO.eukc",   sizeGib: 10.86, freeGib: 10.20,m1Ms: 6.393,  vMs: [6.393,  12.941, 14.811, 20.030], dMs: [0, 0.627, 0.630, 0.631], cMs: 0.173, kl: 0.302, top1: 87.50 },
+  ];
+  const TREE_M = [1, 5, 8, 16];
+  const TREE_NAMES = ["Plain (M=1)", "Tree-5 (M=5)", "Tree-8 (M=8)", "Tree-16 (M=16)"];
+
+  // SVG DOM helpers
+  const NS = "http://www.w3.org/2000/svg";
+  const el = (tag, attrs = {}, text = null) => {
+    const n = document.createElementNS(NS, tag);
+    for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, String(v));
+    if (text !== null) n.textContent = text;
+    return n;
+  };
+  const clearSvg = (svg, w, h) => {
+    svg.setAttribute("viewBox", `0 0 ${w} ${h}`);
+    while (svg.firstChild) svg.removeChild(svg.firstChild);
+  };
+  const hostW = (id) => {
+    const h = document.getElementById(id);
+    const w = h ? Math.round(h.getBoundingClientRect().width) : 740;
+    return Math.max(330, Math.min(740, w || 740));
+  };
+
+  // ---------------------------------------------------------------------------
+  // FIGURE 1: Baseline-to-Peak RTX 3090 grouped horizontal bars (1:1 responsive)
+  // ---------------------------------------------------------------------------
+  function drawFig1() {
+    const svg = document.getElementById("fig1-svg");
+    const W = hostW("fig1-host");
+    const compact = W < 540;
+    const rows = [
+      { label: "Plain B=1",     strata: 81.4,  sq20: 103.05, peak: 162.71, tag: "TURBO" },
+      { label: "Math 128",      strata: 69.5,  sq20: 134.17, peak: 228.09, tag: "BAL T8" },
+      { label: "Code Long 256", strata: null,  sq20: 119.57, peak: 224.70, tag: "TUR T5" },
+      { label: "BinSearch 128", strata: null,  sq20: 152.38, peak: 218.01, tag: "TUR T5" },
+      { label: "Code 128",      strata: 101.7, sq20: 126.11, peak: 176.03, tag: "TUR T5" },
+      { label: "Prose 128",     strata: 65.8,  sq20: 91.47,  peak: 163.51, tag: "TUR T5", lossSq: true },
+    ];
+    const padL = compact ? 10 : 122;
+    const padR = compact ? 58 : 88;
+    const topY = compact ? 74 : 48;
+    const rowH = compact ? 64 : 50;
+    const H = topY + rows.length * rowH + 34;
+    const maxV = 250;
+    const plotW = Math.max(150, W - padL - padR);
+    const sx = (v) => padL + (v / maxV) * plotW;
+
+    clearSvg(svg, W, H);
+    svg.appendChild(el("text", { x: 4, y: 18, "font-size": 14, class: "svg-title" }, "RTX 3090 throughput (tok/s, higher is faster)"));
+
+    // Clean legend above chart (wraps into 2 rows on mobile so zero clipping at 354px)
+    const items = [
+      { c: "var(--mono-bar-2)", lbl: "MIT Strata SQ-20" },
+      { c: "var(--mono-bar)",   lbl: "Eureka SQ-20" },
+      { c: "var(--s2)",         lbl: "EUQ-LoopMix Peak" },
+    ];
+    if (compact) {
+      svg.appendChild(el("rect", { x: 4, y: 29, width: 10, height: 10, rx: 1, fill: items[0].c }));
+      svg.appendChild(el("text", { x: 18, y: 38, "font-size": 12.5, class: "svg-muted" }, items[0].lbl));
+      svg.appendChild(el("rect", { x: 162, y: 29, width: 10, height: 10, rx: 1, fill: items[1].c }));
+      svg.appendChild(el("text", { x: 176, y: 38, "font-size": 12.5, class: "svg-muted" }, items[1].lbl));
+      svg.appendChild(el("rect", { x: 4, y: 49, width: 10, height: 10, rx: 1, fill: items[2].c }));
+      svg.appendChild(el("text", { x: 18, y: 58, "font-size": 12.5, class: "svg-s2" }, items[2].lbl));
+    } else {
+      let lx = 4;
+      items.forEach((it) => {
+        svg.appendChild(el("rect", { x: lx, y: 27, width: 10, height: 10, rx: 1, fill: it.c }));
+        svg.appendChild(el("text", { x: lx + 14, y: 36, "font-size": 12.5, class: "svg-muted" }, it.lbl));
+        lx += it.lbl.length * 7.4 + 28;
+      });
+    }
+
+    // Subtle vertical gridlines (faint, never colliding with text)
+    [0, 50, 100, 150, 200, 250].forEach((tick) => {
+      const gx = sx(tick);
+      svg.appendChild(el("line", { x1: gx, y1: topY - 4, x2: gx, y2: H - 22, stroke: "var(--grid)", "stroke-width": 1 }));
+      if (!compact || tick % 100 === 0 || tick === 250) {
+        svg.appendChild(el("text", { x: gx, y: H - 6, "font-size": 12.5, "text-anchor": "middle", class: "svg-dim" }, String(tick)));
+      }
+    });
+
+    rows.forEach((r, idx) => {
+      const y0 = topY + idx * rowH;
+      if (compact) {
+        svg.appendChild(el("text", { x: 4, y: y0 + 13, "font-size": 13, class: "svg-label" }, r.label));
+      } else {
+        svg.appendChild(el("text", { x: padL - 10, y: y0 + 24, "font-size": 13, "text-anchor": "end", class: "svg-label" }, r.label));
+      }
+      const barBaseY = compact ? y0 + 20 : y0 + 4;
+      const bh = compact ? 10 : 11;
+      const gap = 3;
+
+      if (r.strata !== null) {
+        svg.appendChild(el("rect", { x: padL, y: barBaseY, width: Math.max(2, sx(r.strata) - padL), height: bh, rx: 1, fill: "var(--mono-bar-2)" }));
+      }
+      const sqY = barBaseY + (r.strata !== null ? bh + gap : 4);
+      svg.appendChild(el("rect", { x: padL, y: sqY, width: Math.max(2, sx(r.sq20) - padL), height: bh, rx: 1, fill: r.lossSq ? "var(--critical)" : "var(--mono-bar)" }));
+
+      const pkY = sqY + bh + gap;
+      svg.appendChild(el("rect", { x: padL, y: pkY, width: Math.max(2, sx(r.peak) - padL), height: bh + 1, rx: 1, fill: "var(--s2)" }));
+
+      const peakEnd = sx(r.peak);
+      const valTxt = compact ? r.peak.toFixed(1) : `${r.peak.toFixed(1)} (${r.tag})`;
+      svg.appendChild(el("text", { x: peakEnd + 6, y: pkY + bh, "font-size": 12.5, class: "svg-s2" }, valTxt));
+
+      if (!compact) {
+        const sqTxt = r.lossSq ? `${r.sq20.toFixed(1)} loss` : r.sq20.toFixed(1);
+        svg.appendChild(el("text", { x: sx(r.sq20) + 6, y: sqY + bh - 1, "font-size": 12.5, class: r.lossSq ? "svg-crit" : "svg-dim" }, sqTxt));
+      }
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // FIGURE 2: 24-layer -> 48-visit looped core + 6.59x KL cliff + BALANCED bits
+  // ---------------------------------------------------------------------------
+  function drawFig2() {
+    const svg = document.getElementById("fig2-svg");
+    const W = hostW("fig2-host");
+    const compact = W < 540;
+
+    if (compact) {
+      // Stacked mobile layout: zero pan traps, 13px crisp labels
+      const H = 468;
+      clearSvg(svg, W, H);
+      svg.appendChild(el("text", { x: 4, y: 18, "font-size": 14, class: "svg-title" }, "48-visit sensitivity cliff & BALANCED.eukc"));
+
+      const zones = [
+        { title: "Entry L00..L05 (1x · 6 visits)", kl: "Q2.5H KL = 0.028 (1.0x)", bits: "Attn H4 · GU Q3H · DN Q2.5H", accent: false, crit: false },
+        { title: "Looped Core L06..L17 (3x · 36 visits)", kl: "Q2.5H KL = 0.186 (6.59x blowup)", bits: "Protected: Attn LM4 · GU H4 · DN Q3H", accent: true, crit: true },
+        { title: "Exit L18..L19 (1x · 2 visits)", kl: "Single pass post-core", bits: "Attn H4 · GU Q3H · DN Q3H", accent: false, crit: false },
+        { title: "Final L20..L23 + Unembed (1x · 4 visits)", kl: "Output logit boundary", bits: "Attn LM4 · GU/DN H4 · Unembed LM4", accent: true, crit: false },
+      ];
+      let y = 34;
+      zones.forEach((z) => {
+        svg.appendChild(el("rect", {
+          x: 4, y, width: W - 8, height: 74, rx: 3,
+          fill: z.crit ? "var(--crit-soft)" : (z.accent ? "var(--s2-soft)" : "var(--surface)"),
+          stroke: z.crit ? "var(--critical)" : (z.accent ? "var(--s2)" : "var(--hair)"),
+          "stroke-width": z.accent ? 1.5 : 1,
+        }));
+        svg.appendChild(el("text", { x: 14, y: y + 21, "font-size": 13, class: "svg-title" }, z.title));
+        svg.appendChild(el("text", { x: 14, y: y + 41, "font-size": 12.5, class: z.crit ? "svg-crit" : "svg-muted" }, z.kl));
+        svg.appendChild(el("text", { x: 14, y: y + 61, "font-size": 12.5, class: z.accent ? "svg-s2" : "svg-dim" }, z.bits));
+        y += 84;
+      });
+
+      // VRAM bar summary at bottom
+      const by = y + 8;
+      svg.appendChild(el("text", { x: 4, y: by, "font-size": 13, class: "svg-label" }, "RTX 3090 VRAM (23.56 GiB):"));
+      const barW = W - 8;
+      const sqW = barW * (18.02 / 23.56);
+      const balW = barW * (12.49 / 23.56);
+      svg.appendChild(el("rect", { x: 4, y: by + 10, width: barW, height: 14, rx: 2, fill: "var(--surface)", stroke: "var(--hair)" }));
+      svg.appendChild(el("rect", { x: 4, y: by + 10, width: sqW, height: 14, rx: 2, fill: "var(--mono-bar)" }));
+      svg.appendChild(el("text", { x: 4, y: by + 39, "font-size": 12.5, class: "svg-dim" }, "SQ-20: 18.02 GiB weights (2.69 GiB free)"));
+      svg.appendChild(el("rect", { x: 4, y: by + 46, width: barW, height: 14, rx: 2, fill: "var(--surface)", stroke: "var(--hair)" }));
+      svg.appendChild(el("rect", { x: 4, y: by + 46, width: balW, height: 14, rx: 2, fill: "var(--s2)" }));
+      svg.appendChild(el("text", { x: 4, y: by + 75, "font-size": 12.5, class: "svg-s2" }, "BALANCED: 12.49 GiB (8.48 GiB free)"));
+      return;
+    }
+
+    // Desktop horizontal pictorial mechanism (W = 740)
+    const H = 338;
+    clearSvg(svg, W, H);
+    svg.appendChild(el("text", { x: 6, y: 18, "font-size": 14, class: "svg-title" }, "Physical 24 layers -> 48 logical visits, KL amplification, and BALANCED.eukc bit budget"));
+
+    const cols = [
+      { x: 6,   w: 158, title: "Entry L00..L05", sub: "1x pass · 6 visits", klH: 14, klLbl: "0.028", klNote: "1.0x base", bits1: "Attn: H4 (4.13)", bits2: "GU: Q3H (3.25)", bits3: "DN: Q2.5H (2.75)", core: false, fin: false },
+      { x: 184, w: 280, title: "Looped Core L06..L17", sub: "3x recurrence · 36 visits (75% traffic)", klH: 92, klLbl: "0.186", klNote: "6.59x blowup", bits1: "Attn: LM4 (4.25)", bits2: "GU: H4 (4.25)", bits3: "DN: Q3H (3.25) — no 2.5b", core: true, fin: false },
+      { x: 484, w: 94,  title: "Exit L18..19", sub: "1x · 2 vis", klH: 18, klLbl: "—", klNote: "1x", bits1: "Attn: H4", bits2: "GU: Q3H", bits3: "DN: Q3H", core: false, fin: false },
+      { x: 594, w: 140, title: "Final L20..23", sub: "1x · 4 vis + LM", klH: 36, klLbl: "LM4", klNote: "21.54 dB", bits1: "Attn: LM4 (4.25)", bits2: "GU/DN: H4 (4.25)", bits3: "Unembed: LM4", core: false, fin: true },
+    ];
+
+    // Top half: KL blowup bar chart directly aligned over each zone
+    const klBaseY = 140;
+    svg.appendChild(el("line", { x1: 6, y1: klBaseY, x2: W - 6, y2: klBaseY, stroke: "var(--axis)", "stroke-width": 1 }));
+    svg.appendChild(el("text", { x: 6, y: 40, "font-size": 12.5, class: "svg-dim" }, "Logit KL if quantized to 2.75 bpw Q2.5H:"));
+
+    cols.forEach((c) => {
+      if (c.klLbl === "0.028" || c.klLbl === "0.186") {
+        const bw = 46;
+        const bx = c.x + Math.round((c.w - bw) / 2);
+        const by = klBaseY - c.klH;
+        svg.appendChild(el("rect", {
+          x: bx, y: by, width: bw, height: c.klH, rx: 2,
+          fill: c.core ? "var(--critical)" : "var(--mono-bar)",
+        }));
+        svg.appendChild(el("text", {
+          x: bx + bw / 2, y: by - 6, "font-size": 12.5, "text-anchor": "middle",
+          class: c.core ? "svg-crit" : "svg-muted",
+        }, `${c.klLbl} (${c.klNote})`));
+      } else if (c.fin) {
+        svg.appendChild(el("text", { x: c.x + c.w / 2, y: klBaseY - 12, "font-size": 12.5, "text-anchor": "middle", class: "svg-s2" }, "Protected 4.25 bpw"));
+      }
+    });
+
+    // Loopback arc above Core box (clear of text)
+    const loopY = 166;
+    svg.appendChild(el("path", {
+      d: "M 454 174 C 454 150, 194 150, 194 174",
+      fill: "none", stroke: "var(--s2)", "stroke-width": 1.8, "stroke-dasharray": "5 3",
+    }));
+    svg.appendChild(el("text", { x: 324, y: 156, "font-size": 12.5, "text-anchor": "middle", class: "svg-s2 svg-halo" }, "3x recurrent loop"));
+
+    // Middle architectural boxes
+    const boxY = 176;
+    const boxH = 92;
+    cols.forEach((c, i) => {
+      svg.appendChild(el("rect", {
+        x: c.x, y: boxY, width: c.w, height: boxH, rx: 3,
+        fill: c.core ? "var(--s2-soft)" : (c.fin ? "var(--surface)" : "var(--surface)"),
+        stroke: c.core || c.fin ? "var(--s2)" : "var(--hair)",
+        "stroke-width": c.core ? 1.8 : 1.1,
+      }));
+      svg.appendChild(el("text", { x: c.x + 10, y: boxY + 19, "font-size": 13, class: "svg-title" }, c.title));
+      svg.appendChild(el("text", { x: c.x + 10, y: boxY + 36, "font-size": 12, class: "svg-dim" }, c.sub));
+      svg.appendChild(el("text", { x: c.x + 10, y: boxY + 55, "font-size": 12, class: c.core || c.fin ? "svg-s2" : "svg-muted" }, c.bits1));
+      svg.appendChild(el("text", { x: c.x + 10, y: boxY + 70, "font-size": 12, class: "svg-muted" }, c.bits2));
+      svg.appendChild(el("text", { x: c.x + 10, y: boxY + 85, "font-size": 12, class: c.core ? "svg-label" : "svg-dim" }, c.bits3));
+
+      if (i < cols.length - 1) {
+        const ax1 = c.x + c.w + 2;
+        const ax2 = cols[i + 1].x - 2;
+        const ay = boxY + boxH / 2;
+        svg.appendChild(el("line", { x1: ax1, y1: ay, x2: ax2, y2: ay, stroke: "var(--axis)", "stroke-width": 1.6 }));
+      }
+    });
+
+    // Bottom VRAM headroom ruler (SQ-20 vs BALANCED vs TURBO)
+    const rY = 290;
+    const barX = 128;
+    const barW = 450;
+    const vMax = 23.56;
+    svg.appendChild(el("text", { x: 6, y: rY + 11, "font-size": 12.5, class: "svg-dim" }, "SQ-20.strata"));
+    svg.appendChild(el("rect", { x: barX, y: rY, width: barW, height: 14, rx: 2, fill: "var(--surface)", stroke: "var(--hair)" }));
+    svg.appendChild(el("rect", { x: barX, y: rY, width: barW * (18.02 / vMax), height: 14, rx: 2, fill: "var(--mono-bar)" }));
+    svg.appendChild(el("text", { x: barX + barW + 10, y: rY + 11, "font-size": 12.5, class: "svg-dim" }, "2.69 GiB free"));
+
+    const rY2 = 314;
+    svg.appendChild(el("text", { x: 6, y: rY2 + 11, "font-size": 12.5, class: "svg-s2" }, "BALANCED.eukc"));
+    svg.appendChild(el("rect", { x: barX, y: rY2, width: barW, height: 14, rx: 2, fill: "var(--surface)", stroke: "var(--hair)" }));
+    svg.appendChild(el("rect", { x: barX, y: rY2, width: barW * (12.49 / vMax), height: 14, rx: 2, fill: "var(--s2)" }));
+    svg.appendChild(el("text", { x: barX + barW + 10, y: rY2 + 11, "font-size": 12.5, class: "svg-s2" }, "8.48 GiB free (3.15x)"));
+  }
+
+  // ---------------------------------------------------------------------------
+  // FIGURE 3: MoE Expert Fanout Law (Verify ms + Net tok/s inversion at M=16)
+  // ---------------------------------------------------------------------------
+  function drawFig3() {
+    const svg = document.getElementById("fig3-svg");
+    const W = hostW("fig3-host");
+    const compact = W < 540;
+
+    // Two clean stacked panels on mobile, side-by-side on desktop
+    const ptsM = [1, 5, 8, 16];
+    const verifyBal = [6.32, 12.14, 14.47, 20.31];
+    const verifySq  = [9.70, 17.17, 21.76, 34.42];
+    const toksMath  = [151.62, 213.56, 228.09, 189.67]; // BALANCED EUQ
+    const toksProse = [156.43, 163.51, 154.95, 118.77]; // TURBO EUQ
+
+    const H = compact ? 470 : 280;
+    clearSvg(svg, W, H);
+
+    const drawPanel = (px, py, pw, ph, title, yMax, yTicks, series, unit, annotateFn) => {
+      svg.appendChild(el("text", { x: px, y: py + 14, "font-size": 13.5, class: "svg-title" }, title));
+      const ml = 42, mr = 18, mt = 32, mb = 32;
+      const x0 = px + ml, y0 = py + mt;
+      const iw = pw - ml - mr, ih = ph - mt - mb;
+      const gx = (i) => x0 + (i / (ptsM.length - 1)) * iw;
+      const gy = (v) => y0 + ih - (v / yMax) * ih;
+
+      yTicks.forEach((tv) => {
+        const yy = gy(tv);
+        svg.appendChild(el("line", { x1: x0, y1: yy, x2: x0 + iw, y2: yy, stroke: "var(--grid)", "stroke-width": 1 }));
+        svg.appendChild(el("text", { x: x0 - 7, y: yy + 4, "font-size": 12, "text-anchor": "end", class: "svg-dim" }, String(tv)));
+      });
+      svg.appendChild(el("line", { x1: x0, y1: y0 + ih, x2: x0 + iw, y2: y0 + ih, stroke: "var(--axis)", "stroke-width": 1 }));
+
+      ptsM.forEach((m, i) => {
+        svg.appendChild(el("text", { x: gx(i), y: y0 + ih + 18, "font-size": 12, "text-anchor": "middle", class: "svg-dim" }, `M=${m}`));
+      });
+
+      series.forEach((s) => {
+        const d = s.vals.map((v, i) => `${i === 0 ? "M" : "L"} ${gx(i).toFixed(1)} ${gy(v).toFixed(1)}`).join(" ");
+        svg.appendChild(el("path", {
+          d, fill: "none", stroke: s.color, "stroke-width": s.w || 2.2,
+          "stroke-dasharray": s.dash || "",
+        }));
+        s.vals.forEach((v, i) => {
+          svg.appendChild(el("circle", { cx: gx(i), cy: gy(v), r: 3.8, fill: s.color }));
+        });
+      });
+
+      if (annotateFn) annotateFn(gx, gy, x0, y0, iw, ih);
+    };
+
+    if (compact) {
+      drawPanel(4, 4, W - 8, 224, "A. Verify latency scales with MoE fanout (ms)", 38, [0, 10, 20, 30], [
+        { vals: verifySq,  color: "var(--mono-bar)", dash: "4 3" },
+        { vals: verifyBal, color: "var(--s2)" },
+      ], "ms", (gx, gy) => {
+        svg.appendChild(el("text", { x: gx(3) - 6, y: gy(34.42) - 8, "font-size": 12, "text-anchor": "end", class: "svg-muted svg-halo" }, "SQ-20: 34.4 ms"));
+        svg.appendChild(el("text", { x: gx(3) - 6, y: gy(20.31) - 9, "font-size": 12, "text-anchor": "end", class: "svg-s2 svg-halo" }, "BAL: 20.3 ms"));
+      });
+      drawPanel(4, 240, W - 8, 224, "B. Net tok/s peaks at T5/T8, drops at T16", 260, [0, 80, 160, 240], [
+        { vals: toksMath,  color: "var(--s2)" },
+        { vals: toksProse, color: "var(--mono-bar)", dash: "5 3" },
+      ], "tok/s", (gx, gy, x0, y0, iw) => {
+        svg.appendChild(el("text", { x: gx(2), y: gy(228.09) - 10, "font-size": 12, "text-anchor": "middle", class: "svg-s2 svg-halo" }, "228.1 (T8)"));
+        svg.appendChild(el("text", { x: gx(3) - 4, y: gy(189.67) + 17, "font-size": 12, "text-anchor": "end", class: "svg-crit svg-halo" }, "189.7 (-17%)"));
+        svg.appendChild(el("text", { x: gx(1), y: gy(163.51) - 10, "font-size": 12, "text-anchor": "middle", class: "svg-muted svg-halo" }, "Prose 163.5 (T5)"));
+        // 4L negative marker
+        const y4l = gy(67.6);
+        svg.appendChild(el("circle", { cx: gx(1), cy: y4l, r: 4, fill: "var(--critical)" }));
+        svg.appendChild(el("text", { x: gx(1) + 10, y: y4l + 4, "font-size": 12, class: "svg-crit" }, "4L self-draft: 56-70"));
+      });
+    } else {
+      const pw = Math.floor((W - 24) / 2);
+      drawPanel(4, 4, pw, 268, "A. Verify latency scales with M (ms)", 38, [0, 10, 20, 30], [
+        { vals: verifySq,  color: "var(--mono-bar)", dash: "4 3" },
+        { vals: verifyBal, color: "var(--s2)" },
+      ], "ms", (gx, gy) => {
+        svg.appendChild(el("text", { x: gx(2), y: gy(21.76) - 10, "font-size": 12, "text-anchor": "middle", class: "svg-muted svg-halo" }, "SQ-20"));
+        svg.appendChild(el("text", { x: gx(3) - 4, y: gy(34.42) - 8, "font-size": 12, "text-anchor": "end", class: "svg-muted svg-halo" }, "34.4 ms"));
+        svg.appendChild(el("text", { x: gx(2), y: gy(14.47) + 18, "font-size": 12, "text-anchor": "middle", class: "svg-s2 svg-halo" }, "BALANCED"));
+        svg.appendChild(el("text", { x: gx(3) - 4, y: gy(20.31) - 9, "font-size": 12, "text-anchor": "end", class: "svg-s2 svg-halo" }, "20.3 ms"));
+      });
+      drawPanel(pw + 20, 4, pw, 268, "B. Net throughput peaks at T5 / T8 (tok/s)", 260, [0, 80, 160, 240], [
+        { vals: toksMath,  color: "var(--s2)" },
+        { vals: toksProse, color: "var(--mono-bar)", dash: "5 3" },
+      ], "tok/s", (gx, gy) => {
+        svg.appendChild(el("text", { x: gx(2), y: gy(228.09) - 10, "font-size": 12, "text-anchor": "middle", class: "svg-s2 svg-halo" }, "Math 228.1"));
+        svg.appendChild(el("text", { x: gx(3) - 4, y: gy(189.67) + 18, "font-size": 12, "text-anchor": "end", class: "svg-crit svg-halo" }, "189.7 (-17%)"));
+        svg.appendChild(el("text", { x: gx(1) + 4, y: gy(163.51) - 10, "font-size": 12, "text-anchor": "middle", class: "svg-muted svg-halo" }, "Prose 163.5"));
+        const y4l = gy(67.6);
+        svg.appendChild(el("circle", { cx: gx(1), cy: y4l, r: 4, fill: "var(--critical)" }));
+        svg.appendChild(el("text", { x: gx(1) + 10, y: y4l + 4, "font-size": 12, class: "svg-crit" }, "4L untrained: 56-70"));
+      });
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // FIGURE 4: 48-Visit Minsky Paged-SWA-CoW + ShortConv4 schematic
+  // ---------------------------------------------------------------------------
+  function drawFig4() {
+    const svg = document.getElementById("fig4-svg");
+    const W = hostW("fig4-host");
+    const compact = W < 540;
+
+    if (compact) {
+      const H = 370;
+      clearSvg(svg, W, H);
+      svg.appendChild(el("text", { x: 4, y: 18, "font-size": 14, class: "svg-title" }, "48-visit Minsky Paged-SWA-CoW (64 slots)"));
+      const boxes = [
+        { y: 34,  h: 64, t: "64 live session descriptors", s: "Virtual KV: 6,144.00 MiB · fork 10.51 us", acc: false },
+        { y: 112, h: 72, t: "Shared CoW physical page pool", s: "40 SWA (win=1024) + 8 Global -> 96.00 MiB live", s2: "98.44% deduplication savings", acc: true },
+        { y: 198, h: 68, t: "ShortConv4 checkpoint stack", s: "48 x 3 x 6656 FP32 -> 3.66 MiB live", s2: "push 0.08 us · rollback 3.80 us", acc: false },
+        { y: 280, h: 68, t: "Real-model verification on BALANCED.eukc", s: "100/100 bit-exact rollback (0.00e+00 error)", s2: "7.86 GiB VRAM still free after 64 slots", acc: true },
+      ];
+      boxes.forEach((b, i) => {
+        svg.appendChild(el("rect", {
+          x: 4, y: b.y, width: W - 8, height: b.h, rx: 3,
+          fill: b.acc ? "var(--s2-soft)" : "var(--surface)",
+          stroke: b.acc ? "var(--s2)" : "var(--hair)", "stroke-width": b.acc ? 1.4 : 1,
+        }));
+        svg.appendChild(el("text", { x: 14, y: b.y + 21, "font-size": 13, class: "svg-title" }, b.t));
+        svg.appendChild(el("text", { x: 14, y: b.y + 40, "font-size": 12.5, class: "svg-muted" }, b.s));
+        if (b.s2) svg.appendChild(el("text", { x: 14, y: b.y + 58, "font-size": 12.5, class: b.acc ? "svg-s2" : "svg-dim" }, b.s2));
+        if (i < boxes.length - 1) {
+          svg.appendChild(el("line", { x1: W / 2, y1: b.y + b.h + 1, x2: W / 2, y2: boxes[i + 1].y - 1, stroke: "var(--axis)", "stroke-width": 1.4 }));
+        }
+      });
+      return;
+    }
+
+    const H = 264;
+    clearSvg(svg, W, H);
+    svg.appendChild(el("text", { x: 6, y: 18, "font-size": 14, class: "svg-title" }, "48-visit Minsky Paged-SWA-CoW memory layout (live on BALANCED.eukc)"));
+
+    // Left: 64 Session Slots stack
+    svg.appendChild(el("rect", { x: 6, y: 38, width: 174, height: 150, rx: 3, fill: "var(--surface)", stroke: "var(--hair)" }));
+    svg.appendChild(el("text", { x: 16, y: 58, "font-size": 13, class: "svg-title" }, "64 Live Sessions"));
+    svg.appendChild(el("text", { x: 16, y: 76, "font-size": 12, class: "svg-dim" }, "Virtual: 6,144 MiB"));
+    for (let k = 0; k < 5; k++) {
+      const sy = 88 + k * 17;
+      svg.appendChild(el("rect", { x: 16, y: sy, width: 152, height: 12, rx: 2, fill: k === 0 ? "var(--s2-soft)" : "var(--paper)", stroke: k === 0 ? "var(--s2)" : "var(--hair)" }));
+      svg.appendChild(el("text", { x: 22, y: sy + 10, "font-size": 12, class: "svg-dim" }, k < 4 ? `Slot ${k} (ref -> shared)` : "Slots 4..63 (fork 10.5 us)"));
+    }
+
+    // Connecting fan-in lines (clean gap, no text crossed)
+    svg.appendChild(el("line", { x1: 182, y1: 86,  x2: 228, y2: 72,  stroke: "var(--s2)", "stroke-width": 1.6 }));
+    svg.appendChild(el("line", { x1: 182, y1: 112, x2: 228, y2: 112, stroke: "var(--s2)", "stroke-width": 1.6 }));
+    svg.appendChild(el("line", { x1: 182, y1: 152, x2: 228, y2: 158, stroke: "var(--axis)", "stroke-width": 1.4, "stroke-dasharray": "4 3" }));
+
+    // Center: Split 40 SWA + 8 Global + ShortConv4 pool
+    svg.appendChild(el("rect", { x: 230, y: 38, width: 274, height: 90, rx: 3, fill: "var(--s2-soft)", stroke: "var(--s2)", "stroke-width": 1.6 }));
+    svg.appendChild(el("text", { x: 242, y: 58, "font-size": 13, class: "svg-title" }, "Paged CoW KV Pool: 96.00 MiB"));
+    svg.appendChild(el("text", { x: 242, y: 78, "font-size": 12.5, class: "svg-s2" }, "40 SWA ring visits (win = 1024)"));
+    svg.appendChild(el("text", { x: 242, y: 96, "font-size": 12.5, class: "svg-muted" }, "8 Global visits {5,11,17,23,29,35,41,47}"));
+    svg.appendChild(el("text", { x: 242, y: 116, "font-size": 12, class: "svg-s2" }, "98.44% savings vs naive 6,144 MiB clone"));
+
+    svg.appendChild(el("rect", { x: 230, y: 138, width: 274, height: 50, rx: 3, fill: "var(--surface)", stroke: "var(--hair)" }));
+    svg.appendChild(el("text", { x: 242, y: 158, "font-size": 13, class: "svg-title" }, "ShortConv4 Stack: 3.66 MiB"));
+    svg.appendChild(el("text", { x: 242, y: 176, "font-size": 12, class: "svg-muted" }, "48 x 3 x 6656 FP32 · push 0.08 us"));
+
+    // Right: Rollback & VRAM receipt box
+    svg.appendChild(el("line", { x1: 506, y1: 112, x2: 534, y2: 112, stroke: "var(--axis)", "stroke-width": 1.6 }));
+    svg.appendChild(el("rect", { x: 536, y: 38, width: 198, height: 150, rx: 3, fill: "var(--surface)", stroke: "var(--hair)" }));
+    svg.appendChild(el("text", { x: 548, y: 60, "font-size": 13, class: "svg-title" }, "O(1) Rollback Gate"));
+    svg.appendChild(el("text", { x: 548, y: 84, "font-size": 14, class: "svg-s2" }, "3.80 us rollback"));
+    svg.appendChild(el("text", { x: 548, y: 106, "font-size": 12.5, class: "svg-muted" }, "100/100 bit-exact"));
+    svg.appendChild(el("text", { x: 548, y: 124, "font-size": 12.5, class: "svg-dim" }, "max err = 0.00e+00"));
+    svg.appendChild(el("text", { x: 548, y: 152, "font-size": 12.5, class: "svg-label" }, "7.86 GiB still free"));
+    svg.appendChild(el("text", { x: 548, y: 170, "font-size": 12, class: "svg-dim" }, "on BALANCED.eukc"));
+
+    // Bottom proportional savings ruler (6,144 MiB vs 96 MiB)
+    const ry = 216;
+    svg.appendChild(el("text", { x: 6, y: ry + 11, "font-size": 12.5, class: "svg-dim" }, "Naive 64x KV"));
+    svg.appendChild(el("rect", { x: 114, y: ry, width: 396, height: 13, rx: 2, fill: "var(--mono-bar-2)" }));
+    svg.appendChild(el("text", { x: 520, y: ry + 11, "font-size": 12.5, class: "svg-dim" }, "6,144 MiB (OOM on SQ-20)"));
+
+    const ry2 = 238;
+    svg.appendChild(el("text", { x: 6, y: ry2 + 11, "font-size": 12.5, class: "svg-s2" }, "Minsky CoW"));
+    svg.appendChild(el("rect", { x: 114, y: ry2, width: 396, height: 13, rx: 2, fill: "var(--surface)", stroke: "var(--hair)" }));
+    svg.appendChild(el("rect", { x: 114, y: ry2, width: 8, height: 13, rx: 2, fill: "var(--s2)" }));
+    svg.appendChild(el("text", { x: 520, y: ry2 + 11, "font-size": 12.5, class: "svg-s2" }, "96 MiB (-98.44%)"));
+  }
+
+  // ---------------------------------------------------------------------------
+  // FIGURE 5 + INTERACTIVE BENCH (live RTX 3090 model)
+  // ---------------------------------------------------------------------------
+  const state = { tierIdx: 2, treeIdx: 2, alpha: 3.74, sess: 64, sharePct: 100.0 };
+  const slTier = document.getElementById("slTier");
+  const slTree = document.getElementById("slTree");
+  const slAlpha = document.getElementById("slAlpha");
+  const slSess = document.getElementById("slSess");
+  const slShare = document.getElementById("slShare");
+
+  function computePoint(tier, tIdx, alpha) {
+    const m = TREE_M[tIdx];
+    const expBound = 128 * (1 - Math.pow(1 - 8 / 128, m));
+    const plainToks = 1000 / tier.m1Ms;
+    if (m === 1) {
+      return { m, toks: plainToks, plainToks, stepMs: tier.m1Ms, dMs: 0, vMs: tier.m1Ms, cMs: 0, alphaStar: 1.0, expBound };
+    }
+    const dMs = tier.dMs[tIdx];
+    const vMs = tier.vMs[tIdx];
+    const cMs = tier.cMs;
+    const stepMs = dMs + vMs + cMs;
+    const toks = (1000 * alpha) / stepMs;
+    const alphaStar = stepMs / tier.m1Ms;
+    return { m, toks, plainToks, stepMs, dMs, vMs, cMs, alphaStar, expBound };
+  }
+
+  function drawFig5(tier, res) {
+    const svg = document.getElementById("fig5-svg");
+    const W = hostW("fig5-host");
+    const compact = W < 540;
+    const H = compact ? 236 : 226;
+    clearSvg(svg, W, H);
+
+    const ml = 46, mr = 20, mt = 34, mb = 36;
+    const iw = W - ml - mr, ih = H - mt - mb;
+
+    // Evaluate all 4 tree widths for current tier and alpha
+    const pts = [0, 1, 2, 3].map((ti) => computePoint(tier, ti, ti === 0 ? 1.0 : state.alpha));
+    const yMax = Math.max(240, Math.ceil(Math.max(...pts.map((p) => p.toks)) / 40) * 40 + 20);
+    const bx = (i) => ml + (i + 0.5) * (iw / 4);
+    const gy = (v) => mt + ih - (v / yMax) * ih;
+
+    const fig5Title = compact
+      ? `${tier.id}: tok/s vs M (alpha = ${state.alpha.toFixed(2)})`
+      : `${tier.name}: predicted tok/s across M at alpha = ${state.alpha.toFixed(2)}`;
+    svg.appendChild(el("text", { x: 4, y: 18, "font-size": 13.5, class: "svg-title" }, fig5Title));
+
+    // Gridlines
+    const step = yMax > 280 ? 80 : 60;
+    for (let v = 0; v <= yMax; v += step) {
+      const yy = gy(v);
+      svg.appendChild(el("line", { x1: ml, y1: yy, x2: ml + iw, y2: yy, stroke: "var(--grid)", "stroke-width": 1 }));
+      svg.appendChild(el("text", { x: ml - 7, y: yy + 4, "font-size": 12, "text-anchor": "end", class: "svg-dim" }, String(v)));
+    }
+
+    // Plain M=1 break-even dashed line
+    const plainY = gy(res.plainToks);
+    svg.appendChild(el("line", { x1: ml, y1: plainY, x2: ml + iw, y2: plainY, stroke: "var(--axis)", "stroke-width": 1.4, "stroke-dasharray": "5 3" }));
+
+    const bw = Math.min(72, Math.floor(iw / 6.2));
+    pts.forEach((p, i) => {
+      const selected = i === state.treeIdx;
+      const loss = i > 0 && p.toks < p.plainToks;
+      const fill = selected ? (loss ? "var(--critical)" : "var(--s2)") : (loss ? "var(--crit-soft)" : "var(--mono-bar)");
+      const top = gy(p.toks);
+      const bh = Math.max(2, mt + ih - top);
+      svg.appendChild(el("rect", {
+        x: bx(i) - bw / 2, y: top, width: bw, height: bh, rx: 2,
+        fill, stroke: selected ? "var(--ink)" : "none", "stroke-width": selected ? 1.4 : 0,
+      }));
+      svg.appendChild(el("text", {
+        x: bx(i), y: top - 7, "font-size": 12, "text-anchor": "middle",
+        class: selected ? (loss ? "svg-crit svg-halo" : "svg-s2 svg-halo") : "svg-muted svg-halo",
+      }, p.toks.toFixed(1)));
+      svg.appendChild(el("text", {
+        x: bx(i), y: mt + ih + 18, "font-size": 12, "text-anchor": "middle",
+        class: selected ? "svg-label" : "svg-dim",
+      }, i === 0 ? "M=1" : `T${p.m}`));
+    });
+
+    svg.appendChild(el("line", { x1: ml, y1: mt + ih, x2: ml + iw, y2: mt + ih, stroke: "var(--axis)", "stroke-width": 1 }));
+    svg.appendChild(el("text", {
+      x: ml + iw, y: mt + ih + 32, "font-size": 12, "text-anchor": "end", class: "svg-dim",
+    }, `Dashed line = Plain B=1 baseline (${res.plainToks.toFixed(1)} tok/s)`));
+  }
+
+  function updateLab() {
+    const tier = TIERS[state.tierIdx];
+    const res = computePoint(tier, state.treeIdx, state.alpha);
+
+    // Minsky CoW KV estimate: 100% prefix sharing across 64 slots = 96 MiB live vs 6,144 MiB virtual (98.44% CoW savings)
+    const virtMib = state.sess * 96.0;
+    const sharedFrac = state.sharePct / 100.0;
+    const liveKvMib = 96.0 + (state.sess - 1) * 96.0 * (1.0 - sharedFrac);
+    const cowSavePct = virtMib > 0 ? 100.0 * (1.0 - liveKvMib / virtMib) : 0.0;
+    const sconvMib = 3.66;
+    const vramAfterGib = tier.freeGib - (liveKvMib + sconvMib) / 1024.0;
+
+    document.getElementById("valTier").textContent = `${tier.id} (${tier.sizeGib.toFixed(2)} GiB)`;
+    document.getElementById("valTree").textContent = TREE_NAMES[state.treeIdx];
+    document.getElementById("valAlpha").textContent = state.alpha.toFixed(2);
+    document.getElementById("valSess").textContent = `${state.sess} slots`;
+    document.getElementById("valShare").textContent = `${state.sharePct.toFixed(0)}% shared (${cowSavePct.toFixed(1)}% CoW)`;
+
+    const setBind = (k, v) => {
+      const n = document.querySelector(`[data-bind="${k}"]`);
+      if (n) n.textContent = v;
+    };
+    const pctVsPlain = ((res.toks - res.plainToks) / res.plainToks) * 100;
+    setBind("toks", `${res.toks.toFixed(1)} tok/s`);
+    setBind("vsPlain", state.treeIdx === 0 ? "baseline M=1" : `${pctVsPlain >= 0 ? "+" : ""}${pctVsPlain.toFixed(1)}% vs M=1`);
+    setBind("alphaStar", res.alphaStar.toFixed(2));
+    setBind("margin", state.treeIdx === 0 ? "speculation off" : `margin ${(state.alpha - res.alphaStar >= 0 ? "+" : "")}${(state.alpha - res.alphaStar).toFixed(2)} tok`);
+    setBind("experts", `${res.expBound.toFixed(1)} / 128`);
+    setBind("vMs", `verify ${res.vMs.toFixed(2)} ms`);
+    setBind("vramFree", vramAfterGib >= 0 ? `${vramAfterGib.toFixed(2)} GiB` : `OOM (${vramAfterGib.toFixed(2)})`);
+    setBind("kvLive", `${liveKvMib.toFixed(0)} MiB live / ${virtMib.toFixed(0)} virt`);
+
+    if (state.treeIdx === 0) {
+      setBind("formula", `T_plain = 1000 / ${res.vMs.toFixed(3)} ms = ${res.toks.toFixed(1)} tok/s (M=1 CUDA Graph)`);
+    } else {
+      setBind("formula", `T_spec = 1000 * ${state.alpha.toFixed(2)} / (${res.dMs.toFixed(3)} + ${res.vMs.toFixed(3)} + ${res.cMs.toFixed(3)}) = ${res.toks.toFixed(1)} tok/s`);
+    }
+
+    const banner = document.getElementById("regimeBanner");
+    let warn = false;
+    let msg = `Positive regime: ${tier.id} ${TREE_NAMES[state.treeIdx]} beats plain M=1 by +${pctVsPlain.toFixed(1)}% with ${vramAfterGib.toFixed(2)} GiB free VRAM.`;
+    if (vramAfterGib < 0) {
+      warn = true;
+      msg = `Kill-switch (VRAM OOM): ${state.sess} sessions require ${((liveKvMib + sconvMib) / 1024).toFixed(2)} GiB, exceeding ${tier.id}'s ${tier.freeGib.toFixed(2)} GiB free budget. Switch to BALANCED/TURBO or enable prefix CoW.`;
+    } else if (state.treeIdx > 0 && state.alpha < res.alphaStar) {
+      warn = true;
+      msg = `Kill-switch (Speculative loss): alpha (${state.alpha.toFixed(2)}) is below break-even alpha* (${res.alphaStar.toFixed(2)}). Speculation loses ${Math.abs(pctVsPlain).toFixed(1)}% vs plain M=1; narrow to Tree-5 or disable speculation.`;
+    } else if (state.treeIdx === 3) {
+      warn = true;
+      msg = `Kill-switch (MoE Tree-16 fanout): M=16 activates up to 82.4 experts/visit (${res.vMs.toFixed(2)} ms verify). Even at alpha=${state.alpha.toFixed(2)}, Tree-8 or Tree-5 yields higher throughput.`;
+    } else if (state.treeIdx === 0) {
+      msg = `Plain M=1 CUDA-Graph mode on ${tier.id}: ${res.toks.toFixed(1)} tok/s, 100% deterministic, ${vramAfterGib.toFixed(2)} GiB free VRAM.`;
+    }
+    banner.textContent = msg;
+    banner.classList.toggle("is-warn", warn);
+
+    drawFig5(tier, res);
+  }
+
+  slTier.addEventListener("input", () => { state.tierIdx = Number(slTier.value); updateLab(); });
+  slTree.addEventListener("input", () => { state.treeIdx = Number(slTree.value); updateLab(); });
+  slAlpha.addEventListener("input", () => { state.alpha = Number(slAlpha.value); updateLab(); });
+  slSess.addEventListener("input", () => { state.sess = Number(slSess.value); updateLab(); });
+  slShare.addEventListener("input", () => { state.sharePct = Number(slShare.value); updateLab(); });
+
+  const PRESETS = {
+    "bal-math":      { tierIdx: 2, treeIdx: 2, alpha: 3.74, sess: 64, sharePct: 100.0 },
+    "turbo-prose":   { tierIdx: 3, treeIdx: 1, alpha: 2.25, sess: 64, sharePct: 100.0 },
+    "sq20-prose":    { tierIdx: 0, treeIdx: 1, alpha: 1.78, sess: 64, sharePct: 100.0 },
+    "bal-t16":       { tierIdx: 2, treeIdx: 3, alpha: 4.10, sess: 64, sharePct: 100.0 },
+    "bal-cow64":     { tierIdx: 2, treeIdx: 0, alpha: 1.00, sess: 64, sharePct: 100.0 },
+    "sq20-disjoint": { tierIdx: 0, treeIdx: 0, alpha: 1.00, sess: 64, sharePct: 0.0 },
+  };
+  const presetBtns = [...document.querySelectorAll("button[data-preset]")];
+  presetBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = PRESETS[btn.dataset.preset];
+      if (!p) return;
+      Object.assign(state, p);
+      slTier.value = String(p.tierIdx);
+      slTree.value = String(p.treeIdx);
+      slAlpha.value = String(p.alpha);
+      slSess.value = String(p.sess);
+      slShare.value = String(p.sharePct);
+      presetBtns.forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+      updateLab();
+    });
+  });
+
+  // Predict-before-reveal handler
+  const guessBtns = [...document.querySelectorAll("button[data-guess]")];
+  const predictOut = document.getElementById("predictOut");
+  const GUESS_REPLY = {
+    m1:  "Correct. On BALANCED prose_128, Tree-5 needs alpha* = 2.16 to break even, while measured acceptance is 2.02. Plain M=1 wins at 150.90 tok/s vs 140.88 tok/s for Tree-5. Switching to TURBO Tree-5 lowers alpha* to 2.15 while reaching alpha = 2.25, flipping prose to a 163.51 tok/s win.",
+    m5:  "Close: Tree-5 is the fastest speculative width on prose (140.88 tok/s, beating Tree-8 at 133.28 and Tree-16 at 108.85), but because alpha = 2.02 falls just below break-even alpha* = 2.16, plain M=1 (150.90 tok/s) still wins on BALANCED. Tree-5 flips to a win on TURBO (163.51 vs 156.43).",
+    m8:  "Not on prose. Tree-8 wins math (228.09 tok/s at alpha = 3.74), but on prose its 15.50 ms MoE verify pushes break-even to alpha* = 2.46, dropping throughput to 133.28 tok/s vs 150.90 plain.",
+    m16: "Tree-16 is the slowest option on prose (108.85 tok/s). Loading up to 82 unique experts per visit pushes verify time to 21.04 ms, requiring alpha* = 3.30 just to match plain decode.",
+  };
+  guessBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      guessBtns.forEach((b) => b.setAttribute("aria-pressed", String(b === btn)));
+      predictOut.textContent = GUESS_REPLY[btn.dataset.guess] || "";
+    });
+  });
+
+  // Render all 1:1 responsive figures initially and synchronously on resize
+  const renderAll = () => {
+    drawFig1();
+    drawFig2();
+    drawFig3();
+    drawFig4();
+    updateLab();
+  };
+  renderAll();
+  window.addEventListener("resize", renderAll);
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(() => renderAll());
+    const host = document.getElementById("fig1-host");
+    if (host) ro.observe(host);
+  }
+})();
+</script>
+</body>
+</html>
