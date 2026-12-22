@@ -302,7 +302,7 @@ $purity = @(
   '#include "llb_gemma4.h"'
 )
 $lines.InsertRange($i, [string[]]$purity)
-$lines.Insert($i + 5, '  for (int ik = 1; ik < argc; ik += 1) { if (strcmp(argv[ik], "--inkling") == 0 || strstr(argv[ik], ".strata") != NULL) return llb_inkling_main(argc, argv); }')
+$lines.Insert($i + 5, '  for (int ik = 1; ik < argc; ik += 1) { if (strcmp(argv[ik], "--inkling") == 0 || strstr(argv[ik], ".strata") != NULL || strstr(argv[ik], ".eukc") != NULL) return llb_inkling_main(argc, argv); }')
 $lines.Insert($i + 6, '  { int is_q4 = 0; for (int iq = 1; iq < argc; iq += 1) { if (strcmp(argv[iq], "--qwen4") == 0) { is_q4 = 1; break; } } if (!is_q4) { const char* g4 = getenv("LLB_GGUF"); if (g4 && q4_gguf_is_qwen4exp(g4)) is_q4 = 1; } if (is_q4) return llb_qwen4_main(argc, argv); }')
 $lines.Insert($i + 7, '  { int is_gm4 = 0; for (int ig = 1; ig < argc; ig += 1) { if (strcmp(argv[ig], "--gemma4") == 0) { is_gm4 = 1; break; } if (argv[ig][0] != ''-'' && strstr(argv[ig], ".gguf") != NULL && g4_gguf_is_gemma4(argv[ig])) { is_gm4 = 1; break; } } if (!is_gm4) { const char* gg = getenv("LLB_GGUF"); if (gg && g4_gguf_is_gemma4(gg)) is_gm4 = 1; } if (is_gm4) return llb_gemma4_main(argc, argv); }')
 $lines.Insert($i + 8, '  { int wa = 1; for (int ia = 1; ia < argc; ia += 1) { if (strcmp(argv[ia], "--exact") == 0) { setenv("LLB_EXACT", "1", 1); } else { argv[wa++] = argv[ia]; } } argc = wa; argv[argc] = NULL; }')

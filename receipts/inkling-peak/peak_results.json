@@ -1,0 +1,334 @@
+{
+  "benchmark": "inkling_2_mini_rtx3090_peak",
+  "reps_median": 3,
+  "prompts": [
+    {"id": "code_128", "max_tokens": 128},
+    {"id": "math_128", "max_tokens": 128},
+    {"id": "prose_128", "max_tokens": 128},
+    {"id": "code_long_256", "max_tokens": 256},
+    {"id": "code_binsearch_128", "max_tokens": 128}
+  ],
+  "models": [
+    {
+      "tier": "SQ-20",
+      "path": "/var/tmp/inkling-peak-models/Inkling-2-Mini-SQ-20.strata",
+      "is_eukc": 0,
+      "file_gib": 18.0180,
+      "hdr_mean_sqnr_db": 0.000,
+      "hdr_min_sqnr_db": 0.000,
+      "hdr_mean_cosine": 0.000000,
+      "load_s": 9.963,
+      "vram_free_gib": 2.692,
+      "vram_total_gib": 23.556,
+      "micro": {"m1_graph_tok_s": 103.05, "m1_graph_ms": 9.704, "verify_m5_ms": 17.172, "verify_m8_ms": 21.760, "verify_m16_ms": 34.422},
+      "logit_quality_vs_sq20": null,
+      "modes": {
+        "plain_b1": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 139.823, "prefill_tok_s": 314.68, "decode_ms": 1267.536, "tok_s": 100.19, "ms_per_tok": 9.981, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 108, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 139.155, "prefill_tok_s": 316.19, "decode_ms": 1267.108, "tok_s": 100.23, "ms_per_tok": 9.977, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 161.637, "prefill_tok_s": 321.71, "decode_ms": 1273.465, "tok_s": 99.73, "ms_per_tok": 10.027, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 75.009, "prefill_tok_s": 999.88, "decode_ms": 2625.532, "tok_s": 97.12, "ms_per_tok": 10.296, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 225, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 156.692, "prefill_tok_s": 319.10, "decode_ms": 1272.327, "tok_s": 99.82, "ms_per_tok": 10.018, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_q8_b8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 140.259, "prefill_tok_s": 313.71, "decode_ms": 1207.372, "tok_s": 105.19, "ms_per_tok": 9.507, "alpha": 2.540, "draft_ms": 0.735, "verify_ms": 23.166, "commit_us": 238.7, "drafted": 340, "accepted": 77, "steps": 50, "parity_match": 33, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 140.018, "prefill_tok_s": 314.25, "decode_ms": 1091.994, "tok_s": 116.30, "ms_per_tok": 8.598, "alpha": 2.800, "draft_ms": 0.726, "verify_ms": 23.063, "commit_us": 234.9, "drafted": 311, "accepted": 81, "steps": 45, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 163.451, "prefill_tok_s": 318.14, "decode_ms": 1666.838, "tok_s": 76.19, "ms_per_tok": 13.125, "alpha": 1.841, "draft_ms": 0.729, "verify_ms": 23.186, "commit_us": 223.1, "drafted": 476, "accepted": 58, "steps": 69, "parity_match": 63, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 75.618, "prefill_tok_s": 991.82, "decode_ms": 2770.741, "tok_s": 92.03, "ms_per_tok": 10.866, "alpha": 2.277, "draft_ms": 0.758, "verify_ms": 23.740, "commit_us": 227.5, "drafted": 774, "accepted": 143, "steps": 112, "parity_match": 227, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 157.923, "prefill_tok_s": 316.61, "decode_ms": 984.421, "tok_s": 129.01, "ms_per_tok": 7.751, "alpha": 3.098, "draft_ms": 0.741, "verify_ms": 23.007, "commit_us": 253.4, "drafted": 274, "accepted": 86, "steps": 41, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_q8_t8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 140.534, "prefill_tok_s": 313.09, "decode_ms": 1121.847, "tok_s": 113.21, "ms_per_tok": 8.833, "alpha": 2.761, "draft_ms": 0.809, "verify_ms": 23.351, "commit_us": 211.7, "drafted": 322, "accepted": 81, "steps": 46, "parity_match": 33, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 140.225, "prefill_tok_s": 313.78, "decode_ms": 1010.400, "tok_s": 125.69, "ms_per_tok": 7.956, "alpha": 3.024, "draft_ms": 0.809, "verify_ms": 22.996, "commit_us": 230.6, "drafted": 294, "accepted": 85, "steps": 42, "parity_match": 62, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 162.959, "prefill_tok_s": 319.10, "decode_ms": 1489.141, "tok_s": 85.28, "ms_per_tok": 11.726, "alpha": 2.048, "draft_ms": 0.811, "verify_ms": 22.986, "commit_us": 208.3, "drafted": 434, "accepted": 65, "steps": 62, "parity_match": 63, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 76.638, "prefill_tok_s": 978.63, "decode_ms": 2526.316, "tok_s": 100.94, "ms_per_tok": 9.907, "alpha": 2.476, "draft_ms": 0.839, "verify_ms": 23.455, "commit_us": 217.0, "drafted": 721, "accepted": 152, "steps": 103, "parity_match": 124, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 157.812, "prefill_tok_s": 316.83, "decode_ms": 993.618, "tok_s": 127.82, "ms_per_tok": 7.824, "alpha": 3.098, "draft_ms": 0.814, "verify_ms": 23.163, "commit_us": 240.3, "drafted": 287, "accepted": 86, "steps": 41, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_q8_t5": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 141.817, "prefill_tok_s": 310.26, "decode_ms": 1007.082, "tok_s": 126.11, "ms_per_tok": 7.930, "alpha": 2.490, "draft_ms": 0.803, "verify_ms": 18.710, "commit_us": 210.9, "drafted": 357, "accepted": 76, "steps": 51, "parity_match": 33, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 140.489, "prefill_tok_s": 313.19, "decode_ms": 946.545, "tok_s": 134.17, "ms_per_tok": 7.453, "alpha": 2.625, "draft_ms": 0.802, "verify_ms": 18.472, "commit_us": 220.0, "drafted": 336, "accepted": 78, "steps": 48, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 163.795, "prefill_tok_s": 317.47, "decode_ms": 1388.385, "tok_s": 91.47, "ms_per_tok": 10.932, "alpha": 1.775, "draft_ms": 0.806, "verify_ms": 18.378, "commit_us": 213.1, "drafted": 497, "accepted": 55, "steps": 71, "parity_match": 66, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 76.394, "prefill_tok_s": 981.75, "decode_ms": 2132.666, "tok_s": 119.57, "ms_per_tok": 8.363, "alpha": 2.396, "draft_ms": 0.833, "verify_ms": 18.951, "commit_us": 219.9, "drafted": 742, "accepted": 148, "steps": 106, "parity_match": 55, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 157.707, "prefill_tok_s": 317.04, "decode_ms": 833.417, "tok_s": 152.38, "ms_per_tok": 6.562, "alpha": 3.024, "draft_ms": 0.810, "verify_ms": 18.788, "commit_us": 232.8, "drafted": 294, "accepted": 85, "steps": 42, "parity_match": 115, "parity_total": 128}
+        }
+      }
+    },
+    {
+      "tier": "QUALITY",
+      "path": "/var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-QUALITY.eukc",
+      "is_eukc": 1,
+      "file_gib": 12.6070,
+      "hdr_mean_sqnr_db": 20.394,
+      "hdr_min_sqnr_db": 15.268,
+      "hdr_mean_cosine": 0.994606,
+      "load_s": 7.424,
+      "vram_free_gib": 8.450,
+      "vram_total_gib": 23.556,
+      "micro": {"m1_graph_tok_s": 154.18, "m1_graph_ms": 6.486, "verify_m5_ms": 12.335, "verify_m8_ms": 14.686, "verify_m16_ms": 20.866},
+      "logit_quality_vs_sq20": {"n_pos": 64, "mean_kl": 0.209434, "p99_kl": 1.812627, "max_kl": 6.769723, "top1_agree_n": 56, "top1_agree_pct": 87.50, "mean_logit_cos": 0.967931},
+      "modes": {
+        "plain_b1": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 44.912, "prefill_tok_s": 979.70, "decode_ms": 846.796, "tok_s": 149.98, "ms_per_tok": 6.668, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 44.331, "prefill_tok_s": 992.54, "decode_ms": 846.255, "tok_s": 150.07, "ms_per_tok": 6.663, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.312, "prefill_tok_s": 1033.54, "decode_ms": 849.445, "tok_s": 149.51, "ms_per_tok": 6.689, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 63.835, "prefill_tok_s": 1174.91, "decode_ms": 1778.565, "tok_s": 143.37, "ms_per_tok": 6.975, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 256, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 47.880, "prefill_tok_s": 1044.29, "decode_ms": 848.259, "tok_s": 149.72, "ms_per_tok": 6.679, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_q8_b8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 45.655, "prefill_tok_s": 963.75, "decode_ms": 842.961, "tok_s": 150.66, "ms_per_tok": 6.637, "alpha": 2.646, "draft_ms": 0.691, "verify_ms": 16.646, "commit_us": 213.7, "drafted": 329, "accepted": 79, "steps": 48, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 44.935, "prefill_tok_s": 979.20, "decode_ms": 717.443, "tok_s": 177.02, "ms_per_tok": 5.649, "alpha": 3.000, "draft_ms": 0.693, "verify_ms": 15.980, "commit_us": 232.5, "drafted": 294, "accepted": 84, "steps": 42, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.962, "prefill_tok_s": 1020.36, "decode_ms": 1247.994, "tok_s": 101.76, "ms_per_tok": 9.827, "alpha": 1.775, "draft_ms": 0.693, "verify_ms": 16.567, "commit_us": 207.3, "drafted": 482, "accepted": 55, "steps": 71, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 64.488, "prefill_tok_s": 1163.01, "decode_ms": 1985.627, "tok_s": 128.42, "ms_per_tok": 7.787, "alpha": 2.352, "draft_ms": 0.717, "verify_ms": 17.366, "commit_us": 218.8, "drafted": 751, "accepted": 146, "steps": 108, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 48.292, "prefill_tok_s": 1035.37, "decode_ms": 671.135, "tok_s": 189.23, "ms_per_tok": 5.285, "alpha": 3.342, "draft_ms": 0.696, "verify_ms": 16.724, "commit_us": 224.3, "drafted": 255, "accepted": 89, "steps": 38, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_q8_t8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 46.200, "prefill_tok_s": 952.38, "decode_ms": 756.935, "tok_s": 167.78, "ms_per_tok": 5.960, "alpha": 2.930, "draft_ms": 0.779, "verify_ms": 16.428, "commit_us": 211.4, "drafted": 301, "accepted": 83, "steps": 43, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 45.086, "prefill_tok_s": 975.90, "decode_ms": 674.189, "tok_s": 188.37, "ms_per_tok": 5.309, "alpha": 3.150, "draft_ms": 0.778, "verify_ms": 15.678, "commit_us": 214.2, "drafted": 280, "accepted": 86, "steps": 40, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 51.263, "prefill_tok_s": 1014.38, "decode_ms": 1060.208, "tok_s": 119.79, "ms_per_tok": 8.348, "alpha": 2.032, "draft_ms": 0.786, "verify_ms": 15.965, "commit_us": 216.0, "drafted": 434, "accepted": 64, "steps": 62, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 64.578, "prefill_tok_s": 1161.38, "decode_ms": 1746.139, "tok_s": 146.04, "ms_per_tok": 6.848, "alpha": 2.619, "draft_ms": 0.811, "verify_ms": 16.878, "commit_us": 224.0, "drafted": 679, "accepted": 157, "steps": 97, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 48.581, "prefill_tok_s": 1029.21, "decode_ms": 618.380, "tok_s": 205.38, "ms_per_tok": 4.869, "alpha": 3.629, "draft_ms": 0.787, "verify_ms": 16.639, "commit_us": 229.2, "drafted": 245, "accepted": 92, "steps": 35, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_q8_t5": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 45.604, "prefill_tok_s": 964.84, "decode_ms": 737.371, "tok_s": 172.23, "ms_per_tok": 5.806, "alpha": 2.592, "draft_ms": 0.776, "verify_ms": 14.043, "commit_us": 213.2, "drafted": 343, "accepted": 78, "steps": 49, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 45.574, "prefill_tok_s": 965.46, "decode_ms": 641.424, "tok_s": 198.00, "ms_per_tok": 5.051, "alpha": 2.886, "draft_ms": 0.777, "verify_ms": 13.574, "commit_us": 220.1, "drafted": 308, "accepted": 83, "steps": 44, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 51.236, "prefill_tok_s": 1014.90, "decode_ms": 1017.861, "tok_s": 124.77, "ms_per_tok": 8.015, "alpha": 1.853, "draft_ms": 0.782, "verify_ms": 13.857, "commit_us": 211.6, "drafted": 476, "accepted": 58, "steps": 68, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 64.901, "prefill_tok_s": 1155.60, "decode_ms": 1593.499, "tok_s": 160.03, "ms_per_tok": 6.249, "alpha": 2.490, "draft_ms": 0.809, "verify_ms": 14.516, "commit_us": 212.7, "drafted": 714, "accepted": 152, "steps": 102, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 47.881, "prefill_tok_s": 1044.26, "decode_ms": 606.990, "tok_s": 209.23, "ms_per_tok": 4.779, "alpha": 3.175, "draft_ms": 0.781, "verify_ms": 14.153, "commit_us": 229.4, "drafted": 280, "accepted": 87, "steps": 40, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_euq_b8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 46.055, "prefill_tok_s": 955.38, "decode_ms": 927.785, "tok_s": 136.89, "ms_per_tok": 7.305, "alpha": 2.396, "draft_ms": 0.529, "verify_ms": 16.774, "commit_us": 195.9, "drafted": 369, "accepted": 74, "steps": 53, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 45.260, "prefill_tok_s": 972.15, "decode_ms": 715.999, "tok_s": 177.37, "ms_per_tok": 5.638, "alpha": 2.953, "draft_ms": 0.529, "verify_ms": 15.933, "commit_us": 177.9, "drafted": 299, "accepted": 84, "steps": 43, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.550, "prefill_tok_s": 1028.68, "decode_ms": 1163.801, "tok_s": 109.13, "ms_per_tok": 9.164, "alpha": 1.881, "draft_ms": 0.533, "verify_ms": 16.547, "commit_us": 177.0, "drafted": 452, "accepted": 59, "steps": 67, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 64.653, "prefill_tok_s": 1160.04, "decode_ms": 2021.966, "tok_s": 126.11, "ms_per_tok": 7.929, "alpha": 2.288, "draft_ms": 0.556, "verify_ms": 17.409, "commit_us": 173.1, "drafted": 772, "accepted": 143, "steps": 111, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 47.722, "prefill_tok_s": 1047.74, "decode_ms": 697.972, "tok_s": 181.96, "ms_per_tok": 5.496, "alpha": 3.175, "draft_ms": 0.542, "verify_ms": 16.710, "commit_us": 190.0, "drafted": 269, "accepted": 87, "steps": 40, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_euq_t8_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 46.151, "prefill_tok_s": 953.38, "decode_ms": 824.658, "tok_s": 154.00, "ms_per_tok": 6.493, "alpha": 2.646, "draft_ms": 0.630, "verify_ms": 16.347, "commit_us": 188.0, "drafted": 336, "accepted": 79, "steps": 48, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 45.606, "prefill_tok_s": 964.78, "decode_ms": 663.178, "tok_s": 191.50, "ms_per_tok": 5.222, "alpha": 3.175, "draft_ms": 0.633, "verify_ms": 15.759, "commit_us": 171.5, "drafted": 280, "accepted": 87, "steps": 40, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 51.722, "prefill_tok_s": 1005.38, "decode_ms": 977.138, "tok_s": 129.97, "ms_per_tok": 7.694, "alpha": 2.211, "draft_ms": 0.640, "verify_ms": 16.154, "commit_us": 209.3, "drafted": 399, "accepted": 69, "steps": 57, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 66.462, "prefill_tok_s": 1128.46, "decode_ms": 1790.817, "tok_s": 142.39, "ms_per_tok": 7.023, "alpha": 2.540, "draft_ms": 0.662, "verify_ms": 16.980, "commit_us": 186.9, "drafted": 700, "accepted": 154, "steps": 100, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 49.558, "prefill_tok_s": 1008.91, "decode_ms": 681.859, "tok_s": 186.26, "ms_per_tok": 5.369, "alpha": 3.256, "draft_ms": 0.636, "verify_ms": 16.624, "commit_us": 205.7, "drafted": 273, "accepted": 88, "steps": 39, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_euq_t8_q1h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 46.705, "prefill_tok_s": 942.09, "decode_ms": 944.222, "tok_s": 134.50, "ms_per_tok": 7.435, "alpha": 2.309, "draft_ms": 0.557, "verify_ms": 16.425, "commit_us": 178.9, "drafted": 385, "accepted": 72, "steps": 55, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 45.585, "prefill_tok_s": 965.22, "decode_ms": 695.974, "tok_s": 182.48, "ms_per_tok": 5.480, "alpha": 3.000, "draft_ms": 0.564, "verify_ms": 15.656, "commit_us": 177.5, "drafted": 294, "accepted": 84, "steps": 42, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.985, "prefill_tok_s": 1019.90, "decode_ms": 1081.624, "tok_s": 117.42, "ms_per_tok": 8.517, "alpha": 1.969, "draft_ms": 0.564, "verify_ms": 16.024, "commit_us": 193.1, "drafted": 448, "accepted": 62, "steps": 64, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 64.475, "prefill_tok_s": 1163.24, "decode_ms": 1972.740, "tok_s": 129.26, "ms_per_tok": 7.736, "alpha": 2.268, "draft_ms": 0.588, "verify_ms": 16.770, "commit_us": 179.0, "drafted": 784, "accepted": 142, "steps": 112, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 48.356, "prefill_tok_s": 1034.00, "decode_ms": 789.680, "tok_s": 160.82, "ms_per_tok": 6.218, "alpha": 2.800, "draft_ms": 0.562, "verify_ms": 16.644, "commit_us": 186.1, "drafted": 315, "accepted": 81, "steps": 45, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_euq_t5_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 45.645, "prefill_tok_s": 963.96, "decode_ms": 764.309, "tok_s": 166.16, "ms_per_tok": 6.018, "alpha": 2.471, "draft_ms": 0.629, "verify_ms": 14.028, "commit_us": 180.6, "drafted": 357, "accepted": 75, "steps": 51, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 45.784, "prefill_tok_s": 961.04, "decode_ms": 607.130, "tok_s": 209.18, "ms_per_tok": 4.781, "alpha": 3.000, "draft_ms": 0.626, "verify_ms": 13.489, "commit_us": 174.9, "drafted": 294, "accepted": 84, "steps": 42, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 51.565, "prefill_tok_s": 1008.44, "decode_ms": 913.972, "tok_s": 138.95, "ms_per_tok": 7.197, "alpha": 2.032, "draft_ms": 0.634, "verify_ms": 13.800, "commit_us": 178.6, "drafted": 434, "accepted": 64, "steps": 62, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 64.300, "prefill_tok_s": 1166.40, "decode_ms": 1665.583, "tok_s": 153.10, "ms_per_tok": 6.532, "alpha": 2.352, "draft_ms": 0.655, "verify_ms": 14.501, "commit_us": 190.1, "drafted": 756, "accepted": 146, "steps": 108, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 48.229, "prefill_tok_s": 1036.72, "decode_ms": 645.151, "tok_s": 196.85, "ms_per_tok": 5.080, "alpha": 2.953, "draft_ms": 0.634, "verify_ms": 14.175, "commit_us": 179.6, "drafted": 301, "accepted": 84, "steps": 43, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_euq_t16_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 46.092, "prefill_tok_s": 954.61, "decode_ms": 1076.919, "tok_s": 117.93, "ms_per_tok": 8.480, "alpha": 2.702, "draft_ms": 0.633, "verify_ms": 22.086, "commit_us": 182.4, "drafted": 329, "accepted": 80, "steps": 47, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 45.553, "prefill_tok_s": 965.90, "decode_ms": 801.557, "tok_s": 158.44, "ms_per_tok": 6.311, "alpha": 3.528, "draft_ms": 0.637, "verify_ms": 21.434, "commit_us": 181.7, "drafted": 252, "accepted": 91, "steps": 36, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 51.359, "prefill_tok_s": 1012.49, "decode_ms": 1269.497, "tok_s": 100.04, "ms_per_tok": 9.996, "alpha": 2.250, "draft_ms": 0.647, "verify_ms": 21.693, "commit_us": 192.7, "drafted": 392, "accepted": 70, "steps": 56, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 64.519, "prefill_tok_s": 1162.46, "decode_ms": 2286.549, "tok_s": 111.52, "ms_per_tok": 8.967, "alpha": 2.646, "draft_ms": 0.667, "verify_ms": 22.868, "commit_us": 197.2, "drafted": 672, "accepted": 158, "steps": 96, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 48.098, "prefill_tok_s": 1039.54, "decode_ms": 811.582, "tok_s": 156.48, "ms_per_tok": 6.390, "alpha": 3.629, "draft_ms": 0.643, "verify_ms": 22.341, "commit_us": 190.7, "drafted": 245, "accepted": 92, "steps": 35, "parity_match": 128, "parity_total": 128}
+        },
+        "draft_4l_k4": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 45.513, "prefill_tok_s": 966.76, "decode_ms": 2163.661, "tok_s": 58.70, "ms_per_tok": 17.037, "alpha": 1.068, "draft_ms": 3.392, "verify_ms": 14.831, "commit_us": 45.3, "drafted": 466, "accepted": 8, "steps": 118, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 45.139, "prefill_tok_s": 974.76, "decode_ms": 1998.289, "tok_s": 63.55, "ms_per_tok": 15.735, "alpha": 1.105, "draft_ms": 3.390, "verify_ms": 14.026, "commit_us": 46.0, "drafted": 453, "accepted": 12, "steps": 114, "parity_match": 81, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.919, "prefill_tok_s": 1021.24, "decode_ms": 2263.522, "tok_s": 56.11, "ms_per_tok": 17.823, "alpha": 1.016, "draft_ms": 3.386, "verify_ms": 14.759, "commit_us": 45.4, "drafted": 490, "accepted": 2, "steps": 124, "parity_match": 22, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 64.431, "prefill_tok_s": 1164.03, "decode_ms": 4161.816, "tok_s": 61.27, "ms_per_tok": 16.321, "alpha": 1.133, "draft_ms": 3.440, "verify_ms": 15.005, "commit_us": 45.0, "drafted": 894, "accepted": 30, "steps": 225, "parity_match": 58, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 48.014, "prefill_tok_s": 1041.37, "decode_ms": 2014.454, "tok_s": 63.04, "ms_per_tok": 15.862, "alpha": 1.125, "draft_ms": 3.360, "verify_ms": 14.513, "commit_us": 44.8, "drafted": 442, "accepted": 14, "steps": 112, "parity_match": 128, "parity_total": 128}
+        }
+      }
+    },
+    {
+      "tier": "BALANCED",
+      "path": "/var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-BALANCED.eukc",
+      "is_eukc": 1,
+      "file_gib": 12.4852,
+      "hdr_mean_sqnr_db": 20.025,
+      "hdr_min_sqnr_db": 12.480,
+      "hdr_mean_cosine": 0.993896,
+      "load_s": 6.632,
+      "vram_free_gib": 8.478,
+      "vram_total_gib": 23.556,
+      "micro": {"m1_graph_tok_s": 158.32, "m1_graph_ms": 6.316, "verify_m5_ms": 12.140, "verify_m8_ms": 14.467, "verify_m16_ms": 20.312},
+      "logit_quality_vs_sq20": {"n_pos": 64, "mean_kl": 0.215306, "p99_kl": 1.846777, "max_kl": 5.810903, "top1_agree_n": 58, "top1_agree_pct": 90.62, "mean_logit_cos": 0.967563},
+      "modes": {
+        "plain_b1": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 43.515, "prefill_tok_s": 1011.15, "decode_ms": 838.669, "tok_s": 151.43, "ms_per_tok": 6.604, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 42.858, "prefill_tok_s": 1026.65, "decode_ms": 837.622, "tok_s": 151.62, "ms_per_tok": 6.595, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 49.288, "prefill_tok_s": 1055.02, "decode_ms": 841.627, "tok_s": 150.90, "ms_per_tok": 6.627, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 61.778, "prefill_tok_s": 1214.02, "decode_ms": 1764.167, "tok_s": 144.54, "ms_per_tok": 6.918, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 256, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 45.930, "prefill_tok_s": 1088.62, "decode_ms": 840.689, "tok_s": 151.07, "ms_per_tok": 6.620, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_q8_b8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 43.659, "prefill_tok_s": 1007.82, "decode_ms": 856.362, "tok_s": 148.30, "ms_per_tok": 6.743, "alpha": 2.571, "draft_ms": 0.685, "verify_ms": 16.420, "commit_us": 218.3, "drafted": 341, "accepted": 77, "steps": 49, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 43.736, "prefill_tok_s": 1006.05, "decode_ms": 602.723, "tok_s": 210.71, "ms_per_tok": 4.746, "alpha": 3.500, "draft_ms": 0.688, "verify_ms": 15.623, "commit_us": 218.1, "drafted": 244, "accepted": 90, "steps": 36, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 49.844, "prefill_tok_s": 1043.26, "decode_ms": 1190.044, "tok_s": 106.72, "ms_per_tok": 9.370, "alpha": 1.814, "draft_ms": 0.702, "verify_ms": 16.074, "commit_us": 212.9, "drafted": 470, "accepted": 57, "steps": 70, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 62.645, "prefill_tok_s": 1197.23, "decode_ms": 1372.073, "tok_s": 185.85, "ms_per_tok": 5.381, "alpha": 3.312, "draft_ms": 0.710, "verify_ms": 16.881, "commit_us": 221.1, "drafted": 536, "accepted": 178, "steps": 77, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 46.132, "prefill_tok_s": 1083.85, "decode_ms": 682.247, "tok_s": 186.15, "ms_per_tok": 5.372, "alpha": 3.231, "draft_ms": 0.694, "verify_ms": 16.387, "commit_us": 224.2, "drafted": 263, "accepted": 87, "steps": 39, "parity_match": 115, "parity_total": 128}
+        },
+        "dspark_q8_t8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 43.948, "prefill_tok_s": 1001.19, "decode_ms": 775.072, "tok_s": 163.86, "ms_per_tok": 6.103, "alpha": 2.800, "draft_ms": 0.779, "verify_ms": 16.073, "commit_us": 211.8, "drafted": 315, "accepted": 81, "steps": 45, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 44.018, "prefill_tok_s": 999.58, "decode_ms": 602.345, "tok_s": 210.84, "ms_per_tok": 4.743, "alpha": 3.500, "draft_ms": 0.774, "verify_ms": 15.548, "commit_us": 207.2, "drafted": 252, "accepted": 90, "steps": 36, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.067, "prefill_tok_s": 1038.60, "decode_ms": 951.485, "tok_s": 133.48, "ms_per_tok": 7.492, "alpha": 2.211, "draft_ms": 0.780, "verify_ms": 15.570, "commit_us": 208.4, "drafted": 399, "accepted": 69, "steps": 57, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 63.539, "prefill_tok_s": 1180.39, "decode_ms": 1262.652, "tok_s": 201.96, "ms_per_tok": 4.952, "alpha": 3.592, "draft_ms": 0.804, "verify_ms": 16.745, "commit_us": 221.6, "drafted": 497, "accepted": 184, "steps": 71, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 47.272, "prefill_tok_s": 1057.70, "decode_ms": 640.364, "tok_s": 198.32, "ms_per_tok": 5.042, "alpha": 3.405, "draft_ms": 0.783, "verify_ms": 16.106, "commit_us": 223.8, "drafted": 259, "accepted": 89, "steps": 37, "parity_match": 115, "parity_total": 128}
+        },
+        "dspark_q8_t5": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 44.116, "prefill_tok_s": 997.37, "decode_ms": 729.206, "tok_s": 174.16, "ms_per_tok": 5.742, "alpha": 2.571, "draft_ms": 0.769, "verify_ms": 13.741, "commit_us": 218.8, "drafted": 343, "accepted": 77, "steps": 49, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 44.254, "prefill_tok_s": 994.26, "decode_ms": 588.391, "tok_s": 215.84, "ms_per_tok": 4.633, "alpha": 3.098, "draft_ms": 0.772, "verify_ms": 13.353, "commit_us": 210.3, "drafted": 287, "accepted": 86, "steps": 41, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.098, "prefill_tok_s": 1037.96, "decode_ms": 901.399, "tok_s": 140.89, "ms_per_tok": 7.098, "alpha": 2.048, "draft_ms": 0.780, "verify_ms": 13.530, "commit_us": 213.1, "drafted": 434, "accepted": 65, "steps": 62, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 63.088, "prefill_tok_s": 1188.81, "decode_ms": 1265.577, "tok_s": 201.49, "ms_per_tok": 4.963, "alpha": 3.110, "draft_ms": 0.796, "verify_ms": 14.410, "commit_us": 213.7, "drafted": 574, "accepted": 173, "steps": 82, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 46.537, "prefill_tok_s": 1074.41, "decode_ms": 613.124, "tok_s": 207.14, "ms_per_tok": 4.828, "alpha": 3.073, "draft_ms": 0.776, "verify_ms": 13.793, "commit_us": 207.0, "drafted": 287, "accepted": 85, "steps": 41, "parity_match": 115, "parity_total": 128}
+        },
+        "dspark_euq_b8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 44.432, "prefill_tok_s": 990.28, "decode_ms": 895.011, "tok_s": 141.90, "ms_per_tok": 7.047, "alpha": 2.442, "draft_ms": 0.529, "verify_ms": 16.490, "commit_us": 186.6, "drafted": 364, "accepted": 75, "steps": 52, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 43.797, "prefill_tok_s": 1004.64, "decode_ms": 588.255, "tok_s": 215.89, "ms_per_tok": 4.632, "alpha": 3.528, "draft_ms": 0.533, "verify_ms": 15.638, "commit_us": 162.4, "drafted": 248, "accepted": 91, "steps": 36, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 49.862, "prefill_tok_s": 1042.89, "decode_ms": 1162.392, "tok_s": 109.26, "ms_per_tok": 9.153, "alpha": 1.841, "draft_ms": 0.534, "verify_ms": 16.121, "commit_us": 178.6, "drafted": 473, "accepted": 58, "steps": 69, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 62.807, "prefill_tok_s": 1194.14, "decode_ms": 1430.769, "tok_s": 178.23, "ms_per_tok": 5.611, "alpha": 3.148, "draft_ms": 0.557, "verify_ms": 16.917, "commit_us": 180.3, "drafted": 564, "accepted": 174, "steps": 81, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 46.807, "prefill_tok_s": 1068.22, "decode_ms": 696.917, "tok_s": 182.23, "ms_per_tok": 5.488, "alpha": 3.098, "draft_ms": 0.535, "verify_ms": 16.291, "commit_us": 165.2, "drafted": 277, "accepted": 86, "steps": 41, "parity_match": 115, "parity_total": 128}
+        },
+        "dspark_euq_t8_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 44.024, "prefill_tok_s": 999.46, "decode_ms": 824.919, "tok_s": 153.95, "ms_per_tok": 6.495, "alpha": 2.592, "draft_ms": 0.629, "verify_ms": 16.015, "commit_us": 183.6, "drafted": 343, "accepted": 78, "steps": 49, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 44.205, "prefill_tok_s": 995.37, "decode_ms": 556.802, "tok_s": 228.09, "ms_per_tok": 4.384, "alpha": 3.735, "draft_ms": 0.620, "verify_ms": 15.556, "commit_us": 187.9, "drafted": 238, "accepted": 93, "steps": 34, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.034, "prefill_tok_s": 1039.29, "decode_ms": 952.882, "tok_s": 133.28, "ms_per_tok": 7.503, "alpha": 2.172, "draft_ms": 0.637, "verify_ms": 15.500, "commit_us": 159.4, "drafted": 406, "accepted": 68, "steps": 58, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 62.807, "prefill_tok_s": 1194.13, "decode_ms": 1407.230, "tok_s": 181.21, "ms_per_tok": 5.519, "alpha": 3.188, "draft_ms": 0.656, "verify_ms": 16.741, "commit_us": 179.8, "drafted": 560, "accepted": 175, "steps": 80, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 46.929, "prefill_tok_s": 1065.44, "decode_ms": 664.491, "tok_s": 191.12, "ms_per_tok": 5.232, "alpha": 3.256, "draft_ms": 0.632, "verify_ms": 16.212, "commit_us": 186.3, "drafted": 273, "accepted": 88, "steps": 39, "parity_match": 115, "parity_total": 128}
+        },
+        "dspark_euq_t8_q1h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 44.089, "prefill_tok_s": 997.98, "decode_ms": 897.715, "tok_s": 141.47, "ms_per_tok": 7.069, "alpha": 2.377, "draft_ms": 0.555, "verify_ms": 16.069, "commit_us": 175.9, "drafted": 371, "accepted": 73, "steps": 53, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 44.140, "prefill_tok_s": 996.83, "decode_ms": 650.593, "tok_s": 195.21, "ms_per_tok": 5.123, "alpha": 3.175, "draft_ms": 0.559, "verify_ms": 15.515, "commit_us": 183.6, "drafted": 280, "accepted": 87, "steps": 40, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 49.730, "prefill_tok_s": 1045.64, "decode_ms": 993.461, "tok_s": 127.84, "ms_per_tok": 7.823, "alpha": 2.100, "draft_ms": 0.563, "verify_ms": 15.674, "commit_us": 195.8, "drafted": 420, "accepted": 66, "steps": 60, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 62.927, "prefill_tok_s": 1191.85, "decode_ms": 1615.423, "tok_s": 157.85, "ms_per_tok": 6.335, "alpha": 2.772, "draft_ms": 0.585, "verify_ms": 16.783, "commit_us": 179.4, "drafted": 644, "accepted": 163, "steps": 92, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 46.936, "prefill_tok_s": 1065.29, "decode_ms": 767.731, "tok_s": 165.42, "ms_per_tok": 6.045, "alpha": 2.800, "draft_ms": 0.563, "verify_ms": 16.148, "commit_us": 188.5, "drafted": 315, "accepted": 81, "steps": 45, "parity_match": 115, "parity_total": 128}
+        },
+        "dspark_euq_t5_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 43.831, "prefill_tok_s": 1003.85, "decode_ms": 761.251, "tok_s": 166.83, "ms_per_tok": 5.994, "alpha": 2.423, "draft_ms": 0.626, "verify_ms": 13.710, "commit_us": 164.0, "drafted": 364, "accepted": 74, "steps": 52, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 43.669, "prefill_tok_s": 1007.58, "decode_ms": 594.676, "tok_s": 213.56, "ms_per_tok": 4.682, "alpha": 3.024, "draft_ms": 0.626, "verify_ms": 13.389, "commit_us": 136.4, "drafted": 294, "accepted": 85, "steps": 42, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 49.576, "prefill_tok_s": 1048.90, "decode_ms": 901.450, "tok_s": 140.88, "ms_per_tok": 7.098, "alpha": 2.016, "draft_ms": 0.623, "verify_ms": 13.543, "commit_us": 137.3, "drafted": 441, "accepted": 64, "steps": 63, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 62.724, "prefill_tok_s": 1195.71, "decode_ms": 1326.465, "tok_s": 192.24, "ms_per_tok": 5.202, "alpha": 2.931, "draft_ms": 0.658, "verify_ms": 14.413, "commit_us": 166.8, "drafted": 609, "accepted": 168, "steps": 87, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 47.117, "prefill_tok_s": 1061.18, "decode_ms": 645.741, "tok_s": 196.67, "ms_per_tok": 5.085, "alpha": 2.886, "draft_ms": 0.626, "verify_ms": 13.860, "commit_us": 178.9, "drafted": 308, "accepted": 83, "steps": 44, "parity_match": 115, "parity_total": 128}
+        },
+        "dspark_euq_t16_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 44.385, "prefill_tok_s": 991.33, "decode_ms": 1053.514, "tok_s": 120.55, "ms_per_tok": 8.295, "alpha": 2.702, "draft_ms": 0.632, "verify_ms": 21.583, "commit_us": 185.2, "drafted": 329, "accepted": 80, "steps": 47, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 44.572, "prefill_tok_s": 987.17, "decode_ms": 669.601, "tok_s": 189.67, "ms_per_tok": 5.272, "alpha": 4.097, "draft_ms": 0.634, "verify_ms": 20.782, "commit_us": 176.2, "drafted": 217, "accepted": 96, "steps": 31, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 50.095, "prefill_tok_s": 1038.03, "decode_ms": 1166.766, "tok_s": 108.85, "ms_per_tok": 9.187, "alpha": 2.377, "draft_ms": 0.642, "verify_ms": 21.035, "commit_us": 196.2, "drafted": 371, "accepted": 73, "steps": 53, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 62.638, "prefill_tok_s": 1197.36, "decode_ms": 1741.904, "tok_s": 146.39, "ms_per_tok": 6.831, "alpha": 3.400, "draft_ms": 0.665, "verify_ms": 22.366, "commit_us": 183.8, "drafted": 525, "accepted": 180, "steps": 75, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 47.257, "prefill_tok_s": 1058.05, "decode_ms": 790.776, "tok_s": 160.60, "ms_per_tok": 6.227, "alpha": 3.629, "draft_ms": 0.644, "verify_ms": 21.734, "commit_us": 196.8, "drafted": 245, "accepted": 92, "steps": 35, "parity_match": 115, "parity_total": 128}
+        },
+        "draft_4l_k4": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 43.394, "prefill_tok_s": 1013.97, "decode_ms": 2106.052, "tok_s": 60.30, "ms_per_tok": 16.583, "alpha": 1.068, "draft_ms": 3.348, "verify_ms": 14.388, "commit_us": 47.0, "drafted": 468, "accepted": 8, "steps": 118, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 42.886, "prefill_tok_s": 1025.97, "decode_ms": 1879.706, "tok_s": 67.56, "ms_per_tok": 14.801, "alpha": 1.145, "draft_ms": 3.307, "verify_ms": 13.668, "commit_us": 43.8, "drafted": 434, "accepted": 16, "steps": 110, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 48.965, "prefill_tok_s": 1061.99, "decode_ms": 2190.430, "tok_s": 57.98, "ms_per_tok": 17.247, "alpha": 1.024, "draft_ms": 3.319, "verify_ms": 14.387, "commit_us": 41.9, "drafted": 486, "accepted": 3, "steps": 123, "parity_match": 14, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 62.213, "prefill_tok_s": 1205.54, "decode_ms": 4116.026, "tok_s": 61.95, "ms_per_tok": 16.141, "alpha": 1.124, "draft_ms": 3.426, "verify_ms": 14.702, "commit_us": 45.7, "drafted": 898, "accepted": 28, "steps": 226, "parity_match": 74, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 46.270, "prefill_tok_s": 1080.61, "decode_ms": 2035.886, "tok_s": 62.38, "ms_per_tok": 16.031, "alpha": 1.095, "draft_ms": 3.334, "verify_ms": 14.166, "commit_us": 45.4, "drafted": 458, "accepted": 11, "steps": 116, "parity_match": 115, "parity_total": 128}
+        }
+      }
+    },
+    {
+      "tier": "TURBO",
+      "path": "/var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-TURBO.eukc",
+      "is_eukc": 1,
+      "file_gib": 10.8593,
+      "hdr_mean_sqnr_db": 18.756,
+      "hdr_min_sqnr_db": 12.480,
+      "hdr_mean_cosine": 0.991072,
+      "load_s": 6.274,
+      "vram_free_gib": 10.200,
+      "vram_total_gib": 23.556,
+      "micro": {"m1_graph_tok_s": 162.71, "m1_graph_ms": 6.146, "verify_m5_ms": 11.697, "verify_m8_ms": 13.747, "verify_m16_ms": 19.123},
+      "logit_quality_vs_sq20": {"n_pos": 64, "mean_kl": 0.301808, "p99_kl": 2.220882, "max_kl": 6.551429, "top1_agree_n": 56, "top1_agree_pct": 87.50, "mean_logit_cos": 0.945743},
+      "modes": {
+        "plain_b1": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 41.196, "prefill_tok_s": 1068.08, "decode_ms": 808.229, "tok_s": 157.13, "ms_per_tok": 6.364, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 40.859, "prefill_tok_s": 1076.88, "decode_ms": 807.411, "tok_s": 157.29, "ms_per_tok": 6.358, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 46.169, "prefill_tok_s": 1126.30, "decode_ms": 811.852, "tok_s": 156.43, "ms_per_tok": 6.393, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 58.584, "prefill_tok_s": 1280.21, "decode_ms": 1705.106, "tok_s": 149.55, "ms_per_tok": 6.687, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 256, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 43.894, "prefill_tok_s": 1139.12, "decode_ms": 811.534, "tok_s": 156.49, "ms_per_tok": 6.390, "alpha": 1.000, "draft_ms": 0.000, "verify_ms": 0.000, "commit_us": 0.0, "drafted": 0, "accepted": 0, "steps": 0, "parity_match": 128, "parity_total": 128}
+        },
+        "dspark_q8_b8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 41.923, "prefill_tok_s": 1049.55, "decode_ms": 950.844, "tok_s": 133.57, "ms_per_tok": 7.487, "alpha": 2.190, "draft_ms": 0.685, "verify_ms": 15.501, "commit_us": 194.0, "drafted": 396, "accepted": 69, "steps": 58, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 41.559, "prefill_tok_s": 1058.73, "decode_ms": 687.301, "tok_s": 184.78, "ms_per_tok": 5.412, "alpha": 2.953, "draft_ms": 0.686, "verify_ms": 15.072, "commit_us": 214.4, "drafted": 296, "accepted": 84, "steps": 43, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 47.108, "prefill_tok_s": 1103.84, "decode_ms": 1067.414, "tok_s": 118.98, "ms_per_tok": 8.405, "alpha": 1.938, "draft_ms": 0.691, "verify_ms": 15.416, "commit_us": 203.1, "drafted": 450, "accepted": 61, "steps": 65, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 59.871, "prefill_tok_s": 1252.70, "decode_ms": 1311.415, "tok_s": 194.45, "ms_per_tok": 5.143, "alpha": 3.312, "draft_ms": 0.719, "verify_ms": 16.078, "commit_us": 221.8, "drafted": 529, "accepted": 178, "steps": 77, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 43.842, "prefill_tok_s": 1140.47, "decode_ms": 636.922, "tok_s": 199.40, "ms_per_tok": 5.015, "alpha": 3.256, "draft_ms": 0.687, "verify_ms": 15.403, "commit_us": 220.4, "drafted": 262, "accepted": 88, "steps": 39, "parity_match": 127, "parity_total": 128}
+        },
+        "dspark_q8_t8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 42.413, "prefill_tok_s": 1037.42, "decode_ms": 824.326, "tok_s": 154.07, "ms_per_tok": 6.491, "alpha": 2.490, "draft_ms": 0.780, "verify_ms": 15.153, "commit_us": 211.7, "drafted": 357, "accepted": 76, "steps": 51, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 41.958, "prefill_tok_s": 1048.68, "decode_ms": 624.129, "tok_s": 203.48, "ms_per_tok": 4.914, "alpha": 3.256, "draft_ms": 0.772, "verify_ms": 15.005, "commit_us": 215.3, "drafted": 273, "accepted": 88, "steps": 39, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 48.125, "prefill_tok_s": 1080.52, "decode_ms": 881.427, "tok_s": 144.08, "ms_per_tok": 6.940, "alpha": 2.291, "draft_ms": 0.777, "verify_ms": 14.894, "commit_us": 220.6, "drafted": 385, "accepted": 71, "steps": 55, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 60.214, "prefill_tok_s": 1245.57, "decode_ms": 1226.574, "tok_s": 207.90, "ms_per_tok": 4.810, "alpha": 3.542, "draft_ms": 0.800, "verify_ms": 16.006, "commit_us": 213.1, "drafted": 504, "accepted": 183, "steps": 72, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 45.080, "prefill_tok_s": 1109.13, "decode_ms": 607.937, "tok_s": 208.90, "ms_per_tok": 4.787, "alpha": 3.432, "draft_ms": 0.776, "verify_ms": 15.422, "commit_us": 205.1, "drafted": 259, "accepted": 90, "steps": 37, "parity_match": 127, "parity_total": 128}
+        },
+        "dspark_q8_t5": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 42.050, "prefill_tok_s": 1046.38, "decode_ms": 746.194, "tok_s": 170.20, "ms_per_tok": 5.876, "alpha": 2.396, "draft_ms": 0.770, "verify_ms": 13.087, "commit_us": 212.4, "drafted": 371, "accepted": 74, "steps": 53, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 42.685, "prefill_tok_s": 1030.80, "decode_ms": 596.537, "tok_s": 212.90, "ms_per_tok": 4.697, "alpha": 2.953, "draft_ms": 0.771, "verify_ms": 12.905, "commit_us": 186.3, "drafted": 301, "accepted": 84, "steps": 43, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 46.755, "prefill_tok_s": 1112.18, "decode_ms": 841.671, "tok_s": 150.89, "ms_per_tok": 6.627, "alpha": 2.100, "draft_ms": 0.773, "verify_ms": 12.923, "commit_us": 206.6, "drafted": 420, "accepted": 66, "steps": 60, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 59.645, "prefill_tok_s": 1257.44, "decode_ms": 1134.828, "tok_s": 224.70, "ms_per_tok": 4.450, "alpha": 3.312, "draft_ms": 0.798, "verify_ms": 13.696, "commit_us": 230.8, "drafted": 539, "accepted": 178, "steps": 77, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 43.958, "prefill_tok_s": 1137.44, "decode_ms": 582.536, "tok_s": 218.01, "ms_per_tok": 4.587, "alpha": 3.098, "draft_ms": 0.770, "verify_ms": 13.202, "commit_us": 211.5, "drafted": 287, "accepted": 86, "steps": 41, "parity_match": 127, "parity_total": 128}
+        },
+        "dspark_euq_b8": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 41.746, "prefill_tok_s": 1053.99, "decode_ms": 896.965, "tok_s": 141.59, "ms_per_tok": 7.063, "alpha": 2.309, "draft_ms": 0.527, "verify_ms": 15.613, "commit_us": 161.5, "drafted": 372, "accepted": 72, "steps": 55, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 41.817, "prefill_tok_s": 1052.21, "decode_ms": 715.683, "tok_s": 177.45, "ms_per_tok": 5.635, "alpha": 2.822, "draft_ms": 0.531, "verify_ms": 15.183, "commit_us": 176.7, "drafted": 310, "accepted": 82, "steps": 45, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 47.099, "prefill_tok_s": 1104.06, "decode_ms": 989.952, "tok_s": 128.29, "ms_per_tok": 7.795, "alpha": 2.066, "draft_ms": 0.529, "verify_ms": 15.402, "commit_us": 177.9, "drafted": 418, "accepted": 65, "steps": 61, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 59.454, "prefill_tok_s": 1261.47, "decode_ms": 1389.495, "tok_s": 183.52, "ms_per_tok": 5.449, "alpha": 3.072, "draft_ms": 0.554, "verify_ms": 15.996, "commit_us": 179.3, "drafted": 575, "accepted": 172, "steps": 83, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 44.495, "prefill_tok_s": 1123.73, "decode_ms": 657.408, "tok_s": 193.18, "ms_per_tok": 5.176, "alpha": 3.098, "draft_ms": 0.531, "verify_ms": 15.305, "commit_us": 163.1, "drafted": 273, "accepted": 86, "steps": 41, "parity_match": 127, "parity_total": 128}
+        },
+        "dspark_euq_t8_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 42.030, "prefill_tok_s": 1046.86, "decode_ms": 797.514, "tok_s": 159.24, "ms_per_tok": 6.280, "alpha": 2.540, "draft_ms": 0.633, "verify_ms": 15.111, "commit_us": 198.6, "drafted": 350, "accepted": 77, "steps": 50, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 41.456, "prefill_tok_s": 1061.38, "decode_ms": 661.008, "tok_s": 192.13, "ms_per_tok": 5.205, "alpha": 3.024, "draft_ms": 0.625, "verify_ms": 14.922, "commit_us": 184.4, "drafted": 294, "accepted": 85, "steps": 42, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 46.846, "prefill_tok_s": 1110.01, "decode_ms": 819.605, "tok_s": 154.95, "ms_per_tok": 6.454, "alpha": 2.423, "draft_ms": 0.630, "verify_ms": 14.811, "commit_us": 179.2, "drafted": 364, "accepted": 74, "steps": 52, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 60.284, "prefill_tok_s": 1244.11, "decode_ms": 1302.588, "tok_s": 195.76, "ms_per_tok": 5.108, "alpha": 3.269, "draft_ms": 0.657, "verify_ms": 15.854, "commit_us": 177.3, "drafted": 546, "accepted": 177, "steps": 78, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 44.812, "prefill_tok_s": 1115.78, "decode_ms": 607.059, "tok_s": 209.21, "ms_per_tok": 4.780, "alpha": 3.342, "draft_ms": 0.630, "verify_ms": 15.158, "commit_us": 175.8, "drafted": 266, "accepted": 89, "steps": 38, "parity_match": 127, "parity_total": 128}
+        },
+        "dspark_euq_t8_q1h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 42.688, "prefill_tok_s": 1030.72, "decode_ms": 823.886, "tok_s": 154.15, "ms_per_tok": 6.487, "alpha": 2.442, "draft_ms": 0.562, "verify_ms": 15.099, "commit_us": 176.1, "drafted": 364, "accepted": 75, "steps": 52, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 42.474, "prefill_tok_s": 1035.93, "decode_ms": 675.108, "tok_s": 188.12, "ms_per_tok": 5.316, "alpha": 2.953, "draft_ms": 0.552, "verify_ms": 14.965, "commit_us": 173.2, "drafted": 301, "accepted": 84, "steps": 43, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 47.570, "prefill_tok_s": 1093.12, "decode_ms": 854.632, "tok_s": 148.60, "ms_per_tok": 6.729, "alpha": 2.333, "draft_ms": 0.554, "verify_ms": 14.970, "commit_us": 162.2, "drafted": 378, "accepted": 72, "steps": 54, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 59.839, "prefill_tok_s": 1253.36, "decode_ms": 1633.430, "tok_s": 156.11, "ms_per_tok": 6.406, "alpha": 2.602, "draft_ms": 0.590, "verify_ms": 15.886, "commit_us": 182.6, "drafted": 686, "accepted": 157, "steps": 98, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 44.430, "prefill_tok_s": 1125.37, "decode_ms": 728.990, "tok_s": 174.21, "ms_per_tok": 5.740, "alpha": 2.800, "draft_ms": 0.561, "verify_ms": 15.298, "commit_us": 189.6, "drafted": 315, "accepted": 81, "steps": 45, "parity_match": 127, "parity_total": 128}
+        },
+        "dspark_euq_t5_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 41.868, "prefill_tok_s": 1050.91, "decode_ms": 721.479, "tok_s": 176.03, "ms_per_tok": 5.681, "alpha": 2.442, "draft_ms": 0.628, "verify_ms": 13.079, "commit_us": 158.0, "drafted": 364, "accepted": 75, "steps": 52, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 41.379, "prefill_tok_s": 1063.34, "decode_ms": 626.334, "tok_s": 202.77, "ms_per_tok": 4.932, "alpha": 2.761, "draft_ms": 0.624, "verify_ms": 12.819, "commit_us": 166.3, "drafted": 322, "accepted": 81, "steps": 46, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 46.710, "prefill_tok_s": 1113.25, "decode_ms": 776.716, "tok_s": 163.51, "ms_per_tok": 6.116, "alpha": 2.250, "draft_ms": 0.627, "verify_ms": 12.941, "commit_us": 173.3, "drafted": 392, "accepted": 70, "steps": 56, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 59.566, "prefill_tok_s": 1259.11, "decode_ms": 1280.883, "tok_s": 199.08, "ms_per_tok": 5.023, "alpha": 2.898, "draft_ms": 0.654, "verify_ms": 13.705, "commit_us": 183.4, "drafted": 616, "accepted": 167, "steps": 88, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 44.383, "prefill_tok_s": 1126.57, "decode_ms": 586.782, "tok_s": 216.43, "ms_per_tok": 4.620, "alpha": 3.024, "draft_ms": 0.620, "verify_ms": 13.180, "commit_us": 165.6, "drafted": 294, "accepted": 85, "steps": 42, "parity_match": 127, "parity_total": 128}
+        },
+        "dspark_euq_t16_q2h": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 41.888, "prefill_tok_s": 1050.42, "decode_ms": 1017.343, "tok_s": 124.84, "ms_per_tok": 8.011, "alpha": 2.646, "draft_ms": 0.638, "verify_ms": 20.352, "commit_us": 197.2, "drafted": 336, "accepted": 79, "steps": 48, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 42.510, "prefill_tok_s": 1035.06, "decode_ms": 797.213, "tok_s": 159.30, "ms_per_tok": 6.277, "alpha": 3.342, "draft_ms": 0.637, "verify_ms": 20.131, "commit_us": 203.8, "drafted": 266, "accepted": 89, "steps": 38, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 47.541, "prefill_tok_s": 1093.80, "decode_ms": 1069.300, "tok_s": 118.77, "ms_per_tok": 8.420, "alpha": 2.471, "draft_ms": 0.631, "verify_ms": 20.030, "commit_us": 161.4, "drafted": 357, "accepted": 75, "steps": 51, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 60.292, "prefill_tok_s": 1243.95, "decode_ms": 1635.367, "tok_s": 155.93, "ms_per_tok": 6.413, "alpha": 3.446, "draft_ms": 0.660, "verify_ms": 21.237, "commit_us": 196.4, "drafted": 518, "accepted": 181, "steps": 74, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 44.676, "prefill_tok_s": 1119.18, "decode_ms": 766.836, "tok_s": 165.62, "ms_per_tok": 6.038, "alpha": 3.528, "draft_ms": 0.636, "verify_ms": 20.496, "commit_us": 162.6, "drafted": 252, "accepted": 91, "steps": 36, "parity_match": 127, "parity_total": 128}
+        },
+        "draft_4l_k4": {
+          "code_128": {"pn": 44, "gn": 128, "prefill_ms": 41.287, "prefill_tok_s": 1065.70, "decode_ms": 1953.320, "tok_s": 65.02, "ms_per_tok": 15.380, "alpha": 1.096, "draft_ms": 3.295, "verify_ms": 13.583, "commit_us": 43.7, "drafted": 454, "accepted": 11, "steps": 115, "parity_match": 128, "parity_total": 128},
+          "math_128": {"pn": 44, "gn": 128, "prefill_ms": 41.005, "prefill_tok_s": 1073.04, "decode_ms": 1823.826, "tok_s": 69.63, "ms_per_tok": 14.361, "alpha": 1.144, "draft_ms": 3.292, "verify_ms": 13.088, "commit_us": 44.2, "drafted": 439, "accepted": 16, "steps": 111, "parity_match": 128, "parity_total": 128},
+          "prose_128": {"pn": 52, "gn": 128, "prefill_ms": 46.642, "prefill_tok_s": 1114.88, "decode_ms": 1975.556, "tok_s": 64.29, "ms_per_tok": 15.556, "alpha": 1.077, "draft_ms": 3.302, "verify_ms": 13.478, "commit_us": 41.7, "drafted": 462, "accepted": 9, "steps": 117, "parity_match": 128, "parity_total": 128},
+          "code_long_256": {"pn": 75, "gn": 256, "prefill_ms": 59.073, "prefill_tok_s": 1269.62, "decode_ms": 3629.862, "tok_s": 70.25, "ms_per_tok": 14.235, "alpha": 1.215, "draft_ms": 3.409, "verify_ms": 13.875, "commit_us": 43.5, "drafted": 830, "accepted": 45, "steps": 209, "parity_match": 147, "parity_total": 256},
+          "code_binsearch_128": {"pn": 50, "gn": 128, "prefill_ms": 44.076, "prefill_tok_s": 1134.40, "decode_ms": 1949.662, "tok_s": 65.14, "ms_per_tok": 15.352, "alpha": 1.086, "draft_ms": 3.273, "verify_ms": 13.427, "commit_us": 44.1, "drafted": 458, "accepted": 10, "steps": 116, "parity_match": 127, "parity_total": 128}
+        }
+      }
+    }
+  ],
+  "minsky_balanced_live": {
+    "ran": 1,
+    "load_s": 6.632,
+    "vram_free_pre_gib": 7.913,
+    "vram_free_post_gib": 7.860,
+    "slots_ok": 64,
+    "slots_req": 64,
+    "cow_savings_pct": 98.44,
+    "kv_live_mib": 96.00,
+    "kv_virtual_mib": 6144.00,
+    "sconv_live_mib": 3.66,
+    "fork_us": 10.51,
+    "push_us": 0.08,
+    "rollback_us": 3.80,
+    "invariants_pass": 1,
+    "rollback_exact_match": 100,
+    "rollback_exact_total": 100,
+    "rollback_max_logit_err": 0.000000e+00
+  }
+}

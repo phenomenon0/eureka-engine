@@ -122,6 +122,73 @@ static __device__ __forceinline__ u32 ds_lop3_f8(u32 a, u32 b, u32 c) {
   asm("lop3.b32 %0, %1, %2, %3, 0xf8;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
   return d;
 }
+static __device__ __forceinline__ u32 ds_lop3_ca(u32 m, u32 a, u32 b) {
+  u32 d;
+  asm("lop3.b32 %0, %1, %2, %3, 0xca;" : "=r"(d) : "r"(m), "r"(a), "r"(b));
+  return d;
+}
+static __device__ __forceinline__ float ds_rht_sign(u32 k) {
+  u32 h = (k ^ 0x51A7F00Du) * 0x9E3779B1u;
+  h ^= h >> 15;
+  h *= 0x85EBCA77u;
+  h ^= h >> 13;
+  return (h & 1u) ? 1.0f : -1.0f;
+}
+static __device__ __forceinline__ float ds_fwht32_warp(float v) {
+  int lane = threadIdx.x & 31;
+  #pragma unroll
+  for (int step = 1; step < 32; step <<= 1) {
+    float other = __shfl_xor_sync(0xffffffffu, v, step);
+    v = (lane & step) ? (other - v) : (v + other);
+  }
+  return v;
+}
+static __device__ __forceinline__ int ds_prmt_lm4_4nib(u32 nib4) {
+  const u32 R0 = 0xc6b5a081u, R1 = 0xfaeee1d4u, R2 = 0x2c1f1206u, R3 = 0x7f604b3au;
+  u32 sel  = nib4 & 0x7777u;
+  u32 lo_v = __byte_perm(R0, R1, sel);
+  u32 hi_v = __byte_perm(R2, R3, sel);
+  u32 p    = __byte_perm(nib4, 0u, 0x1100u);
+  u32 b3   = ds_lop3_f8(p & 0x80008000u, p << 4, 0x00800080u);
+  return (int)ds_lop3_ca((b3 >> 7) * 255u, hi_v, lo_v);
+}
+static __device__ __forceinline__ int ds_lm4_dot32(uint4 pk, uint4 x0, uint4 x1) {
+  int s = ds_dp4a(ds_prmt_lm4_4nib(pk.x),       (int)x0.x, 0);
+  s     = ds_dp4a(ds_prmt_lm4_4nib(pk.x >> 16), (int)x0.y, s);
+  s     = ds_dp4a(ds_prmt_lm4_4nib(pk.y),       (int)x0.z, s);
+  s     = ds_dp4a(ds_prmt_lm4_4nib(pk.y >> 16), (int)x0.w, s);
+  s     = ds_dp4a(ds_prmt_lm4_4nib(pk.z),       (int)x1.x, s);
+  s     = ds_dp4a(ds_prmt_lm4_4nib(pk.z >> 16), (int)x1.y, s);
+  s     = ds_dp4a(ds_prmt_lm4_4nib(pk.w),       (int)x1.z, s);
+  s     = ds_dp4a(ds_prmt_lm4_4nib(pk.w >> 16), (int)x1.w, s);
+  return s;
+}
+static __device__ __forceinline__ int ds_h4_dot32(uint4 pk, uint4 x0, uint4 x1) {
+  int s = ds_dp4a((int)(pk.x & 0x0f0f0f0fu),        (int)x0.x, 0);
+  s     = ds_dp4a((int)((pk.x >> 4) & 0x0f0f0f0fu), (int)x0.y, s);
+  s     = ds_dp4a((int)(pk.y & 0x0f0f0f0fu),        (int)x0.z, s);
+  s     = ds_dp4a((int)((pk.y >> 4) & 0x0f0f0f0fu), (int)x0.w, s);
+  s     = ds_dp4a((int)(pk.z & 0x0f0f0f0fu),        (int)x1.x, s);
+  s     = ds_dp4a((int)((pk.z >> 4) & 0x0f0f0f0fu), (int)x1.y, s);
+  s     = ds_dp4a((int)(pk.w & 0x0f0f0f0fu),        (int)x1.z, s);
+  s     = ds_dp4a((int)((pk.w >> 4) & 0x0f0f0f0fu), (int)x1.w, s);
+  return s;
+}
+static __device__ __forceinline__ float ds_euq_unemb_rot_elem(
+    const u8* W, int fmt, int N_total, int row, int k) {
+  u64 p1_off = (((u64)N_total * (u64)(DS_HIDDEN >> 1)) + 255ull) & ~255ull;
+  const u16* sc_row = (const u16*)(W + p1_off) + (u64)row * (DS_HIDDEN >> 6);
+  float sc = ds_f16(__ldg(sc_row + (k >> 6)));
+  int blk = k >> 5, l = k & 31;
+  const u8* bptr = W + (u64)row * (DS_HIDDEN >> 1) + (u64)blk * 16ull;
+  if (fmt == 22) {
+    u8 by = bptr[l >> 1];
+    u32 nib = (l & 1) ? (by >> 4) : (by & 15u);
+    return (float)(i8)(ds_prmt_lm4_4nib(nib) & 0xff) * sc * (1.0f / 127.0f);
+  }
+  u8 by = bptr[(l >> 3) * 4 + (l & 3)];
+  return (float)((int)(((l >> 2) & 1) ? (by >> 4) : (by & 15u)) - 8) * sc;
+}
 static __device__ __forceinline__ uint4 ds_ld_ef128(const void* p) {
   uint4 r;
   asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -367,14 +434,35 @@ extern "C" __global__ void __launch_bounds__(128, 2) ds_pack_screen_q2_g128(
   int sh     = (is_odd * 4) + (hi4 * 2);
   u32* dst_q = (u32*)(out_q2 + (u64)row * (DS_HIDDEN >> 2));
   u16* dst_s = out_sc + (u64)row * 18;
+  __shared__ float s_unrot[4][128];
 
   for (int g = 0; g < 18; g++) {
     int p = g >> 1, half = g & 1;
-    int k0 = g * 128 + (pair * 2 + is_odd) * 32 + tig * 8 + hi4 * 4;
-    float v0 = ds_decode_weight_elem(W, fmt, N_total, row, k0 + 0, DS_HIDDEN);
-    float v1 = ds_decode_weight_elem(W, fmt, N_total, row, k0 + 1, DS_HIDDEN);
-    float v2 = ds_decode_weight_elem(W, fmt, N_total, row, k0 + 2, DS_HIDDEN);
-    float v3 = ds_decode_weight_elem(W, fmt, N_total, row, k0 + 3, DS_HIDDEN);
+    float v0, v1, v2, v3;
+    if (fmt == 22 || fmt == 20) {
+      // Undo FWHT-64 + RHT sign on 2 x 64-elem blocks so Q2_G128 lives in unrotated domain!
+      for (int h64 = 0; h64 < 2; h64++) {
+        int kb = g * 128 + h64 * 64;
+        float a0 = ds_euq_unemb_rot_elem(W, fmt, N_total, row, kb + l);
+        float a1 = ds_euq_unemb_rot_elem(W, fmt, N_total, row, kb + l + 32);
+        a0 = ds_fwht32_warp(a0);
+        a1 = ds_fwht32_warp(a1);
+        float u0 = (a0 + a1) * 0.125f * ds_rht_sign((u32)(kb + l));
+        float u1 = (a0 - a1) * 0.125f * ds_rht_sign((u32)(kb + l + 32));
+        s_unrot[w][h64 * 64 + l]      = u0;
+        s_unrot[w][h64 * 64 + l + 32] = u1;
+      }
+      __syncwarp();
+      int kl = (pair * 2 + is_odd) * 32 + tig * 8 + hi4 * 4;
+      v0 = s_unrot[w][kl + 0]; v1 = s_unrot[w][kl + 1];
+      v2 = s_unrot[w][kl + 2]; v3 = s_unrot[w][kl + 3];
+    } else {
+      int k0 = g * 128 + (pair * 2 + is_odd) * 32 + tig * 8 + hi4 * 4;
+      v0 = ds_decode_weight_elem(W, fmt, N_total, row, k0 + 0, DS_HIDDEN);
+      v1 = ds_decode_weight_elem(W, fmt, N_total, row, k0 + 1, DS_HIDDEN);
+      v2 = ds_decode_weight_elem(W, fmt, N_total, row, k0 + 2, DS_HIDDEN);
+      v3 = ds_decode_weight_elem(W, fmt, N_total, row, k0 + 3, DS_HIDDEN);
+    }
     float ss = ds_wsum(v0 * v0 + v1 * v1 + v2 * v2 + v3 * v3);
     float thr = 0.9816f * sqrtf(ss * (1.0f / 128.0f) + 1e-12f);
     u32 c0 = (v0 >= 0.0f) ? ((v0 >= thr) ? 3u : 2u) : ((v0 <= -thr) ? 0u : 1u);
@@ -1973,6 +2061,28 @@ extern "C" __global__ void __launch_bounds__(256, 2) ds_markov_hidden_out_q8(
   }
 }
 
+extern "C" __global__ void __launch_bounds__(128, 4) ds_fwht64_q8_1(
+    const float* __restrict__ X, DsBlockQ8_1* __restrict__ out, int M, int K) {
+  int m = blockIdx.y;
+  int warp = blockIdx.x * 4 + (threadIdx.x >> 5);
+  int l = threadIdx.x & 31;
+  int n_b64 = K >> 6;
+  if (m >= M || warp >= n_b64) return;
+  u32 k0 = (u32)(warp * 64 + l);
+  u32 k1 = k0 + 32u;
+  const float* xm = X + (u64)m * K;
+  float v0 = ds_fwht32_warp(xm[k0] * ds_rht_sign(k0));
+  float v1 = ds_fwht32_warp(xm[k1] * ds_rht_sign(k1));
+  float a0 = (v0 + v1) * 0.125f, a1 = (v0 - v1) * 0.125f;
+  DsBlockQ8_1* dst = out + (u64)m * (K >> 5) + (u64)(warp * 2);
+  float am0 = ds_wmax(fabsf(a0)), sm0 = ds_wsum(a0);
+  dst[0].qs[l] = (i8)((am0 > 0.0f) ? max(-127, min(127, __float2int_rn(a0 * (127.0f / am0)))) : 0);
+  if (l == 0) { dst[0].d = am0 * (1.0f / 127.0f); dst[0].s = sm0; dst[0]._pad = 0; }
+  float am1 = ds_wmax(fabsf(a1)), sm1 = ds_wsum(a1);
+  dst[1].qs[l] = (i8)((am1 > 0.0f) ? max(-127, min(127, __float2int_rn(a1 * (127.0f / am1)))) : 0);
+  if (l == 0) { dst[1].d = am1 * (1.0f / 127.0f); dst[1].s = sm1; dst[1]._pad = 0; }
+}
+
 extern "C" __global__ void __launch_bounds__(64, 4) ds_score_cand_exact(
     const u8* __restrict__ unemb_raw, int unemb_fmt, int unemb_rows,
     const float* __restrict__ corr_f32, const DsBlockQ8_1* __restrict__ corr_q8,
@@ -1983,6 +2093,46 @@ extern "C" __global__ void __launch_bounds__(64, 4) ds_score_cand_exact(
   if (k >= K_cand) return;
   int row = cand_ids[k];
   if (row < 0 || row >= unemb_rows) row = 0;
+
+  if ((unemb_fmt == 22 || unemb_fmt == 20) && corr_q8) {
+    u64 p1_off = (((u64)unemb_rows * (u64)(DS_HIDDEN >> 1)) + 255ull) & ~255ull;
+    const u8*  qs_row = unemb_raw + (u64)row * (DS_HIDDEN >> 1);
+    const u16* sc_row = (const u16*)(unemb_raw + p1_off) + (u64)row * (DS_HIDDEN >> 6);
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float inv = (unemb_fmt == 22) ? (1.0f / 127.0f) : 1.0f;
+    for (int b = l; b < (DS_HIDDEN >> 5); b += 32) {
+      uint4 pk = ds_ld_ef128(qs_row + (u64)b * 16ull);
+      float sc = ds_f16(__ldg(sc_row + (b >> 1)));
+      const DsBlockQ8_1* xb0 = corr_q8 + b;
+      uint4 x0 = *(const uint4*)xb0->qs, x1 = *(const uint4*)(xb0->qs + 16);
+      if (unemb_fmt == 22) a0 = fmaf(sc * xb0->d, (float)ds_lm4_dot32(pk, x0, x1), a0);
+      else                 a0 = fmaf(sc, fmaf(xb0->d, (float)ds_h4_dot32(pk, x0, x1), -8.0f * xb0->s), a0);
+      if (nw > 1) {
+        const DsBlockQ8_1* xb1 = corr_q8 + 72 + b;
+        x0 = *(const uint4*)xb1->qs; x1 = *(const uint4*)(xb1->qs + 16);
+        if (unemb_fmt == 22) a1 = fmaf(sc * xb1->d, (float)ds_lm4_dot32(pk, x0, x1), a1);
+        else                 a1 = fmaf(sc, fmaf(xb1->d, (float)ds_h4_dot32(pk, x0, x1), -8.0f * xb1->s), a1);
+      }
+      if (nw > 2) {
+        const DsBlockQ8_1* xb2 = corr_q8 + 144 + b;
+        x0 = *(const uint4*)xb2->qs; x1 = *(const uint4*)(xb2->qs + 16);
+        if (unemb_fmt == 22) a2 = fmaf(sc * xb2->d, (float)ds_lm4_dot32(pk, x0, x1), a2);
+        else                 a2 = fmaf(sc, fmaf(xb2->d, (float)ds_h4_dot32(pk, x0, x1), -8.0f * xb2->s), a2);
+      }
+      if (nw > 3) {
+        const DsBlockQ8_1* xb3 = corr_q8 + 216 + b;
+        x0 = *(const uint4*)xb3->qs; x1 = *(const uint4*)(xb3->qs + 16);
+        if (unemb_fmt == 22) a3 = fmaf(sc * xb3->d, (float)ds_lm4_dot32(pk, x0, x1), a3);
+        else                 a3 = fmaf(sc, fmaf(xb3->d, (float)ds_h4_dot32(pk, x0, x1), -8.0f * xb3->s), a3);
+      }
+    }
+    a0 = ds_wsum(a0) * inv;
+    if (l == 0) cand_scores[k] = DS_SOFTCAP * ds_fast_tanh(a0 * (1.0f / DS_SOFTCAP));
+    if (nw > 1) { a1 = ds_wsum(a1) * inv; if (l == 0) cand_scores[(u64)1 * K_cand + k] = DS_SOFTCAP * ds_fast_tanh(a1 * (1.0f / DS_SOFTCAP)); }
+    if (nw > 2) { a2 = ds_wsum(a2) * inv; if (l == 0) cand_scores[(u64)2 * K_cand + k] = DS_SOFTCAP * ds_fast_tanh(a2 * (1.0f / DS_SOFTCAP)); }
+    if (nw > 3) { a3 = ds_wsum(a3) * inv; if (l == 0) cand_scores[(u64)3 * K_cand + k] = DS_SOFTCAP * ds_fast_tanh(a3 * (1.0f / DS_SOFTCAP)); }
+    return;
+  }
 
   if (unemb_fmt == 6 && corr_q8) {
     const u8* rptr = unemb_raw + (u64)row * 9 * 198;

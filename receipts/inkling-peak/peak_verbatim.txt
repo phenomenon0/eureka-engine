@@ -1,0 +1,231 @@
+================================================================================
+  INKLING-2-MINI RTX 3090 PEAK BENCHMARK SUITE (warmup + median of 3 runs)
+================================================================================
+
+>>> [1/4] Loading SQ-20 (/var/tmp/inkling-peak-models/Inkling-2-Mini-SQ-20.strata, 18.02 GiB)...
+engine_gpu --inkling: loaded /var/tmp/inkling-peak-models/Inkling-2-Mini-SQ-20.strata in 9.96s (sm_86 roofline) | trunk=646 | experts=3072 VRAM (14.60 GiB) + 0 host (0.00 GiB) | screen=i8-dp4a | VRAM free=2.69/23.56 GiB
+  Collecting 64-position SQ-20 baseline softcap-30 logits (V=200058)...
+  MICRO: load=9.96s | VRAM free=2.69/23.56 GiB | M=1 Graph=103.05 tok/s (9.704 ms) | Verify M5=17.172ms M8=21.760ms M16=34.422ms
+  SQ-20    | plain_b1           | code_128      | 100.19 tok/s ( 9.98 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp= 314.7 | parity=108/128
+  SQ-20    | plain_b1           | math_128      | 100.23 tok/s ( 9.98 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp= 316.2 | parity=128/128
+  SQ-20    | plain_b1           | prose_128     |  99.73 tok/s (10.03 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp= 321.7 | parity=128/128
+  SQ-20    | plain_b1           | code_long_256 |  97.12 tok/s (10.30 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp= 999.9 | parity=225/256
+  SQ-20    | plain_b1           | code_binsearch_128 |  99.82 tok/s (10.02 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp= 319.1 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=0 max_nodes=8 ctx=8192 q4_backbone=0 k_cand=256
+  SQ-20    | dspark_q8_b8       | code_128      | 105.19 tok/s ( 9.51 ms/t) | alpha=2.540 | d=0.735ms v=23.166ms c=238.7us | pp= 313.7 | parity=33/128
+  SQ-20    | dspark_q8_b8       | math_128      | 116.30 tok/s ( 8.60 ms/t) | alpha=2.800 | d=0.726ms v=23.063ms c=234.9us | pp= 314.2 | parity=128/128
+  SQ-20    | dspark_q8_b8       | prose_128     |  76.19 tok/s (13.12 ms/t) | alpha=1.841 | d=0.729ms v=23.186ms c=223.1us | pp= 318.1 | parity=63/128
+  SQ-20    | dspark_q8_b8       | code_long_256 |  92.03 tok/s (10.87 ms/t) | alpha=2.277 | d=0.758ms v=23.740ms c=227.5us | pp= 991.8 | parity=227/256
+  SQ-20    | dspark_q8_b8       | code_binsearch_128 | 129.01 tok/s ( 7.75 ms/t) | alpha=3.098 | d=0.741ms v=23.007ms c=253.4us | pp= 316.6 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=1 max_nodes=8 ctx=8192 q4_backbone=0 k_cand=256
+  SQ-20    | dspark_q8_t8       | code_128      | 113.21 tok/s ( 8.83 ms/t) | alpha=2.761 | d=0.809ms v=23.351ms c=211.7us | pp= 313.1 | parity=33/128
+  SQ-20    | dspark_q8_t8       | math_128      | 125.69 tok/s ( 7.96 ms/t) | alpha=3.024 | d=0.809ms v=22.996ms c=230.6us | pp= 313.8 | parity=62/128
+  SQ-20    | dspark_q8_t8       | prose_128     |  85.28 tok/s (11.73 ms/t) | alpha=2.048 | d=0.811ms v=22.986ms c=208.3us | pp= 319.1 | parity=63/128
+  SQ-20    | dspark_q8_t8       | code_long_256 | 100.94 tok/s ( 9.91 ms/t) | alpha=2.476 | d=0.839ms v=23.455ms c=217.0us | pp= 978.6 | parity=124/256
+  SQ-20    | dspark_q8_t8       | code_binsearch_128 | 127.82 tok/s ( 7.82 ms/t) | alpha=3.098 | d=0.814ms v=23.163ms c=240.3us | pp= 316.8 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=1 max_nodes=5 ctx=8192 q4_backbone=0 k_cand=256
+  SQ-20    | dspark_q8_t5       | code_128      | 126.11 tok/s ( 7.93 ms/t) | alpha=2.490 | d=0.803ms v=18.710ms c=210.9us | pp= 310.3 | parity=33/128
+  SQ-20    | dspark_q8_t5       | math_128      | 134.17 tok/s ( 7.45 ms/t) | alpha=2.625 | d=0.802ms v=18.472ms c=220.0us | pp= 313.2 | parity=128/128
+  SQ-20    | dspark_q8_t5       | prose_128     |  91.47 tok/s (10.93 ms/t) | alpha=1.775 | d=0.806ms v=18.378ms c=213.1us | pp= 317.5 | parity=66/128
+  SQ-20    | dspark_q8_t5       | code_long_256 | 119.57 tok/s ( 8.36 ms/t) | alpha=2.396 | d=0.833ms v=18.951ms c=219.9us | pp= 981.7 | parity=55/256
+  SQ-20    | dspark_q8_t5       | code_binsearch_128 | 152.38 tok/s ( 6.56 ms/t) | alpha=3.024 | d=0.810ms v=18.788ms c=232.8us | pp= 317.0 | parity=115/128
+
+>>> [2/4] Loading QUALITY (/var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-QUALITY.eukc, 12.61 GiB)...
+engine_gpu --inkling: loaded /var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-QUALITY.eukc in 7.42s (sm_86 euq-loopmix-quality) | trunk=646 | experts=3072 VRAM (10.68 GiB) + 0 host (0.00 GiB) | screen=euq-lm4 | VRAM free=8.45/23.56 GiB
+  LOGIT QUALITY vs SQ-20 (64 pos): mean_KL=0.20943  p99_KL=1.81263  max_KL=6.76972  Top-1=87.50% (56/64)  cos=0.967931
+  MICRO: load=7.42s | VRAM free=8.45/23.56 GiB | M=1 Graph=154.18 tok/s (6.486 ms) | Verify M5=12.335ms M8=14.686ms M16=20.866ms
+  QUALITY  | plain_b1           | code_128      | 149.98 tok/s ( 6.67 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp= 979.7 | parity=128/128
+  QUALITY  | plain_b1           | math_128      | 150.07 tok/s ( 6.66 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp= 992.5 | parity=128/128
+  QUALITY  | plain_b1           | prose_128     | 149.51 tok/s ( 6.69 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1033.5 | parity=128/128
+  QUALITY  | plain_b1           | code_long_256 | 143.37 tok/s ( 6.97 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1174.9 | parity=256/256
+  QUALITY  | plain_b1           | code_binsearch_128 | 149.72 tok/s ( 6.68 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1044.3 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=0 max_nodes=8 ctx=8192 q4_backbone=0 k_cand=256
+  QUALITY  | dspark_q8_b8       | code_128      | 150.66 tok/s ( 6.64 ms/t) | alpha=2.646 | d=0.691ms v=16.646ms c=213.7us | pp= 963.8 | parity=128/128
+  QUALITY  | dspark_q8_b8       | math_128      | 177.02 tok/s ( 5.65 ms/t) | alpha=3.000 | d=0.693ms v=15.980ms c=232.5us | pp= 979.2 | parity=81/128
+  QUALITY  | dspark_q8_b8       | prose_128     | 101.76 tok/s ( 9.83 ms/t) | alpha=1.775 | d=0.693ms v=16.567ms c=207.3us | pp=1020.4 | parity=22/128
+  QUALITY  | dspark_q8_b8       | code_long_256 | 128.42 tok/s ( 7.79 ms/t) | alpha=2.352 | d=0.717ms v=17.366ms c=218.8us | pp=1163.0 | parity=58/256
+  QUALITY  | dspark_q8_b8       | code_binsearch_128 | 189.23 tok/s ( 5.28 ms/t) | alpha=3.342 | d=0.696ms v=16.724ms c=224.3us | pp=1035.4 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=1 max_nodes=8 ctx=8192 q4_backbone=0 k_cand=256
+  QUALITY  | dspark_q8_t8       | code_128      | 167.78 tok/s ( 5.96 ms/t) | alpha=2.930 | d=0.779ms v=16.428ms c=211.4us | pp= 952.4 | parity=128/128
+  QUALITY  | dspark_q8_t8       | math_128      | 188.37 tok/s ( 5.31 ms/t) | alpha=3.150 | d=0.778ms v=15.678ms c=214.2us | pp= 975.9 | parity=81/128
+  QUALITY  | dspark_q8_t8       | prose_128     | 119.79 tok/s ( 8.35 ms/t) | alpha=2.032 | d=0.786ms v=15.965ms c=216.0us | pp=1014.4 | parity=22/128
+  QUALITY  | dspark_q8_t8       | code_long_256 | 146.04 tok/s ( 6.85 ms/t) | alpha=2.619 | d=0.811ms v=16.878ms c=224.0us | pp=1161.4 | parity=58/256
+  QUALITY  | dspark_q8_t8       | code_binsearch_128 | 205.38 tok/s ( 4.87 ms/t) | alpha=3.629 | d=0.787ms v=16.639ms c=229.2us | pp=1029.2 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=1 max_nodes=5 ctx=8192 q4_backbone=0 k_cand=256
+  QUALITY  | dspark_q8_t5       | code_128      | 172.23 tok/s ( 5.81 ms/t) | alpha=2.592 | d=0.776ms v=14.043ms c=213.2us | pp= 964.8 | parity=128/128
+  QUALITY  | dspark_q8_t5       | math_128      | 198.00 tok/s ( 5.05 ms/t) | alpha=2.886 | d=0.777ms v=13.574ms c=220.1us | pp= 965.5 | parity=81/128
+  QUALITY  | dspark_q8_t5       | prose_128     | 124.77 tok/s ( 8.01 ms/t) | alpha=1.853 | d=0.782ms v=13.857ms c=211.6us | pp=1014.9 | parity=22/128
+  QUALITY  | dspark_q8_t5       | code_long_256 | 160.03 tok/s ( 6.25 ms/t) | alpha=2.490 | d=0.809ms v=14.516ms c=212.7us | pp=1155.6 | parity=58/256
+  QUALITY  | dspark_q8_t5       | code_binsearch_128 | 209.23 tok/s ( 4.78 ms/t) | alpha=3.175 | d=0.781ms v=14.153ms c=229.4us | pp=1044.3 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=0 max_nodes=8 ctx=8192
+  QUALITY  | dspark_euq_b8      | code_128      | 136.89 tok/s ( 7.31 ms/t) | alpha=2.396 | d=0.529ms v=16.774ms c=195.9us | pp= 955.4 | parity=128/128
+  QUALITY  | dspark_euq_b8      | math_128      | 177.37 tok/s ( 5.64 ms/t) | alpha=2.953 | d=0.529ms v=15.933ms c=177.9us | pp= 972.2 | parity=81/128
+  QUALITY  | dspark_euq_b8      | prose_128     | 109.13 tok/s ( 9.16 ms/t) | alpha=1.881 | d=0.533ms v=16.547ms c=177.0us | pp=1028.7 | parity=22/128
+  QUALITY  | dspark_euq_b8      | code_long_256 | 126.11 tok/s ( 7.93 ms/t) | alpha=2.288 | d=0.556ms v=17.409ms c=173.1us | pp=1160.0 | parity=58/256
+  QUALITY  | dspark_euq_b8      | code_binsearch_128 | 181.96 tok/s ( 5.50 ms/t) | alpha=3.175 | d=0.542ms v=16.710ms c=190.0us | pp=1047.7 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=8 ctx=8192
+  QUALITY  | dspark_euq_t8_q2h  | code_128      | 154.00 tok/s ( 6.49 ms/t) | alpha=2.646 | d=0.630ms v=16.347ms c=188.0us | pp= 953.4 | parity=128/128
+  QUALITY  | dspark_euq_t8_q2h  | math_128      | 191.50 tok/s ( 5.22 ms/t) | alpha=3.175 | d=0.633ms v=15.759ms c=171.5us | pp= 964.8 | parity=81/128
+  QUALITY  | dspark_euq_t8_q2h  | prose_128     | 129.97 tok/s ( 7.69 ms/t) | alpha=2.211 | d=0.640ms v=16.154ms c=209.3us | pp=1005.4 | parity=22/128
+  QUALITY  | dspark_euq_t8_q2h  | code_long_256 | 142.39 tok/s ( 7.02 ms/t) | alpha=2.540 | d=0.662ms v=16.980ms c=186.9us | pp=1128.5 | parity=58/256
+  QUALITY  | dspark_euq_t8_q2h  | code_binsearch_128 | 186.26 tok/s ( 5.37 ms/t) | alpha=3.256 | d=0.636ms v=16.624ms c=205.7us | pp=1008.9 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q1h k_cand=256 tree=1 max_nodes=8 ctx=8192
+  QUALITY  | dspark_euq_t8_q1h  | code_128      | 134.50 tok/s ( 7.43 ms/t) | alpha=2.309 | d=0.557ms v=16.425ms c=178.9us | pp= 942.1 | parity=128/128
+  QUALITY  | dspark_euq_t8_q1h  | math_128      | 182.48 tok/s ( 5.48 ms/t) | alpha=3.000 | d=0.564ms v=15.656ms c=177.5us | pp= 965.2 | parity=81/128
+  QUALITY  | dspark_euq_t8_q1h  | prose_128     | 117.42 tok/s ( 8.52 ms/t) | alpha=1.969 | d=0.564ms v=16.024ms c=193.1us | pp=1019.9 | parity=22/128
+  QUALITY  | dspark_euq_t8_q1h  | code_long_256 | 129.26 tok/s ( 7.74 ms/t) | alpha=2.268 | d=0.588ms v=16.770ms c=179.0us | pp=1163.2 | parity=58/256
+  QUALITY  | dspark_euq_t8_q1h  | code_binsearch_128 | 160.82 tok/s ( 6.22 ms/t) | alpha=2.800 | d=0.562ms v=16.644ms c=186.1us | pp=1034.0 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=5 ctx=8192
+  QUALITY  | dspark_euq_t5_q2h  | code_128      | 166.16 tok/s ( 6.02 ms/t) | alpha=2.471 | d=0.629ms v=14.028ms c=180.6us | pp= 964.0 | parity=128/128
+  QUALITY  | dspark_euq_t5_q2h  | math_128      | 209.18 tok/s ( 4.78 ms/t) | alpha=3.000 | d=0.626ms v=13.489ms c=174.9us | pp= 961.0 | parity=81/128
+  QUALITY  | dspark_euq_t5_q2h  | prose_128     | 138.95 tok/s ( 7.20 ms/t) | alpha=2.032 | d=0.634ms v=13.800ms c=178.6us | pp=1008.4 | parity=22/128
+  QUALITY  | dspark_euq_t5_q2h  | code_long_256 | 153.10 tok/s ( 6.53 ms/t) | alpha=2.352 | d=0.655ms v=14.501ms c=190.1us | pp=1166.4 | parity=58/256
+  QUALITY  | dspark_euq_t5_q2h  | code_binsearch_128 | 196.85 tok/s ( 5.08 ms/t) | alpha=2.953 | d=0.634ms v=14.175ms c=179.6us | pp=1036.7 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=16 ctx=8192
+  QUALITY  | dspark_euq_t16_q2h | code_128      | 117.93 tok/s ( 8.48 ms/t) | alpha=2.702 | d=0.633ms v=22.086ms c=182.4us | pp= 954.6 | parity=128/128
+  QUALITY  | dspark_euq_t16_q2h | math_128      | 158.44 tok/s ( 6.31 ms/t) | alpha=3.528 | d=0.637ms v=21.434ms c=181.7us | pp= 965.9 | parity=81/128
+  QUALITY  | dspark_euq_t16_q2h | prose_128     | 100.04 tok/s (10.00 ms/t) | alpha=2.250 | d=0.647ms v=21.693ms c=192.7us | pp=1012.5 | parity=22/128
+  QUALITY  | dspark_euq_t16_q2h | code_long_256 | 111.52 tok/s ( 8.97 ms/t) | alpha=2.646 | d=0.667ms v=22.868ms c=197.2us | pp=1162.5 | parity=58/256
+  QUALITY  | dspark_euq_t16_q2h | code_binsearch_128 | 156.48 tok/s ( 6.39 ms/t) | alpha=3.629 | d=0.643ms v=22.341ms c=190.7us | pp=1039.5 | parity=128/128
+engine_gpu --inkling: draft_4l=1 k=4 extra_kv=0B extra_weights=0B
+  QUALITY  | draft_4l_k4        | code_128      |  58.70 tok/s (17.04 ms/t) | alpha=1.068 | d=3.392ms v=14.831ms c= 45.3us | pp= 966.8 | parity=128/128
+  QUALITY  | draft_4l_k4        | math_128      |  63.55 tok/s (15.73 ms/t) | alpha=1.105 | d=3.390ms v=14.026ms c= 46.0us | pp= 974.8 | parity=81/128
+  QUALITY  | draft_4l_k4        | prose_128     |  56.11 tok/s (17.82 ms/t) | alpha=1.016 | d=3.386ms v=14.759ms c= 45.4us | pp=1021.2 | parity=22/128
+  QUALITY  | draft_4l_k4        | code_long_256 |  61.27 tok/s (16.32 ms/t) | alpha=1.133 | d=3.440ms v=15.005ms c= 45.0us | pp=1164.0 | parity=58/256
+  QUALITY  | draft_4l_k4        | code_binsearch_128 |  63.04 tok/s (15.86 ms/t) | alpha=1.125 | d=3.360ms v=14.513ms c= 44.8us | pp=1041.4 | parity=128/128
+
+>>> [3/4] Loading BALANCED (/var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-BALANCED.eukc, 12.49 GiB)...
+engine_gpu --inkling: loaded /var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-BALANCED.eukc in 6.63s (sm_86 euq-loopmix-balanced) | trunk=646 | experts=3072 VRAM (10.56 GiB) + 0 host (0.00 GiB) | screen=euq-lm4 | VRAM free=8.48/23.56 GiB
+  LOGIT QUALITY vs SQ-20 (64 pos): mean_KL=0.21531  p99_KL=1.84678  max_KL=5.81090  Top-1=90.62% (58/64)  cos=0.967563
+  MICRO: load=6.63s | VRAM free=8.48/23.56 GiB | M=1 Graph=158.32 tok/s (6.316 ms) | Verify M5=12.140ms M8=14.467ms M16=20.312ms
+  BALANCED | plain_b1           | code_128      | 151.43 tok/s ( 6.60 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1011.2 | parity=128/128
+  BALANCED | plain_b1           | math_128      | 151.62 tok/s ( 6.60 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1026.6 | parity=128/128
+  BALANCED | plain_b1           | prose_128     | 150.90 tok/s ( 6.63 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1055.0 | parity=128/128
+  BALANCED | plain_b1           | code_long_256 | 144.54 tok/s ( 6.92 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1214.0 | parity=256/256
+  BALANCED | plain_b1           | code_binsearch_128 | 151.07 tok/s ( 6.62 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1088.6 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=0 max_nodes=8 ctx=8192 q4_backbone=0 k_cand=256
+  BALANCED | dspark_q8_b8       | code_128      | 148.30 tok/s ( 6.74 ms/t) | alpha=2.571 | d=0.685ms v=16.420ms c=218.3us | pp=1007.8 | parity=128/128
+  BALANCED | dspark_q8_b8       | math_128      | 210.71 tok/s ( 4.75 ms/t) | alpha=3.500 | d=0.688ms v=15.623ms c=218.1us | pp=1006.0 | parity=128/128
+  BALANCED | dspark_q8_b8       | prose_128     | 106.72 tok/s ( 9.37 ms/t) | alpha=1.814 | d=0.702ms v=16.074ms c=212.9us | pp=1043.3 | parity=14/128
+  BALANCED | dspark_q8_b8       | code_long_256 | 185.85 tok/s ( 5.38 ms/t) | alpha=3.312 | d=0.710ms v=16.881ms c=221.1us | pp=1197.2 | parity=74/256
+  BALANCED | dspark_q8_b8       | code_binsearch_128 | 186.15 tok/s ( 5.37 ms/t) | alpha=3.231 | d=0.694ms v=16.387ms c=224.2us | pp=1083.9 | parity=115/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=1 max_nodes=8 ctx=8192 q4_backbone=0 k_cand=256
+  BALANCED | dspark_q8_t8       | code_128      | 163.86 tok/s ( 6.10 ms/t) | alpha=2.800 | d=0.779ms v=16.073ms c=211.8us | pp=1001.2 | parity=128/128
+  BALANCED | dspark_q8_t8       | math_128      | 210.84 tok/s ( 4.74 ms/t) | alpha=3.500 | d=0.774ms v=15.548ms c=207.2us | pp= 999.6 | parity=128/128
+  BALANCED | dspark_q8_t8       | prose_128     | 133.48 tok/s ( 7.49 ms/t) | alpha=2.211 | d=0.780ms v=15.570ms c=208.4us | pp=1038.6 | parity=14/128
+  BALANCED | dspark_q8_t8       | code_long_256 | 201.96 tok/s ( 4.95 ms/t) | alpha=3.592 | d=0.804ms v=16.745ms c=221.6us | pp=1180.4 | parity=74/256
+  BALANCED | dspark_q8_t8       | code_binsearch_128 | 198.32 tok/s ( 5.04 ms/t) | alpha=3.405 | d=0.783ms v=16.106ms c=223.8us | pp=1057.7 | parity=115/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=1 max_nodes=5 ctx=8192 q4_backbone=0 k_cand=256
+  BALANCED | dspark_q8_t5       | code_128      | 174.16 tok/s ( 5.74 ms/t) | alpha=2.571 | d=0.769ms v=13.741ms c=218.8us | pp= 997.4 | parity=128/128
+  BALANCED | dspark_q8_t5       | math_128      | 215.84 tok/s ( 4.63 ms/t) | alpha=3.098 | d=0.772ms v=13.353ms c=210.3us | pp= 994.3 | parity=128/128
+  BALANCED | dspark_q8_t5       | prose_128     | 140.89 tok/s ( 7.10 ms/t) | alpha=2.048 | d=0.780ms v=13.530ms c=213.1us | pp=1038.0 | parity=14/128
+  BALANCED | dspark_q8_t5       | code_long_256 | 201.49 tok/s ( 4.96 ms/t) | alpha=3.110 | d=0.796ms v=14.410ms c=213.7us | pp=1188.8 | parity=74/256
+  BALANCED | dspark_q8_t5       | code_binsearch_128 | 207.14 tok/s ( 4.83 ms/t) | alpha=3.073 | d=0.776ms v=13.793ms c=207.0us | pp=1074.4 | parity=115/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=0 max_nodes=8 ctx=8192
+  BALANCED | dspark_euq_b8      | code_128      | 141.90 tok/s ( 7.05 ms/t) | alpha=2.442 | d=0.529ms v=16.490ms c=186.6us | pp= 990.3 | parity=128/128
+  BALANCED | dspark_euq_b8      | math_128      | 215.89 tok/s ( 4.63 ms/t) | alpha=3.528 | d=0.533ms v=15.638ms c=162.4us | pp=1004.6 | parity=128/128
+  BALANCED | dspark_euq_b8      | prose_128     | 109.26 tok/s ( 9.15 ms/t) | alpha=1.841 | d=0.534ms v=16.121ms c=178.6us | pp=1042.9 | parity=14/128
+  BALANCED | dspark_euq_b8      | code_long_256 | 178.23 tok/s ( 5.61 ms/t) | alpha=3.148 | d=0.557ms v=16.917ms c=180.3us | pp=1194.1 | parity=74/256
+  BALANCED | dspark_euq_b8      | code_binsearch_128 | 182.23 tok/s ( 5.49 ms/t) | alpha=3.098 | d=0.535ms v=16.291ms c=165.2us | pp=1068.2 | parity=115/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=8 ctx=8192
+  BALANCED | dspark_euq_t8_q2h  | code_128      | 153.95 tok/s ( 6.50 ms/t) | alpha=2.592 | d=0.629ms v=16.015ms c=183.6us | pp= 999.5 | parity=128/128
+  BALANCED | dspark_euq_t8_q2h  | math_128      | 228.09 tok/s ( 4.38 ms/t) | alpha=3.735 | d=0.620ms v=15.556ms c=187.9us | pp= 995.4 | parity=128/128
+  BALANCED | dspark_euq_t8_q2h  | prose_128     | 133.28 tok/s ( 7.50 ms/t) | alpha=2.172 | d=0.637ms v=15.500ms c=159.4us | pp=1039.3 | parity=14/128
+  BALANCED | dspark_euq_t8_q2h  | code_long_256 | 181.21 tok/s ( 5.52 ms/t) | alpha=3.188 | d=0.656ms v=16.741ms c=179.8us | pp=1194.1 | parity=74/256
+  BALANCED | dspark_euq_t8_q2h  | code_binsearch_128 | 191.12 tok/s ( 5.23 ms/t) | alpha=3.256 | d=0.632ms v=16.212ms c=186.3us | pp=1065.4 | parity=115/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q1h k_cand=256 tree=1 max_nodes=8 ctx=8192
+  BALANCED | dspark_euq_t8_q1h  | code_128      | 141.47 tok/s ( 7.07 ms/t) | alpha=2.377 | d=0.555ms v=16.069ms c=175.9us | pp= 998.0 | parity=128/128
+  BALANCED | dspark_euq_t8_q1h  | math_128      | 195.21 tok/s ( 5.12 ms/t) | alpha=3.175 | d=0.559ms v=15.515ms c=183.6us | pp= 996.8 | parity=128/128
+  BALANCED | dspark_euq_t8_q1h  | prose_128     | 127.84 tok/s ( 7.82 ms/t) | alpha=2.100 | d=0.563ms v=15.674ms c=195.8us | pp=1045.6 | parity=14/128
+  BALANCED | dspark_euq_t8_q1h  | code_long_256 | 157.85 tok/s ( 6.33 ms/t) | alpha=2.772 | d=0.585ms v=16.783ms c=179.4us | pp=1191.8 | parity=74/256
+  BALANCED | dspark_euq_t8_q1h  | code_binsearch_128 | 165.42 tok/s ( 6.05 ms/t) | alpha=2.800 | d=0.563ms v=16.148ms c=188.5us | pp=1065.3 | parity=115/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=5 ctx=8192
+  BALANCED | dspark_euq_t5_q2h  | code_128      | 166.83 tok/s ( 5.99 ms/t) | alpha=2.423 | d=0.626ms v=13.710ms c=164.0us | pp=1003.8 | parity=128/128
+  BALANCED | dspark_euq_t5_q2h  | math_128      | 213.56 tok/s ( 4.68 ms/t) | alpha=3.024 | d=0.626ms v=13.389ms c=136.4us | pp=1007.6 | parity=128/128
+  BALANCED | dspark_euq_t5_q2h  | prose_128     | 140.88 tok/s ( 7.10 ms/t) | alpha=2.016 | d=0.623ms v=13.543ms c=137.3us | pp=1048.9 | parity=14/128
+  BALANCED | dspark_euq_t5_q2h  | code_long_256 | 192.24 tok/s ( 5.20 ms/t) | alpha=2.931 | d=0.658ms v=14.413ms c=166.8us | pp=1195.7 | parity=74/256
+  BALANCED | dspark_euq_t5_q2h  | code_binsearch_128 | 196.67 tok/s ( 5.08 ms/t) | alpha=2.886 | d=0.626ms v=13.860ms c=178.9us | pp=1061.2 | parity=115/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=16 ctx=8192
+  BALANCED | dspark_euq_t16_q2h | code_128      | 120.55 tok/s ( 8.30 ms/t) | alpha=2.702 | d=0.632ms v=21.583ms c=185.2us | pp= 991.3 | parity=128/128
+  BALANCED | dspark_euq_t16_q2h | math_128      | 189.67 tok/s ( 5.27 ms/t) | alpha=4.097 | d=0.634ms v=20.782ms c=176.2us | pp= 987.2 | parity=128/128
+  BALANCED | dspark_euq_t16_q2h | prose_128     | 108.85 tok/s ( 9.19 ms/t) | alpha=2.377 | d=0.642ms v=21.035ms c=196.2us | pp=1038.0 | parity=14/128
+  BALANCED | dspark_euq_t16_q2h | code_long_256 | 146.39 tok/s ( 6.83 ms/t) | alpha=3.400 | d=0.665ms v=22.366ms c=183.8us | pp=1197.4 | parity=74/256
+  BALANCED | dspark_euq_t16_q2h | code_binsearch_128 | 160.60 tok/s ( 6.23 ms/t) | alpha=3.629 | d=0.644ms v=21.734ms c=196.8us | pp=1058.0 | parity=115/128
+engine_gpu --inkling: draft_4l=1 k=4 extra_kv=0B extra_weights=0B
+  BALANCED | draft_4l_k4        | code_128      |  60.30 tok/s (16.58 ms/t) | alpha=1.068 | d=3.348ms v=14.388ms c= 47.0us | pp=1014.0 | parity=128/128
+  BALANCED | draft_4l_k4        | math_128      |  67.56 tok/s (14.80 ms/t) | alpha=1.145 | d=3.307ms v=13.668ms c= 43.8us | pp=1026.0 | parity=128/128
+  BALANCED | draft_4l_k4        | prose_128     |  57.98 tok/s (17.25 ms/t) | alpha=1.024 | d=3.319ms v=14.387ms c= 41.9us | pp=1062.0 | parity=14/128
+  BALANCED | draft_4l_k4        | code_long_256 |  61.95 tok/s (16.14 ms/t) | alpha=1.124 | d=3.426ms v=14.702ms c= 45.7us | pp=1205.5 | parity=74/256
+  BALANCED | draft_4l_k4        | code_binsearch_128 |  62.38 tok/s (16.03 ms/t) | alpha=1.095 | d=3.334ms v=14.166ms c= 45.4us | pp=1080.6 | parity=115/128
+
+  >>> Running Live Minsky Paged-SWA-CoW Benchmark + 100/100 Real-Model Rollback on BALANCED.eukc...
+engine_gpu --inkling: minsky=1 max_slots=64 active_slot=0 visits=48 (40 SWA + 8 Global)
+  MINSKY LIVE (BALANCED): load=6.63s | VRAM free=7.91 -> 7.86 GiB | slots=64/64 | CoW=98.44% (live=96.00 MiB vs virt=6144.00 MiB) | fork=10.51 us | push=0.08 us | rb=3.80 us | real_rollback=100/100 (max_err=0.00e+00) | inv=PASS
+
+>>> [4/4] Loading TURBO (/var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-TURBO.eukc, 10.86 GiB)...
+engine_gpu --inkling: loaded /var/tmp/inkling-peak-models/Inkling-2-Mini-EUQ-LoopMix-TURBO.eukc in 6.27s (sm_86 euq-loopmix-turbo) | trunk=646 | experts=3072 VRAM (8.94 GiB) + 0 host (0.00 GiB) | screen=euq-lm4 | VRAM free=10.20/23.56 GiB
+  LOGIT QUALITY vs SQ-20 (64 pos): mean_KL=0.30181  p99_KL=2.22088  max_KL=6.55143  Top-1=87.50% (56/64)  cos=0.945743
+  MICRO: load=6.27s | VRAM free=10.20/23.56 GiB | M=1 Graph=162.71 tok/s (6.146 ms) | Verify M5=11.697ms M8=13.747ms M16=19.123ms
+  TURBO    | plain_b1           | code_128      | 157.13 tok/s ( 6.36 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1068.1 | parity=128/128
+  TURBO    | plain_b1           | math_128      | 157.29 tok/s ( 6.36 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1076.9 | parity=128/128
+  TURBO    | plain_b1           | prose_128     | 156.43 tok/s ( 6.39 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1126.3 | parity=128/128
+  TURBO    | plain_b1           | code_long_256 | 149.55 tok/s ( 6.69 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1280.2 | parity=256/256
+  TURBO    | plain_b1           | code_binsearch_128 | 156.49 tok/s ( 6.39 ms/t) | alpha=1.000 | d=0.000ms v= 0.000ms c=  0.0us | pp=1139.1 | parity=128/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=0 max_nodes=8 ctx=8192 q4_backbone=0 k_cand=256
+  TURBO    | dspark_q8_b8       | code_128      | 133.57 tok/s ( 7.49 ms/t) | alpha=2.190 | d=0.685ms v=15.501ms c=194.0us | pp=1049.6 | parity=128/128
+  TURBO    | dspark_q8_b8       | math_128      | 184.78 tok/s ( 5.41 ms/t) | alpha=2.953 | d=0.686ms v=15.072ms c=214.4us | pp=1058.7 | parity=128/128
+  TURBO    | dspark_q8_b8       | prose_128     | 118.98 tok/s ( 8.40 ms/t) | alpha=1.938 | d=0.691ms v=15.416ms c=203.1us | pp=1103.8 | parity=128/128
+  TURBO    | dspark_q8_b8       | code_long_256 | 194.45 tok/s ( 5.14 ms/t) | alpha=3.312 | d=0.719ms v=16.078ms c=221.8us | pp=1252.7 | parity=147/256
+  TURBO    | dspark_q8_b8       | code_binsearch_128 | 199.40 tok/s ( 5.02 ms/t) | alpha=3.256 | d=0.687ms v=15.403ms c=220.4us | pp=1140.5 | parity=127/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=1 max_nodes=8 ctx=8192 q4_backbone=0 k_cand=256
+  TURBO    | dspark_q8_t8       | code_128      | 154.07 tok/s ( 6.49 ms/t) | alpha=2.490 | d=0.780ms v=15.153ms c=211.7us | pp=1037.4 | parity=128/128
+  TURBO    | dspark_q8_t8       | math_128      | 203.48 tok/s ( 4.91 ms/t) | alpha=3.256 | d=0.772ms v=15.005ms c=215.3us | pp=1048.7 | parity=128/128
+  TURBO    | dspark_q8_t8       | prose_128     | 144.08 tok/s ( 6.94 ms/t) | alpha=2.291 | d=0.777ms v=14.894ms c=220.6us | pp=1080.5 | parity=128/128
+  TURBO    | dspark_q8_t8       | code_long_256 | 207.90 tok/s ( 4.81 ms/t) | alpha=3.542 | d=0.800ms v=16.006ms c=213.1us | pp=1245.6 | parity=147/256
+  TURBO    | dspark_q8_t8       | code_binsearch_128 | 208.90 tok/s ( 4.79 ms/t) | alpha=3.432 | d=0.776ms v=15.422ms c=205.1us | pp=1109.1 | parity=127/128
+engine_gpu --inkling: dspark=1 backend=q8 tree=1 max_nodes=5 ctx=8192 q4_backbone=0 k_cand=256
+  TURBO    | dspark_q8_t5       | code_128      | 170.20 tok/s ( 5.88 ms/t) | alpha=2.396 | d=0.770ms v=13.087ms c=212.4us | pp=1046.4 | parity=128/128
+  TURBO    | dspark_q8_t5       | math_128      | 212.90 tok/s ( 4.70 ms/t) | alpha=2.953 | d=0.771ms v=12.905ms c=186.3us | pp=1030.8 | parity=128/128
+  TURBO    | dspark_q8_t5       | prose_128     | 150.89 tok/s ( 6.63 ms/t) | alpha=2.100 | d=0.773ms v=12.923ms c=206.6us | pp=1112.2 | parity=128/128
+  TURBO    | dspark_q8_t5       | code_long_256 | 224.70 tok/s ( 4.45 ms/t) | alpha=3.312 | d=0.798ms v=13.696ms c=230.8us | pp=1257.4 | parity=147/256
+  TURBO    | dspark_q8_t5       | code_binsearch_128 | 218.01 tok/s ( 4.59 ms/t) | alpha=3.098 | d=0.770ms v=13.202ms c=211.5us | pp=1137.4 | parity=127/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=0 max_nodes=8 ctx=8192
+  TURBO    | dspark_euq_b8      | code_128      | 141.59 tok/s ( 7.06 ms/t) | alpha=2.309 | d=0.527ms v=15.613ms c=161.5us | pp=1054.0 | parity=128/128
+  TURBO    | dspark_euq_b8      | math_128      | 177.45 tok/s ( 5.64 ms/t) | alpha=2.822 | d=0.531ms v=15.183ms c=176.7us | pp=1052.2 | parity=128/128
+  TURBO    | dspark_euq_b8      | prose_128     | 128.29 tok/s ( 7.79 ms/t) | alpha=2.066 | d=0.529ms v=15.402ms c=177.9us | pp=1104.1 | parity=128/128
+  TURBO    | dspark_euq_b8      | code_long_256 | 183.52 tok/s ( 5.45 ms/t) | alpha=3.072 | d=0.554ms v=15.996ms c=179.3us | pp=1261.5 | parity=147/256
+  TURBO    | dspark_euq_b8      | code_binsearch_128 | 193.18 tok/s ( 5.18 ms/t) | alpha=3.098 | d=0.531ms v=15.305ms c=163.1us | pp=1123.7 | parity=127/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=8 ctx=8192
+  TURBO    | dspark_euq_t8_q2h  | code_128      | 159.24 tok/s ( 6.28 ms/t) | alpha=2.540 | d=0.633ms v=15.111ms c=198.6us | pp=1046.9 | parity=128/128
+  TURBO    | dspark_euq_t8_q2h  | math_128      | 192.13 tok/s ( 5.20 ms/t) | alpha=3.024 | d=0.625ms v=14.922ms c=184.4us | pp=1061.4 | parity=128/128
+  TURBO    | dspark_euq_t8_q2h  | prose_128     | 154.95 tok/s ( 6.45 ms/t) | alpha=2.423 | d=0.630ms v=14.811ms c=179.2us | pp=1110.0 | parity=128/128
+  TURBO    | dspark_euq_t8_q2h  | code_long_256 | 195.76 tok/s ( 5.11 ms/t) | alpha=3.269 | d=0.657ms v=15.854ms c=177.3us | pp=1244.1 | parity=147/256
+  TURBO    | dspark_euq_t8_q2h  | code_binsearch_128 | 209.21 tok/s ( 4.78 ms/t) | alpha=3.342 | d=0.630ms v=15.158ms c=175.8us | pp=1115.8 | parity=127/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q1h k_cand=256 tree=1 max_nodes=8 ctx=8192
+  TURBO    | dspark_euq_t8_q1h  | code_128      | 154.15 tok/s ( 6.49 ms/t) | alpha=2.442 | d=0.562ms v=15.099ms c=176.1us | pp=1030.7 | parity=128/128
+  TURBO    | dspark_euq_t8_q1h  | math_128      | 188.12 tok/s ( 5.32 ms/t) | alpha=2.953 | d=0.552ms v=14.965ms c=173.2us | pp=1035.9 | parity=128/128
+  TURBO    | dspark_euq_t8_q1h  | prose_128     | 148.60 tok/s ( 6.73 ms/t) | alpha=2.333 | d=0.554ms v=14.970ms c=162.2us | pp=1093.1 | parity=128/128
+  TURBO    | dspark_euq_t8_q1h  | code_long_256 | 156.11 tok/s ( 6.41 ms/t) | alpha=2.602 | d=0.590ms v=15.886ms c=182.6us | pp=1253.4 | parity=147/256
+  TURBO    | dspark_euq_t8_q1h  | code_binsearch_128 | 174.21 tok/s ( 5.74 ms/t) | alpha=2.800 | d=0.561ms v=15.298ms c=189.6us | pp=1125.4 | parity=127/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=5 ctx=8192
+  TURBO    | dspark_euq_t5_q2h  | code_128      | 176.03 tok/s ( 5.68 ms/t) | alpha=2.442 | d=0.628ms v=13.079ms c=158.0us | pp=1050.9 | parity=128/128
+  TURBO    | dspark_euq_t5_q2h  | math_128      | 202.77 tok/s ( 4.93 ms/t) | alpha=2.761 | d=0.624ms v=12.819ms c=166.3us | pp=1063.3 | parity=128/128
+  TURBO    | dspark_euq_t5_q2h  | prose_128     | 163.51 tok/s ( 6.12 ms/t) | alpha=2.250 | d=0.627ms v=12.941ms c=173.3us | pp=1113.2 | parity=128/128
+  TURBO    | dspark_euq_t5_q2h  | code_long_256 | 199.08 tok/s ( 5.02 ms/t) | alpha=2.898 | d=0.654ms v=13.705ms c=183.4us | pp=1259.1 | parity=147/256
+  TURBO    | dspark_euq_t5_q2h  | code_binsearch_128 | 216.43 tok/s ( 4.62 ms/t) | alpha=3.024 | d=0.620ms v=13.180ms c=165.6us | pp=1126.6 | parity=127/128
+engine_gpu --inkling: dspark=1 backend=euq screen=q2h k_cand=256 tree=1 max_nodes=16 ctx=8192
+  TURBO    | dspark_euq_t16_q2h | code_128      | 124.84 tok/s ( 8.01 ms/t) | alpha=2.646 | d=0.638ms v=20.352ms c=197.2us | pp=1050.4 | parity=128/128
+  TURBO    | dspark_euq_t16_q2h | math_128      | 159.30 tok/s ( 6.28 ms/t) | alpha=3.342 | d=0.637ms v=20.131ms c=203.8us | pp=1035.1 | parity=128/128
+  TURBO    | dspark_euq_t16_q2h | prose_128     | 118.77 tok/s ( 8.42 ms/t) | alpha=2.471 | d=0.631ms v=20.030ms c=161.4us | pp=1093.8 | parity=128/128
+  TURBO    | dspark_euq_t16_q2h | code_long_256 | 155.93 tok/s ( 6.41 ms/t) | alpha=3.446 | d=0.660ms v=21.237ms c=196.4us | pp=1244.0 | parity=147/256
+  TURBO    | dspark_euq_t16_q2h | code_binsearch_128 | 165.62 tok/s ( 6.04 ms/t) | alpha=3.528 | d=0.636ms v=20.496ms c=162.6us | pp=1119.2 | parity=127/128
+engine_gpu --inkling: draft_4l=1 k=4 extra_kv=0B extra_weights=0B
+  TURBO    | draft_4l_k4        | code_128      |  65.02 tok/s (15.38 ms/t) | alpha=1.096 | d=3.295ms v=13.583ms c= 43.7us | pp=1065.7 | parity=128/128
+  TURBO    | draft_4l_k4        | math_128      |  69.63 tok/s (14.36 ms/t) | alpha=1.144 | d=3.292ms v=13.088ms c= 44.2us | pp=1073.0 | parity=128/128
+  TURBO    | draft_4l_k4        | prose_128     |  64.29 tok/s (15.56 ms/t) | alpha=1.077 | d=3.302ms v=13.478ms c= 41.7us | pp=1114.9 | parity=128/128
+  TURBO    | draft_4l_k4        | code_long_256 |  70.25 tok/s (14.23 ms/t) | alpha=1.215 | d=3.409ms v=13.875ms c= 43.5us | pp=1269.6 | parity=147/256
+  TURBO    | draft_4l_k4        | code_binsearch_128 |  65.14 tok/s (15.35 ms/t) | alpha=1.086 | d=3.273ms v=13.427ms c= 44.1us | pp=1134.4 | parity=127/128
+
+================================================================================
+  RECEIPT WRITTEN: /var/tmp/ink-peak-receipts/peak_results.json | parity_failures=85 | minsky_rollback=100/100
+================================================================================

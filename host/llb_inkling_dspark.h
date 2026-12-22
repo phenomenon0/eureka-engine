@@ -54,6 +54,10 @@
 #define INK_DS_S1_CANDS     4096
 #define INK_DS_SWA_RING     2048
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wc23-extensions"
+#endif
 static const char ink_dspark_cuh_src[] = {
 #ifdef __CPPCHECK__
   0
@@ -62,6 +66,9 @@ static const char ink_dspark_cuh_src[] = {
   , 0
 #endif
 };
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#endif
 
 typedef struct {
   int   max_ctx;            // default 4096
@@ -165,6 +172,7 @@ typedef struct {
   CUfunction fn_markov_preproj;
   CUfunction fn_markov_step_gru;
   CUfunction fn_markov_hidden_out_q8;
+  CUfunction fn_fwht64_q8_1;
   CUfunction fn_score_cand_exact;
   CUfunction fn_top2_reduce;
   CUfunction fn_beam_init;
@@ -471,6 +479,7 @@ load_syms:
       { &ds->fn_markov_preproj,          "ds_markov_preproj" },
       { &ds->fn_markov_step_gru,         "ds_markov_step_gru" },
       { &ds->fn_markov_hidden_out_q8,    "ds_markov_hidden_out_q8" },
+      { &ds->fn_fwht64_q8_1,             "ds_fwht64_q8_1" },
       { &ds->fn_score_cand_exact,        "ds_score_cand_exact" },
       { &ds->fn_top2_reduce,             "ds_top2_reduce" },
       { &ds->fn_beam_init,               "ds_beam_init" },
@@ -1162,6 +1171,12 @@ static inline int ink_ds_emit_block8(InkDsparkState* ds) {
                    &ds->d_rnn_lat, &hs, &ds->d_corr_f32, &ds->d_corr_q8, &nw };
     if (cuLaunchKernel(ds->fn_markov_hidden_out_q8, 72, 1, 1, 256, 1, 1, 0, ds->stream, ah, NULL) != CUDA_SUCCESS) return -1;
 
+    if (u_fmt == 22 || u_fmt == 20) {
+      int k_hid = INK_DS_HIDDEN;
+      void* afw[] = { &ds->d_corr_f32, &ds->d_corr_q8, &nw, &k_hid };
+      if (cuLaunchKernel(ds->fn_fwht64_q8_1, 9, (unsigned)nw, 1, 128, 1, 1, 0, ds->stream, afw, NULL) != CUDA_SUCCESS) return -1;
+    }
+
     void* asc[] = { &ds->t_unembed.ptr, &u_fmt, &u_rows, &ds->d_corr_f32, &ds->d_corr_q8,
                     &cids, &kc, &nw, &ds->d_cand_scores };
     if (cuLaunchKernel(ds->fn_score_cand_exact, (unsigned)((kc + 1) / 2), 1, 1, 64, 1, 1, 0, ds->stream, asc, NULL) != CUDA_SUCCESS) return -1;
@@ -1201,6 +1216,12 @@ static inline int ink_ds_emit_tree16(InkDsparkState* ds, int beam_w, int max_nod
     void* ah[] = { &ds->t_markov_hidden_out_w.ptr, &ho_fmt, &ds->d_markov_hidden_out_b,
                    &ds->d_rnn_lat, &hs, &ds->d_corr_f32, &ds->d_corr_q8, &nw };
     if (cuLaunchKernel(ds->fn_markov_hidden_out_q8, 72, 1, 1, 256, 1, 1, 0, ds->stream, ah, NULL) != CUDA_SUCCESS) return -1;
+
+    if (u_fmt == 22 || u_fmt == 20) {
+      int k_hid = INK_DS_HIDDEN;
+      void* afw[] = { &ds->d_corr_f32, &ds->d_corr_q8, &nw, &k_hid };
+      if (cuLaunchKernel(ds->fn_fwht64_q8_1, 9, (unsigned)nw, 1, 128, 1, 1, 0, ds->stream, afw, NULL) != CUDA_SUCCESS) return -1;
+    }
 
     void* asc[] = { &ds->t_unembed.ptr, &u_fmt, &u_rows, &ds->d_corr_f32, &ds->d_corr_q8,
                     &cids, &kc, &nw, &ds->d_cand_scores };
