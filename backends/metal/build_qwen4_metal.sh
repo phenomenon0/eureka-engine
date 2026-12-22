@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# backends/metal/build_qwen4_metal.sh — Build Native Apple M5 Pro Metal 4 + MPP Suite
+# backends/metal/build_qwen4_metal.sh — Build Native Apple Silicon Metal 4 + MPP Suite
 # Compiles Qwen4-35B-A3B (Phase C: Q6_K_BP3 LM Head + Fused QSA/GDN/HC + MTP K=4..6),
 # Inkling 2 Mini Wave 2 (SIMDGroup TC + DSpark Block-8/Tree-8), Gemma-4-26B-A4B, and `.eukc` EUQ!
 set -euo pipefail
@@ -9,7 +9,42 @@ OUT_DIR="${OUT_DIR:-$ROOT/build_metal}"
 mkdir -p "$OUT_DIR"
 
 export DEVELOPER_DIR="${DEVELOPER_DIR:-/Applications/Xcode.app/Contents/Developer}"
-export TOOLCHAINS="${TOOLCHAINS:-com.apple.dt.toolchain.Metal.32023.922.4}"
+
+detect_metal_toolchain() {
+  if [ -n "${TOOLCHAINS:-}" ]; then
+    return 0
+  fi
+  if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    return 0
+  fi
+  local tc=""
+  if command -v xcodebuild >/dev/null 2>&1; then
+    tc="$(xcodebuild -showComponent MetalToolchain 2>/dev/null \
+      | sed -n 's/^Toolchain Identifier:[[:space:]]*//p' | head -n 1)"
+  fi
+  if [ -z "$tc" ]; then
+    local plist=""
+    for plist in \
+      /var/run/com.apple.security.cryptexd/mnt/com.apple.MobileAsset.MetalToolchain*/Metal.xctoolchain/ToolchainInfo.plist \
+      /Library/Developer/Toolchains/*Metal*.xctoolchain/Info.plist \
+      "$DEVELOPER_DIR"/Toolchains/*Metal*.xctoolchain/Info.plist; do
+      if [ -f "$plist" ]; then
+        tc="$(/usr/libexec/PlistBuddy -c 'Print :Identifier' "$plist" 2>/dev/null \
+          || /usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist" 2>/dev/null || true)"
+        [ -n "$tc" ] && break
+      fi
+    done
+  fi
+  if [ -n "$tc" ]; then
+    export TOOLCHAINS="$tc"
+  fi
+  if ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+    echo "error: Metal compiler not usable (install via: xcodebuild -downloadComponent MetalToolchain)" >&2
+    exit 1
+  fi
+}
+
+detect_metal_toolchain
 
 echo "[1/4] Compiling Qwen4 Metal 4.0 + Phase C (Q6_K_BP3 / Fused QSA-GDN-HC / MTP K=4..6)..."
 xcrun -sdk macosx metal -std=metal4.0 -mmacosx-version-min=26.4 -O3 \

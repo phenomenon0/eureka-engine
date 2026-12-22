@@ -10,6 +10,7 @@
 #import <Metal/Metal.h>
 #include <dispatch/dispatch.h>
 #include <mach/mach.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <signal.h>
 #include <sys/mman.h>
@@ -372,10 +373,19 @@ static int q4m_init_metal(Q4MetalRuntime* rt, char* err, size_t err_cap) {
 
   // Locate precompiled Metal 4.0 metallib (env override, executable dir, or repo build_metal/)
   const char* lib_env = getenv("LLB_Q4_METALLIB");
-  char cand[4][4096];
+  char cand[6][4096];
   int nc = 0;
   if (lib_env && *lib_env) snprintf(cand[nc++], 4096, "%s", lib_env);
-  snprintf(cand[nc++], 4096, "/Users/omen/eureka-engine/build_metal/llb_qwen4_metal.metallib");
+  char exe_path[4096];
+  uint32_t exe_sz = (uint32_t)sizeof(exe_path);
+  if (_NSGetExecutablePath(exe_path, &exe_sz) == 0) {
+    char* sl = strrchr(exe_path, '/');
+    if (sl) {
+      *sl = '\0';
+      snprintf(cand[nc++], 4096, "%s/llb_qwen4_metal.metallib", exe_path);
+      snprintf(cand[nc++], 4096, "%s/../build_metal/llb_qwen4_metal.metallib", exe_path);
+    }
+  }
   snprintf(cand[nc++], 4096, "./build_metal/llb_qwen4_metal.metallib");
   snprintf(cand[nc++], 4096, "./llb_qwen4_metal.metallib");
 
@@ -1736,8 +1746,10 @@ static inline void q4m_enc_qsa_layer(Q4MetalRuntime* rt, id<MTLComputeCommandEnc
       [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)hp->n_head_kv, (NSUInteger)M, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
     } else if (M <= 8 && (pos0 + M) >= 1024 && (hp->n_head / hp->n_head_kv) == 8 && hp->head_dim == 256) {
-      // Split-KV 8-Q-Head GQA-Shared Decode FlashAttention (8x less KV DRAM + 32-64 TGs fill all 20 M5 Pro cores!)
-      int n_splits = (M == 1) ? 16 : ((M <= 4) ? 8 : 4);
+      // Split-KV 8-Q-Head GQA-Shared Decode FlashAttention (8x less KV DRAM; scale splits for 60+ core Ultra GPUs!)
+      int ultra_gpu = ([rt->dev recommendedMaxWorkingSetSize] >= (64ull << 30)) ? 1 : 0;
+      int n_splits = (M == 1) ? ((ultra_gpu && (pos0 + M) >= 2048) ? 32 : 16)
+                   : ((M <= 4) ? ((ultra_gpu && (pos0 + M) >= 4096) ? 16 : 8) : 4);
       uint64_t off_part_o  = rt->off_moe_x_pack; // 64 MiB idle during QSA (we need <= 2.1 MiB!)
       uint64_t off_part_ml = off_part_o + (uint64_t)M * (uint64_t)hp->n_head * (uint64_t)n_splits * (uint64_t)hp->head_dim * 4ull;
       QsaSplitParams sp = { pos0, M, hp->n_head, hp->n_head_kv, hp->head_dim, rt->opts.ctx_cap,
@@ -3372,7 +3384,8 @@ int llb_qwen4_metal_main(int argc, char** argv) {
 
   if (bench_mode) {
     int32_t* p_ids = (int32_t*)malloc((size_t)pp_len * 4);
-    for (int i = 0; i < pp_len; i++) p_ids[i] = 1000 + (i * 131) % 30000;
+    int vocab = rt->hp.n_vocab > 0 ? rt->hp.n_vocab : 32000;
+    for (int i = 0; i < pp_len; i++) p_ids[i] = (1000 + (i * 131) % 30000) % vocab;
     // Warmup
     q4m_reset(rt);
     int32_t tok = 0;
@@ -3465,7 +3478,7 @@ int llb_qwen4_metal_main(int argc, char** argv) {
     for (int i = 0; i < n_gen; i++) printf("%s%d", i ? "," : "", gen_ids[i]);
     printf("],\"pp_tok_s\":%.2f,\"tg_tok_s\":%.2f,\"mtp_acc\":%.3f,\"text\":",
            n_in / ((t1 - t0) / 1000.0),
-           (n_gen > 1 ? (n_gen - 1) : 1) / ((t2 - t1) / 1000.0),
+           (n_gen > 1 && t2 > t1) ? ((n_gen - 1) / ((t2 - t1) / 1000.0)) : 0.0,
            rt->stats.mtp_drafted ? ((double)rt->stats.mtp_accepted / rt->stats.mtp_drafted) : 0.0);
     // Assemble decoded text
     char* full = (char*)calloc((size_t)n_gen * 16 + 16, 1);

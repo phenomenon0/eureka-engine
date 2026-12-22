@@ -151,7 +151,7 @@ kernel void q4m_lm_q6k_bp3_refine(
 }
 
 // 3. Fused QSA / GDN / HC-4 Pre-Mix + Recurrent Delta-Rule State Update
-//    grid=(n_v_heads, M, 1), tg=(128,1,1) -> updates GDN state S[hv, dv, dk] & mixes HC-4 lanes in 1 pass!
+//    Register-caches s_row[dk] across ALL M tokens + threadgroup-caches q/k -> cuts DRAM traffic 2M x!
 kernel void q4m_qsa_gdn_hc_fused(
     device const float*        q_in   [[buffer(0)]], // [M, hv, dk]
     device const float*        k_in   [[buffer(1)]], // [M, hv, dk]
@@ -161,11 +161,60 @@ kernel void q4m_qsa_gdn_hc_fused(
     device float*              S      [[buffer(5)]], // [hv, dv, dk] recurrent state
     device float*              out    [[buffer(6)]], // [M, hv, dv]
     constant Q4MtlPhaseCParams& p     [[buffer(7)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint  tid  [[thread_index_in_threadgroup]]) {
+    uint2 tgid   [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]],
+    uint2 tg_dim [[threads_per_threadgroup]]) {
   uint hv = tgid.x;
+  uint tg_size = tg_dim.x * tg_dim.y;
   uint M = p.u0, n_hv = p.u1, dk = p.u2, dv = p.u3;
-  if (hv >= n_hv || tid >= dv) return;
+  if (hv >= n_hv) return;
+
+  if (dk <= 128u && (dk & 3u) == 0u) {
+    uint dk4 = dk >> 2u;
+    alignas(16) threadgroup float s_q[128];
+    alignas(16) threadgroup float s_k[128];
+    float4 sr[32];
+    device float4* s_row4 = (device float4*)(S + (ulong(hv) * dv + tid) * dk);
+    if (tid < dv) {
+      for (uint j = 0u; j < dk4; j++) sr[j] = s_row4[j];
+    }
+    for (uint m = 0u; m < M; m++) {
+      device const float* q = q_in + (ulong(m) * n_hv + hv) * dk;
+      device const float* k = k_in + (ulong(m) * n_hv + hv) * dk;
+      for (uint j = tid; j < dk; j += tg_size) {
+        s_q[j] = q[j];
+        s_k[j] = k[j];
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (tid < dv) {
+        float g = exp(decay[ulong(m) * n_hv + hv]);
+        float bt = beta[ulong(m) * n_hv + hv];
+        const threadgroup float4* q4 = (const threadgroup float4*)s_q;
+        const threadgroup float4* k4 = (const threadgroup float4*)s_k;
+        float sk = 0.0f;
+        for (uint j = 0u; j < dk4; j++) {
+          float4 sv = sr[j] * g;
+          sr[j] = sv;
+          sk += dot(sv, k4[j]);
+        }
+        float delta = bt * (v_in[(ulong(m) * n_hv + hv) * dv + tid] - sk);
+        float y = 0.0f;
+        for (uint j = 0u; j < dk4; j++) {
+          float4 nv = fma(delta, k4[j], sr[j]);
+          sr[j] = nv;
+          y += dot(nv, q4[j]);
+        }
+        out[(ulong(m) * n_hv + hv) * dv + tid] = y;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < dv) {
+      for (uint j = 0u; j < dk4; j++) s_row4[j] = sr[j];
+    }
+    return;
+  }
+
+  if (tid >= dv) return;
   device float* s_row = S + (ulong(hv) * dv + tid) * dk;
   for (uint m = 0u; m < M; m++) {
     device const float* q = q_in + (ulong(m) * n_hv + hv) * dk;
@@ -190,26 +239,44 @@ kernel void q4m_qsa_gdn_hc_fused(
 }
 
 // 4. MTP K=4..6 Batched Speculative Draft Head Projection + Argmax
-//    grid=(k_draft, 1, 1), tg=(256,1,1)
+//    grid=(k_draft, 1, 1), tg=(256,1,1) — caches hidden[kd] in SRAM + half4 x float4!
 kernel void q4m_mtp_draft_k6(
     device const float*        hidden    [[buffer(0)]], // [k_draft, H]
     device const half*         head_f16  [[buffer(1)]], // [V_sub, H] sliced draft head
     device const int*          vocab_map [[buffer(2)]], // [V_sub] full token IDs
     device Q4MtlMtpK6State*    state     [[buffer(3)]],
     constant Q4MtlPhaseCParams& p        [[buffer(4)]],
-    uint kd   [[threadgroup_position_in_grid]],
-    uint tid  [[thread_index_in_threadgroup]],
-    uint sidx [[simdgroup_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    uint kd      [[threadgroup_position_in_grid]],
+    uint tid     [[thread_index_in_threadgroup]],
+    uint tg_size [[threads_per_threadgroup]],
+    uint sidx    [[simdgroup_index_in_threadgroup]],
+    uint lane    [[thread_index_in_simdgroup]]) {
   uint V = p.u0, H = p.u1, K_draft = min(p.u2, 6u), has_map = p.u3;
   if (kd >= K_draft) return;
   device const float* xm = hidden + ulong(kd) * H;
+  bool use_sx = (H <= 2048u && (H & 3u) == 0u);
+  alignas(16) threadgroup float s_x[2048];
+  if (use_sx) {
+    for (uint k = tid; k < H; k += tg_size) s_x[k] = xm[k];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  const threadgroup float4* sx4 = (const threadgroup float4*)s_x;
+  uint H4 = H >> 2u;
   float best_v = -3.4e38f;
   int   best_i = 0;
   for (uint r = sidx; r < V; r += 8u) {
-    device const half* wr = head_f16 + ulong(r) * H;
     float dp = 0.0f;
-    for (uint k = lane; k < H; k += 32u) dp = fma(float(wr[k]), xm[k], dp);
+    if (use_sx) {
+      device const half4* wr4 = (device const half4*)(head_f16 + ulong(r) * H);
+      for (uint k4 = lane; k4 < H4; k4 += 32u) dp += dot(float4(wr4[k4]), sx4[k4]);
+    } else if ((H & 3u) == 0u) {
+      device const half4* wr4 = (device const half4*)(head_f16 + ulong(r) * H);
+      device const float4* xm4 = (device const float4*)xm;
+      for (uint k4 = lane; k4 < H4; k4 += 32u) dp += dot(float4(wr4[k4]), xm4[k4]);
+    } else {
+      device const half* wr = head_f16 + ulong(r) * H;
+      for (uint k = lane; k < H; k += 32u) dp = fma(float(wr[k]), xm[k], dp);
+    }
     dp = simd_sum(dp);
     if (lane == 0u && (dp > best_v || (dp == best_v && int(r) < best_i))) {
       best_v = dp; best_i = int(r);

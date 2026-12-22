@@ -408,7 +408,9 @@ static const EurekaCowrieApi* eureka_cowrie_get(void) {
 
   char origin_cand[1024] = {0};
   char origin_cand2[1024] = {0};
+#if defined(__linux__) && defined(_GNU_SOURCE)
   char dl_cand[1024] = {0};
+#endif
   char exe_dir[896] = {0};
   const char* env_lib = getenv("COWRIE_LIB");
   const char* cands[8] = { NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL };
@@ -460,8 +462,6 @@ static const EurekaCowrieApi* eureka_cowrie_get(void) {
       }
     }
   }
-#else
-  (void)dl_cand;
 #endif
   cands[nc++] = "libcowrie_core.so";
   cands[nc++] = "/usr/local/lib/libcowrie_core.so";

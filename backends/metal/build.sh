@@ -113,7 +113,15 @@ echo "emitted C == the Mac product build (${VISION:+VISION=1 }$lab${expect:0:8})
 [ "$(uname -s)" = Darwin ] && [ -z "${LLB_METAL_EMIT_ONLY:-}" ] || exit 0
 # Darwin: the engine-vision3 mac/build.sh link (default build; VISION=1's tower objects live in that tree)
 [ -z "${VISION:-}" ] || die "VISION=1 native link is not carried yet (tower sources are in ~/engine-vision3/vision)"
-O=$LLB_OUT; mkdir -p "$O/obj" "$O/inc"; ln -sfn /opt/homebrew/opt/openblas/include "$O/inc/openblas"
+O=$LLB_OUT; mkdir -p "$O/obj" "$O/inc"
+if [ -d /opt/homebrew/opt/openblas/include ] && [ -d /opt/homebrew/opt/openblas/lib ]; then
+  ln -sfn /opt/homebrew/opt/openblas/include "$O/inc/openblas"
+  BLAS_LIBS=(-L/opt/homebrew/opt/openblas/lib -lopenblas)
+else
+  rm -rf "$O/inc/openblas"; mkdir -p "$O/inc/openblas"
+  printf '#define ACCELERATE_NEW_LAPACK 1\n#include <Accelerate/Accelerate.h>\n' > "$O/inc/openblas/cblas.h"
+  BLAS_LIBS=(-framework Accelerate)
+fi
 # dual.c: the S1D pin (llama-bend-sys1dual @ 7e61bda, link/dual.c); the tree's own moved on (twoheads S3)
 # (METAL-ANYSHAPE) + link/dual-anyshape.patch (a generate prompt up to the KV capacity) unless LLB_METAL_BASE
 dual=$here/link/dual.c
@@ -126,10 +134,14 @@ for f in "$dual" "$LLB_ROOT"/tools/clef3/{head,weights,spans,json}.c "$LLB_ROOT/
     -I"$LLB_ROOT/tools/sys1dual" -c "$f" -o "$O/obj/$(basename "$f" .c).o"
 done
 (cd "$O" && clang -DBEND_METAL=1 -x objective-c -fobjc-arc -fmodules -fmodules-cache-path="$O/modules" \
-  -std=c11 -O3 -ffp-contract=off sys1mac.c -x none obj/*.o -L/opt/homebrew/opt/openblas/lib -lopenblas -lpthread -lm \
+  -std=c11 -O3 -ffp-contract=off sys1mac.c -x none obj/*.o "${BLAS_LIBS[@]}" -lpthread -lm \
   -o sys1mac)
 # Optional Metal 4 Gemma-4-26B-A4B + Inkling Wave 2 metallibs (co-built cleanly alongside sys1mac without altering pinned SHA256SUMS!)
-if [ -f "$here/llb_gemma4_metal.metal" ] && xcrun -sdk macosx --find metal >/dev/null 2>&1; then
+if [ -z "${TOOLCHAINS:-}" ] && ! xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+  tc="$(xcodebuild -showComponent MetalToolchain 2>/dev/null | sed -n 's/^Toolchain Identifier:[[:space:]]*//p' | head -n 1 || true)"
+  [ -n "$tc" ] && export TOOLCHAINS="$tc"
+fi
+if [ -f "$here/llb_gemma4_metal.metal" ] && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
   xcrun -sdk macosx metal -std=metal3.2 -O3 -c "$here/llb_gemma4_metal.metal" -o "$O/llb_gemma4_metal.air"
   xcrun -sdk macosx metallib "$O/llb_gemma4_metal.air" -o "$O/llb_gemma4_metal.metallib"
   xcrun -sdk macosx metal -std=metal3.2 -O3 -c "$here/llb_inkling_metal.metal" -o "$O/llb_inkling_metal.air"

@@ -63,7 +63,7 @@ inline float ink_mtl_e4m3(uchar b) {
 
 inline float ink_mtl_situ(float g, float u) {
   float sg = 1.0f / (1.0f + exp(-g));
-  return (4.0f * tanh(g * 0.25f)) * sg * (25.0f * tanh(u * 0.04f));
+  return (4.0f * tanh(clamp(g * 0.25f, -15.0f, 15.0f))) * sg * (25.0f * tanh(clamp(u * 0.04f, -15.0f, 15.0f)));
 }
 
 inline ushort ink_mtl_ld_u16(device const uchar* p) {
@@ -451,7 +451,7 @@ kernel void ink_mtl_loop_ctrl_apply(
     af = fma(wf[r], gv, af);
   }
   ulong idx = ulong(m) * D + d;
-  out[idx] = (1.0f - tanh(af)) * cur[idx] + tanh(ag) * msg[idx];
+  out[idx] = (1.0f - tanh(clamp(af, -15.0f, 15.0f))) * cur[idx] + tanh(clamp(ag, -15.0f, 15.0f)) * msg[idx];
 }
 
 // ============================================================================
@@ -537,8 +537,9 @@ kernel void ink_mtl_tc_gemm_q8row(
   uint N_total = p.u0, N = p.u1, K = p.u2, M = p.u3;
   uint n0 = tgid.x * 32u, m0 = tgid.y * 32u;
   uint sm = (sidx >> 1u) * 16u, sn = (sidx & 1u) * 16u;
-  threadgroup half sA[32 * 32];
-  threadgroup half sB[32 * 32];
+  constexpr uint STR = 40u;
+  alignas(16) threadgroup half sA[32 * STR];
+  threadgroup half sB[32 * STR];
   simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
@@ -547,24 +548,49 @@ kernel void ink_mtl_tc_gemm_q8row(
   device const float* scales = (device const float*)W;
   device const char*  wbase  = (device const char*)(W + ulong(N_total) * 4ul);
 
+  uint r = tid >> 2u;
+  uint c0 = (tid & 3u) * 8u;
+  bool row_m_ok = (m0 + r < M);
+  bool row_n_ok = (n0 + r < N);
+  float row_sc = row_n_ok ? scales[n0 + r] : 0.0f;
+  device const float* xrow = row_m_ok ? (X + ulong(m0 + r) * K) : X;
+  device const char*  wrow = row_n_ok ? (wbase + ulong(n0 + r) * K) : wbase;
+
   for (uint k0 = 0u; k0 < K; k0 += 32u) {
-    for (uint idx = tid; idx < 1024u; idx += 128u) {
-      uint r = idx >> 5u, c = idx & 31u;
-      sA[idx] = (m0 + r < M && k0 + c < K) ? half(X[ulong(m0 + r) * K + (k0 + c)]) : half(0.0h);
-      if (n0 + r < N && k0 + c < K) {
-        float sc = scales[n0 + r];
-        sB[c * 32u + r] = half(float(wbase[ulong(n0 + r) * K + (k0 + c)]) * sc);
-      } else {
-        sB[c * 32u + r] = half(0.0h);
+    uint kk = k0 + c0;
+    if (row_m_ok && (K & 3u) == 0u && kk + 8u <= K) {
+      float4 xv0 = *((device const float4*)(xrow + kk));
+      float4 xv1 = *((device const float4*)(xrow + kk + 4u));
+      *(threadgroup half4*)(sA + r * STR + c0 + 0u) = half4(xv0);
+      *(threadgroup half4*)(sA + r * STR + c0 + 4u) = half4(xv1);
+    } else {
+      for (uint i = 0u; i < 8u; i++) {
+        sA[r * STR + c0 + i] = (row_m_ok && kk + i < K) ? half(xrow[kk + i]) : half(0.0h);
+      }
+    }
+    if (row_n_ok && (K & 3u) == 0u && kk + 8u <= K) {
+      char4 w0 = *((device const char4*)(wrow + kk));
+      char4 w1 = *((device const char4*)(wrow + kk + 4u));
+      sB[(c0 + 0u) * STR + r] = half(float(w0.x) * row_sc);
+      sB[(c0 + 1u) * STR + r] = half(float(w0.y) * row_sc);
+      sB[(c0 + 2u) * STR + r] = half(float(w0.z) * row_sc);
+      sB[(c0 + 3u) * STR + r] = half(float(w0.w) * row_sc);
+      sB[(c0 + 4u) * STR + r] = half(float(w1.x) * row_sc);
+      sB[(c0 + 5u) * STR + r] = half(float(w1.y) * row_sc);
+      sB[(c0 + 6u) * STR + r] = half(float(w1.z) * row_sc);
+      sB[(c0 + 7u) * STR + r] = half(float(w1.w) * row_sc);
+    } else {
+      for (uint i = 0u; i < 8u; i++) {
+        sB[(c0 + i) * STR + r] = (row_n_ok && kk + i < K) ? half(float(wrow[kk + i]) * row_sc) : half(0.0h);
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint ks = 0u; ks < 32u; ks += 8u) {
       simdgroup_half8x8 a0, a1, b0, b1;
-      simdgroup_load(a0, sA + (sm + 0u) * 32u + ks, 32ul);
-      simdgroup_load(a1, sA + (sm + 8u) * 32u + ks, 32ul);
-      simdgroup_load(b0, sB + ks * 32u + (sn + 0u), 32ul);
-      simdgroup_load(b1, sB + ks * 32u + (sn + 8u), 32ul);
+      simdgroup_load(a0, sA + (sm + 0u) * STR + ks, STR);
+      simdgroup_load(a1, sA + (sm + 8u) * STR + ks, STR);
+      simdgroup_load(b0, sB + ks * STR + (sn + 0u), STR);
+      simdgroup_load(b1, sB + ks * STR + (sn + 8u), STR);
       simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
       simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
       simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
@@ -598,39 +624,71 @@ kernel void ink_mtl_tc_gemm_s5k(
   uint n0 = tgid.x * 32u, m0 = tgid.y * 32u;
   uint sm = (sidx >> 1u) * 16u, sn = (sidx & 1u) * 16u;
   uint n_sb = K >> 8u;
-  threadgroup half sA[32 * 32];
-  threadgroup half sB[32 * 32];
+  constexpr uint STR = 40u;
+  alignas(16) threadgroup half sA[32 * STR];
+  threadgroup half sB[32 * STR];
   simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
   simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
+  uint r = tid >> 2u;
+  uint c0 = (tid & 3u) * 8u;
+  bool row_m_ok = (m0 + r < M);
+  bool row_n_ok = (n0 + r < N);
+  device const float* xrow = row_m_ok ? (X + ulong(m0 + r) * K) : X;
+  device const uchar* wrow = row_n_ok ? (W + ulong(n0 + r) * n_sb * 166ul) : W;
+  constexpr float inv255 = 1.0f / 255.0f;
+
   for (uint k0 = 0u; k0 < K; k0 += 32u) {
-    for (uint idx = tid; idx < 1024u; idx += 128u) {
-      uint r = idx >> 5u, c = idx & 31u;
-      sA[idx] = (m0 + r < M && k0 + c < K) ? half(X[ulong(m0 + r) * K + (k0 + c)]) : half(0.0h);
-      if (n0 + r < N && k0 + c < K) {
-        uint kk = k0 + c;
-        uint sb = kk >> 8u, rem = kk & 255u, g = rem >> 6u, in64 = rem & 63u;
-        device const uchar* blk = W + (ulong(n0 + r) * n_sb + sb) * 166ul;
-        float eff = ink_mtl_f16(ink_mtl_ld_u16(blk)) * (float(blk[2u + g]) * (1.0f / 255.0f));
-        device const uchar* pl = blk + 6u;
-        uchar lb = pl[g * 32u + (in64 >> 1u)];
-        uchar hb = pl[128u + g * 8u + (in64 >> 3u)];
-        uint q = (((in64 & 1u) != 0u) ? (uint(lb) >> 4u) : (uint(lb) & 15u))
-               | (((uint(hb) >> (in64 & 7u)) & 1u) << 4u);
-        sB[c * 32u + r] = half(eff * (float(q) - 15.5f));
-      } else {
-        sB[c * 32u + r] = half(0.0h);
+    uint kk = k0 + c0;
+    if (row_m_ok && (K & 3u) == 0u && kk + 8u <= K) {
+      float4 xv0 = *((device const float4*)(xrow + kk));
+      float4 xv1 = *((device const float4*)(xrow + kk + 4u));
+      *(threadgroup half4*)(sA + r * STR + c0 + 0u) = half4(xv0);
+      *(threadgroup half4*)(sA + r * STR + c0 + 4u) = half4(xv1);
+    } else {
+      for (uint i = 0u; i < 8u; i++) {
+        sA[r * STR + c0 + i] = (row_m_ok && kk + i < K) ? half(xrow[kk + i]) : half(0.0h);
+      }
+    }
+    // All 8 elements [kk..kk+7] live in the exact same S5_K superblock, 64-group, uint32 lo, and uchar hb!
+    if (row_n_ok && kk + 8u <= K) {
+      uint sb = kk >> 8u, rem = kk & 255u, g = rem >> 6u, in64 = rem & 63u;
+      device const uchar* blk = wrow + ulong(sb) * 166ul;
+      float eff = ink_mtl_f16(ink_mtl_ld_u16(blk)) * (float(blk[2u + g]) * inv255);
+      device const uchar* pl = blk + 6u;
+      uint lo = ink_mtl_ld_u32(pl + g * 32u + (in64 >> 1u));
+      uchar hb = pl[128u + g * 8u + (in64 >> 3u)];
+      #pragma clang loop unroll(full)
+      for (uint i = 0u; i < 8u; i++) {
+        uint q = ((lo >> (i * 4u)) & 15u) | (((uint(hb) >> i) & 1u) << 4u);
+        sB[(c0 + i) * STR + r] = half((float(q) - 15.5f) * eff);
+      }
+    } else {
+      for (uint i = 0u; i < 8u; i++) {
+        if (row_n_ok && kk + i < K) {
+          uint k = kk + i;
+          uint sb = k >> 8u, rem = k & 255u, g = rem >> 6u, in64 = rem & 63u;
+          device const uchar* blk = wrow + ulong(sb) * 166ul;
+          float eff = ink_mtl_f16(ink_mtl_ld_u16(blk)) * (float(blk[2u + g]) * inv255);
+          device const uchar* pl = blk + 6u;
+          uchar lb = pl[g * 32u + (in64 >> 1u)];
+          uint q4 = (in64 & 1u) ? (uint(lb) >> 4u) : (uint(lb) & 15u);
+          uint hb = (uint(pl[128u + g * 8u + (in64 >> 3u)]) >> (in64 & 7u)) & 1u;
+          sB[(c0 + i) * STR + r] = half((float(q4 | (hb << 4u)) - 15.5f) * eff);
+        } else {
+          sB[(c0 + i) * STR + r] = half(0.0h);
+        }
       }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint ks = 0u; ks < 32u; ks += 8u) {
       simdgroup_half8x8 a0, a1, b0, b1;
-      simdgroup_load(a0, sA + (sm + 0u) * 32u + ks, 32ul);
-      simdgroup_load(a1, sA + (sm + 8u) * 32u + ks, 32ul);
-      simdgroup_load(b0, sB + ks * 32u + (sn + 0u), 32ul);
-      simdgroup_load(b1, sB + ks * 32u + (sn + 8u), 32ul);
+      simdgroup_load(a0, sA + (sm + 0u) * STR + ks, STR);
+      simdgroup_load(a1, sA + (sm + 8u) * STR + ks, STR);
+      simdgroup_load(b0, sB + ks * STR + (sn + 0u), STR);
+      simdgroup_load(b1, sB + ks * STR + (sn + 8u), STR);
       simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
       simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
       simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
@@ -645,8 +703,8 @@ kernel void ink_mtl_tc_gemm_s5k(
   simdgroup_store(acc11, sC + (sm + 8u) * 32u + (sn + 8u), 32ul);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint idx = tid; idx < 1024u; idx += 128u) {
-    uint r = idx >> 5u, c = idx & 31u;
-    if (m0 + r < M && n0 + c < N) Y[ulong(m0 + r) * N + (n0 + c)] = sC[idx];
+    uint r0 = idx >> 5u, c = idx & 31u;
+    if (m0 + r0 < M && n0 + c < N) Y[ulong(m0 + r0) * N + (n0 + c)] = sC[idx];
   }
 }
 
@@ -794,7 +852,7 @@ kernel void ink_mtl_dspark_block8_draft(
     }
     acc = simd_sum(acc);
     if (lane == 0u) {
-      if (cap > 0.0f) acc = cap * tanh(acc / cap);
+      if (cap > 0.0f) acc = cap * tanh(clamp(acc / cap, -15.0f, 15.0f));
       if (acc > best_v || (acc == best_v && int(r) < best_i)) {
         best_v = acc;
         best_i = int(r);

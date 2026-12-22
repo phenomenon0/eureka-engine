@@ -16,7 +16,10 @@ import struct
 import sys
 from pathlib import Path
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # allow stdlib-only metadata imports (e.g. tools/formats.py check)
+    np = None
 
 ALIGN = 64  # pack alignment for every tensor
 
@@ -109,6 +112,8 @@ def read_gguf(path):
 
 
 def dequant(buf, t):
+    if np is None:
+        raise ModuleNotFoundError("No module named 'numpy' (required for GGUF tensor conversion)")
     """Dequantize one tensor to a row-major float32 ndarray. Unknown type -> hard error."""
     if t["type"] not in GGML_TYPES:
         raise NotImplementedError(

@@ -135,6 +135,16 @@ kernel void euq_mtl_h4_gemv(
   if (lane == 0u) Y[ulong(m) * N + r] = acc;
 }
 
+// In-register 32-lane SIMDGroup FWHT (stages 1..16, zero threadgroup barriers)
+inline float euq_mtl_fwht32_simd(float v, uint lane) {
+  #pragma clang loop unroll(full)
+  for (ushort d = 1u; d <= 16u; d <<= 1u) {
+    float p = simd_shuffle_xor(v, d);
+    v = ((lane & uint(d)) == 0u) ? (v + p) : (p - v);
+  }
+  return v;
+}
+
 // 3. EUQ-MM4 Outlier-Split Activation Prep (Gather bulk -> Block-64 FWHT -> INT8/INT4)
 kernel void euq_mtl_mm4_prep(
     device const float*    X        [[buffer(0)]],
@@ -147,67 +157,49 @@ kernel void euq_mtl_mm4_prep(
   uint M = p.u0, K = p.u1, K_hot = p.u2, K_bulk = p.u3, Kbp = p.u4, hblk = p.u5, seed = p.u6, act_bits = p.u7;
   if (m >= M) return;
   uint n64 = Kbp >> 6u;
+  uint lane = tid & 31u;
   device const float* xrow = X + ulong(m) * K;
   device const ushort* bidx = chan_map + K_hot;
   threadgroup float s_b64[64];
-  threadgroup float s_max[64];
+  threadgroup float s_max[2];
   float lmax = 0.0f;
   for (uint blk = 0u; blk < n64; blk++) {
     uint k = blk * 64u + tid;
     float v = (k < K_bulk) ? xrow[bidx[k]] : 0.0f;
-    if (hblk == 64u) v *= euq_mtl_llm_rht_sign(k, seed);
-    s_b64[tid] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (hblk == 64u) {
-      for (uint len = 1u; len < 64u; len <<= 1u) {
-        uint step = len << 1u;
-        if (tid < 32u) {
-          uint i0 = (tid / len) * step + (tid % len);
-          float a = s_b64[i0], b = s_b64[i0 + len];
-          s_b64[i0] = a + b; s_b64[i0 + len] = a - b;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      s_b64[tid] *= 0.125f;
+      v *= euq_mtl_llm_rht_sign(k, seed);
+      v = euq_mtl_fwht32_simd(v, lane);
+      s_b64[tid] = v;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float p32 = s_b64[tid ^ 32u];
+      v = (((tid & 32u) == 0u) ? (v + p32) : (p32 - v)) * 0.125f;
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    lmax = max(lmax, abs(s_b64[tid]));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    lmax = max(lmax, abs(v));
   }
-  s_max[tid] = lmax;
+  float sm = simd_max(lmax);
+  if (lane == 0u) s_max[tid >> 5u] = sm;
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint off = 32u; off > 0u; off >>= 1u) {
-    if (tid < off) s_max[tid] = max(s_max[tid], s_max[tid + off]);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
+  float gmax = max(s_max[0], s_max[1]);
   int qmax = (act_bits == 4u) ? 7 : 127;
-  float xsc = (s_max[0] > 1e-12f) ? (s_max[0] / float(qmax)) : 1.0f;
+  float xsc = (gmax > 1e-12f) ? (gmax / float(qmax)) : 1.0f;
   float inv = 1.0f / xsc;
   if (tid == 0u) X_bsc[m] = xsc;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
 
   device char* qout = X_bq + ulong(m) * Kbp;
   for (uint blk = 0u; blk < n64; blk++) {
     uint k = blk * 64u + tid;
     float v = (k < K_bulk) ? xrow[bidx[k]] : 0.0f;
-    if (hblk == 64u) v *= euq_mtl_llm_rht_sign(k, seed);
-    s_b64[tid] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (hblk == 64u) {
-      for (uint len = 1u; len < 64u; len <<= 1u) {
-        uint step = len << 1u;
-        if (tid < 32u) {
-          uint i0 = (tid / len) * step + (tid % len);
-          float a = s_b64[i0], b = s_b64[i0 + len];
-          s_b64[i0] = a + b; s_b64[i0 + len] = a - b;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      s_b64[tid] *= 0.125f;
+      v *= euq_mtl_llm_rht_sign(k, seed);
+      v = euq_mtl_fwht32_simd(v, lane);
+      s_b64[tid] = v;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float p32 = s_b64[tid ^ 32u];
+      v = (((tid & 32u) == 0u) ? (v + p32) : (p32 - v)) * 0.125f;
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    qout[k] = char(clamp(int(rint(s_b64[tid] * inv)), -qmax, qmax));
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    qout[k] = char(clamp(int(rint(v * inv)), -qmax, qmax));
   }
 }
 
@@ -237,15 +229,53 @@ kernel void euq_mtl_mm4_gemm(
   float xsc = X_bsc[m];
   device const char* xq = X_bq + ulong(m) * Kbp;
   device const uchar* wq = bulk_q + ulong(n) * (Kbp >> 1u);
-  uint n_g = (gs > 0u) ? (Kbp / gs) : 1u;
-  uint n2 = Kbp >> 1u;
-  for (uint i = lane; i < n2; i += 32u) {
-    uchar by = wq[i];
-    int q0 = int((uint(by) & 15u) << 28u) >> 28;
-    int q1 = int((uint(by) >> 4u) << 28u) >> 28;
-    uint k0 = i * 2u;
-    float wsc = (gs == 0u) ? bulk_sc[n] : bulk_sc[ulong(n) * n_g + (k0 / gs)];
-    acc = fma(xsc * wsc, float(q0 * int(xq[k0]) + q1 * int(xq[k0 + 1u])), acc);
+  if ((Kbp & 7u) == 0u && (gs == 0u || (gs & 7u) == 0u)) {
+    uint n8 = Kbp >> 3u;
+    uint n_g = (gs > 0u) ? (Kbp / gs) : 1u;
+    device const uint*  wq4 = (device const uint*)wq;
+    device const char4* xq4 = (device const char4*)xq;
+    if (gs == 0u) {
+      int itot = 0;
+      for (uint j = lane; j < n8; j += 32u) {
+        uint pk = wq4[j];
+        char4 lo = as_type<char4>((pk << 4u) & 0xF0F0F0F0u);
+        char4 hi = as_type<char4>(pk & 0xF0F0F0F0u);
+        char4 x0 = xq4[j * 2u + 0u];
+        char4 x1 = xq4[j * 2u + 1u];
+        int d16 = int(lo.x) * int(x0.x) + int(hi.x) * int(x0.y)
+                + int(lo.y) * int(x0.z) + int(hi.y) * int(x0.w)
+                + int(lo.z) * int(x1.x) + int(hi.z) * int(x1.y)
+                + int(lo.w) * int(x1.z) + int(hi.w) * int(x1.w);
+        itot += (d16 >> 4);
+      }
+      acc = fma(xsc * bulk_sc[n], float(itot), acc);
+    } else {
+      device const float* bsc_row = bulk_sc + ulong(n) * n_g;
+      for (uint j = lane; j < n8; j += 32u) {
+        uint pk = wq4[j];
+        char4 lo = as_type<char4>((pk << 4u) & 0xF0F0F0F0u);
+        char4 hi = as_type<char4>(pk & 0xF0F0F0F0u);
+        char4 x0 = xq4[j * 2u + 0u];
+        char4 x1 = xq4[j * 2u + 1u];
+        int d16 = int(lo.x) * int(x0.x) + int(hi.x) * int(x0.y)
+                + int(lo.y) * int(x0.z) + int(hi.y) * int(x0.w)
+                + int(lo.z) * int(x1.x) + int(hi.z) * int(x1.y)
+                + int(lo.w) * int(x1.z) + int(hi.w) * int(x1.w);
+        float wsc = bsc_row[(j * 8u) / gs];
+        acc = fma(xsc * wsc, float(d16 >> 4), acc);
+      }
+    }
+  } else {
+    uint n_g = (gs > 0u) ? (Kbp / gs) : 1u;
+    uint n2 = Kbp >> 1u;
+    for (uint i = lane; i < n2; i += 32u) {
+      uchar by = wq[i];
+      int q0 = int((uint(by) & 15u) << 28u) >> 28;
+      int q1 = int((uint(by) >> 4u) << 28u) >> 28;
+      uint k0 = i * 2u;
+      float wsc = (gs == 0u) ? bulk_sc[n] : bulk_sc[ulong(n) * n_g + (k0 / gs)];
+      acc = fma(xsc * wsc, float(q0 * int(xq[k0]) + q1 * int(xq[k0 + 1u])), acc);
+    }
   }
   acc = simd_sum(acc);
   if (lane == 0u) Y[ulong(m) * N + n] = acc;
@@ -264,100 +294,80 @@ kernel void euq_mtl_svd4_prep(
     uint tid [[thread_index_in_threadgroup]]) {
   uint M = p.u0, K = p.u1, Kp = p.u2, R = p.u3, gs = p.u4, flags = p.u5, seed = p.u6, use_w6a8 = p.u7;
   if (m >= M) return;
+  uint sidx = tid >> 5u;
+  uint lane = tid & 31u;
   threadgroup float s_b128[128];
-  threadgroup float s_red[128];
+  threadgroup float sh[4];
   device const float* xrow = X + ulong(m) * K;
+
   for (uint r = 0u; r < R; r++) {
     device const ushort* vr = svd_v + ulong(r) * Kp;
     float acc = 0.0f;
     for (uint k = tid; k < K; k += 128u) acc = fma(float(half(xrow[k])), euq_mtl_f16(vr[k]), acc);
-    s_red[tid] = acc;
+    acc = simd_sum(acc);
+    if (lane == 0u) sh[sidx] = acc;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint off = 64u; off > 0u; off >>= 1u) {
-      if (tid < off) s_red[tid] += s_red[tid + off];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    if (tid == 0u) H_low[ulong(m) * R + r] = float(half(s_red[0]));
+    if (tid == 0u) H_low[ulong(m) * R + r] = float(half((sh[0] + sh[1]) + (sh[2] + sh[3])));
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+
   uint n_kt = Kp >> 7u;
   int qmax = (use_w6a8 != 0u) ? 127 : 7;
   bool do_fwht = ((flags & 1u) != 0u);
   device char* xq = X_q + ulong(m) * Kp;
   float row_max = 0.0f;
+
   if (gs == 0u) {
+    float lmax = 0.0f;
     for (uint kg = 0u; kg < n_kt; kg++) {
       uint k = kg * 128u + tid;
       float xf = (k < K) ? float(half(xrow[k])) : 0.0f;
       float v = xf * s_inv[k];
-      if (do_fwht) v *= euq_mtl_dit_rht_sign(seed, k);
-      s_b128[tid] = v;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
       if (do_fwht) {
-        uint base = (tid >= 64u) ? 64u : 0u, lt = tid & 63u;
-        for (uint len = 1u; len < 64u; len <<= 1u) {
-          uint step = len << 1u;
-          if (lt < 32u) {
-            uint i0 = base + (lt / len) * step + (lt % len);
-            float a = s_b128[i0], b = s_b128[i0 + len];
-            s_b128[i0] = a + b; s_b128[i0 + len] = a - b;
-          }
-          threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        s_b128[tid] *= 0.125f;
+        v *= euq_mtl_dit_rht_sign(seed, k);
+        v = euq_mtl_fwht32_simd(v, lane);
+        s_b128[tid] = v;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float p32 = s_b128[tid ^ 32u];
+        v = (((tid & 32u) == 0u) ? (v + p32) : (p32 - v)) * 0.125f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
       }
-      row_max = max(row_max, abs(s_b128[tid]));
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      lmax = max(lmax, abs(v));
     }
-    s_red[tid] = row_max;
+    float sm = simd_max(lmax);
+    if (lane == 0u) sh[sidx] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint off = 64u; off > 0u; off >>= 1u) {
-      if (tid < off) s_red[tid] = max(s_red[tid], s_red[tid + off]);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    row_max = s_red[0];
+    row_max = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
     if (tid == 0u) X_sc[m] = (row_max > 0.0f) ? (row_max / float(qmax)) : 0.0f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+
   for (uint kg = 0u; kg < n_kt; kg++) {
     uint k = kg * 128u + tid;
     float xf = (k < K) ? float(half(xrow[k])) : 0.0f;
     float v = xf * s_inv[k];
-    if (do_fwht) v *= euq_mtl_dit_rht_sign(seed, k);
-    s_b128[tid] = v;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
     if (do_fwht) {
-      uint base = (tid >= 64u) ? 64u : 0u, lt = tid & 63u;
-      for (uint len = 1u; len < 64u; len <<= 1u) {
-        uint step = len << 1u;
-        if (lt < 32u) {
-          uint i0 = base + (lt / len) * step + (lt % len);
-          float a = s_b128[i0], b = s_b128[i0 + len];
-          s_b128[i0] = a + b; s_b128[i0 + len] = a - b;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      s_b128[tid] *= 0.125f;
+      v *= euq_mtl_dit_rht_sign(seed, k);
+      v = euq_mtl_fwht32_simd(v, lane);
+      s_b128[tid] = v;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float p32 = s_b128[tid ^ 32u];
+      v = (((tid & 32u) == 0u) ? (v + p32) : (p32 - v)) * 0.125f;
       threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float xsc;
     if (gs == 128u) {
-      s_red[tid] = abs(s_b128[tid]);
+      float sm = simd_max(abs(v));
+      if (lane == 0u) sh[sidx] = sm;
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint off = 64u; off > 0u; off >>= 1u) {
-        if (tid < off) s_red[tid] = max(s_red[tid], s_red[tid + off]);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      }
-      float gmax = s_red[0];
+      float gmax = max(max(sh[0], sh[1]), max(sh[2], sh[3]));
       xsc = float(half((gmax > 0.0f) ? (gmax / float(qmax)) : 0.0f));
       if (tid == 0u) X_sc[ulong(m) * n_kt + kg] = xsc;
       threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
       xsc = (row_max > 0.0f) ? (row_max / float(qmax)) : 0.0f;
     }
-    xq[k] = char((xsc > 0.0f) ? clamp(int(rint(s_b128[tid] / xsc)), -qmax, qmax) : 0);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    xq[k] = char((xsc > 0.0f) ? clamp(int(rint(v / xsc)), -qmax, qmax) : 0);
   }
 }
 
