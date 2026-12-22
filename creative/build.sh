@@ -2,7 +2,7 @@
 # Scratch-only Unified Multi-Backend Build for Eureka Creative Engine v18 Frontier Peak
 # Supports:
 #   EC_BACKEND=cuda   (default on Linux/Windows w/ nvcc — 100% Native PTX TensorCore, all 7 frontier engines)
-#   EC_BACKEND=metal  (default on macOS Darwin — Native Apple Silicon Metal 3.1 simdgroup_matrix + Unified Memory)
+#   EC_BACKEND=metal  (default on macOS Darwin — Native Apple Silicon Metal 4.1/4.0/3.1 simdgroup_matrix + Unified Memory)
 #   EC_BACKEND=vulkan (Cross-Vendor Linux/Windows AMD Radeon, Intel Arc, NVIDIA, Lavapipe SPIR-V Compute)
 #   EC_BACKEND=hip    (Linux AMD ROCm/HIP dynamic dlopen(libamdhip64) + verified AMDGPU .hsaco compute)
 set -euo pipefail
@@ -136,7 +136,7 @@ elif [ "$EC_BACKEND" = "metal" ]; then
 
   if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx metal -v >/dev/null 2>&1; then
     METAL_STD=""
-    for cand_std in metal3.1 metal3.0 metal2.4; do
+    for cand_std in metal4.1 metal4.0 metal3.2 metal3.1 metal3.0 metal2.4; do
       if xcrun -sdk macosx metal -std="$cand_std" -O3 -c "$SRC/backends/ec_creative.metal" -o "$OUT/obj/ec_creative.air" 2>/dev/null; then
         METAL_STD="$cand_std"
         break

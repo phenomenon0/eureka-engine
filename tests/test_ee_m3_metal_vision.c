@@ -33,9 +33,20 @@
 #include <unistd.h>
 
 #include "../host/llb_ee_dispatch_v2.h"
-#include "../vision/ec_perception.h"
-#include "../vision/ec_perception_vk.h"
-#include "../vision/ec_perception_vk_spv.h"
+
+#if !defined(EE_M3_TEST_NO_VULKAN) && !defined(EE_M3_TEST_WITH_VULKAN)
+#  if defined(__has_include)
+#    if !__has_include(<vulkan/vulkan.h>)
+#      define EE_M3_TEST_NO_VULKAN 1
+#    endif
+#  endif
+#endif
+
+#if !defined(EE_M3_TEST_NO_VULKAN)
+#  include "../vision/ec_perception.h"
+#  include "../vision/ec_perception_vk.h"
+#  include "../vision/ec_perception_vk_spv.h"
+#endif
 
 #define PROOF_HASH_OK \
   "aa4ed87a50b17f9011223344556677889900aabbccddeeff0123456789abcdef"
@@ -86,6 +97,7 @@ static int write_bytes(const char *path, const void *data, size_t nbytes) {
   return fclose(fp) == 0 ? 0 : -1;
 }
 
+#if !defined(EE_M3_TEST_NO_VULKAN)
 static int write_spv_u32(const char *path, const uint32_t *words, size_t nbytes) {
   /* Emit little-endian bytes explicitly for host-endian portability */
   size_t nwords = nbytes / sizeof(uint32_t);
@@ -103,6 +115,8 @@ static int write_spv_u32(const char *path, const uint32_t *words, size_t nbytes)
   return rc;
 }
 
+#endif /* !EE_M3_TEST_NO_VULKAN */
+
 static int flip_one_bit(const char *path, size_t byte_off) {
   uint8_t *buf = NULL;
   size_t len = 0u;
@@ -119,6 +133,7 @@ static int flip_one_bit(const char *path, size_t byte_off) {
   return rc;
 }
 
+#if !defined(EE_M3_TEST_NO_VULKAN)
 static float max_abs_diff(const float *a, const float *b, size_t n) {
   float mx = 0.0f;
   for (size_t i = 0u; i < n; i++) {
@@ -548,6 +563,8 @@ static void test_vision_vulkan_overrides(const char *root) {
   unsetenv("EC_PERCEPTION_EE_VERBOSE");
 }
 
+#endif /* !EE_M3_TEST_NO_VULKAN */
+
 /* -------------------------------------------------------------------------
  * Suite B: Metal 4 `.metallib` dispatch slot resolution, SHA-256, MTLB magic,
  *          truncation, TOCTOU tamper, and path-traversal contract
@@ -740,9 +757,13 @@ int main(int argc, char **argv) {
     return 2;
   }
 
+#if !defined(EE_M3_TEST_NO_VULKAN)
   if (!skip_vk) {
     test_vision_vulkan_overrides(root);
   }
+#else
+  (void)skip_vk;
+#endif
   test_metal_metallib_dispatch_contract(root);
 
   printf("\n=== SUMMARY: %d PASSED, %d FAILED ===\n", g_pass, g_fail);
