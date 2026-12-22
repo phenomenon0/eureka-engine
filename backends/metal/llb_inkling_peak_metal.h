@@ -1,12 +1,11 @@
-// backends/metal/llb_inkling_peak_metal.h — Metal 4.0 Inkling Peak ABI (v3 M3 Ultra Tuned)
-// Pairs 1:1 with backends/metal/llb_inkling_peak_metal.metal:
-//   - Specialized zero-spill Metal 4.0 kernels for all 5 EUQ-LoopMix formats
+// backends/metal/llb_inkling_peak_metal.h — Metal 4.1 Inkling Peak ABI (v5 M3 Ultra Peak)
+// Pairs 1:1 with backends/metal/llb_inkling_peak_metal.metal (74 kernels):
+//   - Specialized zero-spill Metal 4.1/4.0/3.1 kernels for all 5 EUQ-LoopMix formats
 //     (H4_SWIZZLE, NF4_PRMT/LM4, Q3H, Q25H, Q8_SPLIT), G64/G128, Pair-GU
 //   - Threadgroup half4 activation cache + exact FP32 dot (overflow-proof for any |x|)
-//   - Single-pass 1.00x-weight-read K-tiled Batched Speculative Verify (M=2..16)
-//   - Unique-expert GPU bucketing + 1-pass 64-row MoE Gate+Up+SiTU+FWHT64+Q8_1 & Down
-//   - 6.1x faster 1-pass Multi-Simdgroup Split-K Flash-GQA + 4.5x faster Multi-TG Router
-//   - 5.6x faster DSpark EUQ-H4 + L1-transposed Q2H vocab screener + Markov GRU
+//   - K_TILE=128 uint4 simdgroup_matrix<half,8,8> Verify, Unembed-201k & DSpark Q2H Screen
+//   - High-occupancy 16r/TG MoE GU, 1152-TG Split / 4-acc Bkt MoE DN
+//   - Fused Flash-GQA+FWHT64/128, 36-TG SConv4+LoopCtrl, TopK8+Bucket & Red8+Res+RMS+FWHT
 //   - Zero-sync GPU Tree Acceptance + 48-visit Minsky ShortConv4 commit/rollback
 #ifndef LLB_INKLING_PEAK_METAL_H
 #define LLB_INKLING_PEAK_METAL_H
@@ -63,7 +62,7 @@ typedef struct {
   int32_t emitted[16];
 } InkPkAcceptOutHost;
 
-#define INK_PK_MTL_KERNEL_COUNT 46
+#define INK_PK_MTL_KERNEL_COUNT 74
 
 static inline const char* ink_pk_mtl_kernel_name(int idx) {
   static const char* const kNames[INK_PK_MTL_KERNEL_COUNT] = {
@@ -113,6 +112,35 @@ static inline const char* ink_pk_mtl_kernel_name(int idx) {
     "ink_pk_dspark_markov_gru_h4",
     "ink_pk_spec_verify_accept",
     "ink_pk_minsky_commit_sconv4",
+    // v5 M3 Ultra Peak Roofline Kernels (Fused + High-Occupancy MoE + SGMM v3)
+    "ink_pk_flash_gqa_fwht64_m1",
+    "ink_pk_flash_gqa_fwht64_m",
+    "ink_pk_sconv_lctrl_mt",
+    "ink_pk_moe_route_topk8_bkt",
+    "ink_pk_moe_gu_m1_f32_h4",
+    "ink_pk_moe_gu_m1_f32_lm4",
+    "ink_pk_moe_gu_m1_f32_q3h",
+    "ink_pk_moe_gu_m1_f32_q25h",
+    "ink_pk_moe_gu_bkt_f32_h4",
+    "ink_pk_moe_gu_bkt_f32_lm4",
+    "ink_pk_moe_gu_bkt_f32_q3h",
+    "ink_pk_moe_gu_bkt_f32_q25h",
+    "ink_pk_moe_dn_m1_sp_h4",
+    "ink_pk_moe_dn_m1_sp_lm4",
+    "ink_pk_moe_dn_m1_sp_q3h",
+    "ink_pk_moe_dn_m1_sp_q25h",
+    "ink_pk_moe_dn_bkt_fast_h4",
+    "ink_pk_moe_dn_bkt_fast_lm4",
+    "ink_pk_moe_dn_bkt_fast_q3h",
+    "ink_pk_moe_dn_bkt_fast_q25h",
+    "ink_pk_moe_red8_res_rms_fwht",
+    "ink_pk_q8_to_k8_scale",
+    "ink_pk_verify_sgmm_h4",
+    "ink_pk_verify_sgmm_lm4",
+    "ink_pk_verify_sgmm_sk2_h4",
+    "ink_pk_verify_sgmm_sk2_lm4",
+    "ink_pk_unembed_argmax_sgmm_lm4",
+    "ink_pk_dspark_screen_q2h_sgmm",
   };
   return (idx >= 0 && idx < INK_PK_MTL_KERNEL_COUNT) ? kNames[idx] : NULL;
 }
