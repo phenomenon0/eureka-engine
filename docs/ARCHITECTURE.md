@@ -51,22 +51,21 @@ eureka-engine/
 │   ├── step2a_neutral_check.sh     # Header-neutrality check (llb_host.c with no CUDA headers)
 │   ├── sys1dual/                   # Request driver (dual.c) and OpenAI HTTP server (serve.c)
 │   └── clef3/, glue/, metrics/     # Decision heads, multimodal glue, Prometheus metrics
-├── creative/                       # Unified 3-backend Creative Studio runtime (v18)
-│   ├── build.sh                    # Parallel build driver (EC_BACKEND=cuda|vulkan|metal)
-│   ├── ec_hal.h                    # Portable GPU HAL (CUDA PTX, Metal 3, Vulkan SPIR-V)
+├── creative/                       # Unified 4-backend Creative Studio runtime (v18)
+│   ├── build.sh                    # Parallel build driver (EC_BACKEND=cuda|vulkan|metal|hip)
+│   ├── ec_hal.h                    # Portable GPU HAL (CUDA PTX, Metal 3/4, Vulkan SPIR-V, AMD HIP)
 │   ├── ec_ops.{h,cu}               # Shared TensorCore/FP32/CFG-Zero*/RES-Multistep/FA2 ops
 │   ├── ec_studio.cu                # Unified studio orchestrator (multi-engine VRAM broker)
 │   ├── ec_studio_util.h            # Extracted studio utilities, JSON, paths, VRAM/checkpoint helpers
 │   ├── ec_serve.c                  # Async HTTP/SSE API server
-│   ├── ec_flux2.*, ec_acestep.*, ec_trellis2.*, ec_wan22.*  # Portable multi-backend engines
-│   ├── ec_zimage.*, ec_ltx2.*, ec_idol.*                    # CUDA-native frontier engines
+│   ├── ec_flux2.*, ec_zimage.*, ec_acestep.*, ec_trellis2.*, ec_idol.*, ec_wan22.*, ec_ltx2.*  # Portable 7/7 frontier engines
 │   └── backends/
-│       ├── ec_backend_vulkan.c     # Vulkan 1.2/1.3 compute backend
+│       ├── ec_backend_vulkan.c     # Vulkan 1.2/1.3 compute backend (+ opt-in EE dispatch_table_v2)
 │       ├── ec_backend_metal.mm     # Apple Metal backend + ec_creative.metal
+│       ├── ec_backend_hip.c        # Native AMD ROCm/HIP backend (dlopen libamdhip64, zero DT_NEEDED)
 │       ├── ec_ops_common.h         # Portable CPU/unified-memory auxiliary operators
 │       ├── ec_model_kernels_portable.h # Portable barrier/warp-shuffle kernel dispatch
-│       ├── ec_frontier_stubs.c     # Non-CUDA link stubs for CUDA-only frontier engines
-│       ├── shaders/                # Hand-written GLSL compute shaders
+│       ├── shaders/                # Hand-written GLSL/WGSL/HIP compute shaders
 │       └── generated/              # Generated SPIR-V C headers
 └── tests/                          # Host HTTP/JSON/slot/batch/cancel & multimodal test suites
 ```
@@ -83,14 +82,14 @@ eureka-engine/
 
 ---
 
-## 3. Creative Engine 3-Backend HAL Contract
+## 3. Creative Engine Multi-Backend HAL Contract
 
-`creative/` compiles the same model pipelines across `EC_BACKEND=cuda`, `EC_BACKEND=vulkan`, and `EC_BACKEND=metal`:
+`creative/` compiles all 7 frontier model pipelines across `EC_BACKEND=cuda`, `EC_BACKEND=vulkan`, `EC_BACKEND=metal`, and `EC_BACKEND=hip`:
 
-- **1D embarrassingly-parallel kernels:** Dispatched via `EC_LAUNCH_1D(...)` (CUDA kernel launch on `nvcc`, OpenMP/GCD parallel grid executor on Vulkan/Metal).
+- **1D embarrassingly-parallel kernels:** Dispatched via `EC_LAUNCH_1D(...)` (CUDA kernel launch on `nvcc`, OpenMP/GCD parallel grid executor on Vulkan/Metal/HIP).
 - **Barrier / warp-shuffle / atomic kernels:** Guarded with `#ifdef __CUDACC__` and dispatched via `EC_DISPATCH_PORT(...)`, routing to `ec_port_*` implementations in `creative/backends/ec_model_kernels_portable.h` on non-CUDA backends.
-- **Core heavy ops (`ec_ops_*`):** Implemented in PTX TensorCore kernels (`creative/ec_ops.cu`), Metal (`creative/backends/ec_backend_metal.mm`), Vulkan SPIR-V (`creative/backends/ec_backend_vulkan.c`), and shared portable fallbacks (`creative/backends/ec_ops_common.h`).
-- **CUDA-only frontier engines (`ec_zimage`, `ec_ltx2`, `ec_idol`):** Built natively when `EC_BACKEND=cuda`; linked cleanly via `creative/backends/ec_frontier_stubs.c` when `EC_BACKEND=vulkan` or `EC_BACKEND=metal`.
+- **Core heavy ops (`ec_ops_*`):** Implemented in PTX TensorCore kernels (`creative/ec_ops.cu`), Metal (`creative/backends/ec_backend_metal.mm`), Vulkan SPIR-V (`creative/backends/ec_backend_vulkan.c`), AMD HIP (`creative/backends/ec_backend_hip.c`), and shared portable fallbacks (`creative/backends/ec_ops_common.h`).
+- **7/7 portable frontier engines (`ec_flux2`, `ec_zimage`, `ec_acestep`, `ec_trellis2`, `ec_idol`, `ec_wan22`, `ec_ltx2`):** Compiled natively on CUDA, Vulkan, Metal, and HIP with zero link stubs.
 - **Generated SPIR-V isolation:** Precompiled SPIR-V arrays are separated under `backends/vulkan/generated/` and `creative/backends/generated/` away from hand-written sources.
 
 ---

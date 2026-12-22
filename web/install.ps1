@@ -76,11 +76,11 @@ try {
     Write-Host ""
     Write-Host "No prebuilt Windows bundle is published in this release yet ($PrimaryPlatform)." -ForegroundColor Yellow
     Write-Host "Options:"
-    Write-Host "  1. Check experimental/desktop .exe installers: https://github.com/phenomenon0/eureka-engine/releases"
-    Write-Host "  2. Try the experimental prerelease channel:"
+    Write-Host "  1. Check prebuilt Windows .exe installers: https://github.com/phenomenon0/eureka-engine/releases"
+    Write-Host "  2. Try the prerelease channel:"
     Write-Host "     & ([scriptblock]::Create((irm https://omenworks.dev/eureka-engine/install.ps1))) -Prerelease"
     Write-Host "  3. Build natively on Windows from source:"
-    Write-Host "     git clone -b experimental https://github.com/phenomenon0/eureka-engine"
+    Write-Host "     git clone https://github.com/phenomenon0/eureka-engine"
     Write-Host "     cd eureka-engine"
     Write-Host "     .\apps\windows\scripts\build-windows.ps1"
     exit 1

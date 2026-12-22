@@ -34,9 +34,13 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <process.h>
 #define ec_vk_mkdir(p) _mkdir(p)
+#define ec_vk_getpid() ((long)_getpid())
 #else
+#include <unistd.h>
 #define ec_vk_mkdir(p) mkdir((p), 0755)
+#define ec_vk_getpid() ((long)getpid())
 #endif
 
 typedef struct {
@@ -400,7 +404,7 @@ static void ec_vk_save_pipe_cache_locked(void) {
   if (!buf) return;
   if (vkGetPipelineCacheData(g_vk.dev, g_vk.pipe_cache, &sz, buf) == VK_SUCCESS) {
     char tmp[560];
-    snprintf(tmp, sizeof tmp, "%s.%ld.tmp", g_vk.cache_path, (long)getpid());
+    snprintf(tmp, sizeof tmp, "%s.%ld.tmp", g_vk.cache_path, ec_vk_getpid());
     FILE *f = fopen(tmp, "wb");
     if (f) {
       if (fwrite(buf, 1, sz, f) == sz) {

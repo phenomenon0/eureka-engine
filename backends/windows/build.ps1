@@ -624,7 +624,7 @@ if ($NoVulkan) {
                     '-D_CRT_SECURE_NO_WARNINGS', $nonstd, '-I', $Compat, '-I', $CrSrc, '-I', $vkInc)
       $crCFiles = @('ec_safetensors.c', 'ec_cowrie.c', 'ec_wshard.c', 'ec_flow.c', 'ec_media.c', 'ec_nvenc.c',
                     'ec_storage.c', 'ec_bpe.c', 'ec_unigram.c', 'ec_recipes.c', 'ec_serve.c',
-                    'backends\ec_backend_vulkan.c', 'backends\ec_frontier_stubs.c')
+                    'backends\ec_backend_vulkan.c')
       $rcCr = 0
       foreach ($f in $crCFiles) {
         if ($rcCr -ne 0) { break }
@@ -635,8 +635,9 @@ if ($NoVulkan) {
       $crCppFlags = @('-std=c++17', '-O3', '-DEC_BACKEND_VULKAN=1', '-D_POSIX_C_SOURCE=200809L',
                       '-D_CRT_SECURE_NO_WARNINGS', $nonstd, '-Wno-unknown-pragmas', '-x', 'c++',
                       '-I', $Compat, '-I', $CrSrc, '-I', $vkInc)
-      $crCuFiles = @('ec_dit.cu', 'ec_vram_pool.cu', 'ec_models.cu', 'ec_lora.cu',
-                     'ec_flux2.cu', 'ec_acestep.cu', 'ec_trellis2.cu', 'ec_wan22.cu', 'ec_studio.cu')
+      $crCuFiles = @('ec_av_turbo.cu', 'ec_dit.cu', 'ec_vram_pool.cu', 'ec_models.cu', 'ec_lora.cu',
+                     'ec_flux2.cu', 'ec_zimage.cu', 'ec_acestep.cu', 'ec_trellis2.cu', 'ec_idol.cu',
+                     'ec_wan22.cu', 'ec_ltx2.cu', 'ec_studio.cu')
       foreach ($f in $crCuFiles) {
         if ($rcCr -ne 0) { break }
         $o = Join-Path $VkObj ('cr_' + ([IO.Path]::GetFileNameWithoutExtension($f)) + '.o')

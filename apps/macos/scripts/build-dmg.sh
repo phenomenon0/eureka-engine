@@ -44,7 +44,7 @@ cp "$OUT/swift-build/release/EurekaMenuBar" "$APP/Contents/MacOS/EurekaMenuBar"
 cp "$EUREKA_BIN" "$APP/Contents/MacOS/eureka"
 
 if [ -n "$ENGINE_DIR" ] && [ -d "$ENGINE_DIR" ]; then
-  for bin in sys1mac llb-serve gguf2pack llb-tok eureka-repack eureka-creative-serve ec_creative.metallib llb_gemma4_metal.metallib llb_inkling_metal.metallib libcowrie_core.dylib; do
+  for bin in sys1mac llb-serve gguf2pack llb-tok eureka-repack eureka-creative-serve ec_creative.metallib libcowrie_core.dylib; do
     if [ -f "$ENGINE_DIR/$bin" ]; then
       cp -f "$ENGINE_DIR/$bin" "$APP/Contents/MacOS/$bin"
     fi

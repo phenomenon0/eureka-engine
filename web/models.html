@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Models, 28 Creative Archs, 17 Vision &amp; 55 Recipes — Eureka Engine v2</title>
-  <meta name="description" content="Unified Eureka Engine v2 specification matrix: Qwen4-35B, Inkling 2 Mini, Gemma-4-26B-A4B (experimental), 28 Creative Studio architectures, 55 built-in recipes, 17 Detection &amp; SAM 3 Perception architectures, and .eukc v1 quantization." />
+  <title>Models, Creative Engines, Vision &amp; Recipes — Eureka Engine v2</title>
+  <meta name="description" content="Unified Eureka Engine v2 specification matrix: Qwen4-35B, Gemma-4-26B-A4B, Inkling 2 Mini, 7/7 portable Creative Studio frontier engines + 21 probe schemas, 55 recipes, preview Perception &amp; .eukc v1 tooling." />
   <link rel="canonical" href="https://omenworks.dev/eureka-engine/models.html" />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -702,10 +702,10 @@
   <main class="container catalog-main">
     <section class="catalog-head" aria-labelledby="catalog-h1">
       <div class="catalog-head-copy">
-        <div class="catalog-eyebrow">Unified Spec Matrix · Experimental Phase C/D (407ff53)</div>
+        <div class="catalog-eyebrow">Unified Spec Matrix · main (v0.6.0-beta)</div>
         <h1 class="catalog-title" id="catalog-h1">Every model &amp; recipe. <span>Measured on real hardware.</span></h1>
         <p class="catalog-sub">
-          Filter every Eureka Engine v2 pillar — LLMs &amp; MoE (Qwen4, Inkling 2 Mini, Gemma-4 experimental), 28 Creative Studio HF architectures, 55 curated recipes from <code>creative/ec_recipes.c</code>, 17 Detection &amp; SAM 3 Perception paradigms, and <code>.eukc</code> v1 quantization cartridges. Select any row to inspect specs, CLI commands, and HTTP payloads.
+          Filter every Eureka Engine v2 pillar — LLMs &amp; MoE (Qwen4, Gemma-4-26B-A4B, Inkling 2 Mini), 7/7 portable Creative Studio frontier pipelines (+21 architecture probes and 55 recipes from <code>creative/ec_recipes.c</code>), preview Perception schemas, and <code>.eukc</code> v1 repacking tooling. Select any row to inspect specs, CLI commands, and HTTP payloads.
         </p>
       </div>
       <div class="catalog-head-actions">
@@ -886,18 +886,18 @@
         {
           id: "gemma4-26b-a4b",
           alias: "gemma4",
-          name: "Gemma-4-26B-A4B (experimental)",
-          pillar: "LLM · Experimental",
+          name: "Gemma-4-26B-A4B",
+          pillar: "LLM · MoE",
           modality: "llm",
-          family: "Experimental Native CUDA MoE (128E Top-8, 5:1 SWA/Full) + EUQ-MM4",
+          family: "Native CUDA / Vulkan 1.3 / WebGPU MoE (128E Top-8, 5:1 SWA/Full)",
           params: "26B total / 4B active",
-          quant: "Q5_K_M / Q6_K + .eukc EUQ\u2011MM4",
+          quant: "Q5_K_M / Q6_K (+ .eukc EUQ\u2011MM4 preview)",
           mem: 24,
-          vramFit: "18.0 GB Q5_K_M weights (24 GB VRAM resident) + 305.1 MiB EUQ-MM4 mmproj",
-          backends: ["CUDA"],
-          receipt: "Experimental native CUDA path on experimental branch · EUQ-MM4 compresses real mmproj-google_gemma-4-26B-A4B-it-f16.gguf 3.73x (1,137.8 -> 305.1 MiB, 1.72x W4A8 / 2.36x W4A4)",
-          shortReceipt: "Experimental CUDA · EUQ-MM4 mmproj 3.73x (305 MiB)",
-          desc: "Experimental native Gemma-4 26B-A4B MoE CUDA integration (30 layers, 5:1 sliding/full attention, softcap 30.0) paired with QA-verified .eukc EUQ-MM4 multimodal projector compression.",
+          vramFit: "18.0 GB Q5_K_M weights (24 GB VRAM resident) + 305.1 MiB EUQ-MM4 mmproj preview",
+          backends: ["CUDA", "Vulkan", "WebGPU"],
+          receipt: "177.3 tok/s CUDA (1.21x llama.cpp) · 112.5 tok/s Vulkan 1.3 · 96/96 code bit-exact · browser WebGPU runtime",
+          shortReceipt: "177.3 tok/s CUDA · 112.5 tok/s Vulkan · WebGPU",
+          desc: "Native Gemma-4 26B-A4B MoE inference across CUDA, Vulkan 1.3, and WebGPU (30 layers, 5:1 sliding/full attention, softcap 30.0, <|channel>thought parser).",
           cli: "eureka repack mmproj mmproj-google_gemma-4-26B-A4B-it-f16.gguf gemma4_mm4.eukc --mode w4a4",
           httpEndpoint: "POST /v1/chat/completions",
           httpJson: JSON.stringify({

@@ -1,0 +1,81 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  linux-verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build & verification dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang libvulkan-dev libshaderc-dev libopenblas-dev \
+            pkg-config python3
+      - name: Verify repo hygiene & host regression suite
+        run: |
+          make OUT=/tmp/eureka-ci-verify verify
+      - name: Run Rust CLI tests
+        run: |
+          CARGO_TARGET_DIR=/tmp/eureka-ci-cargo cargo test --manifest-path cli/eureka/Cargo.toml
+      - name: Run Effortless Eureka dispatch_table_v2 C11 tests (ASan/UBSan + GCC -Werror)
+        run: |
+          clang -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+            -Ihost tests/test_ee_dispatch_v2.c -lm -ldl -o /tmp/test_ee_dispatch_v2_asan
+          /tmp/test_ee_dispatch_v2_asan
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -Ihost tests/test_ee_dispatch_v2.c -lm -ldl -o /tmp/test_ee_dispatch_v2_gcc
+          /tmp/test_ee_dispatch_v2_gcc
+      - name: Verify Windows build.ps1 source manifest integrity
+        run: |
+          python3 - <<'PYEOF'
+          import os, re, sys
+
+          with open("backends/windows/build.ps1", "r", encoding="utf-8") as f:
+              text = f.read()
+
+          missing = []
+          for var, base in [("$crCFiles", "creative"), ("$crCuFiles", "creative")]:
+              m = re.search(rf"{re.escape(var)}\s*=\s*@\((.*?)\)", text, re.S)
+              assert m, f"Could not find {var} in backends/windows/build.ps1"
+              for rel in re.findall(r"'([^']+)'", m.group(1)):
+                  p = os.path.join(base, rel.replace("\\", "/"))
+                  if not os.path.isfile(p):
+                      missing.append(p)
+          if missing:
+              print("ERROR: backends/windows/build.ps1 references missing files:", missing, file=sys.stderr)
+              sys.exit(1)
+          print("OK: all creative files in backends/windows/build.ps1 exist.")
+          PYEOF
+      - name: Build native Vulkan LLM engine & Vulkan Creative Studio
+        run: |
+          make OUT=/tmp/eureka-ci-out EC_JOBS=2 build-vulkan build-creative-vulkan
+
+  windows-verify:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run Rust CLI unit tests
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP\eureka-ci-cargo"
+          cargo test --manifest-path cli\eureka\Cargo.toml
+      - name: Verify Windows POSIX shim & native CPU engine build
+        shell: pwsh
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File .\backends\windows\build.ps1 -NoCuda -NoVulkan -NoCreative

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Eureka Engine v2 — Native Local AI Runtime</title>
-  <meta name="description" content="Zero-Python native AI runtime across CUDA, Vulkan 1.3, Metal 4, WebGPU, and SIMD CPU. Open LLMs & MoE, 28 Creative image/video/audio architectures (55 recipes), 17 Detection & SAM 3 perception paradigms, and .eukc v1 quantization." />
+  <meta name="description" content="Zero-Python native AI runtime across CUDA, Vulkan 1.3, Metal, AMD HIP, WebGPU, and SIMD CPU. Open LLMs &amp; MoE (Qwen4, Gemma-4, Inkling), 7/7 portable Creative frontier engines, and preview Perception &amp; .eukc v1 tooling." />
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -205,25 +205,25 @@
                 <rect x="26" y="128" width="114" height="86" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
                 <text x="35" y="146" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">LLM &amp; MOE</text>
                 <text x="35" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">Qwen4 · Inkling</text>
-                <text x="35" y="182" font-family="var(--font-sans)" font-size="11.5" fill="var(--ink-muted)">Gemma-4 (exp)</text>
+                <text x="35" y="182" font-family="var(--font-sans)" font-size="11" fill="var(--ink-muted)">Gemma-4 · Qwen3.5</text>
                 <text x="35" y="204" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">MTP · DSpark</text>
 
                 <rect x="150" y="128" width="114" height="86" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
                 <text x="159" y="146" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">CREATIVE</text>
-                <text x="159" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">28 Archs</text>
-                <text x="159" y="182" font-family="var(--font-sans)" font-size="11.5" fill="var(--ink-muted)">55 Recipes</text>
-                <text x="159" y="204" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">7.3× Img · Vid</text>
+                <text x="159" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">7/7 Frontier</text>
+                <text x="159" y="182" font-family="var(--font-sans)" font-size="11" fill="var(--ink-muted)">55 Recipes</text>
+                <text x="159" y="204" font-family="var(--font-mono)" font-size="9" fill="var(--ink-muted)">CUDA·Vk·Mtl·HIP</text>
 
                 <rect x="274" y="128" width="116" height="86" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
                 <text x="283" y="146" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">PERCEPTION</text>
-                <text x="283" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">17 Paradigms</text>
-                <text x="283" y="182" font-family="var(--font-sans)" font-size="11.5" fill="var(--ink-muted)">Detect · SAM 3</text>
+                <text x="283" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">17 Schemas</text>
+                <text x="283" y="182" font-family="var(--font-sans)" font-size="11" fill="var(--ink-muted)">SAM 3 · Preview</text>
                 <text x="283" y="204" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">671–1,058 FPS</text>
 
                 <rect x="400" y="128" width="114" height="86" rx="2" fill="var(--surface)" stroke="var(--rule-strong)" />
                 <text x="409" y="146" font-family="var(--font-mono)" font-size="9.5" fill="var(--accent)">QUANT &amp; STAGE</text>
                 <text x="409" y="165" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">.eukc v1</text>
-                <text x="409" y="182" font-family="var(--font-sans)" font-size="11.5" fill="var(--ink-muted)">H4 · SVD4 · MM4</text>
+                <text x="409" y="182" font-family="var(--font-sans)" font-size="11" fill="var(--ink-muted)">Repack · Preview</text>
                 <text x="409" y="204" font-family="var(--font-mono)" font-size="9.5" fill="var(--ink-muted)">345 TOPS Core</text>
               </g>
 
@@ -237,7 +237,7 @@
 
               <!-- Dispatch Bus -->
               <rect x="16" y="242" width="508" height="28" rx="2" fill="var(--accent-soft)" stroke="var(--accent)" />
-              <text x="270" y="260" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">1,904/1,904 ZERO-SPILL BUILDS · ZERO-UPDATE GRAPHS · BIT-EXACT ORACLE</text>
+              <text x="270" y="260" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">2,432/2,432 ZERO-SPILL BUILDS · 9/9 TLA+ SPECS · BIT-EXACT ORACLE</text>
 
               <!-- Dedicated Inter-Tier Channel 3 (y=270..294 — zero text) -->
               <g stroke="var(--rule-strong)" stroke-width="1">
@@ -292,8 +292,8 @@
               </g>
             </svg>
             <figcaption class="plate-caption">
-              <span>FIG 01 · 5-BACKEND EXECUTION TOPOLOGY</span>
-              <span>experimental · 407ff53</span>
+              <span>FIG 01 · MULTI-BACKEND EXECUTION TOPOLOGY</span>
+              <span>main · v0.6.0-beta</span>
             </figcaption>
           </figure>
         </div>
@@ -667,15 +667,15 @@
 
           <details class="receipt-disclosure">
             <summary>
-              <span>Inspect Edition 2 Campaign Chronicle &amp; Phase C receipts (experimental @ 407ff53)</span>
+              <span>Inspect Campaign Chronicle &amp; Phase C/D receipts (main · v0.6.0-beta)</span>
               <span aria-hidden="true">+</span>
             </summary>
             <div class="receipt-disclosure-body">
-              <pre class="code-block">branch:   experimental (42 signed platform commits + 1 app-v2 commit; main untouched)
+              <pre class="code-block">branch:   main (v0.6.0-beta + Effortless Eureka M1–M3 dispatch &amp; 7/7 portable Creative engines)
 hardware: NVIDIA GeForce RTX 3090 (sm_86, 24 GiB, CUDA 13.1, Vulkan 1.3 VK_KHR_cooperative_matrix)
-          AMD Ryzen 7 7700X · Mesa Lavapipe (llvmpipe LLVM 21.1.5) · Chromium Dawn/Tint WebGPU
-gates:    1,904/1,904 Phase C 0 B spill ptxas · 171/171 perception · 10/10 creative CUDA+Vk · 0 sanitizer errs
-ledger:   receipts/CAMPAIGN_CHRONICLE.md · receipts/CAMPAIGN_CHRONICLE.html (summary in docs.html#chronicle)</pre>
+          AMD Ryzen 7 7700X (gfx1036 HIP) · Mesa Lavapipe (llvmpipe LLVM 21.1.5) · Chromium Dawn/Tint WebGPU
+gates:    1,904/1,904 Phase C 0 B spill ptxas · 9/9 TLA+ TLC specs · 10/10 creative CUDA+Vk · 0 sanitizer errs
+ledger:   receipts/CAMPAIGN_CHRONICLE.md · receipts/TLA_VERIFICATION_REPORT.md (summary in docs.html#chronicle)</pre>
             </div>
           </details>
         </div>
@@ -710,28 +710,28 @@ ledger:   receipts/CAMPAIGN_CHRONICLE.md · receipts/CAMPAIGN_CHRONICLE.html (su
             <tbody>
               <tr>
                 <td class="nowrap"><strong>01 · LLMs &amp; MoE</strong></td>
-                <td>Qwen4-35B-A3B, Inkling 2 Mini (<code>.strata</code>), Gemma-4-26B-A4B (<code>experimental</code> CUDA + <code>EUQ-MM4</code>), Gemma-3-12B LTX encoder, Qwen3.5, Llama via GGUF v3 &amp; OpenAI/Anthropic HTTP</td>
-                <td class="num">505–520 MTP · 5.5K pp2048<br /><span class="ink-muted">240.8 Inkling · 156.5 Vk</span></td>
+                <td>Qwen4-35B-A3B, Gemma-4-26B-A4B (CUDA <code>177.3</code> · Vulkan <code>112.5</code> · WebGPU), Inkling 2 Mini (<code>.strata</code> CUDA + DSpark), Gemma-3-12B LTX encoder, Qwen3.5, Llama via GGUF v3 &amp; OpenAI/Anthropic HTTP</td>
+                <td class="num">505–520 MTP · 5.5K pp2048<br /><span class="ink-muted">177.3 Gemma-4 · 240.8 Inkling</span></td>
                 <td class="nowrap"><span class="mono">CUDA · Vk · Metal · WGSL · CPU</span></td>
                 <td class="nowrap"><a class="text-link" href="./models.html">Model Catalog →</a></td>
               </tr>
               <tr>
                 <td class="nowrap"><strong>02 · Creative Studio</strong></td>
-                <td>28 HF safetensors architectures (Z-Image, FLUX.1/2/Kontext, Sana-Sprint, CausVid, FramePack, SkyReels-V2, Wan 2.2, LTX-2.3, ACE-Step 1.5, IDOL 3D) + 55 curated recipes</td>
+                <td>7/7 portable frontier pipelines across CUDA, Vulkan, Metal &amp; AMD HIP (Z-Image, FLUX.2, Wan 2.2, LTX-2.3, ACE-Step 1.5, TRELLIS.2, IDOL 3D) + 21 architecture probes &amp; 55 recipes</td>
                 <td class="num">7.27× Image · 6.16× CausVid<br /><span class="ink-muted">1,317 FPS · 5.15× Sparge</span></td>
-                <td class="nowrap"><span class="mono">CUDA · Vk · Metal · WGSL</span></td>
+                <td class="nowrap"><span class="mono">CUDA · Vk · Metal · HIP</span></td>
                 <td class="nowrap"><a class="text-link" href="./models.html#recipes">55 Recipes →</a></td>
               </tr>
               <tr>
-                <td class="nowrap"><strong>03 · Perception (17 Arch)</strong></td>
-                <td>First-class open/closed detection &amp; SAM 3: YOLO-World, GroundingDINO, OWL-v2, DEIM, RT/RF-DETR, D-FINE, YOLOv11/12/Pose/OBB, SAM 3/2.1, ByteTrack+SAM 3, Depth-Pro/V3/V2</td>
+                <td class="nowrap"><strong>03 · Perception (Preview)</strong></td>
+                <td>17 perception kernel schemas &amp; fixture harness: YOLO-World, GroundingDINO, OWL-v2, DEIM, RT/RF-DETR, D-FINE, YOLOv11/12/Pose/OBB, SAM 3/2.1, ByteTrack+SAM 3, Depth-Pro/V3/V2</td>
                 <td class="num">671 FPS YOLO · 1,058 ViT-B<br /><span class="ink-muted">1.30 ms SAM 3 (25×/35×)</span></td>
                 <td class="nowrap"><span class="mono">CUDA · Vk · Metal · WGSL · CPU</span></td>
                 <td class="nowrap"><a class="text-link" href="./vision.html">Vision Workbench →</a></td>
               </tr>
               <tr>
-                <td class="nowrap"><strong>04 · Dev Stage &amp; .eukc</strong></td>
-                <td>Multimodal node graph &amp; live API playground, novel <code>.eukc</code> v1 quantization (<code>EUQ-H4</code>, <code>LoopMix</code>, <code>SVD4</code> 345 TOPS, <code>MM4</code> 3.73×), and zero-server WebGPU GGUF Studio</td>
+                <td class="nowrap"><strong>04 · Dev Stage &amp; .eukc (Preview)</strong></td>
+                <td>Multimodal node graph &amp; live API playground, standalone <code>.eukc</code> v1 repacker/verifier CLI (<code>EUQ-H4</code>, <code>LoopMix</code>, <code>SVD4</code>, <code>MM4</code>), and zero-server WebGPU GGUF Studio</td>
                 <td class="num">345 TOPS SVD4 · 3.73× MM4<br /><span class="ink-muted">10 Live API Routes</span></td>
                 <td class="nowrap"><span class="mono">HTTP · CLI · WebGPU · WASM</span></td>
                 <td class="nowrap"><a class="text-link" href="./stage.html">Open Dev Stage →</a></td>
@@ -751,9 +751,9 @@ ledger:   receipts/CAMPAIGN_CHRONICLE.md · receipts/CAMPAIGN_CHRONICLE.html (su
               <span class="sq-dot" aria-hidden="true"></span>
               <span>03 · VERIFICATION, ANTI-BLOAT DIET &amp; SECURITY MEMBRANE</span>
             </div>
-            <h2>Zero spills across 1,904 Phase C builds and 42 audited commits.</h2>
+            <h2>Zero spills across 2,432 CUDA builds and 9 formal TLA+ specs.</h2>
             <p>
-              Every implementation lane passed independent adversarial QA before landing on <code>experimental</code> — catching and closing 6/6 formal rejections while scaling to 28 creative models, 17 vision paradigms, and novel <code>.eukc</code> v1 quantization with minimal binary footprint.
+              Every implementation lane passed independent adversarial QA before landing on <code>main</code> — catching and closing 9/9 formal rejections across Phases A–D, verifying 9/9 TLA+ state-machine specs, and shipping 7/7 portable Creative engines across CUDA, Vulkan, Metal, and AMD HIP.
             </p>
           </div>
           <a class="text-link" href="./docs.html#chronicle">Campaign Chronicle &amp; Security Gate →</a>

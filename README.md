@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <em>Unified zero-dependency native AI engine: Open LLMs &amp; MoE (Qwen4, Inkling 2 Mini, Gemma-4 experimental), 28 Creative image/video/3D/audio architectures (55 recipes), 17 Detection &amp; SAM 3 perception paradigms, novel <code>.eukc</code> v1 quantization, and zero-server WebGPU execution.</em>
+  <em>Unified zero-dependency native AI engine: Open LLMs &amp; MoE (Qwen4, Gemma-4-26B-A4B, Inkling 2 Mini, Qwen3.5), 7/7 native Creative frontier pipelines across CUDA/Vulkan/Metal/HIP, preview Perception &amp; <code>.eukc</code> v1 tooling, and zero-server WebGPU execution.</em>
 </p>
 
 <p align="center">
@@ -26,24 +26,23 @@
 Eureka Engine v2 unifies four zero-Python native C11/CUDA/Vulkan/Metal/WebGPU stacks behind a shared local HTTP/SSE surface (`:8080` / `:8099` / `:9932`) and Rust CLI (`cli/eureka`):
 
 1. **LLMs, Sparse MoE & Decision Runtime (`host/`, `backends/`, `tools/sys1dual/`):**
-   - Native **Qwen4-35B-A3B** (lossless Top-8 MTP `K=4..6`, `5.5K` `pp2048`, `138.2 tok/s` Vulkan 1.3), **Inkling 2 Mini** (`.strata`, unified `engine_gpu --inkling` & `engine_vulkan --inkling`, on-GPU DSpark tree drafter beating MIT RTX 5090 Strata on 1× RTX 3090), **Gemma-4-26B-A4B** (`experimental` native CUDA + `EUQ-MM4` `3.73×` mmproj), **Gemma-3-12B** LTX-2.3 text encoder, Qwen3.5, Llama, and DeepSeek.
-   - Tolerance-gated Fast tier enabled by default (`mode: "fast"`), with a bit-exact regression oracle always isolated via `--exact` / `LLB_EXACT=1` (`dec_graph[4]` isolation).
-2. **Eureka Creative Engine (`creative/`, 28 Architectures + 55 Curated Recipes):**
-   - Single-binary `eureka-creative-serve` (`:8099`) auto-detecting **28** Hugging Face safetensors families across Image, Video, 3D, and Audio — including Wave 5 **Sana-Sprint**, **CausVid 1.3B/14B** (`1,317 FPS` 4-step streaming), **FramePack 60s**, **LTX-Video-0.9.8-Distilled**, **SkyReels-V2**, **Step-Video-T2V**, **Wan 2.2 TI2V-5B**, **FLUX.1-Kontext**, **Qwen-Image-Edit**, **FLUX.1/2**, **SD3.5**, **Z-Image**, **HunyuanVideo**, **CogVideoX**, **Wan 2.2/VACE**, **LTX-2.3/2.5 Dual A/V**, **Mochi-1**, **Cosmos-Predict2**, **SeedVR2**, **TRELLIS.2 / IDOL 3D**, **ACE-Step 1.5 XL**, and **Stable Audio Open** — plus **55** built-in recipes (`creative/ec_recipes.c`).
+   - Native **Qwen4-35B-A3B** (CUDA + Vulkan 1.3: lossless Top-8 MTP `K=4..6`, `5.5K` `pp2048`, `138.2 tok/s` Vulkan 1.3), **Gemma-4-26B-A4B** (native CUDA `177.3 tok/s`, Vulkan 1.3 `112.5 tok/s`, and WebGPU browser runtime), **Inkling 2 Mini** (`.strata`, native CUDA + on-GPU DSpark via `engine_gpu --inkling` + CPU `InkCpuPool`; Vulkan `--bench`/probe), **Gemma-3-12B** LTX-2.3 text encoder, Qwen3.5, Llama, and DeepSeek.
+   - Tolerance-gated Fast tier enabled by default (`mode: "fast"`), with a bit-exact regression oracle always isolated via `--exact` / `LLB_EXACT=1` (`dec_graph[4]` isolation) and opt-in fail-closed `LLB_EE_DISPATCH_TABLE` v2 kernel dispatch.
+2. **Eureka Creative Engine (`creative/`, 7/7 Portable Frontier Pipelines + Multi-Arch Probes):**
+   - Single-binary `eureka-creative-serve` (`:8099`) shipping all **7** end-to-end native frontier engines across **CUDA, Vulkan 1.3, Metal, and AMD HIP** (`ec_flux2`, `ec_zimage`, `ec_wan22`, `ec_ltx2` 22B joint A/V, `ec_acestep` 1.5 XL, `ec_trellis2` 3D, and `ec_idol` 1M 3DGS), plus 21 additional safetensors architecture probe/benchmark schemas in `creative/ec_models.cu` and 55 curated preset recipes (`creative/ec_recipes.c`).
    - Wave 5 `W4A8` TensorCore DiT (`2.02×` / `3.56×` VRAM), `SageAttn-2` + `SpargeAttn` (`5.15×`), `TaylorSeer-2` (`334×` lower ODE MSE), `TAEF1` (`0.12 ms`), `Conv3D-TC`, 100% GPU-resident audio vocoder (`352×` Snake, `1,929×` iSTFT OLA), and 29/29 bit-identical Vulkan SPIR-V 1.3 shaders.
-3. **Native Detection & SAM 3 Perception Suite (`vision/`, 17 Paradigms):**
-   - Zero Python, zero PyTorch, zero ONNX Runtime, zero cuBLAS/cuDNN across all 5 backends (CUDA HMMA/IMMA/W4A8, Vulkan 1.3 `VK_KHR_cooperative_matrix`, Metal 4 MSL, WebGPU WGSL, SIMD CPU).
-   - **17 Paradigms:** **YOLO-World** (open-vocab), **Grounding-DINO**, **OWL-v2**, **DEIM** (dense-matching real-time DETR), **RT-DETR**, **RF-DETR**, **D-FINE**, **YOLOv11**, **YOLOv12**, **YOLOv11-Pose (17-kpt)**, **YOLOv11-OBB (Sutherland-Hodgman rotated NMS)**, **SAM 3** (Presence Head + 1024px HMMA/CoopMat FA2), **SAM 2.1**, **ByteTrack + SAM 3 Hybrid** (0 ID switches), **Depth-Pro** (zero-shot metric depth + `focal_px`/`fov_deg`), and **Depth Anything V2 / V3**.
-   - Exposed over `/v1/vision/{health,models,detect,segment,track,depth}`, `eureka vision` CLI, and standalone `ec-perception-cli`.
-4. **Novel `.eukc` v1 Quantization (`quant/`), Multimodal Dev Stage & WebGPU Studio (`web/`):**
-   - 16 KiB-aligned CRC32C-verified `.eukc` v1 cartridges: **`EUQ-H4`** (`835.5 GB/s`, `4.45×` IMMA), **`EUQ-LoopMix`** (`9.93×` lower KL vs SQ-10), **`EUQ-SVD4`** (`344.7 TOPS` core `5.96×` / `278.3 TOPS` e2e), and **`EUQ-MM4`** (`3.50–3.73×` real `mmproj` compression, SAM 3 `MaskIoU 1.0000`), managed via `eureka repack`.
-   - Interactive **Multimodal Dev Stage** (`web/stage.html` — typed SVG node pipelines + 10-route live API playground), **Detection & SAM 3 Workbench** (`web/vision.html`), and zero-server **WebGPU Studio** (`web/studio.html`).
+3. **Detection & SAM 3 Perception Suite (`vision/`, Preview / Fixture Harness):**
+   - Zero-Python native perception kernels across CUDA, Vulkan 1.3 `VK_KHR_cooperative_matrix`, Metal MSL, WebGPU WGSL, and SIMD CPU covering 17 architecture schemas (YOLO-World, Grounding-DINO, OWL-v2, DEIM, RT/RF-DETR, D-FINE, YOLOv11/12/Pose/OBB, SAM 3/2.1, ByteTrack+SAM 3, Depth-Pro/V3/V2).
+   - Exposed over `/v1/vision/{health,models,detect,segment,track,depth}`, `eureka vision` CLI, and `ec-perception-cli` *(note: preview fixture-schema runtime — named model aliases currently synthesize local test fixtures when real checkpoints are absent)*.
+4. **`.eukc` v1 Quantization Tooling (`quant/`, Preview), Dev Stage & WebGPU Studio (`web/`):**
+   - 16 KiB-aligned CRC32C-verified `.eukc` v1 repacker, verifier, and standalone kernel suite (`EUQ-H4`, `EUQ-LoopMix`, `EUQ-SVD4`, `EUQ-MM4`) via `eureka repack` *(standalone repacker/verifier CLI & kernel benchmarks; runtime `.eukc` weight loading into LLM/Creative/Vision engines is staged next)*.
+   - Interactive **Multimodal Dev Stage** (`web/stage.html`), **Detection & SAM 3 Workbench** (`web/vision.html`), and zero-server **WebGPU Studio** (`web/studio.html`).
 
 ---
 
-## Verified RTX 3090 Receipts (Phase C/D · `experimental`)
+## Verified RTX 3090 Receipts (`main` · v0.6.0-beta)
 
-All numbers below are paired measurements on `1× NVIDIA GeForce RTX 3090 (sm_86, 24 GiB, CUDA 13.1, Vulkan 1.3 CoopMat)` audited in the **[Edition 2 Campaign Chronicle (Markdown)](receipts/CAMPAIGN_CHRONICLE.md)** and **[Interactive HTML Chronicle](receipts/CAMPAIGN_CHRONICLE.html)**. Execution modes are separated and never conflated.
+All numbers below are paired measurements on `1× NVIDIA GeForce RTX 3090 (sm_86, 24 GiB, CUDA 13.1, Vulkan 1.3 CoopMat)` audited in the **[Campaign Chronicle (Markdown)](receipts/CAMPAIGN_CHRONICLE.md)** and **[Interactive HTML Chronicle](receipts/CAMPAIGN_CHRONICLE.html)**. Execution modes are separated and never conflated.
 
 ### LLM & Sparse MoE Throughput
 
@@ -54,8 +53,8 @@ All numbers below are paired measurements on `1× NVIDIA GeForce RTX 3090 (sm_86
 | **Qwen4-35B-A3B** Prefill `pp2048` · Vulkan 1.3 | **`5,512 tok/s`** · **`138.2 tok/s`** Vk | `3,551` llama.cpp · `2,497` Strata | `2.21×` vs Strata `pp2048` · `3.65×` Vulkan decode |
 | **Inkling 2 Mini** Real `SQ-10` / `SQ-20` Plain `B=1` | **`148.5 / 112.0 tok/s`** | `99.8 / 80.3` MIT Strata 3090 | `1.49× / 1.40×` Strata · `832/832` bit-exact `SQ-20` |
 | **Inkling 2 Mini** Real `SQ-10` / `SQ-20` DSpark | **`240.8 / 206.5 tok/s`** (`177.8`/`162.8` T8) | `198.9` MIT RTX 5090 Strata | Beats RTX 5090 Strata on 1× RTX 3090 · `233.6` live SSE |
-| **Inkling 2 Mini** Vulkan 1.3 CoopMat · TC `pp1024` | **`156.5 tok/s`** Vk · **`4,824`** `pp1024` | `1.56×` faster than Strata CUDA | `12.09 ms` `M=8` verify · `16/16` RTX 3090 + `9/9` Lavapipe |
-| **Gemma-4-26B-A4B** *(experimental)* + `EUQ-MM4` | **`3.73×`** `mmproj` (`1,137.8→305.1 MiB`) | FP16 `mmproj` baseline | Experimental native CUDA on `experimental` · `2.36×` W4A4 |
+| **Inkling 2 Mini** Vulkan 1.3 CoopMat (`--bench`) · TC `pp1024` | **`156.5 tok/s`** Vk · **`4,824`** `pp1024` | `1.56×` faster than Strata CUDA | `12.09 ms` `M=8` verify · Vulkan `--bench`/probe (`16/16` RTX 3090 + `9/9` Lavapipe) |
+| **Gemma-4-26B-A4B** Native CUDA · Vulkan 1.3 (`Q5_K_M`) | **`177.3 tok/s`** CUDA · **`112.5`** Vk | `146.6` llama.cpp `tg128@16` | `1.21×` vs llama.cpp · `96/96` code bit-exact · WebGPU runtime + `3.73×` `EUQ-MM4` preview |
 
 ### Detection & SAM 3 (17 Paradigms), Creative Wave 5 (28 Archs / 55 Recipes) & `.eukc` v1
 
@@ -73,18 +72,19 @@ All numbers below are paired measurements on `1× NVIDIA GeForce RTX 3090 (sm_86
 
 - **Phase C Zero-Spill Proof:** `ptxas -v` verified **`1,904 / 1,904`** kernel-architecture builds (`sm_75..sm_120`) with **`0 B` stack / `0 B` STL / `0 B` LDL** and `0` compiler warnings.
 - **Anti-Bloat Discipline:** Phase A pruned `-1.75 MiB` ELF / `-2.29 MiB` `.nv_fatbin` (`-4,985` net LOC, 50 duplicate kernels deleted); Creative Wave 5 added W4A8, Sage2/Sparge, CausVid, 8 new models, and 10 recipes in just `+32–54 KiB` `.text` (Vulkan `2.43 MiB`).
-- **Adversarial QA Trail:** 6/6 formal QA/visual rejections caught and independently closed before landing (`experimental`, 42 platform commits + 1 `eureka-app-v2` commit); `0` errors across `compute-sanitizer` (`memcheck` & `initcheck`), Clang 21 ASan+UBSan+LSan (incl. Mesa Lavapipe), Valgrind `--leak-check=full`, `cppcheck`, and `semgrep`.
+- **Adversarial QA Trail:** 9/9 formal QA/visual rejections caught and independently closed across Phases A–D plus formal TLA+ verification (`9/9` TLC specs, `7/7` mutants); `0` errors across `compute-sanitizer` (`memcheck` & `initcheck`), Clang 21 ASan+UBSan+LSan (incl. Mesa Lavapipe), Valgrind `--leak-check=full`, `cppcheck`, and `semgrep`.
 
 ---
 
-## Five Native Backends
+## Native Backends
 
 | Backend | Platform & Targets | Capabilities | Guide |
 |---|---|---|---|
-| **CUDA** | Linux & Windows (`sm_75`–`sm_120`) | W4A8/HMMA/IMMA TensorCores, zero-update CUDA Graphs, 1,904/1,904 0 B spills, Qwen4/Inkling/Gemma-4(exp)/Creative/17 Vision/`.eukc` | [backends/cuda](backends/cuda/README.md) · [backends/windows](backends/windows/BUILD.md) |
-| **Vulkan 1.3** | Linux & Windows (NVIDIA / AMD / Intel / Lavapipe) | `VK_KHR_cooperative_matrix`, BDA `VkGraph`, `156.5 tok/s` Inkling, `138.2 tok/s` Qwen4, `518 FPS` ViT-B, `401 FPS` YOLO, `974 FPS` CausVid | [backends/vulkan](backends/vulkan/README.md) |
-| **Metal 4** | macOS Apple Silicon (Unified Memory) | 10/10 Inkling SIMD MSL kernels, Creative A/V MSL, Perception MSL, `3,667 pp2048` M5 Pro | [backends/metal](backends/metal/README.md) |
-| **WebGPU** | Zero-install Browser Runtime (`web/`) | Dawn/Tint-verified WGSL (`9/9` Inkling, `12/12` Creative, Perception), WASM tokenizer, Dev Stage & Detection UI | [Live Dev Stage](https://omenworks.dev/eureka-engine/stage.html) · [WebGPU Studio](https://omenworks.dev/eureka-engine/studio.html) |
+| **CUDA** | Linux & Windows (`sm_75`–`sm_120`) | W4A8/HMMA/IMMA TensorCores, zero-update CUDA Graphs, 0 B spills, Qwen4/Gemma-4/Inkling/7 Creative frontier engines + preview Vision & `.eukc` | [backends/cuda](backends/cuda/README.md) · [backends/windows](backends/windows/BUILD.md) |
+| **Vulkan 1.3** | Linux & Windows (NVIDIA / AMD / Intel / Lavapipe) | `VK_KHR_cooperative_matrix`, BDA `VkGraph`, `138.2 tok/s` Qwen4, `112.5 tok/s` Gemma-4, 7/7 Creative frontier engines, Inkling `--bench` (`156.5 tok/s`), opt-in `dispatch_table_v2` | [backends/vulkan](backends/vulkan/README.md) |
+| **AMD HIP** | Linux ROCm (`gfx1036`/`gfx942`/`gfx950`/`gfx1201`) | Native Creative HAL (`EC_BACKEND=hip`, `dlopen(libamdhip64)`, zero `DT_NEEDED`), 7/7 frontier engines + verified `.hsaco` dispatch | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| **Metal** | macOS Apple Silicon (Unified Memory) | `sys1mac` Qwen3.5/Qwen4 (`3,667 pp2048` M5 Pro), 7/7 Creative frontier engines + `.metallib` override consumer, Perception MSL | [backends/metal](backends/metal/README.md) |
+| **WebGPU** | Zero-install Browser Runtime (`web/`) | In-browser GGUF execution for Qwen3.5, Qwen4 & Gemma-4 (`web/runtime/`), WASM tokenizer, Dev Stage & Studio | [Live Dev Stage](https://omenworks.dev/eureka-engine/stage.html) · [WebGPU Studio](https://omenworks.dev/eureka-engine/studio.html) |
 | **SIMD CPU & Mobile** | AVX2 / FMA / ARM NEON · iOS & Android | Multi-core `InkCpuPool` (`cos=1.000000`), standalone `ec-perception-cli`, `eureka-repack`, mobile engines | [backends/ios](backends/ios/README.md) · [backends/android](backends/android/README.md) |
 
 ---
@@ -151,7 +151,8 @@ eureka repack verify gemma4_mm4.eukc --json
 
 ## Documentation & Receipts
 
-- [receipts/CAMPAIGN_CHRONICLE.md](receipts/CAMPAIGN_CHRONICLE.md) · [receipts/CAMPAIGN_CHRONICLE.html](receipts/CAMPAIGN_CHRONICLE.html) — Complete Edition 2 Campaign Chronicle (42+1 commits, 1,904/1,904 0-spill matrix, 6/6 QA rejections, 25 Verdict Gates v2 drops)
+- [receipts/CAMPAIGN_CHRONICLE.md](receipts/CAMPAIGN_CHRONICLE.md) · [receipts/CAMPAIGN_CHRONICLE.html](receipts/CAMPAIGN_CHRONICLE.html) — Complete Edition 3 Campaign Chronicle (Phases A–D receipts, zero-spill matrix, QA rejections, Verdict Gates v2 drops)
+- [receipts/TLA_VERIFICATION_REPORT.md](receipts/TLA_VERIFICATION_REPORT.md) · [docs/tla/UnifiedServeEngineFSM.tla](docs/tla/UnifiedServeEngineFSM.tla) — Exhaustive TLA+/TLC state-machine verification report (9/9 specs, 7/7 mutants)
 - [receipts/v2-frontier-swarm/LEDGER.md](receipts/v2-frontier-swarm/LEDGER.md) — Phase A/B commit chain and paired hardware receipts
 - [receipts/quant-research/SUMMARY_KEEP_DROP.md](receipts/quant-research/SUMMARY_KEEP_DROP.md) — Novel `.eukc` v1 quantization keep/drop ledger
 - [docs/README.md](docs/README.md) — Documentation map
