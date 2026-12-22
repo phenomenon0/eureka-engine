@@ -550,6 +550,13 @@ int ec_p_graph_begin(ec_p_ctx_t *ctx) {
     return rc;
 #endif
   }
+  if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    int rc = ec_p_mtl_graph_begin(ctx);
+    if (rc == 0) ctx->graph_capturing = 1;
+    return rc;
+#endif
+  }
   return -1;
 }
 
@@ -567,6 +574,11 @@ int ec_p_graph_end(ec_p_ctx_t *ctx, ec_p_graph_t *out_graph) {
     return ec_p_vk_graph_end(ctx, out_graph);
 #endif
   }
+  if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    return ec_p_mtl_graph_end(ctx, out_graph);
+#endif
+  }
   return -1;
 }
 
@@ -582,6 +594,11 @@ int ec_p_graph_replay(ec_p_ctx_t *ctx, const ec_p_graph_t *g) {
     return ec_p_vk_graph_replay(ctx, g);
 #endif
   }
+  if (ctx->dev == EC_P_DEV_METAL) {
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+    return ec_p_mtl_graph_replay(ctx, g);
+#endif
+  }
   return -1;
 }
 
@@ -589,6 +606,9 @@ void ec_p_graph_free(ec_p_graph_t *g) {
   if (!g) return;
 #ifdef EC_PERCEPTION_CUDA
   if (g->exec) ec_p_cuda_graph_free(g);
+#endif
+#if defined(__APPLE__) && (defined(EC_PERCEPTION_METAL) || defined(EC_P_METAL))
+  if (g->graph && !g->exec) ec_p_mtl_graph_free(g);
 #endif
 #ifdef EC_PERCEPTION_VULKAN
   if (g->graph && !g->exec) ec_p_vk_graph_free(g);

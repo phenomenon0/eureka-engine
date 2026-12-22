@@ -11,6 +11,12 @@
 
 #pragma once
 
+#ifdef __APPLE__
+#  ifndef _DARWIN_C_SOURCE
+#    define _DARWIN_C_SOURCE 1
+#  endif
+#endif
+
 #include "ec_json.h"
 #include "ec_detect.h"
 #include "ec_perception.h"

@@ -84,9 +84,11 @@ static inline float mtl_read_w_q4(
 }
 
 static inline float mtl_apply_act(float x, uint act) {
+  if (act == ACT_NONE) return x;
   if (act == ACT_GELU) {
     const float c = 0.79788456080286535588f;
-    return 0.5f * x * (1.0f + tanh(c * (x + 0.044715f * x * x * x)));
+    float z = clamp(c * (x + 0.044715f * x * x * x), -15.0f, 15.0f);
+    return 0.5f * x * (1.0f + tanh(z));
   }
   if (act == ACT_SILU) return x / (1.0f + exp(-x));
   if (act == ACT_RELU) return max(x, 0.0f);
@@ -755,8 +757,9 @@ kernel void ec_p_gemm_w4a8(
     if (m0 + r < M && n0 + c < N) {
       float v = sC[idx];
       if (has_b != 0u) v += mtl_read_w(Bias, pc.o3, Sc, pc.o2, n0 + c, n0 + c, b_dt, 0u, 1.0f);
+      v = mtl_apply_act(v, act);
       if (has_res != 0u) v += Res[pc.o4 + (m0 + r) * N + (n0 + c)];
-      Y[pc.o5 + (m0 + r) * N + (n0 + c)] = mtl_apply_act(v, act);
+      Y[pc.o5 + (m0 + r) * N + (n0 + c)] = v;
     }
   }
 }
@@ -769,7 +772,7 @@ kernel void ec_p_conv3x3_tiled(
     device       float *Y       [[buffer(5)]],
     constant EcMtlParams &pc    [[buffer(6)]],
     uint3 tgid                  [[threadgroup_position_in_grid]],
-    uint2 lid                   [[thread_position_in_threadgroup]]) {
+    uint3 lid                   [[thread_position_in_threadgroup]]) {
   uint Ci = pc.p0, Hi = pc.p1, Wi = pc.p2, Co = pc.p3, Ho = pc.p4, Wo = pc.p5;
   uint act = pc.p9 & 0xfu, w_dt = (pc.p9 >> 4u) & 0xfu, b_dt = (pc.p9 >> 8u) & 0xfu, has_b = (pc.p9 >> 12u) & 1u;
   uint n_sc = pc.p10;
@@ -795,7 +798,9 @@ kernel void ec_p_conv3x3_tiled(
       uint wbase = (co * Ci + ci) * 9u;
       for (uint kh = 0u; kh < 3u; kh++) {
         for (uint kw = 0u; kw < 3u; kw++) {
-          float wv = mtl_read_w(W, pc.o1, Sc, pc.o2, wbase + kh * 3u + kw, co, w_dt, n_sc, pc.f0);
+          float wv = (w_dt == DT_Q4)
+                         ? mtl_read_w_q4(W, pc.o1, Sc, pc.o2, co, ci * 9u + kh * 3u + kw, Ci * 9u, n_sc, pc.f0)
+                         : mtl_read_w(W, pc.o1, Sc, pc.o2, wbase + kh * 3u + kw, co, w_dt, n_sc, pc.f0);
           acc = fma(sTile[lid.y + kh][lid.x + kw], wv, acc);
         }
       }

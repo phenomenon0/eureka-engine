@@ -103,7 +103,24 @@ elif [ "$EC_BACKEND" = "vulkan" ]; then
   "$CC" "${COMMON_OBJS[@]}" "$OUT/obj/ec_perception_vk.o" "$OUT/obj/ec_perception_test.o" "${LD_EXTRA[@]}" -o "$OUT/ec-perception-test"
   "$CC" "${COMMON_OBJS[@]}" "$OUT/obj/ec_perception_vk.o" "$OUT/obj/ec_perception_cli.o"  "${LD_EXTRA[@]}" -o "$OUT/ec-perception-cli"
 elif [ "$EC_BACKEND" = "metal" ]; then
-  clang++ -std=c++17 -O3 -fobjc-arc -DEC_PERCEPTION_METAL=1 -I"$SRC" -I"$CREATIVE" \
+  if command -v xcrun >/dev/null 2>&1 && xcrun -sdk macosx metal -v >/dev/null 2>&1; then
+    METAL_STD=""
+    for cand_std in metal4.1 metal4.0 metal3.2 metal3.1 metal3.0; do
+      if xcrun -sdk macosx metal -std="$cand_std" -O3 -c "$SRC/ec_perception.metal" -o "$OUT/obj/ec_perception.air" 2>/dev/null; then
+        METAL_STD="$cand_std"
+        break
+      fi
+    done
+    if [ -n "$METAL_STD" ]; then
+      xcrun -sdk macosx metallib "$OUT/obj/ec_perception.air" -o "$OUT/ec_perception.metallib"
+      echo "  [metal] compiled ec_perception.metallib (-std=$METAL_STD)"
+    else
+      cp -f "$SRC/ec_perception.metal" "$OUT/ec_perception.metal"
+    fi
+  else
+    cp -f "$SRC/ec_perception.metal" "$OUT/ec_perception.metal"
+  fi
+  clang++ -std=c++17 -O3 -fobjc-arc -Wall -Wextra -Werror -DEC_PERCEPTION_METAL=1 -I"$SRC" -I"$CREATIVE" \
     -c "$SRC/ec_perception_metal.mm" -o "$OUT/obj/ec_perception_metal.o"
   clang++ "${COMMON_OBJS[@]}" "$OUT/obj/ec_perception_metal.o" "$OUT/obj/ec_perception_test.o" \
     -framework Metal -framework Foundation "${LD_EXTRA[@]}" -o "$OUT/ec-perception-test"

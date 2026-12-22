@@ -11,6 +11,11 @@
 //   6. Live hardware latency benchmarks (ms/frame, FPS) when --bench is passed
 
 #if !defined(_WIN32)
+#  ifdef __APPLE__
+#    ifndef _DARWIN_C_SOURCE
+#      define _DARWIN_C_SOURCE 1
+#    endif
+#  endif
 #  ifndef _XOPEN_SOURCE
 #    define _XOPEN_SOURCE 700
 #  endif

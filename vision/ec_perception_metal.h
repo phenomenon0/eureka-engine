@@ -20,6 +20,10 @@ int  ec_p_mtl_memset(ec_p_ctx_t *ctx, void *ptr, int val, size_t nbytes);
 int  ec_p_mtl_memcpy_h2d(ec_p_ctx_t *ctx, void *dst, const void *src, size_t nbytes);
 int  ec_p_mtl_memcpy_d2h(ec_p_ctx_t *ctx, void *dst, const void *src, size_t nbytes);
 int  ec_p_mtl_memcpy_d2d(ec_p_ctx_t *ctx, void *dst, const void *src, size_t nbytes);
+int  ec_p_mtl_graph_begin(ec_p_ctx_t *ctx);
+int  ec_p_mtl_graph_end(ec_p_ctx_t *ctx, ec_p_graph_t *out_graph);
+int  ec_p_mtl_graph_replay(ec_p_ctx_t *ctx, const ec_p_graph_t *g);
+void ec_p_mtl_graph_free(ec_p_graph_t *g);
 
 int ec_p_mtl_linear(
     ec_p_ctx_t *ctx,
