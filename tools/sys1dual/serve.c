@@ -514,9 +514,21 @@ static int gg_is_inkling(const char *path) {
     FILE *f = fopen(path, "rb");
     if (!f) return 0;
     char hdr8[8] = {0};
-    if (fread(hdr8, 1, 8, f) >= 6 && memcmp(hdr8, "STRATA", 6) == 0) {
+    size_t nr = fread(hdr8, 1, 8, f);
+    if (nr >= 6 && memcmp(hdr8, "STRATA", 6) == 0) {
         fclose(f);
         return 1; // Strata .strata v1.1 container
+    }
+    if (nr >= 4 && memcmp(hdr8, "EUKC", 4) == 0) {
+        // Check EUQ header arch field at offset 128 (64 bytes, after source_sha256) for "inkling"
+        char arch[64] = {0};
+        int hit_eukc = 0;
+        if (fseek(f, 128, SEEK_SET) == 0 && fread(arch, 1, sizeof arch, f) == sizeof arch) {
+            arch[sizeof arch - 1] = 0;
+            hit_eukc = (strstr(arch, "inkling") != NULL);
+        }
+        fclose(f);
+        return hit_eukc;
     }
     fseek(f, 0, SEEK_SET);
     uint32_t magic = 0, ver = 0;
@@ -3810,7 +3822,7 @@ int main(int argc, char **argv) {
                 inkling_mode = 1;
                 break;
             }
-            if (eargs[i][0] != '-' && path_ends_with_ci(eargs[i], ".strata")) {
+            if (eargs[i][0] != '-' && (path_ends_with_ci(eargs[i], ".strata") || gg_is_inkling(eargs[i]))) {
                 setenv("LLB_GGUF", eargs[i], 1);
                 inkling_mode = 1;
                 break;
@@ -3819,7 +3831,8 @@ int main(int argc, char **argv) {
     }
     if (!getenv("LLB_GGUF")) fprintf(stderr, "serve: LLB_GGUF is unset (the engine will refuse)\n"), exit(2);
     for (int i = 0; i < ean; i++) {
-        if (!strcmp(eargs[i], "--inkling") || path_ends_with_ci(eargs[i], ".strata")) inkling_mode = 1;
+        if (!strcmp(eargs[i], "--inkling") || path_ends_with_ci(eargs[i], ".strata") ||
+            (eargs[i][0] != '-' && path_ends_with_ci(eargs[i], ".eukc") && gg_is_inkling(eargs[i]))) inkling_mode = 1;
         if (!strcmp(eargs[i], "--gemma4")) gemma4_mode = 1;
         if (!strcmp(eargs[i], "--qwen4")) qwen4_mode = 1;
     }
