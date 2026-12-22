@@ -1,8 +1,9 @@
 // ec_hal.h — Portable Hardware Abstraction Layer for Eureka Creative Engine
-// Supports 3 native GPU backends behind one C11/C++17 codebase:
+// Supports 4 native GPU backends behind one C11/C++17 codebase:
 //   1. EC_BACKEND_CUDA   — NVIDIA PTX TensorCore (Linux & Windows)
 //   2. EC_BACKEND_METAL  — Apple Silicon Metal 3 simdgroup_matrix + Unified Memory (macOS & iOS)
 //   3. EC_BACKEND_VULKAN — Cross-Vendor Vulkan 1.2+ SPIR-V Compute (Linux & Windows AMD/Intel/NVIDIA)
+//   4. EC_BACKEND_HIP    — AMD ROCm/HIP Dynamic AMDGPU HSACO Compute (Linux AMD CDNA/RDNA)
 
 #pragma once
 
@@ -38,7 +39,7 @@
       kern<<<(grid_x), (block_x), 0, (stream)>>>(__VA_ARGS__)
   #endif
 
-#elif defined(EC_BACKEND_METAL) || defined(EC_BACKEND_VULKAN)
+#elif defined(EC_BACKEND_METAL) || defined(EC_BACKEND_VULKAN) || defined(EC_BACKEND_HIP)
 
   #ifdef __cplusplus
   extern "C" {
@@ -155,7 +156,7 @@
     return __uint_as_float(out);
   }
 
-  // Backend-implemented HAL entrypoints (creative/backends/ec_backend_{metal.mm,vulkan.c})
+  // Backend-implemented HAL entrypoints (creative/backends/ec_backend_{metal.mm,vulkan.c,hip.c})
   const char *ec_hal_backend_name(void);
   int         ec_hal_init(void);
   cudaError_t ec_hal_get_device_props(cudaDeviceProp *prop, int device);
@@ -173,10 +174,20 @@
   cudaError_t ec_hal_device_sync(void);
   void        ec_hal_sync_ptr_for_cpu(const void *ptr);
   void        ec_hal_mark_host_dirty(const void *ptr);
-#ifdef EC_BACKEND_VULKAN
+#if defined(EC_BACKEND_VULKAN) || defined(EC_BACKEND_HIP)
   void        ec_hal_sync_all_for_cpu(cudaStream_t stream);
 #else
   static inline void ec_hal_sync_all_for_cpu(cudaStream_t stream) { ec_hal_stream_sync(stream); }
+#endif
+#ifdef EC_BACKEND_VULKAN
+  void        ec_vk_ee_dispatch_stats(int *loaded, uint32_t *ee_hits, uint32_t *ee_fallbacks);
+#endif
+#ifdef EC_BACKEND_METAL
+  int         ec_metal_ee_override_count(void);
+#endif
+#ifdef EC_BACKEND_HIP
+  int         ec_hip_ee_override_count(void);
+  uint64_t    ec_hip_gpu_dispatch_count(void);
 #endif
   cudaError_t ec_hal_event_create(cudaEvent_t *event, unsigned int flags);
   cudaError_t ec_hal_event_destroy(cudaEvent_t event);
@@ -348,5 +359,5 @@
   #endif
 
 #else
-  #error "Define one of EC_BACKEND_CUDA, EC_BACKEND_METAL, or EC_BACKEND_VULKAN"
+  #error "Define one of EC_BACKEND_CUDA, EC_BACKEND_METAL, EC_BACKEND_VULKAN, or EC_BACKEND_HIP"
 #endif

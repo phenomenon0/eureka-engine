@@ -280,32 +280,48 @@ static inline int q4_cuda_init(Q4Cuda* qc, int fast_math, char* err, size_t err_
   const char* src = NULL;
   size_t src_len = 0;
   char* ext_buf = NULL;
+  int ee_overlay_active = 0;
   const char* cuh_env = getenv("LLB_Q4_CUH_PATH");
-  char ee_cuh_buf[LLB_EE_D2_MAX_PATH];
-  ee_cuh_buf[0] = '\0';
   if (!cuh_env || !*cuh_env) {
     const char* ee_dt = getenv(LLB_EE_D2_ENV_VAR);
     if (ee_dt && *ee_dt) {
       LlbEeDispatchV2 ee_d2;
-      if (llb_ee_d2_load(&ee_d2, ee_dt) == EE_D2_OK &&
-          llb_ee_d2_resolve_overlay(&ee_d2, "qwen4_cuda_overlay", ee_cuh_buf, sizeof ee_cuh_buf)) {
-        cuh_env = ee_cuh_buf;
+      if (llb_ee_d2_load(&ee_d2, ee_dt) == EE_D2_OK && ee_d2.active_is_candidate) {
+        const char* exp_lean = getenv("EC_EE_EXPECTED_LEAN_HASH");
+        int lean_ok = (!exp_lean || !*exp_lean) ||
+                      (llb_ee_is_lower_hex64(exp_lean) &&
+                       llb_ee_ct_eq_hex64(ee_d2.lean_proof_hash, exp_lean));
+        if (lean_ok) {
+          uint8_t* ee_bytes = NULL;
+          size_t ee_len = 0u;
+          if (llb_ee_d2_read_verified_slot(&ee_d2, "qwen4_cuda_overlay", 1, &ee_bytes, &ee_len)) {
+            if (ee_len > 0u && memchr(ee_bytes, '\0', ee_len) == NULL) {
+              ext_buf = (char*)ee_bytes;
+              src = ext_buf;
+              src_len = ee_len;
+              ee_overlay_active = 1;
+            } else {
+              free(ee_bytes);
+            }
+          }
+        }
       }
       llb_ee_d2_destroy(&ee_d2);
     }
   }
 #ifdef LLB_Q4_DEV_EXTERNAL_CUH
-  if (!cuh_env || !*cuh_env) cuh_env = LLB_Q4_DEV_EXTERNAL_CUH;
+  if (!src && (!cuh_env || !*cuh_env)) cuh_env = LLB_Q4_DEV_EXTERNAL_CUH;
 #endif
-  if (cuh_env && *cuh_env) {
+  if (!src && cuh_env && *cuh_env) {
     FILE* fp = fopen(cuh_env, "rb");
     if (!fp) { snprintf(err, err_cap, "cannot open cuh %s", cuh_env); return -1; }
     fseek(fp, 0, SEEK_END); long sz = ftell(fp); fseek(fp, 0, SEEK_SET);
+    if (sz <= 0) { fclose(fp); snprintf(err, err_cap, "empty cuh %s", cuh_env); return -1; }
     ext_buf = (char*)malloc((size_t)sz + 1);
     if (!ext_buf) { fclose(fp); snprintf(err, err_cap, "OOM reading cuh %s", cuh_env); return -1; }
     size_t got = fread(ext_buf, 1, (size_t)sz, fp); ext_buf[got] = 0; fclose(fp);
     src = ext_buf; src_len = got;
-  } else {
+  } else if (!src) {
 #ifndef LLB_Q4_DEV_EXTERNAL_CUH
     src = q4_cuh_embedded; src_len = sizeof(q4_cuh_embedded) - 1;
 #else
@@ -313,6 +329,8 @@ static inline int q4_cuda_init(Q4Cuda* qc, int fast_math, char* err, size_t err_
 #endif
   }
 
+compile_src:
+  {
   uint64_t h = q4_fnv64(src, src_len) ^ (fast_math ? 0x9e3779b97f4a7c15ull : 0ull);
   char cache_dir[3800] = {0}, cache_path[4096] = {0};
   const char* ex = getenv("BEND_GPU_CACHE_DIR");
@@ -340,6 +358,7 @@ static inline int q4_cuda_init(Q4Cuda* qc, int fast_math, char* err, size_t err_
         if (key == h && cuModuleLoadData(&qc->mod, (const char*)mp + 8) == CUDA_SUCCESS) {
           munmap(mp, (size_t)st.st_size);
           free(ext_buf);
+          ext_buf = NULL;
           goto load_fns;
         }
         munmap(mp, (size_t)st.st_size);
@@ -351,6 +370,15 @@ static inline int q4_cuda_init(Q4Cuda* qc, int fast_math, char* err, size_t err_
     double t0 = q4_now_ms();
     nvrtcProgram prog;
     if (nvrtcCreateProgram(&prog, src, "llb_qwen4.cuh", 0, NULL, NULL) != NVRTC_SUCCESS) {
+#ifndef LLB_Q4_DEV_EXTERNAL_CUH
+      if (ee_overlay_active) {
+        fprintf(stderr, "[ee-qwen4-cuda] nvrtcCreateProgram failed on EE overlay -> fail-closed stock .cuh fallback\n");
+        free(ext_buf); ext_buf = NULL;
+        src = q4_cuh_embedded; src_len = sizeof(q4_cuh_embedded) - 1;
+        ee_overlay_active = 0;
+        goto compile_src;
+      }
+#endif
       free(ext_buf); snprintf(err, err_cap, "nvrtcCreateProgram failed"); return -1;
     }
     char arch[32];
@@ -364,19 +392,40 @@ static inline int q4_cuda_init(Q4Cuda* qc, int fast_math, char* err, size_t err_
       size_t log_sz = 0; nvrtcGetProgramLogSize(prog, &log_sz);
       char* log = (char*)calloc(log_sz + 1, 1);
       if (log) { nvrtcGetProgramLog(prog, log); fprintf(stderr, "qwen4 NVRTC log:\n%s\n", log); free(log); }
-      nvrtcDestroyProgram(&prog); free(ext_buf);
+      nvrtcDestroyProgram(&prog);
+#ifndef LLB_Q4_DEV_EXTERNAL_CUH
+      if (ee_overlay_active) {
+        fprintf(stderr, "[ee-qwen4-cuda] NVRTC compile failed on EE overlay -> fail-closed stock .cuh fallback\n");
+        free(ext_buf); ext_buf = NULL;
+        src = q4_cuh_embedded; src_len = sizeof(q4_cuh_embedded) - 1;
+        ee_overlay_active = 0;
+        goto compile_src;
+      }
+#endif
+      free(ext_buf);
       snprintf(err, err_cap, "NVRTC compile failed for sm_%d%d", qc->sm_maj, qc->sm_min); return -1;
     }
     size_t bin_sz = 0;
     int use_cubin = (nvrtcGetCUBINSize(prog, &bin_sz) == NVRTC_SUCCESS && bin_sz > 0);
     if (!use_cubin) nvrtcGetPTXSize(prog, &bin_sz);
     char* bin = (char*)malloc(bin_sz + 1);
+    if (!bin) { nvrtcDestroyProgram(&prog); free(ext_buf); snprintf(err, err_cap, "OOM cubin"); return -1; }
     if (use_cubin) nvrtcGetCUBIN(prog, bin);
     else nvrtcGetPTX(prog, bin);
     nvrtcDestroyProgram(&prog);
     free(ext_buf);
+    ext_buf = NULL;
     if (cuModuleLoadData(&qc->mod, bin) != CUDA_SUCCESS) {
-      free(bin); snprintf(err, err_cap, "cuModuleLoadData failed"); return -1;
+      free(bin);
+#ifndef LLB_Q4_DEV_EXTERNAL_CUH
+      if (ee_overlay_active) {
+        fprintf(stderr, "[ee-qwen4-cuda] cuModuleLoadData failed on EE overlay -> fail-closed stock .cuh fallback\n");
+        src = q4_cuh_embedded; src_len = sizeof(q4_cuh_embedded) - 1;
+        ee_overlay_active = 0;
+        goto compile_src;
+      }
+#endif
+      snprintf(err, err_cap, "cuModuleLoadData failed"); return -1;
     }
     if (cache_path[0]) {
       char tmp_p[4128];
@@ -398,6 +447,7 @@ static inline int q4_cuda_init(Q4Cuda* qc, int fast_math, char* err, size_t err_
     free(bin);
     fprintf(stderr, "qwen4: NVRTC compiled sm_%d%d (%s) in %.0f ms\n",
       qc->sm_maj, qc->sm_min, use_cubin ? "cubin" : "ptx", q4_now_ms() - t0);
+  }
   }
 
 load_fns:
@@ -435,6 +485,18 @@ load_fns:
     };
     for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
       if (cuModuleGetFunction(syms[i].fn, qc->mod, syms[i].name) != CUDA_SUCCESS) {
+#ifndef LLB_Q4_DEV_EXTERNAL_CUH
+        if (ee_overlay_active) {
+          fprintf(stderr, "[ee-qwen4-cuda] missing kernel '%s' in EE overlay -> fail-closed stock .cuh fallback\n",
+                  syms[i].name);
+          cuModuleUnload(qc->mod);
+          qc->mod = NULL;
+          src = q4_cuh_embedded;
+          src_len = sizeof(q4_cuh_embedded) - 1;
+          ee_overlay_active = 0;
+          goto compile_src;
+        }
+#endif
         snprintf(err, err_cap, "missing qwen4 kernel: %s", syms[i].name);
         return -1;
       }

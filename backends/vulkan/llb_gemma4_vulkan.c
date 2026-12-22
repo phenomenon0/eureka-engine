@@ -30,9 +30,9 @@
 #include <unistd.h>
 
 #include "llb_gemma4_vulkan.h"
+#include "llb_ee_vk_override.h"
 #include "generated/llb_gemma4_vk_spv.h"
 #include "../../host/llb_gemma4_fmt.h"
-#include "../../host/llb_ee_dispatch_v2.h"
 #include "../../tools/clef3/json.h"
 
 #define G4_VK_MAX_SLABS   192
@@ -430,6 +430,11 @@ static void g4_vk_free(G4VkCtx* vk) {
   if (vk->inst)     { vkDestroyInstance(vk->inst, NULL); vk->inst = VK_NULL_HANDLE; }
 }
 
+static inline int g4_vk_env_nonzero(const char* name) {
+  const char* v = getenv(name);
+  return v && atoi(v) != 0;
+}
+
 static int g4_vk_init(G4VkCtx* vk, int allow_coopmat, char* err, size_t err_cap) {
   memset(vk, 0, sizeof *vk);
   VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -514,7 +519,7 @@ static int g4_vk_init(G4VkCtx* vk, int allow_coopmat, char* err, size_t err_cap)
 
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
   if (allow_coopmat && has_cm_ext && cmf_q.cooperativeMatrix && vk->subgroup_size == 32u &&
-      !(getenv("LLB_VK_NO_COOPMAT") && atoi(getenv("LLB_VK_NO_COOPMAT")) != 0)) {
+      !g4_vk_env_nonzero("LLB_VK_NO_COOPMAT")) {
     VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR
     };
@@ -681,45 +686,16 @@ static int g4_vk_init(G4VkCtx* vk, int allow_coopmat, char* err, size_t err_cap)
   };
 
   int n_pipes = vk->has_coopmat ? G4P_COUNT : G4P_CORE_COUNT;
+  int has_sub_arith = ((sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                       (sgp.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0);
   LlbEeDispatchV2 ee_d2;
-  int ee_d2_active = 0;
-  {
-    const char* ee_dt = getenv(LLB_EE_D2_ENV_VAR);
-    if (ee_dt && *ee_dt) {
-      ee_d2_active = (llb_ee_d2_load(&ee_d2, ee_dt) == EE_D2_OK);
-    }
-  }
+  int ee_d2_active = (llb_ee_vk_open_env(&ee_d2, "ee-gemma4-vk") > 0);
   for (int i = 0; i < n_pipes; i++) {
-    if (ee_d2_active) {
-      char slot_key[128];
-      uint32_t* ov_words = NULL;
-      size_t ov_nwords = 0u;
-      snprintf(slot_key, sizeof slot_key, "gemma4_vulkan_spv:%s", spvs[i].name);
-      if (llb_ee_d2_load_spv(&ee_d2, slot_key, &ov_words, &ov_nwords)) {
-        VkShaderModuleCreateInfo ov_smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-        ov_smci.codeSize = ov_nwords * sizeof(uint32_t);
-        ov_smci.pCode = ov_words;
-        VkShaderModule ov_sm = VK_NULL_HANDLE;
-        VkPipeline ov_pipe = VK_NULL_HANDLE;
-        if (vkCreateShaderModule(vk->dev, &ov_smci, NULL, &ov_sm) == VK_SUCCESS) {
-          const char* ep = llb_ee_d2_slot_entry_point(&ee_d2, slot_key);
-          VkComputePipelineCreateInfo ov_pci = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-          ov_pci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-          ov_pci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-          ov_pci.stage.module = ov_sm;
-          ov_pci.stage.pName = (ep && *ep) ? ep : "main";
-          ov_pci.layout = vk->layout;
-          if (vkCreateComputePipelines(vk->dev, vk->pcache, 1, &ov_pci, NULL, &ov_pipe) != VK_SUCCESS) {
-            ov_pipe = VK_NULL_HANDLE;
-          }
-          vkDestroyShaderModule(vk->dev, ov_sm, NULL);
-        }
-        free(ov_words);
-        if (ov_pipe != VK_NULL_HANDLE) {
-          vk->pipes[i] = ov_pipe;
-          continue;
-        }
-      }
+    if (ee_d2_active &&
+        llb_ee_vk_try_override_pipe(vk->dev, vk->layout, vk->pcache, vk->api_ver,
+                                    has_sub_arith, vk->subgroup_size,
+                                    &ee_d2, "gemma4_vulkan_spv", spvs[i].name, &vk->pipes[i])) {
+      continue;
     }
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     smci.codeSize = spvs[i].bytes;

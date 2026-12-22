@@ -14,6 +14,7 @@
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <dispatch/dispatch.h>
 #include <mach/vm_page_size.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -25,6 +26,7 @@
 #include "../ec_hal.h"
 #include "ec_av_backend.h"
 #include "ec_ops_common.h"
+#include "../../host/llb_ee_dispatch_v2.h"
 
 typedef struct {
   uint32_t M, N, K;
@@ -138,55 +140,63 @@ typedef struct {
 #define EC_MTL_MAX_BATCH  256
 
 static struct {
-  pthread_mutex_t             mu;
-  int                         init_done;
-  int                         init_ok;
-  int                         gpu_tier; // 2=Apple9 bfloat, 1=Apple7 half simdgroup_matrix, 0=Intel/AMD tiled
-  id<MTLDevice>               dev;
-  id<MTLCommandQueue>         queue;
-  id<MTLLibrary>              lib;
-  id<MTLComputePipelineState> pso_gemm_bf16;
-  id<MTLComputePipelineState> pso_gemm_f16;
-  id<MTLComputePipelineState> pso_gemm_q8g64;
-  id<MTLComputePipelineState> pso_gemm_i8;
-  id<MTLComputePipelineState> pso_quant_q8g64;
-  id<MTLComputePipelineState> pso_fa2_bf16;
-  id<MTLComputePipelineState> pso_fa2_f16;
-  id<MTLComputePipelineState> pso_conv3x3;
-  id<MTLComputePipelineState> pso_sana_kv_accum;
-  id<MTLComputePipelineState> pso_sana_q_apply;
-  id<MTLComputePipelineState> pso_axial_rope;
-  id<MTLComputePipelineState> pso_av_cross_attn;
-  id<MTLComputePipelineState> pso_dwconv3x3;
-  id<MTLComputePipelineState> pso_quant_row_i8;
-  id<MTLComputePipelineState> pso_conv1d_snake;
-  id<MTLComputePipelineState> pso_istft;
-  id<MTLComputePipelineState> pso_conv3d_tiled;
-  id<MTLComputePipelineState> pso_vel_blend;
-  id<MTLComputePipelineState> pso_l1_rel_delta;
-  id<MTLComputePipelineState> pso_rf_sampler_step;
-  id<MTLComputePipelineState> pso_quant_w4_g64;
-  id<MTLComputePipelineState> pso_gemm_w4a8;
-  id<MTLComputePipelineState> pso_taylorseer_predict;
-  id<MTLComputePipelineState> pso_sparge_mask_f16;
-  id<MTLComputePipelineState> pso_causvid_kv_append;
-  id<MTLComputePipelineState> pso_conv3d_tc_f16;
-  id<MTLComputePipelineState> pso_tae_stage1;
-  id<MTLComputePipelineState> pso_tae_stage2;
-  id<MTLBuffer>               dummy_buf;
+  pthread_mutex_t             mu = PTHREAD_MUTEX_INITIALIZER;
+  int                         init_done = 0;
+  int                         init_ok = 0;
+  int                         gpu_tier = 0; // 2=Apple9 bfloat, 1=Apple7 half simdgroup_matrix, 0=Intel/AMD tiled
+  int                         ee_override_count = 0;
+  id<MTLDevice>               dev = nil;
+  id<MTLCommandQueue>         queue = nil;
+  id<MTLLibrary>              lib = nil;
+  id<MTLComputePipelineState> pso_gemm_bf16 = nil;
+  id<MTLComputePipelineState> pso_gemm_f16 = nil;
+  id<MTLComputePipelineState> pso_gemm_q8g64 = nil;
+  id<MTLComputePipelineState> pso_gemm_i8 = nil;
+  id<MTLComputePipelineState> pso_quant_q8g64 = nil;
+  id<MTLComputePipelineState> pso_fa2_bf16 = nil;
+  id<MTLComputePipelineState> pso_fa2_f16 = nil;
+  id<MTLComputePipelineState> pso_conv3x3 = nil;
+  id<MTLComputePipelineState> pso_sana_kv_accum = nil;
+  id<MTLComputePipelineState> pso_sana_q_apply = nil;
+  id<MTLComputePipelineState> pso_axial_rope = nil;
+  id<MTLComputePipelineState> pso_av_cross_attn = nil;
+  id<MTLComputePipelineState> pso_dwconv3x3 = nil;
+  id<MTLComputePipelineState> pso_quant_row_i8 = nil;
+  id<MTLComputePipelineState> pso_conv1d_snake = nil;
+  id<MTLComputePipelineState> pso_istft = nil;
+  id<MTLComputePipelineState> pso_conv3d_tiled = nil;
+  id<MTLComputePipelineState> pso_vel_blend = nil;
+  id<MTLComputePipelineState> pso_l1_rel_delta = nil;
+  id<MTLComputePipelineState> pso_rf_sampler_step = nil;
+  id<MTLComputePipelineState> pso_quant_w4_g64 = nil;
+  id<MTLComputePipelineState> pso_gemm_w4a8 = nil;
+  id<MTLComputePipelineState> pso_taylorseer_predict = nil;
+  id<MTLComputePipelineState> pso_sparge_mask_f16 = nil;
+  id<MTLComputePipelineState> pso_causvid_kv_append = nil;
+  id<MTLComputePipelineState> pso_conv3d_tc_f16 = nil;
+  id<MTLComputePipelineState> pso_tae_stage1 = nil;
+  id<MTLComputePipelineState> pso_tae_stage2 = nil;
+  id<MTLBuffer>               dummy_buf = nil;
 
   // Deferred async command buffer batching (locked by mu)
-  id<MTLCommandBuffer>         active_cb;
-  id<MTLComputeCommandEncoder> active_enc;
-  int                          pending_ops;
+  id<MTLCommandBuffer>         active_cb = nil;
+  id<MTLComputeCommandEncoder> active_enc = nil;
+  int                          pending_ops = 0;
 
-  size_t                      total_mem;
-  size_t                      used_mem;
-  EcMetalAlloc                allocs[EC_MTL_MAX_ALLOCS];
-  int                         n_allocs;
-} g_mtl = { .mu = PTHREAD_MUTEX_INITIALIZER };
+  size_t                      total_mem = 0;
+  size_t                      used_mem = 0;
+  EcMetalAlloc                allocs[EC_MTL_MAX_ALLOCS] = {};
+  int                         n_allocs = 0;
+} g_mtl;
 
 extern "C" const char *ec_hal_backend_name(void) { return "metal"; }
+
+extern "C" int ec_metal_ee_override_count(void) {
+  pthread_mutex_lock(&g_mtl.mu);
+  int cnt = g_mtl.init_ok ? g_mtl.ee_override_count : 0;
+  pthread_mutex_unlock(&g_mtl.mu);
+  return cnt;
+}
 
 static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, NSString *name) {
   id<MTLFunction> fn = [lib newFunctionWithName:name];
@@ -197,6 +207,191 @@ static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> li
     fprintf(stderr, "[ec_metal] pipeline '%s' failed: %s\n", [name UTF8String], [[err localizedDescription] UTF8String]);
   }
   return pso;
+}
+
+static id<MTLLibrary> ec_metal_load_ee_metallib(id<MTLDevice> dev,
+                                                const LlbEeDispatchV2 *tbl,
+                                                const char *slot_name) {
+  if (!dev || !tbl || !slot_name || !slot_name[0]) return nil;
+  uint8_t *buf = NULL;
+  size_t len = 0u;
+  if (!llb_ee_d2_load_metallib(tbl, slot_name, &buf, &len) || !buf || len == 0u) {
+    free(buf);
+    if (llb_ee_d2_find_entry_const(tbl, slot_name) != NULL) {
+      fprintf(stderr, "[ec_metal] EE metallib slot '%s' failed SHA-256/MTLB verification -> fail-closed fallback\n",
+              slot_name);
+    }
+    return nil;
+  }
+  dispatch_data_t ddata = dispatch_data_create(buf, len, NULL, DISPATCH_DATA_DESTRUCTOR_FREE);
+  if (!ddata) {
+    free(buf);
+    return nil;
+  }
+  NSError *err = nil;
+  id<MTLLibrary> lib = [dev newLibraryWithData:ddata error:&err];
+  if (!lib) {
+    const char *msg = (err && [err localizedDescription]) ? [[err localizedDescription] UTF8String] : NULL;
+    fprintf(stderr, "[ec_metal] EE metallib slot '%s' rejected by Metal: %s -> fail-closed fallback\n",
+            slot_name, msg ? msg : "unknown");
+  }
+  return lib;
+}
+
+static id<MTLComputePipelineState> ec_metal_try_override_pso(id<MTLDevice> dev,
+                                                             const LlbEeDispatchV2 *tbl,
+                                                             const char *slot_name,
+                                                             NSString *fn_name) {
+  if (dev && tbl && slot_name && slot_name[0] && fn_name) {
+    const char *ep = llb_ee_d2_slot_entry_point(tbl, slot_name);
+    const char *want = [fn_name UTF8String];
+    if (ep && ep[0] && want && strcmp(ep, want) == 0) {
+      id<MTLLibrary> ov_lib = ec_metal_load_ee_metallib(dev, tbl, slot_name);
+      if (ov_lib) {
+        id<MTLComputePipelineState> ov_pso = make_pso(dev, ov_lib, fn_name);
+        if (ov_pso) {
+          g_mtl.ee_override_count++;
+          return ov_pso;
+        }
+        fprintf(stderr, "[ec_metal] EE metallib slot '%s' missing/invalid function '%s' -> fail-closed fallback\n",
+                slot_name, want);
+      }
+    } else if (ep && ep[0]) {
+      fprintf(stderr, "[ec_metal] EE metallib slot '%s' entry_point '%s' != tier ABI '%s' -> fail-closed fallback\n",
+              slot_name, ep, want ? want : "");
+    }
+  }
+  return make_pso(dev, g_mtl.lib, fn_name);
+}
+
+static id<MTLLibrary> ec_metal_load_stock_library(id<MTLDevice> dev,
+                                                  bool is_apple9,
+                                                  bool is_apple7,
+                                                  NSError * __autoreleasing *out_err) {
+  NSError *err = nil;
+  id<MTLLibrary> lib = nil;
+  const char *env_lib = getenv("EC_METALLIB_PATH");
+  if (env_lib && env_lib[0]) {
+    NSURL *u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:env_lib]];
+    lib = [dev newLibraryWithURL:u error:&err];
+  }
+  if (!lib) {
+    NSString *exeDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+    NSString *cand = [exeDir stringByAppendingPathComponent:@"ec_creative.metallib"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
+      lib = [dev newLibraryWithURL:[NSURL fileURLWithPath:cand] error:&err];
+    }
+  }
+  if (!lib) {
+    NSString *srcPath = @EC_METAL_SHADER_SRC_PATH;
+    NSString *src = [NSString stringWithContentsOfFile:srcPath encoding:NSUTF8StringEncoding error:&err];
+    if (!src) {
+      NSString *exeDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
+      src = [NSString stringWithContentsOfFile:[exeDir stringByAppendingPathComponent:@"ec_creative.metal"]
+                                      encoding:NSUTF8StringEncoding error:&err];
+    }
+    if (src) {
+      MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
+      if (is_apple9) {
+        bool set_v4 = false;
+#if defined(__MAC_26_0) || defined(__IPHONE_26_0)
+        if (@available(macOS 26.0, iOS 26.0, *)) {
+          opts.languageVersion = MTLLanguageVersion4_0;
+          set_v4 = true;
+        }
+#endif
+        if (!set_v4) {
+          if (@available(macOS 14.0, iOS 17.0, *)) opts.languageVersion = MTLLanguageVersion3_1;
+          else if (@available(macOS 13.0, iOS 16.0, *)) opts.languageVersion = MTLLanguageVersion3_0;
+        }
+      } else if (is_apple7) {
+        if (@available(macOS 13.0, iOS 16.0, *)) opts.languageVersion = MTLLanguageVersion3_0;
+      }
+      lib = [dev newLibraryWithSource:src options:opts error:&err];
+    }
+  }
+  if (out_err) *out_err = err;
+  return lib;
+}
+
+static bool ec_metal_build_all_psos_locked(bool is_apple9, bool is_apple7, const LlbEeDispatchV2 *ee_ptr) {
+  int ov_base = g_mtl.ee_override_count;
+  g_mtl.gpu_tier = 0;
+  if (is_apple9) {
+    int ov_saved = g_mtl.ee_override_count;
+    g_mtl.pso_gemm_bf16  = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_gemm_bf16", @"k_metal_gemm_bf16_bf");
+    g_mtl.pso_gemm_q8g64 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_q8g64_bf");
+    g_mtl.pso_conv3x3    = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_conv3x3", @"k_metal_conv2d_3x3_nhwc_bf16_bf");
+    if (g_mtl.pso_gemm_bf16 && g_mtl.pso_gemm_q8g64 && g_mtl.pso_conv3x3) {
+      g_mtl.gpu_tier = 2;
+    } else {
+      g_mtl.ee_override_count = ov_saved;
+    }
+  }
+  if (g_mtl.gpu_tier == 0 && is_apple7) {
+    int ov_saved = g_mtl.ee_override_count;
+    g_mtl.pso_gemm_bf16  = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_gemm_bf16", @"k_metal_gemm_bf16_f16");
+    g_mtl.pso_gemm_q8g64 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_q8g64_f16");
+    g_mtl.pso_conv3x3    = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_conv3x3", @"k_metal_conv2d_3x3_nhwc_bf16_f16");
+    if (g_mtl.pso_gemm_bf16 && g_mtl.pso_gemm_q8g64 && g_mtl.pso_conv3x3) {
+      g_mtl.gpu_tier = 1;
+    } else {
+      g_mtl.ee_override_count = ov_saved;
+    }
+  }
+  if (g_mtl.gpu_tier >= 1) {
+    g_mtl.pso_gemm_f16    = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_gemm_f16", @"k_metal_gemm_f16");
+    g_mtl.pso_gemm_i8     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_i8_f16");
+    g_mtl.pso_quant_q8g64 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quantize_bf16_q8g64");
+    g_mtl.pso_fa2_bf16    = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_fa2_bf16", @"k_metal_fa2_bf16");
+    g_mtl.pso_fa2_f16     = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_fa2_f16", @"k_metal_fa2_f16");
+  } else {
+    // Tier 3: Intel UHD/Iris & AMD Radeon Mac GPUs (width-agnostic, zero simdgroup_matrix)
+    g_mtl.pso_gemm_bf16   = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_gemm_bf16", @"k_metal_gemm_bf16_tiled");
+    g_mtl.pso_gemm_f16    = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_gemm_f16", @"k_metal_gemm_f16_tiled");
+    g_mtl.pso_gemm_q8g64  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_q8g64_tiled");
+    g_mtl.pso_gemm_i8     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_i8_tiled");
+    g_mtl.pso_quant_q8g64 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quantize_bf16_q8g64_tiled");
+    g_mtl.pso_fa2_bf16    = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_fa2_bf16", @"k_metal_fa2_bf16_tiled");
+    g_mtl.pso_fa2_f16     = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_fa2_f16", @"k_metal_fa2_f16_tiled");
+    g_mtl.pso_conv3x3     = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_conv3x3", @"k_metal_conv2d_3x3_nhwc_bf16_tiled");
+  }
+
+  // Wave 2 universal GPU A/V & multi-arch DiT kernels (all Metal tiers)
+  g_mtl.pso_sana_kv_accum      = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_sana_kv_accum");
+  g_mtl.pso_sana_q_apply       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_sana_q_apply");
+  g_mtl.pso_axial_rope         = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_axial_rope_qk_norm");
+  g_mtl.pso_av_cross_attn      = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_av_cross_attn_f16");
+  g_mtl.pso_dwconv3x3          = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_dwconv3x3_silu_f16");
+  g_mtl.pso_quant_row_i8       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quant_row_i8");
+  g_mtl.pso_conv1d_snake       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causal_conv1d_snake");
+  g_mtl.pso_istft              = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_istft_overlap_add");
+  g_mtl.pso_conv3d_tiled       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causal_conv3d_tiled");
+  g_mtl.pso_vel_blend          = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_vel_blend_f32");
+  g_mtl.pso_l1_rel_delta       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_l1_rel_delta_f32");
+  g_mtl.pso_rf_sampler_step    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_rf_sampler_step_f32");
+  g_mtl.pso_quant_w4_g64       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quant_w4_g64");
+  g_mtl.pso_gemm_w4a8          = ec_metal_try_override_pso(g_mtl.dev, ee_ptr, "ec_gemm_w4a8", @"k_metal_gemm_w4a8");
+  g_mtl.pso_taylorseer_predict = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_taylorseer_predict");
+  g_mtl.pso_sparge_mask_f16    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_sparge_mask_f16");
+  g_mtl.pso_causvid_kv_append  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causvid_kv_append");
+  g_mtl.pso_conv3d_tc_f16      = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_conv3d_causal_tc_f16");
+  g_mtl.pso_tae_stage1         = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_tae_stage1_conv");
+  g_mtl.pso_tae_stage2         = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_tae_stage2_rgb8");
+
+  bool ok = (g_mtl.pso_gemm_bf16 && g_mtl.pso_gemm_f16 && g_mtl.pso_gemm_q8g64 && g_mtl.pso_gemm_i8 &&
+             g_mtl.pso_quant_q8g64 && g_mtl.pso_fa2_bf16 && g_mtl.pso_fa2_f16 && g_mtl.pso_conv3x3 &&
+             g_mtl.pso_sana_kv_accum && g_mtl.pso_sana_q_apply && g_mtl.pso_axial_rope &&
+             g_mtl.pso_av_cross_attn && g_mtl.pso_dwconv3x3 && g_mtl.pso_quant_row_i8 &&
+             g_mtl.pso_conv1d_snake && g_mtl.pso_istft && g_mtl.pso_conv3d_tiled &&
+             g_mtl.pso_vel_blend && g_mtl.pso_l1_rel_delta && g_mtl.pso_rf_sampler_step &&
+             g_mtl.pso_quant_w4_g64 && g_mtl.pso_gemm_w4a8 && g_mtl.pso_taylorseer_predict &&
+             g_mtl.pso_sparge_mask_f16 && g_mtl.pso_causvid_kv_append && g_mtl.pso_conv3d_tc_f16 &&
+             g_mtl.pso_tae_stage1 && g_mtl.pso_tae_stage2);
+  if (!ok) {
+    g_mtl.ee_override_count = ov_base;
+  }
+  return ok;
 }
 
 static void flush_batch_locked(bool wait_done) {
@@ -240,6 +435,7 @@ extern "C" int ec_hal_init(void) {
     return ok ? 0 : -1;
   }
   g_mtl.init_done = 1;
+  g_mtl.ee_override_count = 0;
 
   @autoreleasepool {
     g_mtl.dev = MTLCreateSystemDefaultDevice();
@@ -267,111 +463,72 @@ extern "C" int ec_hal_init(void) {
     if (force_tier && !strcmp(force_tier, "tiled")) { is_apple9 = false; is_apple7 = false; }
     else if (force_tier && !strcmp(force_tier, "half")) { is_apple9 = false; }
 
-    NSError *err = nil;
-    const char *env_lib = getenv("EC_METALLIB_PATH");
-    if (env_lib && env_lib[0]) {
-      NSURL *u = [NSURL fileURLWithPath:[NSString stringWithUTF8String:env_lib]];
-      g_mtl.lib = [g_mtl.dev newLibraryWithURL:u error:&err];
-    }
-    if (!g_mtl.lib) {
-      NSString *exeDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
-      NSString *cand = [exeDir stringByAppendingPathComponent:@"ec_creative.metallib"];
-      if ([[NSFileManager defaultManager] fileExistsAtPath:cand]) {
-        g_mtl.lib = [g_mtl.dev newLibraryWithURL:[NSURL fileURLWithPath:cand] error:&err];
-      }
-    }
-    if (!g_mtl.lib) {
-      NSString *srcPath = @EC_METAL_SHADER_SRC_PATH;
-      NSString *src = [NSString stringWithContentsOfFile:srcPath encoding:NSUTF8StringEncoding error:&err];
-      if (!src) {
-        NSString *exeDir = [[[NSBundle mainBundle] executablePath] stringByDeletingLastPathComponent];
-        src = [NSString stringWithContentsOfFile:[exeDir stringByAppendingPathComponent:@"ec_creative.metal"]
-                                        encoding:NSUTF8StringEncoding error:&err];
-      }
-      if (src) {
-        MTLCompileOptions *opts = [[MTLCompileOptions alloc] init];
-        if (is_apple9) {
-          if (@available(macOS 14.0, iOS 17.0, *)) opts.languageVersion = MTLLanguageVersion3_1;
-        } else if (is_apple7) {
-          if (@available(macOS 13.0, iOS 16.0, *)) opts.languageVersion = MTLLanguageVersion3_0;
+    LlbEeDispatchV2 ee_tbl;
+    llb_ee_d2_init(&ee_tbl);
+    int ee_active = 0;
+    {
+      const char *ee_env = getenv(LLB_EE_D2_ENV_VAR);
+      if (ee_env && ee_env[0]) {
+        int drc = llb_ee_d2_load(&ee_tbl, ee_env);
+        if (drc == EE_D2_OK && ee_tbl.active_is_candidate) {
+          const char *exp_lean = getenv("EC_EE_EXPECTED_LEAN_HASH");
+          if (exp_lean && exp_lean[0] &&
+              (!llb_ee_is_lower_hex64(exp_lean) || !llb_ee_ct_eq_hex64(ee_tbl.lean_proof_hash, exp_lean))) {
+            fprintf(stderr, "[ec_metal] EE dispatch table '%s' rejected (lean_proof_hash_mismatch) -> fail-closed stock Metal\n",
+                    ee_env);
+            llb_ee_d2_destroy(&ee_tbl);
+          } else {
+            ee_active = 1;
+          }
+        } else {
+          if (drc != EE_D2_FALLBACK_BASELINE) {
+            fprintf(stderr, "[ec_metal] EE dispatch table '%s' rejected (%s, rc=%d) -> fail-closed stock Metal\n",
+                    ee_env, ee_tbl.last_reason[0] ? ee_tbl.last_reason : "invalid", drc);
+          }
+          llb_ee_d2_destroy(&ee_tbl);
         }
-        g_mtl.lib = [g_mtl.dev newLibraryWithSource:src options:opts error:&err];
       }
     }
-    if (!g_mtl.lib) {
-      fprintf(stderr, "[ec_metal] failed to load/compile Metal library: %s\n",
-              err ? [[err localizedDescription] UTF8String] : "unknown");
-      pthread_mutex_unlock(&g_mtl.mu);
-      return -1;
-    }
 
-    // Select runtime GPU tier cleanly: Apple9 bfloat -> Apple7 half -> Intel/AMD portable tiled
-    g_mtl.gpu_tier = 0;
-    if (is_apple9) {
-      g_mtl.pso_gemm_bf16 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_bf16_bf");
-      g_mtl.pso_gemm_q8g64 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_q8g64_bf");
-      g_mtl.pso_conv3x3 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_conv2d_3x3_nhwc_bf16_bf");
-      if (g_mtl.pso_gemm_bf16 && g_mtl.pso_gemm_q8g64 && g_mtl.pso_conv3x3) {
-        g_mtl.gpu_tier = 2;
+    const LlbEeDispatchV2 *ee_ptr = ee_active ? &ee_tbl : NULL;
+    bool psos_ok = false;
+
+    // Try whole-library verified override first; fail closed to stock Metal if incomplete/incompatible
+    if (ee_active) {
+      id<MTLLibrary> ee_lib = ec_metal_load_ee_metallib(g_mtl.dev, &ee_tbl, "ec_creative_metallib");
+      if (ee_lib) {
+        g_mtl.lib = ee_lib;
+        g_mtl.ee_override_count = 1;
+        psos_ok = ec_metal_build_all_psos_locked(is_apple9, is_apple7, ee_ptr);
+        if (!psos_ok) {
+          fprintf(stderr, "[ec_metal] EE whole-library 'ec_creative_metallib' incomplete -> fail-closed stock Metal fallback\n");
+          g_mtl.lib = nil;
+          g_mtl.ee_override_count = 0;
+        }
       }
     }
-    if (g_mtl.gpu_tier == 0 && is_apple7) {
-      g_mtl.pso_gemm_bf16 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_bf16_f16");
-      g_mtl.pso_gemm_q8g64 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_q8g64_f16");
-      g_mtl.pso_conv3x3 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_conv2d_3x3_nhwc_bf16_f16");
-      if (g_mtl.pso_gemm_bf16 && g_mtl.pso_gemm_q8g64 && g_mtl.pso_conv3x3) {
-        g_mtl.gpu_tier = 1;
+
+    if (!psos_ok) {
+      NSError *err = nil;
+      g_mtl.lib = ec_metal_load_stock_library(g_mtl.dev, is_apple9, is_apple7, &err);
+      if (!g_mtl.lib) {
+        if (ee_active) llb_ee_d2_destroy(&ee_tbl);
+        g_mtl.ee_override_count = 0;
+        fprintf(stderr, "[ec_metal] failed to load/compile Metal library: %s\n",
+                err ? [[err localizedDescription] UTF8String] : "unknown");
+        pthread_mutex_unlock(&g_mtl.mu);
+        return -1;
       }
-    }
-    if (g_mtl.gpu_tier >= 1) {
-      g_mtl.pso_gemm_f16    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_f16");
-      g_mtl.pso_gemm_i8     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_i8_f16");
-      g_mtl.pso_quant_q8g64 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quantize_bf16_q8g64");
-      g_mtl.pso_fa2_bf16    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_fa2_bf16");
-      g_mtl.pso_fa2_f16     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_fa2_f16");
-    } else {
-      // Tier 3: Intel UHD/Iris & AMD Radeon Mac GPUs (width-agnostic, zero simdgroup_matrix)
-      g_mtl.pso_gemm_bf16   = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_bf16_tiled");
-      g_mtl.pso_gemm_f16    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_f16_tiled");
-      g_mtl.pso_gemm_q8g64  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_q8g64_tiled");
-      g_mtl.pso_gemm_i8     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_i8_tiled");
-      g_mtl.pso_quant_q8g64 = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quantize_bf16_q8g64_tiled");
-      g_mtl.pso_fa2_bf16    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_fa2_bf16_tiled");
-      g_mtl.pso_fa2_f16     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_fa2_f16_tiled");
-      g_mtl.pso_conv3x3     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_conv2d_3x3_nhwc_bf16_tiled");
+      psos_ok = ec_metal_build_all_psos_locked(is_apple9, is_apple7, ee_ptr);
     }
 
-    // Wave 2 universal GPU A/V & multi-arch DiT kernels (all Metal tiers)
-    g_mtl.pso_sana_kv_accum = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_sana_kv_accum");
-    g_mtl.pso_sana_q_apply  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_sana_q_apply");
-    g_mtl.pso_axial_rope    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_axial_rope_qk_norm");
-    g_mtl.pso_av_cross_attn = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_av_cross_attn_f16");
-    g_mtl.pso_dwconv3x3     = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_dwconv3x3_silu_f16");
-    g_mtl.pso_quant_row_i8  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quant_row_i8");
-    g_mtl.pso_conv1d_snake    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causal_conv1d_snake");
-    g_mtl.pso_istft           = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_istft_overlap_add");
-    g_mtl.pso_conv3d_tiled    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causal_conv3d_tiled");
-    g_mtl.pso_vel_blend       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_vel_blend_f32");
-    g_mtl.pso_l1_rel_delta    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_l1_rel_delta_f32");
-    g_mtl.pso_rf_sampler_step = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_rf_sampler_step_f32");
-    g_mtl.pso_quant_w4_g64       = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_quant_w4_g64");
-    g_mtl.pso_gemm_w4a8          = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_gemm_w4a8");
-    g_mtl.pso_taylorseer_predict = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_taylorseer_predict");
-    g_mtl.pso_sparge_mask_f16    = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_sparge_mask_f16");
-    g_mtl.pso_causvid_kv_append  = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_causvid_kv_append");
-    g_mtl.pso_conv3d_tc_f16      = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_conv3d_causal_tc_f16");
-    g_mtl.pso_tae_stage1         = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_tae_stage1_conv");
-    g_mtl.pso_tae_stage2         = make_pso(g_mtl.dev, g_mtl.lib, @"k_metal_tae_stage2_rgb8");
+    if (ee_active) {
+      llb_ee_d2_destroy(&ee_tbl);
+      ee_active = 0;
+    }
 
-    if (!g_mtl.pso_gemm_bf16 || !g_mtl.pso_gemm_f16 || !g_mtl.pso_gemm_q8g64 || !g_mtl.pso_gemm_i8 ||
-        !g_mtl.pso_quant_q8g64 || !g_mtl.pso_fa2_bf16 || !g_mtl.pso_fa2_f16 || !g_mtl.pso_conv3x3 ||
-        !g_mtl.pso_sana_kv_accum || !g_mtl.pso_sana_q_apply || !g_mtl.pso_axial_rope ||
-        !g_mtl.pso_av_cross_attn || !g_mtl.pso_dwconv3x3 || !g_mtl.pso_quant_row_i8 ||
-        !g_mtl.pso_conv1d_snake || !g_mtl.pso_istft || !g_mtl.pso_conv3d_tiled ||
-        !g_mtl.pso_vel_blend || !g_mtl.pso_l1_rel_delta || !g_mtl.pso_rf_sampler_step ||
-        !g_mtl.pso_quant_w4_g64 || !g_mtl.pso_gemm_w4a8 || !g_mtl.pso_taylorseer_predict ||
-        !g_mtl.pso_sparge_mask_f16 || !g_mtl.pso_causvid_kv_append || !g_mtl.pso_conv3d_tc_f16 ||
-        !g_mtl.pso_tae_stage1 || !g_mtl.pso_tae_stage2) {
+    if (!psos_ok) {
+      g_mtl.ee_override_count = 0;
       pthread_mutex_unlock(&g_mtl.mu);
       return -1;
     }

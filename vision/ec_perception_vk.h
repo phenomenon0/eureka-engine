@@ -14,6 +14,7 @@ int         ec_p_vk_init_ctx(ec_p_ctx_t *ctx);
 void        ec_p_vk_free_ctx(ec_p_ctx_t *ctx);
 void        ec_p_vk_sync(ec_p_ctx_t *ctx);
 const char *ec_p_vk_device_name(const ec_p_ctx_t *ctx);
+int         ec_p_vk_ee_override_count(const ec_p_ctx_t *ctx);
 
 int  ec_p_vk_malloc(ec_p_ctx_t *ctx, void **ptr, size_t nbytes);
 void ec_p_vk_free(ec_p_ctx_t *ctx, void *ptr);

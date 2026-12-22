@@ -867,9 +867,523 @@ static void test_scenario_7_cuda_overlays(const char* root) {
   printf("[PASS] Scenario 7: CUDA Q4/G4 overlay resolution, env var load, precedence & tamper guard\n");
 }
 
+/* Scenario 8: Apple Metal `.metallib` loader (valid 16B/64B, truncated 15B, bad-magic, 1-bit tamper) */
+static void test_scenario_8_metallib(const char* root) {
+  char bdir[512], adir[512], man_path[512];
+  char ok16_p[512], ok64_p[512], trunc_p[512], bad1_p[512], bad2_p[512];
+  path_join(bdir, sizeof bdir, root, "s8_metallib");
+  path_join(adir, sizeof adir, bdir, "artifacts");
+  path_join(ok16_p,  sizeof ok16_p,  adir, "valid_16b.metallib");
+  path_join(ok64_p,  sizeof ok64_p,  adir, "valid_64b.metallib");
+  path_join(trunc_p, sizeof trunc_p, adir, "trunc_15b.metallib");
+  path_join(bad1_p,  sizeof bad1_p,  adir, "bad_magic_mtlx.metallib");
+  path_join(bad2_p,  sizeof bad2_p,  adir, "bad_magic_nul.metallib");
+  path_join(man_path, sizeof man_path, bdir, "dispatch_table_v2.json");
+  CHECK(ensure_dir(bdir) == 0 && ensure_dir(adir) == 0, "s8 mkdir");
+
+  uint8_t ok16[16];
+  memset(ok16, 0xA5, sizeof ok16);
+  ok16[0] = 'M'; ok16[1] = 'T'; ok16[2] = 'L'; ok16[3] = 'B';
+
+  uint8_t ok64[64];
+  for (size_t i = 0; i < sizeof ok64; i++) ok64[i] = (uint8_t)(0x10u + i);
+  ok64[0] = 'M'; ok64[1] = 'T'; ok64[2] = 'L'; ok64[3] = 'B';
+  ok64[4] = 0x03u; ok64[5] = 0x00u; /* version header bytes */
+
+  uint8_t trunc15[15];
+  memcpy(trunc15, ok16, sizeof trunc15);
+
+  uint8_t bad_mtlx[32];
+  memcpy(bad_mtlx, ok64, sizeof bad_mtlx);
+  bad_mtlx[3] = 'X';
+
+  uint8_t bad_nul[32];
+  memcpy(bad_nul, ok64, sizeof bad_nul);
+  bad_nul[0] = 0x00u;
+
+  CHECK(write_bytes(ok16_p,  ok16,     sizeof ok16)     == 0, "s8 write ok16");
+  CHECK(write_bytes(ok64_p,  ok64,     sizeof ok64)     == 0, "s8 write ok64");
+  CHECK(write_bytes(trunc_p, trunc15,  sizeof trunc15)  == 0, "s8 write trunc15");
+  CHECK(write_bytes(bad1_p,  bad_mtlx, sizeof bad_mtlx) == 0, "s8 write bad_mtlx");
+  CHECK(write_bytes(bad2_p,  bad_nul,  sizeof bad_nul)  == 0, "s8 write bad_nul");
+
+  char sha16[65], sha64[65], sha_tr[65], sha_b1[65], sha_b2[65];
+  CHECK(hash_file_hex(ok16_p,  sha16,  NULL) == EE_D2_OK, "s8 hash ok16");
+  CHECK(hash_file_hex(ok64_p,  sha64,  NULL) == EE_D2_OK, "s8 hash ok64");
+  CHECK(hash_file_hex(trunc_p, sha_tr, NULL) == EE_D2_OK, "s8 hash trunc");
+  CHECK(hash_file_hex(bad1_p,  sha_b1, NULL) == EE_D2_OK, "s8 hash bad1");
+  CHECK(hash_file_hex(bad2_p,  sha_b2, NULL) == EE_D2_OK, "s8 hash bad2");
+
+  char json[4096];
+  snprintf(json, sizeof json,
+    "{\n"
+    "  \"schema_version\": \"ee.dispatch_table.v2\",\n"
+    "  \"lean_proof_hash\": \"%s\",\n"
+    "  \"decision_receipt_sha256\": \"%s\",\n"
+    "  \"evidence_verdict\": \"pass\",\n"
+    "  \"gate_selected\": \"candidate\",\n"
+    "  \"entries\": [\n"
+    "    {\"slot_key\":\"ec_metallib_16b\",\"backend\":\"metal\",\"artifact_relpath\":\"artifacts/valid_16b.metallib\",\"sha256\":\"%s\",\"size_bytes\":16,\"entry_point\":\"ec_gemm_f16\"},\n"
+    "    {\"slot_key\":\"ec_metallib_64b\",\"backend\":\"metal\",\"artifact_relpath\":\"artifacts/valid_64b.metallib\",\"sha256\":\"%s\",\"size_bytes\":64,\"entry_point\":\"ec_fa2_bf16\"},\n"
+    "    {\"slot_key\":\"ec_metallib_trunc\",\"backend\":\"metal\",\"artifact_relpath\":\"artifacts/trunc_15b.metallib\",\"sha256\":\"%s\",\"size_bytes\":15,\"entry_point\":\"k\"},\n"
+    "    {\"slot_key\":\"ec_metallib_bad1\",\"backend\":\"metal\",\"artifact_relpath\":\"artifacts/bad_magic_mtlx.metallib\",\"sha256\":\"%s\",\"size_bytes\":32,\"entry_point\":\"k\"},\n"
+    "    {\"slot_key\":\"ec_metallib_bad2\",\"backend\":\"metal\",\"artifact_relpath\":\"artifacts/bad_magic_nul.metallib\",\"sha256\":\"%s\",\"size_bytes\":32,\"entry_point\":\"k\"}\n"
+    "  ]\n"
+    "}\n",
+    PROOF_HASH_OK, DECISION_HASH_OK, sha16, sha64, sha_tr, sha_b1, sha_b2);
+  CHECK(write_bytes(man_path, json, strlen(json)) == 0, "s8 write manifest");
+
+  LlbEeDispatchV2 d2;
+  CHECK(llb_ee_d2_load(&d2, man_path) == EE_D2_OK, "s8 load manifest");
+
+  uint8_t* buf = NULL;
+  size_t sz = 999u;
+  CHECK(llb_ee_d2_load_metallib(&d2, "ec_metallib_16b", &buf, &sz) == 1, "s8 valid 16B metallib loads");
+  CHECK(buf != NULL && sz == 16u && memcmp(buf, ok16, 16u) == 0, "s8 valid 16B payload exact");
+  const char* ep16 = llb_ee_d2_slot_entry_point(&d2, "ec_metallib_16b");
+  CHECK(ep16 != NULL && strcmp(ep16, "ec_gemm_f16") == 0, "s8 entry_point exact");
+  free(buf);
+
+  buf = NULL; sz = 0u;
+  CHECK(llb_ee_d2_load_metallib(&d2, "ec_metallib_64b", &buf, &sz) == 1, "s8 valid 64B metallib loads");
+  CHECK(buf != NULL && sz == 64u && memcmp(buf, ok64, 64u) == 0, "s8 valid 64B payload exact");
+  free(buf);
+
+  buf = (uint8_t*)(uintptr_t)0x1; sz = 77u;
+  CHECK(llb_ee_d2_load_metallib(&d2, "ec_metallib_trunc", &buf, &sz) == 0, "s8 15B truncated rejected");
+  CHECK(buf == NULL && sz == 0u, "s8 truncated clears outputs");
+  free(buf);
+
+  buf = (uint8_t*)(uintptr_t)0x1; sz = 77u;
+  CHECK(llb_ee_d2_load_metallib(&d2, "ec_metallib_bad1", &buf, &sz) == 0, "s8 bad magic MTLX rejected");
+  CHECK(buf == NULL && sz == 0u, "s8 bad magic MTLX clears outputs");
+  free(buf);
+
+  buf = (uint8_t*)(uintptr_t)0x1; sz = 77u;
+  CHECK(llb_ee_d2_load_metallib(&d2, "ec_metallib_bad2", &buf, &sz) == 0, "s8 bad magic NUL rejected");
+  CHECK(buf == NULL && sz == 0u, "s8 bad magic NUL clears outputs");
+  free(buf);
+
+  buf = (uint8_t*)(uintptr_t)0x1; sz = 77u;
+  CHECK(llb_ee_d2_load_metallib(&d2, "ec_metallib_missing", &buf, &sz) == 0, "s8 missing slot rejected");
+  CHECK(buf == NULL && sz == 0u, "s8 missing slot clears outputs");
+  free(buf);
+  CHECK(llb_ee_d2_load_metallib(NULL, "ec_metallib_64b", &buf, &sz) == 0, "s8 NULL d2 rejected");
+  free(buf);
+  CHECK(llb_ee_d2_load_metallib(&d2, NULL, &buf, &sz) == 0, "s8 NULL slot rejected");
+  free(buf);
+
+  /* Post-load 1-bit tamper (zero-TOCTOU verification) */
+  CHECK(flip_one_bit_in_file(ok64_p, 31u) == 0, "s8 flip 1 bit in ok64");
+  buf = (uint8_t*)(uintptr_t)0x1; sz = 77u;
+  CHECK(llb_ee_d2_load_metallib(&d2, "ec_metallib_64b", &buf, &sz) == 0, "s8 post-load 1-bit tamper rejected");
+  CHECK(buf == NULL && sz == 0u, "s8 post-load tamper clears outputs");
+  free(buf);
+  llb_ee_d2_destroy(&d2);
+
+  /* Pre-load 1-bit tamper fails closed at manifest load */
+  LlbEeDispatchV2 d_tamper;
+  CHECK(llb_ee_d2_load(&d_tamper, man_path) == EE_D2_ERR_HASH_MISMATCH, "s8 pre-load 1-bit tamper rejected");
+  CHECK(d_tamper.active_is_candidate == 0, "s8 pre-load tamper inactive");
+  CHECK(llb_ee_d2_load_metallib(&d_tamper, "ec_metallib_16b", &buf, &sz) == 0, "s8 inactive table rejects load_metallib");
+  free(buf);
+  llb_ee_d2_destroy(&d_tamper);
+
+  printf("[PASS] Scenario 8: Metal .metallib loader (valid 16B/64B, truncated, bad-magic, 1-bit tamper)\n");
+}
+
+static void make_elf_hdr(uint8_t* dst, size_t len, uint8_t ei_class, uint8_t ei_data, uint16_t e_machine) {
+  memset(dst, 0, len);
+  if (len >= 4u) { dst[0] = 0x7fu; dst[1] = 'E'; dst[2] = 'L'; dst[3] = 'F'; }
+  if (len >= 5u) dst[4] = ei_class;
+  if (len >= 6u) dst[5] = ei_data;
+  if (len >= 7u) dst[6] = 1u; /* EV_CURRENT */
+  if (len >= 18u) { dst[16] = 3u; dst[17] = 0u; } /* ET_DYN */
+  if (len >= 20u) {
+    dst[18] = (uint8_t)(e_machine & 0xffu);
+    dst[19] = (uint8_t)((e_machine >> 8) & 0xffu);
+  }
+  for (size_t i = 64u; i < len; i++) dst[i] = (uint8_t)((i * 17u) ^ 0x5au);
+}
+
+/* Scenario 9: AMD HIP `.hsaco` ELF64 AMDGPU loader (valid/wrong-machine/32-bit/BE/bad-magic/truncated/1-bit-tamper) */
+static void test_scenario_9_hsaco(const char* root) {
+  char bdir[512], adir[512], man_path[512];
+  char ok64_p[512], ok128_p[512], x86_p[512], cuda_p[512], elf32_p[512], be_p[512], magic_p[512], trunc_p[512];
+  path_join(bdir, sizeof bdir, root, "s9_hsaco");
+  path_join(adir, sizeof adir, bdir, "artifacts");
+  path_join(ok64_p,  sizeof ok64_p,  adir, "valid_64b.hsaco");
+  path_join(ok128_p, sizeof ok128_p, adir, "valid_128b.hsaco");
+  path_join(x86_p,   sizeof x86_p,   adir, "wrong_x86.hsaco");
+  path_join(cuda_p,  sizeof cuda_p,  adir, "wrong_cuda.hsaco");
+  path_join(elf32_p, sizeof elf32_p, adir, "elf32.hsaco");
+  path_join(be_p,    sizeof be_p,    adir, "big_endian.hsaco");
+  path_join(magic_p, sizeof magic_p, adir, "bad_magic.hsaco");
+  path_join(trunc_p, sizeof trunc_p, adir, "trunc_63b.hsaco");
+  path_join(man_path, sizeof man_path, bdir, "dispatch_table_v2.json");
+  CHECK(ensure_dir(bdir) == 0 && ensure_dir(adir) == 0, "s9 mkdir");
+
+  uint8_t ok64[64], ok128[128], x86[64], cuda_m[64], elf32[64], be[64], bad_mag[64], trunc63[63];
+  make_elf_hdr(ok64,    sizeof ok64,    2u, 1u, 224u); /* ELF64 LE EM_AMDGPU */
+  make_elf_hdr(ok128,   sizeof ok128,   2u, 1u, 224u); /* ELF64 LE EM_AMDGPU + payload */
+  make_elf_hdr(x86,     sizeof x86,     2u, 1u, 62u);  /* EM_X86_64 */
+  make_elf_hdr(cuda_m,  sizeof cuda_m,  2u, 1u, 190u); /* EM_CUDA */
+  make_elf_hdr(elf32,   sizeof elf32,   1u, 1u, 224u); /* ELFCLASS32 */
+  make_elf_hdr(be,      sizeof be,      2u, 2u, 224u); /* ELFDATA2MSB */
+  make_elf_hdr(bad_mag, sizeof bad_mag, 2u, 1u, 224u);
+  bad_mag[0] = 0x7eu;
+  make_elf_hdr(trunc63, sizeof trunc63, 2u, 1u, 224u);
+
+  CHECK(write_bytes(ok64_p,  ok64,    sizeof ok64)    == 0, "s9 write ok64");
+  CHECK(write_bytes(ok128_p, ok128,   sizeof ok128)   == 0, "s9 write ok128");
+  CHECK(write_bytes(x86_p,   x86,     sizeof x86)     == 0, "s9 write x86");
+  CHECK(write_bytes(cuda_p,  cuda_m,  sizeof cuda_m)  == 0, "s9 write cuda");
+  CHECK(write_bytes(elf32_p, elf32,   sizeof elf32)   == 0, "s9 write elf32");
+  CHECK(write_bytes(be_p,    be,      sizeof be)      == 0, "s9 write be");
+  CHECK(write_bytes(magic_p, bad_mag, sizeof bad_mag) == 0, "s9 write bad_mag");
+  CHECK(write_bytes(trunc_p, trunc63, sizeof trunc63) == 0, "s9 write trunc63");
+
+  char s_ok64[65], s_ok128[65], s_x86[65], s_cuda[65], s_32[65], s_be[65], s_mag[65], s_tr[65];
+  CHECK(hash_file_hex(ok64_p,  s_ok64,  NULL) == EE_D2_OK, "s9 hash ok64");
+  CHECK(hash_file_hex(ok128_p, s_ok128, NULL) == EE_D2_OK, "s9 hash ok128");
+  CHECK(hash_file_hex(x86_p,   s_x86,   NULL) == EE_D2_OK, "s9 hash x86");
+  CHECK(hash_file_hex(cuda_p,  s_cuda,  NULL) == EE_D2_OK, "s9 hash cuda");
+  CHECK(hash_file_hex(elf32_p, s_32,    NULL) == EE_D2_OK, "s9 hash elf32");
+  CHECK(hash_file_hex(be_p,    s_be,    NULL) == EE_D2_OK, "s9 hash be");
+  CHECK(hash_file_hex(magic_p, s_mag,   NULL) == EE_D2_OK, "s9 hash magic");
+  CHECK(hash_file_hex(trunc_p, s_tr,    NULL) == EE_D2_OK, "s9 hash trunc");
+
+  char json[6144];
+  snprintf(json, sizeof json,
+    "{\n"
+    "  \"schema_version\": \"ee.dispatch_table.v2\",\n"
+    "  \"lean_proof_hash\": \"%s\",\n"
+    "  \"decision_receipt_sha256\": \"%s\",\n"
+    "  \"evidence_verdict\": \"pass\",\n"
+    "  \"gate_selected\": \"candidate\",\n"
+    "  \"entries\": [\n"
+    "    {\"slot_key\":\"hip_ok64\",\"backend\":\"hip\",\"artifact_relpath\":\"artifacts/valid_64b.hsaco\",\"sha256\":\"%s\",\"size_bytes\":64,\"entry_point\":\"ec_hip_vel_blend_f32\"},\n"
+    "    {\"slot_key\":\"hip_ok128\",\"backend\":\"hip\",\"artifact_relpath\":\"artifacts/valid_128b.hsaco\",\"sha256\":\"%s\",\"size_bytes\":128,\"entry_point\":\"ec_hip_gemm_bf16\"},\n"
+    "    {\"slot_key\":\"hip_x86\",\"backend\":\"hip\",\"artifact_relpath\":\"artifacts/wrong_x86.hsaco\",\"sha256\":\"%s\",\"size_bytes\":64,\"entry_point\":\"k\"},\n"
+    "    {\"slot_key\":\"hip_cuda\",\"backend\":\"hip\",\"artifact_relpath\":\"artifacts/wrong_cuda.hsaco\",\"sha256\":\"%s\",\"size_bytes\":64,\"entry_point\":\"k\"},\n"
+    "    {\"slot_key\":\"hip_elf32\",\"backend\":\"hip\",\"artifact_relpath\":\"artifacts/elf32.hsaco\",\"sha256\":\"%s\",\"size_bytes\":64,\"entry_point\":\"k\"},\n"
+    "    {\"slot_key\":\"hip_be\",\"backend\":\"hip\",\"artifact_relpath\":\"artifacts/big_endian.hsaco\",\"sha256\":\"%s\",\"size_bytes\":64,\"entry_point\":\"k\"},\n"
+    "    {\"slot_key\":\"hip_magic\",\"backend\":\"hip\",\"artifact_relpath\":\"artifacts/bad_magic.hsaco\",\"sha256\":\"%s\",\"size_bytes\":64,\"entry_point\":\"k\"},\n"
+    "    {\"slot_key\":\"hip_trunc\",\"backend\":\"hip\",\"artifact_relpath\":\"artifacts/trunc_63b.hsaco\",\"sha256\":\"%s\",\"size_bytes\":63,\"entry_point\":\"k\"}\n"
+    "  ]\n"
+    "}\n",
+    PROOF_HASH_OK, DECISION_HASH_OK,
+    s_ok64, s_ok128, s_x86, s_cuda, s_32, s_be, s_mag, s_tr);
+  CHECK(write_bytes(man_path, json, strlen(json)) == 0, "s9 write manifest");
+
+  LlbEeDispatchV2 d2;
+  CHECK(llb_ee_d2_load(&d2, man_path) == EE_D2_OK, "s9 load manifest");
+
+  uint8_t* buf = NULL;
+  size_t sz = 0u;
+  CHECK(llb_ee_d2_load_hsaco(&d2, "hip_ok64", &buf, &sz) == 1, "s9 valid 64B ELF64 AMDGPU loads");
+  CHECK(buf != NULL && sz == 64u && memcmp(buf, ok64, 64u) == 0, "s9 64B payload exact");
+  const char* ep = llb_ee_d2_slot_entry_point(&d2, "hip_ok64");
+  CHECK(ep != NULL && strcmp(ep, "ec_hip_vel_blend_f32") == 0, "s9 entry_point exact");
+  free(buf);
+
+  buf = NULL; sz = 0u;
+  CHECK(llb_ee_d2_load_hsaco(&d2, "hip_ok128", &buf, &sz) == 1, "s9 valid 128B ELF64 AMDGPU loads");
+  CHECK(buf != NULL && sz == 128u && memcmp(buf, ok128, 128u) == 0, "s9 128B payload exact");
+  free(buf);
+
+  const char* bad_slots[] = { "hip_x86", "hip_cuda", "hip_elf32", "hip_be", "hip_magic", "hip_trunc", "hip_missing" };
+  for (size_t i = 0; i < sizeof(bad_slots) / sizeof(bad_slots[0]); i++) {
+    buf = (uint8_t*)(uintptr_t)0x1;
+    sz = 88u;
+    CHECK(llb_ee_d2_load_hsaco(&d2, bad_slots[i], &buf, &sz) == 0, bad_slots[i]);
+    CHECK(buf == NULL && sz == 0u, bad_slots[i]);
+    free(buf);
+  }
+  CHECK(llb_ee_d2_load_hsaco(NULL, "hip_ok64", &buf, &sz) == 0, "s9 NULL d2 rejected");
+  free(buf);
+  CHECK(llb_ee_d2_load_hsaco(&d2, NULL, &buf, &sz) == 0, "s9 NULL slot rejected");
+  free(buf);
+
+  /* Post-load 1-bit tamper in payload byte -> rejected */
+  CHECK(flip_one_bit_in_file(ok128_p, 100u) == 0, "s9 flip 1 bit in ok128");
+  buf = (uint8_t*)(uintptr_t)0x1; sz = 88u;
+  CHECK(llb_ee_d2_load_hsaco(&d2, "hip_ok128", &buf, &sz) == 0, "s9 post-load 1-bit tamper rejected");
+  CHECK(buf == NULL && sz == 0u, "s9 post-load tamper clears outputs");
+  free(buf);
+  llb_ee_d2_destroy(&d2);
+
+  /* Pre-load 1-bit tamper -> manifest rejected */
+  LlbEeDispatchV2 d_tamper;
+  CHECK(llb_ee_d2_load(&d_tamper, man_path) == EE_D2_ERR_HASH_MISMATCH, "s9 pre-load 1-bit tamper rejected");
+  CHECK(llb_ee_d2_load_hsaco(&d_tamper, "hip_ok64", &buf, &sz) == 0, "s9 inactive table rejects load_hsaco");
+  free(buf);
+  llb_ee_d2_destroy(&d_tamper);
+
+  printf("[PASS] Scenario 9: HIP .hsaco ELF64 loader (EM_AMDGPU=224, wrong-machine/32-bit/BE/bad-magic/trunc/tamper)\n");
+}
+
+/* Scenario 10: WebGPU `.wgsl` UTF-8 loader (valid multi-byte UTF-8, NUL, empty, overlong, surrogates, >U+10FFFF, truncated, 1-bit tamper) */
+static void test_scenario_10_wgsl(const char* root) {
+  char bdir[512], adir[512], man_path[512];
+  char ok_p[512], nul_p[512], empty_p[512], ov2_p[512], ov3_p[512], ov4_p[512];
+  char sur_lo_p[512], sur_hi_p[512], hi_cp_p[512], tr_mb_p[512];
+  path_join(bdir,     sizeof bdir,     root, "s10_wgsl");
+  path_join(adir,     sizeof adir,     bdir, "artifacts");
+  path_join(ok_p,     sizeof ok_p,     adir, "valid_utf8.wgsl");
+  path_join(nul_p,    sizeof nul_p,    adir, "nul_byte.wgsl");
+  path_join(empty_p,  sizeof empty_p,  adir, "empty.wgsl");
+  path_join(ov2_p,    sizeof ov2_p,    adir, "overlong_2b.wgsl");
+  path_join(ov3_p,    sizeof ov3_p,    adir, "overlong_3b.wgsl");
+  path_join(ov4_p,    sizeof ov4_p,    adir, "overlong_4b.wgsl");
+  path_join(sur_lo_p, sizeof sur_lo_p, adir, "surrogate_d800.wgsl");
+  path_join(sur_hi_p, sizeof sur_hi_p, adir, "surrogate_dfff.wgsl");
+  path_join(hi_cp_p,  sizeof hi_cp_p,  adir, "gt_10ffff.wgsl");
+  path_join(tr_mb_p,  sizeof tr_mb_p,  adir, "trunc_mb.wgsl");
+  path_join(man_path, sizeof man_path, bdir, "dispatch_table_v2.json");
+  CHECK(ensure_dir(bdir) == 0 && ensure_dir(adir) == 0, "s10 mkdir");
+
+  /* Covers 1B ASCII, 2B U+03B1 (CE B1), 3B U+20AC (E2 82 AC), 4B U+1F680 (F0 9F 9A 80) */
+  static const uint8_t valid_wgsl[] =
+    "// \xCE\xB1 \xE2\x82\xAC \xF0\x9F\x9A\x80\n"
+    "@compute @workgroup_size(64) fn main() {}\n";
+  const size_t valid_len = sizeof(valid_wgsl) - 1u;
+
+  static const uint8_t nul_wgsl[]    = { '@','c','o','m','p','u','t','e', 0x00u, 'f','n','\n' };
+  static const uint8_t ov2_wgsl[]    = { '/','/',' ', 0xC0u, 0xAFu, '\n' };             /* overlong '/' */
+  static const uint8_t ov3_wgsl[]    = { '/','/',' ', 0xE0u, 0x80u, 0xAFu, '\n' };      /* overlong 3B */
+  static const uint8_t ov4_wgsl[]    = { '/','/',' ', 0xF0u, 0x80u, 0x80u, 0xAFu, '\n' };/* overlong 4B */
+  static const uint8_t sur_lo_wgsl[] = { '/','/',' ', 0xEDu, 0xA0u, 0x80u, '\n' };      /* U+D800 */
+  static const uint8_t sur_hi_wgsl[] = { '/','/',' ', 0xEDu, 0xBFu, 0xBFu, '\n' };      /* U+DFFF */
+  static const uint8_t hi_cp_wgsl[]  = { '/','/',' ', 0xF4u, 0x90u, 0x80u, 0x80u, '\n' };/* U+110000 */
+  static const uint8_t tr_mb_wgsl[]  = { '/','/',' ', 0xE2u, 0x82u };                   /* truncated 3B */
+
+  CHECK(write_bytes(ok_p,     valid_wgsl,  valid_len)          == 0, "s10 write ok");
+  CHECK(write_bytes(nul_p,    nul_wgsl,    sizeof nul_wgsl)    == 0, "s10 write nul");
+  CHECK(write_bytes(empty_p,  "",          0u)                 == 0, "s10 write empty");
+  CHECK(write_bytes(ov2_p,    ov2_wgsl,    sizeof ov2_wgsl)    == 0, "s10 write ov2");
+  CHECK(write_bytes(ov3_p,    ov3_wgsl,    sizeof ov3_wgsl)    == 0, "s10 write ov3");
+  CHECK(write_bytes(ov4_p,    ov4_wgsl,    sizeof ov4_wgsl)    == 0, "s10 write ov4");
+  CHECK(write_bytes(sur_lo_p, sur_lo_wgsl, sizeof sur_lo_wgsl) == 0, "s10 write sur_lo");
+  CHECK(write_bytes(sur_hi_p, sur_hi_wgsl, sizeof sur_hi_wgsl) == 0, "s10 write sur_hi");
+  CHECK(write_bytes(hi_cp_p,  hi_cp_wgsl,  sizeof hi_cp_wgsl)  == 0, "s10 write hi_cp");
+  CHECK(write_bytes(tr_mb_p,  tr_mb_wgsl,  sizeof tr_mb_wgsl)  == 0, "s10 write tr_mb");
+
+  char s_ok[65], s_nul[65], s_emp[65], s_ov2[65], s_ov3[65], s_ov4[65], s_slo[65], s_shi[65], s_hi[65], s_tr[65];
+  CHECK(hash_file_hex(ok_p,     s_ok,  NULL) == EE_D2_OK, "s10 hash ok");
+  CHECK(hash_file_hex(nul_p,    s_nul, NULL) == EE_D2_OK, "s10 hash nul");
+  CHECK(hash_file_hex(empty_p,  s_emp, NULL) == EE_D2_OK, "s10 hash empty");
+  CHECK(hash_file_hex(ov2_p,    s_ov2, NULL) == EE_D2_OK, "s10 hash ov2");
+  CHECK(hash_file_hex(ov3_p,    s_ov3, NULL) == EE_D2_OK, "s10 hash ov3");
+  CHECK(hash_file_hex(ov4_p,    s_ov4, NULL) == EE_D2_OK, "s10 hash ov4");
+  CHECK(hash_file_hex(sur_lo_p, s_slo, NULL) == EE_D2_OK, "s10 hash sur_lo");
+  CHECK(hash_file_hex(sur_hi_p, s_shi, NULL) == EE_D2_OK, "s10 hash sur_hi");
+  CHECK(hash_file_hex(hi_cp_p,  s_hi,  NULL) == EE_D2_OK, "s10 hash hi_cp");
+  CHECK(hash_file_hex(tr_mb_p,  s_tr,  NULL) == EE_D2_OK, "s10 hash tr_mb");
+
+  char json[8192];
+  snprintf(json, sizeof json,
+    "{\n"
+    "  \"schema_version\": \"ee.dispatch_table.v2\",\n"
+    "  \"lean_proof_hash\": \"%s\",\n"
+    "  \"decision_receipt_sha256\": \"%s\",\n"
+    "  \"evidence_verdict\": \"pass\",\n"
+    "  \"gate_selected\": \"candidate\",\n"
+    "  \"entries\": [\n"
+    "    {\"slot_key\":\"wgsl_ok\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/valid_utf8.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_nul\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/nul_byte.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_empty\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/empty.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_ov2\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/overlong_2b.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_ov3\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/overlong_3b.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_ov4\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/overlong_4b.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_sur_lo\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/surrogate_d800.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_sur_hi\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/surrogate_dfff.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_hi_cp\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/gt_10ffff.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"wgsl_trunc\",\"backend\":\"webgpu\",\"artifact_relpath\":\"artifacts/trunc_mb.wgsl\",\"sha256\":\"%s\",\"entry_point\":\"main\"}\n"
+    "  ]\n"
+    "}\n",
+    PROOF_HASH_OK, DECISION_HASH_OK,
+    s_ok, s_nul, s_emp, s_ov2, s_ov3, s_ov4, s_slo, s_shi, s_hi, s_tr);
+  CHECK(write_bytes(man_path, json, strlen(json)) == 0, "s10 write manifest");
+
+  LlbEeDispatchV2 d2;
+  CHECK(llb_ee_d2_load(&d2, man_path) == EE_D2_OK, "s10 load manifest");
+
+  char* src = NULL;
+  size_t len = 0u;
+  CHECK(llb_ee_d2_load_wgsl(&d2, "wgsl_ok", &src, &len) == 1, "s10 valid UTF-8 WGSL loads");
+  CHECK(src != NULL && len == valid_len && src[len] == '\0' && memcmp(src, valid_wgsl, valid_len) == 0,
+        "s10 valid WGSL exact bytes + NUL termination");
+  const char* ep = llb_ee_d2_slot_entry_point(&d2, "wgsl_ok");
+  CHECK(ep != NULL && strcmp(ep, "main") == 0, "s10 entry_point exact");
+  free(src);
+
+  const char* bad_slots[] = {
+    "wgsl_nul", "wgsl_empty", "wgsl_ov2", "wgsl_ov3", "wgsl_ov4",
+    "wgsl_sur_lo", "wgsl_sur_hi", "wgsl_hi_cp", "wgsl_trunc", "wgsl_missing"
+  };
+  for (size_t i = 0; i < sizeof(bad_slots) / sizeof(bad_slots[0]); i++) {
+    src = (char*)(uintptr_t)0x1;
+    len = 99u;
+    CHECK(llb_ee_d2_load_wgsl(&d2, bad_slots[i], &src, &len) == 0, bad_slots[i]);
+    CHECK(src == NULL && len == 0u, bad_slots[i]);
+    free(src);
+  }
+  CHECK(llb_ee_d2_load_wgsl(NULL, "wgsl_ok", &src, &len) == 0, "s10 NULL d2 rejected");
+  free(src);
+  CHECK(llb_ee_d2_load_wgsl(&d2, NULL, &src, &len) == 0, "s10 NULL slot rejected");
+  free(src);
+
+  /* Post-load 1-bit tamper */
+  CHECK(flip_one_bit_in_file(ok_p, 18u) == 0, "s10 flip 1 bit in valid_utf8.wgsl");
+  src = (char*)(uintptr_t)0x1; len = 99u;
+  CHECK(llb_ee_d2_load_wgsl(&d2, "wgsl_ok", &src, &len) == 0, "s10 post-load 1-bit tamper rejected");
+  CHECK(src == NULL && len == 0u, "s10 post-load tamper clears outputs");
+  free(src);
+  llb_ee_d2_destroy(&d2);
+
+  /* Pre-load 1-bit tamper */
+  LlbEeDispatchV2 d_tamper;
+  CHECK(llb_ee_d2_load(&d_tamper, man_path) == EE_D2_ERR_HASH_MISMATCH, "s10 pre-load 1-bit tamper rejected");
+  CHECK(llb_ee_d2_load_wgsl(&d_tamper, "wgsl_ok", &src, &len) == 0, "s10 inactive table rejects load_wgsl");
+  free(src);
+  llb_ee_d2_destroy(&d_tamper);
+
+  printf("[PASS] Scenario 10: WebGPU .wgsl UTF-8 loader (1-4B UTF-8, NUL, empty, overlong, surrogates, >10FFFF, tamper)\n");
+}
+
+/* Scenario 11: Vision perception allowlisted slot resolver (all 4 slots + unknown rejection + tamper + baseline) */
+static void test_scenario_11_vision_slots(const char* root) {
+  char bdir[512], adir[512], man_path[512], man_base_path[512];
+  char p_conv[512], p_fa2[512], p_w4a8[512], p_sam3[512], p_evil[512], p_extra[512];
+  path_join(bdir,          sizeof bdir,          root, "s11_vision");
+  path_join(adir,          sizeof adir,          bdir, "artifacts");
+  path_join(p_conv,        sizeof p_conv,        adir, "conv2d_tc.spv");
+  path_join(p_fa2,         sizeof p_fa2,         adir, "fa2.spv");
+  path_join(p_w4a8,        sizeof p_w4a8,        adir, "gemm_w4a8.spv");
+  path_join(p_sam3,        sizeof p_sam3,        adir, "sam3_roi.spv");
+  path_join(p_evil,        sizeof p_evil,        adir, "unknown_vision.spv");
+  path_join(p_extra,       sizeof p_extra,       adir, "conv2d_extra.spv");
+  path_join(man_path,      sizeof man_path,      bdir, "dispatch_table_v2.json");
+  path_join(man_base_path, sizeof man_base_path, bdir, "dispatch_table_v2_baseline.json");
+  CHECK(ensure_dir(bdir) == 0 && ensure_dir(adir) == 0, "s11 mkdir");
+
+  const uint32_t spv_stub[5] = { 0x07230203u, 0x00010500u, 0u, 8u, 0u };
+  CHECK(write_bytes(p_conv,  spv_stub, sizeof spv_stub) == 0, "s11 write conv2d");
+  CHECK(write_bytes(p_fa2,   spv_stub, sizeof spv_stub) == 0, "s11 write fa2");
+  CHECK(write_bytes(p_w4a8,  spv_stub, sizeof spv_stub) == 0, "s11 write w4a8");
+  CHECK(write_bytes(p_sam3,  spv_stub, sizeof spv_stub) == 0, "s11 write sam3");
+  CHECK(write_bytes(p_evil,  spv_stub, sizeof spv_stub) == 0, "s11 write evil");
+  CHECK(write_bytes(p_extra, spv_stub, sizeof spv_stub) == 0, "s11 write extra");
+
+  char s_conv[65], s_fa2[65], s_w4a8[65], s_sam3[65], s_evil[65], s_extra[65];
+  CHECK(hash_file_hex(p_conv,  s_conv,  NULL) == EE_D2_OK, "s11 hash conv");
+  CHECK(hash_file_hex(p_fa2,   s_fa2,   NULL) == EE_D2_OK, "s11 hash fa2");
+  CHECK(hash_file_hex(p_w4a8,  s_w4a8,  NULL) == EE_D2_OK, "s11 hash w4a8");
+  CHECK(hash_file_hex(p_sam3,  s_sam3,  NULL) == EE_D2_OK, "s11 hash sam3");
+  CHECK(hash_file_hex(p_evil,  s_evil,  NULL) == EE_D2_OK, "s11 hash evil");
+  CHECK(hash_file_hex(p_extra, s_extra, NULL) == EE_D2_OK, "s11 hash extra");
+
+  char json[6144];
+  snprintf(json, sizeof json,
+    "{\n"
+    "  \"schema_version\": \"ee.dispatch_table.v2\",\n"
+    "  \"lean_proof_hash\": \"%s\",\n"
+    "  \"decision_receipt_sha256\": \"%s\",\n"
+    "  \"evidence_verdict\": \"pass\",\n"
+    "  \"gate_selected\": \"candidate\",\n"
+    "  \"entries\": [\n"
+    "    {\"slot_key\":\"ec_conv2d_tc\",\"backend\":\"vulkan\",\"artifact_relpath\":\"artifacts/conv2d_tc.spv\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"ec_fa2\",\"backend\":\"vulkan\",\"artifact_relpath\":\"artifacts/fa2.spv\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"ec_gemm_w4a8\",\"backend\":\"vulkan\",\"artifact_relpath\":\"artifacts/gemm_w4a8.spv\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"ec_sam3_roi\",\"backend\":\"vulkan\",\"artifact_relpath\":\"artifacts/sam3_roi.spv\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"ec_unknown_vision\",\"backend\":\"vulkan\",\"artifact_relpath\":\"artifacts/unknown_vision.spv\",\"sha256\":\"%s\",\"entry_point\":\"main\"},\n"
+    "    {\"slot_key\":\"ec_conv2d_tc:extra\",\"backend\":\"vulkan\",\"artifact_relpath\":\"artifacts/conv2d_extra.spv\",\"sha256\":\"%s\",\"entry_point\":\"main\"}\n"
+    "  ]\n"
+    "}\n",
+    PROOF_HASH_OK, DECISION_HASH_OK, s_conv, s_fa2, s_w4a8, s_sam3, s_evil, s_extra);
+  CHECK(write_bytes(man_path, json, strlen(json)) == 0, "s11 write candidate manifest");
+
+  LlbEeDispatchV2 d2;
+  CHECK(llb_ee_d2_load(&d2, man_path) == EE_D2_OK, "s11 load manifest");
+
+  const struct { const char* slot; const char* fname; } allow[4] = {
+    { LLB_EE_D2_VISION_SLOT_CONV2D_TC, "conv2d_tc.spv" },
+    { LLB_EE_D2_VISION_SLOT_FA2,       "fa2.spv"       },
+    { LLB_EE_D2_VISION_SLOT_GEMM_W4A8, "gemm_w4a8.spv" },
+    { LLB_EE_D2_VISION_SLOT_SAM3_ROI,  "sam3_roi.spv"  }
+  };
+  char resolved[LLB_EE_D2_MAX_PATH];
+  for (size_t i = 0; i < 4u; i++) {
+    CHECK(llb_ee_d2_is_vision_slot(allow[i].slot) == 1, "s11 allowlisted vision slot recognized");
+    resolved[0] = '\0';
+    CHECK(llb_ee_d2_resolve_vision_slot(&d2, allow[i].slot, resolved, sizeof resolved) == 1,
+          "s11 allowlisted vision slot resolves");
+    CHECK(strstr(resolved, allow[i].fname) != NULL, "s11 allowlisted vision filename matches");
+  }
+
+  /* Unknown / non-allowlisted slots MUST be rejected even when present & SHA-256 valid in the manifest! */
+  CHECK(llb_ee_d2_resolve_overlay(&d2, "ec_unknown_vision", resolved, sizeof resolved) == 1,
+        "s11 sanity: unknown slot exists in manifest for generic resolve_overlay");
+  CHECK(llb_ee_d2_resolve_overlay(&d2, "ec_conv2d_tc:extra", resolved, sizeof resolved) == 1,
+        "s11 sanity: suffixed slot exists in manifest for generic resolve_overlay");
+
+  const char* rejected_slots[] = {
+    "ec_unknown_vision", "ec_conv2d_tc:extra", "qwen4_cuda_overlay", "ec_sam3_roi_v2", "", NULL
+  };
+  for (size_t i = 0; i < sizeof(rejected_slots) / sizeof(rejected_slots[0]); i++) {
+    CHECK(llb_ee_d2_is_vision_slot(rejected_slots[i]) == 0, "s11 is_vision_slot rejects unknown");
+    snprintf(resolved, sizeof resolved, "sentinel");
+    CHECK(llb_ee_d2_resolve_vision_slot(&d2, rejected_slots[i], resolved, sizeof resolved) == 0,
+          "s11 resolve_vision_slot rejects unknown");
+    CHECK(resolved[0] == '\0', "s11 rejected vision slot clears out_path");
+  }
+
+  /* Small output buffer fails closed */
+  char tiny[8] = "abcdefg";
+  CHECK(llb_ee_d2_resolve_vision_slot(&d2, LLB_EE_D2_VISION_SLOT_CONV2D_TC, tiny, sizeof tiny) == 0,
+        "s11 tiny buffer rejected");
+  CHECK(tiny[0] == '\0', "s11 tiny buffer cleared");
+
+  /* Post-load 1-bit tamper of ec_fa2 -> fails closed while sibling ec_conv2d_tc stays active */
+  CHECK(flip_one_bit_in_file(p_fa2, 12u) == 0, "s11 tamper fa2.spv");
+  snprintf(resolved, sizeof resolved, "sentinel");
+  CHECK(llb_ee_d2_resolve_vision_slot(&d2, LLB_EE_D2_VISION_SLOT_FA2, resolved, sizeof resolved) == 0,
+        "s11 post-load tampered ec_fa2 rejected");
+  CHECK(resolved[0] == '\0', "s11 tampered ec_fa2 clears out_path");
+  CHECK(llb_ee_d2_resolve_vision_slot(&d2, LLB_EE_D2_VISION_SLOT_CONV2D_TC, resolved, sizeof resolved) == 1,
+        "s11 untampered ec_conv2d_tc still resolves");
+  llb_ee_d2_destroy(&d2);
+
+  /* Gate baseline -> inactive table rejects all 4 vision slots */
+  snprintf(json, sizeof json,
+    "{"
+    "\"schema_version\":\"ee.dispatch_table.v2\","
+    "\"lean_proof_hash\":\"%s\","
+    "\"decision_receipt_sha256\":\"%s\","
+    "\"evidence_verdict\":\"pass\","
+    "\"gate_selected\":\"baseline\","
+    "\"entries\":[{\"slot_key\":\"ec_conv2d_tc\",\"backend\":\"vulkan\",\"artifact_relpath\":\"artifacts/conv2d_tc.spv\",\"sha256\":\"%s\",\"entry_point\":\"main\"}]"
+    "}",
+    PROOF_HASH_OK, DECISION_HASH_OK, s_conv);
+  CHECK(write_bytes(man_base_path, json, strlen(json)) == 0, "s11 write baseline manifest");
+  LlbEeDispatchV2 d_base;
+  CHECK(llb_ee_d2_load(&d_base, man_base_path) == EE_D2_FALLBACK_BASELINE, "s11 baseline manifest");
+  CHECK(llb_ee_d2_resolve_vision_slot(&d_base, LLB_EE_D2_VISION_SLOT_CONV2D_TC, resolved, sizeof resolved) == 0,
+        "s11 baseline gate rejects vision slot");
+  llb_ee_d2_destroy(&d_base);
+
+  printf("[PASS] Scenario 11: Vision 4-slot allowlist resolver (all 4 slots + unknown reject + tamper + baseline)\n");
+}
+
 int main(void) {
   char root[256];
-  snprintf(root, sizeof root, "/var/tmp/ee-t4-c11-run-%ld", (long)getpid());
+  const char* scratch_env = getenv("EE_TEST_SCRATCH_DIR");
+  if (scratch_env && *scratch_env) {
+    snprintf(root, sizeof root, "%s/ee-d2-run-%ld", scratch_env, (long)getpid());
+  } else {
+    snprintf(root, sizeof root, "/var/tmp/ee-t4-c11-run-%ld", (long)getpid());
+  }
   CHECK(ensure_dir(root) == 0, "create scratch root");
 
   char so_ok[512], so_bad[512];
@@ -891,11 +1405,15 @@ int main(void) {
   test_scenario_5_forced_failure_rollback(root, so_bad);
   test_scenario_6_vulkan_spv(root);
   test_scenario_7_cuda_overlays(root);
+  test_scenario_8_metallib(root);
+  test_scenario_9_hsaco(root);
+  test_scenario_10_wgsl(root);
+  test_scenario_11_vision_slots(root);
 
   if (g_failures != 0) {
     fprintf(stderr, "FAILED: %d assertion(s) failed\n", g_failures);
     return 1;
   }
-  printf("ALL 8 SUITES (Scenario 0..7) PASSED (0 failures).\n");
+  printf("ALL 12 SUITES (Scenario 0..11) PASSED (0 failures).\n");
   return 0;
 }

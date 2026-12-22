@@ -3,12 +3,20 @@
 // YOLOv11/12, and Depth Anything V2/V3 on NVIDIA, AMD RADV, Intel Arc, Qualcomm & Lavapipe.
 // Pure C11, dynamically loads libvulkan.so.1 / vulkan-1.dll (zero link-time Vulkan SDK needed).
 
-#define _POSIX_C_SOURCE 200809L
+#if !defined(_WIN32)
+#  ifndef _XOPEN_SOURCE
+#    define _XOPEN_SOURCE 700
+#  endif
+#  ifndef _POSIX_C_SOURCE
+#    define _POSIX_C_SOURCE 200809L
+#  endif
+#endif
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
 #include "ec_perception_vk.h"
 #include "ec_perception_vk_spv.h"
+#include "../host/llb_ee_dispatch_v2.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -196,6 +204,7 @@ typedef struct ec_p_vk_state {
   int                              has_coop_w4a8;
   int                              has_coop_conv;
   int                              has_coop_fa2;
+  int                              ee_override_count;
   void                            *coop_scratch;
   size_t                           coop_scratch_bytes;
 } ec_p_vk_state_t;
@@ -478,6 +487,122 @@ static int pvk_load_device_fns(ec_p_vk_state_t *vk) {
   return 0;
 }
 
+static const char *pvk_pipe_vision_slot(pvk_pipe_id_t pid) {
+  switch (pid) {
+    case PVK_PIPE_CONV2D:
+    case PVK_PIPE_COOP_CONV2D_F16:
+      return LLB_EE_D2_VISION_SLOT_CONV2D_TC;
+    case PVK_PIPE_FA2:
+    case PVK_PIPE_COOP_FA2_F16:
+      return LLB_EE_D2_VISION_SLOT_FA2;
+    case PVK_PIPE_LINEAR_64:
+    case PVK_PIPE_COOP_GEMM_W4A8:
+      return LLB_EE_D2_VISION_SLOT_GEMM_W4A8;
+    case PVK_PIPE_SPATIAL:
+      return LLB_EE_D2_VISION_SLOT_SAM3_ROI;
+    default:
+      return NULL;
+  }
+}
+
+static int pvk_spv_has_compute_entry(const uint32_t *words, size_t nwords, const char *want_entry) {
+  if (!words || nwords < 5u) return 0;
+  uint32_t bound = words[3];
+  if (words[0] != LLB_EE_D2_SPV_MAGIC || bound == 0u || words[4] != 0u) return 0;
+  const char *ep = (want_entry && want_entry[0]) ? want_entry : "main";
+  size_t ep_len = strlen(ep);
+  uint32_t entry_id = 0u;
+  int found_entry = 0;
+  int in_entry_fn = 0;
+  int has_entry_label = 0;
+  int has_entry_fn_end = 0;
+  size_t pos = 5u;
+  while (pos < nwords) {
+    uint32_t inst = words[pos];
+    uint32_t wc = inst >> 16;
+    uint32_t op = inst & 0xffffu;
+    if (wc == 0u || wc > nwords - pos) return 0;
+    if (op == 15u && wc >= 4u && words[pos + 1u] == 5u) { /* OpEntryPoint GLCompute */
+      uint32_t fid = words[pos + 2u];
+      size_t max_bytes = (size_t)(wc - 3u) * 4u;
+      if (fid != 0u && fid < bound && ep_len < max_bytes) {
+        int match = 1;
+        for (size_t j = 0u; j <= ep_len; j++) {
+          uint32_t w = words[pos + 3u + (j >> 2)];
+          unsigned char ch = (unsigned char)((w >> ((j & 3u) * 8u)) & 0xffu);
+          if (ch != (unsigned char)ep[j]) {
+            match = 0;
+            break;
+          }
+        }
+        if (match) {
+          found_entry = 1;
+          entry_id = fid;
+        }
+      }
+    } else if (op == 54u && wc == 5u && found_entry && words[pos + 2u] == entry_id) {
+      /* OpFunction matching entry_id */
+      in_entry_fn = 1;
+    } else if (op == 248u && wc == 2u && in_entry_fn) {
+      /* OpLabel inside entry function */
+      has_entry_label = 1;
+    } else if (op == 56u && wc == 1u && in_entry_fn) {
+      /* OpFunctionEnd closing entry function */
+      has_entry_fn_end = 1;
+      in_entry_fn = 0;
+    }
+    pos += wc;
+  }
+  return (pos == nwords && found_entry && has_entry_label && has_entry_fn_end) ? 1 : 0;
+}
+
+static int pvk_create_pipe_from_spv(
+    ec_p_vk_state_t *vk,
+    const uint32_t *code,
+    size_t code_bytes,
+    const char *entry,
+    int is_coop,
+    VkShaderModule *out_mod,
+    VkPipeline *out_pipe) {
+  *out_mod = VK_NULL_HANDLE;
+  *out_pipe = VK_NULL_HANDLE;
+
+  VkShaderModuleCreateInfo smci = {0};
+  smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+  smci.codeSize = code_bytes;
+  smci.pCode = code;
+  VkShaderModule mod = VK_NULL_HANDLE;
+  if (vk->p_CreateShaderModule(vk->dev, &smci, NULL, &mod) != VK_SUCCESS) {
+    return -1;
+  }
+
+  VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub_req = {0};
+  sub_req.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
+  sub_req.requiredSubgroupSize = 32u;
+
+  VkComputePipelineCreateInfo cpci = {0};
+  cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+  cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+  cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+  cpci.stage.module = mod;
+  cpci.stage.pName = (entry && entry[0]) ? entry : "main";
+  if (is_coop && vk->has_sub_ctrl) {
+    cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    cpci.stage.pNext = &sub_req;
+  }
+  cpci.layout = vk->pipe_layout;
+
+  VkPipeline pipe = VK_NULL_HANDLE;
+  if (vk->p_CreateComputePipelines(vk->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &pipe) != VK_SUCCESS) {
+    vk->p_DestroyShaderModule(vk->dev, mod, NULL);
+    return -1;
+  }
+
+  *out_mod = mod;
+  *out_pipe = pipe;
+  return 0;
+}
+
 static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
   VkDescriptorSetLayoutBinding bindings[8];
   for (uint32_t i = 0; i < 8; i++) {
@@ -569,6 +694,44 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
     sizeof(ec_p_vk_spv_op_coop_fa2_f16),
   };
 
+  vk->ee_override_count = 0;
+
+  const char *ee_verb_env = getenv("EC_PERCEPTION_EE_VERBOSE");
+  int ee_verbose = (ee_verb_env && ee_verb_env[0] == '1') ? 1 : 0;
+  LlbEeDispatchV2 ee_d2;
+  llb_ee_d2_init(&ee_d2);
+  int ee_active = 0;
+  {
+    const char *ee_env = getenv(LLB_EE_D2_ENV_VAR);
+    if (ee_env && ee_env[0]) {
+      int drc = llb_ee_d2_load(&ee_d2, ee_env);
+      if (drc == EE_D2_OK && ee_d2.active_is_candidate) {
+        const char *exp_lean = getenv("EC_EE_EXPECTED_LEAN_HASH");
+        if (exp_lean && exp_lean[0] &&
+            (!llb_ee_is_lower_hex64(exp_lean) || !llb_ee_ct_eq_hex64(ee_d2.lean_proof_hash, exp_lean))) {
+          if (ee_verbose) {
+            fprintf(stderr, "[ec_perception_vk] EE table '%s' lean_proof_hash_mismatch -> stock SPIR-V fallback\n",
+                    ee_env);
+          }
+          llb_ee_d2_destroy(&ee_d2);
+        } else {
+          ee_active = 1;
+          if (ee_verbose) {
+            fprintf(stderr, "[ec_perception_vk] loaded verified %s (%zu entries, lean=%.16s)\n",
+                    LLB_EE_D2_SCHEMA_VERSION, ee_d2.entry_count, ee_d2.lean_proof_hash);
+          }
+        }
+      } else {
+        if (ee_verbose) {
+          fprintf(stderr, "[ec_perception_vk] EE table '%s' %s (rc=%d) -> stock SPIR-V fallback\n",
+                  ee_env, ee_d2.last_reason[0] ? ee_d2.last_reason : "rejected", drc);
+        }
+        llb_ee_d2_destroy(&ee_d2);
+      }
+    }
+  }
+
+  int rc = 0;
   for (int i = 0; i < PVK_PIPE_COUNT; i++) {
     int is_coop = (i >= PVK_PIPE_COOP_GEMM_F16);
     if (i == PVK_PIPE_COOP_GEMM_F16   && !vk->has_coop_f16)  continue;
@@ -578,11 +741,48 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
     if (i == PVK_PIPE_COOP_CONV2D_F16 && !vk->has_coop_conv) continue;
     if (i == PVK_PIPE_COOP_FA2_F16    && !vk->has_coop_fa2)  continue;
 
-    VkShaderModuleCreateInfo smci = {0};
-    smci.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    smci.codeSize = spv_bytes[i];
-    smci.pCode = spv_code[i];
-    if (vk->p_CreateShaderModule(vk->dev, &smci, NULL, &vk->shaders[i]) != VK_SUCCESS) {
+    int loaded_override = 0;
+    if (ee_active) {
+      const char *slot = pvk_pipe_vision_slot((pvk_pipe_id_t)i);
+      if (slot && llb_ee_d2_is_vision_slot(slot)) {
+        uint32_t *ee_words = NULL;
+        size_t ee_nwords = 0u;
+        if (llb_ee_d2_load_spv(&ee_d2, slot, &ee_words, &ee_nwords)) {
+          uint32_t spv_ver = (ee_nwords >= 2u) ? ee_words[1] : 0u;
+          int tier_match = (i == PVK_PIPE_SPATIAL)
+                             ? (spv_ver < 0x00010600u || vk->has_vk13)
+                             : (is_coop ? (spv_ver >= 0x00010600u) : (spv_ver < 0x00010600u));
+          if (tier_match) {
+            const char *ep = llb_ee_d2_slot_entry_point(&ee_d2, slot);
+            if (pvk_spv_has_compute_entry(ee_words, ee_nwords, ep)) {
+              if (pvk_create_pipe_from_spv(vk, ee_words, ee_nwords * sizeof(uint32_t),
+                                           ep, is_coop, &vk->shaders[i], &vk->pipes[i]) == 0) {
+                vk->ee_override_count++;
+                loaded_override = 1;
+                if (ee_verbose) {
+                  fprintf(stderr, "[ec_perception_vk] active verified EE SPIR-V slot '%s' -> pipe %d (%zu B)\n",
+                          slot, i, ee_nwords * sizeof(uint32_t));
+                }
+              } else if (ee_verbose) {
+                fprintf(stderr, "[ec_perception_vk] Vulkan rejected EE SPIR-V slot '%s' (pipe %d) -> stock fallback\n",
+                        slot, i);
+              }
+            } else if (ee_verbose) {
+              fprintf(stderr, "[ec_perception_vk] invalid SPIR-V/entry for EE slot '%s' (pipe %d) -> stock fallback\n",
+                      slot, i);
+            }
+          }
+          free(ee_words);
+        } else if (ee_verbose && llb_ee_d2_find_entry_const(&ee_d2, slot) != NULL) {
+          fprintf(stderr, "[ec_perception_vk] EE SPIR-V slot '%s' failed magic/SHA-256 -> stock fallback\n", slot);
+        }
+      }
+    }
+
+    if (loaded_override) continue;
+
+    if (pvk_create_pipe_from_spv(vk, spv_code[i], spv_bytes[i], "main",
+                                 is_coop, &vk->shaders[i], &vk->pipes[i]) != 0) {
       if (is_coop) {
         if (i == PVK_PIPE_COOP_GEMM_F16)   vk->has_coop_f16 = 0;
         if (i == PVK_PIPE_COOP_GEMM_BF16)  vk->has_coop_bf16 = 0;
@@ -592,40 +792,13 @@ static int pvk_build_pipelines(ec_p_vk_state_t *vk) {
         if (i == PVK_PIPE_COOP_FA2_F16)    vk->has_coop_fa2 = 0;
         continue;
       }
-      return -1;
-    }
-
-    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sub_req = {0};
-    sub_req.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO;
-    sub_req.requiredSubgroupSize = 32u;
-
-    VkComputePipelineCreateInfo cpci = {0};
-    cpci.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
-    cpci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-    cpci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    cpci.stage.module = vk->shaders[i];
-    cpci.stage.pName = "main";
-    if (is_coop && vk->has_sub_ctrl) {
-      cpci.stage.flags = VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
-      cpci.stage.pNext = &sub_req;
-    }
-    cpci.layout = vk->pipe_layout;
-    if (vk->p_CreateComputePipelines(vk->dev, VK_NULL_HANDLE, 1, &cpci, NULL, &vk->pipes[i]) != VK_SUCCESS) {
-      if (is_coop) {
-        vk->p_DestroyShaderModule(vk->dev, vk->shaders[i], NULL);
-        vk->shaders[i] = VK_NULL_HANDLE;
-        if (i == PVK_PIPE_COOP_GEMM_F16)   vk->has_coop_f16 = 0;
-        if (i == PVK_PIPE_COOP_GEMM_BF16)  vk->has_coop_bf16 = 0;
-        if (i == PVK_PIPE_COOP_GEMM_I8)    vk->has_coop_i8 = 0;
-        if (i == PVK_PIPE_COOP_GEMM_W4A8)  vk->has_coop_w4a8 = 0;
-        if (i == PVK_PIPE_COOP_CONV2D_F16) vk->has_coop_conv = 0;
-        if (i == PVK_PIPE_COOP_FA2_F16)    vk->has_coop_fa2 = 0;
-        continue;
-      }
-      return -1;
+      rc = -1;
+      break;
     }
   }
-  return 0;
+
+  if (ee_active) llb_ee_d2_destroy(&ee_d2);
+  return rc;
 }
 
 // ---------------------------------------------------------------------------
@@ -910,6 +1083,7 @@ int ec_p_vk_init_ctx(ec_p_ctx_t *ctx) {
 
   if (pvk_build_pipelines(vk) != 0) goto fail;
 
+  ctx->dev = EC_P_DEV_VULKAN;
   ctx->hal_ctx = vk;
   if (vk->has_coop_f16 || vk->has_coop_bf16 || vk->has_coop_i8) {
     if (ec_p_vk_malloc(ctx, &vk->coop_scratch, PVK_COOP_SCRATCH) == 0) {
@@ -970,9 +1144,15 @@ void ec_p_vk_sync(ec_p_ctx_t *ctx) {
 }
 
 const char *ec_p_vk_device_name(const ec_p_ctx_t *ctx) {
-  if (!ctx || !ctx->hal_ctx) return "none";
+  if (!ctx || ctx->dev != EC_P_DEV_VULKAN || !ctx->hal_ctx) return "none";
   const ec_p_vk_state_t *vk = (const ec_p_vk_state_t *)ctx->hal_ctx;
   return vk->gpu_name[0] ? vk->gpu_name : "vulkan";
+}
+
+int ec_p_vk_ee_override_count(const ec_p_ctx_t *ctx) {
+  if (!ctx || ctx->dev != EC_P_DEV_VULKAN || !ctx->hal_ctx) return 0;
+  const ec_p_vk_state_t *vk = (const ec_p_vk_state_t *)ctx->hal_ctx;
+  return vk->ee_override_count;
 }
 
 int ec_p_vk_malloc(ec_p_ctx_t *ctx, void **ptr, size_t nbytes) {

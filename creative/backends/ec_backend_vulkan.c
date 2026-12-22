@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
+#include "../../backends/vulkan/llb_ee_vk_override.h"
 
 #ifdef _WIN32
 #include <direct.h>
@@ -967,36 +968,9 @@ int ec_hal_init(void) {
   ec_vk_init_pipe_cache_locked();
 
   {
-    const char *ee_env = getenv(LLB_EE_D2_ENV_VAR);
-    if (ee_env && ee_env[0]) {
-      llb_ee_d2_init(&g_vk.ee_d2);
-      int drc = llb_ee_d2_load(&g_vk.ee_d2, ee_env);
-      if (drc == EE_D2_OK && g_vk.ee_d2.active_is_candidate) {
-        const char *exp_lean = getenv("EC_EE_EXPECTED_LEAN_HASH");
-        if (exp_lean && exp_lean[0] &&
-            (!llb_ee_is_lower_hex64(exp_lean) || !llb_ee_ct_eq_hex64(g_vk.ee_d2.lean_proof_hash, exp_lean))) {
-          g_vk.ee_pipes_fallback++;
-          fprintf(stderr, "[ee-creative-vk] REJECTED %s (lean_proof_hash_mismatch) -> fail-closed stock Vulkan fallback\n",
-                  ee_env);
-          llb_ee_d2_destroy(&g_vk.ee_d2);
-          g_vk.ee_d2_loaded = 0;
-        } else {
-          g_vk.ee_d2_loaded = 1;
-          fprintf(stderr, "[ee-creative-vk] loaded verified %s (%zu entries, lean=%.16s)\n",
-                  LLB_EE_D2_SCHEMA_VERSION, g_vk.ee_d2.entry_count, g_vk.ee_d2.lean_proof_hash);
-        }
-      } else if (drc == EE_D2_FALLBACK_BASELINE) {
-        fprintf(stderr, "[ee-creative-vk] baseline retained by CertifiedGate (%s) -> stock Vulkan\n", ee_env);
-        llb_ee_d2_destroy(&g_vk.ee_d2);
-        g_vk.ee_d2_loaded = 0;
-      } else {
-        g_vk.ee_pipes_fallback++;
-        fprintf(stderr, "[ee-creative-vk] REJECTED %s (%s, rc=%d) -> fail-closed stock Vulkan fallback\n",
-                ee_env, g_vk.ee_d2.last_reason[0] ? g_vk.ee_d2.last_reason : "invalid", drc);
-        llb_ee_d2_destroy(&g_vk.ee_d2);
-        g_vk.ee_d2_loaded = 0;
-      }
-    }
+    int orc = llb_ee_vk_open_env(&g_vk.ee_d2, "ee-creative-vk");
+    g_vk.ee_d2_loaded = (orc > 0) ? 1 : 0;
+    if (orc < 0) g_vk.ee_pipes_fallback++;
   }
 
   VkCommandPoolCreateInfo cpci = {
@@ -1088,20 +1062,16 @@ static int vk_ensure_pipe_locked(ec_vk_pipe_id_t pid) {
   if (g_vk.ee_d2_loaded && spec->ee_key) {
     if (llb_ee_d2_load_spv(&g_vk.ee_d2, spec->ee_key, &ee_words, &ee_nwords)) {
       uint32_t spv_ver = (ee_nwords >= 2u) ? ee_words[1] : 0u;
-      int cap_ok = 1;
-      if (spv_ver >= 0x00010500u) {
-        // SPIR-V 1.5 subgroup overrides require Vulkan 1.2 + compute subgroup arithmetic + minSubgroupSize >= 4
-        cap_ok = (g_vk.props.apiVersion >= VK_API_VERSION_1_2 && g_vk.has_sub_arith && g_vk.min_sub_size >= 4u);
-      } else if (spv_ver >= 0x00010300u) {
-        cap_ok = (g_vk.props.apiVersion >= VK_API_VERSION_1_1);
-      }
       const char *ep = llb_ee_d2_slot_entry_point(&g_vk.ee_d2, spec->ee_key);
-      if (!cap_ok || !ep || !ep[0]) {
+      int cap_ok = llb_ee_vk_spv_version_ok(spv_ver, g_vk.props.apiVersion, g_vk.has_vk13,
+                                            1, g_vk.has_sub_arith, g_vk.min_sub_size);
+      int struct_ok = (ep && ep[0]) ? llb_ee_vk_spv_validate_compute_entry(ee_words, ee_nwords, ep) : 0;
+      if (!cap_ok || !struct_ok) {
         free(ee_words);
         ee_words = NULL;
         g_vk.ee_pipes_fallback++;
-        fprintf(stderr, "[ee-creative-vk] device capability gate skipped EE SPIR-V '%s' (spv=%#x, sub_arith=%d, min_sg=%u) -> stock fallback\n",
-                spec->ee_key, spv_ver, g_vk.has_sub_arith, g_vk.min_sub_size);
+        fprintf(stderr, "[ee-creative-vk] preflight gate skipped EE SPIR-V '%s' (spv=%#x, vk13=%d, sub_arith=%d, min_sg=%u, struct=%d) -> stock fallback\n",
+                spec->ee_key, spv_ver, g_vk.has_vk13, g_vk.has_sub_arith, g_vk.min_sub_size, struct_ok);
       } else {
         spv_code = ee_words;
         spv_bytes = ee_nwords * sizeof(uint32_t);
@@ -2177,13 +2147,13 @@ int ec_launch_adaln_zero(
     float v = 0.0f;
     for (int i = 0; i < dim; i++) { float d = xr[i] - mean; v += d * d; }
     float inv = rsqrtf(v / (float)dim + eps);
-    float *yr = y + (long)r * dim;
+    float *yr = y ? (y + (long)r * dim) : NULL;
     __half *yh = y_f16 ? (y_f16 + (long)r * dim) : NULL;
     for (int i = 0; i < dim; i++) {
       float nrm = (xr[i] - mean) * inv;
       if (norm_mode == 2 && norm_w) nrm *= norm_w[i];
       float out = nrm * (scale ? (1.0f + scale[i]) : 1.0f) + (shift ? shift[i] : 0.0f);
-      yr[i] = out;
+      if (yr) yr[i] = out;
       if (yh) yh[i] = __float2half_rn(out);
     }
   EC_PAR_FOR_END

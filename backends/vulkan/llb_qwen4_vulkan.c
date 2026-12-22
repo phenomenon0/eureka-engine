@@ -26,9 +26,9 @@
 #include <unistd.h>
 
 #include "llb_qwen4_vulkan.h"
+#include "llb_ee_vk_override.h"
 #include "generated/llb_qwen4_vk_spv.h"
 #include "../../host/llb_qwen4_fmt.h"
-#include "../../host/llb_ee_dispatch_v2.h"
 #include "../../tools/clef3/json.h"
 
 // ---- Shared IQ LUTs uploaded once to GPU (11 KiB total) ---------------------
@@ -571,6 +571,11 @@ static void q4_vk_cache_path(const Q4VkCtx* vk, char* out, size_t cap) {
   snprintf(out, cap, "%s/qwen4-vk-v4-%016llx.pcache", dir, (unsigned long long)h);
 }
 
+static inline int q4_vk_env_nonzero(const char* name) {
+  const char* v = getenv(name);
+  return v && atoi(v) != 0;
+}
+
 static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
   memset(vk, 0, sizeof *vk);
   VkApplicationInfo ai = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO };
@@ -611,7 +616,7 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
   vk->api_ver = p2.properties.apiVersion;
   vk->subgroup_size = sgp.subgroupSize ? sgp.subgroupSize : 32;
   vk->ts_period_ns = p2.properties.limits.timestampPeriod;
-  vk->prof_enable = (getenv("LLB_VK_PROF") && atoi(getenv("LLB_VK_PROF")) != 0);
+  vk->prof_enable = q4_vk_env_nonzero("LLB_VK_PROF");
   vkGetPhysicalDeviceMemoryProperties(vk->phys, &vk->mem_props);
 
   for (uint32_t i = 0; i < vk->mem_props.memoryHeapCount; i++) {
@@ -659,7 +664,7 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
 
 #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
   if (has_cm_ext && cmf_q.cooperativeMatrix && vk->subgroup_size == 32u &&
-      !(getenv("LLB_VK_NO_COOPMAT") && atoi(getenv("LLB_VK_NO_COOPMAT")) != 0)) {
+      !q4_vk_env_nonzero("LLB_VK_NO_COOPMAT")) {
     VkPhysicalDeviceCooperativeMatrixPropertiesKHR cmp = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR
     };
@@ -848,45 +853,16 @@ static int q4_vk_init(Q4VkCtx* vk, char* err, size_t err_cap) {
     { q4_vk_spv_cm_q6_k_sp,       sizeof q4_vk_spv_cm_q6_k_sp,       "cm_q6_k_sp" },
   };
   int n_pipes = vk->has_coopmat_i8 ? Q4P_COUNT : Q4P_CORE_COUNT;
+  int has_sub_arith = ((sgp.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0 &&
+                       (sgp.supportedOperations & VK_SUBGROUP_FEATURE_ARITHMETIC_BIT) != 0);
   LlbEeDispatchV2 ee_d2;
-  int ee_d2_active = 0;
-  {
-    const char* ee_dt = getenv(LLB_EE_D2_ENV_VAR);
-    if (ee_dt && *ee_dt) {
-      ee_d2_active = (llb_ee_d2_load(&ee_d2, ee_dt) == EE_D2_OK);
-    }
-  }
+  int ee_d2_active = (llb_ee_vk_open_env(&ee_d2, "ee-qwen4-vk") > 0);
   for (int i = 0; i < n_pipes; i++) {
-    if (ee_d2_active) {
-      char slot_key[128];
-      uint32_t* ov_words = NULL;
-      size_t ov_nwords = 0u;
-      snprintf(slot_key, sizeof slot_key, "qwen4_vulkan_spv:%s", spvs[i].name);
-      if (llb_ee_d2_load_spv(&ee_d2, slot_key, &ov_words, &ov_nwords)) {
-        VkShaderModuleCreateInfo ov_smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
-        ov_smci.codeSize = ov_nwords * sizeof(uint32_t);
-        ov_smci.pCode = ov_words;
-        VkShaderModule ov_sm = VK_NULL_HANDLE;
-        VkPipeline ov_pipe = VK_NULL_HANDLE;
-        if (vkCreateShaderModule(vk->dev, &ov_smci, NULL, &ov_sm) == VK_SUCCESS) {
-          const char* ep = llb_ee_d2_slot_entry_point(&ee_d2, slot_key);
-          VkComputePipelineCreateInfo ov_cp = { .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
-          ov_cp.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
-          ov_cp.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-          ov_cp.stage.module = ov_sm;
-          ov_cp.stage.pName = (ep && *ep) ? ep : "main";
-          ov_cp.layout = vk->layout;
-          if (vkCreateComputePipelines(vk->dev, vk->pcache, 1, &ov_cp, NULL, &ov_pipe) != VK_SUCCESS) {
-            ov_pipe = VK_NULL_HANDLE;
-          }
-          vkDestroyShaderModule(vk->dev, ov_sm, NULL);
-        }
-        free(ov_words);
-        if (ov_pipe != VK_NULL_HANDLE) {
-          vk->pipes[i] = ov_pipe;
-          continue;
-        }
-      }
+    if (ee_d2_active &&
+        llb_ee_vk_try_override_pipe(vk->dev, vk->layout, vk->pcache, vk->api_ver,
+                                    has_sub_arith, vk->subgroup_size,
+                                    &ee_d2, "qwen4_vulkan_spv", spvs[i].name, &vk->pipes[i])) {
+      continue;
     }
     VkShaderModuleCreateInfo smci = { .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
     smci.codeSize = spvs[i].bytes;
@@ -1104,13 +1080,13 @@ static int q4_vk_rt_load(Q4VkRuntime* rt, const char* gguf_path, const char* ple
   rt->ctx_cap = ctx_cap > 0 ? ctx_cap : 8192;
   rt->exact_mode = exact_mode;
   rt->kv_ty = exact_mode ? Q4_TY_F32 : Q4_TY_F16;
-  rt->dump_trace = (getenv("LLB_Q4_TRACE") && atoi(getenv("LLB_Q4_TRACE")) != 0);
+  rt->dump_trace = q4_vk_env_nonzero("LLB_Q4_TRACE");
   double t0 = q4_vk_now_ms();
 
   if (q4_model_open(&rt->meta, gguf_path, ple_path, NULL, 128, err, err_cap) != 0) return -1;
   if (q4_vk_init(&rt->vk, err, err_cap) != 0) return -1;
   rt->use_dp4a = (!exact_mode && rt->vk.has_dp4a) ? 1 : 0;
-  rt->use_graph = !(getenv("LLB_VK_NO_GRAPH") && atoi(getenv("LLB_VK_NO_GRAPH")) != 0);
+  rt->use_graph = !q4_vk_env_nonzero("LLB_VK_NO_GRAPH");
 
   const Q4HParams* hp = &rt->meta.hp;
   int D = hp->n_embd, hc = hp->hc_count, hc_dim = hc * D, hc_lr = hp->hc_low_rank;
@@ -1120,7 +1096,7 @@ static int q4_vk_rt_load(Q4VkRuntime* rt, const char* gguf_path, const char* ple
   if (q4_vk_upload_mat_ex(rt, "token_embd.weight", &rt->tok_embd, 1, 0, err, err_cap)) return -1;
   const Q4GgufTensor* out_t = q4_find_tensor(&rt->meta, "output.weight");
   if (out_t) {
-    int no_bp3 = (getenv("LLB_Q4_NO_BP3") && atoi(getenv("LLB_Q4_NO_BP3")) != 0);
+    int no_bp3 = q4_vk_env_nonzero("LLB_Q4_NO_BP3");
     if (!no_bp3 && rt->use_dp4a && !rt->exact_mode && out_t->ty == Q4_TY_Q6_K &&
         out_t->ne[0] == 2048 && out_t->ne[1] >= 32768) {
       if (q4_vk_upload_lm_bp3(rt, out_t, err, err_cap)) return -1;
@@ -1399,6 +1375,7 @@ static int q4_vk_rt_load(Q4VkRuntime* rt, const char* gguf_path, const char* ple
   if (rt->n_overflow_layers > 0) {
     uint64_t rem = q4_vk_query_free_vram(&rt->vk);
     uint64_t slot_b = (max_exp_slot + 255ull) & ~255ull;
+    if (slot_b == 0) { snprintf(err, err_cap, "invalid zero expert slot size"); return -1; }
     uint64_t pool_target = (rem > (512ull << 20)) ? (rem - (384ull << 20)) : (rem * 70ull / 100ull);
     if (pool_target > (2048ull << 20)) pool_target = (2048ull << 20);
     int n_slots = (int)(pool_target / slot_b);
@@ -2165,7 +2142,7 @@ int llb_qwen4_vulkan_main(int argc, char** argv) {
   int do_info = 0, do_bench = 0, do_serve = 0;
   int bench_pp = 128, bench_tg = 64, bench_reps = 2;
 
-  if (getenv("LLB_EXACT") && atoi(getenv("LLB_EXACT")) != 0) exact_mode = 1;
+  if (q4_vk_env_nonzero("LLB_EXACT")) exact_mode = 1;
   for (int i = 1; i < argc; i++) {
     const char* a = argv[i];
     if (!strcmp(a, "--qwen4")) {
@@ -2246,7 +2223,7 @@ int llb_qwen4_vulkan_main(int argc, char** argv) {
     return 0;
   }
 
-  if (do_serve || (getenv("LLB_SYS1") && atoi(getenv("LLB_SYS1")) != 0)) {
+  if (do_serve || q4_vk_env_nonzero("LLB_SYS1")) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = q4_vk_on_sigusr1;
