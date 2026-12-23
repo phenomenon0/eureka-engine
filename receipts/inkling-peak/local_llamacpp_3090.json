@@ -1,0 +1,240 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3090, 24576 MiB, 580.119.02",
+  "llamacpp_head": "5c9cd370bbf6c9fa4aaf4a73fd28c89df47d6098 (2026-12-22 23:36:01 +0100) CUDA: optimize software UE4M3 and F8_E4M3 to fp32 decode on HIP (#33149)",
+  "target_gguf": "Inkling-2-Mini-UD-Q4_K_M.gguf",
+  "target_gib": 15.47,
+  "draft_gguf": "dspark-Inkling-2-Mini-Q8_0.gguf",
+  "draft_mib": 480.55,
+  "llama_bench_raw": "ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24121 MiB):\nggml_cuda_init: driver 13.0, runtime 13.1\n  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24121 MiB\n| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |\n| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |\n| inkling2_loop ?B Q4_K - Medium |  15.46 GiB |    26.07 B | CUDA       |  99 |   1 |           pp512 |     2346.99 \u00b1 114.25 |\n| inkling2_loop ?B Q4_K - Medium |  15.46 GiB |    26.07 B | CUDA       |  99 |   1 |           tg128 |         90.53 \u00b1 0.48 |\n\nbuild: 5c9cd37 (1)\n",
+  "reps": 3,
+  "modes": {
+    "plain_b1": {
+      "code_128": {
+        "pn": 44,
+        "gn": 128,
+        "prefill_ms": 105.149,
+        "prefill_tok_s": 418.45,
+        "decode_ms": 1374.765,
+        "tok_s": 92.38,
+        "draft_n": 0,
+        "draft_n_accepted": 0,
+        "draft_steps": 0
+      },
+      "math_128": {
+        "pn": 44,
+        "gn": 128,
+        "prefill_ms": 98.081,
+        "prefill_tok_s": 448.61,
+        "decode_ms": 1408.374,
+        "tok_s": 90.17,
+        "draft_n": 0,
+        "draft_n_accepted": 0,
+        "draft_steps": 0
+      },
+      "prose_128": {
+        "pn": 52,
+        "gn": 128,
+        "prefill_ms": 113.126,
+        "prefill_tok_s": 459.66,
+        "decode_ms": 1423.66,
+        "tok_s": 89.21,
+        "draft_n": 0,
+        "draft_n_accepted": 0,
+        "draft_steps": 0
+      },
+      "code_long_256": {
+        "pn": 72,
+        "gn": 256,
+        "prefill_ms": 123.739,
+        "prefill_tok_s": 581.87,
+        "decode_ms": 2863.316,
+        "tok_s": 89.06,
+        "draft_n": 0,
+        "draft_n_accepted": 0,
+        "draft_steps": 0
+      },
+      "code_binsearch_128": {
+        "pn": 46,
+        "gn": 128,
+        "prefill_ms": 100.181,
+        "prefill_tok_s": 459.17,
+        "decode_ms": 1425.856,
+        "tok_s": 89.07,
+        "draft_n": 0,
+        "draft_n_accepted": 0,
+        "draft_steps": 0
+      }
+    },
+    "dspark_n2": {
+      "code_128": {
+        "pn": 44,
+        "gn": 128,
+        "prefill_ms": 108.692,
+        "prefill_tok_s": 404.81,
+        "decode_ms": 1058.053,
+        "tok_s": 120.03,
+        "draft_n": 104,
+        "draft_n_accepted": 74,
+        "draft_steps": 52
+      },
+      "math_128": {
+        "pn": 44,
+        "gn": 128,
+        "prefill_ms": 102.304,
+        "prefill_tok_s": 430.09,
+        "decode_ms": 1172.264,
+        "tok_s": 108.34,
+        "draft_n": 116,
+        "draft_n_accepted": 68,
+        "draft_steps": 58
+      },
+      "prose_128": {
+        "pn": 52,
+        "gn": 128,
+        "prefill_ms": 110.161,
+        "prefill_tok_s": 472.04,
+        "decode_ms": 1396.06,
+        "tok_s": 90.97,
+        "draft_n": 137,
+        "draft_n_accepted": 57,
+        "draft_steps": 69
+      },
+      "code_long_256": {
+        "pn": 72,
+        "gn": 256,
+        "prefill_ms": 117.227,
+        "prefill_tok_s": 614.19,
+        "decode_ms": 2262.352,
+        "tok_s": 112.71,
+        "draft_n": 226,
+        "draft_n_accepted": 142,
+        "draft_steps": 113
+      },
+      "code_binsearch_128": {
+        "pn": 46,
+        "gn": 128,
+        "prefill_ms": 100.122,
+        "prefill_tok_s": 459.44,
+        "decode_ms": 979.944,
+        "tok_s": 129.6,
+        "draft_n": 97,
+        "draft_n_accepted": 78,
+        "draft_steps": 49
+      }
+    },
+    "dspark_n5": {
+      "code_128": {
+        "pn": 44,
+        "gn": 128,
+        "prefill_ms": 105.913,
+        "prefill_tok_s": 415.44,
+        "decode_ms": 1132.771,
+        "tok_s": 112.11,
+        "draft_n": 193,
+        "draft_n_accepted": 88,
+        "draft_steps": 39
+      },
+      "math_128": {
+        "pn": 44,
+        "gn": 128,
+        "prefill_ms": 106.692,
+        "prefill_tok_s": 412.4,
+        "decode_ms": 1376.481,
+        "tok_s": 92.26,
+        "draft_n": 213,
+        "draft_n_accepted": 83,
+        "draft_steps": 44
+      },
+      "prose_128": {
+        "pn": 52,
+        "gn": 128,
+        "prefill_ms": 122.679,
+        "prefill_tok_s": 423.87,
+        "decode_ms": 2027.699,
+        "tok_s": 62.63,
+        "draft_n": 319,
+        "draft_n_accepted": 62,
+        "draft_steps": 65
+      },
+      "code_long_256": {
+        "pn": 72,
+        "gn": 256,
+        "prefill_ms": 121.432,
+        "prefill_tok_s": 592.92,
+        "decode_ms": 2606.134,
+        "tok_s": 97.85,
+        "draft_n": 412,
+        "draft_n_accepted": 172,
+        "draft_steps": 83
+      },
+      "code_binsearch_128": {
+        "pn": 46,
+        "gn": 128,
+        "prefill_ms": 111.741,
+        "prefill_tok_s": 411.67,
+        "decode_ms": 1134.882,
+        "tok_s": 111.91,
+        "draft_n": 172,
+        "draft_n_accepted": 91,
+        "draft_steps": 35
+      }
+    },
+    "dspark_n7": {
+      "code_128": {
+        "pn": 44,
+        "gn": 128,
+        "prefill_ms": 114.199,
+        "prefill_tok_s": 385.29,
+        "decode_ms": 1417.217,
+        "tok_s": 89.61,
+        "draft_n": 254,
+        "draft_n_accepted": 90,
+        "draft_steps": 37
+      },
+      "math_128": {
+        "pn": 44,
+        "gn": 128,
+        "prefill_ms": 103.599,
+        "prefill_tok_s": 424.71,
+        "decode_ms": 1636.411,
+        "tok_s": 77.61,
+        "draft_n": 288,
+        "draft_n_accepted": 84,
+        "draft_steps": 43
+      },
+      "prose_128": {
+        "pn": 52,
+        "gn": 128,
+        "prefill_ms": 113.007,
+        "prefill_tok_s": 460.15,
+        "decode_ms": 2440.334,
+        "tok_s": 52.04,
+        "draft_n": 433,
+        "draft_n_accepted": 63,
+        "draft_steps": 64
+      },
+      "code_long_256": {
+        "pn": 72,
+        "gn": 256,
+        "prefill_ms": 119.712,
+        "prefill_tok_s": 601.44,
+        "decode_ms": 2861.565,
+        "tok_s": 89.11,
+        "draft_n": 517,
+        "draft_n_accepted": 181,
+        "draft_steps": 74
+      },
+      "code_binsearch_128": {
+        "pn": 46,
+        "gn": 128,
+        "prefill_ms": 119.495,
+        "prefill_tok_s": 384.95,
+        "decode_ms": 1276.096,
+        "tok_s": 99.52,
+        "draft_n": 214,
+        "draft_n_accepted": 94,
+        "draft_steps": 32
+      }
+    }
+  }
+}

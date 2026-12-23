@@ -89,6 +89,9 @@ typedef struct {
   CUdevice   dev;
   CUcontext  ctx;
   CUstream   stream;
+  CUstream   stream_aux;
+  CUevent    ev_fork;
+  CUevent    ev_join;
   CUmodule   mod;
   int        sm_maj, sm_min;
   // Core + Roofline Decode/Prefill Kernels (0 B stack spills across sm_75..sm_120!)
@@ -247,6 +250,13 @@ typedef struct {
   CUfunction fn_euq_small_f16_m;
   CUfunction fn_euq_moe_reduce8_m;
   CUfunction fn_euq_flash_gqa_tree_fwht;
+  CUfunction fn_euq_moe_route_select_bucket_m;
+  CUfunction fn_euq_moe_gu_dp4a_m;
+  CUfunction fn_euq_moe_dn_dp4a_m;
+  CUfunction fn_euq_moe_reduce8_sconv4_tree;
+  CUfunction fn_euq_moe_gu_imma_q8_m;
+  CUfunction fn_euq_wo_imma_sconv4_tree;
+  CUfunction fn_euq_qkvrg5_m1_fast;
 } InkCuda;
 
 typedef struct {
@@ -399,6 +409,9 @@ static int ink_cuda_init(InkCuda* ic, char* err, size_t err_cap) {
     snprintf(err, err_cap, "cuStreamCreate failed");
     return -1;
   }
+  if (cuStreamCreate(&ic->stream_aux, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS) ic->stream_aux = NULL;
+  if (cuEventCreate(&ic->ev_fork, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) ic->ev_fork = NULL;
+  if (cuEventCreate(&ic->ev_join, CU_EVENT_DISABLE_TIMING) != CUDA_SUCCESS) ic->ev_join = NULL;
   int maj = 0, min = 0;
   cuDeviceGetAttribute(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, ic->dev);
   cuDeviceGetAttribute(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, ic->dev);
@@ -856,6 +869,13 @@ load_euq_fns:
       { &ic->fn_euq_small_f16_m,             "ink_euq_small_f16_m_kernel" },
       { &ic->fn_euq_moe_reduce8_m,           "ink_euq_moe_reduce8_m_kernel" },
       { &ic->fn_euq_flash_gqa_tree_fwht,     "ink_euq_flash_gqa_tree_fwht_kernel" },
+      { &ic->fn_euq_moe_route_select_bucket_m, "ink_euq_moe_route_select_bucket_m_kernel" },
+      { &ic->fn_euq_moe_gu_dp4a_m,           "ink_euq_moe_gu_dp4a_m_kernel" },
+      { &ic->fn_euq_moe_dn_dp4a_m,           "ink_euq_moe_dn_dp4a_m_kernel" },
+      { &ic->fn_euq_moe_reduce8_sconv4_tree, "ink_euq_moe_reduce8_sconv4_tree_kernel" },
+      { &ic->fn_euq_moe_gu_imma_q8_m,        "ink_euq_moe_gu_imma_q8_m_kernel" },
+      { &ic->fn_euq_wo_imma_sconv4_tree,     "ink_euq_wo_imma_sconv4_tree_kernel" },
+      { &ic->fn_euq_qkvrg5_m1_fast,          "ink_euq_qkvrg5_m1_fast_kernel" },
     };
     for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
       if (cuModuleGetFunction(syms[i].fn, ic->mod_euq, syms[i].name) != CUDA_SUCCESS) {
@@ -874,6 +894,9 @@ static void ink_cuda_destroy(InkCuda* ic) {
   if (ic->mod_euq) { cuModuleUnload(ic->mod_euq); ic->mod_euq = NULL; ic->euq_ready = 0; }
   if (ic->mod_ptc) { cuModuleUnload(ic->mod_ptc); ic->mod_ptc = NULL; ic->ptc_ready = 0; }
   if (ic->mod) { cuModuleUnload(ic->mod); ic->mod = NULL; }
+  if (ic->ev_fork) { cuEventDestroy(ic->ev_fork); ic->ev_fork = NULL; }
+  if (ic->ev_join) { cuEventDestroy(ic->ev_join); ic->ev_join = NULL; }
+  if (ic->stream_aux) { cuStreamDestroy(ic->stream_aux); ic->stream_aux = NULL; }
   if (ic->stream) { cuStreamDestroy(ic->stream); ic->stream = NULL; }
 }
 
@@ -2288,6 +2311,7 @@ typedef struct {
   CUdeviceptr   d_ctrl_cat, d_ctrl_gate;   // [3, MMAX, 2*D], [3, MMAX, 64]
   CUdeviceptr   d_top_idx, d_top_w, d_route_scores, d_moe_in, d_moe_act, d_moe_act_q8, d_moe_out, d_moe_slot_out;
   CUdeviceptr   d_exp_off, d_slot_ids, d_tile_exp, d_tile_beg, d_tile_cnt, d_n_tiles;
+  CUdeviceptr   d_ltile_exp, d_ltile_beg, d_ltile_cnt, d_n_large;
   CUdeviceptr   d_logits, d_part_v, d_part_i, d_argmax_id, d_argmax_val;
   // Universal Exact 2-Stage Cauchy-Schwarz Screened Unembed plane
   CUdeviceptr   d_scr_q, d_scr_sc, d_scr_eps, d_scr_wn, d_scr_hat, d_scr_lmax;
@@ -2310,6 +2334,9 @@ typedef struct {
   int                      dspark_screen_bits;// 1 (Q1H) or 2 (Q2H) for DSpark-EUQ
   int                      dspark_k_cand;     // 128 or 256 (0=auto)
   int                      dspark_tree_max_n; // 8, 12, or 16
+  int                      dspark_beam_width; // 1..4 (default 4; configurable via LLB_INK_DSPARK_BEAM)
+  float                    dspark_adaptive_ratio; // 0.0f..1.0f (default 0.0f; LLB_INK_DSPARK_RATIO)
+  int                      moe_split_thr;     // Hybrid MoE DP4A/IMMA cutoff (default 3; LLB_INK_MOE_SPLIT_THR)
   int                      draft_4l_mode;     // 1 = 4-visit KV-borrowing self-drafter (0 B extra KV)
   int                      draft_4l_k;        // K draft tokens per round (default 4, range 2..7)
   CUdeviceptr              d_4l_pos;
@@ -2901,6 +2928,7 @@ static void ink_rt_free(InkGpuRuntime* rt) {
     &rt->d_ctrl_cat, &rt->d_ctrl_gate, &rt->d_top_idx, &rt->d_top_w, &rt->d_route_scores,
     &rt->d_moe_in, &rt->d_moe_act, &rt->d_moe_act_q8, &rt->d_moe_out, &rt->d_moe_slot_out,
     &rt->d_exp_off, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles,
+    &rt->d_ltile_exp, &rt->d_ltile_beg, &rt->d_ltile_cnt, &rt->d_n_large,
     &rt->d_logits, &rt->d_part_v, &rt->d_part_i, &rt->d_argmax_id, &rt->d_argmax_val,
     &rt->d_scr_q, &rt->d_scr_sc, &rt->d_scr_eps, &rt->d_scr_wn, &rt->d_scr_hat, &rt->d_scr_lmax,
     &rt->d_ptc_x16[0], &rt->d_ptc_x16[1], &rt->d_ptc_x16[2],
@@ -3607,10 +3635,25 @@ static int ink_rt_load(InkGpuRuntime* rt, const char* path, int ctx_cap, char* e
   rt->d_moe_slot_out = ink_dalloc(128ull * 8 * INK_HIDDEN * 4);
   rt->d_exp_off  = ink_dalloc(129 * 4);
   rt->d_slot_ids = ink_dalloc((size_t)MMAX * 8 * 4);
-  rt->d_tile_exp = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
-  rt->d_tile_beg = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
-  rt->d_tile_cnt = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
-  rt->d_n_tiles  = ink_dalloc(4);
+  rt->d_tile_exp  = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
+  rt->d_tile_beg  = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
+  rt->d_tile_cnt  = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
+  rt->d_n_tiles   = ink_dalloc(4);
+  rt->d_ltile_exp = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
+  rt->d_ltile_beg = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
+  rt->d_ltile_cnt = ink_dalloc((size_t)(MMAX * 8 + 128) * 4);
+  rt->d_n_large   = ink_dalloc(4);
+  rt->dspark_beam_width = 4;
+  rt->dspark_adaptive_ratio = 0.0f;
+  rt->moe_split_thr = 3;
+  {
+    const char* b_env = getenv("LLB_INK_DSPARK_BEAM");
+    if (b_env && atoi(b_env) >= 1 && atoi(b_env) <= 4) rt->dspark_beam_width = atoi(b_env);
+    const char* r_env = getenv("LLB_INK_DSPARK_RATIO");
+    if (r_env && *r_env) rt->dspark_adaptive_ratio = (float)atof(r_env);
+    const char* s_env = getenv("LLB_INK_MOE_SPLIT_THR");
+    if (s_env && *s_env) rt->moe_split_thr = atoi(s_env);
+  }
   // Only allocate 16 rows of logits (12.8 MB instead of 103 MB!) unless larger batch requests full logits
   rt->d_logits   = ink_dalloc(16ull * rt->meta.cfg.vocab_padded * 4);
   rt->d_part_v   = ink_dalloc(1024 * 4);
@@ -4175,11 +4218,12 @@ static void ink_rt_emit_visit_euq(
       xq_v = is_swa ? q0 : q2;
     } else {
       int swa_a = is_swa, d_a = D, d2 = 2 * D, n_ch3 = 3, hb = attn_hblk;
+      unsigned b_res = (D == 2304) ? 576u : 256u;
       InkDepthPtrsHost bst_copy = *bank_stp;
       CUdeviceptr mq_p = rt->d_msg_queries[ip - c->core_start];
       void* a0[] = { &stp, (void*)&L->q_attn_res->ptr, &swa_a, &bst_copy, &mq_p,
         &rt->d_mixed, &rt->d_msgs, &rt->d_ctrl_cat, &M, &d_a };
-      cuLaunchKernel(rt->ic.fn_attn_res_3x_cat_rms, (unsigned)M, 4, 1, 256, 1, 1, 0, rt->ic.stream, a0, NULL);
+      cuLaunchKernel(rt->ic.fn_attn_res_3x_cat_rms, (unsigned)M, 4, 1, b_res, 1, 1, 0, rt->ic.stream, a0, NULL);
       int use_f16 = (!rt->exact_mode && L->c_attn_wd_f16 && L->c_attn_wg_f16 && L->c_attn_wf_f16) ? 1 : 0;
       if (use_f16) {
         void* a1[] = { &rt->d_ctrl_cat, (void*)&L->c_attn_wd_f16, (void*)&L->c_k_wd_f16, (void*)&L->c_v_wd_f16,
@@ -4200,10 +4244,10 @@ static void ink_rt_emit_visit_euq(
         &wg0, &wg1, &wg2, &wf0, &wf1, &wf2,
         &rt->d_inp0, &rt->d_inp1, &rt->d_inp2,
         &M, &n_ch3, &d_a, &use_f16 };
-      cuLaunchKernel(rt->ic.fn_euq_ctrl_apply_f16, (unsigned)((D + 31) / 32), (unsigned)(3 * M), 1, 128, 1, 1, 0, rt->ic.stream, a2, NULL);
+      cuLaunchKernel(rt->ic.fn_euq_ctrl_apply_f16, (unsigned)((D + 31) / 32), 3, 1, 256, 1, 1, 0, rt->ic.stream, a2, NULL);
       void* a3[] = { &rt->d_inp0, &rt->d_inp1, &rt->d_inp2, &nw_q, &nw_k, &nw_v,
         &rt->d_xq0, &rt->d_xq1, &rt->d_xq2, &M, &d_a, &eps, &hb, &seed };
-      cuLaunchKernel(rt->ic.fn_euq_rms_nch_fwht_q8, (unsigned)M, 3, 1, 256, 1, 1, 0, rt->ic.stream, a3, NULL);
+      cuLaunchKernel(rt->ic.fn_euq_rms_nch_fwht_q8, (unsigned)M, 3, 1, b_res, 1, 1, 0, rt->ic.stream, a3, NULL);
       in_q = rt->d_inp0; in_k = rt->d_inp1; in_v = rt->d_inp2;
       xq_q = rt->d_xq0;  xq_k = rt->d_xq1;  xq_v = rt->d_xq2;
     }
@@ -4220,7 +4264,67 @@ static void ink_rt_emit_visit_euq(
   const int v_exact = (rt->verify_exact && tree_ptr != 0);
   {
     int d_a = D;
-    if (M == 1 || rt->ic.sm_maj < 8 || v_exact) {
+    const int can_fork = (rt->ic.stream_aux && rt->ic.ev_fork && rt->ic.ev_join);
+    int all_euq4_qkv = (L->wq && L->wk && L->wv && L->wr && L->wg
+      && (L->wq->euq_fmt == 20 || L->wq->euq_fmt == 22)
+      && (L->wk->euq_fmt == 20 || L->wk->euq_fmt == 22)
+      && (L->wv->euq_fmt == 20 || L->wv->euq_fmt == 22)
+      && (L->wr->euq_fmt == 20 || L->wr->euq_fmt == 22)
+      && (L->wg->euq_fmt == 20 || L->wg->euq_fmt == 22));
+    if (M == 1 && !rt->exact_mode && !v_exact && all_euq4_qkv) {
+      // M=1 2x-Occupancy 536-CTA pure-EUQ Q/K/V/R/G on stream || ws/kd/vd small_f16 on stream_aux!
+      InkEuqProj8Host p8; memset(&p8, 0, sizeof p8);
+      const InkDevTensor* ws5[5] = { L->wq, L->wk, L->wv, L->wr, L->wg };
+      CUdeviceptr os5[5]  = { rt->d_q, rt->d_k, rt->d_v, rt->d_r, rt->d_gate };
+      CUdeviceptr xqs5[5] = { xq_q, xq_k, xq_v, xq_q, xq_q };
+      int np = 0, off = 0;
+      for (int i = 0; i < 5; i++) {
+        int nr = (int)ws5[i]->rows;
+        InkEuqMatDescHost md; memset(&md, 0, sizeof md);
+        md.p0 = (uint64_t)ws5[i]->ptr; md.p1 = (uint64_t)ws5[i]->ptr1; md.p2 = (uint64_t)ws5[i]->ptr2;
+        md.out = (uint64_t)os5[i]; md.xq = (uint64_t)xqs5[i]; md.x_f32 = 0ull;
+        md.n_rows = nr; md.row_off = off;
+        md.fmt = ws5[i]->euq_fmt; md.codebook_id = ws5[i]->codebook_id;
+        md.group_size = ws5[i]->group_size > 0 ? ws5[i]->group_size : 64;
+        p8.d[np++] = md;
+        off += (nr + 15) & ~15;
+      }
+      p8.n_proj = np; p8.total_rows = off;
+
+      InkEuqSmall3Host sm3; memset(&sm3, 0, sizeof sm3);
+      int ns = 0, soff = 0;
+      const InkDevTensor* sm_t[3] = { L->ws, (!is_swa ? L->kd_proj : NULL), (!is_swa ? L->vd_proj : NULL) };
+      CUdeviceptr sm_f16[3] = { L->ws_f16, L->kd_proj_f16, L->vd_proj_f16 };
+      CUdeviceptr sm_x[3]   = { in_q, in_k, in_v };
+      CUdeviceptr sm_o[3]   = { rt->d_sinks, rt->d_k_dyn, rt->d_v_dyn };
+      for (int i = 0; i < 3; i++) {
+        if (!sm_t[i]) continue;
+        int uf = (sm_f16[i] != 0) ? 1 : 0;
+        int nr = (int)sm_t[i]->rows;
+        sm3.w[ns] = uf ? (uint64_t)sm_f16[i] : (uint64_t)sm_t[i]->ptr;
+        sm3.x[ns] = (uint64_t)sm_x[i]; sm3.out[ns] = (uint64_t)sm_o[i];
+        sm3.n_rows[ns] = nr; sm3.row_off[ns] = soff; sm3.is_f16[ns] = uf;
+        soff += nr; ns++;
+      }
+      sm3.n_proj = ns; sm3.total_rows = soff;
+
+      if (soff > 0 && can_fork) {
+        cuEventRecord(rt->ic.ev_fork, rt->ic.stream);
+        cuStreamWaitEvent(rt->ic.stream_aux, rt->ic.ev_fork, 0);
+        void* asm3[] = { &sm3, &M, &d_a };
+        cuLaunchKernel(rt->ic.fn_euq_small_f16_m, (unsigned)soff, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream_aux, asm3, NULL);
+        cuEventRecord(rt->ic.ev_join, rt->ic.stream_aux);
+      }
+      void* am[] = { &p8, &xq_q, &M, &d_a };
+      cuLaunchKernel(rt->ic.fn_euq_qkvrg5_m1_fast, (unsigned)((off + 15) / 16), (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, am, NULL);
+      if (soff > 0) {
+        if (can_fork) cuStreamWaitEvent(rt->ic.stream, rt->ic.ev_join, 0);
+        else {
+          void* asm3[] = { &sm3, &M, &d_a };
+          cuLaunchKernel(rt->ic.fn_euq_small_f16_m, (unsigned)soff, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, asm3, NULL);
+        }
+      }
+    } else if (M == 1 || rt->ic.sm_maj < 8 || v_exact) {
       InkEuqProj8Host p8; memset(&p8, 0, sizeof p8);
       // Put small FP16 projections FIRST (Wave 0!) so their 36-iter loop hides behind EUQ Waves 0..3!
       const InkDevTensor* ws[8] = {
@@ -4255,7 +4359,7 @@ static void ink_rt_emit_visit_euq(
       void* am[] = { &p8, &xq_q, &in_q, &M, &d_a };
       cuLaunchKernel(rt->ic.fn_euq_qkvrg8_m1, (unsigned)((off + 31) / 32), (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, am, NULL);
     } else {
-      // M >= 2: pure 5-proj EUQ IMMA (0 F32 stall!) + 1-CTA/row 256-thread FP16 small-proj launch!
+      // M >= 2: pure 5-proj EUQ IMMA on stream || 128T/row FP16 small-proj on stream_aux (0.000 ms hidden!)
       InkEuqProj8Host p8; memset(&p8, 0, sizeof p8);
       const InkDevTensor* ws5[5] = { L->wq, L->wk, L->wv, L->wr, L->wg };
       CUdeviceptr os5[5]  = { rt->d_q, rt->d_k, rt->d_v, rt->d_r, rt->d_gate };
@@ -4274,8 +4378,6 @@ static void ink_rt_emit_visit_euq(
         off += (nr + 15) & ~15; // keep every row_off 16-aligned for 16-row IMMA tiles
       }
       p8.n_proj = np; p8.total_rows = off;
-      void* am[] = { &p8, &xq_q, &in_q, &M, &d_a };
-      cuLaunchKernel(rt->ic.fn_euq_qkvrg8_imma_m, (unsigned)((off + 15) / 16), (unsigned)((M + 15) / 16), 1, 64, 1, 1, 0, rt->ic.stream, am, NULL);
 
       InkEuqSmall3Host sm3; memset(&sm3, 0, sizeof sm3);
       int ns = 0, soff = 0;
@@ -4297,9 +4399,21 @@ static void ink_rt_emit_visit_euq(
         ns++;
       }
       sm3.n_proj = ns; sm3.total_rows = soff;
-      if (soff > 0) {
+      if (soff > 0 && can_fork) {
+        cuEventRecord(rt->ic.ev_fork, rt->ic.stream);
+        cuStreamWaitEvent(rt->ic.stream_aux, rt->ic.ev_fork, 0);
         void* asm3[] = { &sm3, &M, &d_a };
-        cuLaunchKernel(rt->ic.fn_euq_small_f16_m, (unsigned)soff, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, asm3, NULL);
+        cuLaunchKernel(rt->ic.fn_euq_small_f16_m, (unsigned)soff, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream_aux, asm3, NULL);
+        cuEventRecord(rt->ic.ev_join, rt->ic.stream_aux);
+      }
+      void* am[] = { &p8, &xq_q, &in_q, &M, &d_a };
+      cuLaunchKernel(rt->ic.fn_euq_qkvrg8_imma_m, (unsigned)((off + 15) / 16), (unsigned)((M + 15) / 16), 1, 64, 1, 1, 0, rt->ic.stream, am, NULL);
+      if (soff > 0) {
+        if (can_fork) cuStreamWaitEvent(rt->ic.stream, rt->ic.ev_join, 0);
+        else {
+          void* asm3[] = { &sm3, &M, &d_a };
+          cuLaunchKernel(rt->ic.fn_euq_small_f16_m, (unsigned)soff, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, asm3, NULL);
+        }
       }
     }
   }
@@ -4317,12 +4431,11 @@ static void ink_rt_emit_visit_euq(
       CUdeviceptr sc_v = rt->d_stage_sconv + (size_t)v * INK_DS_MAX_TREE * 6656 * 4;
       void* apqt[] = { &rt->d_q, &qsc_p, &qsc_n, &rt->d_k, &rt->d_v, (void*)&L->d_swk, (void*)&L->d_swv,
         &k_dyn_p, &v_dyn_p, &rt->conv_k[v], &rt->conv_v[v], &rt->d_r, &rsc_p, &rsc_n,
-        &sk_v, &sv_v, &sc_v, &tree_ptr, &swa_a, &pos0, &dpos_ptr, &M };
+        &sk_v, &sv_v, &sc_v, &tree_ptr, &swa_a, &pos0, &dpos_ptr, &M,
+        (void*)&L->relp->ptr, &rt->d_rel_tbl };
       cuLaunchKernel(rt->ic.fn_post_qkv_tree, 64, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, apqt, NULL);
       ink_prof_mark(rt, 2);
 
-      void* art[] = { &rt->d_r, (void*)&L->relp->ptr, &rt->d_rel_tbl, &M };
-      cuLaunchKernel(rt->ic.fn_rel_table, 24, (unsigned)M, 1, 256, 1, 1, 0, rt->ic.stream, art, NULL);
       void* aft[] = { &rt->d_q, &rt->d_rel_tbl, &rt->d_sinks, &rt->d_gate, &rt->kv_k[v], &rt->kv_v[v],
         &sk_v, &sv_v, &tree_ptr, &kvc_a, &swa_a, &pos0, &dpos_ptr, &rt->d_xq0, &M, &whb, &seed };
       cuLaunchKernel(rt->ic.fn_euq_flash_gqa_tree_fwht, 24, (unsigned)M, 1, 256, 1, 1, 0, rt->ic.stream, aft, NULL);
@@ -4399,6 +4512,18 @@ static void ink_rt_emit_visit_euq(
     cuLaunchKernel(rt->ic.fn_euq_gemv_m1_fast, (unsigned)((n_wo + 7) / 8), 1, 1, 128, 1, 1, 0, rt->ic.stream, awo, NULL);
   } else if (M == 1 && !tree_ptr && L->d_pac) {
     ink_euq_launch_mat_m(rt, L->wo, rt->d_xq0, rt->d_o_out, 1, add_res, L->d_pac, rt->conv_a[v], rt->d_x);
+  } else if (tree_ptr != 0 && M >= 2 && M <= 16 && rt->ic.sm_maj >= 8 && !rt->exact_mode && !v_exact
+             && L->wo && (L->wo->euq_fmt == 20 || L->wo->euq_fmt == 22)) {
+    int n_wo = (int)L->wo->rows, k_wo = (int)L->wo->cols;
+    int f_wo = L->wo->euq_fmt, cb_wo = L->wo->codebook_id;
+    int gs_wo = L->wo->group_size > 0 ? L->wo->group_size : 64;
+    CUdeviceptr sc_v   = L->d_pac ? (rt->d_stage_sconv + (size_t)v * INK_DS_MAX_TREE * 6656 * 4) : 0;
+    CUdeviceptr swp_p  = L->d_pac ? L->d_pac : 0;
+    CUdeviceptr hist_p = L->d_pac ? rt->conv_a[v] : 0;
+    int ch_off = 2048;
+    void* awo[] = { (void*)&L->wo->ptr, (void*)&L->wo->ptr1, &f_wo, &cb_wo, &gs_wo,
+      &rt->d_xq0, &swp_p, &hist_p, &rt->d_x, &sc_v, &ch_off, &tree_ptr, &M, &n_wo, &k_wo, &add_res };
+    cuLaunchKernel(rt->ic.fn_euq_wo_imma_sconv4_tree, (unsigned)((n_wo + 15) / 16), 1, 1, 128, 1, 1, 0, rt->ic.stream, awo, NULL);
   } else {
     if (v_exact && L->wo && L->wo->is_euq) {
       int n_wo = (int)L->wo->rows, k_wo = (int)L->wo->cols, add0 = 0;
@@ -4465,10 +4590,10 @@ static void ink_rt_emit_visit_euq(
         &wg0, &nul, &nul, &wf0, &nul, &nul,
         &rt->d_moe_in, &nul, &nul,
         &M, &n_ch1, &d_a, &use_f16 };
-      cuLaunchKernel(rt->ic.fn_euq_ctrl_apply_f16, (unsigned)((D + 31) / 32), (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, a2, NULL);
+      cuLaunchKernel(rt->ic.fn_euq_ctrl_apply_f16, (unsigned)((D + 31) / 32), 1, 1, 256, 1, 1, 0, rt->ic.stream, a2, NULL);
       void* a3[] = { &rt->d_moe_in, &nul, &nul, &paln_p, &nul, &nul,
         &rt->d_xq0, &nul, &nul, &M, &d_a, &eps, &hb, &seed };
-      cuLaunchKernel(rt->ic.fn_euq_rms_nch_fwht_q8, (unsigned)M, 1, 1, 256, 1, 1, 0, rt->ic.stream, a3, NULL);
+      cuLaunchKernel(rt->ic.fn_euq_rms_nch_fwht_q8, (unsigned)M, 1, 1, b_res, 1, 1, 0, rt->ic.stream, a3, NULL);
     } else {
       int one_q = 1, d_a = D, hb = gu_hblk;
       unsigned b_res = (D == 2304) ? 576u : 256u;
@@ -4481,24 +4606,43 @@ static void ink_rt_emit_visit_euq(
   }
   ink_prof_mark(rt, 0);
 
-  // ---- 6. Router + EUQ Top-8 MoE (82-SM Roofline M=1 OR Deterministic Bucketed IMMA Verify!) ----
+  // ---- 6. Router + EUQ Top-8 MoE (82-SM Roofline M=1 | 128B DP4A M=2..16 | IMMA Prefill M>16) ----
   if (L->rw && L->rb) {
     float rsc_f = c->route_scale;
     int d_a = D;
+    int bucket_done = 0;
+    int want_bucket = (!((M == 1 && !tree_ptr) || v_exact) && M >= 2 && M <= 16 && !rt->exact_mode && c->n_experts <= 128);
+    int split_thr = (rt->ic.sm_maj >= 8 && rt->moe_split_thr > 0) ? rt->moe_split_thr : 0;
     if (M <= 16 && !rt->exact_mode && L->rw_f16 && rt->ic.ptc_ready) {
       void* arp[] = { &rt->d_moe_in, (void*)&L->rw_f16, &rt->d_route_scores, &M, &d_a };
-      void* ars[] = { &rt->d_route_scores, (void*)&L->rb->ptr, &rt->d_top_idx, &rt->d_top_w, &rsc_f, &M };
       cuLaunchKernel(rt->ic.fn_euq_moe_route_f16_part, 128, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, arp, NULL);
-      cuLaunchKernel(rt->ic.fn_ptc_moe_route_f32_select, (unsigned)M, 1, 1, 32, 1, 1, 0, rt->ic.stream, ars, NULL);
+      if (want_bucket) {
+        void* arsb[] = { &rt->d_route_scores, (void*)&L->rb->ptr, &rt->d_top_idx, &rt->d_top_w,
+          &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles,
+          &rt->d_ltile_exp, &rt->d_ltile_beg, &rt->d_ltile_cnt, &rt->d_n_large, &rsc_f, &M, &split_thr };
+        cuLaunchKernel(rt->ic.fn_euq_moe_route_select_bucket_m, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, arsb, NULL);
+        bucket_done = 1;
+      } else {
+        void* ars[] = { &rt->d_route_scores, (void*)&L->rb->ptr, &rt->d_top_idx, &rt->d_top_w, &rsc_f, &M };
+        cuLaunchKernel(rt->ic.fn_ptc_moe_route_f32_select, (unsigned)M, 1, 1, 32, 1, 1, 0, rt->ic.stream, ars, NULL);
+      }
     } else if (M == 1) {
       void* arf[] = { &rt->d_moe_in, (void*)&L->rw->ptr, (void*)&L->rb->ptr, &rt->d_route_scores,
         &rt->d_top_idx, &rt->d_top_w, &rt->d_sync_cnt, &rsc_f, &d_a };
       cuLaunchKernel(rt->ic.fn_moe_route_m1_fused, 128, 1, 1, 192, 1, 1, 0, rt->ic.stream, arf, NULL);
     } else if (M <= 16 && rt->ic.ptc_ready) {
       void* arp[] = { &rt->d_moe_in, (void*)&L->rw->ptr, &rt->d_route_scores, &M, &d_a };
-      void* ars[] = { &rt->d_route_scores, (void*)&L->rb->ptr, &rt->d_top_idx, &rt->d_top_w, &rsc_f, &M };
       cuLaunchKernel(rt->ic.fn_ptc_moe_route_f32_part, 128, 1, 1, 128, 1, 1, 0, rt->ic.stream, arp, NULL);
-      cuLaunchKernel(rt->ic.fn_ptc_moe_route_f32_select, (unsigned)M, 1, 1, 32, 1, 1, 0, rt->ic.stream, ars, NULL);
+      if (want_bucket) {
+        void* arsb[] = { &rt->d_route_scores, (void*)&L->rb->ptr, &rt->d_top_idx, &rt->d_top_w,
+          &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles,
+          &rt->d_ltile_exp, &rt->d_ltile_beg, &rt->d_ltile_cnt, &rt->d_n_large, &rsc_f, &M, &split_thr };
+        cuLaunchKernel(rt->ic.fn_euq_moe_route_select_bucket_m, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, arsb, NULL);
+        bucket_done = 1;
+      } else {
+        void* ars[] = { &rt->d_route_scores, (void*)&L->rb->ptr, &rt->d_top_idx, &rt->d_top_w, &rsc_f, &M };
+        cuLaunchKernel(rt->ic.fn_ptc_moe_route_f32_select, (unsigned)M, 1, 1, 32, 1, 1, 0, rt->ic.stream, ars, NULL);
+      }
     } else if (use_ptc_pf && M >= 128) {
       void* artc[] = { &rt->d_moe_in, (void*)&L->rw->ptr, (void*)&L->rb->ptr, &rt->d_top_idx, &rt->d_top_w, &rsc_f, &M, &d_a };
       cuLaunchKernel(rt->ic.fn_ptc_moe_route_tc, (unsigned)((M + 63) / 64), 1, 1, 256, 1, 1, 0, rt->ic.stream, artc, NULL);
@@ -4529,11 +4673,11 @@ static void ink_rt_emit_visit_euq(
         CUdeviceptr cm_p  = L->d_pmc ? rt->conv_m[v] : 0;
         CUdeviceptr rx_p  = L->d_pmc ? rt->d_x : 0;
         void* adn[] = { &dn_d, &rt->d_top_idx, &rt->d_top_w, &rt->d_moe_act_q8, &rt->d_moe_out, &M, &add1, &pmc_p, &cm_p, &rx_p };
-        cuLaunchKernel(rt->ic.fn_euq_moe_dn_m1_fast, (unsigned)((dn_d.n_out + 3) / 4), 1, 1, 256, 1, 1, 0, rt->ic.stream, adn, NULL);
+        cuLaunchKernel(rt->ic.fn_euq_moe_dn_m1_fast, (unsigned)((dn_d.n_out + 7) / 8), 1, 1, 256, 1, 1, 0, rt->ic.stream, adn, NULL);
       } else {
         int add0 = 0;
         void* adn[] = { &dn_d, &rt->d_top_idx, &rt->d_top_w, &rt->d_moe_act_q8, &rt->d_moe_out, &M, &add0, &nul, &nul, &nul };
-        cuLaunchKernel(rt->ic.fn_euq_moe_dn_m1_fast, (unsigned)((dn_d.n_out + 3) / 4), (unsigned)M, 1, 256, 1, 1, 0, rt->ic.stream, adn, NULL);
+        cuLaunchKernel(rt->ic.fn_euq_moe_dn_m1_fast, (unsigned)((dn_d.n_out + 7) / 8), (unsigned)M, 1, 256, 1, 1, 0, rt->ic.stream, adn, NULL);
         if (L->d_pmc) {
           int add1 = 1;
           CUdeviceptr sc_v = rt->d_stage_sconv + (size_t)v * INK_DS_MAX_TREE * 6656 * 4;
@@ -4543,9 +4687,81 @@ static void ink_rt_emit_visit_euq(
         }
       }
       ink_prof_mark(rt, 7);
+    } else if (M >= 2 && M <= 16 && !rt->exact_mode && dn_hblk == 64 && c->n_experts <= 128) {
+      if (!bucket_done) {
+        void* abk[] = { &rt->d_top_idx, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &M, &n_exp };
+        cuLaunchKernel(rt->ic.fn_euq_moe_bucket_m, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, abk, NULL);
+      }
+      int max_tiles = (m8 < 128) ? m8 : 128;
+      int use_split = (bucket_done && split_thr > 0 && rt->ic.sm_maj >= 8);
+      int max_large = use_split ? (m8 / split_thr) : 0;
+      if (max_large > 128) max_large = 128;
+      int dh = dn_hblk;
+      int do_fork_moe = (use_split && max_large > 0 && split_thr > 1 && rt->ic.stream_aux && rt->ic.ev_fork && rt->ic.ev_join && !rt->prof_enable);
+      if (do_fork_moe) {
+        // 2-Stream Parallel CUDA Graph Fork-Join: small DP4A (GU->DN) || large IMMA (GU->DN)!
+        // Disjoint expert slots => ZERO race, overlaps IMMA wave-tails with DP4A across 82 SMs!
+        cuEventRecord(rt->ic.ev_fork, rt->ic.stream);
+        cuStreamWaitEvent(rt->ic.stream_aux, rt->ic.ev_fork, 0);
+        void* agul[] = { &gu_d, &rt->d_slot_ids, &rt->d_ltile_exp, &rt->d_ltile_beg, &rt->d_ltile_cnt, &rt->d_n_large,
+          &rt->d_xq0, &rt->d_moe_act_q8, &dh, &seed };
+        cuLaunchKernel(rt->ic.fn_euq_moe_gu_imma_q8_m, (unsigned)((gu_d.n_out + 63) / 64), (unsigned)max_large, 1, 256, 1, 1, 0, rt->ic.stream_aux, agul, NULL);
+        void* adnl[] = { &dn_d, &rt->d_slot_ids, &rt->d_ltile_exp, &rt->d_ltile_beg, &rt->d_ltile_cnt, &rt->d_n_large,
+          &rt->d_top_w, &rt->d_moe_act_q8, &rt->d_moe_slot_out };
+        cuLaunchKernel(rt->ic.fn_euq_moe_dn_imma_det_m, (unsigned)((dn_d.n_out + 63) / 64), (unsigned)max_large, 1, 128, 1, 1, 0, rt->ic.stream_aux, adnl, NULL);
+        cuEventRecord(rt->ic.ev_join, rt->ic.stream_aux);
+
+        void* agu[] = { &gu_d, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles,
+          &rt->d_xq0, &rt->d_moe_act_q8, &dh, &seed };
+        cuLaunchKernel(rt->ic.fn_euq_moe_gu_dp4a_m, (unsigned)((gu_d.n_out + 63) / 64), (unsigned)max_tiles, 1, 256, 1, 1, 0, rt->ic.stream, agu, NULL);
+        void* adn[] = { &dn_d, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles,
+          &rt->d_top_w, &rt->d_moe_act_q8, &rt->d_moe_slot_out };
+        cuLaunchKernel(rt->ic.fn_euq_moe_dn_dp4a_m, (unsigned)((dn_d.n_out + 31) / 32), (unsigned)max_tiles, 1, 256, 1, 1, 0, rt->ic.stream, adn, NULL);
+        cuStreamWaitEvent(rt->ic.stream, rt->ic.ev_join, 0);
+      } else {
+        if (!use_split || split_thr > 1) {
+          void* agu[] = { &gu_d, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles,
+            &rt->d_xq0, &rt->d_moe_act_q8, &dh, &seed };
+          cuLaunchKernel(rt->ic.fn_euq_moe_gu_dp4a_m, (unsigned)((gu_d.n_out + 63) / 64), (unsigned)max_tiles, 1, 256, 1, 1, 0, rt->ic.stream, agu, NULL);
+        }
+        if (use_split && max_large > 0) {
+          void* agul[] = { &gu_d, &rt->d_slot_ids, &rt->d_ltile_exp, &rt->d_ltile_beg, &rt->d_ltile_cnt, &rt->d_n_large,
+            &rt->d_xq0, &rt->d_moe_act_q8, &dh, &seed };
+          cuLaunchKernel(rt->ic.fn_euq_moe_gu_imma_q8_m, (unsigned)((gu_d.n_out + 63) / 64), (unsigned)max_large, 1, 256, 1, 1, 0, rt->ic.stream, agul, NULL);
+        }
+        ink_prof_mark(rt, 6);
+        if (!use_split || split_thr > 1) {
+          void* adn[] = { &dn_d, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles,
+            &rt->d_top_w, &rt->d_moe_act_q8, &rt->d_moe_slot_out };
+          cuLaunchKernel(rt->ic.fn_euq_moe_dn_dp4a_m, (unsigned)((dn_d.n_out + 31) / 32), (unsigned)max_tiles, 1, 256, 1, 1, 0, rt->ic.stream, adn, NULL);
+        }
+        if (use_split && max_large > 0) {
+          void* adnl[] = { &dn_d, &rt->d_slot_ids, &rt->d_ltile_exp, &rt->d_ltile_beg, &rt->d_ltile_cnt, &rt->d_n_large,
+            &rt->d_top_w, &rt->d_moe_act_q8, &rt->d_moe_slot_out };
+          cuLaunchKernel(rt->ic.fn_euq_moe_dn_imma_det_m, (unsigned)((dn_d.n_out + 63) / 64), (unsigned)max_large, 1, 128, 1, 1, 0, rt->ic.stream, adnl, NULL);
+        }
+      }
+      if (L->d_pmc && tree_ptr) {
+        int add1 = 1, ch_off = 4352;
+        CUdeviceptr sc_v = rt->d_stage_sconv + (size_t)v * INK_DS_MAX_TREE * 6656 * 4;
+        void* ars[] = { &rt->d_moe_slot_out, (void*)&L->d_pmc, &rt->conv_m[v], &rt->d_x,
+          &sc_v, &ch_off, &tree_ptr, &M, &d_a, &add1 };
+        cuLaunchKernel(rt->ic.fn_euq_moe_reduce8_sconv4_tree, (unsigned)((D + 31) / 32), 1, 1, 256, 1, 1, 0, rt->ic.stream, ars, NULL);
+      } else {
+        void* ared[] = { &rt->d_moe_slot_out, &rt->d_moe_out, &M, &d_a };
+        cuLaunchKernel(rt->ic.fn_euq_moe_reduce8_m, (unsigned)((D + 255) / 256), (unsigned)M, 1, 256, 1, 1, 0, rt->ic.stream, ared, NULL);
+        if (L->d_pmc) {
+          int add1 = 1;
+          void* asc2[] = { &rt->d_moe_out, (void*)&L->d_pmc, &rt->conv_m[v], &rt->d_x, &M, &d_a, &add1 };
+          cuLaunchKernel(rt->ic.fn_sconv4_seq, (unsigned)((D + 255) / 256), 1, 1, 256, 1, 1, 0, rt->ic.stream, asc2, NULL);
+        }
+      }
+      ink_prof_mark(rt, 7);
     } else if (rt->ic.sm_maj >= 8 && !rt->exact_mode) {
-      void* abk[] = { &rt->d_top_idx, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &M, &n_exp };
-      cuLaunchKernel(rt->ic.fn_euq_moe_bucket_m, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, abk, NULL);
+      if (!bucket_done) {
+        void* abk[] = { &rt->d_top_idx, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &M, &n_exp };
+        cuLaunchKernel(rt->ic.fn_euq_moe_bucket_m, 1, 1, 1, 256, 1, 1, 0, rt->ic.stream, abk, NULL);
+      }
       int max_tiles = (m8 < 128 + (m8 >> 4)) ? m8 : (128 + (m8 >> 4));
       void* agu[] = { &gu_d, &rt->d_slot_ids, &rt->d_tile_exp, &rt->d_tile_beg, &rt->d_tile_cnt, &rt->d_n_tiles, &rt->d_xq0, &rt->d_moe_act };
       cuLaunchKernel(rt->ic.fn_euq_moe_gu_imma_m, (unsigned)((gu_d.n_out + 31) / 32), (unsigned)max_tiles, 1, 128, 1, 1, 0, rt->ic.stream, agu, NULL);
@@ -4811,12 +5027,11 @@ static void ink_rt_emit_visit(
       CUdeviceptr sc_v = rt->d_stage_sconv + (size_t)v * INK_DS_MAX_TREE * 6656 * 4;
       void* apqt[] = { &rt->d_q, &qsc_p, &qsc_n, &rt->d_k, &rt->d_v, (void*)&L->d_swk, (void*)&L->d_swv,
         &k_dyn_p, &v_dyn_p, &rt->conv_k[v], &rt->conv_v[v], &rt->d_r, &rsc_p, &rsc_n,
-        &sk_v, &sv_v, &sc_v, &tree_ptr, &swa_a, &pos0, &dpos_ptr, &M };
+        &sk_v, &sv_v, &sc_v, &tree_ptr, &swa_a, &pos0, &dpos_ptr, &M,
+        (void*)&L->relp->ptr, &rt->d_rel_tbl };
       cuLaunchKernel(rt->ic.fn_post_qkv_tree, 64, (unsigned)M, 1, 128, 1, 1, 0, rt->ic.stream, apqt, NULL);
       ink_prof_mark(rt, 2);
 
-      void* art[] = { &rt->d_r, (void*)&L->relp->ptr, &rt->d_rel_tbl, &M };
-      cuLaunchKernel(rt->ic.fn_rel_table, 24, (unsigned)M, 1, 256, 1, 1, 0, rt->ic.stream, art, NULL);
       int nsp = use_dpos ? 4 : ((pos0 < 128) ? 2 : ((pos0 < 512) ? 4 : 8));
       CUdeviceptr aq_red = wo_q8 ? rt->d_xq0 : 0;
       void* askt[] = { &rt->d_q, &rt->d_rel_tbl, &rt->d_sinks, &rt->kv_k[v], &rt->kv_v[v],
@@ -5579,11 +5794,9 @@ static int ink_rt_emit_4l_draft_step(InkGpuRuntime* rt, int step_idx) {
       CUdeviceptr sc_v = rt->d_stage_sconv + (size_t)v * INK_DS_MAX_TREE * 6656 * 4;
       void* apqt[] = { &rt->d_q, &qsc_p, &qsc_n, &rt->d_k, &rt->d_v, (void*)&L->d_swk, (void*)&L->d_swv,
         &nul, &nul, &rt->conv_k[v], &rt->conv_v[v], &rt->d_r, &rsc_p, &rsc_n,
-        &sk_v, &sv_v, &sc_v, &rt->d_b8_tree, &swa_a, &pos0, &rt->d_4l_pos, &one };
+        &sk_v, &sv_v, &sc_v, &rt->d_b8_tree, &swa_a, &pos0, &rt->d_4l_pos, &one,
+        (void*)&L->relp->ptr, &rt->d_rel_tbl };
       cuLaunchKernel(rt->ic.fn_post_qkv_tree, 64, 1, 1, 128, 1, 1, 0, rt->ic.stream, apqt, NULL);
-
-      void* art[] = { &rt->d_r, (void*)&L->relp->ptr, &rt->d_rel_tbl, &one };
-      cuLaunchKernel(rt->ic.fn_rel_table, 24, 1, 1, 256, 1, 1, 0, rt->ic.stream, art, NULL);
 
       // Borrow target KV read-only at d_4l_pos (pos - 1): ZERO extra KV bytes, ZERO KV mutation!
       void* af1[] = { &rt->d_q, &rt->d_rel_tbl, &rt->d_sinks, &rt->d_gate, &rt->kv_k[v], &rt->kv_v[v],
@@ -5637,7 +5850,7 @@ static int ink_rt_emit_4l_draft_step(InkGpuRuntime* rt, int step_idx) {
         cuLaunchKernel(rt->ic.fn_euq_moe_gu_m1_fast, (unsigned)((gu_d.n_out + 63) / 64), 8, 1, 256, 1, 1, 0, rt->ic.stream, agu, NULL);
       }
       void* adn[] = { &dn_d, &rt->d_top_idx, &rt->d_top_w, &rt->d_moe_act_q8, &rt->d_moe_out, &one, &add0, &nul, &nul, &nul };
-      cuLaunchKernel(rt->ic.fn_euq_moe_dn_m1_fast, (unsigned)((dn_d.n_out + 3) / 4), 1, 1, 256, 1, 1, 0, rt->ic.stream, adn, NULL);
+      cuLaunchKernel(rt->ic.fn_euq_moe_dn_m1_fast, (unsigned)((dn_d.n_out + 7) / 8), 1, 1, 256, 1, 1, 0, rt->ic.stream, adn, NULL);
       if (L->d_pmc) {
         CUdeviceptr sc_v = rt->d_stage_sconv + (size_t)v * INK_DS_MAX_TREE * 6656 * 4;
         int ch_off = 4352;
@@ -5839,7 +6052,8 @@ static inline int ink_gpu_generate_dspark_stream(
         d_draft_tok  = rt->dspark_euq.d_draft_ids;
         d_parent_opt = 0;
       } else {
-        if (ink_dspark_euq_draft_tree(&rt->dspark_euq, next_tok, pos, 4, m_ver, 0.0f, NULL) != 0) return -1;
+        int bw = (rt->dspark_beam_width >= 1 && rt->dspark_beam_width <= 4) ? rt->dspark_beam_width : 4;
+        if (ink_dspark_euq_draft_tree(&rt->dspark_euq, next_tok, pos, bw, m_ver, rt->dspark_adaptive_ratio, NULL) != 0) return -1;
         void* acp[] = { &rt->dspark_euq.d_tree, &rt->d_ids, &m_ver };
         if (cuLaunchKernel(rt->ic.fn_copy_tree_toks, 1, 1, 1, 32, 1, 1, 0, rt->ic.stream, acp, NULL) != CUDA_SUCCESS) return -1;
         tree_ptr     = rt->dspark_euq.d_tree;

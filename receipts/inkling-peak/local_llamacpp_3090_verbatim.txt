@@ -1,0 +1,53 @@
+=== 0. Environment & Versions ===
+GPU: NVIDIA GeForce RTX 3090, 24576 MiB, 580.119.02
+llama.cpp HEAD: 5c9cd370bbf6c9fa4aaf4a73fd28c89df47d6098 (2026-12-22 23:36:01 +0100) CUDA: optimize software UE4M3 and F8_E4M3 to fp32 decode on HIP (#33149)
+Target GGUF: /var/tmp/inkling-local-baselines/Inkling-2-Mini-UD-Q4_K_M.gguf (15.47 GiB)
+Draft  GGUF: /var/tmp/inkling-local-baselines/dspark-Inkling-2-Mini-Q8_0.gguf (480.5 MiB)
+
+=== 1. llama-bench Plain B=1 (UD-Q4_K_M, -ngl 99 -fa 1 -p 512 -n 128 -r 5) ===
+ggml_cuda_init: found 1 CUDA devices (Total VRAM: 24121 MiB):
+ggml_cuda_init: driver 13.0, runtime 13.1
+  Device 0: NVIDIA GeForce RTX 3090, compute capability 8.6, VMM: yes, VRAM: 24121 MiB
+| model                          |       size |     params | backend    | ngl |  fa |            test |                  t/s |
+| ------------------------------ | ---------: | ---------: | ---------- | --: | --: | --------------: | -------------------: |
+| inkling2_loop ?B Q4_K - Medium |  15.46 GiB |    26.07 B | CUDA       |  99 |   1 |           pp512 |     2346.99 ± 114.25 |
+| inkling2_loop ?B Q4_K - Medium |  15.46 GiB |    26.07 B | CUDA       |  99 |   1 |           tg128 |         90.53 ± 0.48 |
+
+build: 5c9cd37 (1)
+
+
+=== 2. llama-server Exact 5-Prompt Apples-to-Apples (warmup + median of 3, greedy temp=0) ===
+
+>>> Starting llama-server [plain_b1]...
+    Ready in 33.4s
+  llama.cpp | plain_b1   | code_128           |  92.38 tok/s (gn=128, dec=1374.77ms, pp= 418.4)
+  llama.cpp | plain_b1   | math_128           |  90.17 tok/s (gn=128, dec=1408.37ms, pp= 448.6)
+  llama.cpp | plain_b1   | prose_128          |  89.21 tok/s (gn=128, dec=1423.66ms, pp= 459.7)
+  llama.cpp | plain_b1   | code_long_256      |  89.06 tok/s (gn=256, dec=2863.32ms, pp= 581.9)
+  llama.cpp | plain_b1   | code_binsearch_128 |  89.07 tok/s (gn=128, dec=1425.86ms, pp= 459.2)
+
+>>> Starting llama-server [dspark_n2]...
+    Ready in 49.1s
+  llama.cpp | dspark_n2  | code_128           | 120.03 tok/s (gn=128, dec=1058.05ms, pp= 404.8) | acc=74/104 (71.2%) alpha=2.46
+  llama.cpp | dspark_n2  | math_128           | 108.34 tok/s (gn=128, dec=1172.26ms, pp= 430.1) | acc=68/116 (58.6%) alpha=2.21
+  llama.cpp | dspark_n2  | prose_128          |  90.97 tok/s (gn=128, dec=1396.06ms, pp= 472.0) | acc=57/137 (41.6%) alpha=1.86
+  llama.cpp | dspark_n2  | code_long_256      | 112.71 tok/s (gn=256, dec=2262.35ms, pp= 614.2) | acc=142/226 (62.8%) alpha=2.27
+  llama.cpp | dspark_n2  | code_binsearch_128 | 129.60 tok/s (gn=128, dec= 979.94ms, pp= 459.4) | acc=78/97 (80.4%) alpha=2.61
+
+>>> Starting llama-server [dspark_n5]...
+    Ready in 58.7s
+  llama.cpp | dspark_n5  | code_128           | 112.11 tok/s (gn=128, dec=1132.77ms, pp= 415.4) | acc=88/193 (45.6%) alpha=3.28
+  llama.cpp | dspark_n5  | math_128           |  92.26 tok/s (gn=128, dec=1376.48ms, pp= 412.4) | acc=83/213 (39.0%) alpha=2.91
+  llama.cpp | dspark_n5  | prose_128          |  62.63 tok/s (gn=128, dec=2027.70ms, pp= 423.9) | acc=62/319 (19.4%) alpha=1.97
+  llama.cpp | dspark_n5  | code_long_256      |  97.85 tok/s (gn=256, dec=2606.13ms, pp= 592.9) | acc=172/412 (41.7%) alpha=3.08
+  llama.cpp | dspark_n5  | code_binsearch_128 | 111.91 tok/s (gn=128, dec=1134.88ms, pp= 411.7) | acc=91/172 (52.9%) alpha=3.66
+
+>>> Starting llama-server [dspark_n7]...
+    Ready in 30.5s
+  llama.cpp | dspark_n7  | code_128           |  89.61 tok/s (gn=128, dec=1417.22ms, pp= 385.3) | acc=90/254 (35.4%) alpha=3.46
+  llama.cpp | dspark_n7  | math_128           |  77.61 tok/s (gn=128, dec=1636.41ms, pp= 424.7) | acc=84/288 (29.2%) alpha=2.98
+  llama.cpp | dspark_n7  | prose_128          |  52.04 tok/s (gn=128, dec=2440.33ms, pp= 460.1) | acc=63/433 (14.5%) alpha=2.00
+  llama.cpp | dspark_n7  | code_long_256      |  89.11 tok/s (gn=256, dec=2861.57ms, pp= 601.4) | acc=181/517 (35.0%) alpha=3.46
+  llama.cpp | dspark_n7  | code_binsearch_128 |  99.52 tok/s (gn=128, dec=1276.10ms, pp= 384.9) | acc=94/214 (43.9%) alpha=4.00
+
+=== SAVED JSON RECEIPT: /home/omen/worktrees/eureka-inkling-peak/receipts/inkling-peak/local_llamacpp_3090.json ===

@@ -1275,16 +1275,17 @@ extern "C" __global__ void __launch_bounds__(576, 1) ink_attn_res_mix_q8(
   }
 }
 
-// 3c. ZERO-SPILL Fused Looped Pre-Attn Kernel (44 regs, 256T)
-//     Grid: dim3(M, 4), Block: 256
-extern "C" __global__ void __launch_bounds__(256) ink_attn_res_3x_cat_rms(
+// 3c. ZERO-SPILL Fused Looped Pre-Attn Kernel (single-pass at Block=576 for D=2304, 256T fallback!)
+//     Grid: dim3(M, 4), Block: 576 (or 256)
+extern "C" __global__ void __launch_bounds__(576, 1) ink_attn_res_3x_cat_rms(
     InkDepthPtrs stp, const float* __restrict__ q_res, int is_swa,
     InkDepthPtrs bst, const float* __restrict__ q_msg,
     float* __restrict__ mixed_out, float* __restrict__ msgs_out, float* __restrict__ cat3_out,
     int M, int D) {
   int m = blockIdx.x, c = blockIdx.y, tid = threadIdx.x, w = tid >> 5, l = tid & 31;
+  int n_w = blockDim.x >> 5;
   if (m >= M || c >= 4) return;
-  __shared__ float sh[32], red[8][2][8], s_prob[8], s_sc[8], s_inv[8];
+  __shared__ float sh[32], red[8][2][18], s_prob[8], s_sc[8], s_inv[8];
   __shared__ const float* sp_tab[8];
   __shared__ const float* bs_tab[8];
   if (tid == 0) {
@@ -1296,15 +1297,18 @@ extern "C" __global__ void __launch_bounds__(256) ink_attn_res_3x_cat_rms(
   __syncthreads();
   float inv_sd = rsqrtf((float)D);
   int D4 = D >> 2;
+  int stride = (int)blockDim.x;
 
   // 1. Mix bank states -> msgs_out[c, m, :]
   int SB = bst.count;
   const float4* qm4 = (const float4*)(q_msg + (u64)c * D);
+  #pragma unroll 1
   for (int s = 0; s < SB; s++) {
     const float4* sp4 = (const float4*)(bs_tab[s] + (u64)m * D);
     float ss = 0.0f, dt = 0.0f;
-    for (int i = tid; i < D4; i += 256) {
-      float4 sv = sp4[i], qv = qm4[i];
+    #pragma unroll 1
+    for (int i = tid; i < D4; i += stride) {
+      float4 sv = __ldg(sp4 + i), qv = __ldg(qm4 + i);
       ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
       dt = fmaf(sv.x, qv.x, fmaf(sv.y, qv.y, fmaf(sv.z, qv.z, fmaf(sv.w, qv.w, dt))));
     }
@@ -1316,7 +1320,7 @@ extern "C" __global__ void __launch_bounds__(256) ink_attn_res_3x_cat_rms(
     float mx = -1e30f;
     for (int s = 0; s < SB; s++) {
       float ss = 0.0f, ds = 0.0f;
-      for (int k = 0; k < 8; k++) { ss += red[s][0][k]; ds += red[s][1][k]; }
+      for (int k = 0; k < n_w; k++) { ss += red[s][0][k]; ds += red[s][1][k]; }
       s_inv[s] = rsqrtf(ss / (float)D + 1e-6f);
       s_sc[s] = ds * s_inv[s] * inv_sd;
       mx = fmaxf(mx, s_sc[s]);
@@ -1329,11 +1333,13 @@ extern "C" __global__ void __launch_bounds__(256) ink_attn_res_3x_cat_rms(
   __syncthreads();
   float4* mdst4 = (float4*)(msgs_out + ((u64)c * M + m) * D);
   float ssm = 0.0f;
-  for (int i = tid; i < D4; i += 256) {
+  #pragma unroll 1
+  for (int i = tid; i < D4; i += stride) {
     float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #pragma unroll 1
     for (int s = 0; s < SB; s++) {
       float p = s_prob[s];
-      float4 sv = ((const float4*)(bs_tab[s] + (u64)m * D))[i];
+      float4 sv = __ldg((const float4*)(bs_tab[s] + (u64)m * D) + i);
       a.x = fmaf(p, sv.x, a.x); a.y = fmaf(p, sv.y, a.y);
       a.z = fmaf(p, sv.z, a.z); a.w = fmaf(p, sv.w, a.w);
     }
@@ -1346,11 +1352,13 @@ extern "C" __global__ void __launch_bounds__(256) ink_attn_res_3x_cat_rms(
   // 2. Mix depth states -> mixed_out[c, m, :]
   int S = stp.count;
   const float4* qr4 = (const float4*)(q_res + (u64)(is_swa ? 0 : c) * D);
+  #pragma unroll 1
   for (int s = 0; s < S; s++) {
     const float4* sp4 = (const float4*)(sp_tab[s] + (u64)m * D);
     float ss = 0.0f, dt = 0.0f;
-    for (int i = tid; i < D4; i += 256) {
-      float4 sv = sp4[i], qv = qr4[i];
+    #pragma unroll 1
+    for (int i = tid; i < D4; i += stride) {
+      float4 sv = __ldg(sp4 + i), qv = __ldg(qr4 + i);
       ss += sv.x * sv.x + sv.y * sv.y + sv.z * sv.z + sv.w * sv.w;
       dt = fmaf(sv.x, qv.x, fmaf(sv.y, qv.y, fmaf(sv.z, qv.z, fmaf(sv.w, qv.w, dt))));
     }
@@ -1362,7 +1370,7 @@ extern "C" __global__ void __launch_bounds__(256) ink_attn_res_3x_cat_rms(
     float mx = -1e30f;
     for (int s = 0; s < S; s++) {
       float ss = 0.0f, ds = 0.0f;
-      for (int k = 0; k < 8; k++) { ss += red[s][0][k]; ds += red[s][1][k]; }
+      for (int k = 0; k < n_w; k++) { ss += red[s][0][k]; ds += red[s][1][k]; }
       s_inv[s] = rsqrtf(ss / (float)D + 1e-6f);
       s_sc[s] = ds * s_inv[s] * inv_sd;
       mx = fmaxf(mx, s_sc[s]);
@@ -1375,11 +1383,13 @@ extern "C" __global__ void __launch_bounds__(256) ink_attn_res_3x_cat_rms(
   __syncthreads();
   float4* sdst4 = (float4*)(mixed_out + ((u64)c * M + m) * D);
   float ssc = 0.0f;
-  for (int i = tid; i < D4; i += 256) {
+  #pragma unroll 1
+  for (int i = tid; i < D4; i += stride) {
     float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    #pragma unroll 1
     for (int s = 0; s < S; s++) {
       float p = s_prob[s];
-      float4 sv = ((const float4*)(sp_tab[s] + (u64)m * D))[i];
+      float4 sv = __ldg((const float4*)(sp_tab[s] + (u64)m * D) + i);
       a.x = fmaf(p, sv.x, a.x); a.y = fmaf(p, sv.y, a.y);
       a.z = fmaf(p, sv.z, a.z); a.w = fmaf(p, sv.w, a.w);
     }
@@ -1394,7 +1404,7 @@ extern "C" __global__ void __launch_bounds__(256) ink_attn_res_3x_cat_rms(
     float* dst = cat3_out + ((u64)c * M + m) * (2 * D);
     float4* d0 = (float4*)dst;
     float4* d1 = (float4*)(dst + D);
-    for (int i = tid; i < D4; i += 256) {
+    for (int i = tid; i < D4; i += stride) {
       float4 sv = sdst4[i], mv = mdst4[i];
       d0[i] = make_float4(sv.x * ic, sv.y * ic, sv.z * ic, sv.w * ic);
       d1[i] = make_float4(mv.x * im, mv.y * im, mv.z * im, mv.w * im);
@@ -5178,10 +5188,11 @@ extern "C" __global__ void __launch_bounds__(128, 4) ink_post_qkv_tree(
     float* __restrict__ r, const float* __restrict__ r_sc, int r_sc_n,
     float* __restrict__ stage_k_v, float* __restrict__ stage_v_v,
     float* __restrict__ stage_sconv_v,
-    const InkTreeDev* __restrict__ tree, int is_swa, int pos0_in, const i32* __restrict__ d_pos, int M) {
+    const InkTreeDev* __restrict__ tree, int is_swa, int pos0_in, const i32* __restrict__ d_pos, int M,
+    const float* __restrict__ rel_proj, float* __restrict__ rel_tbl) {
   int blk = blockIdx.x, m = blockIdx.y, tid = threadIdx.x;
   if (m >= M || m >= 16) return;
-  __shared__ float sh[8];
+  __shared__ float sh[16];
   int pos0 = d_pos ? *d_pos : pos0_in;
   int dep = (int)tree->depth[m];
   int pos = pos0 + dep;
@@ -5232,6 +5243,19 @@ extern "C" __global__ void __launch_bounds__(128, 4) ink_post_qkv_tree(
       float rn = v * fminf(1.0f, 8.0f / (sqrtf(ss) + 1e-6f));
       if (!is_swa) rn *= (1.0f + 0.1f * logf(fmaxf(1.0f, (float)(pos + 1) * (1.0f / 8192.0f))));
       rp[tid] = rn;
+      sh[tid] = rn;
+    }
+    if (rel_proj && rel_tbl) {
+      __syncthreads();
+      float* dst = rel_tbl + ((u64)m * 24 + h) * 1025;
+      #pragma unroll 2
+      for (int dist = tid; dist < 1024; dist += 128) {
+        float a = 0.0f;
+        #pragma unroll
+        for (int d = 0; d < 16; d++) a = fmaf(sh[d], __ldg(rel_proj + (u64)d * 1024 + dist), a);
+        dst[dist] = a;
+      }
+      if (tid == 0) dst[1024] = 0.0f;
     }
   }
 }
