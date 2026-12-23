@@ -3089,15 +3089,230 @@ __global__ void k_split_qkv_rope_2d(
   }
 }
 
+// Fast TensorCore HMMA 2D relative positional bias projection (sm_80+, H_grid <= 64, W_grid <= 64):
+//   AXIS=0: Rh_h[bh, qh*W + qw, kh] = dot(Q[b, qh*W + qw, h], rel_h[qh - kh + (H - 1)])
+//   AXIS=1: Rw_h[bh, qh*W + qw, kw] = dot(Q[b, qh*W + qw, h], rel_w[qw - kw + (W - 1)])
+// Uses reversed-table SMEM window (<= 67 rows -> <= 9.8 KiB SMEM) so k=ni*8+g is contiguous ascending!
+template<int AXIS, int D_SMALL>
+__global__ void __launch_bounds__(128, 4) k_rel_pos_2d_hmma(
+    const float *__restrict__ Q,
+    DevWeight rel_w,
+    uint16_t *__restrict__ Out_h_u16,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  __half *__restrict__ Out_h = (__half *)Out_h_u16;
+  constexpr int N_KS   = D_SMALL ? 1 : 4;
+  constexpr int SR_STR = D_SMALL ? 24 : 72;
+  __shared__ __align__(16) __half sRel[68][SR_STR];
+
+  const int tid  = threadIdx.x; // 0..127
+  const int wid  = tid >> 5;    // 0..3
+  const int lane = tid & 31;
+  const int g    = lane >> 2;   // 0..7
+  const int t    = lane & 3;    // 0..3
+
+  const int bh = blockIdx.y;
+  const int b  = bh / n_heads;
+  const int h  = bh % n_heads;
+  if (b >= batch) return;
+
+  const int S     = (AXIS == 0) ? H_grid : W_grid;
+  const int O_dim = (AXIS == 0) ? W_grid : H_grid;
+  const int N     = H_grid * W_grid;
+  const int n_o_w = (O_dim + 15) >> 4;
+  const int tot_w = S * n_o_w;
+
+  const int w_blk0 = blockIdx.x * 4;
+  const int w_blk3 = (w_blk0 + 3 < tot_w) ? (w_blk0 + 3) : (tot_w - 1);
+  const int a_min  = w_blk0 / n_o_w;
+  const int a_max  = w_blk3 / n_o_w;
+  const int r_min  = (S - 1) - a_max;
+  const int r_cnt  = (a_max - a_min) + S; // <= 67 for all S <= 64
+  const int rel_len = 2 * S - 1;
+  const int D_pad  = D_SMALL ? 16 : 64;
+
+  // Cooperatively load reversed rel_pos rows [r_min .. r_min + r_cnt - 1] into sRel
+  const int tot_elems = r_cnt * D_pad;
+  const bool fast_f32 = (rel_w.ptr != nullptr) && (rel_w.dtype == EC_DTYPE_F32);
+  const float *rel_f32 = (const float *)rel_w.ptr;
+  for (int idx = tid; idx < tot_elems; idx += 128) {
+    const int lr = D_SMALL ? (idx >> 4) : (idx >> 6);
+    const int d  = D_SMALL ? (idx & 15) : (idx & 63);
+    float v = 0.0f;
+    if (rel_w.ptr && d < head_dim) {
+      const int orig = (rel_len - 1) - (r_min + lr);
+      if (orig >= 0 && orig < rel_len) {
+        const size_t off = (size_t)orig * (size_t)head_dim + (size_t)d;
+        v = fast_f32 ? rel_f32[off] : dev_read_w(rel_w, off, (size_t)orig);
+      }
+    }
+    sRel[lr][d] = __float2half_rn(v);
+  }
+  __syncthreads();
+
+  const int w_idx = w_blk0 + wid;
+  if (w_idx >= tot_w) return;
+  const int a      = w_idx / n_o_w;
+  const int o_base = (w_idx - a * n_o_w) * 16;
+  const int o0     = o_base + g;
+  const int o8     = o0 + 8;
+  const int q0_tok = (AXIS == 0) ? (a * W_grid + o0) : (o0 * W_grid + a);
+  const int q8_tok = (AXIS == 0) ? (a * W_grid + o8) : (o8 * W_grid + a);
+
+  const int D_all = n_heads * head_dim;
+  const size_t q_base0 = ((size_t)b * (size_t)N + (size_t)q0_tok) * (size_t)D_all + (size_t)h * (size_t)head_dim;
+  const size_t q_base8 = ((size_t)b * (size_t)N + (size_t)q8_tok) * (size_t)D_all + (size_t)h * (size_t)head_dim;
+
+  // Load warp's 16 query rows into HMMA A-fragments
+  uint32_t q_frag[N_KS][4];
+  #pragma unroll
+  for (int ks = 0; ks < N_KS; ks++) {
+    const int c0 = ks * 16 + 2 * t;
+    const int c2 = c0 + 8;
+    float q00 = (o0 < O_dim && c0     < head_dim) ? Q[q_base0 + c0    ] : 0.0f;
+    float q01 = (o0 < O_dim && c0 + 1 < head_dim) ? Q[q_base0 + c0 + 1] : 0.0f;
+    float q80 = (o8 < O_dim && c0     < head_dim) ? Q[q_base8 + c0    ] : 0.0f;
+    float q81 = (o8 < O_dim && c0 + 1 < head_dim) ? Q[q_base8 + c0 + 1] : 0.0f;
+    float q02 = (o0 < O_dim && c2     < head_dim) ? Q[q_base0 + c2    ] : 0.0f;
+    float q03 = (o0 < O_dim && c2 + 1 < head_dim) ? Q[q_base0 + c2 + 1] : 0.0f;
+    float q82 = (o8 < O_dim && c2     < head_dim) ? Q[q_base8 + c2    ] : 0.0f;
+    float q83 = (o8 < O_dim && c2 + 1 < head_dim) ? Q[q_base8 + c2 + 1] : 0.0f;
+    q_frag[ks][0] = ec_pack_h2(q00, q01);
+    q_frag[ks][1] = ec_pack_h2(q80, q81);
+    q_frag[ks][2] = ec_pack_h2(q02, q03);
+    q_frag[ks][3] = ec_pack_h2(q82, q83);
+  }
+
+  const int local_base = a_max - a; // 0..3
+  const int n_ni = (S + 7) >> 3;
+  __half *dst0 = Out_h + ((size_t)bh * (size_t)N + (size_t)q0_tok) * (size_t)S;
+  __half *dst8 = Out_h + ((size_t)bh * (size_t)N + (size_t)q8_tok) * (size_t)S;
+  const bool even_s = ((S & 1) == 0);
+
+  for (int ni = 0; ni < n_ni; ni++) {
+    float acc[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const int sr_row = local_base + ni * 8 + g;
+    const bool valid_b = (ni * 8 + g < S);
+    #pragma unroll
+    for (int ks = 0; ks < N_KS; ks++) {
+      uint32_t b0 = 0u, b1 = 0u;
+      if (valid_b) {
+        const __half *rr = &sRel[sr_row][ks * 16];
+        b0 = *(const uint32_t *)(rr + 2 * t);
+        b1 = *(const uint32_t *)(rr + 8 + 2 * t);
+      }
+      ec_mma_f16(acc, q_frag[ks], b0, b1);
+    }
+    const int k0 = ni * 8 + 2 * t;
+    const int k1 = k0 + 1;
+    if (o0 < O_dim) {
+      if (even_s && k1 < S) {
+        *(uint32_t *)(dst0 + k0) = ec_pack_h2(acc[0], acc[1]);
+      } else {
+        if (k0 < S) dst0[k0] = __float2half_rn(acc[0]);
+        if (k1 < S) dst0[k1] = __float2half_rn(acc[1]);
+      }
+    }
+    if (o8 < O_dim) {
+      if (even_s && k1 < S) {
+        *(uint32_t *)(dst8 + k0) = ec_pack_h2(acc[2], acc[3]);
+      } else {
+        if (k0 < S) dst8[k0] = __float2half_rn(acc[2]);
+        if (k1 < S) dst8[k1] = __float2half_rn(acc[3]);
+      }
+    }
+  }
+#else
+  (void)Q; (void)rel_w; (void)Out_h_u16; (void)batch; (void)H_grid; (void)W_grid; (void)n_heads; (void)head_dim;
+#endif
+}
+
+// Exact FP32 Decomposed 2D relative positional bias projection (for EC_P_TIER_EXACT & H/W > 64):
+//   Rh[bh, q, kh] = dot(Q[b, q, h], rel_pos_h[qh - kh + (H - 1)])
+//   Rw[bh, q, kw] = dot(Q[b, q, h], rel_pos_w[qw - kw + (W - 1)])
+__global__ void __launch_bounds__(128, 4) k_rel_pos_2d_proj(
+    const float *__restrict__ Q,
+    DevWeight rel_h, DevWeight rel_w,
+    float *__restrict__ Rh, float *__restrict__ Rw,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim) {
+  __shared__ float s_out[4][128];
+  const int tid  = threadIdx.x;
+  const int wid  = tid >> 5;
+  const int lane = tid & 31;
+
+  const int bh = blockIdx.y;
+  const int b  = bh / n_heads;
+  const int h  = bh % n_heads;
+  if (b >= batch) return;
+
+  const int N  = H_grid * W_grid;
+  const int qi = blockIdx.x * 4 + wid;
+  if (qi >= N) return;
+
+  const int qh = qi / W_grid;
+  const int qw = qi - qh * W_grid;
+  const int D_all = n_heads * head_dim;
+  const int d0 = lane, d1 = lane + 32;
+  const size_t q_off = ((size_t)b * (size_t)N + (size_t)qi) * (size_t)D_all + (size_t)h * (size_t)head_dim;
+  const float q0 = (d0 < head_dim) ? Q[q_off + d0] : 0.0f;
+  const float q1 = (d1 < head_dim) ? Q[q_off + d1] : 0.0f;
+
+  float *rh_dst = Rh + ((size_t)bh * (size_t)N + (size_t)qi) * (size_t)H_grid;
+  for (int kh = 0; kh < H_grid; kh++) {
+    float acc = 0.0f;
+    if (rel_h.ptr) {
+      const int idx_h = qh - kh + (H_grid - 1);
+      const size_t base = (size_t)idx_h * (size_t)head_dim;
+      if (d0 < head_dim) acc += q0 * dev_read_w(rel_h, base + (size_t)d0, (size_t)idx_h);
+      if (d1 < head_dim) acc += q1 * dev_read_w(rel_h, base + (size_t)d1, (size_t)idx_h);
+    }
+    float dot = warp_sum(acc);
+    if (H_grid <= 128) {
+      if (lane == 0) s_out[wid][kh] = dot;
+    } else if (lane == 0) {
+      rh_dst[kh] = dot;
+    }
+  }
+  if (H_grid <= 128) {
+    __syncwarp();
+    for (int kh = lane; kh < H_grid; kh += 32) rh_dst[kh] = s_out[wid][kh];
+    __syncwarp();
+  }
+
+  float *rw_dst = Rw + ((size_t)bh * (size_t)N + (size_t)qi) * (size_t)W_grid;
+  for (int kw = 0; kw < W_grid; kw++) {
+    float acc = 0.0f;
+    if (rel_w.ptr) {
+      const int idx_w = qw - kw + (W_grid - 1);
+      const size_t base = (size_t)idx_w * (size_t)head_dim;
+      if (d0 < head_dim) acc += q0 * dev_read_w(rel_w, base + (size_t)d0, (size_t)idx_w);
+      if (d1 < head_dim) acc += q1 * dev_read_w(rel_w, base + (size_t)d1, (size_t)idx_w);
+    }
+    float dot = warp_sum(acc);
+    if (W_grid <= 128) {
+      if (lane == 0) s_out[wid][kw] = dot;
+    } else if (lane == 0) {
+      rw_dst[kw] = dot;
+    }
+  }
+  if (W_grid <= 128) {
+    __syncwarp();
+    for (int kw = lane; kw < W_grid; kw += 32) rw_dst[kw] = s_out[wid][kw];
+  }
+}
+
 // High-occupancy FlashAttention-2 specialization for head_dim <= 64 (ViT-Base/Large D=64!)
 // 8 warps (256 threads), 2 scalar Q/O regs per lane, 8.7 KiB bank-conflict-free shared mem, 0 B spills.
+template<int HAS_REL_POS>
 __global__ void __launch_bounds__(256, 4) k_fa2_d64(
     const float *__restrict__ Q,
     const float *__restrict__ K,
     const float *__restrict__ V,
+    const float *__restrict__ Rh,
+    const float *__restrict__ Rw,
     float *__restrict__ O,
-    int batch, int n_q, int n_kv, int n_heads, int head_dim,
-    float scale, int is_causal) {
+    int batch, int n_q, int n_kv, int H_grid, int W_grid,
+    int n_heads, int head_dim, float scale, int is_causal) {
   __shared__ float sK[16][68];
   __shared__ float sV[16][68];
 
@@ -3120,6 +3335,8 @@ __global__ void __launch_bounds__(256, 4) k_fa2_d64(
     if (d0 < head_dim) q0 = Q[q_off + d0];
     if (d1 < head_dim) q1 = Q[q_off + d1];
   }
+  const float *rh_row = (HAS_REL_POS && qi < n_q) ? (Rh + ((size_t)bh * (size_t)n_q + (size_t)qi) * (size_t)H_grid) : nullptr;
+  const float *rw_row = (HAS_REL_POS && qi < n_q) ? (Rw + ((size_t)bh * (size_t)n_q + (size_t)qi) * (size_t)W_grid) : nullptr;
 
   float o0 = 0.0f, o1 = 0.0f;
   float m_i = -FLT_MAX;
@@ -3145,9 +3362,15 @@ __global__ void __launch_bounds__(256, 4) k_fa2_d64(
 
     if (qi < n_q) {
       for (int j = 0; j < tile_len; j++) {
-        if (k0 + j >= my_kv_end) break;
+        const int kj = k0 + j;
+        if (kj >= my_kv_end) break;
         float dot = warp_sum(q0 * sK[j][d0] + q1 * sK[j][d1]);
         float s = dot * scale;
+        if (HAS_REL_POS) {
+          const int kh = (W_grid == 64) ? (kj >> 6) : (kj / W_grid);
+          const int kw = (W_grid == 64) ? (kj & 63) : (kj - kh * W_grid);
+          s += rh_row[kh] + rw_row[kw];
+        }
         float m_new = fmaxf(m_i, s);
         float alpha = expf(m_i - m_new);
         float p = expf(s - m_new);
@@ -3261,17 +3484,29 @@ __global__ void k_fa2_d128(
 }
 
 // HMMA TensorCore FlashAttention-2 (head_dim <= 64, BR=64, BC=32, 4 warps, 0 B spills!)
-// In-register Q[16][64] & O[16][64] + 1-to-1 quad-shuffle online softmax -> zero SMEM roundtrip for P!
+// In-register Q & O + 1-to-1 quad-shuffle online softmax + optional fused 2D rel-pos bias -> zero O(N^2) VRAM!
+// D_SMALL=1 specializes head_dim <= 16 (SlimSAM-77 d=14, SAM MaskDecoder d=16) for 4x lower MMA & SMEM work!
+// When HAS_REL_POS=1, caches Rw (and Rh for H,W<=16) once in SMEM sRw[64][64] (8 KiB) -> zero repeated DRAM reads!
+template<int HAS_REL_POS, int D_SMALL>
 __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
     const float *__restrict__ Q,
     const float *__restrict__ K,
     const float *__restrict__ V,
+    const uint16_t *__restrict__ Rh_u16,
+    const uint16_t *__restrict__ Rw_u16,
     float *__restrict__ O,
-    int batch, int n_q, int n_kv, int n_heads, int head_dim,
-    float scale, int is_causal) {
+    int batch, int n_q, int n_kv, int H_grid, int W_grid,
+    int n_heads, int head_dim, float scale, int is_causal) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-  __shared__ __align__(16) __half sK[32][72];   // 4,608 B
-  __shared__ __align__(16) __half sV_T[64][40]; // 5,120 B (transposed [d][j], 0-conflict MMA read!)
+  const __half *__restrict__ Rh_h = (const __half *)Rh_u16;
+  const __half *__restrict__ Rw_h = (const __half *)Rw_u16;
+  constexpr int N_KS   = D_SMALL ? 1 : 4;
+  constexpr int N_DI   = D_SMALL ? 2 : 8;
+  constexpr int SK_STR = D_SMALL ? 24 : 72;
+  constexpr int SV_R   = D_SMALL ? 16 : 64;
+  __shared__ __align__(16) __half sK[32][SK_STR];
+  __shared__ __align__(16) __half sV_T[SV_R][40]; // transposed [d][j], 0-conflict MMA read!
+  __shared__ __align__(16) __half sRw[HAS_REL_POS ? 64 : 1][HAS_REL_POS ? 64 : 1]; // 8 KiB cached rel bias!
 
   const int tid  = threadIdx.x; // 0..127
   const int wid  = tid >> 5;    // 0..3
@@ -3284,17 +3519,57 @@ __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
   const int h  = bh % n_heads;
   if (b >= batch) return;
 
-  const int q_base = blockIdx.x * 64 + wid * 16;
+  const int q_blk  = blockIdx.x * 64;
+  const int q_base = q_blk + wid * 16;
   const int r0 = q_base + g;
   const int r8 = r0 + 8;
   const int D_all = n_heads * head_dim;
   const size_t q_base0 = ((size_t)b * (size_t)n_q + (size_t)r0) * (size_t)D_all + (size_t)h * (size_t)head_dim;
   const size_t q_base8 = ((size_t)b * (size_t)n_q + (size_t)r8) * (size_t)D_all + (size_t)h * (size_t)head_dim;
 
-  // Load Q[16][64] directly into HMMA A-fragments (16 regs)
-  uint32_t q_frag[4][4];
+  const __half *rh_r0 = (HAS_REL_POS && r0 < n_q) ? (Rh_h + ((size_t)bh * (size_t)n_q + (size_t)r0) * (size_t)H_grid) : nullptr;
+  const __half *rh_r8 = (HAS_REL_POS && r8 < n_q) ? (Rh_h + ((size_t)bh * (size_t)n_q + (size_t)r8) * (size_t)H_grid) : nullptr;
+  const __half *rw_r0 = (HAS_REL_POS && r0 < n_q) ? (Rw_h + ((size_t)bh * (size_t)n_q + (size_t)r0) * (size_t)W_grid) : nullptr;
+  const __half *rw_r8 = (HAS_REL_POS && r8 < n_q) ? (Rw_h + ((size_t)bh * (size_t)n_q + (size_t)r8) * (size_t)W_grid) : nullptr;
+
+  const bool fast_w64   = (HAS_REL_POS != 0) && (W_grid == 64);
+  const bool fast_hw16  = (HAS_REL_POS != 0) && (H_grid <= 16) && (W_grid <= 16);
+
+  // Preload Rw (for W=64) or both Rh+Rw (for H,W<=16) ONCE into SMEM sRw before the k0 loop!
+  if (HAS_REL_POS) {
+    if (fast_w64) {
+      const __half *rw_blk = Rw_h + ((size_t)bh * (size_t)n_q + (size_t)q_blk) * 64u;
+      // 64 rows x 64 halves = 4096 halves = 2048 half2s -> 16 uint32 loads/thread
+      #pragma unroll
+      for (int it = 0; it < 16; it++) {
+        const int idx = tid + it * 128; // 0..2047
+        const int qr  = idx >> 5;       // 0..63
+        const int kw2 = (idx & 31) << 1;
+        uint32_t v = 0u;
+        if (q_blk + qr < n_q) v = *(const uint32_t *)(rw_blk + (size_t)qr * 64u + (size_t)kw2);
+        *(uint32_t *)(&sRw[qr][kw2]) = v;
+      }
+    } else if (fast_hw16) {
+      // Pack Rh in sRw[qr][0..H-1] and Rw in sRw[qr][32..32+W-1]
+      for (int idx = tid; idx < 64 * 16; idx += 128) {
+        const int qr = idx >> 4;
+        const int k  = idx & 15;
+        __half vh = __float2half_rn(0.0f), vw = __float2half_rn(0.0f);
+        if (q_blk + qr < n_q) {
+          const size_t q_id = (size_t)bh * (size_t)n_q + (size_t)(q_blk + qr);
+          if (k < H_grid) vh = Rh_h[q_id * (size_t)H_grid + (size_t)k];
+          if (k < W_grid) vw = Rw_h[q_id * (size_t)W_grid + (size_t)k];
+        }
+        sRw[qr][k]      = vh;
+        sRw[qr][32 + k] = vw;
+      }
+    }
+  }
+
+  // Load Q[16][D] directly into HMMA A-fragments
+  uint32_t q_frag[N_KS][4];
   #pragma unroll
-  for (int ks = 0; ks < 4; ks++) {
+  for (int ks = 0; ks < N_KS; ks++) {
     int c0 = ks * 16 + 2 * t;
     int c2 = c0 + 8;
     float q00 = (r0 < n_q && c0     < head_dim) ? Q[q_base0 + c0    ] : 0.0f;
@@ -3311,24 +3586,41 @@ __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
     q_frag[ks][3] = ec_pack_h2(q82, q83);
   }
 
-  float o_acc[8][4];
+  float o_acc[N_DI][4];
   #pragma unroll
-  for (int di = 0; di < 8; di++)
+  for (int di = 0; di < N_DI; di++)
     o_acc[di][0] = o_acc[di][1] = o_acc[di][2] = o_acc[di][3] = 0.0f;
 
   float m0 = -FLT_MAX, m8 = -FLT_MAX;
   float l0 = 0.0f, l8 = 0.0f;
 
-  const int blk_q_max = blockIdx.x * 64 + 63;
+  const int blk_q_max = q_blk + 63;
   const int kv_limit  = is_causal ? ((blk_q_max + 1 < n_kv) ? (blk_q_max + 1) : n_kv) : n_kv;
   const int my_end0   = is_causal ? ((r0 + 1 < n_kv) ? (r0 + 1) : n_kv) : n_kv;
   const int my_end8   = is_causal ? ((r8 + 1 < n_kv) ? (r8 + 1) : n_kv) : n_kv;
 
-  const bool fast_d64 = (head_dim == 64) && ((((uintptr_t)K) & 15u) == 0u) && ((((uintptr_t)V) & 15u) == 0u);
+  const bool fast_d64 = (!D_SMALL) && (head_dim == 64) && ((((uintptr_t)K) & 15u) == 0u) && ((((uintptr_t)V) & 15u) == 0u);
+  const int lr0 = wid * 16 + g;
+  const int lr8 = lr0 + 8;
 
   for (int k0 = 0; k0 < kv_limit; k0 += 32) {
-    // Cooperative load K[32][64] and V^T[64][32] (float4 vectorized when head_dim==64!)
-    if (fast_d64) {
+    // Cooperative load K[32][D] and V^T[D][32]
+    if (D_SMALL) {
+      #pragma unroll
+      for (int it = 0; it < 4; it++) {
+        const int idx = tid + it * 128; // 0..511 (32 rows x 16)
+        const int j   = idx >> 4;       // 0..31
+        const int d   = idx & 15;       // 0..15
+        float kv = 0.0f, vv = 0.0f;
+        if (k0 + j < kv_limit && d < head_dim) {
+          size_t off = ((size_t)b * (size_t)n_kv + (size_t)(k0 + j)) * (size_t)D_all + (size_t)h * (size_t)head_dim + (size_t)d;
+          kv = K[off];
+          vv = V[off];
+        }
+        sK[j][d]   = __float2half_rn(kv);
+        sV_T[d][j] = __float2half_rn(vv);
+      }
+    } else if (fast_d64) {
       #pragma unroll
       for (int it = 0; it < 4; it++) {
         const int idx = tid + it * 128; // 0..511 (32 rows x 16 float4s = 64 floats/row)
@@ -3367,14 +3659,14 @@ __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
     }
     __syncthreads();
 
-    // 1. S[16][32] = Q[16][64] @ K[32][64]^T via HMMA m16n8k16
+    // 1. S[16][32] = Q[16][D] @ K[32][D]^T via HMMA m16n8k16
     float s_acc[4][4];
     #pragma unroll
     for (int ni = 0; ni < 4; ni++)
       s_acc[ni][0] = s_acc[ni][1] = s_acc[ni][2] = s_acc[ni][3] = 0.0f;
 
     #pragma unroll
-    for (int ks = 0; ks < 4; ks++) {
+    for (int ks = 0; ks < N_KS; ks++) {
       const int ko = ks * 16;
       #pragma unroll
       for (int ni = 0; ni < 4; ni++) {
@@ -3385,16 +3677,57 @@ __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
       }
     }
 
-    // 2. Scale, mask & quad-shuffle online softmax (NaN-safe under causal masking)
+    // 2. Scale, optional SMEM-cached 2D rel-pos bias, mask & quad-shuffle online softmax
+    float rh0_tile = 0.0f, rh8_tile = 0.0f;
+    if (HAS_REL_POS && fast_w64) {
+      const int kh_tile = k0 >> 6;
+      if (rh_r0) rh0_tile = __half2float(rh_r0[kh_tile]);
+      if (rh_r8) rh8_tile = __half2float(rh_r8[kh_tile]);
+    }
+
     float m0_tile = -FLT_MAX, m8_tile = -FLT_MAX;
     #pragma unroll
     for (int ni = 0; ni < 4; ni++) {
       const int c0 = k0 + ni * 8 + 2 * t;
       const int c1 = c0 + 1;
-      s_acc[ni][0] = (c0 < my_end0) ? (s_acc[ni][0] * scale) : -FLT_MAX;
-      s_acc[ni][1] = (c1 < my_end0) ? (s_acc[ni][1] * scale) : -FLT_MAX;
-      s_acc[ni][2] = (c0 < my_end8) ? (s_acc[ni][2] * scale) : -FLT_MAX;
-      s_acc[ni][3] = (c1 < my_end8) ? (s_acc[ni][3] * scale) : -FLT_MAX;
+      float b00 = 0.0f, b01 = 0.0f, b80 = 0.0f, b81 = 0.0f;
+      if (HAS_REL_POS) {
+        if (fast_w64) {
+          const int kw0 = c0 & 63;
+          const float2 f0 = __half22float2(*(const __half2 *)(&sRw[lr0][kw0]));
+          const float2 f8 = __half22float2(*(const __half2 *)(&sRw[lr8][kw0]));
+          b00 = rh0_tile + f0.x; b01 = rh0_tile + f0.y;
+          b80 = rh8_tile + f8.x; b81 = rh8_tile + f8.y;
+        } else if (fast_hw16) {
+          if (c0 < n_kv) {
+            const int kh0 = (W_grid == 14) ? (int)__umulhi((uint32_t)c0, 306783379u) : (c0 / W_grid);
+            const int kw0 = c0 - kh0 * W_grid;
+            b00 = __half2float(sRw[lr0][kh0]) + __half2float(sRw[lr0][32 + kw0]);
+            b80 = __half2float(sRw[lr8][kh0]) + __half2float(sRw[lr8][32 + kw0]);
+          }
+          if (c1 < n_kv) {
+            const int kh1 = (W_grid == 14) ? (int)__umulhi((uint32_t)c1, 306783379u) : (c1 / W_grid);
+            const int kw1 = c1 - kh1 * W_grid;
+            b01 = __half2float(sRw[lr0][kh1]) + __half2float(sRw[lr0][32 + kw1]);
+            b81 = __half2float(sRw[lr8][kh1]) + __half2float(sRw[lr8][32 + kw1]);
+          }
+        } else {
+          if (c0 < n_kv) {
+            const int kh0 = c0 / W_grid, kw0 = c0 - kh0 * W_grid;
+            if (rh_r0) b00 = __half2float(rh_r0[kh0]) + __half2float(rw_r0[kw0]);
+            if (rh_r8) b80 = __half2float(rh_r8[kh0]) + __half2float(rw_r8[kw0]);
+          }
+          if (c1 < n_kv) {
+            const int kh1 = c1 / W_grid, kw1 = c1 - kh1 * W_grid;
+            if (rh_r0) b01 = __half2float(rh_r0[kh1]) + __half2float(rw_r0[kw1]);
+            if (rh_r8) b81 = __half2float(rh_r8[kh1]) + __half2float(rw_r8[kw1]);
+          }
+        }
+      }
+      s_acc[ni][0] = (c0 < my_end0) ? (s_acc[ni][0] * scale + b00) : -FLT_MAX;
+      s_acc[ni][1] = (c1 < my_end0) ? (s_acc[ni][1] * scale + b01) : -FLT_MAX;
+      s_acc[ni][2] = (c0 < my_end8) ? (s_acc[ni][2] * scale + b80) : -FLT_MAX;
+      s_acc[ni][3] = (c1 < my_end8) ? (s_acc[ni][3] * scale + b81) : -FLT_MAX;
       m0_tile = fmaxf(m0_tile, fmaxf(s_acc[ni][0], s_acc[ni][1]));
       m8_tile = fmaxf(m8_tile, fmaxf(s_acc[ni][2], s_acc[ni][3]));
     }
@@ -3410,7 +3743,7 @@ __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
     l0 *= a0;
     l8 *= a8;
     #pragma unroll
-    for (int di = 0; di < 8; di++) {
+    for (int di = 0; di < N_DI; di++) {
       o_acc[di][0] *= a0; o_acc[di][1] *= a0;
       o_acc[di][2] *= a8; o_acc[di][3] *= a8;
     }
@@ -3444,12 +3777,12 @@ __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
     m0 = m0_new;
     m8 = m8_new;
 
-    // 3. O[16][64] += P[16][32] @ V[32][64] via HMMA m16n8k16
+    // 3. O[16][D] += P[16][32] @ V[32][D] via HMMA m16n8k16
     #pragma unroll
     for (int ps = 0; ps < 2; ps++) {
       const int po = ps * 16;
       #pragma unroll
-      for (int di = 0; di < 8; di++) {
+      for (int di = 0; di < N_DI; di++) {
         const __half *vr = &sV_T[di * 8 + g][po];
         uint32_t b0 = *(const uint32_t *)(vr + 2 * t);
         uint32_t b1 = *(const uint32_t *)(vr + 8 + 2 * t);
@@ -3462,7 +3795,7 @@ __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
   const float inv_l0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
   const float inv_l8 = (l8 > 0.0f) ? (1.0f / l8) : 0.0f;
   #pragma unroll
-  for (int di = 0; di < 8; di++) {
+  for (int di = 0; di < N_DI; di++) {
     const int d0 = di * 8 + 2 * t;
     const int d1 = d0 + 1;
     if (r0 < n_q) {
@@ -3475,7 +3808,8 @@ __global__ void __launch_bounds__(128, 3) k_fa2_hmma_d64(
     }
   }
 #else
-  (void)Q; (void)K; (void)V; (void)O; (void)batch; (void)n_q; (void)n_kv;
+  (void)Q; (void)K; (void)V; (void)Rh_u16; (void)Rw_u16; (void)O;
+  (void)batch; (void)n_q; (void)n_kv; (void)H_grid; (void)W_grid;
   (void)n_heads; (void)head_dim; (void)scale; (void)is_causal;
 #endif
 }
@@ -4219,11 +4553,15 @@ int ec_p_cuda_mha(
     float scale, int is_causal, ec_p_tier_t tier, int sm_major, void *stream) {
   if (head_dim > 128) return -1;
   cudaStream_t st = (cudaStream_t)stream;
-  if (tier == EC_P_TIER_FAST && sm_major >= 8 && n_q >= 16 && n_kv >= 16) {
+  if (tier == EC_P_TIER_FAST && sm_major >= 8 &&
+      ((head_dim <= 64 && (n_q >= 16 || n_kv >= 16)) || (n_q >= 16 && n_kv >= 16))) {
     dim3 grid((unsigned)((n_q + 63) / 64), (unsigned)(batch * n_heads));
-    if (head_dim <= 64) {
-      k_fa2_hmma_d64<<<grid, 128, 0, st>>>(
-          Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim, scale, is_causal);
+    if (head_dim <= 16) {
+      k_fa2_hmma_d64<0, 1><<<grid, 128, 0, st>>>(
+          Q, K, V, nullptr, nullptr, O, batch, n_q, n_kv, 0, 0, n_heads, head_dim, scale, is_causal);
+    } else if (head_dim <= 64) {
+      k_fa2_hmma_d64<0, 0><<<grid, 128, 0, st>>>(
+          Q, K, V, nullptr, nullptr, O, batch, n_q, n_kv, 0, 0, n_heads, head_dim, scale, is_causal);
     } else {
       k_fa2_hmma_d128<<<grid, 128, 0, st>>>(
           Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim, scale, is_causal);
@@ -4232,12 +4570,62 @@ int ec_p_cuda_mha(
   }
   dim3 grid((unsigned)((n_q + 7) / 8), (unsigned)(batch * n_heads));
   if (head_dim <= 64) {
-    k_fa2_d64<<<grid, 256, 0, st>>>(
-        Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim, scale, is_causal);
+    k_fa2_d64<0><<<grid, 256, 0, st>>>(
+        Q, K, V, nullptr, nullptr, O, batch, n_q, n_kv, 0, 0, n_heads, head_dim, scale, is_causal);
   } else {
     k_fa2_d128<<<grid, 256, 0, st>>>(
         Q, K, V, O, batch, n_q, n_kv, n_heads, head_dim, scale, is_causal);
   }
+  return check_launch();
+}
+
+int ec_p_cuda_mha_rel_pos_2d(
+    const float *Q, const float *K, const float *V,
+    const ec_p_weight_t *rel_pos_h, const ec_p_weight_t *rel_pos_w,
+    float *O,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim,
+    float scale, ec_p_tier_t tier, int sm_major,
+    void *scratch_dev, size_t scratch_bytes, void *stream) {
+  if (head_dim > 64 || !scratch_dev) return -1;
+  const int N = H_grid * W_grid;
+  const size_t n_bhN = (size_t)batch * (size_t)n_heads * (size_t)N;
+  const size_t rh_elems = n_bhN * (size_t)H_grid;
+  const size_t rw_elems = n_bhN * (size_t)W_grid;
+  cudaStream_t st = (cudaStream_t)stream;
+
+  if (tier == EC_P_TIER_FAST && sm_major >= 8 && N >= 16 && H_grid <= 64 && W_grid <= 64) {
+    const size_t rh_bytes = ((rh_elems * sizeof(uint16_t)) + 15u) & ~(size_t)15u;
+    if (rh_bytes + rw_elems * sizeof(uint16_t) > scratch_bytes) return -1;
+    uint16_t *Rh_h = (uint16_t *)scratch_dev;
+    uint16_t *Rw_h = (uint16_t *)((uint8_t *)scratch_dev + rh_bytes);
+
+    const int n_w_h = H_grid * ((W_grid + 15) >> 4);
+    const int n_w_w = W_grid * ((H_grid + 15) >> 4);
+    dim3 g_h((unsigned)((n_w_h + 3) >> 2), (unsigned)(batch * n_heads));
+    dim3 g_w((unsigned)((n_w_w + 3) >> 2), (unsigned)(batch * n_heads));
+    dim3 g_fa((unsigned)((N + 63) / 64), (unsigned)(batch * n_heads));
+    if (head_dim <= 16) {
+      k_rel_pos_2d_hmma<0, 1><<<g_h, 128, 0, st>>>(Q, make_dev_w(rel_pos_h), Rh_h, batch, H_grid, W_grid, n_heads, head_dim);
+      k_rel_pos_2d_hmma<1, 1><<<g_w, 128, 0, st>>>(Q, make_dev_w(rel_pos_w), Rw_h, batch, H_grid, W_grid, n_heads, head_dim);
+      k_fa2_hmma_d64<1, 1><<<g_fa, 128, 0, st>>>(Q, K, V, Rh_h, Rw_h, O, batch, N, N, H_grid, W_grid, n_heads, head_dim, scale, 0);
+    } else {
+      k_rel_pos_2d_hmma<0, 0><<<g_h, 128, 0, st>>>(Q, make_dev_w(rel_pos_h), Rh_h, batch, H_grid, W_grid, n_heads, head_dim);
+      k_rel_pos_2d_hmma<1, 0><<<g_w, 128, 0, st>>>(Q, make_dev_w(rel_pos_w), Rw_h, batch, H_grid, W_grid, n_heads, head_dim);
+      k_fa2_hmma_d64<1, 0><<<g_fa, 128, 0, st>>>(Q, K, V, Rh_h, Rw_h, O, batch, N, N, H_grid, W_grid, n_heads, head_dim, scale, 0);
+    }
+    return check_launch();
+  }
+
+  if ((rh_elems + rw_elems) * sizeof(float) > scratch_bytes) return -1;
+  float *Rh = (float *)scratch_dev;
+  float *Rw = Rh + rh_elems;
+  dim3 pgrid((unsigned)((N + 3) / 4), (unsigned)(batch * n_heads));
+  k_rel_pos_2d_proj<<<pgrid, 128, 0, st>>>(
+      Q, make_dev_w(rel_pos_h), make_dev_w(rel_pos_w),
+      Rh, Rw, batch, H_grid, W_grid, n_heads, head_dim);
+  dim3 grid((unsigned)((N + 7) / 8), (unsigned)(batch * n_heads));
+  k_fa2_d64<1><<<grid, 256, 0, st>>>(
+      Q, K, V, Rh, Rw, O, batch, N, N, H_grid, W_grid, n_heads, head_dim, scale, 0);
   return check_launch();
 }
 
@@ -4284,7 +4672,14 @@ int ec_p_cuda_vit_block_quant(
                            : ((size_t)N * (size_t)MLP);
   const size_t q_bytes = (max_q + 15u) & ~(size_t)15u;
   const size_t max_m = (size_t)(n_att > N ? n_att : N);
-  if (q_bytes + max_m * sizeof(float) > scratch_bytes) return -1;
+  size_t need_bytes = q_bytes + max_m * sizeof(float);
+  if (blk->use_rel_pos_2d && (blk->rel_pos_h.dev_ptr || blk->rel_pos_w.dev_ptr)) {
+    if (head_dim > 64) return -1;
+    size_t rel_bytes = (size_t)n_batch * (size_t)n_heads * (size_t)seq_len *
+                       (size_t)(grid_h + grid_w) * sizeof(float);
+    if (rel_bytes > need_bytes) need_bytes = rel_bytes;
+  }
+  if (need_bytes > scratch_bytes) return -1;
 
   cudaStream_t st = (cudaStream_t)stream;
   int8_t *x_q  = (int8_t *)scratch_dev;
@@ -4297,14 +4692,21 @@ int ec_p_cuda_vit_block_quant(
   launch_imma_prequant(x_q, x_sc, make_dev_w(&blk->qkv_w), make_dev_w(&blk->qkv_b), nullptr,
                        b_qkv, n_att, 3 * D, D, (int)EC_P_ACT_NONE, sm_major, st);
 
-  // 2. Fused Split QKV + 2D Axial RoPE + HMMA FlashAttention-2
+  // 2. Fused Split QKV + 2D Axial RoPE + HMMA FlashAttention-2 (with optional fused 2D rel-pos bias!)
   int do_rope = (blk->use_rope_2d && (head_dim % 4) == 0);
   float theta = (blk->rope_theta > 0.0f) ? blk->rope_theta : 10000.0f;
   if (ec_p_cuda_split_qkv_rope_2d(b_qkv, b_q, b_k, b_v, n_batch, grid_h, grid_w, n_heads, head_dim,
                                   do_rope, theta, stream) != 0) return -1;
   float scale = 1.0f / sqrtf((float)head_dim);
-  if (ec_p_cuda_mha(b_q, b_k, b_v, b_o, n_batch, seq_len, seq_len, n_heads, head_dim,
-                    scale, 0, EC_P_TIER_FAST, sm_major, stream) != 0) return -1;
+  if (blk->use_rel_pos_2d && (blk->rel_pos_h.dev_ptr || blk->rel_pos_w.dev_ptr)) {
+    if (ec_p_cuda_mha_rel_pos_2d(b_q, b_k, b_v, &blk->rel_pos_h, &blk->rel_pos_w, b_o,
+                                 n_batch, grid_h, grid_w, n_heads, head_dim,
+                                 scale, EC_P_TIER_FAST, sm_major,
+                                 scratch_dev, scratch_bytes, stream) != 0) return -1;
+  } else {
+    if (ec_p_cuda_mha(b_q, b_k, b_v, b_o, n_batch, seq_len, seq_len, n_heads, head_dim,
+                      scale, 0, EC_P_TIER_FAST, sm_major, stream) != 0) return -1;
+  }
 
   // 3. Fused Window Unpartition + INT8 Quant -> Proj IMMA/W4A8 + Residual X
   k_winunpart_quant_i8<<<(unsigned)N, 256, 0, st>>>(b_o, x_q, x_sc, H, W, Wp, D, win, use_win);

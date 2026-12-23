@@ -273,6 +273,17 @@ int ec_p_mha(
     int batch, int n_q, int n_kv, int n_heads, int head_dim,
     float scale, int is_causal);
 
+// FlashAttention-2 with Fused 2D Decomposed Relative Positional Bias (SAM, SlimSAM, MViTv2).
+// Adds rel_h(qh - kh) + rel_w(qw - kw) directly inside online softmax with zero O(N^2) score matrix!
+// rel_pos_h: [2*H_grid - 1, head_dim], rel_pos_w: [2*W_grid - 1, head_dim] (if both NULL, delegates to ec_p_mha).
+int ec_p_mha_rel_pos_2d(
+    ec_p_ctx_t *ctx,
+    const float *Q, const float *K, const float *V,
+    const ec_p_weight_t *rel_pos_h, const ec_p_weight_t *rel_pos_w,
+    float *O,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim,
+    float scale);
+
 // ---------------------------------------------------------------------------
 // 4. Shared Composite Blocks: ViT Block, Feature Necks & DETR Decoder
 // ---------------------------------------------------------------------------
@@ -284,11 +295,13 @@ typedef struct {
   ec_p_weight_t ln2_w, ln2_b;
   ec_p_weight_t fc1_w, fc1_b;   // [mlp_dim, D]
   ec_p_weight_t fc2_w, fc2_b;   // [D, mlp_dim]
+  ec_p_weight_t rel_pos_h, rel_pos_w; // optional 2D decomposed rel pos [2*Hg-1, dH], [2*Wg-1, dH]
   int           dim;
   int           mlp_dim;
   int           n_heads;
   int           window_size;    // 0 = global attention; >0 = windowed attention
   int           use_rope_2d;
+  int           use_rel_pos_2d;
   float         rope_theta;
 } ec_p_vit_block_t;
 
@@ -591,6 +604,13 @@ int ec_p_cuda_mha(
     const float *Q, const float *K, const float *V, float *O,
     int batch, int n_q, int n_kv, int n_heads, int head_dim,
     float scale, int is_causal, ec_p_tier_t tier, int sm_major, void *stream);
+int ec_p_cuda_mha_rel_pos_2d(
+    const float *Q, const float *K, const float *V,
+    const ec_p_weight_t *rel_pos_h, const ec_p_weight_t *rel_pos_w,
+    float *O,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim,
+    float scale, ec_p_tier_t tier, int sm_major,
+    void *scratch_dev, size_t scratch_bytes, void *stream);
 int ec_p_cuda_detr_topk_select(
     const float *enc_tok, const float *enc_cls, const float *enc_box,
     float *out_q, float *out_ref,

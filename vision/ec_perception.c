@@ -1678,6 +1678,96 @@ int ec_p_mha(
   return 0;
 }
 
+int ec_p_mha_rel_pos_2d(
+    ec_p_ctx_t *ctx,
+    const float *Q, const float *K, const float *V,
+    const ec_p_weight_t *rel_pos_h, const ec_p_weight_t *rel_pos_w,
+    float *O,
+    int batch, int H_grid, int W_grid, int n_heads, int head_dim,
+    float scale) {
+  if (!ctx || !Q || !K || !V || !O || batch <= 0 || H_grid <= 0 || W_grid <= 0 ||
+      n_heads <= 0 || head_dim <= 0) return -1;
+  const int N = H_grid * W_grid;
+  if ((!rel_pos_h || (!rel_pos_h->host_ptr && !rel_pos_h->dev_ptr)) &&
+      (!rel_pos_w || (!rel_pos_w->host_ptr && !rel_pos_w->dev_ptr))) {
+    return ec_p_mha(ctx, Q, K, V, O, batch, N, N, n_heads, head_dim, scale, 0);
+  }
+  if (scale <= 0.0f) scale = 1.0f / sqrtf((float)head_dim);
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    const size_t arena_mark = ctx->arena_top;
+    const size_t n_rel = (size_t)batch * (size_t)n_heads * (size_t)N * (size_t)(H_grid + W_grid);
+    ec_p_tmp_t b_rel = {0};
+    if (tmp_alloc(ctx, &b_rel, n_rel) != 0) return -1;
+    int rc = ec_p_cuda_mha_rel_pos_2d(
+        Q, K, V, rel_pos_h, rel_pos_w, O,
+        batch, H_grid, W_grid, n_heads, head_dim,
+        scale, ctx->tier, ctx->sm_major,
+        (void *)b_rel.data, n_rel * sizeof(float), ctx->cuda_stream);
+    tmp_free(&b_rel);
+    ctx->arena_top = arena_mark;
+    return rc;
+#else
+    return -1;
+#endif
+  }
+  if (ctx->dev != EC_P_DEV_CPU) return -1;
+
+  const int D_all = n_heads * head_dim;
+  float *rh_row = (float *)malloc((size_t)H_grid * sizeof(float));
+  float *rw_row = (float *)malloc((size_t)W_grid * sizeof(float));
+  if (!rh_row || !rw_row) { free(rh_row); free(rw_row); return -1; }
+  for (int b = 0; b < batch; b++) {
+    for (int h = 0; h < n_heads; h++) {
+      for (int qi = 0; qi < N; qi++) {
+        int qh = qi / W_grid, qw = qi % W_grid;
+        const float *q = Q + ((size_t)b * (size_t)N + (size_t)qi) * (size_t)D_all + (size_t)h * (size_t)head_dim;
+        float *o = O + ((size_t)b * (size_t)N + (size_t)qi) * (size_t)D_all + (size_t)h * (size_t)head_dim;
+        for (int kh = 0; kh < H_grid; kh++) {
+          float acc = 0.0f;
+          if (rel_pos_h && rel_pos_h->host_ptr) {
+            int idx_h = qh - kh + (H_grid - 1);
+            for (int d = 0; d < head_dim; d++) {
+              acc += q[d] * read_weight_elem(rel_pos_h, (size_t)idx_h * (size_t)head_dim + (size_t)d, (size_t)idx_h);
+            }
+          }
+          rh_row[kh] = acc;
+        }
+        for (int kw = 0; kw < W_grid; kw++) {
+          float acc = 0.0f;
+          if (rel_pos_w && rel_pos_w->host_ptr) {
+            int idx_w = qw - kw + (W_grid - 1);
+            for (int d = 0; d < head_dim; d++) {
+              acc += q[d] * read_weight_elem(rel_pos_w, (size_t)idx_w * (size_t)head_dim + (size_t)d, (size_t)idx_w);
+            }
+          }
+          rw_row[kw] = acc;
+        }
+        float m_i = -FLT_MAX, l_i = 0.0f;
+        for (int d = 0; d < head_dim; d++) o[d] = 0.0f;
+        for (int ki = 0; ki < N; ki++) {
+          const float *k = K + ((size_t)b * (size_t)N + (size_t)ki) * (size_t)D_all + (size_t)h * (size_t)head_dim;
+          const float *v = V + ((size_t)b * (size_t)N + (size_t)ki) * (size_t)D_all + (size_t)h * (size_t)head_dim;
+          float dot = 0.0f;
+          for (int d = 0; d < head_dim; d++) dot += q[d] * k[d];
+          float s = dot * scale + rh_row[ki / W_grid] + rw_row[ki % W_grid];
+          float m_new = (s > m_i) ? s : m_i;
+          float alpha = expf(m_i - m_new);
+          float p = expf(s - m_new);
+          l_i = l_i * alpha + p;
+          for (int d = 0; d < head_dim; d++) o[d] = o[d] * alpha + p * v[d];
+          m_i = m_new;
+        }
+        float inv_l = (l_i > 0.0f) ? (1.0f / l_i) : 0.0f;
+        for (int d = 0; d < head_dim; d++) o[d] *= inv_l;
+      }
+    }
+  }
+  free(rh_row);
+  free(rw_row);
+  return 0;
+}
+
 // ---------------------------------------------------------------------------
 // 4. Shared Composite Blocks: ViT, SimpleFPN, BiFPN, CSP-PAN, Deformable DETR
 // ---------------------------------------------------------------------------
@@ -1761,9 +1851,16 @@ int ec_p_vit_block_forward(
       goto cleanup;
   }
 
-  // 3. FlashAttention-2 MHA
-  if (ec_p_mha(ctx, b_q.data, b_k.data, b_v.data, b_o.data,
-               n_batch, seq_len, seq_len, n_heads, head_dim, 0.0f, 0) != 0) goto cleanup;
+  // 3. FlashAttention-2 MHA (with optional fused 2D decomposed relative positional bias)
+  if (blk->use_rel_pos_2d && (blk->rel_pos_h.host_ptr || blk->rel_pos_h.dev_ptr ||
+                              blk->rel_pos_w.host_ptr || blk->rel_pos_w.dev_ptr)) {
+    if (ec_p_mha_rel_pos_2d(ctx, b_q.data, b_k.data, b_v.data,
+                            &blk->rel_pos_h, &blk->rel_pos_w, b_o.data,
+                            n_batch, grid_h, grid_w, n_heads, head_dim, 0.0f) != 0) goto cleanup;
+  } else {
+    if (ec_p_mha(ctx, b_q.data, b_k.data, b_v.data, b_o.data,
+                 n_batch, seq_len, seq_len, n_heads, head_dim, 0.0f, 0) != 0) goto cleanup;
+  }
 
   const float *o_flat = b_o.data;
   if (use_win) {
@@ -1796,6 +1893,7 @@ void ec_p_vit_block_free(ec_p_vit_block_t *blk) {
   ec_p_weight_free(&blk->ln2_w);  ec_p_weight_free(&blk->ln2_b);
   ec_p_weight_free(&blk->fc1_w);  ec_p_weight_free(&blk->fc1_b);
   ec_p_weight_free(&blk->fc2_w);  ec_p_weight_free(&blk->fc2_b);
+  ec_p_weight_free(&blk->rel_pos_h); ec_p_weight_free(&blk->rel_pos_w);
   memset(blk, 0, sizeof *blk);
 }
 

@@ -1,0 +1,6 @@
+RESULT model=yolos_small_512x864 prec=eureka_fp32_exact graph=0 ms=65.529 fps=15.3 logits_cos=0.999998 box_cos=0.999977 det_match=5/5 mean_iou=0.99944
+RESULT model=yolos_small_512x864 prec=eureka_fp16_hmma_graph graph=1 ms=5.834 fps=171.4 logits_cos=0.999998 box_cos=0.999978 det_match=5/5 mean_iou=0.99947
+RESULT model=yolos_small_512x864 prec=eureka_int8_imma_graph graph=1 ms=5.468 fps=182.9 logits_cos=0.999657 box_cos=0.999026 det_match=5/5 mean_iou=0.98534
+RESULT model=yolos_tiny_800x1328 prec=eureka_fp32_exact graph=0 ms=128.632 fps=7.8 logits_cos=0.999994 box_cos=0.999996 det_match=3/3 mean_iou=0.99909
+RESULT model=yolos_tiny_800x1328 prec=eureka_fp16_hmma_graph graph=1 ms=8.698 fps=115.0 logits_cos=0.999992 box_cos=0.999994 det_match=3/3 mean_iou=0.99866
+RESULT model=yolos_tiny_800x1328 prec=eureka_int8_imma_graph graph=1 ms=8.987 fps=111.3 logits_cos=0.999224 box_cos=0.997988 det_match=3/3 mean_iou=0.98115
