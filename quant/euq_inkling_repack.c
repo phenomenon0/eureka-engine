@@ -1,3 +1,6 @@
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 // quant/euq_inkling_repack.c — Fast Multi-Threaded Streaming Inkling-2-Mini
 // `.strata` -> `.eukc v1` EUQ-LoopMix Cartridge Repacker (CLI + Reusable C11 Library).
 //
@@ -31,6 +34,7 @@
 #endif
 
 #include "euq_cartridge.h"
+#include "euq_imix.h"
 #include "euq_llm.h"
 #include "../host/llb_inkling_fmt.h"
 
@@ -70,6 +74,9 @@ typedef struct EuqInklingRepackOpts {
   int            json_out;        // 1 => emit stdout JSON receipt in CLI
   int            verbose;         // 1 => progress logs to stderr
   double         sustained_gbs;   // default 800.0 (RTX 3090) for LoopMix projection
+  const char*    imatrix_path;    // optional EIMX v1 real-activation imatrix path
+  int            imix_cd_iters;   // weighted Hadamard CD sweeps when imatrix set (default: 2)
+  float          imix_alpha;      // Optional SmoothQuant norm-absorption exponent (default: 0.0; opt-in via --imix-alpha)
 } EuqInklingRepackOpts;
 
 typedef struct EuqInklingLayerStats {
@@ -909,15 +916,22 @@ static void rp_pack64_q25h_qm(const uint8_t* zone32, uint8_t* dst4) {
 }
 
 // Pack a single FP32 row `r` (of length `K`) into split planes p0/p1/p2 (exact 1:1 with euq_llm_pack_matrix!)
+// When `u_row != NULL` and `wht_mat != NULL` and `cd_iters > 0`, refines rotated codes in place via EUQ-iMix CD!
 static void rp_pack_row(float* row_buf, uint64_t r, uint64_t K, const EuqLlmSpec* spec,
-                        const float* signs, uint8_t* p0, uint8_t* p1, uint8_t* p2,
-                        uint8_t* code_buf, uint8_t* zone_buf, RpRowStats* st) {
+                        const float* signs, const float* u_row, const float* wht_mat, int cd_iters,
+                        uint8_t* p0, uint8_t* p1, uint8_t* p2,
+                        uint8_t* code_buf, uint8_t* zone_buf, uint16_t* sc_tmp, float* dq_tmp,
+                        RpRowStats* st) {
   if (spec->hadamard_blk != 0u) {
     rp_fwht_row_fast(row_buf, (int)K, spec->hadamard_blk, signs);
   }
   uint32_t G  = spec->group_size;
   uint64_t ng = K / (uint64_t)G;
   int pair_gu = ((spec->flags & EUQ_TFLAG_PAIR_GATE_UP) != 0u);
+  int use_imix = (u_row != NULL && wht_mat != NULL && cd_iters > 0 &&
+                  spec->hadamard_blk > 0u && sc_tmp != NULL && dq_tmp != NULL &&
+                  spec->fmt != EUQ_FMT_Q8_SPLIT);
+  RpRowStats* qst = use_imix ? NULL : st;
 
   if (spec->fmt == EUQ_FMT_Q8_SPLIT) {
     int8_t* qrow = (int8_t*)(p0 + r * K);
@@ -948,14 +962,25 @@ static void rp_pack_row(float* row_buf, uint64_t r, uint64_t K, const EuqLlmSpec
     for (uint64_t g = 0ull; g < ng; g++) {
       uint16_t h16 = 0u;
       if (spec->fmt == EUQ_FMT_H4_SWIZZLE) {
-        rp_quant_h4_group(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &h16, st);
+        rp_quant_h4_group(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &h16, qst);
       } else {
-        rp_quant_lm4_group(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &h16, st);
+        rp_quant_lm4_group(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &h16, qst);
       }
+      if (sc_tmp) sc_tmp[g] = h16;
       if (pair_gu) {
         rp_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, h16);
       } else {
         rp_store_u16_le(p1 + (r * ng + g) * 2ull, h16);
+      }
+    }
+    if (use_imix) {
+      euq_imix_refine_row_u(row_buf, K, u_row, wht_mat, spec, sc_tmp, code_buf, zone_buf, cd_iters, dq_tmp);
+      if (st) {
+        for (uint64_t k = 0ull; k < K; k++) {
+          double xv = (double)row_buf[k], av = (double)dq_tmp[k], d = xv - av;
+          st->ref_ss += xv * xv; st->app_ss += av * av; st->dot += xv * av; st->err_ss += d * d;
+          if (fabs(d) > st->max_abs) st->max_abs = fabs(d);
+        }
       }
     }
     if (pair_gu) {
@@ -981,11 +1006,22 @@ static void rp_pack_row(float* row_buf, uint64_t r, uint64_t K, const EuqLlmSpec
   if (spec->fmt == EUQ_FMT_Q3H) {
     for (uint64_t g = 0ull; g < ng; g++) {
       uint16_t h16 = 0u;
-      rp_quant_q3h_group(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &h16, st);
+      rp_quant_q3h_group(row_buf + g * (uint64_t)G, G, code_buf + g * (uint64_t)G, &h16, qst);
+      if (sc_tmp) sc_tmp[g] = h16;
       if (pair_gu) {
         rp_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, h16);
       } else {
         rp_store_u16_le(p1 + (r * ng + g) * 2ull, h16);
+      }
+    }
+    if (use_imix) {
+      euq_imix_refine_row_u(row_buf, K, u_row, wht_mat, spec, sc_tmp, code_buf, zone_buf, cd_iters, dq_tmp);
+      if (st) {
+        for (uint64_t k = 0ull; k < K; k++) {
+          double xv = (double)row_buf[k], av = (double)dq_tmp[k], d = xv - av;
+          st->ref_ss += xv * xv; st->app_ss += av * av; st->dot += xv * av; st->err_ss += d * d;
+          if (fabs(d) > st->max_abs) st->max_abs = fabs(d);
+        }
       }
     }
     if (pair_gu) {
@@ -1014,11 +1050,22 @@ static void rp_pack_row(float* row_buf, uint64_t r, uint64_t K, const EuqLlmSpec
     for (uint64_t g = 0ull; g < ng; g++) {
       uint16_t h16 = 0u;
       rp_quant_q25h_group(row_buf + g * (uint64_t)G, G,
-                          code_buf + g * (uint64_t)G, zone_buf + g * (uint64_t)(G / 2u), &h16, st);
+                          code_buf + g * (uint64_t)G, zone_buf + g * (uint64_t)(G / 2u), &h16, qst);
+      if (sc_tmp) sc_tmp[g] = h16;
       if (pair_gu) {
         rp_store_u16_le(p1 + ((r >> 1) * ng + g) * 4ull + (r & 1ull) * 2ull, h16);
       } else {
         rp_store_u16_le(p1 + (r * ng + g) * 2ull, h16);
+      }
+    }
+    if (use_imix) {
+      euq_imix_refine_row_u(row_buf, K, u_row, wht_mat, spec, sc_tmp, code_buf, zone_buf, cd_iters, dq_tmp);
+      if (st) {
+        for (uint64_t k = 0ull; k < K; k++) {
+          double xv = (double)row_buf[k], av = (double)dq_tmp[k], d = xv - av;
+          st->ref_ss += xv * xv; st->app_ss += av * av; st->dot += xv * av; st->err_ss += d * d;
+          if (fabs(d) > st->max_abs) st->max_abs = fabs(d);
+        }
       }
     }
     if (pair_gu) {
@@ -1281,6 +1328,10 @@ typedef struct RpTrunkTask {
   int64_t        K;
   EuqLlmSpec     spec;
   const float*   signs;
+  const float*   s_row;
+  const float*   u_row;
+  const float*   wht_mat;
+  int            cd_iters;
   uint8_t*       p0;
   uint8_t*       p1;
   uint8_t*       p2;
@@ -1300,27 +1351,36 @@ static void* rp_trunk_worker(void* arg) {
   int64_t r0 = (N * wa->tid) / T->n_threads;
   int64_t r1 = (N * (wa->tid + 1)) / T->n_threads;
 
-  float*   row_buf  = (float*)malloc((size_t)K * sizeof(float));
-  uint8_t* code_buf = (uint8_t*)malloc((size_t)K);
-  uint8_t* zone_buf = (uint8_t*)malloc((size_t)(K / 2 + 1));
+  float*    row_buf  = (float*)malloc((size_t)K * sizeof(float));
+  float*    dq_tmp   = (float*)malloc((size_t)K * sizeof(float));
+  uint8_t*  code_buf = (uint8_t*)malloc((size_t)K);
+  uint8_t*  zone_buf = (uint8_t*)malloc((size_t)(K / 2 + 1));
+  uint16_t* sc_tmp   = (uint16_t*)malloc((size_t)(K / 32 + 1) * sizeof(uint16_t));
   RpRowStats st;
   memset(&st, 0, sizeof st);
-  if (row_buf && code_buf && zone_buf) {
+  if (row_buf && dq_tmp && code_buf && zone_buf && sc_tmp) {
     for (int64_t r = r0; r < r1; r++) {
       rp_dequant_trunk_row(T->src_raw, T->src_fmt, N, r, K, row_buf);
+      if (T->s_row) {
+        for (int64_t k = 0; k < K; k++) row_buf[k] *= T->s_row[k];
+      }
       rp_pack_row(row_buf, (uint64_t)r, (uint64_t)K, &T->spec, T->signs,
-                  T->p0, T->p1, T->p2, code_buf, zone_buf, &st);
+                  T->u_row, T->wht_mat, T->cd_iters,
+                  T->p0, T->p1, T->p2, code_buf, zone_buf, sc_tmp, dq_tmp, &st);
     }
   }
   free(row_buf);
+  free(dq_tmp);
   free(code_buf);
   free(zone_buf);
+  free(sc_tmp);
   T->t_stats[wa->tid] = st;
   return NULL;
 }
 
 static int rp_pack_trunk_mt(const uint8_t* src_raw, int src_fmt, int64_t N, int64_t K,
-                            const EuqLlmSpec* spec, int n_threads,
+                            const EuqLlmSpec* spec, const float* s_row, const float* u_row,
+                            const float* wht_mat, int cd_iters, int n_threads,
                             uint8_t** out_p0, uint8_t** out_p1, uint8_t** out_p2,
                             EuqLlmLayout* out_layout, RpRowStats* out_st) {
   if (euq_llm_mat_layout(spec, (uint64_t)N, (uint64_t)K, out_layout) != 0) return -1;
@@ -1347,6 +1407,10 @@ static int rp_pack_trunk_mt(const uint8_t* src_raw, int src_fmt, int64_t N, int6
   task.K         = K;
   task.spec      = *spec;
   task.signs     = signs;
+  task.s_row     = s_row;
+  task.u_row     = u_row;
+  task.wht_mat   = wht_mat;
+  task.cd_iters  = cd_iters;
   task.p0        = p0;
   task.p1        = p1;
   task.p2        = p2;
@@ -1402,6 +1466,12 @@ typedef struct RpMoeLayerTask {
   EuqLlmLayout             dn_exp_L;
   const float*             gu_signs;
   const float*             dn_signs;
+  const float*             gu_s;
+  const float*             gu_u;
+  const float*             dn_u;
+  const float*             gu_wht_mat;
+  const float*             dn_wht_mat;
+  int                      cd_iters;
   uint8_t*                 gu_p[3];
   uint8_t*                 dn_p[3];
   int                      n_threads;
@@ -1421,18 +1491,20 @@ static void* rp_moe_layer_worker(void* arg) {
   int H = T->hidden, I = T->inter;
   int max_k = (H > I) ? H : I;
 
-  float*   row_buf  = (float*)malloc((size_t)max_k * sizeof(float));
-  float*   inv_sq   = (float*)malloc((size_t)I * sizeof(float));
-  uint8_t* code_buf = (uint8_t*)malloc((size_t)max_k);
-  uint8_t* zone_buf = (uint8_t*)malloc((size_t)(max_k / 2 + 1));
-  uint8_t* raw_buf  = NULL;
-  size_t   raw_cap  = 0u;
+  float*    row_buf  = (float*)malloc((size_t)max_k * sizeof(float));
+  float*    dq_tmp   = (float*)malloc((size_t)max_k * sizeof(float));
+  float*    inv_sq   = (float*)malloc((size_t)I * sizeof(float));
+  uint8_t*  code_buf = (uint8_t*)malloc((size_t)max_k);
+  uint8_t*  zone_buf = (uint8_t*)malloc((size_t)(max_k / 2 + 1));
+  uint16_t* sc_tmp   = (uint16_t*)malloc((size_t)(max_k / 32 + 1) * sizeof(uint16_t));
+  uint8_t*  raw_buf  = NULL;
+  size_t    raw_cap  = 0u;
 
   RpRowStats st_gu, st_dn;
   memset(&st_gu, 0, sizeof st_gu);
   memset(&st_dn, 0, sizeof st_dn);
 
-  if (!row_buf || !inv_sq || !code_buf || !zone_buf) {
+  if (!row_buf || !dq_tmp || !inv_sq || !code_buf || !zone_buf || !sc_tmp) {
     T->err_flag = 1;
     goto done;
   }
@@ -1468,8 +1540,12 @@ static void* rp_moe_layer_worker(void* arg) {
     uint8_t* gp2 = T->gu_p[2] ? (T->gu_p[2] + (size_t)e * (size_t)T->gu_exp_L.plane_bytes[2]) : NULL;
     for (int r = 0; r < 2 * I; r++) {
       rp_dequant_expert_row(raw_buf, de->gu_code_id, 0, de->dn_offset, r, 2 * I, H, NULL, row_buf);
+      if (T->gu_s) {
+        for (int k = 0; k < H; k++) row_buf[k] *= T->gu_s[k];
+      }
       rp_pack_row(row_buf, (uint64_t)r, (uint64_t)H, &T->gu_spec, T->gu_signs,
-                  gp0, gp1, gp2, code_buf, zone_buf, &st_gu);
+                  T->gu_u, T->gu_wht_mat, T->cd_iters,
+                  gp0, gp1, gp2, code_buf, zone_buf, sc_tmp, dq_tmp, &st_gu);
     }
 
     // Pack Down [H, I] into slot e of dn_p[0..2]
@@ -1479,16 +1555,19 @@ static void* rp_moe_layer_worker(void* arg) {
     for (int r = 0; r < H; r++) {
       rp_dequant_expert_row(raw_buf, de->dn_code_id, 1, de->dn_offset, r, H, I, dn_inv_sq, row_buf);
       rp_pack_row(row_buf, (uint64_t)r, (uint64_t)I, &T->dn_spec, T->dn_signs,
-                  dp0, dp1, dp2, code_buf, zone_buf, &st_dn);
+                  T->dn_u, T->dn_wht_mat, T->cd_iters,
+                  dp0, dp1, dp2, code_buf, zone_buf, sc_tmp, dq_tmp, &st_dn);
     }
   }
 
 done:
   free(raw_buf);
   free(row_buf);
+  free(dq_tmp);
   free(inv_sq);
   free(code_buf);
   free(zone_buf);
+  free(sc_tmp);
   T->gu_stats[wa->tid] = st_gu;
   T->dn_stats[wa->tid] = st_dn;
   return NULL;
@@ -1498,8 +1577,9 @@ done:
 // Tensor Classification, Safe Spec Clamping, Metadata JSON & Receipt Builders
 // ============================================================================
 
-static int rp_classify_trunk_tensor(const char* name, int n_phys, int* out_layer) {
-  // Returns: 0=verbatim, 1=attn dense proj (repack per layer plan), 2=unembed
+static int rp_classify_trunk_tensor(const char* name, int n_phys, int* out_layer, int* out_role) {
+  // Returns: 0=verbatim, 1=attn dense proj (role: 0=q/r/g, 1=k, 2=v, 3=o), 2=unembed
+  if (out_role) *out_role = 0;
   if (strcmp(name, "model.llm.unembed.weight") == 0 || strcmp(name, "lm_head.weight") == 0) {
     *out_layer = -1;
     return 2;
@@ -1517,12 +1597,25 @@ static int rp_classify_trunk_tensor(const char* name, int n_phys, int* out_layer
   }
   if (il >= 0 && rest) {
     if (strcmp(rest, "attn.wq_du.weight") == 0 || strcmp(rest, "self_attn.q_proj.weight") == 0 ||
-        strcmp(rest, "attn.wk_dv.weight") == 0 || strcmp(rest, "self_attn.k_proj.weight") == 0 ||
-        strcmp(rest, "attn.wv_dv.weight") == 0 || strcmp(rest, "self_attn.v_proj.weight") == 0 ||
         strcmp(rest, "attn.wr_du.weight") == 0 || strcmp(rest, "self_attn.r_proj.weight") == 0 ||
-        strcmp(rest, "attn.gate_attn.weight") == 0 || strcmp(rest, "self_attn.g_proj.weight") == 0 ||
-        strcmp(rest, "attn.wo_ud.weight") == 0 || strcmp(rest, "self_attn.o_proj.weight") == 0) {
+        strcmp(rest, "attn.gate_attn.weight") == 0 || strcmp(rest, "self_attn.g_proj.weight") == 0) {
       *out_layer = il;
+      if (out_role) *out_role = 0;
+      return 1;
+    }
+    if (strcmp(rest, "attn.wk_dv.weight") == 0 || strcmp(rest, "self_attn.k_proj.weight") == 0) {
+      *out_layer = il;
+      if (out_role) *out_role = 1;
+      return 1;
+    }
+    if (strcmp(rest, "attn.wv_dv.weight") == 0 || strcmp(rest, "self_attn.v_proj.weight") == 0) {
+      *out_layer = il;
+      if (out_role) *out_role = 2;
+      return 1;
+    }
+    if (strcmp(rest, "attn.wo_ud.weight") == 0 || strcmp(rest, "self_attn.o_proj.weight") == 0) {
+      *out_layer = il;
+      if (out_role) *out_role = 3;
       return 1;
     }
   }
@@ -1722,6 +1815,237 @@ void euq_inkling_repack_opts_default(EuqInklingRepackOpts* opts) {
   opts->json_out       = 1;
   opts->verbose        = 1;
   opts->sustained_gbs  = 800.0;
+  opts->imatrix_path   = NULL;
+  opts->imix_cd_iters  = 2;
+  opts->imix_alpha     = 0.0f;
+}
+
+// ============================================================================
+// Exact Algebraic SmoothQuant Norm-Absorption + Ridge-Regularized iMix Plan
+// ============================================================================
+typedef struct RpImixPlan {
+  int      active;
+  uint32_t n_phys, D, OK, I;
+  float*   s_q;      // [n_phys * D] SmoothQuant scale absorbed into attn_norm/q_input_norm
+  float*   s_k;      // [n_phys * D] SmoothQuant scale absorbed into k_input_norm (==s_q if SWA)
+  float*   s_v;      // [n_phys * D] SmoothQuant scale absorbed into v_input_norm (==s_q if SWA)
+  float*   s_gu;     // [n_phys * D] SmoothQuant scale absorbed into mlp_norm
+  float*   u_q;      // [n_phys * D] ridge-regularized residual importance for wq/wr/wg
+  float*   u_k;      // [n_phys * D]
+  float*   u_v;      // [n_phys * D]
+  float*   u_wo;     // [n_phys * OK]
+  float*   u_gu;     // [n_phys * D]
+  float*   u_dn;     // [n_phys * I]
+  float*   u_unemb;  // [D]
+} RpImixPlan;
+
+static void rp_imix_plan_free(RpImixPlan* p) {
+  if (!p) return;
+  free(p->s_q); free(p->s_k); free(p->s_v); free(p->s_gu);
+  free(p->u_q); free(p->u_k); free(p->u_v); free(p->u_wo);
+  free(p->u_gu); free(p->u_dn); free(p->u_unemb);
+  memset(p, 0, sizeof *p);
+}
+
+static void rp_imix_build_vec(const float* u_raw, size_t K, float alpha, int allow_sq,
+                              float* s_out, float* u_reg_out) {
+  double sum = 0.0, sum2 = 0.0;
+  for (size_t j = 0u; j < K; j++) {
+    double u = (double)u_raw[j];
+    sum += u;
+    sum2 += u * u;
+  }
+  double mean = (K > 0u) ? (sum / (double)K) : 1.0;
+  double var  = (K > 0u) ? (sum2 / (double)K - mean * mean) : 0.0;
+  double cv   = (mean > 1e-24 && var > 0.0) ? (sqrt(var) / mean) : 0.0;
+  double d_rms = sqrt((mean > 1e-24) ? mean : 1e-24);
+
+  int use_sq = (allow_sq && s_out != NULL && alpha > 0.0f && cv >= 0.35);
+  double u_eff_sum = 0.0;
+  for (size_t j = 0u; j < K; j++) {
+    float sj = 1.0f;
+    if (use_sq) {
+      double ratio = sqrt((double)u_raw[j]) / d_rms;
+      if (ratio < 1e-6) ratio = 1e-6;
+      double sv = pow(ratio, (double)alpha);
+      if (sv < 0.25) sv = 0.25;
+      if (sv > 4.00) sv = 4.00;
+      sj = (float)sv;
+    }
+    if (s_out) s_out[j] = sj;
+    double ue = (double)u_raw[j] / ((double)sj * (double)sj);
+    u_reg_out[j] = (float)ue;
+    u_eff_sum += ue;
+  }
+  double ue_mean = (K > 0u) ? (u_eff_sum / (double)K) : 1.0;
+  float cap   = (float)(16.0 * ue_mean);
+  float ridge = (float)(0.25 * ue_mean);
+  for (size_t j = 0u; j < K; j++) {
+    float v = u_reg_out[j];
+    if (v > cap) v = cap;
+    u_reg_out[j] = v + ridge;
+  }
+}
+
+static int rp_parse_layer_name(const char* name, int n_phys, const char** out_rest) {
+  int il = -1;
+  const char* rest = NULL;
+  if (strncmp(name, "model.llm.layers.", 17) == 0) {
+    char* endp = NULL;
+    long v = strtol(name + 17, &endp, 10);
+    if (endp && *endp == '.' && v >= 0 && v < n_phys) { il = (int)v; rest = endp + 1; }
+  } else if (strncmp(name, "model.layers.", 13) == 0) {
+    char* endp = NULL;
+    long v = strtol(name + 13, &endp, 10);
+    if (endp && *endp == '.' && v >= 0 && v < n_phys) { il = (int)v; rest = endp + 1; }
+  }
+  if (out_rest) *out_rest = rest;
+  return il;
+}
+
+static int rp_imix_plan_build(const InkModelMeta* meta, const EuqImatrix* imx, float alpha, RpImixPlan* p) {
+  memset(p, 0, sizeof *p);
+  uint32_t NL = imx->n_phys, D = imx->hidden, OK = imx->o_k, I = imx->inter;
+  p->n_phys = NL; p->D = D; p->OK = OK; p->I = I;
+  p->s_q     = (float*)malloc((size_t)NL * D  * sizeof(float));
+  p->s_k     = (float*)malloc((size_t)NL * D  * sizeof(float));
+  p->s_v     = (float*)malloc((size_t)NL * D  * sizeof(float));
+  p->s_gu    = (float*)malloc((size_t)NL * D  * sizeof(float));
+  p->u_q     = (float*)malloc((size_t)NL * D  * sizeof(float));
+  p->u_k     = (float*)malloc((size_t)NL * D  * sizeof(float));
+  p->u_v     = (float*)malloc((size_t)NL * D  * sizeof(float));
+  p->u_wo    = (float*)malloc((size_t)NL * OK * sizeof(float));
+  p->u_gu    = (float*)malloc((size_t)NL * D  * sizeof(float));
+  p->u_dn    = (float*)malloc((size_t)NL * I  * sizeof(float));
+  p->u_unemb = (float*)malloc((size_t)D       * sizeof(float));
+  if (!p->s_q || !p->s_k || !p->s_v || !p->s_gu ||
+      !p->u_q || !p->u_k || !p->u_v || !p->u_wo || !p->u_gu || !p->u_dn || !p->u_unemb) {
+    rp_imix_plan_free(p);
+    return -1;
+  }
+
+  // Verify exact F32 norm & small verbatim consumer presence per layer before absorbing scales
+  uint8_t ok_q[INK_N_PHYS] = {0}, ok_k[INK_N_PHYS] = {0}, ok_v[INK_N_PHYS] = {0}, ok_gu[INK_N_PHYS] = {0};
+  uint8_t bad_q[INK_N_PHYS] = {0}, bad_k[INK_N_PHYS] = {0}, bad_v[INK_N_PHYS] = {0}, bad_gu[INK_N_PHYS] = {0};
+  for (int i = 0; i < meta->n_trunk; i++) {
+    const InkTensor* t = &meta->trunk[i];
+    const char* rest = NULL;
+    int il = rp_parse_layer_name(t->name, meta->cfg.n_phys, &rest);
+    if (il < 0 || il >= INK_N_PHYS || !rest) continue;
+    int is_swa = (int)meta->cfg.is_swa[il];
+    int f32_1d = (t->fmt == INK_F_F32 && (uint64_t)t->bytes == (uint64_t)D * 4ull);
+    int f32_2d = (t->fmt == INK_F_F32 && t->rows > 0 && (uint64_t)t->cols == (uint64_t)D);
+    if (is_swa && (!strcmp(rest, "attn_norm.weight") || !strcmp(rest, "input_layernorm.weight"))) {
+      if (f32_1d) ok_q[il] = 1u; else bad_q[il] = 1u;
+    } else if (!is_swa && !strcmp(rest, "q_input_norm.weight")) {
+      if (f32_1d) ok_q[il] = 1u; else bad_q[il] = 1u;
+    } else if (!is_swa && !strcmp(rest, "k_input_norm.weight")) {
+      if (f32_1d) ok_k[il] = 1u; else bad_k[il] = 1u;
+    } else if (!is_swa && !strcmp(rest, "v_input_norm.weight")) {
+      if (f32_1d) ok_v[il] = 1u; else bad_v[il] = 1u;
+    } else if (!strcmp(rest, "mlp_norm.weight") || !strcmp(rest, "post_attention_layernorm.weight")) {
+      if (f32_1d) ok_gu[il] = 1u; else bad_gu[il] = 1u;
+    } else if (!strcmp(rest, "attn.attn_sink_proj.weight") || !strcmp(rest, "attn.sink_proj.weight")) {
+      if (!f32_2d) bad_q[il] = 1u;
+    } else if (!strcmp(rest, "attn.k_sconv.weight_proj")) {
+      if (!f32_2d) bad_k[il] = 1u;
+    } else if (!strcmp(rest, "attn.v_sconv.weight_proj")) {
+      if (!f32_2d) bad_v[il] = 1u;
+    } else if (!strcmp(rest, "mlp.gate.weight")) {
+      if (!f32_2d) bad_gu[il] = 1u;
+    }
+  }
+
+  float* u_swa = (float*)malloc((size_t)D * sizeof(float));
+  if (!u_swa) { rp_imix_plan_free(p); return -1; }
+  for (uint32_t l = 0u; l < NL; l++) {
+    size_t off_d  = (size_t)l * D;
+    size_t off_ok = (size_t)l * OK;
+    size_t off_i  = (size_t)l * I;
+    int is_swa = (l < (uint32_t)INK_N_PHYS) ? (int)meta->cfg.is_swa[l] : 0;
+    int sq_q  = (l < (uint32_t)INK_N_PHYS && ok_q[l]  && !bad_q[l]);
+    int sq_k  = (l < (uint32_t)INK_N_PHYS && ok_k[l]  && !bad_k[l]);
+    int sq_v  = (l < (uint32_t)INK_N_PHYS && ok_v[l]  && !bad_v[l]);
+    int sq_gu = (l < (uint32_t)INK_N_PHYS && ok_gu[l] && !bad_gu[l]);
+
+    if (is_swa) {
+      for (uint32_t j = 0u; j < D; j++) {
+        u_swa[j] = (imx->attn_q_u[off_d + j] + imx->attn_k_u[off_d + j] + imx->attn_v_u[off_d + j]) * (1.0f / 3.0f);
+      }
+      rp_imix_build_vec(u_swa, D, alpha, sq_q, p->s_q + off_d, p->u_q + off_d);
+      memcpy(p->s_k + off_d, p->s_q + off_d, (size_t)D * sizeof(float));
+      memcpy(p->s_v + off_d, p->s_q + off_d, (size_t)D * sizeof(float));
+      memcpy(p->u_k + off_d, p->u_q + off_d, (size_t)D * sizeof(float));
+      memcpy(p->u_v + off_d, p->u_q + off_d, (size_t)D * sizeof(float));
+    } else {
+      rp_imix_build_vec(imx->attn_q_u + off_d, D, alpha, sq_q, p->s_q + off_d, p->u_q + off_d);
+      rp_imix_build_vec(imx->attn_k_u + off_d, D, alpha, sq_k, p->s_k + off_d, p->u_k + off_d);
+      rp_imix_build_vec(imx->attn_v_u + off_d, D, alpha, sq_v, p->s_v + off_d, p->u_v + off_d);
+    }
+    rp_imix_build_vec(imx->wo_u     + off_ok, OK, 0.0f,  0,     NULL,           p->u_wo + off_ok);
+    rp_imix_build_vec(imx->moe_gu_u + off_d,  D,  alpha, sq_gu, p->s_gu + off_d, p->u_gu + off_d);
+    rp_imix_build_vec(imx->moe_dn_u + off_i,  I,  0.0f,  0,     NULL,           p->u_dn + off_i);
+  }
+  free(u_swa);
+  rp_imix_build_vec(imx->unemb_u, D, 0.0f, 0, NULL, p->u_unemb);
+  p->active = 1;
+  return 0;
+}
+
+static void rp_apply_verbatim_imix_scale(const RpImixPlan* p, const InkModelMeta* meta,
+                                         const InkTensor* t, uint8_t* raw) {
+  if (!p || !p->active || t->fmt != INK_F_F32) return;
+  const char* rest = NULL;
+  int il = rp_parse_layer_name(t->name, meta->cfg.n_phys, &rest);
+  if (il < 0 || il >= (int)p->n_phys || !rest) return;
+  int is_swa = (int)meta->cfg.is_swa[il];
+  size_t D = (size_t)p->D;
+  size_t off = (size_t)il * D;
+  const float* s = NULL;
+  int is_div = 0;
+
+  if (is_swa && (!strcmp(rest, "attn_norm.weight") || !strcmp(rest, "input_layernorm.weight"))) {
+    s = p->s_q + off; is_div = 1;
+  } else if (!is_swa && !strcmp(rest, "q_input_norm.weight")) {
+    s = p->s_q + off; is_div = 1;
+  } else if (!is_swa && !strcmp(rest, "k_input_norm.weight")) {
+    s = p->s_k + off; is_div = 1;
+  } else if (!is_swa && !strcmp(rest, "v_input_norm.weight")) {
+    s = p->s_v + off; is_div = 1;
+  } else if (!strcmp(rest, "mlp_norm.weight") || !strcmp(rest, "post_attention_layernorm.weight")) {
+    s = p->s_gu + off; is_div = 1;
+  } else if (!strcmp(rest, "attn.attn_sink_proj.weight") || !strcmp(rest, "attn.sink_proj.weight")) {
+    s = p->s_q + off; is_div = 0;
+  } else if (!is_swa && !strcmp(rest, "attn.k_sconv.weight_proj")) {
+    s = p->s_k + off; is_div = 0;
+  } else if (!is_swa && !strcmp(rest, "attn.v_sconv.weight_proj")) {
+    s = p->s_v + off; is_div = 0;
+  } else if (!strcmp(rest, "mlp.gate.weight")) {
+    s = p->s_gu + off; is_div = 0;
+  }
+  if (!s) return;
+
+  if (is_div) {
+    if ((uint64_t)t->bytes == (uint64_t)D * 4ull) {
+      for (size_t j = 0u; j < D; j++) {
+        float v = 0.0f;
+        memcpy(&v, raw + j * 4u, sizeof v);
+        v /= s[j];
+        memcpy(raw + j * 4u, &v, sizeof v);
+      }
+    }
+  } else if (t->rows > 0 && (uint64_t)t->cols == (uint64_t)D &&
+             (uint64_t)t->bytes == (uint64_t)t->rows * (uint64_t)D * 4ull) {
+    for (int64_t r = 0; r < t->rows; r++) {
+      uint8_t* row_p = raw + (size_t)r * D * 4u;
+      for (size_t j = 0u; j < D; j++) {
+        float v = 0.0f;
+        memcpy(&v, row_p + j * 4u, sizeof v);
+        v *= s[j];
+        memcpy(row_p + j * 4u, &v, sizeof v);
+      }
+    }
+  }
 }
 
 static int rp_read_sibling_tokenizer(const char* strata_path, char** out_buf, size_t* out_len) {
@@ -1799,11 +2123,52 @@ int euq_inkling_repack_strata(const char* in_strata_path, const char* out_eukc_p
     return -1;
   }
 
+  EuqImatrix imx;
+  memset(&imx, 0, sizeof imx);
+  RpImixPlan iplan;
+  memset(&iplan, 0, sizeof iplan);
+  int has_imx = 0;
+  float* wht64  = NULL;
+  float* wht128 = NULL;
+  if (opts.imatrix_path && opts.imatrix_path[0]) {
+    if (euq_imatrix_load(opts.imatrix_path, &imx, err, err_cap) != 0) {
+#if !defined(_WIN32)
+      if (raw_fd >= 0) close(raw_fd);
+#endif
+      ink_meta_free(&meta);
+      return -1;
+    }
+    if ((int)imx.n_phys != meta.cfg.n_phys || (int)imx.hidden != meta.cfg.hidden ||
+        (int)imx.inter != meta.cfg.inter) {
+      snprintf(err, err_cap, "imatrix dims (%u,%u,%u) do not match model (%d,%d,%d)",
+               imx.n_phys, imx.hidden, imx.inter, meta.cfg.n_phys, meta.cfg.hidden, meta.cfg.inter);
+      euq_imatrix_free(&imx);
+#if !defined(_WIN32)
+      if (raw_fd >= 0) close(raw_fd);
+#endif
+      ink_meta_free(&meta);
+      return -1;
+    }
+    if (rp_imix_plan_build(&meta, &imx, opts.imix_alpha, &iplan) != 0) {
+      snprintf(err, err_cap, "OOM building EUQ-iMix SmoothQuant/CD plan");
+      euq_imatrix_free(&imx);
+#if !defined(_WIN32)
+      if (raw_fd >= 0) close(raw_fd);
+#endif
+      ink_meta_free(&meta);
+      return -1;
+    }
+    wht64  = euq_imix_build_wht_matrix(64u);
+    wht128 = euq_imix_build_wht_matrix(128u);
+    has_imx = 1;
+  }
+
   char profile[64];
-  snprintf(profile, sizeof profile, "euq-loopmix-%s", rp_tier_name((int)opts.tier));
+  snprintf(profile, sizeof profile, "%s-%s", has_imx ? "euq-imix" : "euq-loopmix", rp_tier_name((int)opts.tier));
 
   RpStreamWriter sw;
   if (rp_sw_init(&sw, out_eukc_path, "inkling2_loop", profile, src_file_bytes, err, err_cap) != 0) {
+    free(wht64); free(wht128); rp_imix_plan_free(&iplan); euq_imatrix_free(&imx);
 #if !defined(_WIN32)
     if (raw_fd >= 0) close(raw_fd);
 #endif
@@ -1855,13 +2220,14 @@ int euq_inkling_repack_strata(const char* in_strata_path, const char* out_eukc_p
       goto fail;
     }
 
-    int il = -1;
-    int cls = rp_classify_trunk_tensor(t->name, meta.cfg.n_phys, &il);
+    int il = -1, proj_role = 0;
+    int cls = rp_classify_trunk_tensor(t->name, meta.cfg.n_phys, &il, &proj_role);
 
     // Check if unembed is explicitly kept verbatim BF16
     if (cls == 2 && opts.unembed_fmt == EUQ_FMT_BF16) cls = 0;
 
     if (cls == 0 || t->rows <= 0 || t->cols <= 0 || (t->cols % 64) != 0) {
+      if (has_imx) rp_apply_verbatim_imix_scale(&iplan, &meta, t, raw);
       // Verbatim lossless preservation (embed, controllers, norms, AttnRes, ShortConv4, routers)
       euq_tensor_desc_t d;
       memset(&d, 0, sizeof d);
@@ -1904,7 +2270,29 @@ int euq_inkling_repack_strata(const char* in_strata_path, const char* out_eukc_p
     uint8_t *p0 = NULL, *p1 = NULL, *p2 = NULL;
     EuqLlmLayout L;
     RpRowStats st;
-    if (rp_pack_trunk_mt(raw, t->fmt, t->rows, t->cols, &spec, opts.n_threads,
+    const float* trunk_s = NULL;
+    const float* trunk_u = NULL;
+    if (has_imx) {
+      if (cls == 1 && il >= 0 && il < (int)iplan.n_phys) {
+        if (proj_role == 0 && (uint64_t)t->cols == iplan.D) {
+          trunk_s = iplan.s_q + (size_t)il * iplan.D;
+          trunk_u = iplan.u_q + (size_t)il * iplan.D;
+        } else if (proj_role == 1 && (uint64_t)t->cols == iplan.D) {
+          trunk_s = iplan.s_k + (size_t)il * iplan.D;
+          trunk_u = iplan.u_k + (size_t)il * iplan.D;
+        } else if (proj_role == 2 && (uint64_t)t->cols == iplan.D) {
+          trunk_s = iplan.s_v + (size_t)il * iplan.D;
+          trunk_u = iplan.u_v + (size_t)il * iplan.D;
+        } else if (proj_role == 3 && (uint64_t)t->cols == iplan.OK) {
+          trunk_u = iplan.u_wo + (size_t)il * iplan.OK;
+        }
+      } else if (cls == 2 && (uint64_t)t->cols == iplan.D) {
+        trunk_u = iplan.u_unemb;
+      }
+    }
+    const float* trunk_wht = (spec.hadamard_blk == 128u) ? wht128 : (spec.hadamard_blk == 64u ? wht64 : NULL);
+    if (rp_pack_trunk_mt(raw, t->fmt, t->rows, t->cols, &spec, trunk_s, trunk_u, trunk_wht,
+                         has_imx ? opts.imix_cd_iters : 0, opts.n_threads,
                          &p0, &p1, &p2, &L, &st) != 0) {
       free(raw);
       snprintf(err, err_cap, "failed EUQ packing trunk tensor %s (%lldx%lld)",
@@ -1964,7 +2352,7 @@ int euq_inkling_repack_strata(const char* in_strata_path, const char* out_eukc_p
         uint8_t *sp0 = NULL, *sp1 = NULL, *sp2 = NULL;
         EuqLlmLayout sL;
         RpRowStats sst;
-        if (rp_pack_trunk_mt(raw, t->fmt, t->rows, t->cols, &sspec, opts.n_threads,
+        if (rp_pack_trunk_mt(raw, t->fmt, t->rows, t->cols, &sspec, NULL, NULL, NULL, 0, opts.n_threads,
                              &sp0, &sp1, &sp2, &sL, &sst) == 0) {
           euq_tensor_desc_t sd;
           memset(&sd, 0, sizeof sd);
@@ -2097,6 +2485,12 @@ int euq_inkling_repack_strata(const char* in_strata_path, const char* out_eukc_p
       mt.dn_exp_L    = dn_eL;
       mt.gu_signs    = gu_signs;
       mt.dn_signs    = dn_signs;
+      mt.gu_s        = (has_imx && l < (int)iplan.n_phys) ? (iplan.s_gu + (size_t)l * iplan.D) : NULL;
+      mt.gu_u        = (has_imx && l < (int)iplan.n_phys) ? (iplan.u_gu + (size_t)l * iplan.D) : NULL;
+      mt.dn_u        = (has_imx && l < (int)iplan.n_phys) ? (iplan.u_dn + (size_t)l * iplan.I) : NULL;
+      mt.gu_wht_mat  = (gu_spec.hadamard_blk == 128u) ? wht128 : (gu_spec.hadamard_blk == 64u ? wht64 : NULL);
+      mt.dn_wht_mat  = (dn_spec.hadamard_blk == 128u) ? wht128 : (dn_spec.hadamard_blk == 64u ? wht64 : NULL);
+      mt.cd_iters    = has_imx ? opts.imix_cd_iters : 0;
       mt.n_threads   = (opts.n_threads > n_exp) ? n_exp : opts.n_threads;
 
       // Map canonical expert_id 0..n_exp-1 (Section 3 dir is NOT sorted by expert_id!)
@@ -2274,6 +2668,7 @@ int euq_inkling_repack_strata(const char* in_strata_path, const char* out_eukc_p
                             ? ((double)rec.source_bytes / (double)rec.output_bytes) : 0.0;
 
   if (receipt_out) *receipt_out = rec;
+  free(wht64); free(wht128); rp_imix_plan_free(&iplan); euq_imatrix_free(&imx);
 #if !defined(_WIN32)
   if (raw_fd >= 0) close(raw_fd);
 #endif
@@ -2282,6 +2677,7 @@ int euq_inkling_repack_strata(const char* in_strata_path, const char* out_eukc_p
 
 fail:
   rp_sw_abort(&sw);
+  free(wht64); free(wht128); rp_imix_plan_free(&iplan); euq_imatrix_free(&imx);
 #if !defined(_WIN32)
   if (raw_fd >= 0) close(raw_fd);
 #endif
@@ -2344,6 +2740,9 @@ static void rp_usage(FILE* fp) {
     "  --screen-unembed off|q4|q8      Add secondary unembed screen (default: off)\n"
     "  --no-dspark                     Omit DSpark verbatim section\n"
     "  --no-tokenizer                  Omit tokenizer.json blob\n"
+    "  --imatrix <file.eimx>           Real-activation EIMX imatrix for EUQ-iMix\n"
+    "  --imix-cd N                     Weighted Hadamard CD sweeps (default: 2)\n"
+    "  --imix-alpha F                  Optional SmoothQuant norm-absorption exponent (default: 0.0)\n"
     "  --gbs F                         Sustained GPU GB/s for projection (default: 800)\n"
     "  --quiet                         Suppress per-layer stderr progress\n"
     "  --json                          Print JSON receipt to stdout (default)\n");
@@ -2384,6 +2783,12 @@ int main(int argc, char** argv) {
       opts.keep_dspark = 0;
     } else if (!strcmp(argv[i], "--no-tokenizer")) {
       opts.keep_tokenizer = 0;
+    } else if (!strcmp(argv[i], "--imatrix") && i + 1 < argc) {
+      opts.imatrix_path = argv[++i];
+    } else if (!strcmp(argv[i], "--imix-cd") && i + 1 < argc) {
+      opts.imix_cd_iters = atoi(argv[++i]);
+    } else if (!strcmp(argv[i], "--imix-alpha") && i + 1 < argc) {
+      opts.imix_alpha = (float)atof(argv[++i]);
     } else if (!strcmp(argv[i], "--gbs") && i + 1 < argc) {
       opts.sustained_gbs = atof(argv[++i]);
     } else if (!strcmp(argv[i], "--quiet")) {

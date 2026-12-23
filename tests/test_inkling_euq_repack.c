@@ -52,6 +52,9 @@ typedef struct EuqInklingRepackOpts {
   int            json_out;
   int            verbose;
   double         sustained_gbs;
+  const char*    imatrix_path;
+  int            imix_cd_iters;
+  float          imix_alpha;
 } EuqInklingRepackOpts;
 
 typedef struct EuqInklingLayerStats {
