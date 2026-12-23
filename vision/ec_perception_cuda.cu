@@ -2158,6 +2158,24 @@ __global__ void __launch_bounds__(128, 4) k_conv2d_tc_f16(
         float xv = (p_glob < M_hw && ic < C_in) ? X[(size_t)ic * hw_in + (size_t)p_glob] : 0.0f;
         sX[p_loc * STRIDE + k_loc] = __float2half_rn(xv);
       }
+    } else if (kH == 3 && kW == 3 && dil_h == 1 && dil_w == 1) {
+      #pragma unroll
+      for (int k_loc = k_grp; k_loc < BK; k_loc += 2) {
+        const int k = kb + k_loc;
+        float xv = 0.0f;
+        if (k < K_gemm && p_glob < M_hw) {
+          const int ic  = (int)(__umulhi((uint32_t)k, 954437177u) >> 1);
+          const int rem = k - ic * 9;
+          const int kh  = (rem >= 6) ? 2 : ((rem >= 3) ? 1 : 0);
+          const int kw  = rem - kh * 3;
+          const int ih  = oh_s + kh;
+          const int iw  = ow_s + kw;
+          if ((unsigned)ih < (unsigned)H_in && (unsigned)iw < (unsigned)W_in) {
+            xv = X[((size_t)ic * (size_t)H_in + (size_t)ih) * (size_t)W_in + (size_t)iw];
+          }
+        }
+        sX[p_loc * STRIDE + k_loc] = __float2half_rn(xv);
+      }
     } else {
       #pragma unroll
       for (int k_loc = k_grp; k_loc < BK; k_loc += 2) {
@@ -2331,6 +2349,25 @@ __global__ void __launch_bounds__(128, 3) k_conv2d_tc_i8(
         }
         sX[p_loc * STRIDE_X + k_loc] = qv;
       }
+    } else if (kH == 3 && kW == 3 && dil_h == 1 && dil_w == 1) {
+      #pragma unroll
+      for (int k_loc = k_grp; k_loc < BK; k_loc += 2) {
+        const int k = kb + k_loc;
+        int8_t qv = 0;
+        if (k < K_gemm && p_glob < M_hw) {
+          const int ic  = (int)(__umulhi((uint32_t)k, 954437177u) >> 1);
+          const int rem = k - ic * 9;
+          const int kh  = (rem >= 6) ? 2 : ((rem >= 3) ? 1 : 0);
+          const int kw  = rem - kh * 3;
+          const int ih  = oh_s + kh;
+          const int iw  = ow_s + kw;
+          if ((unsigned)ih < (unsigned)H_in && (unsigned)iw < (unsigned)W_in) {
+            float xv = X[((size_t)ic * (size_t)H_in + (size_t)ih) * (size_t)W_in + (size_t)iw];
+            qv = (int8_t)min(127, max(-127, __float2int_rn(xv * inv_x)));
+          }
+        }
+        sX[p_loc * STRIDE_X + k_loc] = qv;
+      }
     } else {
       #pragma unroll
       for (int k_loc = k_grp; k_loc < BK; k_loc += 2) {
@@ -2444,24 +2481,152 @@ __global__ void k_conv_transpose2d(
   int oc = (int)(tmp / (size_t)H_out);
 
   float acc = bias.ptr ? dev_read_w(bias, (size_t)oc, (size_t)oc) : 0.0f;
-  for (int ic = 0; ic < C_in; ic++) {
-    for (int kh = 0; kh < kH; kh++) {
-      int nh = oh + pad_h - kh;
-      if (nh < 0 || (nh % stride_h) != 0) continue;
-      int ih = nh / stride_h;
-      if (ih >= H_in) continue;
-      for (int kw = 0; kw < kW; kw++) {
-        int nw = ow + pad_w - kw;
-        if (nw < 0 || (nw % stride_w) != 0) continue;
-        int iw = nw / stride_w;
-        if (iw >= W_in) continue;
-        float xv = X[((size_t)ic * (size_t)H_in + (size_t)ih) * (size_t)W_in + (size_t)iw];
-        size_t w_idx = ((((size_t)ic * (size_t)C_out + (size_t)oc) * (size_t)kH) + (size_t)kh) * (size_t)kW + (size_t)kw;
-        acc += xv * dev_read_w(W, w_idx, (size_t)ic);
+  const size_t hw_in = (size_t)H_in * (size_t)W_in;
+  const size_t kk = (size_t)kH * (size_t)kW;
+  const size_t ic_w_stride = (size_t)C_out * kk;
+  // Hoist valid (kh, kw) outside ic loop: skips ~94% redundant modulos for stride 2/4!
+  int kh0 = (oh + pad_h) % stride_h;
+  if (kh0 < 0) kh0 += stride_h;
+  int kw0 = (ow + pad_w) % stride_w;
+  if (kw0 < 0) kw0 += stride_w;
+  for (int kh = kh0; kh < kH; kh += stride_h) {
+    int ih = (oh + pad_h - kh) / stride_h;
+    if ((unsigned)ih >= (unsigned)H_in) continue;
+    for (int kw = kw0; kw < kW; kw += stride_w) {
+      int iw = (ow + pad_w - kw) / stride_w;
+      if ((unsigned)iw >= (unsigned)W_in) continue;
+      size_t x_off = (size_t)ih * (size_t)W_in + (size_t)iw;
+      size_t w_off = ((size_t)oc * kk) + (size_t)kh * (size_t)kW + (size_t)kw;
+      for (int ic = 0; ic < C_in; ic++) {
+        float xv = X[(size_t)ic * hw_in + x_off];
+        acc += xv * dev_read_w(W, (size_t)ic * ic_w_stride + w_off, (size_t)ic);
       }
     }
   }
   Y[idx] = dev_apply_act(acc, act);
+}
+
+// HMMA TensorCore ConvTranspose2d for exact non-overlapping upsamplers (kH==stride_h, kW==stride_w, pad==0)
+// Maps Y[oc, ih*kH+kh, iw*kW+kw] = sum_ic W[ic, oc*kk + kh*kW + kw] * X[ic, ih*W_in+iw] to coalesced BM=64, BN=64, BK=32 MMA!
+__global__ void __launch_bounds__(128, 4) k_conv_transpose2d_tc_f16(
+    const float *__restrict__ X,
+    DevWeight W, DevWeight bias,
+    float *__restrict__ Y,
+    int C_in, int H_in, int W_in,
+    int C_out, int H_out, int W_out,
+    int kH, int kW, int act) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+  constexpr int BM = 64, BN = 64, BK = 32, STRIDE = 40;
+  __shared__ __align__(16) __half sW[BM * STRIDE];
+  __shared__ __align__(16) __half sX[BN * STRIDE];
+
+  const int kk    = kH * kW;
+  const int M_out = C_out * kk;
+  const int N_in  = H_in * W_in;
+  const int m0    = blockIdx.y * BM;
+  const int n0    = blockIdx.x * BN;
+
+  const int tid  = threadIdx.x;
+  const int warp = tid >> 5;
+  const int lane = tid & 31;
+  const int g    = lane >> 2;
+  const int t    = lane & 3;
+  const int wm   = (warp >> 1) * 32;
+  const int wn   = (warp & 1) * 32;
+
+  const int loc   = tid & 63;
+  const int k_grp = tid >> 6;
+  const int r_glob = m0 + loc;
+  const int p_glob = n0 + loc;
+
+  float acc[2][4][4];
+  #pragma unroll
+  for (int mi = 0; mi < 2; mi++)
+    #pragma unroll
+    for (int ni = 0; ni < 4; ni++)
+      acc[mi][ni][0] = acc[mi][ni][1] = acc[mi][ni][2] = acc[mi][ni][3] = 0.0f;
+
+  for (int kb = 0; kb < C_in; kb += BK) {
+    #pragma unroll
+    for (int k_loc = k_grp; k_loc < BK; k_loc += 2) {
+      const int ic = kb + k_loc;
+      float wv = (ic < C_in && r_glob < M_out)
+                     ? dev_read_w(W, (size_t)ic * (size_t)M_out + (size_t)r_glob, (size_t)ic)
+                     : 0.0f;
+      sW[loc * STRIDE + k_loc] = __float2half_rn(wv);
+      float xv = (ic < C_in && p_glob < N_in)
+                     ? X[(size_t)ic * (size_t)N_in + (size_t)p_glob]
+                     : 0.0f;
+      sX[loc * STRIDE + k_loc] = __float2half_rn(xv);
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int ks = 0; ks < 2; ks++) {
+      const int ko = ks * 16;
+      uint32_t a_frag[2][4];
+      #pragma unroll
+      for (int mi = 0; mi < 2; mi++) {
+        const __half *wr0 = sW + (wm + mi * 16 + g) * STRIDE + ko;
+        const __half *wr8 = wr0 + 8 * STRIDE;
+        a_frag[mi][0] = *(const uint32_t *)(wr0 + 2 * t);
+        a_frag[mi][1] = *(const uint32_t *)(wr8 + 2 * t);
+        a_frag[mi][2] = *(const uint32_t *)(wr0 + 8 + 2 * t);
+        a_frag[mi][3] = *(const uint32_t *)(wr8 + 8 + 2 * t);
+      }
+      #pragma unroll
+      for (int ni = 0; ni < 4; ni++) {
+        const __half *xr = sX + (wn + ni * 8 + g) * STRIDE + ko;
+        const uint32_t b0 = *(const uint32_t *)(xr + 2 * t);
+        const uint32_t b1 = *(const uint32_t *)(xr + 8 + 2 * t);
+        #pragma unroll
+        for (int mi = 0; mi < 2; mi++) {
+          ec_mma_f16(acc[mi][ni], a_frag[mi], b0, b1);
+        }
+      }
+    }
+    __syncthreads();
+  }
+
+  const size_t hw_out = (size_t)H_out * (size_t)W_out;
+  #pragma unroll
+  for (int mi = 0; mi < 2; mi++) {
+    const int r0 = m0 + wm + mi * 16 + g;
+    const int r8 = r0 + 8;
+    const int oc0 = (r0 < M_out) ? (r0 / kk) : 0;
+    const int rm0 = (r0 < M_out) ? (r0 - oc0 * kk) : 0;
+    const int kh0 = rm0 / kW, kw0 = rm0 - kh0 * kW;
+    const int oc8 = (r8 < M_out) ? (r8 / kk) : 0;
+    const int rm8 = (r8 < M_out) ? (r8 - oc8 * kk) : 0;
+    const int kh8 = rm8 / kW, kw8 = rm8 - kh8 * kW;
+    const float bi0 = (bias.ptr && r0 < M_out) ? dev_read_w(bias, (size_t)oc0, (size_t)oc0) : 0.0f;
+    const float bi8 = (bias.ptr && r8 < M_out) ? dev_read_w(bias, (size_t)oc8, (size_t)oc8) : 0.0f;
+    #pragma unroll
+    for (int ni = 0; ni < 4; ni++) {
+      const int p0 = n0 + wn + ni * 8 + 2 * t;
+      const int p1 = p0 + 1;
+      #pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const int r = (e < 2) ? r0 : r8;
+        const int p = (e & 1) ? p1 : p0;
+        if (r < M_out && p < N_in) {
+          const int oc = (e < 2) ? oc0 : oc8;
+          const int kh = (e < 2) ? kh0 : kh8;
+          const int kw = (e < 2) ? kw0 : kw8;
+          const int ih = p / W_in;
+          const int iw = p - ih * W_in;
+          const int oh = ih * kH + kh;
+          const int ow = iw * kW + kw;
+          float v = dev_apply_act(acc[mi][ni][e] + ((e < 2) ? bi0 : bi8), act);
+          Y[(size_t)oc * hw_out + (size_t)oh * (size_t)W_out + (size_t)ow] = v;
+        }
+      }
+    }
+  }
+#else
+  (void)X; (void)W; (void)bias; (void)Y; (void)C_in; (void)H_in; (void)W_in;
+  (void)C_out; (void)H_out; (void)W_out; (void)kH; (void)kW; (void)act;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -3893,13 +4058,25 @@ int ec_p_cuda_conv_transpose2d(
     const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
     float *Y, int C_in, int H_in, int W_in,
     int C_out, int kH, int kW, int stride_h, int stride_w,
-    int pad_h, int pad_w, ec_p_act_t act, void *stream) {
+    int pad_h, int pad_w, ec_p_act_t act, ec_p_tier_t tier, int sm_major, void *stream) {
   int H_out = (H_in - 1) * stride_h - 2 * pad_h + kH;
   int W_out = (W_in - 1) * stride_w - 2 * pad_w + kW;
+  DevWeight dw = make_dev_w(W);
+  DevWeight db = make_dev_w(bias);
+  if (tier == EC_P_TIER_FAST && sm_major >= 8 &&
+      kH == stride_h && kW == stride_w && pad_h == 0 && pad_w == 0 &&
+      C_in >= 16 && (H_in * W_in) >= 32) {
+    int M_out = C_out * kH * kW;
+    int N_in  = H_in * W_in;
+    dim3 grid((unsigned)((N_in + 63) / 64), (unsigned)((M_out + 63) / 64));
+    k_conv_transpose2d_tc_f16<<<grid, 128, 0, (cudaStream_t)stream>>>(
+        X, dw, db, Y, C_in, H_in, W_in, C_out, H_out, W_out, kH, kW, (int)act);
+    return check_launch();
+  }
   size_t tot = (size_t)C_out * (size_t)H_out * (size_t)W_out;
   unsigned grid = (unsigned)((tot + 255u) / 256u);
   k_conv_transpose2d<<<grid, 256, 0, (cudaStream_t)stream>>>(
-      X, make_dev_w(W), make_dev_w(bias), Y,
+      X, dw, db, Y,
       C_in, H_in, W_in, C_out, H_out, W_out,
       kH, kW, stride_h, stride_w, pad_h, pad_w, (int)act);
   return check_launch();

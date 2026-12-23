@@ -1,0 +1,18 @@
+
+================ Depth-Anything-V2-Small (24.8M, 518x518) ================
+  eureka_fp32_exact        |  86.497 ms (  11.6 FPS) | cos=1.000000  MAE=0.00260  AbsRel=0.00104  maxD=0.01604  graph=0
+  eureka_fp16_hmma_graph   |   7.958 ms ( 125.7 FPS) | cos=1.000000  MAE=0.00204  AbsRel=0.00080  maxD=0.01973  graph=1
+  eureka_int8_imma_graph   |   7.405 ms ( 135.0 FPS) | cos=0.999984  MAE=0.01222  AbsRel=0.00500  maxD=0.39914  graph=1
+  eureka_w4a8_imma_graph   |   7.244 ms ( 138.1 FPS) | cos=0.995315  MAE=0.39661  AbsRel=0.14278  maxD=1.63202  graph=1
+
+================ Depth-Anything-V2-Base (97.5M, 518x518) ================
+  eureka_fp32_exact        | 273.050 ms (   3.7 FPS) | cos=1.000000  MAE=0.00505  AbsRel=0.00111  maxD=0.04225  graph=0
+  eureka_fp16_hmma_graph   |  17.465 ms (  57.3 FPS) | cos=1.000000  MAE=0.00499  AbsRel=0.00111  maxD=0.05547  graph=1
+  eureka_int8_imma_graph   |  15.668 ms (  63.8 FPS) | cos=0.999967  MAE=0.05000  AbsRel=0.01062  maxD=0.66892  graph=1
+  eureka_w4a8_imma_graph   |  16.433 ms (  60.9 FPS) | cos=0.990764  MAE=0.67507  AbsRel=0.13048  maxD=2.82965  graph=1
+
+================ DINOv2-Base (86.6M, 518x518) ================
+  eureka_fp32_exact        | 111.310 ms (   9.0 FPS) | cos=0.999987  MAE=0.00695  AbsRel=0.02572  maxD=0.08250  graph=0
+  eureka_fp16_hmma_graph   |   9.267 ms ( 107.9 FPS) | cos=0.999983  MAE=0.00785  AbsRel=0.02904  maxD=0.16809  graph=1
+  eureka_int8_imma_graph   |   7.615 ms ( 131.3 FPS) | cos=0.995939  MAE=0.10605  AbsRel=0.39512  maxD=9.49307  graph=1
+  eureka_w4a8_imma_graph   |   7.493 ms ( 133.5 FPS) | cos=0.589424  MAE=1.23122  AbsRel=4.03570  maxD=17.92900  graph=1

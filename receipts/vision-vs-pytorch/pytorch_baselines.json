@@ -1,0 +1,62 @@
+{
+  "gpu": "NVIDIA GeForce RTX 3090",
+  "torch": "2.11.0+cu128",
+  "models": {
+    "depth-anything-v2-small": {
+      "input_shape": [
+        1,
+        3,
+        518,
+        518
+      ],
+      "output_shape": [
+        1,
+        518,
+        518
+      ],
+      "pytorch_eager_fp32_ms": 10.934,
+      "pytorch_eager_fp16_ms": 4.67,
+      "pytorch_compile_fp16_ms": 3.765,
+      "fp16_cos_vs_fp32": 0.999999
+    },
+    "depth-anything-v2-base": {
+      "input_shape": [
+        1,
+        3,
+        518,
+        518
+      ],
+      "output_shape": [
+        1,
+        518,
+        518
+      ],
+      "pytorch_eager_fp32_ms": 26.981,
+      "pytorch_eager_fp16_ms": 12.311,
+      "pytorch_compile_fp16_ms": 11.078,
+      "fp16_cos_vs_fp32": 0.999999
+    },
+    "dinov2-base-518": {
+      "output_shape": [
+        1,
+        1370,
+        768
+      ],
+      "pytorch_eager_fp32_ms": 20.852,
+      "pytorch_eager_fp16_ms": 7.975,
+      "pytorch_compile_fp16_ms": 8.43
+    },
+    "sam-vit-base-1024": {
+      "pytorch_eager_fp32_enc_ms": 89.775,
+      "pytorch_eager_fp32_full_ms": 92.966,
+      "pytorch_eager_fp16_enc_ms": 38.371,
+      "pytorch_eager_fp16_full_ms": 39.288,
+      "pytorch_compile_fp16_enc_ms": 26.86
+    },
+    "dfine-small-coco-640": {
+      "pytorch_eager_fp32_ms": 9.612,
+      "pytorch_eager_fp16_ms": 11.046,
+      "pytorch_compile_fp16_ms": 4.471
+    }
+  }
+}

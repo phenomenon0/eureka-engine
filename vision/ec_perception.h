@@ -558,7 +558,7 @@ int ec_p_cuda_conv_transpose2d(
     const float *X, const ec_p_weight_t *W, const ec_p_weight_t *bias,
     float *Y, int C_in, int H_in, int W_in,
     int C_out, int kH, int kW, int stride_h, int stride_w,
-    int pad_h, int pad_w, ec_p_act_t act, void *stream);
+    int pad_h, int pad_w, ec_p_act_t act, ec_p_tier_t tier, int sm_major, void *stream);
 int ec_p_cuda_layernorm(
     const float *X, const ec_p_weight_t *gamma, const ec_p_weight_t *beta,
     float *Y, int M, int C, float eps, void *stream);

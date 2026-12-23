@@ -1254,8 +1254,17 @@ int ec_p_conv_transpose2d(
   int W_out = (W_in - 1) * stride_w - 2 * pad_w + kW;
   if (H_out <= 0 || W_out <= 0) return -1;
 
-  EC_P_DISPATCH_GPU(ctx, conv_transpose2d, X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
-                    stride_h, stride_w, pad_h, pad_w, act);
+  if (ctx->dev == EC_P_DEV_CUDA) {
+#ifdef EC_PERCEPTION_CUDA
+    return ec_p_cuda_conv_transpose2d(X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
+                                      stride_h, stride_w, pad_h, pad_w, act,
+                                      ctx->tier, ctx->sm_major, ctx->cuda_stream);
+#else
+    return -1;
+#endif
+  }
+  EC_P_DISPATCH_XPLAT(ctx, conv_transpose2d, X, W, bias, Y, C_in, H_in, W_in, C_out, kH, kW,
+                      stride_h, stride_w, pad_h, pad_w, act);
 
   for (int oc = 0; oc < C_out; oc++) {
     float b = (bias && bias->host_ptr) ? read_weight_elem(bias, (size_t)oc, (size_t)oc) : 0.0f;
