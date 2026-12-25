@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en" data-theme="light" data-os="linux">
+<html lang="en" data-theme="dark" data-os="linux">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -9,14 +9,14 @@
   <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500&display=swap" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Figtree:wght@400;500&family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500&display=swap" />
   <script>
     (function () {
       try {
         var t = localStorage.getItem("eureka-theme");
-        document.documentElement.dataset.theme = t === "dark" ? "dark" : "light";
+        document.documentElement.dataset.theme = t === "light" ? "light" : "dark";
       } catch (_) {
-        document.documentElement.dataset.theme = "light";
+        document.documentElement.dataset.theme = "dark";
       }
     })();
   </script>
@@ -51,7 +51,7 @@
       </div>
       <div class="nav-right">
         <a class="nav-ext" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
-        <button class="btn btn-sm" type="button" data-theme-toggle aria-label="Switch to dark obsidian theme" aria-pressed="false">Dark</button>
+        <button class="btn btn-sm" type="button" data-theme-toggle aria-label="Switch to light paper theme" aria-pressed="true">Light</button>
       </div>
     </div>
     <nav class="mobile-subnav" aria-label="Mobile navigation">
