@@ -129,7 +129,7 @@
               <span>01 · LANGUAGE MODELS &amp; MOE</span>
             </div>
             <h2>Single-batch decode, prompt prefill, and live app throughput.</h2>
-            <p>Paired Qwen4-35B-A3B baselines (`UD-IQ4_XS`, greedy) alongside end-to-end streaming measured live through the Bend App HTTP/SSE server.</p>
+            <p>Paired Qwen4-35B-A3B baselines (<code class="inline-code">UD-IQ4_XS</code>, greedy) alongside end-to-end streaming measured live through the Bend App HTTP/SSE server.</p>
           </div>
           <a class="text-link" href="./models.html">Browse all models →</a>
         </div>
@@ -141,44 +141,44 @@
               <h3>Qwen4-35B-A3B · Pure B=1 &amp; Prompt Prefill</h3>
               <span class="bench-plate-meta">UD-IQ4_XS · Higher is better</span>
             </div>
-            <svg viewBox="0 0 520 278" role="img" aria-label="Paired bar chart comparing Eureka Engine v2 against Strata and llama.cpp on Qwen4-35B-A3B pure B=1 decode and pp2048 prompt prefill">
+            <svg viewBox="0 0 560 278" role="img" aria-label="Paired bar chart comparing Eureka Engine v2 against Strata and llama.cpp on Qwen4-35B-A3B pure B=1 decode and pp2048 prompt prefill">
               <!-- Pure B=1 Decode group -->
               <text x="0" y="14" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)" letter-spacing="0.6">PURE B=1 DECODE (TOK/S)</text>
-              <line x1="0" y1="22" x2="520" y2="22" stroke="var(--rule)" />
+              <line x1="0" y1="22" x2="560" y2="22" stroke="var(--rule)" />
 
               <text x="0" y="45" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">Eureka CUDA</text>
-              <rect x="122" y="34" width="286" height="14" rx="2" fill="var(--accent)" />
-              <text x="416" y="45" font-family="var(--font-mono)" font-size="12" font-weight="500" fill="var(--accent)">214.9 (1.84×)</text>
+              <rect x="122" y="34" width="290" height="14" rx="2" fill="var(--accent)" />
+              <text x="420" y="45" font-family="var(--font-mono)" font-size="12" font-weight="500" fill="var(--accent)">214.9 (1.84×)</text>
 
               <text x="0" y="70" font-family="var(--font-sans)" font-size="12.5" fill="var(--ink-soft)">Strata (B=1)</text>
-              <rect x="122" y="59" width="241" height="14" rx="2" fill="var(--ink-soft)" opacity="0.55" />
-              <text x="371" y="70" font-family="var(--font-mono)" font-size="12" fill="var(--ink-soft)">181.4</text>
+              <rect x="122" y="59" width="245" height="14" rx="2" fill="var(--ink-soft)" opacity="0.55" />
+              <text x="375" y="70" font-family="var(--font-mono)" font-size="12" fill="var(--ink-soft)">181.4</text>
 
               <text x="0" y="95" font-family="var(--font-sans)" font-size="12.5" fill="var(--ink-soft)">Eureka Vulkan</text>
-              <rect x="122" y="84" width="184" height="14" rx="2" fill="var(--accent)" opacity="0.55" />
-              <text x="314" y="95" font-family="var(--font-mono)" font-size="12" fill="var(--ink-soft)">138.2 (CoopMat)</text>
+              <rect x="122" y="84" width="186" height="14" rx="2" fill="var(--accent)" opacity="0.55" />
+              <text x="316" y="95" font-family="var(--font-mono)" font-size="12" fill="var(--ink-soft)">138.2 (CoopMat)</text>
 
               <text x="0" y="120" font-family="var(--font-sans)" font-size="12.5" fill="var(--ink-muted)">llama.cpp (B=1)</text>
-              <rect x="122" y="109" width="156" height="14" rx="2" fill="var(--ink-muted)" opacity="0.45" />
-              <text x="286" y="120" font-family="var(--font-mono)" font-size="12" fill="var(--ink-muted)">117.1</text>
+              <rect x="122" y="109" width="158" height="14" rx="2" fill="var(--ink-muted)" opacity="0.45" />
+              <text x="288" y="120" font-family="var(--font-mono)" font-size="12" fill="var(--ink-muted)">117.1</text>
 
               <!-- Prompt Prefill pp2048 group -->
               <text x="0" y="160" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)" letter-spacing="0.6">PROMPT PREFILL · PP2048 (TOK/S)</text>
-              <line x1="0" y1="168" x2="520" y2="168" stroke="var(--rule)" />
+              <line x1="0" y1="168" x2="560" y2="168" stroke="var(--rule)" />
 
               <text x="0" y="191" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">Eureka CUDA</text>
-              <rect x="122" y="180" width="286" height="14" rx="2" fill="var(--accent)" />
-              <text x="416" y="191" font-family="var(--font-mono)" font-size="12" font-weight="500" fill="var(--accent)">5,512 (2.21×)</text>
+              <rect x="122" y="180" width="290" height="14" rx="2" fill="var(--accent)" />
+              <text x="420" y="191" font-family="var(--font-mono)" font-size="12" font-weight="500" fill="var(--accent)">5,512 (2.21×)</text>
 
               <text x="0" y="216" font-family="var(--font-sans)" font-size="12.5" fill="var(--ink-soft)">llama.cpp</text>
-              <rect x="122" y="205" width="184" height="14" rx="2" fill="var(--ink-soft)" opacity="0.55" />
-              <text x="314" y="216" font-family="var(--font-mono)" font-size="12" fill="var(--ink-soft)">3,551</text>
+              <rect x="122" y="205" width="187" height="14" rx="2" fill="var(--ink-soft)" opacity="0.55" />
+              <text x="317" y="216" font-family="var(--font-mono)" font-size="12" fill="var(--ink-soft)">3,551</text>
 
               <text x="0" y="241" font-family="var(--font-sans)" font-size="12.5" fill="var(--ink-muted)">Strata</text>
-              <rect x="122" y="230" width="130" height="14" rx="2" fill="var(--ink-muted)" opacity="0.45" />
-              <text x="260" y="241" font-family="var(--font-mono)" font-size="12" fill="var(--ink-muted)">2,497</text>
+              <rect x="122" y="230" width="131" height="14" rx="2" fill="var(--ink-muted)" opacity="0.45" />
+              <text x="261" y="241" font-family="var(--font-mono)" font-size="12" fill="var(--ink-muted)">2,497</text>
 
-              <text x="0" y="270" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)">Lossless Top-8 MTP K=6: 519.7 tok/s (2.42× B=1) · Metal 4 M5 Pro pp2048: 3,667 tok/s</text>
+              <text x="0" y="270" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Lossless MTP K=6: 519.7 tok/s (2.42× B=1) · Metal 4 M5 Pro pp2048: 3,667 tok/s</text>
             </svg>
           </figure>
 
@@ -188,9 +188,9 @@
               <h3>Live Bend App Fleet · Real SSE Throughput</h3>
               <span class="bench-plate-meta">End-to-end HTTP/SSE · 0 OOM</span>
             </div>
-            <svg viewBox="0 0 520 278" role="img" aria-label="Horizontal bar chart of measured end-to-end live Bend App streaming throughput across Inkling, Qwen3.5, Gemma-4 MoE, and Clef-Flash">
-              <text x="0" y="14" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)" letter-spacing="0.6">END-TO-END LIVE STREAMING (TOK/S · LOG-FREE LINEAR SCALE TO 300)</text>
-              <line x1="0" y1="22" x2="520" y2="22" stroke="var(--rule)" />
+            <svg viewBox="0 0 560 278" role="img" aria-label="Horizontal bar chart of measured end-to-end live Bend App streaming throughput across Inkling, Qwen3.5, Gemma-4 MoE, and Clef-Flash">
+              <text x="0" y="14" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)" letter-spacing="0.6">END-TO-END LIVE STREAMING (TOK/S · LINEAR SCALE TO 300)</text>
+              <line x1="0" y1="22" x2="560" y2="22" stroke="var(--rule)" />
 
               <text x="0" y="45" font-family="var(--font-sans)" font-size="12" font-weight="500" fill="var(--ink)">Inkling BALANCED .eukc</text>
               <rect x="168" y="34" width="236" height="13" rx="2" fill="var(--accent)" />
@@ -224,7 +224,7 @@
               <rect x="168" y="223" width="30" height="13" rx="2" fill="var(--ink-muted)" opacity="0.5" />
               <text x="206" y="234" font-family="var(--font-mono)" font-size="11.5" fill="var(--ink-muted)">37.4 · Opus 9.6 (21.0 GiB)</text>
 
-              <text x="0" y="270" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)">Qwen3.5-0.8B starter: 1,244 tok/s (off-scale) · *35B-A3B loads cleanly; math parity tracked in OG-B4</text>
+              <text x="0" y="270" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Qwen3.5-0.8B starter: 1,244 tok/s (off-scale) · *35B-A3B loads cleanly (OG-B4 math check)</text>
             </svg>
           </figure>
         </div>
@@ -253,57 +253,57 @@
               <h3>Segmentation &amp; Detection Latency (Lower ms = Faster)</h3>
               <span class="bench-plate-meta">Real HF weights · 1× RTX 3090</span>
             </div>
-            <svg viewBox="0 0 520 292" role="img" aria-label="Paired latency chart comparing Eureka CUDA against PyTorch torch.compile FP16 and PyTorch Eager FP16 across SlimSAM-77, YOLOS-Small, SAM-ViT-Base, and SAM-ViT-Large">
+            <svg viewBox="0 0 560 292" role="img" aria-label="Paired latency chart comparing Eureka CUDA against PyTorch torch.compile FP16 and PyTorch Eager FP16 across SlimSAM-77, YOLOS-Small, SAM-ViT-Base, and SAM-ViT-Large">
               <!-- Legend -->
               <rect x="0" y="4" width="10" height="10" rx="1" fill="var(--accent)" />
               <text x="16" y="13" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink)">Eureka CUDA</text>
-              <rect x="116" y="4" width="10" height="10" rx="1" fill="var(--ink-soft)" opacity="0.6" />
-              <text x="132" y="13" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-soft)">PyTorch compile FP16</text>
-              <rect x="292" y="4" width="10" height="10" rx="1" fill="var(--ink-muted)" opacity="0.38" />
-              <text x="308" y="13" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)">PyTorch Eager FP16</text>
-              <line x1="0" y1="24" x2="520" y2="24" stroke="var(--rule)" />
+              <rect x="122" y="4" width="10" height="10" rx="1" fill="var(--ink-soft)" opacity="0.6" />
+              <text x="138" y="13" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-soft)">PyTorch compile FP16</text>
+              <rect x="304" y="4" width="10" height="10" rx="1" fill="var(--ink-muted)" opacity="0.38" />
+              <text x="320" y="13" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)">PyTorch Eager FP16</text>
+              <line x1="0" y1="24" x2="560" y2="24" stroke="var(--rule)" />
 
-              <!-- SlimSAM-77 (scale: 100ms -> 280px) -->
+              <!-- SlimSAM-77 -->
               <text x="0" y="46" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">SlimSAM-77</text>
               <text x="0" y="60" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">9.48× Eager · 3.83× comp</text>
-              <rect x="148" y="34" width="23" height="9" rx="1.5" fill="var(--accent)" />
-              <text x="177" y="42" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">8.32 ms</text>
-              <rect x="148" y="47" width="89" height="8" rx="1.5" fill="var(--ink-soft)" opacity="0.6" />
-              <text x="243" y="54" font-family="var(--font-mono)" font-size="10" fill="var(--ink-soft)">31.85 ms</text>
-              <rect x="148" y="58" width="222" height="8" rx="1.5" fill="var(--ink-muted)" opacity="0.38" />
-              <text x="376" y="65" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">79.26 ms</text>
+              <rect x="156" y="34" width="24" height="9" rx="1.5" fill="var(--accent)" />
+              <text x="186" y="42" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">8.32 ms</text>
+              <rect x="156" y="47" width="93" height="8" rx="1.5" fill="var(--ink-soft)" opacity="0.6" />
+              <text x="255" y="54" font-family="var(--font-mono)" font-size="10" fill="var(--ink-soft)">31.85 ms</text>
+              <rect x="156" y="58" width="232" height="8" rx="1.5" fill="var(--ink-muted)" opacity="0.38" />
+              <text x="394" y="65" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">79.26 ms</text>
 
               <!-- YOLOS-Small -->
               <text x="0" y="106" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">YOLOS-Small</text>
               <text x="0" y="120" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">2.74× Eager · 1.25× comp</text>
-              <rect x="148" y="94" width="16" height="9" rx="1.5" fill="var(--accent)" />
-              <text x="170" y="102" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">5.47 ms</text>
-              <rect x="148" y="107" width="20" height="8" rx="1.5" fill="var(--ink-soft)" opacity="0.6" />
-              <text x="174" y="114" font-family="var(--font-mono)" font-size="10" fill="var(--ink-soft)">6.85 ms</text>
-              <rect x="148" y="118" width="43" height="8" rx="1.5" fill="var(--ink-muted)" opacity="0.38" />
-              <text x="197" y="125" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">14.96 ms</text>
+              <rect x="156" y="94" width="16" height="9" rx="1.5" fill="var(--accent)" />
+              <text x="178" y="102" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">5.47 ms</text>
+              <rect x="156" y="107" width="21" height="8" rx="1.5" fill="var(--ink-soft)" opacity="0.6" />
+              <text x="183" y="114" font-family="var(--font-mono)" font-size="10" fill="var(--ink-soft)">6.85 ms</text>
+              <rect x="156" y="118" width="44" height="8" rx="1.5" fill="var(--ink-muted)" opacity="0.38" />
+              <text x="206" y="125" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">14.96 ms</text>
 
               <!-- SAM-ViT-Base -->
               <text x="0" y="166" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">SAM-ViT-Base</text>
               <text x="0" y="180" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">1.60× Eager · 1.12× comp</text>
-              <rect x="148" y="154" width="67" height="9" rx="1.5" fill="var(--accent)" />
-              <text x="221" y="162" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">23.94 ms</text>
-              <rect x="148" y="167" width="75" height="8" rx="1.5" fill="var(--ink-soft)" opacity="0.6" />
-              <text x="229" y="174" font-family="var(--font-mono)" font-size="10" fill="var(--ink-soft)">26.86 ms</text>
-              <rect x="148" y="178" width="110" height="8" rx="1.5" fill="var(--ink-muted)" opacity="0.38" />
-              <text x="264" y="185" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">39.29 ms</text>
+              <rect x="156" y="154" width="70" height="9" rx="1.5" fill="var(--accent)" />
+              <text x="232" y="162" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">23.94 ms</text>
+              <rect x="156" y="167" width="79" height="8" rx="1.5" fill="var(--ink-soft)" opacity="0.6" />
+              <text x="241" y="174" font-family="var(--font-mono)" font-size="10" fill="var(--ink-soft)">26.86 ms</text>
+              <rect x="156" y="178" width="115" height="8" rx="1.5" fill="var(--ink-muted)" opacity="0.38" />
+              <text x="277" y="185" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">39.29 ms</text>
 
               <!-- SAM-ViT-Large -->
               <text x="0" y="226" font-family="var(--font-sans)" font-size="12.5" font-weight="500" fill="var(--ink)">SAM-ViT-Large</text>
               <text x="0" y="240" font-family="var(--font-mono)" font-size="10" fill="var(--accent)">1.76× Eager · 1.29× comp</text>
-              <rect x="148" y="214" width="151" height="9" rx="1.5" fill="var(--accent)" />
-              <text x="305" y="222" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">54.01 ms</text>
-              <rect x="148" y="227" width="195" height="8" rx="1.5" fill="var(--ink-soft)" opacity="0.6" />
-              <text x="349" y="234" font-family="var(--font-mono)" font-size="10" fill="var(--ink-soft)">69.77 ms</text>
-              <rect x="148" y="238" width="269" height="8" rx="1.5" fill="var(--ink-muted)" opacity="0.38" />
-              <text x="423" y="245" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">96.15 ms</text>
+              <rect x="156" y="214" width="158" height="9" rx="1.5" fill="var(--accent)" />
+              <text x="320" y="222" font-family="var(--font-mono)" font-size="10.5" font-weight="500" fill="var(--accent)">54.01 ms</text>
+              <rect x="156" y="227" width="204" height="8" rx="1.5" fill="var(--ink-soft)" opacity="0.6" />
+              <text x="366" y="234" font-family="var(--font-mono)" font-size="10" fill="var(--ink-soft)">69.77 ms</text>
+              <rect x="156" y="238" width="282" height="8" rx="1.5" fill="var(--ink-muted)" opacity="0.38" />
+              <text x="444" y="245" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">96.15 ms</text>
 
-              <text x="0" y="282" font-family="var(--font-mono)" font-size="10.5" fill="var(--ink-muted)">Mask IoU parity vs PyTorch: 0.9955–0.9996 · Live Bend App warm Vision RTT: 148 ms (was 2,648 ms)</text>
+              <text x="0" y="282" font-family="var(--font-mono)" font-size="10" fill="var(--ink-muted)">Mask IoU parity vs PyTorch: 0.9955–0.9996 · Live Bend App warm Vision RTT: 148 ms</text>
             </svg>
           </figure>
 
