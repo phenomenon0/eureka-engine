@@ -6,8 +6,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <sys/wait.h>
 #include <unistd.h>
+#endif
 
 struct ec_mp4_writer {
 #ifdef _WIN32
@@ -127,7 +129,7 @@ static ec_mp4_writer_t *spawn_ffmpeg(
   if (audio_wav && audio_wav[0]) {
     int an = snprintf(audio_in, sizeof audio_in, "-i \"%s\" ", audio_wav);
     if (an < 0 || (size_t)an >= sizeof audio_in) return NULL;
-    snprintf(audio_enc, sizeof audio_enc, "-c:a aac -b:a 256k -shortest ");
+    snprintf(audio_enc, sizeof audio_enc, "-af apad -c:a aac -b:a 256k -shortest ");
   }
   const char *vopts = (!strcmp(vcodec, "h264_nvenc") || !strcmp(vcodec, "hevc_nvenc") || !strcmp(vcodec, "av1_nvenc"))
     ? "-preset p5 -tune hq -rc vbr -cq 19 -spatial-aq 1 -aq-strength 8 -temporal-aq 1 -rc-lookahead 12"
@@ -208,6 +210,7 @@ static ec_mp4_writer_t *spawn_ffmpeg(
     argv[ac++] = "-color_primaries"; argv[ac++] = "bt709";
     argv[ac++] = "-color_trc";       argv[ac++] = "bt709";
     if (audio_wav && audio_wav[0]) {
+      argv[ac++] = "-af";  argv[ac++] = "apad";
       argv[ac++] = "-c:a"; argv[ac++] = "aac";
       argv[ac++] = "-b:a"; argv[ac++] = "256k";
       argv[ac++] = "-shortest";

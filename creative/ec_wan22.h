@@ -59,6 +59,7 @@ typedef struct {
   double text_enc_ms;
   double dit_ms;
   double vae_ms;
+  double load_ms;
   double encode_ms;
   double total_ms;
   char   error[256];

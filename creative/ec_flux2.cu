@@ -1042,21 +1042,24 @@ static int run_flux2_dit(
     }
   }
 
-  // Shifted sigmas schedule (with FLUX.2 empirical mu-shifted SDEdit starting at t_lin = denoise for unmasked Img2Img!)
+  // Shifted sigmas schedule:
+  // For unmasked Img2Img (z0_init_d && !mask_p_d), invert the empirical-mu shift at sigma0 = denoise
+  // so initial noise level is EXACTLY denoise (never inflated by exp(mu) e.g. 0.58 -> 0.91!), while
+  // preserving FLUX.2's empirical-mu curvature and exact requested step count (no 4->6 off-dist bump!).
   int s0 = 0;
   float sigmas[72];
   if (z0_init_d && !mask_p_d && denoise > 0.01f && denoise < 0.99f) {
-    if (steps < 6) steps = 6;
     double mu = compute_empirical_mu(N_img, steps);
     double emu = exp(mu);
+    double s_init = (double)denoise;
+    double t_start = s_init / (emu * (1.0 - s_init) + s_init);
     for (int i = 0; i < steps; i++) {
-      double t_lin = (double)denoise * (1.0 - (double)i / (double)steps);
+      double t_lin = t_start * (1.0 - (double)i / (double)steps);
       double sh = (t_lin >= 1.0) ? 1.0 : ((t_lin <= 1e-5) ? 0.0 : (emu / (emu + (1.0 / t_lin - 1.0))));
       sigmas[i] = (float)sh;
     }
     sigmas[steps] = 0.0f;
   } else {
-    if (z0_init_d && mask_p_d && steps < 6) steps = 6;
     double mu = compute_empirical_mu(N_img, steps);
     double emu = exp(mu);
     for (int i = 0; i < steps; i++) {

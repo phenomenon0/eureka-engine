@@ -1352,16 +1352,22 @@ static int run_wan_dit(
   // v16 Cinema Quality Upgrade + Wave 1 CUDA Graph + Adaptive TeaCache:
   // 1) Disable FasterCache stale CFG-delta reuse by default (opt-in via EC_FASTERCACHE=1 and only while sigma >= 0.75!)
   // 2) Use exact 2nd-order RES-Multistep exponential integrator + CFG-Zero* scalar velocity projection
-  // 3) Zero-overhead CUDA Graph capture per pass (pos/neg) + conservative Adaptive TeaCache (warmup=3, cooldown=3, max_consec=1)
+  // 3) Zero-overhead CUDA Graph capture per pass (pos/neg); Adaptive TeaCache disabled on I2V/FLF2V
+  //    (pinned frames bias relative-L1 skip metric & damp motion) and on <=24-step runs unless EC_TEACACHE=1.
+  const int pin_first = (start_z_d != NULL) ? 1 : 0;
+  const int pin_last  = (end_z_d != NULL && F >= 2) ? 1 : 0;
   const char *env_fc = getenv("EC_FASTERCACHE");
   const int use_fastercache = (env_fc && atoi(env_fc) == 1) ? 1 : 0;
   const char *env_ng = getenv("EC_NO_GRAPH");
   const int use_graph = (env_ng && atoi(env_ng) != 0) ? 0 : 1;
   const char *env_nc = getenv("EC_NO_CACHE");
   const char *env_ex = getenv("EC_FA2_EXACT");
-  const int use_teacache = (!use_fastercache && steps >= 12 &&
-                            !(env_nc && atoi(env_nc) != 0) && !(env_ex && atoi(env_ex) != 0) &&
-                            prev_xt_d != NULL) ? 1 : 0;
+  const char *env_tc = getenv("EC_TEACACHE");
+  const int force_teacache = (env_tc && atoi(env_tc) == 1) ? 1 : 0;
+  const int tc_blocked = (env_nc && atoi(env_nc) != 0) || (env_ex && atoi(env_ex) != 0) ||
+                         (env_tc && atoi(env_tc) == 0);
+  const int use_teacache = (!use_fastercache && !tc_blocked && prev_xt_d != NULL &&
+                            (force_teacache || (!pin_first && !pin_last && steps > 24))) ? 1 : 0;
   ec_teacache_t tc;
   ec_teacache_init(&tc, use_teacache, steps, 3, 3, 1, 0.10f, 1.0f);
   ec_graph_slot_t graph_pos = {}, graph_neg = {};
@@ -1369,8 +1375,6 @@ static int run_wan_dit(
   float *old_x0_d = NULL;
   cudaMalloc(&old_x0_d, (size_t)Z_ELEMS * 4);
 
-  int pin_first = (start_z_d != NULL) ? 1 : 0;
-  int pin_last  = (end_z_d != NULL && F >= 2) ? 1 : 0;
   int cancelled = 0;
   float h_prev = 0.0f;
   int has_prev = 0;
@@ -1380,7 +1384,7 @@ static int run_wan_dit(
       break;
     }
     float t_cur = sig[s], t_next = sig[s + 1], dt = t_cur - t_next;
-    int skip_zero_init = (!use_fastercache && cfg_scale > 1.01f && s == 0 && steps >= 20) ? 1 : 0;
+    int skip_zero_init = (!use_fastercache && !pin_first && !pin_last && cfg_scale > 1.01f && s == 0 && steps >= 20) ? 1 : 0;
     if (skip_zero_init) {
       // Bit-exact CFG-Zero* zero_init step: velocity is identically 0 -> skips BOTH 5B DiT passes!
       cudaMemsetAsync(vp_d, 0, (size_t)Z_ELEMS * 4, w->stream);
@@ -1403,7 +1407,10 @@ static int run_wan_dit(
           if (use_fastercache) {
             ec_ops_wan_cfg_euler(xt_d, vp_d, vn_d, delta_d, Z_ELEMS, dt, cfg_scale, 1, w->stream);
           } else {
-            ec_ops_cfg_zerostar_vel(vp_d, vn_d, vp_d, Z_ELEMS, cfg_scale, 0, w->stream);
+            long cfg_off = pin_first ? FRAME_ELEMS : 0;
+            long cfg_len = Z_ELEMS - (pin_first ? FRAME_ELEMS : 0) - (pin_last ? FRAME_ELEMS : 0);
+            if (cfg_len <= 0) { cfg_off = 0; cfg_len = Z_ELEMS; }
+            ec_ops_cfg_zerostar_vel(vp_d + cfg_off, vn_d + cfg_off, vp_d + cfg_off, cfg_len, cfg_scale, 0, w->stream);
             ec_ops_res_multistep_step(xt_d, vp_d, old_x0_d, Z_ELEMS, t_cur, t_next, h_prev, has_prev, w->stream);
             if (t_cur > 1e-5f && t_next > 1e-5f) { h_prev = (float)log((double)t_cur / (double)t_next); has_prev = 1; }
           }
@@ -1917,17 +1924,17 @@ static int run_wan_vae_encode_frame(
   vae_enc_conv3x3_t1_f32(w, in12_d, cur, e->conv1_w, e->conv1_b, H, W, 12, 160, col, COL_CAP);
   cudaFree(in12_d);
 
-  // encoder.downsamples.0..3: (160->160 dn), (160->320 dn), (320->640 dn), (640->640)
+  // encoder.downsamples.0..3: (160->160 dn), (160->320 dn), (320->640 dn), (640->640 id shortcut!)
+  // Official Wan2_2_VAE Down_ResidualBlock ALWAYS adds avg_shortcut(x_copy) on ALL 4 stages (b=0..3):
+  // at b==3 (down_flag=False, temperal_downsample=False), AvgDown3D(640,640,ft=1,fs=1) is exact identity!
   const int in_cs[4]  = { 160, 160, 320, 640 };
   const int out_cs[4] = { 160, 320, 640, 640 };
   for (int b = 0; b < 4; b++) {
     int Cin = in_cs[b], Cout = out_cs[b];
     float *x_in_copy = NULL;
     int H_in = H, W_in = W;
-    if (b < 3) {
-      cudaMalloc(&x_in_copy, (size_t)H * W * Cin * 4);
-      cudaMemcpyAsync(x_in_copy, cur, (size_t)H * W * Cin * 4, cudaMemcpyDeviceToDevice, w->stream);
-    }
+    cudaMalloc(&x_in_copy, (size_t)H * W * Cin * 4);
+    cudaMemcpyAsync(x_in_copy, cur, (size_t)H * W * Cin * 4, cudaMemcpyDeviceToDevice, w->stream);
     cur = vae_enc_run_resblk(w, cur, H, W, &e->dn_r[b][0], col, COL_CAP);
     cur = vae_enc_run_resblk(w, cur, H, W, &e->dn_r[b][1], col, COL_CAP);
 
@@ -1950,6 +1957,9 @@ static int run_wan_vae_encode_frame(
       ec_ops_add_inplace(dn_out, sc_dn, (long)nH * nW * Cout, w->stream);
       cudaFree(sc_dn);
       cur = dn_out; H = nH; W = nW;
+    } else {
+      ec_ops_add_inplace(cur, x_in_copy, (long)H * W * Cout, w->stream);
+      cudaFree(x_in_copy);
     }
   }
 
@@ -2082,6 +2092,37 @@ static int has_distilled_wan_lora(const ec_lora_spec_t *loras, int n_loras) {
   return 0;
 }
 
+// Isotropic cover-scale + center-crop Lanczos3 resize (NEVER anamorphically stretches I2V/FLF2V frames!)
+static uint8_t *wan_resize_cover_lanczos3(const uint8_t *src, int sw, int sh, int dw, int dh) {
+  if (!src || sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return NULL;
+  if (sw == dw && sh == dh) {
+    uint8_t *out = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
+    if (out) memcpy(out, src, (size_t)dw * (size_t)dh * 3u);
+    return out;
+  }
+  double sc_w = (double)dw / (double)sw;
+  double sc_h = (double)dh / (double)sh;
+  double scale = (sc_w > sc_h) ? sc_w : sc_h;
+  int rw = (int)llround((double)sw * scale);
+  int rh = (int)llround((double)sh * scale);
+  if (rw < dw) rw = dw;
+  if (rh < dh) rh = dh;
+  uint8_t *scaled = ec_rgb_resize_lanczos3(src, sw, sh, rw, rh);
+  if (!scaled) return NULL;
+  if (rw == dw && rh == dh) return scaled;
+  uint8_t *cropped = (uint8_t *)malloc((size_t)dw * (size_t)dh * 3u);
+  if (!cropped) { free(scaled); return NULL; }
+  int x0 = (rw - dw) / 2;
+  int y0 = (rh - dh) / 2;
+  for (int y = 0; y < dh; y++) {
+    memcpy(cropped + (size_t)y * (size_t)dw * 3u,
+           scaled + ((size_t)(y + y0) * (size_t)rw + (size_t)x0) * 3u,
+           (size_t)dw * 3u);
+  }
+  free(scaled);
+  return cropped;
+}
+
 extern "C" int ec_wan22_generate_mp4_ex(
     ec_wan22_t *w,
     const ec_wan22_req_t *req,
@@ -2108,11 +2149,31 @@ extern "C" int ec_wan22_generate_mp4_ex(
   }
   if (W > 1280) W = 1280;
   if (H > 1024) H = 1024;
-  int req_f = req->num_frames > 0 ? req->num_frames : 17;
+  // Official Wan 2.2 TI2V I2V aspect preservation: derive (W, H) from start_rgb aspect at requested pixel area
+  // (snapped to multiples of 32), then cover-crop isotropically so start/end frames NEVER stretch!
+  if (req->start_rgb && req->start_w > 0 && req->start_h > 0) {
+    double area = (double)W * (double)H;
+    double ar = (double)req->start_w / (double)req->start_h;
+    int ow = (int)llround(sqrt(area * ar) / 32.0) * 32;
+    int oh = (int)llround(sqrt(area / ar) / 32.0) * 32;
+    if (ow > 1280) { ow = 1280; oh = (int)llround((double)ow / ar / 32.0) * 32; }
+    if (oh > 1024) { oh = 1024; ow = (int)llround((double)oh * ar / 32.0) * 32; }
+    if (ow < 480) ow = 480;
+    if (oh < 480) oh = 480;
+    if (ow < 640 && oh < 640) {
+      if (ow >= oh) ow = 640; else oh = 640;
+    }
+    if (ow > 1280) ow = 1280;
+    if (oh > 1024) oh = 1024;
+    W = ow;
+    H = oh;
+  }
+  int req_f = req->num_frames > 0 ? req->num_frames : 25;
   int is_distilled = has_distilled_wan_lora(req->loras, req->n_loras);
   int F_lat = (req_f - 1) / 4 + 1;
-  // Wan 2.2 TI2V-5B temporal 3D-RoPE requires F_lat >= 5 (>= 17 frames) on non-distilled CFG runs (sub-17f swirls!)
-  int min_flat = is_distilled ? 3 : 5;
+  // Wan 2.2 TI2V-5B temporal 3D-RoPE requires F_lat >= 7 (>= 25 frames) on non-distilled CFG runs
+  // (F_lat=5 / 17f produces unconverged F000 confetti noise even with TeaCache OFF — OG-D7 A/B proven!)
+  int min_flat = is_distilled ? 3 : 7;
   if (F_lat < min_flat) F_lat = min_flat;
   if (F_lat > 31) F_lat = 31; // Full native Wan 2.2 TI2V-5B 121-frame (5s @ 24fps) support!
   int n_frames = 1 + 4 * (F_lat - 1);
@@ -2157,11 +2218,11 @@ extern "C" int ec_wan22_generate_mp4_ex(
       ? req->neg_prompt
       : "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走, oversaturated, neon glow, plastic skin, airbrushed, 3D CGI render, video game screenshot, high contrast, glossy specular, morphing, flickering, watermark, text";
 
-  // Stage 0 (v8): Optional Native Causal 3D VAE Encode of Start Frame (I2V) and End Frame (FLF2V) with Lanczos3!
+  // Stage 0 (v8): Optional Native Causal 3D VAE Encode of Start Frame (I2V) and End Frame (FLF2V) with isotropic cover-crop Lanczos3!
   float *start_z_d = NULL, *end_z_d = NULL;
-  double enc_frame_ms = 0.0;
+  double enc_frame_ms = 0.0, load_ms = 0.0;
   if (req->start_rgb && req->start_w > 0 && req->start_h > 0) {
-    uint8_t *sr = ec_rgb_resize_lanczos3(req->start_rgb, req->start_w, req->start_h, W, H);
+    uint8_t *sr = wan_resize_cover_lanczos3(req->start_rgb, req->start_w, req->start_h, W, H);
     if (sr) {
       cudaMalloc(&start_z_d, (size_t)H_lat * W_lat * 48 * 4);
       double em = 0;
@@ -2171,7 +2232,7 @@ extern "C" int ec_wan22_generate_mp4_ex(
     }
   }
   if (req->end_rgb && req->end_w > 0 && req->end_h > 0) {
-    uint8_t *er = ec_rgb_resize_lanczos3(req->end_rgb, req->end_w, req->end_h, W, H);
+    uint8_t *er = wan_resize_cover_lanczos3(req->end_rgb, req->end_w, req->end_h, W, H);
     if (er) {
       cudaMalloc(&end_z_d, (size_t)H_lat * W_lat * 48 * 4);
       double em = 0;
@@ -2201,10 +2262,15 @@ extern "C" int ec_wan22_generate_mp4_ex(
   res->text_enc_ms = ms_p + ms_n;
 
   // Stage 2: Load & Run 30-Block WanModel TI2V-5B DiT (+ optional hot-fused LoRA/QLoRA + I2V/FLF2V anchors!)
-  if (ensure_dit_loaded(w, req->loras, req->n_loras) != 0) {
-    cudaFree(t5_pos_d); cudaFree(t5_neg_d); cudaFree(start_z_d); cudaFree(end_z_d);
-    snprintf(res->error, sizeof res->error, "wan22 dit load failed");
-    return -1;
+  {
+    double t_ld = wn_now_ms();
+    int ld_rc = ensure_dit_loaded(w, req->loras, req->n_loras);
+    load_ms += wn_now_ms() - t_ld;
+    if (ld_rc != 0) {
+      cudaFree(t5_pos_d); cudaFree(t5_neg_d); cudaFree(start_z_d); cudaFree(end_z_d);
+      snprintf(res->error, sizeof res->error, "wan22 dit load failed");
+      return -1;
+    }
   }
   int lora_hits = w->dit.lora_hits;
   float *z_d = NULL;
@@ -2219,29 +2285,40 @@ extern "C" int ec_wan22_generate_mp4_ex(
   }
 
   // Stage 3: Causal 3D VAE Streaming Decode
-  // At 1280x704 T=4, causal caches (~5.8 GB) + active ResBlock buffers (~4.2 GB) + VAE (~1.4 GB) need ~11.4 GB VRAM!
-  // Always evict the 10.5 GB DiT when resolution exceeds 832x480 OR free VRAM < 12.5 GB so 720p24 NEVER OOMs!
+  // At 1280x704 T=4, causal caches (~5.8 GB) + active ResBlock buffers (~4.2 GB) + VAE (~1.4 GB) need ~11.4 GB VRAM,
+  // so evict the 10.5 GB DiT unconditionally above 480p-area (>420k px). At <=480p-area (e.g. 832x480, 736x544, 768x512,
+  // 640x640), peak VAE decode needs ~5.8 GB (+1.4 GB if VAE cold), so keep the 10 GB DiT resident on 24 GB GPUs
+  // whenever free VRAM >= 7800 MiB (6500 MiB if VAE already loaded) — avoids 130s+ HDD DiT reload between clips!
   if (cb) cb(steps + 1, steps + 3, "wan22_causal_vae_decode", cb_ctx);
   {
     size_t free_b = 0, tot_b = 0;
-    int need_evict = ((long)W * H > 832L * 480L) ? 1 : 0;
+    const int is_hd = ((long)W * H > 420000L) ? 1 : 0;
+    const size_t min_free_mb = is_hd ? 12500ULL : (w->vae.loaded ? 6500ULL : 7800ULL);
+    int need_evict = is_hd;
     if (!need_evict && cudaMemGetInfo(&free_b, &tot_b) == cudaSuccess &&
-        free_b < 12500ULL * 1024ULL * 1024ULL) {
+        free_b < min_free_mb * 1024ULL * 1024ULL) {
       need_evict = 1;
     }
     if (need_evict) {
       free_dit_res(&w->dit);
     }
   }
-  if (ensure_vae_loaded(w) != 0) {
-    free_dit_res(&w->dit);
-    if (ensure_vae_loaded(w) != 0) {
+  {
+    double t_ld = wn_now_ms();
+    int vld_rc = ensure_vae_loaded(w);
+    if (vld_rc != 0) {
+      free_dit_res(&w->dit);
+      vld_rc = ensure_vae_loaded(w);
+    }
+    load_ms += wn_now_ms() - t_ld;
+    if (vld_rc != 0) {
       cudaFree(z_d);
       snprintf(res->error, sizeof res->error, "wan22 vae load failed");
       fprintf(stderr, "[wan22] %s\n", res->error);
       return -1;
     }
   }
+  res->load_ms = load_ms;
   uint8_t *rgb_all = (uint8_t *)malloc((size_t)n_frames * W * H * 3);
   if (!rgb_all) {
     cudaFree(z_d);

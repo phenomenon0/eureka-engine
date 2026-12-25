@@ -59,7 +59,7 @@ link_creative() {
   run_job "$linker" "${pre_flags[@]}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_bench.o" \
     "${post_flags[@]}" -o "$OUT/ec-bench"
   run_job "$linker" "${pre_flags[@]}" "${C_OBJS[@]}" "${GPU_OBJS[@]}" "$OUT/obj/ec_studio.o" "$OUT/obj/ec_serve.o" \
-    "${post_flags[@]}" -o "$OUT/eureka-creative-serve"
+    "${VISION_OBJS[@]+"${VISION_OBJS[@]}"}" "${post_flags[@]}" -o "$OUT/eureka-creative-serve"
   wait_jobs
 }
 
@@ -73,7 +73,24 @@ for cf in "${C_SRCS[@]}"; do
   run_job "$CC" "${C_FLAGS[@]}" -c "$SRC/${cf}.c" -o "$OUT/obj/${cf}.o"
   C_OBJS+=("$OUT/obj/${cf}.o")
 done
-run_job "$CC" "${C_FLAGS[@]}" -c "$SRC/ec_serve.c" -o "$OUT/obj/ec_serve.o"
+
+VISION_OBJS=()
+VISION_SRC="$SRC/../vision"
+USE_CUDA_VISION=0
+if [ "$EC_BACKEND" = "cuda" ] && [ "${EC_NO_CUDA_VISION:-0}" != "1" ] && [ -f "$VISION_SRC/ec_perception_cuda.cu" ]; then
+  USE_CUDA_VISION=1
+fi
+if [ "$USE_CUDA_VISION" = "1" ]; then
+  run_job "$CC" "${C_FLAGS[@]}" -DEC_VISION_LINKED=1 -DEC_PERCEPTION_CUDA=1 -I"$VISION_SRC" \
+    -c "$SRC/ec_serve.c" -o "$OUT/obj/ec_serve.o"
+  for vf in ec_perception ec_sam3 ec_detect; do
+    run_job "$CC" "${C_FLAGS[@]}" -DEC_PERCEPTION_CUDA=1 -I"$VISION_SRC" \
+      -c "$VISION_SRC/${vf}.c" -o "$OUT/obj/vis_${vf}.o"
+    VISION_OBJS+=("$OUT/obj/vis_${vf}.o")
+  done
+else
+  run_job "$CC" "${C_FLAGS[@]}" -c "$SRC/ec_serve.c" -o "$OUT/obj/ec_serve.o"
+fi
 
 PORTABLE_CUS=(ec_av_turbo ec_dit ec_vram_pool ec_models ec_lora ec_flux2 ec_zimage ec_acestep ec_trellis2 ec_idol ec_wan22 ec_ltx2)
 PORTABLE_OBJS=()
@@ -93,6 +110,11 @@ if [ "$EC_BACKEND" = "cuda" ]; then
     run_job "$NVCC" -O3 -std=c++17 -DEC_BACKEND_CUDA=1 "${GENC[@]}" -I"$SRC" \
       -c "$SRC/${kf}.cu" -o "$OUT/obj/${kf}.o"
   done
+  if [ "$USE_CUDA_VISION" = "1" ]; then
+    run_job "$NVCC" -O3 -std=c++17 -DEC_PERCEPTION_CUDA=1 "${GENC[@]}" -I"$VISION_SRC" -I"$SRC" \
+      -c "$VISION_SRC/ec_perception_cuda.cu" -o "$OUT/obj/vis_ec_perception_cuda.o"
+    VISION_OBJS+=("$OUT/obj/vis_ec_perception_cuda.o")
+  fi
   wait_jobs
 
   GPU_OBJS=("$OUT/obj/ec_kernels.o" "$OUT/obj/ec_ops.o" "${PORTABLE_OBJS[@]}")

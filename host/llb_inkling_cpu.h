@@ -1220,6 +1220,12 @@ static inline int llb_inkling_cpu_main(int argc, char** argv) {
 #elif !defined(_WIN32) && defined(SIGUSR1)
   signal(SIGUSR1, ink_cpu_sigusr1);
 #endif
+  if (meta.bpe.vocab_n <= 0) {
+    fprintf(stderr, "engine_cpu --inkling: missing companion tokenizer.json next to %s (or its realpath target)\n",
+      model_path);
+    ink_meta_free(&meta);
+    return 1;
+  }
   fprintf(stderr, "engine_cpu --inkling: loaded %s (%d trunk tensors, %d experts, vocab=%d)\n",
     model_path, meta.n_trunk, meta.n_experts_dir, meta.bpe.vocab_n);
   fprintf(stderr, "tokenizer ready\n");

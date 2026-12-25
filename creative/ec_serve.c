@@ -50,7 +50,9 @@ static char g_cors[512] = {0}; // empty = localhost allowlist (default); "none" 
 static _Thread_local char t_cors_hdr[384] = {0};
 
 static const char *basename_safe(const char *path) {
-  const char *p = strrchr(path, '/');
+  const char *p1 = strrchr(path, '/');
+  const char *p2 = strrchr(path, '\\');
+  const char *p = (p1 && p2) ? (p1 > p2 ? p1 : p2) : (p1 ? p1 : p2);
   return p ? (p + 1) : path;
 }
 
@@ -519,8 +521,19 @@ static int json_get_loras(const char *j, ec_studio_lora_t *out, int max_n) {
   return cnt;
 }
 
-static pthread_mutex_t g_jobs_mu = PTHREAD_MUTEX_INITIALIZER;
-static pthread_cond_t  g_jobs_cv = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_jobs_mu    = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_jobs_cv    = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t g_gpu_arb_mu = PTHREAD_MUTEX_INITIALIZER;
+
+// Strict single-owner GPU arbitration between Creative engines and CUDA Vision (/v1/vision/*).
+// Lock order: g_gpu_arb_mu -> (st->gpu_mu | g_vision_mu) -> g_jobs_mu (never reversed).
+static void gpu_arb_begin_creative(void) {
+  pthread_mutex_lock(&g_gpu_arb_mu);
+  ec_vision_http_shutdown();
+}
+static void gpu_arb_end(void) {
+  pthread_mutex_unlock(&g_gpu_arb_mu);
+}
 static ec_job_t        g_jobs[EC_MAX_JOBS];
 static int             g_next_job_id = 1;
 
@@ -581,6 +594,8 @@ static void *job_runner_thread(void *arg) {
   int rc = -1;
   char out[4096] = {0};
 
+  gpu_arb_begin_creative();
+  int arb_held = 1;
   if (!strcmp(j->kind, "image")) {
     ec_studio_image_v8_t iq = {};
     iq.prompt = j->prompt; iq.neg_prompt = j->neg_prompt[0] ? j->neg_prompt : NULL;
@@ -671,12 +686,12 @@ static void *job_runner_thread(void *arg) {
       snprintf(out, sizeof out,
           "{\"ok\":true,\"mp4_url\":\"/artifacts/%s\",\"keyframe0_url\":\"/artifacts/%s\",\"last_frame_url\":\"/artifacts/%s\","
           "\"engine_mode\":\"%s\",\"encoder\":\"%s\",\"width\":%d,\"height\":%d,"
-          "\"frames\":%d,\"with_audio\":%s,\"lora_tensors_fused\":%d,\"text_enc_ms\":%.1f,\"dit_ms\":%.1f,\"vae_ms\":%.1f,\"gpu_ms\":%.2f,\"fps\":%.1f}",
+          "\"frames\":%d,\"with_audio\":%s,\"lora_tensors_fused\":%d,\"text_enc_ms\":%.1f,\"dit_ms\":%.1f,\"vae_ms\":%.1f,\"load_ms\":%.1f,\"gpu_ms\":%.2f,\"fps\":%.1f}",
           basename_safe(r.file_mp4), basename_safe(r.file_aux),
           basename_safe(r.file_last[0] ? r.file_last : r.file_aux),
           r.engine_mode[0] ? r.engine_mode : "dit_smoke", r.encoder_used,
           r.width, r.height, r.frames, wa ? "true" : "false", r.lora_tensors_fused,
-          r.text_enc_ms, r.dit_ms, r.vae_ms, r.gpu_ms, r.fps);
+          r.text_enc_ms, r.dit_ms, r.vae_ms, r.load_ms, r.gpu_ms, r.fps);
   } else if (!strcmp(j->kind, "realtime")) {
     rc = ec_studio_realtime_burst(j->st, j->prompt, j->seed, j->frames, "/eureka_rt_job_burst", job_progress_cb, j, &r);
     if (rc == 0 && !r.cancelled)
@@ -686,6 +701,8 @@ static void *job_runner_thread(void *arg) {
     char *nouts = (char *)malloc(24576);
     char ferr[256] = {0};
     rc = ec_studio_run_flow_ex(j->st, j->flow_json, job_flow_event_cb, j, &r, nouts, 24576, ferr, sizeof ferr);
+    gpu_arb_end();
+    arb_held = 0;
     free(j->flow_json);
     j->flow_json = NULL;
     if (rc == 0 && !r.cancelled) {
@@ -712,6 +729,7 @@ static void *job_runner_thread(void *arg) {
     }
     free(nouts);
   }
+  if (arb_held) gpu_arb_end();
 
   pthread_mutex_lock(&g_jobs_mu);
   if (rc == 0 && r.cancelled) {
@@ -994,9 +1012,12 @@ static void *client_thread(void *arg) {
     send_json(cfd, 200, resp);
   } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/creative/unload")) {
     double unload_ms = 0.0, free_mb = 0.0;
+    pthread_mutex_lock(&g_gpu_arb_mu);
+    ec_vision_http_shutdown();
     int rc = ec_studio_unload_all_vram(st, &unload_ms, &free_mb);
+    pthread_mutex_unlock(&g_gpu_arb_mu);
     snprintf(resp, 4096,
-        "{\"ok\":%s,\"unloaded_ms\":%.2f,\"vram_free_mb\":%.1f,\"vram_total_mb\":%.1f,\"engines_resident_mask\":0}",
+        "{\"ok\":%s,\"unloaded_ms\":%.2f,\"vram_free_mb\":%.1f,\"vram_total_mb\":%.1f,\"engines_resident_mask\":0,\"vision_unloaded\":true}",
         rc == 0 ? "true" : "false", unload_ms, free_mb, info.vram_total_gb * 1024.0);
     send_json(cfd, rc == 0 ? 200 : 500, resp);
   } else if ((!strcmp(method, "GET") || !strcmp(method, "HEAD")) && !strncmp(path, "/artifacts/", 11)) {
@@ -1366,7 +1387,10 @@ static void *client_thread(void *arg) {
     char id[64], route[128] = {0}, err[256] = {0};
     double ms = 0.0;
     json_get_str(body, "id", id, sizeof id, "");
-    if (ec_studio_model_load(st, id, &ms, route, sizeof route, err, sizeof err) == 0) {
+    gpu_arb_begin_creative();
+    int lrc = ec_studio_model_load(st, id, &ms, route, sizeof route, err, sizeof err);
+    gpu_arb_end();
+    if (lrc == 0) {
       snprintf(resp, 32768, "{\"ok\":true,\"id\":\"%s\",\"route\":\"%s\",\"probe_gpu_ms\":%.2f}", id, route, ms);
       send_json(cfd, 200, resp);
     } else {
@@ -1392,7 +1416,10 @@ static void *client_thread(void *arg) {
         brief, seed, brief, seed, brief, seed, bpm, brief, seed);
     if (exec_now) {
       ec_studio_result_t r; char err[256] = {0};
-      if (ec_studio_run_flow_json(st, dag_json, &r, err, sizeof err) == 0) {
+      gpu_arb_begin_creative();
+      int drc = ec_studio_run_flow_json(st, dag_json, &r, err, sizeof err);
+      gpu_arb_end();
+      if (drc == 0) {
         snprintf(resp, 32768,
             "{\"ok\":true,\"executed\":true,\"dag_executed\":%d,\"cache_hits\":%d,"
             "\"image_url\":\"/artifacts/%s\",\"glb_url\":\"/artifacts/%s\","
@@ -1442,7 +1469,10 @@ static void *client_thread(void *arg) {
     iq.outpaint_pad[3] = (int)json_get_num(body, "outpaint_bottom", 0);
     iq.tile_upscale = json_get_bool(body, "tile_upscale", 0);
     ec_studio_result_t r;
-    if (ec_studio_gen_image_v8(st, &iq, NULL, NULL, &r) == 0) {
+    gpu_arb_begin_creative();
+    int irc = ec_studio_gen_image_v8(st, &iq, NULL, NULL, &r);
+    gpu_arb_end();
+    if (irc == 0) {
       snprintf(resp, RESP_CAP,
           "{\"ok\":true,\"artifact_url\":\"/artifacts/%s\",\"width\":%d,\"height\":%d,"
           "\"engine_mode\":\"%s\",\"checkpoint\":\"%s\",\"lora_tensors_fused\":%d,"
@@ -1563,7 +1593,10 @@ static void *client_thread(void *arg) {
     int exec_now = (strstr(query, "execute=1") || strstr(query, "execute=true")) ? 1 : 0;
     char source_tag[48];
     query_get_param(query, "source", source_tag, sizeof source_tag, "external");
-    if (ec_studio_import_comfy_ex(st, (const uint8_t *)body, body_len, is_png, exec_now, source_tag, resp, RESP_CAP) == 0) {
+    if (exec_now) gpu_arb_begin_creative();
+    int cmrc = ec_studio_import_comfy_ex(st, (const uint8_t *)body, body_len, is_png, exec_now, source_tag, resp, RESP_CAP);
+    if (exec_now) gpu_arb_end();
+    if (cmrc == 0) {
       send_json(cfd, 200, resp);
     } else {
       send_json(cfd, 400, resp);
@@ -1597,7 +1630,10 @@ static void *client_thread(void *arg) {
     tq.loras = n_loras > 0 ? loras : NULL;
     tq.n_loras = n_loras;
     ec_studio_result_t r;
-    if (ec_studio_gen_3d_v8(st, &tq, NULL, NULL, &r) == 0) {
+    gpu_arb_begin_creative();
+    int trc = ec_studio_gen_3d_v8(st, &tq, NULL, NULL, &r);
+    gpu_arb_end();
+    if (trc == 0) {
       snprintf(resp, RESP_CAP,
           "{\"ok\":true,\"glb_url\":\"/artifacts/%s\",\"splat_ply_url\":\"/artifacts/%s\","
           "\"engine_mode\":\"%s\",\"n_verts\":%d,\"n_tris\":%d,\"n_splats\":%d,\"lora_tensors_fused\":%d,"
@@ -1642,7 +1678,10 @@ static void *client_thread(void *arg) {
     mq.loras = n_loras > 0 ? loras : NULL; mq.n_loras = n_loras;
     mq.tier = EC_TIER_FAST; mq.full_model = full_m;
     ec_studio_result_t r;
-    if (ec_studio_gen_music_v8(st, &mq, NULL, NULL, &r) == 0) {
+    gpu_arb_begin_creative();
+    int mrc = ec_studio_gen_music_v8(st, &mq, NULL, NULL, &r);
+    gpu_arb_end();
+    if (mrc == 0) {
       char stems_j[2048];
       format_stems_json(&r, stems_j, sizeof stems_j);
       snprintf(resp, RESP_CAP,
@@ -1671,7 +1710,7 @@ static void *client_thread(void *arg) {
     int w = (int)json_get_num(body, "width", (req_full == 1 || start_fr[0]) ? 832 : 320);
     int h = (int)json_get_num(body, "height", (req_full == 1 || start_fr[0]) ? 480 : 180);
     int full_m = (req_full >= 0) ? req_full : ((w >= 640 || h >= 384 || start_fr[0]) ? 1 : 0);
-    int n_frames = (int)json_get_num(body, "frames", full_m ? 17 : 24);
+    int n_frames = (int)json_get_num(body, "frames", full_m ? 25 : 24);
     int fps = (int)json_get_num(body, "fps", full_m ? 16 : 24);
     int steps = (int)json_get_num(body, "steps", full_m ? 20 : 4);
     int with_audio = json_get_bool(body, "with_audio", 1);
@@ -1690,16 +1729,19 @@ static void *client_thread(void *arg) {
     vq.loras = n_loras > 0 ? loras : NULL; vq.n_loras = n_loras;
     vq.tier = EC_TIER_FAST; vq.full_model = full_m;
     ec_studio_result_t r;
-    if (ec_studio_gen_video_v8(st, &vq, NULL, NULL, &r) == 0) {
+    gpu_arb_begin_creative();
+    int vrc = ec_studio_gen_video_v8(st, &vq, NULL, NULL, &r);
+    gpu_arb_end();
+    if (vrc == 0) {
       snprintf(resp, RESP_CAP,
           "{\"ok\":true,\"mp4_url\":\"/artifacts/%s\",\"keyframe0_url\":\"/artifacts/%s\",\"last_frame_url\":\"/artifacts/%s\","
           "\"engine_mode\":\"%s\",\"encoder\":\"%s\",\"with_audio\":%s,\"frames\":%d,\"width\":%d,\"height\":%d,"
-          "\"lora_tensors_fused\":%d,\"text_enc_ms\":%.1f,\"dit_ms\":%.1f,\"vae_ms\":%.1f,\"gpu_ms\":%.2f,\"fps\":%.1f}",
+          "\"lora_tensors_fused\":%d,\"text_enc_ms\":%.1f,\"dit_ms\":%.1f,\"vae_ms\":%.1f,\"load_ms\":%.1f,\"gpu_ms\":%.2f,\"fps\":%.1f}",
           basename_safe(r.file_mp4), basename_safe(r.file_aux),
           basename_safe(r.file_last[0] ? r.file_last : r.file_aux),
           r.engine_mode[0] ? r.engine_mode : "dit_smoke", r.encoder_used,
           with_audio ? "true" : "false", r.frames, r.width, r.height, r.lora_tensors_fused,
-          r.text_enc_ms, r.dit_ms, r.vae_ms, r.gpu_ms, r.fps);
+          r.text_enc_ms, r.dit_ms, r.vae_ms, r.load_ms, r.gpu_ms, r.fps);
       send_json(cfd, 200, resp);
     } else send_json(cfd, 500, "{\"error\":\"video generation failed\"}");
   } else if (!strcmp(method, "POST") && !strcmp(path, "/v1/videos/realtime/burst")) {
@@ -1707,7 +1749,10 @@ static void *client_thread(void *arg) {
     uint32_t seed = (uint32_t)json_get_num(body, "seed", 404);
     int n_frames = (int)json_get_num(body, "frames", 30);
     ec_studio_result_t r;
-    if (ec_studio_realtime_burst(st, prompt, seed, n_frames, "/eureka_rt_http_burst", NULL, NULL, &r) == 0) {
+    gpu_arb_begin_creative();
+    int rrc = ec_studio_realtime_burst(st, prompt, seed, n_frames, "/eureka_rt_http_burst", NULL, NULL, &r);
+    gpu_arb_end();
+    if (rrc == 0) {
       snprintf(resp, 32768,
           "{\"ok\":true,\"shm_ring\":\"%s\",\"width\":%d,\"height\":%d,"
           "\"frames\":%d,\"elapsed_ms\":%.2f,\"fps\":%.1f}",
@@ -1783,7 +1828,11 @@ static void *client_thread(void *arg) {
     char *nouts = (char *)malloc(24576);
     if (!nouts) {
       send_json(cfd, 503, "{\"error\":\"out of memory\"}");
-    } else if (ec_studio_run_flow_ex(st, body, NULL, NULL, &r, nouts, 24576, err, sizeof err) == 0) {
+    } else {
+      gpu_arb_begin_creative();
+      int frc = ec_studio_run_flow_ex(st, body, NULL, NULL, &r, nouts, 24576, err, sizeof err);
+      gpu_arb_end();
+      if (frc == 0) {
       snprintf(resp, RESP_CAP,
           "{\"ok\":true,\"executed\":%d,\"cache_hits\":%d,\"vram_evictions\":%d,"
           "\"gpu_ms\":%.2f,\"image_url\":\"%s\",\"glb_url\":\"%s\",\"music_url\":\"%s\",\"mp4_url\":\"%s\","
@@ -1795,18 +1844,28 @@ static void *client_thread(void *arg) {
           r.file_mp4[0] ? basename_safe(r.file_mp4) : "",
           (nouts[0] == '{') ? nouts : "{}");
       send_json(cfd, 200, resp);
-    } else {
+      } else {
       char err_esc[512];
       ec_json_esc(err[0] ? err : "flow failed", err_esc, sizeof err_esc);
       snprintf(resp, 4096, "{\"error\":\"%s\"}", err_esc);
       send_json(cfd, 400, resp);
+      }
     }
     free(nouts);
   } else if (!strncmp(path, "/v1/vision/", 11)) {
+    int is_post = !strcmp(method, "POST");
+    int is_unload = is_post && !strcmp(path, "/v1/vision/unload");
+    if (is_post) {
+      pthread_mutex_lock(&g_gpu_arb_mu);
+      if (!is_unload) ec_studio_unload_all_vram(st, NULL, NULL);
+    }
     int vstatus = ec_vision_http_handle(
         method, path, body, body_len,
         info.artifact_dir, g_models_dir[0] ? g_models_dir : NULL,
         resp, RESP_CAP);
+    if (is_post) {
+      pthread_mutex_unlock(&g_gpu_arb_mu);
+    }
     send_json(cfd, vstatus, resp);
   } else {
     send_json(cfd, 404, "{\"error\":\"unknown route\"}");

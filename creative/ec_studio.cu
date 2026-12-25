@@ -847,6 +847,21 @@ extern "C" int ec_studio_gen_music_v8(
       snprintf(ckpt_path, sizeof ckpt_path, "%s", a ? a->path : req->checkpoint_query);
     }
     int is_sft = ci_substr(ckpt_path, "sft") || (req->checkpoint_query && ci_substr(req->checkpoint_query, "sft"));
+    // OG-C2: DiT-only ACE-Step v1.5 Turbo (without 5Hz LM audio_codes) omits sung lyrics;
+    // when explicit non-instrumental lyrics are provided and acestep_v15_sft_bf16 is in the vault,
+    // transparently route to SFT (28 steps, CFG 5.0 -> ~1.5s warm DiT, crystal-clear sung lyrics!).
+    int has_lyrics = (req->lyrics && req->lyrics[0] &&
+                      strcmp(req->lyrics, "[Instrumental]") != 0 && strcmp(req->lyrics, "[inst]") != 0 &&
+                      !(req->vocal_mode && strcmp(req->vocal_mode, "instrumental") == 0));
+    if (!is_sft && has_lyrics &&
+        !(getenv("EC_ACESTEP_KEEP_TURBO_VOCALS") && atoi(getenv("EC_ACESTEP_KEEP_TURBO_VOCALS")) != 0)) {
+      const ec_storage_asset_t *sft_a = ec_storage_find(&st->vault, EC_ASSET_CHECKPOINT, "acestep_v15_sft_bf16");
+      if (sft_a && sft_a->path[0]) {
+        snprintf(ckpt_path, sizeof ckpt_path, "%s", sft_a->path);
+        is_sft = 1;
+        fprintf(stderr, "[acestep] vocal+lyrics request on DiT-only Turbo -> auto-routing to %s (28st, CFG 5.0)\n", sft_a->path);
+      }
+    }
     uint64_t tag = hash_prompt_seed(req->prompt, req->seed) ^ ((uint64_t)req->stem_mode << 12);
     tag = hash_mix_str(tag, ckpt_path);
     tag = hash_mix_str(tag, req->lyrics);
@@ -867,9 +882,9 @@ extern "C" int ec_studio_gen_music_v8(
     areq.seed = req->seed;
     areq.bpm = (req->bpm >= 40 && req->bpm <= 240) ? req->bpm : 120;
     areq.duration_sec = (req->duration_sec >= 4.0f && req->duration_sec <= 120.0f) ? req->duration_sec : 20.0f;
-    areq.steps = (req->steps >= 1 && req->steps <= 64) ? req->steps : (is_sft ? 32 : 8);
+    areq.steps = (req->steps >= 1 && req->steps <= 64) ? req->steps : (is_sft ? 28 : 8);
     areq.shift = (req->shift >= 0.5f && req->shift <= 6.0f) ? req->shift : 3.0f;
-    areq.cfg_scale = req->cfg_scale;
+    areq.cfg_scale = (req->cfg_scale > 1.05f) ? req->cfg_scale : (is_sft ? 5.0f : 0.0f);
     areq.checkpoint_override = ckpt_path[0] ? ckpt_path : NULL;
     areq.key_scale = req->key_scale;
     areq.time_sig = req->time_sig;
@@ -1077,18 +1092,19 @@ extern "C" int ec_studio_gen_video_v8(
                                       wav_path[0] ? wav_path : NULL,
                                       cb ? fx_progress_bridge : NULL, &bridge, &wres);
     pthread_mutex_unlock(&st->gpu_mu);
+    int had_start = (start_rgb != NULL), had_end = (end_rgb != NULL);
     free(start_rgb); free(end_rgb);
 
     if (rc == -2) { res->cancelled = 1; return 0; }
     if (rc == 0 && wres.ok) {
       snprintf(res->engine_mode, sizeof res->engine_mode, "%s",
-               used_hero_i2v ? "wan2.2_hero_i2v" : ((start_rgb && end_rgb) ? "wan2.2_flf2v" : (start_rgb ? "wan2.2_i2v" : "wan2.2_ti2v_5b")));
+               used_hero_i2v ? "wan2.2_hero_i2v" : ((had_start && had_end) ? "wan2.2_flf2v" : (had_start ? "wan2.2_i2v" : "wan2.2_ti2v_5b")));
       snprintf(res->encoder_used, sizeof res->encoder_used, "%s", wres.encoder_used);
       res->width = wres.width; res->height = wres.height; res->frames = wres.num_frames;
       res->steps_run = wres.steps_run;
       res->lora_tensors_fused = wres.lora_tensors_fused;
       res->text_enc_ms = wres.text_enc_ms + hero_ms; res->dit_ms = wres.dit_ms;
-      res->vae_ms = wres.vae_ms; res->gpu_ms = wres.total_ms + audio_ms + hero_ms;
+      res->vae_ms = wres.vae_ms; res->load_ms = wres.load_ms; res->gpu_ms = wres.total_ms + audio_ms + hero_ms;
       res->fps = (double)wres.num_frames / ((wres.total_ms > 1.0 ? wres.total_ms : 1.0) * 1e-3);
       return 0;
     }

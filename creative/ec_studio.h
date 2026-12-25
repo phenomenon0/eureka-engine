@@ -72,7 +72,7 @@ typedef struct {
   int    lora_tensors_fused;
   int    cancelled;
   double gpu_ms;
-  double text_enc_ms, dit_ms, vae_ms;
+  double text_enc_ms, dit_ms, vae_ms, load_ms;
   double fps;
   int    dag_executed, dag_cache_hits, dag_evictions;
 } ec_studio_result_t;

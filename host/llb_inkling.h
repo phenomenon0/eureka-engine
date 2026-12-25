@@ -2384,41 +2384,53 @@ typedef struct {
   int           prof_ev_init;
 } InkGpuRuntime;
 
-// Companion tokenizer.json fallback (only if embedded BPE was not in Section 2)
+// Companion tokenizer.json fallback (only if embedded BPE was not in Section 2; follows symlinks/relative paths!)
 static void ink_rt_load_companion_tokenizer(InkModelMeta* m, const char* path) {
   if (!m || m->bpe.vocab_n > 0 || !path || !*path) return;
-  char tok_path[4096];
-  const char* sl1 = strrchr(path, '/');
-  const char* sl2 = strrchr(path, '\\');
-  const char* sl = (sl1 && sl2) ? (sl1 > sl2 ? sl1 : sl2) : (sl1 ? sl1 : sl2);
-  if (sl) {
-    size_t dlen = (size_t)(sl - path);
-    if (dlen + 20 < sizeof tok_path) {
-      memcpy(tok_path, path, dlen);
-      snprintf(tok_path + dlen, sizeof tok_path - dlen, "/tokenizer.json");
+  const char* cands[2] = { path, NULL };
+#ifdef _WIN32
+  char* resolved = _fullpath(NULL, path, 0);
+#else
+  char* resolved = realpath(path, NULL);
+#endif
+  if (resolved && strcmp(resolved, path) != 0) cands[1] = resolved;
+  for (int ci = 0; ci < 2 && m->bpe.vocab_n == 0; ci++) {
+    const char* cp = cands[ci];
+    if (!cp) continue;
+    char tok_path[4096];
+    const char* sl1 = strrchr(cp, '/');
+    const char* sl2 = strrchr(cp, '\\');
+    const char* sl = (sl1 && sl2) ? (sl1 > sl2 ? sl1 : sl2) : (sl1 ? sl1 : sl2);
+    if (sl) {
+      size_t dlen = (size_t)(sl - cp + 1);
+      if (dlen + 20 < sizeof tok_path) {
+        memcpy(tok_path, cp, dlen);
+        snprintf(tok_path + dlen, sizeof tok_path - dlen, "tokenizer.json");
+      } else {
+        tok_path[0] = 0;
+      }
     } else {
-      tok_path[0] = 0;
+      snprintf(tok_path, sizeof tok_path, "tokenizer.json");
     }
-  } else {
-    snprintf(tok_path, sizeof tok_path, "tokenizer.json");
-  }
-  if (!tok_path[0]) return;
-  FILE* tfp = fopen(tok_path, "rb");
-  if (!tfp) return;
-  if (fseek(tfp, 0, SEEK_END) == 0) {
-    long tsz = ftell(tfp);
-    if (tsz > 128 && tsz < (128L << 20) && fseek(tfp, 0, SEEK_SET) == 0) {
-      char* tbuf = (char*)malloc((size_t)tsz + 1);
-      if (tbuf) {
-        if (fread(tbuf, 1, (size_t)tsz, tfp) == (size_t)tsz) {
-          tbuf[tsz] = 0;
-          (void)ink_bpe_load_json(&m->bpe, tbuf);
+    if (!tok_path[0]) continue;
+    FILE* tfp = fopen(tok_path, "rb");
+    if (!tfp) continue;
+    if (fseek(tfp, 0, SEEK_END) == 0) {
+      long tsz = ftell(tfp);
+      if (tsz > 128 && tsz < (128L << 20) && fseek(tfp, 0, SEEK_SET) == 0) {
+        char* tbuf = (char*)malloc((size_t)tsz + 1);
+        if (tbuf) {
+          if (fread(tbuf, 1, (size_t)tsz, tfp) == (size_t)tsz) {
+            tbuf[tsz] = 0;
+            (void)ink_bpe_load_json(&m->bpe, tbuf);
+          }
+          free(tbuf);
         }
-        free(tbuf);
       }
     }
+    fclose(tfp);
   }
-  fclose(tfp);
+  free(resolved);
 }
 
 static const InkDevTensor* ink_rt_tensor(const InkGpuRuntime* rt, const char* name) {
@@ -6759,6 +6771,13 @@ static inline int llb_inkling_main(int argc, char** argv) {
 #elif !defined(_WIN32) && defined(SIGUSR1)
   signal(SIGUSR1, ink_gpu_sigusr1);
 #endif
+  if (rt.meta.bpe.vocab_n <= 0) {
+    fprintf(stderr, "engine_gpu --inkling: missing tokenizer (no embedded BPE and no companion tokenizer.json beside %s)\n",
+            model_path ? model_path : "(null)");
+    fflush(stderr);
+    ink_rt_free(&rt);
+    return 1;
+  }
   fprintf(stderr, "tokenizer ready\n");
   fflush(stderr);
 

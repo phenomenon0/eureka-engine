@@ -881,6 +881,14 @@ static int g4_vk_rt_init(G4VkRuntime* rt, const char* gguf_path, int ctx_cap,
 
   if (g4_model_open(&rt->meta, gguf_path, err, err_cap) != 0) return -1;
   const G4HParams* hp = &rt->meta.hp;
+  if (hp->n_embd_per_layer > 0 || !g4_find_tensor(&rt->meta, "blk.0.ffn_gate_up_exps.weight")) {
+    snprintf(err, err_cap,
+             "dense/PLE Gemma-4 variant (layers=%d, embd=%d, ple=%d, no MoE experts) is not supported; "
+             "only Gemma-4 MoE (26B-A4B) is supported by --gemma4",
+             hp->n_layer, hp->n_embd, hp->n_embd_per_layer);
+    g4_vk_rt_free(rt);
+    return -1;
+  }
   if (ctx_cap < 16) ctx_cap = 16;
   if (ctx_cap > hp->n_ctx) ctx_cap = hp->n_ctx;
   rt->ctx_cap = ctx_cap;

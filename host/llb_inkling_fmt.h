@@ -1198,17 +1198,31 @@ static inline int ink_open_strata(InkModelMeta* m, const char* path, char* err, 
   if (m->tokenizer_json) {
     (void)ink_bpe_load_json(&m->bpe, m->tokenizer_json);
   } else {
-    // Optional sibling tokenizer.json beside the .strata file
-    const char* sl = strrchr(path, '/');
-    const char* bs = strrchr(path, '\\');
-    if (bs && (!sl || bs > sl)) sl = bs;
-    if (sl && (size_t)(sl - path) < 3900) {
-      char tok_path[4096];
-      size_t dlen = (size_t)(sl - path + 1);
-      memcpy(tok_path, path, dlen);
-      snprintf(tok_path + dlen, sizeof(tok_path) - dlen, "tokenizer.json");
-      (void)ink_bpe_load_file(&m->bpe, tok_path);
+    // Optional sibling tokenizer.json beside the .strata file (follow symlinks/relative paths!)
+    const char* cands[2] = { path, NULL };
+#ifdef _WIN32
+    char* resolved = _fullpath(NULL, path, 0);
+#else
+    char* resolved = realpath(path, NULL);
+#endif
+    if (resolved && strcmp(resolved, path) != 0) cands[1] = resolved;
+    for (int ci = 0; ci < 2 && m->bpe.vocab_n == 0; ci++) {
+      const char* cp = cands[ci];
+      if (!cp) continue;
+      const char* sl = strrchr(cp, '/');
+      const char* bs = strrchr(cp, '\\');
+      if (bs && (!sl || bs > sl)) sl = bs;
+      if (sl && (size_t)(sl - cp) < 3900) {
+        char tok_path[4096];
+        size_t dlen = (size_t)(sl - cp + 1);
+        memcpy(tok_path, cp, dlen);
+        snprintf(tok_path + dlen, sizeof(tok_path) - dlen, "tokenizer.json");
+        (void)ink_bpe_load_file(&m->bpe, tok_path);
+      } else if (!sl) {
+        (void)ink_bpe_load_file(&m->bpe, "tokenizer.json");
+      }
     }
+    free(resolved);
   }
   return 0;
 }

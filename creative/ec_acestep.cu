@@ -1411,19 +1411,13 @@ static int run_acestep_dit(
         as_gemm(ao_bf16, L->self_o, NULL, tmp_d, NULL, T_p, DIM, HQ * D, as->stream);
         ec_ops_add_scaled_vec(x_d, tmp_d, gate_msa, T_p, DIM, as->stream);
 
-        // 2. Cross-Attention (RMSNorm -> SageAttn-I8 / BF16 GQA FA2 against cached K/V)
+        // 2. Cross-Attention: always use exact BF16 GQA FA2 against concatenated [lyric, timbre, text] K/V
+        // (avoids INT8 K-mean cross-modality quantization loss when L_enc >= 128 on multi-line lyrics; <1 ms cost!)
         ec_ops_rmsnorm_adaln(x_d, L->cross_norm_w, NULL, NULL, NULL, xn_bf16, T_p, DIM, 1e-6f, as->stream);
         as_gemm(xn_bf16, L->cross_q, NULL, q_d, NULL, T_p, HQ * D, DIM, as->stream);
         ec_av_launch_as_qk_norm_rope(q_d, NULL, NULL, L->cross_q_norm, NULL, NULL, NULL,
             qr_b, NULL, NULL, T_p, 0, HQ, HKV, D, 1e-6f, 0, as->stream);
-        if (!fa2_exact && D == 128 && T_p >= 128 && Lkv >= 128)
-          ec_ops_sage_attn_bf16(qr_b, ck[l], cv[l],
-              has_sage_ws ? sage_q_i8 : NULL, has_sage_ws ? sage_k_i8 : NULL,
-              has_sage_ws ? sage_q_sc : NULL, has_sage_ws ? sage_k_sc : NULL,
-              has_sage_ws ? sage_k_mean : NULL,
-              NULL, ao_bf16, T_p, Lkv, T_p, Lkv, HQ, HKV, D, attn_scale, 0, as->stream);
-        else
-          ec_ops_fa2_bf16(qr_b, ck[l], cv[l], NULL, ao_bf16, T_p, Lkv, T_p, Lkv, HQ, HKV, D, attn_scale, 0, as->stream);
+        ec_ops_fa2_bf16(qr_b, ck[l], cv[l], NULL, ao_bf16, T_p, Lkv, T_p, Lkv, HQ, HKV, D, attn_scale, 0, as->stream);
         as_gemm(ao_bf16, L->cross_o, NULL, tmp_d, NULL, T_p, DIM, HQ * D, as->stream);
         ec_ops_add_inplace(x_d, tmp_d, (long)T_p * DIM, as->stream);
 
@@ -1922,7 +1916,23 @@ extern "C" int ec_acestep_generate_wav(
   const char *ks      = (req->key_scale && req->key_scale[0]) ? req->key_scale : "N/A";
   const char *tsig    = (req->time_sig && req->time_sig[0]) ? req->time_sig : "4";
   char cap_full[1536];
-  if (strcmp(vmode, "auto") != 0 && strcmp(vmode, "instrumental") != 0) {
+  if (strcmp(vmode, "vocal") == 0) {
+    // Avoid garbled ", vocal vocals" suffix; only add clear lead vocals hint if caption omits vocal/sing/voice.
+    int has_voc_word = 0;
+    for (const char *p = caption; p && *p; p++) {
+      if ((p[0] == 'v' || p[0] == 'V') && (p[1] == 'o' || p[1] == 'O') &&
+          (((p[2] == 'c' || p[2] == 'C') && (p[3] == 'a' || p[3] == 'A') && (p[4] == 'l' || p[4] == 'L')) ||
+           ((p[2] == 'i' || p[2] == 'I') && (p[3] == 'c' || p[3] == 'C') && (p[4] == 'e' || p[4] == 'E')))) {
+        has_voc_word = 1; break;
+      }
+      if ((p[0] == 's' || p[0] == 'S') && (p[1] == 'i' || p[1] == 'I') &&
+          (p[2] == 'n' || p[2] == 'N') && (p[3] == 'g' || p[3] == 'G')) {
+        has_voc_word = 1; break;
+      }
+    }
+    if (has_voc_word) snprintf(cap_full, sizeof cap_full, "%s", caption);
+    else snprintf(cap_full, sizeof cap_full, "%s, clear lead vocals", caption);
+  } else if (strcmp(vmode, "auto") != 0 && strcmp(vmode, "instrumental") != 0) {
     snprintf(cap_full, sizeof cap_full, "%s, %s vocals", caption, vmode);
   } else {
     snprintf(cap_full, sizeof cap_full, "%s", caption);
