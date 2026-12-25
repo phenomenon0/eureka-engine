@@ -38,9 +38,25 @@ comparable to each other: model size, quantization, prompt, and metric differ.
 | Android | Kev-4B Q4_K_M | 3,176.4 ms | End-to-end wall time, 19-token prompt, 2-token answer, median of 10 | The earlier Pixel 6a baseline was about 3.3 s |
 | WebGPU | clef-flash Q4_K_S (9B) | 35.8 tok/s | Decode median, in-tab, M3 Ultra | 16.4 tok/s on the RTX 3090 through Vulkan/ANGLE |
 
-The CUDA 27B row is from the `unify1` release
-([`reports/llb-unify1-final.md`](../reports/llb-unify1-final.md)). The other
-rows are from the backend-parity receipts.
+The CUDA 27B row is from the `unify1` release; current RTX 3090 paired receipts
+across Qwen4-35B-A3B, Gemma-4-26B-A4B MoE, Inkling 2 Mini (`.strata` & `.eukc`),
+Creative Studio, and real HF CUDA Vision live in
+[`receipts/CAMPAIGN_CHRONICLE.md`](../receipts/CAMPAIGN_CHRONICLE.md),
+[`receipts/inkling-peak/peak_imix_results.json`](../receipts/inkling-peak/peak_imix_results.json),
+and [`receipts/vision-vs-pytorch/`](../receipts/vision-vs-pytorch/eureka_sam_all4.txt).
+
+## Cross-platform parity matrix (Linux · Windows · macOS)
+
+| Platform & Backend | LLM (`engine_*` / `sys1mac`) | Creative Studio (`eureka-creative-serve`) | Real HF Vision (`/v1/vision/*`) | Honest Verification Status |
+|---|---|---|---|---|
+| **Linux x64 CUDA** (`sm_75`–`sm_120`) | Qwen3.5 (`0.8B`–`27B`, `35B-A3B` MoE), Qwen4-35B-A3B, Gemma-4-26B-A4B MoE (dense/PLE refused), Inkling 2 Mini (`.strata` + `.eukc` iMix) | 7/7 engines verified (Wan 2.2 TI2V-5B HD, LTX-2.3-22B 49f, FLUX.2, Z-Image, ACE-Step 1.5, TRELLIS.2, IDOL) | Real HF CUDA (`SAM-ViT-Base/Large`, `SlimSAM-50/77`, `Depth-Anything-V2-Small/Base`, `YOLOS-Small/Tiny`) with fused 2D rel-pos HMMA FA2 + `/v1/vision/unload` | **Primary reference platform** — 112-case E2E corpus (`0` OOM) & paired PyTorch 2.11 / llama.cpp receipts on RTX 3090 |
+| **Linux x64 Vulkan 1.3** (`RADV` / `ANV` / NVIDIA / Lavapipe) | Qwen3.5, Qwen4 (`138.2 tok/s`), Gemma-4-26B-A4B MoE (`112.5 tok/s`, dense/PLE refused), Inkling `--bench` (`156.5 tok/s`) | 7/7 portable engines (shares Wan 2.2, FLUX.2, ACE-Step, `ec_nvenc` fixes) | Vulkan perception kernels for standard ViT/Conv ops; SAM 2D rel-pos attention (`ec_p_mha_rel_pos_2d`) falls back to CPU | Verified on RTX 3090 & AMD RDNA2 (`RADV`) + Mesa Lavapipe CI |
+| **Linux x64 AMD HIP** | Uses Vulkan 1.3 LLM backend | `EC_BACKEND=hip` (`dlopen(libamdhip64)`, zero `DT_NEEDED`), 7/7 portable engines | CPU fallback inside Creative server | Verified `.hsaco` dispatch on ROCm Linux |
+| **Linux x64 CPU** | `engine_cpu` (Qwen3.5 + Inkling `InkCpuPool` with `realpath()` tokenizer lookup) | Not targeted (use GPU backend) | Pure C11 reference (`ec-perception-cli` & server fallback) | Verified in Linux CI (`backends/linux/build.sh`) |
+| **Windows 11 x64 CUDA** | `engine_gpu.exe` via `backends/windows/build.ps1` (`winabi.ps1` + `wincuda.ps1`, `_fullpath()` Inkling tokenizer lookup, Gemma-4 MoE guard) | Builds via `EC_BACKEND=cuda` or Vulkan path; `ec_nvenc.c` uses `_popen` + `-af apad` | `ec_vision_http.h` supports Win32 `\`/`/` path normalization, drive-letter abs paths, `;`-delimited `EC_STORAGE_ROOTS`, and `TEMP` staging | LLM verified on Windows 11 RTX 3090 (`9B 94 tok/s`, `27B 38 tok/s`, `35B-A3B 144 tok/s`); Windows Creative CUDA/Vision end-to-end run pending Windows hardware pass |
+| **Windows 11 x64 Vulkan / CPU** | `engine_cpu.exe` verified in Windows CI (`build.ps1 -NoCuda -NoVulkan -NoCreative`); `engine_vulkan.exe` wired in `build.ps1` | `eureka-creative-serve.exe` Vulkan target wired in `build.ps1` (clang++ + `backends/windows/compat/`) | Pure C11 CPU fallback inside Vulkan Creative server | CPU build verified in GitHub Actions `windows-verify`; Windows Vulkan untested on Windows GPU hardware |
+| **macOS Apple Silicon Metal** | `sys1mac` (Qwen3.5/Qwen4 Metal 3/4, `3,667 pp2048` M5 Pro) + `engine_cpu` | `EC_BACKEND=metal` (`ec_backend_metal.mm` + `ec_creative.metal`, VideoToolbox H.264/HEVC, shares Wan 2.2 / FLUX.2 / ACE-Step fixes) | `ec_perception_metal.mm` MSL kernels; SAM 2D rel-pos attention currently CPU fallback | `sys1mac` & Metal Creative build verified on macOS Apple Silicon (M3 Ultra / M5 Pro) |
+| **WebGPU (Browser)** | Qwen3.5, Qwen4, Gemma-4 in-browser GGUF (`web/runtime/`) | WebGPU Studio (`web/studio.html`) | Preview WGSL shaders | Verified on M3 Ultra & RTX 3090 browsers; untested on AMD/Intel Windows browsers |
 
 ## Models and context
 
@@ -58,11 +74,9 @@ not run before, and against its own earlier build on the sizes it did.
 
 A model must still fit in memory: no backend offloads dense weights. The CUDA
 MoE path keeps the routed experts in VRAM, in pinned host RAM, or streams the
-chosen experts from the mmapped GGUF, picked from the free memory
-([reports/cuda-moe](../reports/cuda-moe/REPORT.md)). Details,
-remaining refusals, and the cheapest next fixes:
-[Model and hardware limits](limits.md). WebGPU receipts:
-[reports/webgpu-any-shape](../reports/webgpu-any-shape/REPORT.md).
+chosen experts from the mmapped GGUF, picked from free memory
+(see [`reference/hybrid-experts.md`](reference/hybrid-experts.md) and
+[`receipts/CAMPAIGN_CHRONICLE.md`](../receipts/CAMPAIGN_CHRONICLE.md)).
 
 ## Cross-backend agreement
 
@@ -120,8 +134,15 @@ source location and build commands.
     1 tok/s until [hybrid experts](reference/hybrid-experts.md) lands;
   - WSL2 is not tested.
 
-  Details: [`backends/windows/`](../backends/windows/BUILD.md),
-  [`WINDOWS-TEST-STATUS.md`](../WINDOWS-TEST-STATUS.md).
+  Details: [`backends/windows/BUILD.md`](../backends/windows/BUILD.md) and
+  [`docs/PACKAGING.md`](PACKAGING.md).
+- For Vision (`/v1/vision/*`), fused 2D relative-position HMMA FlashAttention-2
+  (`ec_p_mha_rel_pos_2d`) runs on CUDA (`EC_PERCEPTION_CUDA=1`) and CPU; Vulkan
+  and Metal perception backends do not yet implement a GPU 2D rel-pos attention
+  shader.
+- Dense/PLE Gemma-4 checkpoints (such as `gemma-4-e4b`) are explicitly refused
+  on both CUDA (`host/llb_gemma4.h`) and Vulkan (`backends/vulkan/llb_gemma4_vulkan.c`);
+  only Gemma-4 MoE (`26B-A4B`) is supported by `--gemma4`.
 - The Metal macOS `see` cell runs D-FINE-N on the ONNX Runtime CPU execution
   provider, not on Metal.
 - The iOS receipts come from a debug build with Swift optimization `-O`.

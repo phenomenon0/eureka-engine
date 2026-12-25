@@ -37,6 +37,7 @@ Replace the following:
 | `--engine` | Required | The engine binary. It must be the W1-SERVER relink. See [Build](#build). |
 | `--chat-max-tokens` | `256` | Chat default when the request has no `max_tokens`. |
 | `--drain-seconds` | `120` | Graceful-shutdown wait for in-flight requests. |
+| `--engine-timeout` | `180` | Per-request engine silence watchdog in seconds (`0` disables). Raise (e.g. `--engine-timeout 900`) when lazily streaming large MoE checkpoints (such as `Qwen3.5-35B-A3B`) from slow storage. |
 | `--max-body-mb` | `8` | Request body limit (G5). |
 | `--mm` | `none` | What the engine takes through the media hook: `none`, `image`, `audio`, or `image,audio` (G5). See [Multimodal content](multimodal-content.md). |
 | `--mm-remote` | `off` | Handling of http(s) image URLs: `off`, `on` (public addresses only), or `private` (any address). |
@@ -491,8 +492,7 @@ Limitations of the multi-image path:
 
 ## Pocket 0.8B tier
 
-This section describes the 0.8B tier with d 1024 (E5-08B). Source:
-[`reports/e5-08b/REPORT.md`](../../reports/e5-08b/REPORT.md).
+This section describes the 0.8B tier with d 1024 (E5-08B).
 
 Supported: Qwen3.5-0.8B Q4_K_M (24 layers / 8 heads / d 1024 / d_ff 3584) loads
 and runs on the CUDA engine. It supports text, decide, and image-to-text through
@@ -759,6 +759,44 @@ The `--tts` speech route under the senses name. It takes `{"text": "...",
 `response_format: wav`: a 24 kHz WAV body with the `X-LLB-TTS-*` headers. Other
 fields, such as `style`, are ignored. Without `--tts`, it returns
 `503 speech is not enabled on this backend`.
+
+## Creative Studio & Native Vision Server (`eureka-creative-serve`, default `:8099`)
+
+`creative/ec_serve.c` serves all 7 native generative pipelines and the `/v1/vision/*`
+native perception router on a single loopback HTTP/SSE server (`:8099`). All
+Creative generation routes and `POST /v1/vision/*` requests share a strict
+single-owner GPU mutex (`g_gpu_arb_mu`), automatically releasing Vision state
+before Creative jobs and unloading Creative VRAM before Vision inference so both
+subsystems coexist safely on a single 24 GiB GPU.
+
+### Creative endpoints
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/creative/health` | Backend, GPU/VRAM telemetry, and resident engine mask. |
+| POST | `/v1/creative/unload` | Unloads all Creative engines AND calls `ec_vision_http_shutdown()`; returns `{"ok":true,...,"vision_unloaded":true}`. |
+| POST | `/v1/images/generations` | FLUX.2-Klein-4B / Z-Image-Turbo (+ LoRA). Unmasked FLUX.2 Img2Img inverts the empirical-mu shift so `sigma0 == denoise` at the exact requested `steps`. |
+| POST | `/v1/videos/generations` | **Wan 2.2 TI2V-5B** (default `25` frames, `25f` non-distilled floor, isotropic cover-crop I2V with `0%` stretch and `35.4 dB` VAE `b==3` frame-0 PSNR, warm DiT residency at `<=420k px`, HD `1280×704 49f@24fps` preset; response includes `load_ms`, `text_enc_ms`, `dit_ms`, `vae_ms`, `gpu_ms`) and **LTX-2.3-22B** Joint A/V (`49/49` frames with `-af apad` audio padding). |
+| POST | `/v1/audio/music` | **ACE-Step 1.5** (48 kHz WAV). Cross-attention always runs exact BF16 GQA FA2; non-instrumental requests with lyrics auto-route to `acestep_v15_sft_bf16` (`28` steps, `CFG 5.0`) when present in the vault (override with `EC_ACESTEP_KEEP_TURBO_VOCALS=1`). |
+| POST | `/v1/3d/generations` | **TRELLIS.2** 3D mesh (`.glb`) and **IDOL** 3DGS (`.ply`). |
+| POST | `/v1/jobs` · `/v1/flows/run` | Async job queue with SSE progress/cancel and ComfyUI DAG import/execution. |
+
+### Vision endpoints (`/v1/vision/*`)
+
+Implemented in `vision/ec_vision_http.h` and `vision/ec_vision_hf.h`. Checkpoint
+paths are strictly contained inside `models_dir`, `art_dir`, or
+`EC_STORAGE_ROOTS` (`:`-separated on POSIX, `;`-separated on Windows) via
+canonical path resolution (`realpath()` with Win32 `\`/`/` normalization).
+Requests accept artifact paths or inline `image_b64` payloads.
+
+| Method | Path | Supported Real HF Checkpoints & Behavior |
+|---|---|---|
+| GET | `/v1/vision/health` | Reports active backend (`cuda` / `vulkan` / `metal` / `cpu`), architectures, active track sessions, and available routes. |
+| POST | `/v1/vision/unload` | Releases all SAM 3 track sessions and frees the CUDA perception arena (`{"ok":true,"vision_unloaded":true,"active_track_sessions":0}`). |
+| POST | `/v1/vision/segment` | Auto-detects real HF **`SAM-ViT-Base`**, **`SAM-ViT-Large`**, **`SlimSAM-50`**, and **`SlimSAM-77`** `.safetensors` checkpoints (fused 2D rel-pos HMMA FA2 + HMMA `ConvTranspose2d`, aspect-preserving 1024px longest-edge resize, clamped `presence_prob` in `[0, 1]`, PNG mask + RLE + polygon export). Falls back to canonical SAM 3 / SAM 2.1 fixture schema when given a named alias (`sam3`, `sam2.1`). |
+| POST | `/v1/vision/detect` | Auto-detects real HF **`YOLOS-Small`** and **`YOLOS-Tiny`** `.safetensors` checkpoints (COCO-91 class decode + class-wise NMS back to original image pixels). Falls back to canonical detector fixture schemas for named aliases (`rtdetr`, `dfine`, `gdino`, `yolo-world`, etc.). |
+| POST | `/v1/vision/depth` | Auto-detects real HF **`Depth-Anything-V2-Small`** and **`Depth-Anything-V2-Base`** `.safetensors` checkpoints (518px DINOv2 + DPT neck + fusion + bilinear resize to original dimensions + PNG export). Falls back to canonical depth fixture schemas for aliases (`depthv2`, `depthv3`, `depth-pro`). |
+| POST | `/v1/vision/track` | Stateful 8-slot streaming video tracker (`start` / `add` / `step` / `remove` / `close`) for SAM 3 / ByteTrack+SAM 3 sessions. |
 
 ## Build
 

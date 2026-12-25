@@ -1,11 +1,27 @@
 # Run on CUDA
 
-This guide builds and runs the Eureka Engine on Linux with an NVIDIA GPU.
-It covers the 27B Q4_K_M model, which is the CUDA release target (`unify1`).
-The release report is
-[`reports/llb-unify1-final.md`](../../reports/llb-unify1-final.md).
+This guide builds and runs Eureka Engine on Linux with an NVIDIA GPU
+(`sm_75`–`sm_120`). It covers the unified `engine_gpu` LLM binary (Qwen3.5,
+Qwen4-35B-A3B, Gemma-4-26B-A4B MoE, and Inkling 2 Mini `.strata`/`.eukc`), the
+`eureka-creative-serve` Creative Studio + real HF CUDA Vision server, and the
+`unify1` 27B reference path (full current receipts:
+[`receipts/CAMPAIGN_CHRONICLE.md`](../../receipts/CAMPAIGN_CHRONICLE.md)).
 
 For the other backends, see [Backends](../backends.md).
+
+## Unified `engine_gpu` Multi-Family Models & Creative/Vision
+
+The single `engine_gpu` binary (built via `backends/linux/build.sh` or `build.sh` + `linuxcuda.py`) serves four native CUDA model families with zero Python and zero cuBLAS:
+
+- **Qwen3.5 (`0.8B`–`27B` dense, `35B-A3B` MoE)** and **Qwen4-35B-A3B** (lossless Top-8 MTP up to `519.7 tok/s` on RTX 3090). When serving large MoE checkpoints over slow storage via `llb-serve`, raise the silence watchdog with `--engine-timeout 900` (default `180 s`).
+- **Gemma-4-26B-A4B MoE (`--gemma4`):** Native CUDA (`177.3 tok/s` on RTX 3090, `142.1 tok/s` end-to-end SSE). Dense/PLE Gemma-4 checkpoints (`n_embd_per_layer > 0` or missing `blk.0.ffn_gate_up_exps.weight`, e.g. `gemma-4-e4b`) are refused cleanly at load time.
+- **Inkling 2 Mini (`--inkling`, `.strata` & `.eukc` EUQ-v2 iMix):** Runs both `.strata` and `.eukc` cartridges (`QUALITY` `12.61 GiB` `159.8`/`236.6 tok/s`, `BALANCED` `12.49 GiB` `161.6`/`230.6 tok/s`, `TURBO` `10.86 GiB` `170.0`/`269.4 tok/s`, up to `296.4 tok/s` live SSE). Companion `tokenizer.json` lookup follows symlinks via `realpath()` on POSIX and `_fullpath()` on Windows.
+- **Creative Studio & Real HF CUDA Vision (`eureka-creative-serve`):** Build with `EC_BACKEND=cuda EC_JOBS=1 bash creative/build.sh /tmp/eureka-creative-cuda` (automatically links `vision/ec_perception_cuda.cu` for real CUDA Vision):
+  - **Wan 2.2 TI2V-5B:** VAE encoder `b==3` identity shortcut (`35.4 dB` I2V frame-0 PSNR), isotropic cover-crop (`0%` stretch), warm DiT residency at `<=420k px` (`load_ms=0`, `6.6–7×` faster consecutive 480p clips), `25f` non-distilled floor, and HD `1280×704 49f@24fps` default preset.
+  - **LTX-2.3-22B Joint A/V:** Full `49/49` frames preserved with `-af apad` audio padding in `creative/ec_nvenc.c`.
+  - **FLUX.2-Klein-4B Img2Img:** Exact empirical-mu `sigma0 = denoise` inversion preserving requested step count.
+  - **ACE-Step 1.5:** Exact BF16 GQA FA2 cross-attention and automatic SFT routing (`28 steps`, `CFG 5.0`) for non-instrumental vocal+lyrics prompts when `acestep_v15_sft_bf16` is in the vault.
+  - **Real HF CUDA Vision (`/v1/vision/*`):** Runs real HuggingFace `.safetensors` checkpoints for `SAM-ViT-{Base,Large}`, `SlimSAM-{50,77}`, `Depth-Anything-V2-{Small,Base}`, and `YOLOS-{Small,Tiny}` with fused 2D rel-pos HMMA FA2 (beating PyTorch 2.11 `torch.compile` FP16 on SAM-ViT-Large/Base, SlimSAM-77, and YOLOS-Small) plus `POST /v1/vision/unload`.
 
 ## Features and defaults
 
@@ -32,7 +48,7 @@ are the median and the range [min..max] against llama.cpp.
 The 9B model (Q8_0 and Q4_K_M) builds and decodes from the same binary with
 all flags off. It was not re-timed in `unify1`. Other dense Qwen3.5 sizes
 (0.8B, 2B, 4B tested) run from the same binary; see
-[limits](../limits.md). Fast prefill (`LLB_PREFILL=fast`) runs on all of
+[Backends](../backends.md). Fast prefill (`LLB_PREFILL=fast`) runs on all of
 them; on a 1,859-token needle prompt it gave the same 16 greedy tokens as
 exact prefill on the 0.8B, 2B, 4B, and 9B Q4_K_M.
 
@@ -219,8 +235,7 @@ logits. This is an internal regression check (R0).
 
 Fast prefill is a chunked, layer-major prefill on int8 tensor cores. Its output
 is not bit-identical to the token-by-token prefill. It is gated against
-llama.cpp under mode 9 ([`reports/unify1-gates.md`](../../reports/unify1-gates.md),
-R2):
+llama.cpp under mode 9 (`unify1` gate R2):
 
 - KL(llama‖fast) / KL(llama‖exact) = 1.150. The limit is 1.2.
 - 3 of 20 prompts diverge within 64 tokens. llama.cpp diverges on 9 of 20
@@ -243,9 +258,8 @@ R6).
 
 ## Convert text to token IDs
 
-For text input and output, use the `llb` front end. For example,
-`llb run 27b "..."` or `llb chat 27b`. See
-[`release/README-llb.md`](../../release/README-llb.md).
+For text input and output, use `llb-serve` (see
+[HTTP API](../reference/http-api.md)) or the `eureka` Rust CLI (`cli/eureka`).
 
 To convert text by hand:
 
