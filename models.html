@@ -1,0 +1,3598 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Models, 28 Creative Archs, 17 Vision &amp; 55 Recipes — Eureka Engine v2</title>
+  <meta name="description" content="Unified Eureka Engine v2 specification matrix: Qwen4-35B, Inkling 2 Mini, Gemma-4-26B-A4B (experimental), 28 Creative Studio architectures, 55 built-in recipes, 17 Detection &amp; SAM 3 Perception architectures, and .eukc v1 quantization." />
+  <link rel="canonical" href="https://omenworks.dev/eureka-engine/models.html" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500&display=swap" />
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("eureka-theme"); } catch (_) {}
+      document.documentElement.dataset.theme = saved === "dark" ? "dark" : "light";
+    })();
+  </script>
+  <link rel="stylesheet" href="./site.css" />
+  <style>
+    /* Page-scoped Swiss Spec Matrix & Side-Peek Drawer Styles (100% locked site.css tokens) */
+    .catalog-main {
+      padding: 40px 0 72px;
+    }
+    .catalog-head {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      flex-wrap: wrap;
+      padding-bottom: 24px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .catalog-head-copy {
+      max-width: 720px;
+    }
+    .catalog-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 10px;
+    }
+    .catalog-eyebrow::before {
+      content: "";
+      width: 5px;
+      height: 5px;
+      background: var(--accent);
+      display: inline-block;
+      flex-shrink: 0;
+    }
+    .catalog-title {
+      margin: 0;
+      font-size: clamp(30px, 4vw, 48px);
+      font-weight: 400;
+      line-height: 1.07;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+    .catalog-title span {
+      color: var(--ink-muted);
+    }
+    .catalog-sub {
+      margin: 12px 0 0;
+      font-size: 15px;
+      line-height: 1.55;
+      color: var(--ink-soft, var(--ink-muted));
+      max-width: 64ch;
+    }
+    .catalog-head-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    /* Flat 1px-ruled summary ledger (zero SaaS KPI card wall) */
+    .ledger-strip {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      border-bottom: 1px solid var(--rule);
+      margin-bottom: 24px;
+    }
+    .ledger-cell {
+      padding: 16px 18px 16px 0;
+      border-right: 1px solid var(--rule);
+      padding-left: 18px;
+      min-width: 0;
+    }
+    .ledger-cell:first-child {
+      padding-left: 0;
+    }
+    .ledger-cell:last-child {
+      border-right: none;
+    }
+    .ledger-num {
+      font-family: var(--font-sans);
+      font-size: clamp(24px, 2.4vw, 32px);
+      font-weight: 300;
+      line-height: 1.05;
+      letter-spacing: -0.025em;
+      color: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+    .ledger-lbl {
+      margin-top: 4px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+      letter-spacing: 0.02em;
+    }
+
+    /* View Tabs & Filter Controls */
+    .catalog-tabs-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      border-bottom: 1px solid var(--rule);
+      margin-bottom: 18px;
+    }
+    .catalog-tablist {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .catalog-tab {
+      appearance: none;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      background: transparent;
+      color: var(--ink-muted);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 500;
+      padding: 10px 14px 10px 2px;
+      margin-right: 10px;
+      margin-bottom: -1px;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+      transition: color 120ms ease, border-color 120ms ease;
+    }
+    .catalog-tab:hover {
+      color: var(--ink);
+    }
+    .catalog-tab[aria-selected="true"] {
+      color: var(--ink);
+      border-bottom-color: var(--accent);
+    }
+    .catalog-tab:focus-visible {
+      outline: var(--focus-ring, 2px solid var(--accent));
+      outline-offset: 2px;
+    }
+    .catalog-count {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .catalog-tab[aria-selected="true"] .catalog-count {
+      color: var(--accent);
+    }
+    .result-meta {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink-muted);
+      padding-bottom: 8px;
+    }
+
+    .controls-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      margin-bottom: 18px;
+    }
+    .controls-primary {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) 170px 150px auto;
+      gap: 8px;
+      align-items: center;
+    }
+    .controls-primary .input,
+    .controls-primary .select {
+      height: 34px;
+      border-radius: var(--r, 2px);
+      width: 100%;
+      min-width: 0;
+    }
+    .modality-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+    }
+    .modality-btn {
+      appearance: none;
+      height: 30px;
+      padding: 0 11px;
+      border: 1px solid var(--rule-strong, var(--rule));
+      border-radius: var(--r, 2px);
+      background: var(--surface);
+      color: var(--ink-muted);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      transition: border-color 120ms ease, color 120ms ease, background 120ms ease;
+    }
+    .modality-btn:hover {
+      color: var(--ink);
+      border-color: var(--ink);
+    }
+    .modality-btn[aria-pressed="true"] {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
+    .modality-btn:focus-visible {
+      outline: var(--focus-ring, 2px solid var(--accent));
+      outline-offset: 2px;
+    }
+
+    /* Flat 1px-ruled Spec Matrix Table */
+    .matrix-wrap {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border: 1px solid var(--rule);
+      border-radius: var(--r, 2px);
+      background: var(--surface);
+    }
+    .matrix-table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 13.5px;
+      min-width: 780px;
+    }
+    .matrix-table th {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-muted);
+      background: var(--surface-2);
+      padding: 10px 14px;
+      border-bottom: 1px solid var(--rule-strong, var(--rule));
+      white-space: nowrap;
+    }
+    .matrix-table td {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: top;
+      color: var(--ink);
+    }
+    .matrix-table tbody tr:last-child td {
+      border-bottom: none;
+    }
+    .matrix-table tbody tr:hover td {
+      background: var(--surface-2);
+    }
+    .matrix-table tr.is-active td {
+      background: var(--accent-soft);
+    }
+    .col-num {
+      text-align: right;
+      white-space: nowrap;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .row-title-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      padding: 0;
+      margin: 0;
+      text-align: left;
+      color: var(--ink);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 500;
+      line-height: 1.35;
+      cursor: pointer;
+      display: inline-block;
+    }
+    .row-title-btn:hover {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    .row-title-btn:focus-visible {
+      outline: var(--focus-ring, 2px solid var(--accent));
+      outline-offset: 2px;
+    }
+    .row-sub {
+      margin-top: 3px;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      line-height: 1.4;
+    }
+    .row-receipt {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--ink);
+      line-height: 1.45;
+    }
+    .row-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      align-items: center;
+    }
+    .tag-mono {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 6px;
+      border: 1px solid var(--rule);
+      border-radius: var(--r, 2px);
+      background: var(--bg);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+      white-space: nowrap;
+    }
+    .tag-mono.is-accent {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: var(--accent);
+    }
+    .row-actions {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 6px;
+      white-space: nowrap;
+    }
+    .empty-row {
+      padding: 36px 16px;
+      text-align: center;
+      color: var(--ink-muted);
+      font-size: 14px;
+    }
+
+    /* Mobile-friendly Recipe / Model responsive notes */
+    .recipe-prompt-preview {
+      margin-top: 4px;
+      font-size: 12.5px;
+      color: var(--ink-soft, var(--ink-muted));
+      line-height: 1.45;
+      max-width: 48ch;
+    }
+
+    /* Side-Peek Floating Spec Drawer */
+    .drawer-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 70;
+      background: rgba(16, 18, 17, 0.42);
+    }
+    .drawer-backdrop[hidden] {
+      display: none;
+    }
+    .side-peek {
+      position: fixed;
+      top: 0;
+      right: 0;
+      bottom: 0;
+      z-index: 80;
+      width: min(560px, 100vw);
+      background: var(--surface);
+      border-left: 1px solid var(--rule-strong, var(--rule));
+      box-shadow: var(--shadow-float, 0 20px 48px rgba(16, 18, 17, 0.18));
+      display: flex;
+      flex-direction: column;
+      transform: translateX(100%);
+      visibility: hidden;
+      transition: transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1), visibility 180ms;
+    }
+    .side-peek[data-open="true"] {
+      transform: translateX(0);
+      visibility: visible;
+    }
+    .drawer-head {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 14px;
+      padding: 18px 22px;
+      border-bottom: 1px solid var(--rule);
+      background: var(--bg);
+      flex-shrink: 0;
+    }
+    .drawer-kicker {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.07em;
+      color: var(--accent);
+      margin-bottom: 4px;
+    }
+    .drawer-title {
+      margin: 0;
+      font-size: 20px;
+      font-weight: 500;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .drawer-body {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px 22px 28px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+    }
+    .drawer-section-lbl {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--ink-muted);
+      margin: 0 0 8px;
+    }
+    .drawer-desc {
+      margin: 0;
+      font-size: 14px;
+      line-height: 1.6;
+      color: var(--ink-soft, var(--ink));
+    }
+    .drawer-kv {
+      width: 100%;
+      border-collapse: collapse;
+      border: 1px solid var(--rule);
+      border-radius: var(--r, 2px);
+    }
+    .drawer-kv th,
+    .drawer-kv td {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--rule);
+      font-size: 12.5px;
+      text-align: left;
+      vertical-align: top;
+    }
+    .drawer-kv tr:last-child th,
+    .drawer-kv tr:last-child td {
+      border-bottom: none;
+    }
+    .drawer-kv th {
+      width: 138px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      background: var(--surface-2);
+    }
+    .drawer-kv td {
+      font-family: var(--font-mono);
+      color: var(--ink);
+      word-break: break-word;
+    }
+    .drawer-receipt-box {
+      padding: 12px 14px;
+      border: 1px solid var(--accent);
+      border-radius: var(--r, 2px);
+      background: var(--accent-soft);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--ink);
+    }
+    .drawer-code-wrap {
+      border: 1px solid var(--rule-strong, var(--rule));
+      border-radius: var(--r, 2px);
+      overflow: hidden;
+    }
+    .drawer-code-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 10px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .drawer-code-pre {
+      margin: 0;
+      padding: 12px;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      font-family: var(--font-mono);
+      font-size: 12px;
+      line-height: 1.55;
+      overflow-x: auto;
+      white-space: pre;
+    }
+    .drawer-code-pre.is-wrap {
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .drawer-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      align-items: center;
+      padding-top: 6px;
+    }
+    .drawer-receipt-meta {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px solid var(--rule);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .drawer-prompt-box {
+      padding: 12px 14px;
+      border: 1px solid var(--rule);
+      border-radius: var(--r, 2px);
+      background: var(--bg);
+      font-size: 13px;
+      line-height: 1.55;
+      color: var(--ink);
+    }
+
+    @media (max-width: 960px) {
+      .ledger-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .ledger-cell:nth-child(2) {
+        border-right: none;
+      }
+      .ledger-cell:nth-child(1),
+      .ledger-cell:nth-child(2) {
+        border-bottom: 1px solid var(--rule);
+      }
+      .ledger-cell:nth-child(3) {
+        padding-left: 0;
+      }
+      .controls-primary {
+        grid-template-columns: 1fr 1fr;
+      }
+      .controls-primary .search-slot {
+        grid-column: 1 / -1;
+      }
+    }
+    @media (max-width: 720px) {
+      .catalog-main {
+        padding: 18px 0 48px;
+      }
+      .catalog-head {
+        gap: 10px;
+        padding-bottom: 12px;
+      }
+      .catalog-eyebrow {
+        margin-bottom: 6px;
+      }
+      .catalog-title {
+        font-size: clamp(24px, 6.8vw, 32px);
+      }
+      .catalog-sub {
+        margin-top: 8px;
+        font-size: 13.5px;
+        line-height: 1.45;
+      }
+      .catalog-head-actions {
+        gap: 6px;
+      }
+      .catalog-head-actions .btn {
+        height: 30px;
+        padding: 0 10px;
+        font-size: 12px;
+      }
+      .ledger-strip {
+        margin-bottom: 12px;
+      }
+      .ledger-cell {
+        padding: 8px 8px 8px 0;
+      }
+      .ledger-cell:nth-child(even) {
+        padding-left: 10px;
+      }
+      .ledger-num {
+        font-size: 19px;
+      }
+      .ledger-lbl {
+        margin-top: 2px;
+        font-size: 10.5px;
+        line-height: 1.3;
+      }
+      .catalog-tabs-row {
+        gap: 6px;
+        margin-bottom: 10px;
+      }
+      .result-meta {
+        padding-bottom: 6px;
+        font-size: 11px;
+      }
+      .controls-stack {
+        gap: 8px;
+        margin-bottom: 12px;
+      }
+      .controls-primary {
+        grid-template-columns: 1fr 1fr auto;
+        gap: 6px;
+      }
+      .controls-primary .search-slot {
+        grid-column: 1 / -1;
+      }
+      .modality-bar {
+        flex-wrap: nowrap;
+        overflow-x: auto;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+        padding-bottom: 2px;
+      }
+      .modality-bar::-webkit-scrollbar { display: none; }
+      .modality-btn {
+        flex-shrink: 0;
+        height: 28px;
+        padding: 0 9px;
+        font-size: 11px;
+      }
+      .catalog-tab {
+        font-size: 13px;
+        padding: 8px 8px 8px 0;
+        margin-right: 6px;
+      }
+      .drawer-head,
+      .drawer-body {
+        padding-left: 16px;
+        padding-right: 16px;
+      }
+      .drawer-kv th {
+        width: 112px;
+      }
+    }
+  </style>
+</head>
+<body data-page="models">
+  <header class="site-nav">
+    <div class="nav-inner">
+      <div class="nav-left">
+        <a class="omen-crumb" href="https://omenworks.dev/">← OmenWorks</a>
+        <a class="brand-link" href="./index.html">
+          <svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">
+            <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="2" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M6.5 7H17.5M6.5 12H14.5M6.5 17H17.5M6.5 7V17" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>
+            <rect x="15.5" y="10.5" width="3" height="3" fill="var(--accent)"/>
+          </svg>
+          <span>Eureka</span>
+          <span class="brand-ver">v2</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="./index.html" data-nav="home">Home</a>
+          <a href="./models.html" data-nav="models" class="active" aria-current="page">Models</a>
+          <a href="./vision.html" data-nav="vision">Vision</a>
+          <a href="./stage.html" data-nav="stage">Dev Stage</a>
+          <a href="./studio.html" data-nav="studio">Studio</a>
+          <a href="./docs.html" data-nav="docs">Docs</a>
+          <a href="https://omenworks.dev/downloads" data-nav="downloads">Downloads</a>
+          <a href="./app/" data-nav="app">Try App</a>
+        </nav>
+      </div>
+      <div class="nav-right">
+        <a class="nav-ext" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+        <button class="btn btn-sm btn-theme" type="button" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+    <nav class="mobile-subnav" aria-label="Mobile navigation">
+      <a href="./index.html" data-nav="home">Home</a>
+      <a href="./models.html" data-nav="models" class="active" aria-current="page">Models</a>
+      <a href="./vision.html" data-nav="vision">Vision</a>
+      <a href="./stage.html" data-nav="stage">Stage</a>
+      <a href="./studio.html" data-nav="studio">Studio</a>
+      <a href="./docs.html" data-nav="docs">Docs</a>
+      <a href="./app/" data-nav="app">App</a>
+    </nav>
+  </header>
+
+  <main class="container catalog-main">
+    <section class="catalog-head" aria-labelledby="catalog-h1">
+      <div class="catalog-head-copy">
+        <div class="catalog-eyebrow">Unified Spec Matrix · main (112-Case 0-OOM RTX 3090 Verified)</div>
+        <h1 class="catalog-title" id="catalog-h1">Every model &amp; recipe. <span>Measured on real hardware.</span></h1>
+        <p class="catalog-sub">
+          Filter every Eureka Engine v2 pillar — LLMs &amp; MoE (Qwen3.5/Qwen4, Inkling 2 Mini <code>.eukc</code>/<code>.strata</code>, Gemma-4-26B-A4B MoE), 28 Creative Studio HF architectures (Wan 2.2 HD, LTX-2.3 Joint A/V, FLUX.2, Z-Image, ACE-Step 1.5, TRELLIS.2), 55 curated recipes, Real HF CUDA Vision (<code>SAM-ViT</code>, <code>SlimSAM</code>, <code>Depth-Anything-V2</code>, <code>YOLOS</code> beating PyTorch 2.11), and <code>.eukc</code> v1 cartridges. Select any row to inspect specs, CLI commands, and HTTP payloads.
+        </p>
+      </div>
+      <div class="catalog-head-actions">
+        <a class="btn btn-primary" href="./stage.html">Open Dev Stage →</a>
+        <a class="btn" href="./vision.html">Real HF Vision</a>
+      </div>
+    </section>
+
+    <section class="ledger-strip" aria-label="Catalog coverage summary">
+      <div class="ledger-cell">
+        <div class="ledger-num">296.4 / 214.5</div>
+        <div class="ledger-lbl">Inkling .eukc / .strata live · 142.1 Gemma-4 MoE</div>
+      </div>
+      <div class="ledger-cell">
+        <div class="ledger-num">112 / 0 OOM</div>
+        <div class="ledger-lbl">RTX 3090 corpus · 102 PASS · 68/80 Opus PASS</div>
+      </div>
+      <div class="ledger-cell">
+        <div class="ledger-num">35.4 dB · 49f</div>
+        <div class="ledger-lbl">Wan 2.2 HD (6.6–7× warm) · LTX-2.3 49/49f A/V</div>
+      </div>
+      <div class="ledger-cell">
+        <div class="ledger-num">9.48× · 1.76×</div>
+        <div class="ledger-lbl">Real HF Vision vs PyTorch 2.11 (SlimSAM / SAM-L)</div>
+      </div>
+    </section>
+
+    <div class="catalog-tabs-row" id="recipes">
+      <div class="catalog-tablist" role="tablist" aria-label="Catalog surface">
+        <button class="catalog-tab" type="button" role="tab" id="tab-models" aria-selected="true" aria-controls="panel-catalog" data-surface="models">
+          <span>Models &amp; Architectures</span>
+          <span class="catalog-count" id="count-models-tab">69</span>
+        </button>
+        <button class="catalog-tab" type="button" role="tab" id="tab-recipes" aria-selected="false" aria-controls="panel-catalog" data-surface="recipes">
+          <span>55 Built-In Recipes</span>
+          <span class="catalog-count" id="count-recipes-tab">55</span>
+        </button>
+      </div>
+      <div class="result-meta" id="result-meta" aria-live="polite">Showing 69 of 69 entries</div>
+    </div>
+
+    <div class="controls-stack">
+      <div class="controls-primary">
+        <div class="search-slot">
+          <label for="catalog-search" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Search models, architectures, or recipes</label>
+          <input class="input" id="catalog-search" type="search" placeholder="Search Qwen4, Inkling, FLUX.2, Wan 2.2, SAM 3, ACE-Step, recipe prompt…" />
+        </div>
+        <label for="backend-filter" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Filter by backend</label>
+        <select class="select" id="backend-filter" aria-label="Backend filter">
+          <option value="all">All backends</option>
+          <option value="CUDA">CUDA</option>
+          <option value="Vulkan">Vulkan</option>
+          <option value="Metal">Metal</option>
+          <option value="WebGPU">WebGPU</option>
+          <option value="CPU">CPU</option>
+        </select>
+        <label for="mem-filter" class="sr-only" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Filter by memory fit</label>
+        <select class="select" id="mem-filter" aria-label="Memory filter">
+          <option value="999">Any memory</option>
+          <option value="4">Fits 4 GB</option>
+          <option value="8">Fits 8 GB</option>
+          <option value="12">Fits 12 GB</option>
+          <option value="16">Fits 16 GB</option>
+          <option value="24">Fits 24 GB</option>
+        </select>
+        <button class="btn btn-sm" id="reset-filters-btn" type="button">Reset</button>
+      </div>
+
+      <div class="modality-bar" id="modality-bar" role="group" aria-label="Modality filter"></div>
+    </div>
+
+    <section id="panel-catalog" role="tabpanel" aria-labelledby="tab-models">
+      <div class="matrix-wrap">
+        <table class="matrix-table" id="catalog-table">
+          <thead id="catalog-thead"></thead>
+          <tbody id="catalog-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <!-- Floating Side-Peek Spec Drawer (only layer with --shadow-float) -->
+  <div class="drawer-backdrop" id="drawer-backdrop" hidden></div>
+  <aside class="side-peek" id="spec-drawer" role="dialog" aria-modal="true" aria-labelledby="drawer-title" data-open="false" hidden>
+    <div class="drawer-head">
+      <div>
+        <div class="drawer-kicker" id="drawer-kicker">SPECIFICATION</div>
+        <h2 class="drawer-title" id="drawer-title">Select an entry</h2>
+      </div>
+      <button class="btn btn-sm" id="drawer-close-btn" type="button" aria-label="Close specification drawer">Close [Esc]</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-colophon">
+        <span class="mono">EUREKA ENGINE v2</span>
+        <span aria-hidden="true">·</span>
+        <span>Apache-2.0 · Zero Python · Zero cuBLAS · Zero ggml</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="./index.html">Home</a>
+        <a href="./models.html">Models</a>
+        <a href="./vision.html">Vision</a>
+        <a href="./stage.html">Dev Stage</a>
+        <a href="./studio.html">Studio</a>
+        <a href="./docs.html">Docs</a>
+        <a href="./docs.html#chronicle">Chronicle</a>
+        <a href="https://omenworks.dev/downloads">Downloads</a>
+        <a href="./app/">Try App</a>
+        <a href="https://omenworks.dev/">OmenWorks</a>
+        <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./site.js"></script>
+  <script>
+    (function () {
+      "use strict";
+
+      const MODELS = [
+        // ── Pillar 1: LLMs, Reasoning & Decision ─────────────────────────────
+        {
+          id: "qwen4-35b-a3b",
+          alias: "qwen4",
+          name: "Qwen4-35B-A3B",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Sparse MoE · HC-4 · Zero-VRAM Layer-1 PLE",
+          params: "35B total / 3B active",
+          quant: "UD\u2011IQ4_XS / UD\u2011IQ2_M",
+          mem: 24,
+          vramFit: "18.5 GB GPU (+0-VRAM PLE streamed) · 13.7 GB UD-IQ2_M",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "RTX 3090 CUDA: 214.9 tok/s (208.5 QA) B=1 · 485.9 / 506.5 / 519.7 tok/s (504.9 QA) lossless Top-8 MTP K=4..6 · 5,382–5,512 tok/s pp2048 (2.21x Strata) · Vulkan 1.3 CoopMat: 138.2 tok/s decode (3.65x) & 769.5 pp128 · 64/64 Quicksort bit-exact · EUQ-MM4 mmproj 3.50x (861->245.7 MiB)",
+          shortReceipt: "214.9 B=1 · 505–520 lossless MTP · 5.5K pp2048 · 138.2 Vk",
+          desc: "Flagship sparse MoE coding and reasoning trunk with 149/149 zero-spill CUDA kernels, cross-vendor Vulkan 1.3 CoopMat (138.2 tok/s), Apple M5 Pro QuaRot4 .em4c, EUQ-MM4 multimodal projector (3.50x), and split-GGUF WebGPU WGSL execution.",
+          cli: "eureka pull qwen4 && LLB_Q4_MTP_K=6 eureka serve -m qwen4",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({
+            model: "qwen4-35b-a3b",
+            messages: [{ role: "user", content: "Compare Q4_K_M and UD-IQ4_XS super-block layout." }],
+            max_tokens: 512,
+            temperature: 0
+          }, null, 2),
+          hf: "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
+          actionHref: "./stage.html",
+          actionLabel: "Chain in Dev Stage →"
+        },
+        {
+          id: "inkling-2-mini",
+          alias: "inkling",
+          name: "Inkling 2 Mini (.eukc & .strata)",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Looped MoE (48 visits, V=200,058) · .eukc EUQ-iMix + .strata + DSpark",
+          params: "30B-A3.8B",
+          quant: ".eukc EUQ\u2011iMix / .strata SQ\u201110..20",
+          mem: 16,
+          vramFit: "14.6 GB (.strata SQ-10) · 15.9–17.6 GB (.eukc TURBO/BALANCED) · symlink-safe realpath()",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Live Bend App RTX 3090: 296.4 tok/s EUQ-iMix-BALANCED.eukc (1,580-tok needle exact, Opus 9.62) · 214.5 tok/s SQ-10.strata (Opus 9.62) · 145.7 tok/s TURBO.eukc (Opus 9.75) · Raw C DSpark 240.8 / 206.5 tok/s · Vulkan 1.3 156.5 tok/s",
+          shortReceipt: "296.4 .eukc · 214.5 .strata · 156.5 Vulkan (Opus 9.62)",
+          desc: "Native looped MoE multimodal runtime unified into engine_gpu and engine_vulkan with canonical realpath()/_fullpath() tokenizer lookup, on-GPU DSpark drafter, exact-mode graph isolation, Metal 4 SIMD, multi-core CPU pool, and Dawn-verified WGSL.",
+          cli: "eureka pull inkling && eureka serve -m inkling --dspark-tree",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({
+            model: "inkling-2-mini",
+            messages: [{ role: "user", content: "Summarize the .eukc EUQ-iMix and .strata SQ-10/15/20 tiers." }],
+            max_tokens: 512
+          }, null, 2),
+          hf: "https://huggingface.co/strata-engine/Inkling-2-Mini-Strata",
+          actionHref: "./stage.html?preset=prompt-to-cinema",
+          actionLabel: "Run in Dev Stage →"
+        },
+        {
+          id: "gemma4-26b-a4b",
+          alias: "gemma4",
+          name: "Gemma-4-26B-A4B MoE",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Native CUDA MoE (128E Top-8, 5:1 SWA/Full) + EUQ-MM4",
+          params: "26B total / 4B active",
+          quant: "UD\u2011Q4_K_XL / Q5_K_M + .eukc EUQ\u2011MM4",
+          mem: 24,
+          vramFit: "20.5 GB VRAM peak (24 GB GPU resident) + 305.1 MiB EUQ-MM4 mmproj · dense/PLE variants refused upfront",
+          backends: ["CUDA"],
+          receipt: "Live Bend App RTX 3090: 142.1 tok/s (112 ms TTFT, Opus 9.62 PASS on math & fib(90) oracle) · dense/PLE Gemma-4-E4B cleanly refused upfront (HTTP 400 in 0.5 s) · EUQ-MM4 mmproj 3.73x (1,137.8 -> 305.1 MiB)",
+          shortReceipt: "142.1 tok/s live (Opus 9.62) · 3.73x mmproj",
+          desc: "Native Gemma-4 26B-A4B MoE CUDA engine (30 layers, 5:1 sliding/full attention, softcap 30.0) verified end-to-end in the 112-case Bend App corpus with upfront architecture guards for dense/PLE variants.",
+          cli: "eureka serve -m gemma-4-26B-A4B-it-UD-Q4_K_XL.gguf",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({
+            model: "gemma4-26b-a4b",
+            messages: [{ role: "user", content: "Write an O(n) time, O(1) space Fibonacci function in Python." }],
+            max_tokens: 256,
+            temperature: 0
+          }, null, 2),
+          hf: "https://huggingface.co/google",
+          actionHref: "./stage.html?preset=track-narrate",
+          actionLabel: "Chain in Dev Stage →"
+        },
+        {
+          id: "gemma3-12b-ltx-enc",
+          alias: "gemma3-ltx",
+          name: "Gemma-3-12B (LTX-2.3 Text Encoder)",
+          pillar: "LLM · Encoder",
+          modality: "llm",
+          family: "Dense Conditioning Encoder for LTX-2.3 / 2.5 Dual-Stream A/V",
+          params: "12B encoder",
+          quant: "Q4_K_M / BF16",
+          mem: 12,
+          vramFit: "6.8–8.2 GB quantized encoder conditioning LTX-2.3 video+audio prompts",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "Native zero-Python conditioning backbone paired with LTX-2.3 Dual-Stream Audio/Video DiT",
+          shortReceipt: "LTX-2.3 A/V text conditioning encoder",
+          desc: "Native Gemma-3-12B text encoder path supplying aligned visual and acoustic conditioning embeddings to LTX-2.3 / 2.5 Dual-Stream A/V generation.",
+          cli: 'eureka creative video "rain-slicked harbor twilight with ambient foley" --model ltx23_dual_av',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "rain-slicked harbor twilight dolly with ambient foley", checkpoint: "ltx23_dual_av", steps: 8 }, null, 2)
+        },
+        {
+          id: "qwen3.8-27b",
+          alias: "27b",
+          name: "Qwen3.8-27B",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Dense Transformer · DP4A + FP16/Q8_0 KV",
+          params: "27B dense",
+          quant: "Q4_K_M",
+          mem: 24,
+          vramFit: "16.8 GB weights · fits 24 GB VRAM with 32K KV",
+          backends: ["CUDA", "Metal"],
+          receipt: "RTX 3090 CUDA: 38.8 tok/s B=1 · 65.4 tok/s speculative k=2",
+          shortReceipt: "38.8 tok/s · 65.4 spec k=2 (RTX 3090)",
+          desc: "Dense 27B reasoning and coding trunk using standard Q4_K_M blocks with resident vision and FP16/Q8_0 KV compression.",
+          cli: "eureka pull 27b && eureka serve -m 27b",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({ model: "qwen3.8-27b", messages: [{ role: "user", content: "Audit this C11 ring buffer." }], max_tokens: 512 }, null, 2),
+          hf: "https://huggingface.co/lmstudio-community/Qwen3.8-27B-GGUF"
+        },
+        {
+          id: "qwen3.6-35b-a3b",
+          alias: "qwen36",
+          name: "Qwen3.6-35B-A3B",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Sparse MoE · Hybrid DeltaNet + Full Attention",
+          params: "35B total / 3B active",
+          quant: "Q4_K_S",
+          mem: 24,
+          vramFit: "19.9 GB weights · 24 GB GPU / 32 GB Apple Silicon",
+          backends: ["CUDA", "Metal", "WebGPU"],
+          receipt: "~140 tok/s CUDA & Metal · 4B-class decode latency with 35B capacity",
+          shortReceipt: "~140 tok/s CUDA & Metal · 3B active",
+          desc: "35B sparse MoE delivering low decode latency on single 24 GB GPUs and unified-memory Macs.",
+          cli: "eureka pull qwen36 && eureka serve -m qwen36",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({ model: "qwen3.6-35b-a3b", messages: [{ role: "user", content: "Explain hybrid DeltaNet state updates." }], max_tokens: 512 }, null, 2),
+          hf: "https://huggingface.co/mradermacher/Qwen3.6-35B-A3B-GGUF",
+          actionHref: "./studio.html",
+          actionLabel: "Open in WebGPU Studio"
+        },
+        {
+          id: "qwen3.5-9b",
+          alias: "9b",
+          name: "Qwen3.5-9B",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Hybrid Gated DeltaNet + Full Attention",
+          params: "9B dense",
+          quant: "Q4_K_M",
+          mem: 12,
+          vramFit: "5.5 GB weights · 8–12 GB GPUs",
+          backends: ["CUDA", "Metal", "Vulkan", "WebGPU", "CPU"],
+          receipt: "RTX 3090 CUDA: 120–285 tok/s · 1.10 s vision E2E · Metal 4 M3 Ultra: 70.2 tok/s · WebGPU: 35.8 tok/s",
+          shortReceipt: "120–285 CUDA · 70.2 Metal · 35.8 WebGPU",
+          desc: "Balanced daily driver for coding, research, and resident multimodal vision across desktop GPU and browser WebGPU.",
+          cli: "eureka pull 9b && eureka cli -m 9b",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({ model: "qwen3.5-9b", messages: [{ role: "user", content: "Write a C11 FNV-1a 64-bit hash." }], max_tokens: 512 }, null, 2),
+          hf: "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF",
+          actionHref: "./studio.html",
+          actionLabel: "Open in WebGPU Studio"
+        },
+        {
+          id: "qwen3.5-4b",
+          alias: "4b",
+          name: "Qwen3.5-4B (Q4_K_M / OmenWorks Q8_0)",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Hybrid Gated DeltaNet · Coding & Vision",
+          params: "4B dense",
+          quant: "Q4_K_M / Q8_0",
+          mem: 8,
+          vramFit: "2.7 GB (Q4_K_M) · 4.5 GB (OmenWorks Q8_0)",
+          backends: ["CUDA", "Metal", "Vulkan", "WebGPU", "CPU"],
+          receipt: "RTX 3090 CUDA: 195–530 tok/s · 692 ms resident vision E2E · OmenWorks Q8_0 near-FP16 fidelity",
+          shortReceipt: "195–530 tok/s CUDA · 692 ms vision E2E",
+          desc: "Default laptop and 8 GB GPU chat + vision model; available in both compact Q4_K_M and official OmenWorks Q8_0.",
+          cli: "eureka pull 4b && eureka cli -m 4b",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({ model: "qwen3.5-4b", messages: [{ role: "user", content: "Explain linear recurrence KV sizing." }], max_tokens: 512 }, null, 2),
+          hf: "https://huggingface.co/OmenWorks/Qwen3.5-4B-GGUF",
+          actionHref: "./studio.html",
+          actionLabel: "Open in WebGPU Studio"
+        },
+        {
+          id: "qwen3.5-0.8b",
+          alias: "08b",
+          name: "Qwen3.5-0.8B",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Pocket & Speculative Draft Trunk",
+          params: "0.8B dense",
+          quant: "Q4_K_M",
+          mem: 4,
+          vramFit: "507 MiB · runs in any WebGPU browser or 4 GB device",
+          backends: ["CUDA", "Metal", "Vulkan", "WebGPU", "CPU"],
+          receipt: "CUDA RTX 3090: 483 tok/s · WebGPU M3 Ultra: 169 tok/s · WebGPU RTX 3090: 49+ tok/s",
+          shortReceipt: "483 CUDA · 169 WebGPU (M3 Ultra)",
+          desc: "Instant-start browser chat model and speculative decoding draft model for larger Qwen3.5 trunks.",
+          cli: "eureka pull 08b && eureka cli -m 08b",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({ model: "qwen3.5-0.8b", messages: [{ role: "user", content: "Return JSON summarizing local WebGPU inference." }], max_tokens: 256 }, null, 2),
+          hf: "https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF",
+          actionHref: "./studio.html",
+          actionLabel: "Load in WebGPU Studio"
+        },
+        {
+          id: "gguf-universal-families",
+          alias: "gguf",
+          name: "Llama / Gemma / DeepSeek GGUF Families",
+          pillar: "LLM",
+          modality: "llm",
+          family: "GGUF v2/v3 Loader · 21 Quant Formats",
+          params: "1B–70B+",
+          quant: "F32/F16/BF16 · Q2_K–Q8_0 · IQ1_S–IQ4_XS",
+          mem: 8,
+          vramFit: "Auto-fitted via eureka models inspect & hardware VRAM probe",
+          backends: ["CUDA", "Metal", "Vulkan", "CPU"],
+          receipt: "21 quantization formats verified · shared ~/.cache/huggingface/hub · Cowrie StatePage KV",
+          shortReceipt: "21 GGUF quants · zero-copy mmap · auto-fit",
+          desc: "Direct GGUF v2/v3 ingestion for Llama, Gemma, and DeepSeek family checkpoints with zero Python and automatic KV residency sizing.",
+          cli: "eureka models inspect ./model.gguf && eureka serve -m ./model.gguf",
+          httpEndpoint: "POST /v1/chat/completions",
+          httpJson: JSON.stringify({ model: "default", messages: [{ role: "user", content: "Summarize this diff." }], max_tokens: 512 }, null, 2),
+          actionHref: "./studio.html#inspector",
+          actionLabel: "Open GGUF Inspector"
+        },
+        {
+          id: "kev-4b-decision",
+          alias: "kev",
+          name: "Kev 4B Decision (SystemOne)",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Single-Pass Calibrated Decision Head",
+          params: "4B",
+          quant: "Q4_K_M",
+          mem: 8,
+          vramFit: "3.0 GB · single forward pass",
+          backends: ["CUDA", "Metal", "WebGPU"],
+          receipt: "18 ms single forward pass · calibrated noul / score / choice probabilities",
+          shortReceipt: "18 ms single forward pass · /v1/systemone",
+          desc: "Evaluates yes/no (noul), ordinal score, and multi-choice criteria in one forward pass without autoregressive JSON decoding.",
+          cli: "eureka pull kev && eureka serve -m kev",
+          httpEndpoint: "POST /v1/systemone",
+          httpJson: JSON.stringify({
+            state: "Export fails with HTTP 503. Report due in 1 hour.",
+            questions: {
+              team: { type: "choice", criteria: { billing: "Billing", eng: "Software errors" } },
+              urgent: { type: "noul", instructions: "Is this urgent?" }
+            }
+          }, null, 2),
+          hf: "https://huggingface.co/OmenWorks/bend-4b",
+          actionHref: "./docs.html#decision-models",
+          actionLabel: "Decision API Docs"
+        },
+        {
+          id: "clef-flash-9b",
+          alias: "clef",
+          name: "CLEF Flash 9B",
+          pillar: "LLM",
+          modality: "llm",
+          family: "Dual-Mode Generation + Decision Routing",
+          params: "9B",
+          quant: "Q4_K_S",
+          mem: 12,
+          vramFit: "5.7 GB · fits 8–12 GB GPUs",
+          backends: ["CUDA", "Metal", "WebGPU"],
+          receipt: "Dual chat + calibrated schema-conditioned routing · ~36 tok/s WebGPU",
+          shortReceipt: "Dual chat + routing · ~36 tok/s WebGPU",
+          desc: "Unified trunk for local guardrails, ticket triage, and structured generation behind /v1/systemone and /v1/chat/completions.",
+          cli: "eureka pull clef && eureka serve -m clef",
+          httpEndpoint: "POST /v1/decide",
+          httpJson: JSON.stringify({ model: "clef-flash-9b", state: "Refund request for duplicate charge", questions: { route: { type: "choice", criteria: { billing: "Billing", support: "Support" } } } }, null, 2),
+          hf: "https://huggingface.co/bartowski/Cloudflare_clef-flash-GGUF"
+        },
+
+        // ── Pillar 2A: Creative Studio — Image Architectures (9 HF Verified) ─
+        {
+          id: "z_image_s3dit",
+          alias: "zimage",
+          name: "Z-Image-Turbo 6B (S3-DiT)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "S3-DiT · 30L · d=3840 · 30H · stride 16 · 2D RoPE + QK-Norm",
+          params: "6.15B DiT",
+          quant: "BF16 / FP8 / Q8_G64",
+          mem: 16,
+          vramFit: "6.8 GB (Q8_G64) · 12.3 GB (BF16)",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "RTX 3090: 4.27 s @ 1024x1024 (8 steps) · 240 ms NHWC VAE · 20/20 HF probe PASS · 4 curated museum LoRAs",
+          shortReceipt: "4.27 s @ 1024² (8 steps) · 240 ms VAE",
+          desc: "Editorial image synthesis architecture with native PTX TensorCore GEMMs, hot-swappable LoRAs, and 4-backend shader parity.",
+          cli: 'eureka creative image "candid 35mm Kyoto workshop portrait" --model zimage',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "candid 35mm photograph of a Kyoto ceramic workshop, natural window light", checkpoint: "z_image_turbo_bf16", width: 896, height: 1152, steps: 8, seed: 1988 }, null, 2),
+          hf: "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo"
+        },
+        {
+          id: "flux2_mmdit",
+          alias: "flux2",
+          name: "FLUX.2 Klein / Dev (MMDiT)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "MMDiT · 5+20L · d=3072 · 24H · stride 16 · 2D RoPE + QK-Norm",
+          params: "4B Klein / 12B Dev",
+          quant: "BF16 / FP8 / Q8_G64",
+          mem: 12,
+          vramFit: "4.8 GB (Klein Q8_G64) · 8.1 GB (BF16)",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "RTX 3090: 1.63 s @ 1024x1024 (4 steps, PSNR 33.5 dB) · W8A8/FP8 DiT 1.99x CUDA (0.60->0.30 ms) / 1.80x Vulkan CoopMat",
+          shortReceipt: "1.63 s @ 1024² · W8A8 1.99x CUDA / 1.80x VK",
+          desc: "Sub-2-second photorealistic MMDiT supporting Klein 4-step distilled, Base 28-step CFG-Zero*, and Kontext identity-locked editing.",
+          cli: 'eureka creative image "macro studio titanium chronograph on dark slate" --model flux2',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "macro studio photograph of a brushed titanium chronograph on wet dark slate", checkpoint: "flux2_klein_4b_bf16", width: 1024, height: 1024, steps: 4, seed: 777 }, null, 2),
+          hf: "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B"
+        },
+        {
+          id: "flux1_mmdit",
+          alias: "flux1-dev",
+          name: "FLUX.1-dev (19+38 MMDiT)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "MMDiT · 19 Dual + 38 Single · d=3072 · 24H · 3D RoPE + Guidance",
+          params: "12B MMDiT",
+          quant: "BF16 / FP8 / Q8_G64",
+          mem: 16,
+          vramFit: "12.5 GB (FP8/Q8) · 23.8 GB (BF16)",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "20/20 HF safetensors auto-probe (CUDA & Vulkan) · DPM++ 2M & UniPC beat 20-step Euler by +1.9 to +14.1 dB in 2x fewer steps",
+          shortReceipt: "19+38 MMDiT · UniPC 2x fewer steps · HF 20/20",
+          desc: "Full 19+38 dual/single-stream FLUX.1-dev graph with per-block modulation, guidance embedding, and exponential-integrator RF samplers.",
+          cli: 'eureka creative image "architect sketching in sunlit Nordic timber studio, 35mm" --model flux1_dev_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "Candid 35mm Leica M11 photograph of an architect sketching blueprints inside a sunlit Nordic timber studio", checkpoint: "flux1_dev_bf16", width: 1024, height: 1024, steps: 20, cfg_scale: 3.5, seed: 1971 }, null, 2)
+        },
+        {
+          id: "flux1_schnell_4step",
+          alias: "flux1-schnell",
+          name: "FLUX.1-Schnell (4-Step Distilled MMDiT)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "Variant Route · Guidance-Free 19+38 MMDiT",
+          params: "12B Distilled",
+          quant: "BF16 / FP8 / Q8_G64",
+          mem: 16,
+          vramFit: "12.5 GB (FP8/Q8) · zero CFG overhead",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "Auto-detected via absent guidance_in.in_layer.weight · 4-step distilled zero-CFG · CUDA & Vulkan 20/20 PASS",
+          shortReceipt: "4-step zero-CFG · HF variant auto-probe PASS",
+          desc: "Guidance-free 4-step distilled FLUX.1 variant routed automatically from Hugging Face safetensors headers.",
+          cli: 'eureka creative image "glass botanical conservatory under overcast Nordic skylight" --model flux1_schnell_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "Crisp medium-format architectural photograph of a glass conservatory filled with rare ferns", checkpoint: "flux1_schnell_bf16", width: 1024, height: 1024, steps: 4, cfg_scale: 1.0, seed: 1994 }, null, 2)
+        },
+        {
+          id: "chroma_krea",
+          alias: "chroma",
+          name: "Chroma / FLUX-Krea (Modulated MMDiT)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "Variant Route · Distilled Guidance Layer + 2D RoPE",
+          params: "8.9B–12B MMDiT",
+          quant: "BF16 / FP8",
+          mem: 16,
+          vramFit: "11–16 GB · DPM++ 2M 14-step editorial profile",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "Auto-detected via distilled_guidance_layer.in_proj.weight · Wave 4 20/20 HF probe PASS (CUDA & Vulkan)",
+          shortReceipt: "Modulated MMDiT · DPM++ 2M 14-step · HF 20/20",
+          desc: "Unpolished documentary-realism MMDiT variant supporting distilled guidance modulation and fast 14-step DPM++ 2M sampling.",
+          cli: 'eureka creative image "candid 35mm portrait of violin luthier in Milan workshop" --model chroma_flux_krea_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "candid 35mm Leica M11 street portrait of a violin luthier in a sunlit Milan workshop", checkpoint: "chroma_flux_krea_bf16", width: 1024, height: 1280, steps: 14, seed: 3535 }, null, 2)
+        },
+        {
+          id: "hidream_i1_moe",
+          alias: "hidream",
+          name: "HiDream-I1-Dev (Sparse-MoE MMDiT)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "Variant Route · Dual+Single Sparse-MoE MMDiT",
+          params: "17B Sparse-MoE",
+          quant: "BF16 / FP8",
+          mem: 24,
+          vramFit: "18–24 GB · sparse expert FFN gate routing",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "Auto-detected via double_stream_blocks.0.block.ff_i.gate.weight · Wave 4 20/20 HF probe PASS (CUDA & Vulkan)",
+          shortReceipt: "Sparse-MoE MMDiT · UniPC 16-step · HF 20/20",
+          desc: "Dual-stream + single-stream Sparse-MoE image transformer routed natively through Eureka's declarative variant spine.",
+          cli: 'eureka creative image "brutalist travertine cliffside villa over Mediterranean cove" --model hidream_i1_dev_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "brutalist travertine cliffside villa cantilevered over calm turquoise Mediterranean cove at golden hour", checkpoint: "hidream_i1_dev_bf16", width: 1024, height: 1024, steps: 16, seed: 1101 }, null, 2)
+        },
+        {
+          id: "sd3_5_mmditx",
+          alias: "sd35",
+          name: "SD 3.5 Medium / Large (MMDiT-X)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "MMDiT-X · 38L · d=2432 · 38H (64hd) · Dual Img Attn + QK-Norm",
+          params: "2.5B–8.1B",
+          quant: "BF16 / FP8",
+          mem: 16,
+          vramFit: "9–16 GB · stride-8 VAE",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "Dual image self-attention (attn2) + QK-Norm · CUDA & Vulkan 20/20 HF safetensors probe PASS",
+          shortReceipt: "38L Dual-Attn MMDiT-X · QK-Norm · HF 20/20",
+          desc: "Native Stability SD 3.5 MMDiT-X execution graph with dual image attention blocks and QK-RMSNorm.",
+          cli: 'eureka creative image "modernist limestone museum atrium, 24mm tilt-shift" --model sd35_large_mmditx_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "Sun-drenched modernist limestone museum atrium with monumental curved skylight, 24mm tilt-shift f/8", checkpoint: "sd35_large_mmditx_bf16", width: 1024, height: 1024, steps: 28, seed: 3501 }, null, 2)
+        },
+        {
+          id: "qwen_image_msrope",
+          alias: "qwen-image",
+          name: "Qwen-Image (MMDiT + MSRoPE)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "MMDiT · 60L · d=3072 · 24H · 3D MSRoPE (2D+Text)",
+          params: "20B MMDiT",
+          quant: "BF16 / FP8",
+          mem: 24,
+          vramFit: "20–24 GB (FP8/Q8) · stride-16 VAE",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "60-layer MSRoPE bilingual typography graph · CUDA & Vulkan 20/20 HF safetensors probe PASS",
+          shortReceipt: "60L MSRoPE Typography MMDiT · HF 20/20",
+          desc: "Multi-scale 2D+Text RoPE transformer built for crisp multilingual typography and dense layout control.",
+          cli: 'eureka creative image "exhibition poster embossed EUREKA FRONTIER 2026 on rag paper" --model qwen_image_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "Gallery exhibition poster photograph with crisp bilingual typography EUREKA FRONTIER 2026 on archival rag paper", checkpoint: "qwen_image_bf16", width: 1024, height: 1024, steps: 24, seed: 2026 }, null, 2)
+        },
+        {
+          id: "sana_linear_dit",
+          alias: "sana",
+          name: "Sana Linear-DiT 1.6B (Mix-FFN 32x)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "Linear-Attn + Depthwise Mix-FFN · 20L · d=2240 · 32x DC-AE",
+          params: "1.6B Linear-DiT",
+          quant: "BF16 / FP8",
+          mem: 8,
+          vramFit: "3.6 GB · ultra-compact 32x latent compression",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "Sana Linear Attn vs FA2: 5.89x CUDA / 4.02x Vulkan (32.7x vs Wave 1 CPU) · 0.75 ms @ 2048 tokens Vulkan",
+          shortReceipt: "5.89x CUDA / 4.02x VK Linear Attn · 32x DC-AE",
+          desc: "O(N) ReLU linear attention + Mix-FFN 3x3 depthwise convolution architecture paired with 32x Deep Compression Autoencoder.",
+          cli: 'eureka creative image "alpine sunrise over Dolomites limestone spires" --model sana_1600m_linear_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "Sweeping alpine sunrise over jagged Dolomites limestone spires shrouded in translucent gold mist", checkpoint: "sana_1600m_linear_bf16", width: 1024, height: 1024, steps: 16, seed: 1600 }, null, 2)
+        },
+
+        // ── Pillar 2B: Creative Studio — Video Architectures (8 HF Verified) ─
+        {
+          id: "wan2_2_moe_video",
+          alias: "wan22",
+          name: "Wan 2.2 MoE (3D Video DiT)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "MoE 3D DiT · 30L · d=3072 · High/Low-Noise Experts · 3D RoPE",
+          params: "5B TI2V / 14B MoE",
+          quant: "FP16 / BF16 / Q8_G64",
+          mem: 16,
+          vramFit: "9.2 GB (5B Q8_G64) · 16–24 GB (14B MoE)",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "Live Bend App RTX 3090: 1280x704 49f@24fps HD default (Opus 8.4 PASS) · I2V VAE 35.4 dB PSNR (gain 1.00, 0% aspect stretch) · 6.6–7x warm DiT speedup (31–36 s vs 210–230 s cold, load_ms=0) · 25f floor · 3D Causal VAE 429x CUDA",
+          shortReceipt: "1280×704 49f HD · 35.4 dB I2V · 6.6–7× warm (Opus 8.4)",
+          desc: "Native T2V, Hero-I2V, and FLF2V cinema video engine with automatic high/low-noise expert switching, TeaCache/MagCache, and NVENC H.264/HEVC/AV1 output.",
+          cli: 'eureka creative video "slow 35mm orbital dolly around bronze astrolabe" --model wan22',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "Slow cinematic 35mm orbital camera dolly around a rain-beaded vintage bronze astrolabe, BT.709 24fps", checkpoint: "wan2.2_ti2v_5b_fp16", width: 1280, height: 704, steps: 20, fps: 24, seed: 303 }, null, 2),
+          hf: "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B"
+        },
+        {
+          id: "wan2.2_vace_control",
+          alias: "wan22-vace",
+          name: "Wan 2.2 VACE Control (Depth & Motion)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Variant Route · VACE Control Branch + MoE Experts",
+          params: "5B / 14B + VACE",
+          quant: "BF16 / FP16",
+          mem: 16,
+          vramFit: "12–18 GB · VACE control projection + MoE switch",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "Verified high_noise + low_noise expert transition at t=0.8 / t=0.2 · 20/20 HF probe PASS (CUDA & Vulkan)",
+          shortReceipt: "VACE depth/motion control · high+low MoE PASS",
+          desc: "Depth-locked and motion-conditioned video control branch integrated directly into Wan 2.2 MoE blocks.",
+          cli: 'eureka creative video "depth-locked dolly glide through concrete museum gallery" --model wan2.2_vace_control_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "Depth-locked architectural dolly glide through a sunlit concrete museum gallery, BT.709 24fps", checkpoint: "wan2.2_vace_control_bf16", width: 1280, height: 704, steps: 16, fps: 24, seed: 2244 }, null, 2)
+        },
+        {
+          id: "ltx2_5_dual_av",
+          alias: "ltx23",
+          name: "LTX-2.3 / 2.5 (Dual-Stream A/V)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Dual-Stream A/V · 48L · d=4096 · 32H · Bidir V<->A Cross-Attn",
+          params: "22B Joint A/V",
+          quant: "BF16 / Q8_G64",
+          mem: 24,
+          vramFit: "18.5 GB (Q8_G64) · synchronized video + stereo audio",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "Live Bend App RTX 3090: 768x512 @ 24fps holding 49/49 full frames (2.042 s) with synced 48 kHz stereo audio (ec_nvenc -af apad) · Opus 8.5 PASS (D11) & 8.3 PASS (D12) · Bidir V<->A Cross-Attn 0.02 ms CUDA",
+          shortReceipt: "49/49f Joint A/V 48 kHz · Opus 8.5 PASS",
+          desc: "Simultaneous video and stereo audio generation in one dual-stream transformer with millisecond beat synchronization and Cowrie prompt caching.",
+          cli: 'eureka creative video "jazz drummer playing brushed snare in dimly lit Tokyo lounge" --model ltx23',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "Synchronized audiovisual performance of a jazz drummer in a dimly lit Tokyo vinyl lounge, 24fps", checkpoint: "ltx2_5_dual_av_bf16", width: 1280, height: 704, steps: 16, with_audio: true, seed: 2308 }, null, 2),
+          hf: "https://huggingface.co/Lightricks/LTX-2.3"
+        },
+        {
+          id: "hunyuan_video_3d",
+          alias: "hunyuan",
+          name: "HunyuanVideo 13B (20+40 3D MMDiT)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "3D MMDiT · 20 Dual + 40 Single · d=3072 · 24H · 3D RoPE",
+          params: "13B 3D MMDiT",
+          quant: "BF16 / FP8",
+          mem: 24,
+          vramFit: "16–24 GB · stride-8 3D VAE",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "20+40 dual+single 3D RoPE MMDiT · CUDA & Vulkan 20/20 HF safetensors probe PASS",
+          shortReceipt: "20+40 3D MMDiT · 1280x720 24fps · HF 20/20",
+          desc: "Native 13B dual+single-stream 3D video transformer supporting 1280x720 24fps cinema synthesis.",
+          cli: 'eureka creative video "steam locomotive crossing Scottish highland viaduct at dawn" --model hunyuan_video_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "Anamorphic 35mm cinema tracking shot following a vintage steam locomotive crossing a highland viaduct", checkpoint: "hunyuan_video_bf16", width: 1280, height: 720, steps: 30, fps: 24, seed: 8801 }, null, 2)
+        },
+        {
+          id: "cogvideox_3d_adaln",
+          alias: "cogvideox",
+          name: "CogVideoX-5B (3D Expert-AdaLN DiT)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "3D Expert-AdaLN · 42L · d=3072 · 48H (64hd)",
+          params: "5B 3D DiT",
+          quant: "BF16 / FP8",
+          mem: 16,
+          vramFit: "10–16 GB · 720x480 fluid physics profile",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "42-layer 3D Expert-AdaLN · CUDA & Vulkan 20/20 HF safetensors probe PASS",
+          shortReceipt: "42L 3D Expert-AdaLN · 48H · HF 20/20",
+          desc: "Dedicated vision/text Expert-AdaLN conditioning blocks tuned for continuous fluid physics and temporal coherence.",
+          cli: 'eureka creative video "macro shot of molten amber glass spun by Murano glassblower" --model cogvideox_5b_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "High-speed macro cinema shot of molten amber glass being spun by a master Murano glassblower", checkpoint: "cogvideox_5b_bf16", width: 720, height: 480, steps: 28, fps: 24, seed: 5001 }, null, 2)
+        },
+        {
+          id: "mochi1_asymmdit",
+          alias: "mochi1",
+          name: "Mochi-1 AsymmDiT 10B (30fps Cinema)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Variant Route · Asymmetric 3D RoPE + Dual MLP",
+          params: "10B AsymmDiT",
+          quant: "BF16 / FP8",
+          mem: 24,
+          vramFit: "14–22 GB · 848x480 30fps UniPC 16-step",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "Auto-detected via blocks.0.attn.qkv_x + qkv_y · 20/20 HF probe PASS (CUDA & Vulkan)",
+          shortReceipt: "10B AsymmDiT · 30fps UniPC 16-step · HF 20/20",
+          desc: "Asymmetric dual-stream visual/prompt MLP transformer engineered for smooth 30fps organic motion.",
+          cli: 'eureka creative video "bioluminescent jellyfish pulsing in deep indigo currents" --model mochi1_asymmdit_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "Sweeping 30fps tracking shot of a translucent bioluminescent jellyfish pulsing through deep midnight ocean", checkpoint: "mochi1_asymmdit_bf16", width: 848, height: 480, steps: 16, fps: 30, seed: 3001 }, null, 2)
+        },
+        {
+          id: "cosmos_predict2",
+          alias: "cosmos",
+          name: "Cosmos-Predict2 (3D World DiT)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Variant Route · 3D World DiT + Causal3D Video VAE",
+          params: "World Video DiT",
+          quant: "BF16 / FP8",
+          mem: 24,
+          vramFit: "16–24 GB · GPU-resident 3D Causal VAE",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "Tiled 3D Causal Video VAE: 27.0 -> 0.06 ms (429x CUDA / 322x Vulkan, cos=1.000000) · Wave 4 20/20 HF PASS",
+          shortReceipt: "Causal3D VAE 429x CUDA / 322x VK · World Sim",
+          desc: "Physical-AI and autonomous robotics world-model video predictor with GPU-resident causal 3D convolution blocks.",
+          cli: 'eureka creative video "dual-arm robotic manipulator folding linen cloth" --model cosmos_predict2_video_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "first-person industrial robotics workbench where a dual-arm manipulator folds a linen cloth smoothly", checkpoint: "cosmos_predict2_video_bf16", width: 1280, height: 704, steps: 16, fps: 24, seed: 2026 }, null, 2)
+        },
+        {
+          id: "seedvr2_video_sr",
+          alias: "seedvr2",
+          name: "SeedVR2 (1-Step 4K Video Super-Res)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Variant Route · 1-Step Video SR DiT + Causal3D Upsampler",
+          params: "1-Step Video SR",
+          quant: "BF16 / FP8",
+          mem: 16,
+          vramFit: "12–16 GB · 3840x2160 1-step temporal upscaling",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "1-step temporal diffusion SR + GPU Causal3D upsampler (429x CUDA / 322x Vulkan) · Wave 4 20/20 HF PASS",
+          shortReceipt: "1-step 4K SR · Causal3D Upsampler · HF 20/20",
+          desc: "Single-step diffusion video super-resolution restoring 4K detail and flicker-free motion coherence from 720p footage.",
+          cli: 'eureka creative video "1-step 4K film restoration super-resolution" --model seedvr2_video_sr_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "1-step diffusion temporal super-resolution restoring 4K film grain on archival 720p footage", checkpoint: "seedvr2_video_sr_bf16", width: 3840, height: 2160, steps: 1, seed: 4096 }, null, 2)
+        },
+        {
+          id: "sana_sprint",
+          alias: "sana-sprint",
+          name: "Sana-Sprint 1.6B (2-Step Realtime Image)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "Wave 5 · Linear-DiT + Mix-FFN + 32x DC-AE + sCM 2-Step",
+          params: "1.6B sCM",
+          quant: "W4A8 / BF16",
+          mem: 8,
+          vramFit: "3.2–6.0 GB · 1024x1024 2-step realtime generation",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "Wave 5 HD Image: 10.28 ms CUDA (7.27x, cos=1.0000) · 13.97 ms Vulkan (5.78–6.22x) · TAEF1 preview 0.12 ms",
+          shortReceipt: "10.28 ms HD (7.27x CUDA / 5.78x Vk) · 2-step sCM",
+          desc: "2-step distilled Linear-DiT image architecture combining W4A8 TensorCore GEMMs, TaylorSeer-2, and 32x DC-AE for interactive 1024px synthesis.",
+          cli: 'eureka creative image "coastal basalt observatory at golden hour, 35mm" --model sana_sprint_1600m_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "coastal basalt observatory at golden hour, 35mm", checkpoint: "sana_sprint_1600m_bf16", width: 1024, height: 1024, steps: 2 }, null, 2)
+        },
+        {
+          id: "flux1_kontext_edit",
+          alias: "flux1-kontext",
+          name: "FLUX.1-Kontext-Dev (Multi-Turn Edit)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "Wave 5 · Multi-Turn Edit MMDiT + 3D RoPE + W4A8/TaylorSeer-2",
+          params: "12B Edit MMDiT",
+          quant: "W4A8 / BF16",
+          mem: 16,
+          vramFit: "7.8 GB W4A8 (3.56x VRAM reduction) · identity-locked multi-turn edit",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "W4A8 DiT 0.30 ms (2.02x, 3.56x VRAM) CUDA / 0.41 ms (1.90x) Vulkan · TaylorSeer-2 334x lower ODE MSE",
+          shortReceipt: "W4A8 2.02x / 3.56x VRAM · Identity-locked edit",
+          desc: "Multi-turn reference-conditioned image editing architecture preserving subject geometry and typography across relighting and scene edits.",
+          cli: 'eureka creative image "relight portrait to twilight street rain" --model flux1_kontext_dev_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "relight portrait to twilight street rain", checkpoint: "flux1_kontext_dev_bf16", width: 1024, height: 1024, steps: 10 }, null, 2)
+        },
+        {
+          id: "qwen_image_edit",
+          alias: "qwen-image-edit",
+          name: "Qwen-Image-Edit (Bilingual Typography Edit)",
+          pillar: "Creative · Image",
+          modality: "image",
+          family: "Wave 5 · Multi-Turn MSRoPE MMDiT + SageAttn-2",
+          params: "20B Edit MMDiT",
+          quant: "W4A8 / FP8",
+          mem: 16,
+          vramFit: "9.5 GB W4A8 · exact perspective typography & scene replacement",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "SageAttn-2 1.92x + SpargeAttn 5.15x (cos=0.99998) · 28/28 HF auto-detect PASS",
+          shortReceipt: "SpargeAttn 5.15x · Bilingual typography edit",
+          desc: "MSRoPE bilingual scene and signage editor delivering crisp perspective-matched typography updates in 10 steps.",
+          cli: 'eureka creative image "replace awning typography with EUREKA ATELIER 2026" --model qwen_image_bf16',
+          httpEndpoint: "POST /v1/images/generations",
+          httpJson: JSON.stringify({ prompt: "replace awning typography with EUREKA ATELIER 2026", checkpoint: "qwen_image_bf16", width: 1024, height: 1024, steps: 10 }, null, 2)
+        },
+        {
+          id: "causvid_rt",
+          alias: "causvid",
+          name: "CausVid 1.3B / 14B (4-Step Streaming Video)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Wave 5 · Block-Causal KV-Ring Streaming Video + W4A8 + SpargeAttn",
+          params: "1.3B / 14B",
+          quant: "W4A8 / BF16",
+          mem: 12,
+          vramFit: "6.4 GB (1.3B) / 14.2 GB W4A8 (14B) on single 24 GB GPU",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "RTX 3090 Wave 5: 12.15 ms (6.16x · 1,317.2 FPS · 2.66 ms 1st chunk) CUDA · 16.42 ms (4.98x · 974.4 FPS) Vulkan CoopMat",
+          shortReceipt: "12.15 ms (6.16x · 1,317 FPS CUDA / 974 FPS Vk)",
+          desc: "4-step block-causal streaming video engine with KV-ring zero-drift chunk generation, W4A8 TensorCore DiT, and SpargeAttn sparse attention.",
+          cli: 'eureka creative video "continuous lantern-lit Kyoto alley glide" --model causvid_1.3b_rt_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "continuous lantern-lit Kyoto alley glide", checkpoint: "causvid_1.3b_rt_bf16", width: 832, height: 480, steps: 4 }, null, 2),
+          actionHref: "./stage.html?preset=prompt-to-cinema",
+          actionLabel: "Chain in Dev Stage →"
+        },
+        {
+          id: "framepack_i2v_60s",
+          alias: "framepack",
+          name: "FramePack I2V (60-Second 1-GPU Video)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Wave 5 · Inverted Context Pyramid 3D MMDiT + Causal3D",
+          params: "13B Long-Form",
+          quant: "W4A8 / FP8",
+          mem: 16,
+          vramFit: "10–14 GB constant VRAM across 60-second 30fps I2V generation",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "Constant-VRAM inverted context pyramid + Conv3D-TC (1.51x) · Wave 5 28/28 HF PASS",
+          shortReceipt: "60s 1-GPU I2V · Constant VRAM pyramid",
+          desc: "Anti-drifting 60-second image-to-video architecture compressing temporal history into fixed-budget context pyramids on a single GPU.",
+          cli: 'eureka creative video "wooden sailboat tacking across misty Nordic archipelago" --model framepack_i2v_60s_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "wooden sailboat tacking across misty Nordic archipelago", checkpoint: "framepack_i2v_60s_bf16", width: 832, height: 480, steps: 12 }, null, 2)
+        },
+        {
+          id: "ltxv_098_distilled",
+          alias: "ltxv-098",
+          name: "LTX-Video 0.9.8 Distilled (4-Step Realtime)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Wave 5 · 4-Step Distilled T2V/I2V + TaylorSeer-2 + SageAttn-2",
+          params: "2B / 13B Distilled",
+          quant: "W4A8 / BF16",
+          mem: 12,
+          vramFit: "8–12 GB · 1216x704 4-step realtime T2V/I2V",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "4-step distilled path with SageAttn-2 (1.92x) + TAEF1 (0.12 ms) · 255/255 0 B spills",
+          shortReceipt: "4-step 704p realtime · SageAttn-2 + TaylorSeer-2",
+          desc: "Ultra-low-latency distilled LTX-Video pipeline tuned for rapid 4-step storyboard and fluid motion prototyping.",
+          cli: 'eureka creative video "macro espresso crema swirling into cold milk" --model ltx_video_098_distilled_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "macro espresso crema swirling into cold milk", checkpoint: "ltx_video_098_distilled_bf16", width: 1216, height: 704, steps: 4 }, null, 2)
+        },
+        {
+          id: "skyreels_v2_df",
+          alias: "skyreels-v2",
+          name: "SkyReels-V2 (Infinite Diffusion-Forcing)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Wave 5 · Diffusion-Forcing Infinite Video + SpargeAttn + Causal3D",
+          params: "14B Diffusion-Forcing",
+          quant: "W4A8 / BF16",
+          mem: 16,
+          vramFit: "12–16 GB W4A8 · multi-shot continuous narrative video",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "SpargeAttn 5.15x CUDA / 2.70x Vulkan · Causal3D VAE 429x + 1.51x TC",
+          shortReceipt: "Infinite Diffusion-Forcing · SpargeAttn 5.15x",
+          desc: "Diffusion-forcing long narrative film generator maintaining multi-shot continuity without hard clip duration boundaries.",
+          cli: 'eureka creative video "bicycle courier weaving through autumn Prague tram streets" --model skyreels_v2_df_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "bicycle courier weaving through autumn Prague tram streets", checkpoint: "skyreels_v2_df_bf16", width: 960, height: 544, steps: 16 }, null, 2)
+        },
+        {
+          id: "step_video_t2v",
+          alias: "step-video",
+          name: "Step-Video-T2V (3D-RoPE High-Motion)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Wave 5 · 3D-RoPE High-Motion DiT + TaylorSeer 2nd-Order",
+          params: "30B W4A8",
+          quant: "W4A8 / FP8",
+          mem: 24,
+          vramFit: "16–20 GB W4A8 · 720p high-motion action synthesis",
+          backends: ["CUDA", "Vulkan"],
+          receipt: "W4A8 3.56x VRAM compression + TaylorSeer-2 exact quadratic predictor · Wave 5 28/28 PASS",
+          shortReceipt: "3D-RoPE high-motion · W4A8 3.56x VRAM",
+          desc: "High-motion action video DiT utilizing 3D-RoPE and 2nd-order TaylorSeer feature caching for dynamic camera and vehicle physics.",
+          cli: 'eureka creative video "rally car drifting across wet Scottish gravel switchbacks" --model step_video_t2v_30b_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "rally car drifting across wet Scottish gravel switchbacks", checkpoint: "step_video_t2v_30b_bf16", width: 1280, height: 720, steps: 12 }, null, 2)
+        },
+        {
+          id: "wan2.2_ti2v_5b",
+          alias: "wan22-ti2v-5b",
+          name: "Wan 2.2 TI2V-5B (Compact Realtime T2V+I2V)",
+          pillar: "Creative · Video",
+          modality: "video",
+          family: "Wave 5 · Compact 5B Dense T2V+I2V + W4A8 + Causal3D",
+          params: "5B Dense",
+          quant: "W4A8 / BF16",
+          mem: 12,
+          vramFit: "6.5–10 GB · fits consumer 12 GB GPUs at 720p24",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "W4A8 + TaylorSeer-2 + Conv3D-TC (1.51x) · 29/29 bit-identical Vulkan SPIR-V shaders",
+          shortReceipt: "5B compact 720p24 · W4A8 + Causal3D",
+          desc: "Compact 5B unified Text-to-Video and Image-to-Video model engineered for fast single-GPU local studio iteration.",
+          cli: 'eureka creative video "watchmaker assembling gold balance wheel under warm lamp" --model wan2.2_ti2v_5b_bf16',
+          httpEndpoint: "POST /v1/videos/generations",
+          httpJson: JSON.stringify({ prompt: "watchmaker assembling gold balance wheel under warm lamp", checkpoint: "wan2.2_ti2v_5b_bf16", width: 1280, height: 704, steps: 12 }, null, 2)
+        },
+
+        // ── Pillar 2C: Creative Studio — Audio, Music & Voice (5) ───────────
+        {
+          id: "acestep_1_5",
+          alias: "acestep",
+          name: "ACE-Step 1.5 XL FP8 (1D Music DiT)",
+          pillar: "Creative · Audio",
+          modality: "audio",
+          family: "1D Music DiT · 24L · d=2048 · 16H · 1D RoPE + GPU Vocoder",
+          params: "4B SFT / Turbo",
+          quant: "FP8 / BF16 / Q8",
+          mem: 12,
+          vramFit: "5.4 GB (FP8/Q8) · 48 kHz 8-stem mastering",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "Fused Conv1D+Snake: 352x CUDA / 280x Vulkan (17.9->0.05 ms) · iSTFT OLA: 1,929x CUDA / 1,627x Vulkan (41.3->0.02 ms) · 1D RoPE: 22.9x · 493–635 ms / 10 s stereo (~20x RT)",
+          shortReceipt: "Snake 352x · iSTFT 1,929x · 1D RoPE 22.9x",
+          desc: "100% GPU-resident 48 kHz stereo music and 8-stem synthesis with lyrics, vocal control, SFT 32-step and Turbo 8-step modes, and -13.5 LUFS mastering.",
+          cli: 'eureka creative music "warm analog cinema score, Moog bass, felt piano, 118 BPM" --model acestep',
+          httpEndpoint: "POST /v1/audio/music",
+          httpJson: JSON.stringify({ prompt: "cinematic analog film score, warm Moog Sub 37 bassline, felt grand piano, 118 BPM, D minor", checkpoint: "acestep_v15_sft_bf16", steps: 32, bpm: 118, duration_sec: 10, seed: 101 }, null, 2),
+          hf: "https://huggingface.co/ACE-Music/acestep-v15-xl-sft"
+        },
+        {
+          id: "stable_audio_open",
+          alias: "stable-audio",
+          name: "Stable Audio Open (1D DiT + Snake Vocoder)",
+          pillar: "Creative · Audio",
+          modality: "audio",
+          family: "Variant Route · 1D Audio DiT + Oobleck Snake Vocoder",
+          params: "1.1B 1D DiT",
+          quant: "BF16 / FP16",
+          mem: 8,
+          vramFit: "4.2 GB · 44.1 kHz stereo foley & SFX",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU"],
+          receipt: "100% GPU-resident Conv1D+Snake (0.05 ms, 352x CUDA / 280x Vulkan) + zero-atomic iSTFT OLA (0.02 ms, 1,929x) · 20/20 HF PASS",
+          shortReceipt: "44.1 kHz Stereo · GPU Snake 352x · iSTFT 1,929x",
+          desc: "Open-weights 44.1 kHz stereo foley, ambience, and sound-effect synthesis routed directly into Eureka's GPU Snake + iSTFT vocoder.",
+          cli: 'eureka creative music "binaural autumn rain on cedar cabin roof with distant thunder" --model stable_audio_open_bf16',
+          httpEndpoint: "POST /v1/audio/music",
+          httpJson: JSON.stringify({ prompt: "crisp binaural field recording of heavy autumn rain pattering on a cedar cabin roof", checkpoint: "stable_audio_open_bf16", steps: 16, duration_sec: 10, seed: 4410 }, null, 2)
+        },
+        {
+          id: "kokoro-82m",
+          alias: "kokoro",
+          name: "Kokoro 82M TTS",
+          pillar: "Voice · Audio",
+          modality: "audio",
+          family: "On-Device Neural Text-to-Speech",
+          params: "82M",
+          quant: "Q8 / FP32 ONNX",
+          mem: 4,
+          vramFit: "92–326 MB · runs in browser WebGPU/WASM + native",
+          backends: ["CUDA", "Metal", "WebGPU", "CPU"],
+          receipt: "14 American & British voices · Apache-2.0 · 1-click browser & CLI",
+          shortReceipt: "92 MB · 14 voices · WebGPU/WASM + native",
+          desc: "Fast local text-to-speech engine built into Eureka's audio speech route and browser WebGPU app.",
+          cli: "eureka pull kokoro",
+          httpEndpoint: "POST /v1/audio/speech",
+          httpJson: JSON.stringify({ model: "kokoro-82m", input: "Eureka Engine v2 runs completely offline.", voice: "af_heart" }, null, 2),
+          hf: "https://huggingface.co/onnx-community/Kokoro-82M-v1.0-ONNX"
+        },
+        {
+          id: "phonon-31m-en",
+          alias: "phonon",
+          name: "Phonon 31m-en TTS",
+          pillar: "Voice · Audio",
+          modality: "audio",
+          family: "Expressive Streaming GGUF TTS",
+          params: "31M GGUF",
+          quant: "Q8_0",
+          mem: 4,
+          vramFit: "64.5 MB · 24 kHz streaming",
+          backends: ["CUDA", "Metal", "WebGPU", "CPU"],
+          receipt: "64.5 MB Q8 GGUF · 37 voices (25 narrators + 12 character) · Apache-2.0",
+          shortReceipt: "64.5 MB · 37 voices · 24 kHz streaming",
+          desc: "Compact expressive voice synthesizer with 37 narrator and character voices in a 64.5 MB Q8_0 GGUF file.",
+          cli: "eureka pull phonon",
+          httpEndpoint: "POST /v1/audio/speech",
+          httpJson: JSON.stringify({ model: "phonon-31m-en", input: "Initializing local speech synthesis.", voice: "narrator_01" }, null, 2),
+          hf: "https://huggingface.co/gradium/phonon-31m-en"
+        },
+        {
+          id: "whisper-base-en",
+          alias: "whisper",
+          name: "Whisper base.en STT",
+          pillar: "Voice · Audio",
+          modality: "audio",
+          family: "Local Speech-to-Text Transcription",
+          params: "74M STT",
+          quant: "Q5_1 / ONNX",
+          mem: 4,
+          vramFit: "60–206 MB · private microphone transcription",
+          backends: ["CUDA", "Metal", "WebGPU", "CPU"],
+          receipt: "Real-time private local transcription · MIT · WebGPU/WASM + native",
+          shortReceipt: "60 MB · real-time local STT · MIT",
+          desc: "Zero-cloud speech recognition for hands-free voice chat and local audio notes.",
+          cli: "eureka pull whisper",
+          httpEndpoint: "POST /v1/audio/transcriptions",
+          httpJson: JSON.stringify({ model: "whisper-base-en", file: "recording.wav" }, null, 2),
+          hf: "https://huggingface.co/onnx-community/whisper-base.en"
+        },
+
+        // ── Pillar 2D: Creative Studio — 3D Assets (2) ──────────────────────
+        {
+          id: "trellis2_ovoxel_3d",
+          alias: "trellis2",
+          name: "TRELLIS.2 (O-Voxel 3D PBR DiT)",
+          pillar: "Creative · 3D",
+          modality: "3d",
+          family: "O-Voxel 3D DiT · 24L · d=1536 · 12H · 3D RoPE + QK-Norm",
+          params: "1.3B / 4B O-Voxel",
+          quant: "BF16 / FP16 / Q8",
+          mem: 16,
+          vramFit: "8.4 GB · 512³ O-Voxel PBR GLB + 3DGS PLY",
+          backends: ["CUDA", "Vulkan", "Metal"],
+          receipt: "3-stage 512³ O-Voxel COLOR_0 PBR GLB + 3DGS PLY export · 20/20 HF safetensors probe PASS",
+          shortReceipt: "512³ O-Voxel PBR GLB + PLY · HF 20/20",
+          desc: "Watertight textured 3D mesh and Gaussian Splat generator with Taubin smoothing and COLOR_0 PBR materials.",
+          cli: 'eureka creative 3d "brushed brass lever espresso machine" --model trellis2',
+          httpEndpoint: "POST /v1/3d/generations",
+          httpJson: JSON.stringify({ prompt: "Hand-crafted brushed brass and charcoal ceramic lever espresso machine, watertight industrial bevels", checkpoint: "trellis2_ss_flow_1.3b_bf16", steps: 14, seed: 77 }, null, 2),
+          hf: "https://huggingface.co/microsoft/TRELLIS.2-4B"
+        },
+        {
+          id: "idol-3dgs",
+          alias: "idol",
+          name: "IDOL 1M 3DGS",
+          pillar: "Creative · 3D",
+          modality: "3d",
+          family: "Native CUDA 1M 3D Gaussian Splatting",
+          params: "1M Splats",
+          quant: "FP16",
+          mem: 16,
+          vramFit: "3.2 GB weights · binary .ply turntable export",
+          backends: ["CUDA"],
+          receipt: "Single-image 1M 3D Gaussian Splat reconstruction + native orbit rendering",
+          shortReceipt: "1M Gaussian Splats · binary .ply export",
+          desc: "Single-image 3D Gaussian Splat reconstruction with direct binary .ply export.",
+          cli: "eureka pull idol",
+          httpEndpoint: "POST /v1/3d/generations",
+          httpJson: JSON.stringify({ engine: "idol", input_image: "subject.png", num_gaussians: 1000000, steps: 32, seed: 77 }, null, 2),
+          hf: "https://huggingface.co/speridlabs/idol"
+        },
+
+        // ── Pillar 3: Real HF CUDA Vision & Native Perception Spine ─────────
+        {
+          id: "sam-vit-large",
+          alias: "sam-vit-large",
+          name: "SAM-ViT-Large & Base (Real HF CUDA)",
+          pillar: "Vision · Real HF",
+          modality: "perception",
+          family: "Real HF Safetensors · Fused 2D Rel-Pos HMMA FA2 + HMMA ConvTranspose2d",
+          params: "312M Large / 93.7M Base",
+          quant: "INT8-IMMA / FP16-HMMA / FP32",
+          mem: 4,
+          vramFit: "3.3–3.6 GB VRAM · /v1/vision/unload frees VRAM immediately",
+          backends: ["CUDA", "CPU"],
+          receipt: "Paired vs PyTorch 2.11+cu128 (RTX 3090, 1024px): SAM-ViT-Large 54.01 ms enc / 55.96 ms full INT8 (IoU 0.9984, 1.76x PT Eager / 1.29x torch.compile, Opus 8.88 PASS) · SAM-ViT-Base 23.94 ms enc (1.60x Eager / 1.12x compile, IoU 0.9955)",
+          shortReceipt: "54.01 ms SAM-L (1.76× PT) · 23.94 ms SAM-B (1.60× PT)",
+          desc: "Zero-Python real Hugging Face SAM-ViT segmentation using zero-materialization 2D decomposed relative-position HMMA FlashAttention-2 with 0 B spills across sm_75..sm_120.",
+          cli: "eureka vision segment photo.png --model vision/sam-vit-large/model.safetensors --point 320,240,1 --port 8099",
+          httpEndpoint: "POST /v1/vision/segment",
+          httpJson: JSON.stringify({ model: "vision/sam-vit-large/model.safetensors", image: "photo.png", point_x: 320, point_y: 240, point_label: 1 }, null, 2),
+          hf: "https://huggingface.co/facebook/sam-vit-large",
+          actionHref: "./vision.html",
+          actionLabel: "View Real HF Receipts →"
+        },
+        {
+          id: "slimsam-77",
+          alias: "slimsam-77",
+          name: "SlimSAM-77 & SlimSAM-50 (Real HF CUDA)",
+          pillar: "Vision · Real HF",
+          modality: "perception",
+          family: "Real HF Safetensors · D_SMALL=1 Fused 2D Rel-Pos HMMA FA2",
+          params: "9.7M (77) / 28M (50)",
+          quant: "FP16-HMMA / INT8-IMMA",
+          mem: 4,
+          vramFit: "3.1 GB VRAM · default shipping Vision UI segmentation model",
+          backends: ["CUDA", "CPU"],
+          receipt: "Paired vs PyTorch 2.11+cu128 (RTX 3090, 1024px): SlimSAM-77 8.32 ms enc / 10.27 ms full (IoU 0.9988 FP16, 9.48x PT Eager / 3.83x torch.compile, Opus 8.5 PASS) · SlimSAM-50 15.47 ms enc INT8 (IoU 0.9996 FP16)",
+          shortReceipt: "8.32 ms SlimSAM-77 (9.48× PT Eager · 3.83× compile)",
+          desc: "Ultra-fast pruned SAM checkpoint specialized for small head_dim (d=14) in fused 2D rel-pos HMMA FA2, beating PyTorch 2.11 torch.compile by 3.83x.",
+          cli: "eureka vision segment photo.png --model vision/slimsam/uniform-77/model.safetensors --point 320,240,1 --port 8099",
+          httpEndpoint: "POST /v1/vision/segment",
+          httpJson: JSON.stringify({ model: "vision/slimsam/uniform-77/model.safetensors", image: "photo.png", point_x: 320, point_y: 240, point_label: 1 }, null, 2),
+          hf: "https://huggingface.co/nielsr/slimsam-77-uniform",
+          actionHref: "./vision.html",
+          actionLabel: "View Real HF Receipts →"
+        },
+        {
+          id: "yolos-small",
+          alias: "yolos-small",
+          name: "YOLOS-Small & Tiny (Real HF COCO CUDA)",
+          pillar: "Vision · Real HF",
+          modality: "perception",
+          family: "Real HF Safetensors · ViT + 100 Det Tokens + COCO-91 Box/Class Head",
+          params: "30.7M Small / 6.5M Tiny",
+          quant: "INT8-IMMA / FP16-HMMA",
+          mem: 4,
+          vramFit: "3.2 GB VRAM · default shipping Vision UI object detector",
+          backends: ["CUDA", "CPU"],
+          receipt: "Paired vs PyTorch 2.11+cu128 (RTX 3090): YOLOS-Small (512x864) 5.47 ms INT8 / 5.83 ms FP16 (5/5 COCO dets, IoU 0.9995, 2.74x PT Eager / 1.25x torch.compile, Opus 9.0 PASS) · YOLOS-Tiny (800x1328) 8.70 ms FP16 (3/3 dets)",
+          shortReceipt: "5.47 ms YOLOS-S (2.74× PT · 1.25× cmp · Opus 9.0)",
+          desc: "Real Hugging Face YOLOS ViT object detector with exact COCO-91 class labels and box predictions beating PyTorch 2.11 torch.compile on RTX 3090.",
+          cli: "eureka vision detect photo.png --model vision/yolos-small/model.safetensors --port 8099",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "vision/yolos-small/model.safetensors", image: "photo.png", score_thresh: 0.7 }, null, 2),
+          hf: "https://huggingface.co/hustvl/yolos-small",
+          actionHref: "./vision.html",
+          actionLabel: "View Real HF Receipts →"
+        },
+        {
+          id: "sam3",
+          alias: "sam3",
+          name: "SAM 3 (Kernel Spine · Synthetic Fixture Alias)",
+          pillar: "Perception · Fixture",
+          modality: "perception",
+          family: "PE-Core ViT + SimpleFPN + DETR Concept + Presence Gate + Memory Tracker",
+          params: "Zero-dep C11/CUDA/VK/MTL/WGSL",
+          quant: "INT8-IMMA / FP16 / BF16 / F32",
+          mem: 4,
+          vramFit: "2–4 GB · Note: HTTP sam3 alias runs synthetic fixture weights (use SAM-ViT/SlimSAM for real HF photos)",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Phase C RTX 3090 kernel spine: 1024px FA2 1.30 ms (25.25x CUDA / 34.87x Vulkan 2.72 ms) · ViT-B W4A8 1,058.4 FPS · Note: real photo segmentation defaults to HF SAM-ViT-Large & SlimSAM-77",
+          shortReceipt: "1.30 ms FA2 kernel spine (synthetic HTTP fixture)",
+          desc: "Native 5-backend SAM 3 kernel spine and session lifecycle tracker. Note: HTTP alias sam3 currently executes synthetic fixture weights; real photo segmentation uses HF SAM-ViT-Large/Base and SlimSAM-50/77.",
+          cli: 'eureka vision segment scene.png --model sam3 --prompt "red ball" --presence 0.45',
+          httpEndpoint: "POST /v1/vision/segment",
+          httpJson: JSON.stringify({ model: "sam3", image: "synthetic", prompt: "red ball", point_x: 32, point_y: 32, point_label: 1, presence_thresh: 0.45 }, null, 2),
+          actionHref: "./vision.html",
+          actionLabel: "View Vision Studio →"
+        },
+        {
+          id: "sam2.1",
+          alias: "sam2.1",
+          name: "SAM 2.1",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Promptable Mask Decoder + Streaming Memory Bank",
+          params: "Native Perception C11",
+          quant: "INT8 / FP16 / F32",
+          mem: 4,
+          vramFit: "2–4 GB · 8-slot LRU tracker sessions",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Bit-exact Graph replay (0.00e+00 diff) · 0 B ptxas spills (sm_75..sm_120) · 140/140 CUDA & Vulkan CoopMat PASS",
+          shortReceipt: "0.00e+00 Graph replay · 8-slot LRU tracker",
+          desc: "Geometric point/box/mask segmentation and streaming video object tracking across all 5 Eureka backends.",
+          cli: "eureka vision segment scene.png --model sam2.1 --point 32,32,1",
+          httpEndpoint: "POST /v1/vision/segment",
+          httpJson: JSON.stringify({ model: "sam2.1", image: "synthetic", point_x: 32, point_y: 32, point_label: 1 }, null, 2),
+          actionHref: "./vision.html",
+          actionLabel: "Open in Vision Workbench →"
+        },
+        {
+          id: "rtdetr",
+          alias: "rtdetr",
+          name: "RT-DETR",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Real-Time Hybrid Encoder-Decoder Detector",
+          params: "Unified Detector Spine",
+          quant: "INT8 / FP16 / F32",
+          mem: 4,
+          vramFit: "1–4 GB · end-to-end NMS-free DETR",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "RTX 3090 CUDA E2E: 0.593 ms (1,687 FPS) · ViT-L INT8 190.9 FPS CUDA / 146.4 FPS Vulkan CoopMat",
+          shortReceipt: "0.593 ms (1,687 FPS) CUDA · NMS-free DETR",
+          desc: "Real-time end-to-end transformer object detector compiled natively with HMMA/IMMA TensorCores and Vulkan Cooperative Matrix.",
+          cli: "eureka vision detect scene.png --model rtdetr --score 0.25",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "rtdetr", image: "synthetic", score_thresh: 0.25, max_dets: 32 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Open in Vision Workbench →"
+        },
+        {
+          id: "rfdetr",
+          alias: "rfdetr",
+          name: "RF-DETR",
+          pillar: "Perception",
+          modality: "perception",
+          family: "DINOv2-Backbone Receptive-Field DETR",
+          params: "Unified Detector Spine",
+          quant: "INT8 / FP16 / F32",
+          mem: 4,
+          vramFit: "2–4 GB · windowed ViT backbone",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "CUDA & Vulkan CoopMat 140/140 PASS · 0.00e+00 Graph replay · 0 B spills",
+          shortReceipt: "DINOv2-DETR · 5-backend parity · 0 B spills",
+          desc: "High-accuracy receptive-field DETR detector powered by native windowed multi-head attention across 5 backends.",
+          cli: "eureka vision detect scene.png --model rfdetr --score 0.25",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "rfdetr", image: "synthetic", score_thresh: 0.25, max_dets: 32 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Open in Vision Workbench →"
+        },
+        {
+          id: "dfine",
+          alias: "dfine",
+          name: "D-FINE",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Fine-Grained Distribution Refinement DETR",
+          params: "Unified Detector Spine",
+          quant: "INT8 / FP16 / F32",
+          mem: 4,
+          vramFit: "2–4 GB · iterative box distribution refinement",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Zero-dep C11 + CUDA HMMA/IMMA + Vulkan CoopMat + Metal 4 + WGSL · 140/140 PASS",
+          shortReceipt: "FDR Box Refinement · 5-backend native",
+          desc: "Fine-grained localization DETR variant with iterative distribution refinement and zero ONNX Runtime overhead.",
+          cli: "eureka vision detect scene.png --model dfine --score 0.25",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "dfine", image: "synthetic", score_thresh: 0.25, max_dets: 32 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Open in Vision Workbench →"
+        },
+        {
+          id: "gdino",
+          alias: "gdino",
+          name: "Grounding-DINO",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Open-Vocabulary Phrase Grounding Detector",
+          params: "Vision-Language Detector",
+          quant: "FP16 / F32",
+          mem: 4,
+          vramFit: "2–4 GB · arbitrary dot-separated class phrases",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Open-vocab text grounding via /v1/vision/detect · 5-backend native parity",
+          shortReceipt: "Open-vocab phrase grounding · 5 backends",
+          desc: "Open-set text-conditioned object detection supporting natural-language phrase prompts without retraining.",
+          cli: 'eureka vision detect scene.png --model gdino --prompt "red ball . dog . car"',
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "gdino", image: "synthetic", prompt: "red ball . dog . car", score_thresh: 0.25 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Open in Vision Workbench →"
+        },
+        {
+          id: "owlv2",
+          alias: "owlv2",
+          name: "OWL-v2",
+          pillar: "Perception",
+          modality: "perception",
+          family: "ViT Open-World Localization Detector",
+          params: "ViT Open-Vocab",
+          quant: "FP16 / F32",
+          mem: 4,
+          vramFit: "2–4 GB · ViT-B/L shared kernel path",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Shared ViT-B (490 FPS CUDA / 366 FPS Vulkan) & ViT-L (191 / 146 FPS) TensorCore spine",
+          shortReceipt: "Open-world ViT · 490 CUDA / 366 VK ViT-B",
+          desc: "Zero-shot open-vocabulary ViT detector sharing Eureka's TensorCore and Vulkan Cooperative Matrix transformer spine.",
+          cli: 'eureka vision detect scene.png --model owlv2 --prompt "ceramic cup . brass compass"',
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "owlv2", image: "synthetic", prompt: "ceramic cup . brass compass", score_thresh: 0.25 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Open in Vision Workbench →"
+        },
+        {
+          id: "yolo11",
+          alias: "yolo11",
+          name: "YOLOv11",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Anchor-Free C3k2 + C2PSA Real-Time Detector",
+          params: "Native YOLO Spine",
+          quant: "INT8 / FP16 / F32",
+          mem: 4,
+          vramFit: "0.5–2 GB · ultra-low latency edge/desktop",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "RTX 3090 CUDA E2E: 1.448 ms (691 FPS) · 0 B spills across sm_75..sm_120",
+          shortReceipt: "1.448 ms (691 FPS) CUDA · 5 backends",
+          desc: "Anchor-free YOLOv11 detector with native C3k2/C2PSA blocks and configurable IoU NMS.",
+          cli: "eureka vision detect scene.png --model yolo11 --iou 0.45 --max-dets 32",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "yolo11", image: "synthetic", score_thresh: 0.25, iou_thresh: 0.45, max_dets: 32 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Open in Vision Workbench →"
+        },
+        {
+          id: "yolo12",
+          alias: "yolo12",
+          name: "YOLOv12",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Area-Attention Real-Time Detector",
+          params: "Native Area-Attn Spine",
+          quant: "INT8 / FP16 / F32",
+          mem: 4,
+          vramFit: "0.5–2 GB · area-attention backbone",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Native area-attention compute shaders across CUDA, Vulkan CoopMat, Metal 4, WGSL, and CPU",
+          shortReceipt: "Area-Attention YOLO · 5-backend native",
+          desc: "Attention-centric YOLOv12 detector running zero-dep across desktop GPUs, Apple Silicon, and browsers.",
+          cli: "eureka vision detect scene.png --model yolo12 --iou 0.45",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "yolo12", image: "synthetic", score_thresh: 0.25, iou_thresh: 0.45 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Open in Vision Workbench →"
+        },
+        {
+          id: "yolo11-pose",
+          alias: "yolo11-pose",
+          name: "YOLOv11-Pose (17-Keypoint Skeleton)",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Human Pose Estimation · 17 Anatomical Keypoints",
+          params: "Native Pose Head",
+          quant: "INT8 / FP16 / F32",
+          mem: 4,
+          vramFit: "0.5–2 GB · returns [x, y, conf] x 17 per person",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Live HTTP smoke verified (19 dets w/ 17 keypoints) · ASan+UBSan+Valgrind 0 errors/leaks",
+          shortReceipt: "17-kpt skeleton · live HTTP verified",
+          desc: "Real-time human bounding-box and 17-keypoint anatomical skeleton estimator wired directly into /v1/vision/detect.",
+          cli: "eureka vision detect scene.png --model yolo11-pose --score 0.25",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "yolo11-pose", image: "synthetic", score_thresh: 0.25, max_dets: 16 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Inspect Skeleton Overlay →"
+        },
+        {
+          id: "yolo11-obb",
+          alias: "yolo11-obb",
+          name: "YOLOv11-OBB (Oriented Rotated Boxes)",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Rotated Box Detector · Sutherland-Hodgman Polygon IoU",
+          params: "Native OBB Head",
+          quant: "INT8 / FP16 / F32",
+          mem: 4,
+          vramFit: "0.5–2 GB · returns angle_rad + rotated NMS",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Exact Sutherland-Hodgman polygon IoU (45 deg = 0.70711) · live HTTP verified (angle_rad) · ASan/Valgrind 0 errors",
+          shortReceipt: "angle_rad + polygon IoU · rotated NMS",
+          desc: "Oriented bounding-box detection for aerial imagery, documents, and robotics with exact Sutherland-Hodgman polygon clipping NMS.",
+          cli: "eureka vision detect scene.png --model yolo11-obb --iou 0.45",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "yolo11-obb", image: "synthetic", score_thresh: 0.25, iou_thresh: 0.45 }, null, 2),
+          actionHref: "./vision.html?mode=detect",
+          actionLabel: "Inspect Rotated OBB →"
+        },
+        {
+          id: "depthv2",
+          alias: "depthv2",
+          name: "Depth-Anything-V2 Small & Base (Real HF CUDA)",
+          pillar: "Vision · Real HF",
+          modality: "perception",
+          family: "Real HF Safetensors · DINOv2 ViT + DPT Neck + Fusion + Head",
+          params: "24.8M Small / 97.5M Base",
+          quant: "INT8-IMMA / FP16-HMMA / FP32",
+          mem: 4,
+          vramFit: "3.0–3.3 GB VRAM · default shipping Vision UI depth model",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Real HF RTX 3090 (518px): Small 7.41 ms INT8 (135.0 FPS, cos=0.99998, Opus 8.75 PASS) / 7.96 ms FP16 (cos=1.00000) · Base 15.67 ms INT8 (63.8 FPS, Opus 8.50 PASS) · Honest note: PyTorch compile FP16 runs 3.77 / 11.08 ms",
+          shortReceipt: "7.41 ms Small (135 FPS) · 15.67 ms Base · Opus 8.75",
+          desc: "Real Hugging Face Depth-Anything-V2 monocular depth estimation running zero-Python directly from safetensors weights with full PNG colormap export.",
+          cli: "eureka vision depth photo.png --model vision/depth-anything-v2-base/model.safetensors --out depth.png --port 8099",
+          httpEndpoint: "POST /v1/vision/depth",
+          httpJson: JSON.stringify({ model: "vision/depth-anything-v2-base/model.safetensors", image: "photo.png", export_png: true }, null, 2),
+          hf: "https://huggingface.co/depth-anything/Depth-Anything-V2-Base-hf",
+          actionHref: "./vision.html",
+          actionLabel: "View Real HF Receipts →"
+        },
+        {
+          id: "depthv3",
+          alias: "depthv3",
+          name: "Depth Anything V3 (Depth + Confidence)",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Monocular Relative Depth + Per-Pixel Confidence Head",
+          params: "ViT + DPT + Conf",
+          quant: "FP16 / F32",
+          mem: 4,
+          vramFit: "1–3 GB · metric-ready depth + confidence map",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "RTX 3090 CUDA E2E: 0.806 ms (1,241 FPS) · has_confidence=true · 0.00e+00 Graph replay",
+          shortReceipt: "0.806 ms (1,241 FPS) CUDA · +Confidence",
+          desc: "High-speed monocular depth estimator with per-pixel confidence output for 3D reconstruction and robotics.",
+          cli: "eureka vision depth scene.png --model depthv3",
+          httpEndpoint: "POST /v1/vision/depth",
+          httpJson: JSON.stringify({ model: "depthv3", image: "synthetic", export_png: true }, null, 2),
+          actionHref: "./vision.html?mode=depth",
+          actionLabel: "Open Depth Curtain →"
+        },
+        {
+          id: "yolo-world",
+          alias: "yolo-world",
+          name: "YOLO-World (Open-Vocab Real-Time)",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Phase C · Open-Vocab RepVL-PAN + Implicit-GEMM TC Conv Spine",
+          params: "640px TC Spine",
+          quant: "W4A8 / INT8 / FP16",
+          mem: 4,
+          vramFit: "1–3 GB · real-time arbitrary text-prompted object detection",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Phase C RTX 3090: 671.4 FPS (1.489 ms · 7.91x) 640px YOLO spine CUDA · 400.8 FPS (2.495 ms · 2.79x) Vulkan CoopMat · 17.5x Conv3x3",
+          shortReceipt: "671.4 FPS 640px (7.91x CUDA) · 400.8 FPS Vulkan",
+          desc: "Real-time open-vocabulary detector accepting arbitrary dot-separated text queries (person . car . drone . helmet) over Implicit-GEMM TensorCore convolutions.",
+          cli: 'eureka vision detect street.png --model yolo-world --prompt "person . car . drone . helmet"',
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "yolo-world", image: "synthetic", prompt: "person . car . drone . helmet", score_thresh: 0.30, iou_thresh: 0.45 }, null, 2),
+          actionHref: "./vision.html?mode=detect&model=yolo-world",
+          actionLabel: "Open in Detection Studio →"
+        },
+        {
+          id: "deim",
+          alias: "deim",
+          name: "DEIM (Dense-Matching Real-Time DETR)",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Phase C · Dense-Matching MAL/STA + Fine-Grained Distribution Refinement",
+          params: "Real-Time DETR",
+          quant: "W4A8 / INT8 / FP16",
+          mem: 4,
+          vramFit: "1–3 GB · NMS-free end-to-end real-time object detection",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Phase C 171/171 PASS · 0.649 ms (1,541 FPS) CUDA · 336/336 0 B spills · max_err <= 1e-4 vs CPU",
+          shortReceipt: "0.649 ms (1,541 FPS) · Dense-Matching DETR",
+          desc: "Next-generation NMS-free real-time transformer detector pairing dense O2O matching with fine-grained box distribution refinement.",
+          cli: "eureka vision detect frame.png --model deim --score 0.30",
+          httpEndpoint: "POST /v1/vision/detect",
+          httpJson: JSON.stringify({ model: "deim", image: "synthetic", score_thresh: 0.30, iou_thresh: 0.45 }, null, 2),
+          actionHref: "./vision.html?mode=detect&model=deim",
+          actionLabel: "Test DEIM Detector →"
+        },
+        {
+          id: "depth-pro",
+          alias: "depth-pro",
+          name: "Depth-Pro (Zero-Shot Metric Depth + FOV)",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Phase C · Multi-Scale ViT Metric Depth + Focal Length / FOV Head",
+          params: "Metric ViT + FOV",
+          quant: "BF16 / FP16 / F32",
+          mem: 4,
+          vramFit: "2–4 GB · outputs metric meters, focal_px & fov_deg with Teal-Ochre LUT",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Phase C 171/171 PASS · zero-shot metric depth + focal_px/fov_deg intrinsics · EUQ-MM4 4.86x lower AbsRel",
+          shortReceipt: "Zero-shot metric (m) + focal_px/fov_deg · Teal-Ochre",
+          desc: "Sharp zero-shot metric monocular depth estimator predicting physical distance in meters alongside camera focal length and field-of-view intrinsics.",
+          cli: "eureka vision depth scene.png --model depth-pro --out depth.png",
+          httpEndpoint: "POST /v1/vision/depth",
+          httpJson: JSON.stringify({ model: "depth-pro", image: "synthetic", export_png: true }, null, 2),
+          actionHref: "./vision.html?mode=depth",
+          actionLabel: "Probe Metric Depth →"
+        },
+        {
+          id: "bytetrack-sam3",
+          alias: "bytetrack+sam3",
+          name: "ByteTrack + SAM 3 Hybrid Tracker",
+          pillar: "Perception",
+          modality: "perception",
+          family: "Phase C · 2-Stage Kalman+IoU Association + SAM 3 Mask Re-ID",
+          params: "8-Slot LRU Hybrid",
+          quant: "W4A8 / INT8 / FP16",
+          mem: 4,
+          vramFit: "2–4 GB · multi-object streaming video with 0 ID switches across occlusion",
+          backends: ["CUDA", "Vulkan", "Metal", "WebGPU", "CPU"],
+          receipt: "Phase C 171/171 PASS · 802 FPS step · 0 ID switches · Frame-3 parity 2.86e-06 Vulkan / 3.58e-06 CUDA",
+          shortReceipt: "802 FPS · 2-stage Kalman + SAM 3 Re-ID · 0 switches",
+          desc: "Combines ByteTrack's high/low-confidence Kalman+IoU association with SAM 3 memory-bank mask re-identification to eliminate identity switches through full occlusion.",
+          cli: 'eureka vision track start frame0.png --model bytetrack+sam3 --prompt "person . car . drone"',
+          httpEndpoint: "POST /v1/vision/track",
+          httpJson: JSON.stringify({ action: "start", mode: "bytetrack+sam3", model: "bytetrack+sam3", image: "synthetic", prompt: "person . car . drone" }, null, 2),
+          actionHref: "./vision.html?mode=track",
+          actionLabel: "Open Hybrid Tracker →"
+        },
+
+        // ── Pillar 4: Novel .eukc v1 Multimodal Quantization (4) ─────────────
+        {
+          id: "euq-h4",
+          alias: "euq-h4",
+          name: ".eukc EUQ-H4 (Hadamard 4-Bit LLM)",
+          pillar: "Quant · .eukc v1",
+          modality: "quant",
+          family: "16 KiB-Aligned .eukc v1 · Hadamard INT4 + IMMA TensorCore",
+          params: "4.125 bpw",
+          quant: ".eukc EUQ\u2011H4",
+          mem: 8,
+          vramFit: "Fits 8–12 GB · 98.2% of RTX 3090 BF16 roofline",
+          backends: ["CUDA", "CPU"],
+          receipt: "RTX 3090: 835.5 GB/s effective bandwidth · 4.45x M=8 IMMA speedup · 96/96 0 B spills · CRC32C verified",
+          shortReceipt: "835.5 GB/s · 4.45x M=8 IMMA · 0 B spills",
+          desc: "Fast Hadamard-rotated 4-bit LLM quantization packed into CRC32C-verified 16 KiB-aligned .eukc v1 cartridges for near-roofline RTX 3090 decode and low-M verify.",
+          cli: "eureka repack verify model_h4.eukc --json",
+          httpEndpoint: "POST /v1/creative/cartridge/inspect",
+          httpJson: JSON.stringify({ path: "model_h4.eukc", verify_crc32c: true }, null, 2),
+          actionHref: "./stage.html?preset=eukc-quant-serve",
+          actionLabel: "Inspect in Dev Stage →"
+        },
+        {
+          id: "euq-loopmix",
+          alias: "euq-loopmix",
+          name: ".eukc EUQ-LoopMix (Looped-Core Mixed Quant)",
+          pillar: "Quant · .eukc v1",
+          modality: "quant",
+          family: "Sensitivity-Aware Core vs Outer Precision Allocation for Looped MoE",
+          params: "SQ-10..20 Hybrid",
+          quant: ".eukc LoopMix",
+          mem: 12,
+          vramFit: "10–14 GB · protects 48-visit recurrent Inkling core from KL compounding",
+          backends: ["CUDA", "CPU"],
+          receipt: "Real SQ-20.strata: 9.93x lower KL divergence vs uniform SQ-10 · EUQ-LM4 21.66 dB (-28.3% KL, 799 GB/s)",
+          shortReceipt: "9.93x lower KL vs SQ-10 · 799 GB/s LM4",
+          desc: "Empirically gated mixed-precision recipe placing higher-bit EUQ-LM4/H4 on looped recurrent core layers and compact EUQ-Q3H/Q2.5H on outer experts.",
+          cli: "eureka repack inspect inkling_loopmix.eukc --json",
+          httpEndpoint: "POST /v1/creative/cartridge/inspect",
+          httpJson: JSON.stringify({ path: "inkling_loopmix.eukc", verify_crc32c: true }, null, 2),
+          actionHref: "./docs.html#quant-eukc",
+          actionLabel: "Read .eukc Spec →"
+        },
+        {
+          id: "euq-svd4",
+          alias: "euq-svd4",
+          name: ".eukc EUQ-SVD4 (345 TOPS DiT/Video Quant)",
+          pillar: "Quant · .eukc v1",
+          modality: "quant",
+          family: "m16n8k64.s4 INT4 + Low-Rank FP16 SVD Residual + StepMix/VAE3D",
+          params: "Rank 16–32 SVD+INT4",
+          quant: ".eukc EUQ\u2011SVD4",
+          mem: 12,
+          vramFit: "3.5x DiT VRAM shrink · beats W8A8 on LTX-2.3, Z-Image & ACE-Step",
+          backends: ["CUDA", "CPU"],
+          receipt: "RTX 3090: 344.7 TOPS core (5.96x) / 278.3 TOPS e2e (4.64x) · StepMix 43.2–47.7 dB 20-step PSNR · VAE3D 3–6x less flicker · 102/102 0 B spills",
+          shortReceipt: "344.7 TOPS core (5.96x) · 278.3 TOPS e2e (4.64x)",
+          desc: "Novel INT4 + low-rank SVD residual DiT quantization delivering up to 344.7 TOPS on RTX 3090 with zero odd-K memory faults and temporal flicker protection.",
+          cli: "eureka repack dit z_image_turbo.safetensors z_image_svd4.eukc --rank 32 --json",
+          httpEndpoint: "CLI · eureka repack (local .eukc v1)",
+          httpJson: JSON.stringify({ format: "eukc-v1", scheme: "EUQ-SVD4", rank: 32, cli: "eureka repack dit z_image_turbo.safetensors z_image_svd4.eukc --rank 32 --json" }, null, 2),
+          actionHref: "./stage.html?preset=eukc-quant-serve",
+          actionLabel: "Run SVD4 Pipeline →"
+        },
+        {
+          id: "euq-mm4",
+          alias: "euq-mm4",
+          name: ".eukc EUQ-MM4 (Outlier-Split Multimodal Quant)",
+          pillar: "Quant · .eukc v1",
+          modality: "quant",
+          family: "Outlier-Channel Split W4A8/W4A4 for Vision Projectors, SAM 3 & Depth",
+          params: "3.50–3.73x Compress",
+          quant: ".eukc EUQ\u2011MM4",
+          mem: 4,
+          vramFit: "Qwen4 mmproj 861->245.7 MiB (3.50x) · Gemma-4 mmproj 1137.8->305.1 MiB (3.73x)",
+          backends: ["CUDA", "CPU"],
+          receipt: "Real mmproj: Qwen4 3.50x (2.42x W4A4 204 TOPS), Gemma-4 3.73x (2.36x W4A4) · SAM 3 MaskIoU 1.0000 · Depth 4.86x lower AbsRel · 72/72 0 B spills · 128 fuzz PASS",
+          shortReceipt: "3.50–3.73x mmproj · 204 TOPS · SAM 3 IoU 1.0000",
+          desc: "Outlier-split 4-bit quantization tailored for multimodal vision encoders and projectors, verified bit-clean on real Qwen4 and Gemma-4 mmproj GGUF checkpoints.",
+          cli: "eureka repack mmproj mmproj-google_gemma-4-26B-A4B-it-f16.gguf gemma4_mm4.eukc --mode w4a4 --json",
+          httpEndpoint: "CLI · eureka repack (local .eukc v1)",
+          httpJson: JSON.stringify({ format: "eukc-v1", scheme: "EUQ-MM4", mode: "w4a4", cli: "eureka repack mmproj mmproj-google_gemma-4-26B-A4B-it-f16.gguf gemma4_mm4.eukc --mode w4a4 --json" }, null, 2),
+          actionHref: "./stage.html?preset=eukc-quant-serve",
+          actionLabel: "Run MM4 Pipeline →"
+        }
+      ];
+
+      // Exact 55 Built-In Recipes extracted verbatim from creative/ec_recipes.c
+      const RECIPES = [
+  {
+    "id": "zimage-arthouse-portrait",
+    "name": "Arthouse 35mm Film Portrait (Z-Image 6B)",
+    "category": "Portrait",
+    "modality": "image",
+    "prompt": "bsArthouse, candid 35mm arthouse cinema still of a young Kazakh woman in an embroidered wool coat standing by a rain-streaked train window across golden steppe twilight, natural unretouched skin texture, subtle Kodak Vision3 500T halation, Cooke Panchro 50mm f/2, quiet poetic gaze",
+    "camera": "Z-Image-Turbo 6B · bsArthouse LoRA · 8 steps",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "zimage-arthouse-cinema",
+    "lora_strength": 0.65,
+    "width": 896,
+    "height": 1152,
+    "steps": 8,
+    "seed": 1988
+  },
+  {
+    "id": "zimage-magnum-documentary",
+    "name": "Magnum Photojournalism — Raw Realism",
+    "category": "Documentary",
+    "modality": "image",
+    "prompt": "Realism, candid Magnum documentary photograph of a Kyoto ceramic master shaping stoneware clay beside a sunlit wooden shoji window, authentic wrinkles and clay-dusted hands, unposed natural light, Leica M11 35mm Summilux f/2, organic film grain, zero studio polish",
+    "camera": "Z-Image-Turbo 6B · Realism LoRA · 8 steps",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "zimage-realism-cc12m",
+    "lora_strength": 0.65,
+    "width": 896,
+    "height": 1152,
+    "steps": 8,
+    "seed": 1042
+  },
+  {
+    "id": "zimage-technicolor-cinema",
+    "name": "1950s 3-Strip Technicolor Cinema Still",
+    "category": "Cinema",
+    "modality": "image",
+    "prompt": "t3chnic4lly, lush 3-strip Technicolor 35mm cinema still of a vintage crimson convertible parked outside a rain-slicked neon diner at midnight, rich velvety shadows, emerald and amber dye-transfer color density, anamorphic lens flare, theatrical tungsten key light",
+    "camera": "Z-Image-Turbo 6B · Technicolor LoRA · 8 steps",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "zimage-technically-color",
+    "lora_strength": 0.55,
+    "width": 1280,
+    "height": 720,
+    "steps": 8,
+    "seed": 1954
+  },
+  {
+    "id": "zimage-old-master-oil",
+    "name": "Old Master Chiaroscuro Oil Painting",
+    "category": "Fine Art",
+    "modality": "image",
+    "prompt": "class1cpa1nt, full-bleed oil painting of a glass decanter, sliced blood oranges, and tarnished silver goblet on a dark walnut table, soft north-window sidelight, rich umber chiaroscuro shadows, warm ochre highlights, visible impasto brushwork",
+    "camera": "Z-Image-Turbo 6B · Classic Painting LoRA · 8 steps",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "zimage-classic-painting",
+    "lora_strength": 0.58,
+    "width": 896,
+    "height": 1152,
+    "steps": 8,
+    "seed": 1665
+  },
+  {
+    "id": "flux2-base-fine-art-28",
+    "name": "FLUX.2 Base 4B — 28-Step CFG-Zero* Editorial",
+    "category": "Fine Art",
+    "modality": "image",
+    "prompt": "Macro editorial still life of crisp freshly printed commemorative currency notes fanned across dark brushed walnut desk under raking architect desk lamp light, razor-sharp intaglio guilloche engraving micro-detail, tactile cotton-linen paper fibers, Phase One IQ4 120mm macro f/5.6",
+    "camera": "FLUX.2-klein-base-4B · 28 steps · CFG 4.0",
+    "checkpoint": "flux2_klein_base_4b_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 28,
+    "seed": 2026
+  },
+  {
+    "id": "editorial-portrait-85mm",
+    "name": "Editorial Portrait — 85mm f/1.4",
+    "category": "Portrait",
+    "modality": "image",
+    "prompt": "Candid editorial portrait of a weathered ceramic artist in a sunlit Kyoto workshop, natural window sidelight catching dust motes and fine skin texture, shot on Hasselblad X2D 100C, 85mm f/1.4, shallow depth of field, Kodak Portra 400 color science, authentic candid expression, photorealistic",
+    "camera": "Hasselblad X2D · 85mm f/1.4 · Portra 400",
+    "checkpoint": "flux2_klein_4b_bf16",
+    "lora": "",
+    "lora_strength": 0.8,
+    "width": 896,
+    "height": 1152,
+    "steps": 4,
+    "seed": 1042
+  },
+  {
+    "id": "tokyo-rain-automotive",
+    "name": "Automotive Night Rain — Tokyo 35mm",
+    "category": "Automotive",
+    "modality": "image",
+    "prompt": "A cinematic 35mm photograph of a crimson Ferrari F40 parked on a rain-slicked neon Tokyo alley at midnight, crisp wet asphalt reflections of kanji signs, mist rising from warm engine vents, anamorphic lens flare, shot on Leica SL3 35mm f/1.4, Cinestill 800T grain, photorealistic, ultra detailed",
+    "camera": "Leica SL3 · 35mm f/1.4 · Cinestill 800T",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1152,
+    "height": 896,
+    "steps": 8,
+    "seed": 42
+  },
+  {
+    "id": "architectural-brutalist",
+    "name": "Architectural Monograph — 24mm Tilt-Shift",
+    "category": "Architecture",
+    "modality": "image",
+    "prompt": "Architectural photography of a serene concrete and cedar pavilion cantilevered over a misty Norwegian fjord at dawn, crisp rectilinear verticals, calm mirror water reflections, warm interior tungsten glow contrasting cool blue twilight, shot on Phase One IQ4 24mm tilt-shift f/8, magazine editorial",
+    "camera": "Phase One IQ4 · 24mm Tilt-Shift f/8",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1152,
+    "height": 896,
+    "steps": 8,
+    "seed": 2026
+  },
+  {
+    "id": "luxury-watch-macro",
+    "name": "Luxury Product Macro — 100mm Studio",
+    "category": "Product",
+    "modality": "image",
+    "prompt": "Commercial macro studio photograph of a brushed titanium mechanical chronograph watch resting on wet dark slate, dramatic sculpted rim lighting from overhead strip softbox, sapphire crystal anti-reflective glint, microscopic gear detail, shot on Canon R5 100mm macro f/5.6, focus stacked, photorealistic",
+    "camera": "Canon R5 · 100mm Macro f/5.6 · Strip Softbox",
+    "checkpoint": "flux2_klein_4b_bf16",
+    "lora": "",
+    "lora_strength": 0.8,
+    "width": 1024,
+    "height": 1024,
+    "steps": 4,
+    "seed": 777
+  },
+  {
+    "id": "leica-street-doc",
+    "name": "Street Documentary — Rainy Paris 50mm",
+    "category": "Street",
+    "modality": "image",
+    "prompt": "Timeless street documentary photograph of a jazz saxophonist under a warm glowing Paris cafe awning during a light evening rain, wet cobblestones, subtle motion blur of passing umbrellas, Leica M11 50mm Summilux f/1.4, authentic film grain, candid human moment",
+    "camera": "Leica M11 · 50mm Summilux f/1.4",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "zimage-realism-cc12m",
+    "lora_strength": 0.55,
+    "width": 1152,
+    "height": 896,
+    "steps": 8,
+    "seed": 314
+  },
+  {
+    "id": "scifi-cinema-still",
+    "name": "Cinema Sci-Fi Film Still — 65mm IMAX",
+    "category": "Cinema",
+    "modality": "image",
+    "prompt": "Anamorphic 65mm film still of a lone astronaut walking across an obsidian volcanic plain under two pale crescent moons, subtle dust storm catching amber helmet visor lights, Denis Villeneuve cinematography, atmospheric scale, muted naturalistic palette, shot on ARRI Alexa 65",
+    "camera": "ARRI Alexa 65 · Prime DNA 40mm · Naturalistic",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "zimage-arthouse-cinema",
+    "lora_strength": 0.55,
+    "width": 1280,
+    "height": 720,
+    "steps": 8,
+    "seed": 2049
+  },
+  {
+    "id": "typography-poster-swiss",
+    "name": "Swiss Editorial Poster — Bold Typography",
+    "category": "Design",
+    "modality": "image",
+    "prompt": "Minimalist International Typographic Style architectural exhibition poster on textured heavyweight cotton paper, bold black Helvetica headline 'EUREKA 2026' aligned to crisp Swiss grid, burnt vermilion geometric accent circle, raking gallery spotlight, studio photograph",
+    "camera": "Z-Image-Turbo 6B · Swiss Typography · 8 steps",
+    "checkpoint": "z_image_turbo_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 896,
+    "height": 1152,
+    "steps": 8,
+    "seed": 1968
+  },
+  {
+    "id": "flux1-dev-editorial-35mm",
+    "name": "FLUX.1-dev 12B — 19+38 MMDiT Cinema Portrait",
+    "category": "Portrait",
+    "modality": "image",
+    "prompt": "Candid 35mm Leica M11 photograph of an architect sketching blueprints inside a sunlit Nordic timber studio, natural dust motes, authentic skin texture, Kodak Portra 400 color science, shallow f/1.4 bokeh",
+    "camera": "FLUX.1-dev (19+38 MMDiT) · 20 steps · CFG 3.5",
+    "checkpoint": "flux1_dev_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 20,
+    "seed": 1971
+  },
+  {
+    "id": "flux1-schnell-4step-turbo",
+    "name": "FLUX.1-Schnell 12B — 4-Step Distilled Ultra-Fast",
+    "category": "Editorial",
+    "modality": "image",
+    "prompt": "Crisp medium-format architectural photograph of a glass conservatory filled with rare ferns under dramatic overcast Nordic skylight, fine botanical leaf veins, natural film tonality, Hasselblad 80mm f/2.8",
+    "camera": "FLUX.1-Schnell (4-Step Distilled MMDiT) · Zero CFG",
+    "checkpoint": "flux1_schnell_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 4,
+    "seed": 1994
+  },
+  {
+    "id": "sd35-large-mmditx-arch",
+    "name": "SD 3.5 Large MMDiT-X — Dual-Attn Architecture",
+    "category": "Architecture",
+    "modality": "image",
+    "prompt": "Sun-drenched modernist limestone museum atrium with monumental curved skylight casting crisp geometric light ribs across travertine floor, architectural digest photography, 24mm tilt-shift f/8",
+    "camera": "SD 3.5 Large MMDiT-X · Dual Img Attn + QK-Norm",
+    "checkpoint": "sd35_large_mmditx_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 28,
+    "seed": 3501
+  },
+  {
+    "id": "qwen-image-msrope-poster",
+    "name": "Qwen-Image MMDiT — MSRoPE Bilingual Typography",
+    "category": "Design",
+    "modality": "image",
+    "prompt": "Gallery exhibition poster photograph with crisp bilingual typography 'EUREKA FRONTIER / 2026' embossed on heavy archival rag paper, brushed brass caliper beside warm morning shadow",
+    "camera": "Qwen-Image (MSRoPE 2D+Text MMDiT) · 24 steps",
+    "checkpoint": "qwen_image_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 24,
+    "seed": 2026
+  },
+  {
+    "id": "sana-linear-4k-fast",
+    "name": "Sana Linear-DiT 1.6B — 32x DC-AE Ultra-Fast",
+    "category": "Landscape",
+    "modality": "image",
+    "prompt": "Sweeping alpine sunrise over jagged Dolomites limestone spires shrouded in translucent gold mist, razor-sharp distant mountain ridges, medium format digital landscape photograph",
+    "camera": "Sana Linear-Attn + Mix-FFN · 32x DC-AE · 16 steps",
+    "checkpoint": "sana_1600m_linear_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 16,
+    "seed": 1600
+  },
+  {
+    "id": "flux2-kontext-edit-relight",
+    "name": "FLUX.2-Kontext — Identity-Locked Relight & Edit",
+    "category": "Image Edit",
+    "modality": "image",
+    "prompt": "Relight the subject seamlessly with warm golden-hour rim light from camera left and soft cool twilight fill while preserving exact facial identity, clothing folds, and background perspective, Kodak Portra 400 color science, 85mm f/1.4",
+    "camera": "FLUX.2-Kontext Edit · UniPC 12 steps · Dynamic Time-Shift",
+    "checkpoint": "flux2_klein_4b_bf16",
+    "lora": "flux2-consistence-edit-4b",
+    "lora_strength": 0.85,
+    "width": 1024,
+    "height": 1024,
+    "steps": 12,
+    "seed": 2048
+  },
+  {
+    "id": "cinema-video-dolly",
+    "name": "720p24 Cinema — 35mm Orbital Dolly",
+    "category": "Video",
+    "modality": "video",
+    "prompt": "Slow cinematic 35mm orbital camera dolly around a rain-beaded vintage bronze astrolabe glowing softly by candlelight inside an observatory, smooth temporal continuity, shallow focus pull, warm practical tungsten key light, BT.709 24fps",
+    "camera": "Wan 2.2 TI2V-5B · 1280x704 24fps · 30 steps",
+    "checkpoint": "wan2.2_ti2v_5b_fp16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 704,
+    "steps": 30,
+    "seed": 303
+  },
+  {
+    "id": "wan22-hstoric-35mm",
+    "name": "HSToric 1970s 35mm Film — Iceland Coast",
+    "category": "Video",
+    "modality": "video",
+    "prompt": "HST style HD film, sweeping low-altitude aerial camera gliding along wet black volcanic basalt sea cliffs in Iceland at golden sunset, turquoise North Atlantic surf crashing in slow motion, delicate sea mist catching warm amber light, 35mm Kodak film grain",
+    "camera": "Wan 2.2 TI2V-5B · HSToric Color LoRA · 24fps",
+    "checkpoint": "wan2.2_ti2v_5b_fp16",
+    "lora": "wan22-hstoric-color-5b",
+    "lora_strength": 0.85,
+    "width": 1280,
+    "height": 704,
+    "steps": 30,
+    "seed": 42
+  },
+  {
+    "id": "tokyo-neon-i2v-rain",
+    "name": "Neon Alley Rain — Start-Frame I2V",
+    "category": "Video I2V",
+    "modality": "video",
+    "prompt": "Subtle living motion from start frame: shimmering rain streaks falling across glowing Tokyo alley neon signs, steam drifting softly from street grate, wet pavement reflections rippling gently, slow cinematic push-in",
+    "camera": "Wan 2.2 TI2V-5B · I2V Anchor · 24fps",
+    "checkpoint": "wan2.2_ti2v_5b_fp16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 704,
+    "steps": 30,
+    "seed": 808
+  },
+  {
+    "id": "morph-flf2v-bridge",
+    "name": "Start -> End Morph Transition (FLF2V)",
+    "category": "Video FLF2V",
+    "modality": "video",
+    "prompt": "Fluid continuous camera glide seamlessly transitioning from opening frame composition into closing frame geometry, physically coherent lighting evolution, smooth optical flow, zero jump cuts, cinema 35mm",
+    "camera": "Wan 2.2 TI2V-5B · First+Last Frame FLF2V",
+    "checkpoint": "wan2.2_ti2v_5b_fp16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 832,
+    "height": 480,
+    "steps": 30,
+    "seed": 515
+  },
+  {
+    "id": "seamless-ambient-loop",
+    "name": "Locked-Tripod Living Cinemagraph — Tea Steam",
+    "category": "Video Loop",
+    "modality": "video",
+    "prompt": "Hypnotic locked-off tripod cinemagraph of delicate white steam curling upward from a handcrafted black stoneware matcha bowl on a rain-misted cypress windowsill, calm Zen morning light, subtle atmospheric motion",
+    "camera": "Wan 2.2 TI2V-5B · Cinemagraph LoRA · 24fps",
+    "checkpoint": "wan2.2_ti2v_5b_fp16",
+    "lora": "wan22-cinemagraph-5b",
+    "lora_strength": 0.85,
+    "width": 704,
+    "height": 704,
+    "steps": 24,
+    "seed": 108
+  },
+  {
+    "id": "vertical-reel-fashion",
+    "name": "Vertical 9:16 Editorial Fashion Reel",
+    "category": "Video Vertical",
+    "modality": "video",
+    "prompt": "Vertical 9:16 fashion film of silk trench coat billowing in golden hour wind on a brutalist Milan rooftop, medium telephoto 85mm tracking shot, natural film grain, editorial cinema",
+    "camera": "Wan 2.2 TI2V-5B · 704x1280 Vertical 24fps",
+    "checkpoint": "wan2.2_ti2v_5b_fp16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 704,
+    "height": 1280,
+    "steps": 28,
+    "seed": 916
+  },
+  {
+    "id": "hunyuan-video-3d-cinema",
+    "name": "HunyuanVideo 13B — 20+40 Dual+Single 3D MMDiT",
+    "category": "Video",
+    "modality": "video",
+    "prompt": "Anamorphic 35mm cinema tracking shot following a vintage steam locomotive crossing a mist-veiled Scottish highland stone viaduct at dawn, billowing white plumes, golden sidelight, 24fps",
+    "camera": "HunyuanVideo (3D RoPE MMDiT) · 1280x720 24fps",
+    "checkpoint": "hunyuan_video_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 720,
+    "steps": 30,
+    "seed": 8801
+  },
+  {
+    "id": "cogvideox-5b-adaln-motion",
+    "name": "CogVideoX-5B — 3D Expert-AdaLN Fluid Physics",
+    "category": "Video",
+    "modality": "video",
+    "prompt": "High-speed macro cinema shot of molten amber glass being spun and shaped by a master Murano glassblower, glowing incandescent reflections, smooth fluid motion continuity, 24fps",
+    "camera": "CogVideoX-5B (3D Expert-AdaLN DiT) · 720x480",
+    "checkpoint": "cogvideox_5b_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 720,
+    "height": 480,
+    "steps": 28,
+    "seed": 5001
+  },
+  {
+    "id": "wan22-flf2v-i2v-cinema",
+    "name": "Wan 2.2 FLF2V / I2V — Anchored Cinema Dolly Bridge",
+    "category": "Video FLF2V",
+    "modality": "video",
+    "prompt": "Continuous 35mm Steadicam glide bridging opening I2V anchor frame to closing target composition with physically consistent parallax, smooth specular water reflections, and zero temporal flicker, BT.709 24fps",
+    "camera": "Wan 2.2 TI2V-5B · FLF2V/I2V · DPM++ 2M 16 steps",
+    "checkpoint": "wan2.2_ti2v_5b_fp16",
+    "lora": "wan22-hstoric-color-5b",
+    "lora_strength": 0.75,
+    "width": 1280,
+    "height": 704,
+    "steps": 16,
+    "seed": 2216
+  },
+  {
+    "id": "ltx23-audio-to-video-sync",
+    "name": "LTX-2.3 Audio-to-Video — Synchronized Dual-Stream A/V",
+    "category": "Video A/V",
+    "modality": "video",
+    "prompt": "Synchronized audiovisual performance of a jazz drummer playing brushed snare and ride cymbal inside a dimly lit Tokyo vinyl lounge, drumsticks striking bronze cymbals in exact millisecond beat sync with crisp stereo room acoustics, 35mm cinema 24fps",
+    "camera": "LTX-2.3 Dual-Stream A/V · Bidir Cross-Attn · UniPC 16 steps",
+    "checkpoint": "ltx2_5_dual_av_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 704,
+    "steps": 16,
+    "seed": 2308
+  },
+  {
+    "id": "mochi1-asymmdit-cinema-30fps",
+    "name": "Mochi-1 AsymmDiT 10B — Fluid 30fps Motion Cinema",
+    "category": "Video",
+    "modality": "video",
+    "prompt": "Sweeping 30fps tracking shot of a translucent bioluminescent jellyfish pulsing gracefully through deep midnight indigo ocean currents, delicate trailing tentacles catching caustic shafts of moonlight, macro underwater cinema",
+    "camera": "Mochi-1 AsymmDiT 10B · 30fps · UniPC 16 steps",
+    "checkpoint": "mochi1_asymmdit_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 848,
+    "height": 480,
+    "steps": 16,
+    "seed": 3001
+  },
+  {
+    "id": "wan22-vace-depth-control",
+    "name": "Wan 2.2 VACE Control — Depth & Motion-Guided Video",
+    "category": "Video Control",
+    "modality": "video",
+    "prompt": "Depth-locked and motion-conditioned architectural dolly glide through a sunlit concrete museum gallery with geometric shadows sliding smoothly across limestone columns, crisp rectilinear geometry, BT.709 24fps",
+    "camera": "Wan 2.2 VACE Control Branch + MoE · DPM++ 2M 16 steps",
+    "checkpoint": "wan2.2_vace_control_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 704,
+    "steps": 16,
+    "seed": 2244
+  },
+  {
+    "id": "hero-3d-prop",
+    "name": "3D Hero PBR Prop — Espresso Machine",
+    "category": "3D Asset",
+    "modality": "3d",
+    "prompt": "Hand-crafted brushed brass and matte charcoal ceramic lever espresso machine with pressure gauge and walnut portafilter handle, clean watertight silhouette, crisp industrial bevels",
+    "camera": "TRELLIS.2 1.3B · COLOR_0 PBR GLB + 3DGS PLY",
+    "checkpoint": "trellis2_ss_flow_1.3b_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 14,
+    "seed": 77
+  },
+  {
+    "id": "ceramic-teapot-3d",
+    "name": "Sculptural Porcelain Teapot — 3D Asset",
+    "category": "3D Asset",
+    "modality": "3d",
+    "prompt": "Sculptural celadon-glazed stoneware teapot with graceful curved spout and bent smoked bamboo handle, tactile ceramic glaze sheen, clean sculptural proportions",
+    "camera": "TRELLIS.2 1.3B · COLOR_0 Ceramic PBR",
+    "checkpoint": "trellis2_ss_flow_1.3b_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 14,
+    "seed": 777
+  },
+  {
+    "id": "scifi-mecha-helmet-3d",
+    "name": "Hard-Surface Sci-Fi Pilot Helmet — 3D",
+    "category": "3D Game",
+    "modality": "3d",
+    "prompt": "Hard-surface sci-fi orbital pilot helmet in weathered brushed titanium and dark amber visor glass, recessed mechanical vents, symmetric industrial design",
+    "camera": "TRELLIS.2 1.3B · CAD Hard-Surface LoRA",
+    "checkpoint": "trellis2_ss_flow_1.3b_bf16",
+    "lora": "trellis2-hardsurface-cad-lora",
+    "lora_strength": 0.85,
+    "width": 1024,
+    "height": 1024,
+    "steps": 16,
+    "seed": 2099
+  },
+  {
+    "id": "midcentury-chair-3d",
+    "name": "Mid-Century Walnut Lounge Chair — ArchViz",
+    "category": "3D Furniture",
+    "modality": "3d",
+    "prompt": "Danish mid-century sculpted oiled walnut lounge chair with saddle tan leather cushion, clean tapered legs, gallery furniture design",
+    "camera": "TRELLIS.2 1.3B · ArchViz PBR GLB",
+    "checkpoint": "trellis2_ss_flow_1.3b_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 14,
+    "seed": 1958
+  },
+  {
+    "id": "acestep-sft-cinema-score",
+    "name": "ACE-Step SFT 32-Step — Analog Cinema Score",
+    "category": "Music Master",
+    "modality": "music",
+    "prompt": "cinematic analog film score, warm Moog Sub 37 bassline, intimate felt grand piano, lush Juno-106 pad harmonies, expressive solo cello, crisp brushed jazz kit, wide analog console mix, 118 BPM, D minor",
+    "camera": "ACE-Step 1.5 SFT · 32 steps · CFG 3.5 · -13.5 LUFS",
+    "checkpoint": "acestep_v15_sft_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 0,
+    "height": 0,
+    "steps": 32,
+    "seed": 101
+  },
+  {
+    "id": "acestep-sft-ambient-dream",
+    "name": "Ambient Dreamscape — SFT + Ambient LoRA",
+    "category": "Music Ambient",
+    "modality": "music",
+    "prompt": "ambient dreamscape, ethereal tape-loop synth pads, distant felt piano harmonics, subtle modular shimmer reverb, deep warm sub-drone, late-night Nordic cinema atmosphere, 82 BPM, A minor",
+    "camera": "ACE-Step 1.5 SFT · Ambient Dream LoRA · 32 steps",
+    "checkpoint": "acestep_v15_sft_bf16",
+    "lora": "acestep-ambient-dream",
+    "lora_strength": 0.8,
+    "width": 0,
+    "height": 0,
+    "steps": 32,
+    "seed": 820
+  },
+  {
+    "id": "kyoto-lofi-jazzhop",
+    "name": "Kyoto Rain Lo-Fi Jazzhop — Rhodes & Vinyl",
+    "category": "Music",
+    "modality": "music",
+    "prompt": "warm dusty lo-fi jazz hip-hop, mellow Fender Rhodes seventh chords, upright walking bass, swung boom-bap acoustic snare with gentle rain ambience, intimate analog tape saturation, 88 BPM, F major",
+    "camera": "88 BPM · F major · FP32 Oobleck Master",
+    "checkpoint": "acestep_v15_sft_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 0,
+    "height": 0,
+    "steps": 28,
+    "seed": 880
+  },
+  {
+    "id": "indie-vocal-anthem",
+    "name": "Indie Dream-Pop Song — Female Vocals",
+    "category": "Music Vocals",
+    "modality": "music",
+    "prompt": "shimmering indie dream-pop anthem, airy female lead vocals, jangly chorus electric guitar arpeggios, punchy live acoustic drums, warm analog synth pads, driving bassline, 118 BPM, A major",
+    "camera": "118 BPM · A major · Vocal + Instrumental",
+    "checkpoint": "acestep_v15_sft_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 0,
+    "height": 0,
+    "steps": 32,
+    "seed": 404
+  },
+  {
+    "id": "berlin-melodic-techno",
+    "name": "Berlin Melodic Techno — Warehouse 132 BPM",
+    "category": "Music Club",
+    "modality": "music",
+    "prompt": "hypnotic Berlin melodic techno, deep rolling sub-bass, punchy TR-909 kick and crisp offbeat hi-hats, evolving Prophet-6 arpeggiator with cavernous reverb tail, tension build and drop, 132 BPM, C minor",
+    "camera": "132 BPM · C minor · 8-Step Turbo Club Mix",
+    "checkpoint": "acestep_v15_turbo_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 0,
+    "height": 0,
+    "steps": 8,
+    "seed": 132
+  },
+  {
+    "id": "afrobeats-amapiano-groove",
+    "name": "Afrobeats & Amapiano — Log Drum Groove",
+    "category": "Music Groove",
+    "modality": "music",
+    "prompt": "modern Afrobeats Amapiano fusion, bouncy deep log drum bassline, silky electric guitar riffs, shakers and crisp rimshots, lush Rhodes chords, sunlit Lagos rooftop summer energy, 112 BPM, E minor",
+    "camera": "112 BPM · E minor · Naija Legacy LoRA",
+    "checkpoint": "acestep_v15_turbo_bf16",
+    "lora": "acestep-afro-amapiano-nf4",
+    "lora_strength": 0.85,
+    "width": 0,
+    "height": 0,
+    "steps": 8,
+    "seed": 112
+  },
+  {
+    "id": "stable-audio-open-foley-44k",
+    "name": "Stable Audio Open DiT — 44.1kHz Stereo Foley & SFX",
+    "category": "Audio SFX",
+    "modality": "music",
+    "prompt": "crisp binaural field recording of heavy autumn rain pattering on a cedar cabin roof with distant rolling thunder, crackling hearth embers, and delicate wind chimes, 44.1kHz stereo Oobleck Snake master",
+    "camera": "Stable Audio Open 1D DiT · GPU Snake Vocoder · 16 steps",
+    "checkpoint": "stable_audio_open_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 0,
+    "height": 0,
+    "steps": 16,
+    "seed": 4410
+  },
+  {
+    "id": "hidream-i1-moe-photoreal",
+    "name": "HiDream-I1-Dev MoE — Editorial Architecture",
+    "category": "Image MoE",
+    "modality": "image",
+    "prompt": "brutalist travertine cliffside villa cantilevered over calm turquoise Mediterranean cove at golden hour, warm interior architectural lighting, crisp shadows, natural film grain, ultra-sharp editorial photography",
+    "camera": "HiDream-I1-Dev Sparse-MoE MMDiT · UniPC 16 steps",
+    "checkpoint": "hidream_i1_dev_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 16,
+    "seed": 1101
+  },
+  {
+    "id": "cosmos-predict2-world-sim",
+    "name": "Cosmos-Predict2 — Autonomous Robotics World Sim",
+    "category": "Video World",
+    "modality": "video",
+    "prompt": "first-person industrial robotics workbench where a dual-arm dexterous manipulator folds a linen cloth smoothly under overhead softbox lighting, physically consistent cloth dynamics, crisp reflections",
+    "camera": "NVIDIA Cosmos-Predict2 3D World DiT · Causal3D VAE · 24fps",
+    "checkpoint": "cosmos_predict2_video_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 704,
+    "steps": 16,
+    "seed": 2026
+  },
+  {
+    "id": "chroma-flux-krea-editorial",
+    "name": "Chroma / FLUX-Krea — Raw 35mm Street Portrait",
+    "category": "Image Editorial",
+    "modality": "image",
+    "prompt": "candid 35mm Leica M11 street portrait of a violin luthier in a sunlit Milan workshop surrounded by spruce wood shavings and hand planes, authentic skin texture, unpolished documentary realism",
+    "camera": "Chroma / FLUX-Krea Modulated MMDiT · DPM++ 2M 14 steps",
+    "checkpoint": "chroma_flux_krea_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1280,
+    "steps": 14,
+    "seed": 3535
+  },
+  {
+    "id": "seedvr2-4k-video-upscale",
+    "name": "SeedVR2 — 1-Step 4K Cinema Video Super-Res",
+    "category": "Video SR",
+    "modality": "video",
+    "prompt": "1-step diffusion temporal super-resolution restoring razor-sharp 4K film grain, crisp foliage detail, and flicker-free motion coherence on archival 720p wildlife documentary footage",
+    "camera": "SeedVR2 1-Step Video SR DiT · Causal3D Upsampler · 1 step",
+    "checkpoint": "seedvr2_video_sr_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 3840,
+    "height": 2160,
+    "steps": 1,
+    "seed": 4096
+  },
+  {
+    "id": "sana-sprint-2step-realtime-1k",
+    "name": "Sana-Sprint 1.6B — 2-Step Realtime 1024px Photo",
+    "category": "Realtime Image",
+    "modality": "image",
+    "prompt": "Crisp 35mm architectural photograph of a glass-and-basalt coastal observatory in Iceland at subarctic golden hour, clear ocean spray catching low amber sunlight, Leica SL3 28mm f/2, instant 2-step sCM realism",
+    "camera": "Sana-Sprint 1.6B · Linear-DiT + Mix-FFN · 2 steps sCM",
+    "checkpoint": "sana_sprint_1600m_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 2,
+    "seed": 1602
+  },
+  {
+    "id": "causvid-1.3b-4step-stream-rt",
+    "name": "CausVid-1.3B — 4-Step Realtime Streaming Video",
+    "category": "Realtime Video",
+    "modality": "video",
+    "prompt": "Continuous interactive camera glide down a lantern-lit Kyoto alley in light rain, shimmering wet cobblestone reflections and softly swaying paper lanterns, zero drift across streaming 4-frame chunks",
+    "camera": "CausVid-1.3B · 4-Step Block-Causal KV-Ring · W4A8+Sage2",
+    "checkpoint": "causvid_1.3b_rt_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 832,
+    "height": 480,
+    "steps": 4,
+    "seed": 4041
+  },
+  {
+    "id": "causvid-14b-w4a8-cinema-rt",
+    "name": "CausVid-14B W4A8 — 4-Step 1-GPU Streaming Cinema",
+    "category": "Realtime Video",
+    "modality": "video",
+    "prompt": "Anamorphic 35mm continuous tracking shot through a sunlit Mediterranean pine forest opening onto turquoise sea cliffs, fluid handheld cinema motion, packed W4A8 resident on single 24GB GPU",
+    "camera": "CausVid-14B · W4A8 INT4/INT8 + SageAttn-2 · 4 steps",
+    "checkpoint": "causvid_1.3b_rt_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 720,
+    "steps": 4,
+    "seed": 1404
+  },
+  {
+    "id": "framepack-i2v-60s-single-gpu",
+    "name": "FramePack I2V — 60-Second 1-GPU Long Video",
+    "category": "Long Video",
+    "modality": "video",
+    "prompt": "Long-form 60-second anti-drifting I2V sequence of a vintage wooden sailboat tacking smoothly across a misty Nordic archipelago from sunrise through bright morning light, consistent hull and sail continuity",
+    "camera": "FramePack Inverted Context Pyramid · 30fps · 1-GPU 60s",
+    "checkpoint": "framepack_i2v_60s_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 832,
+    "height": 480,
+    "steps": 12,
+    "seed": 6001
+  },
+  {
+    "id": "ltxv-098-distilled-4step-rt",
+    "name": "LTX-Video-0.9.8-Distilled — 4-Step Realtime T2V/I2V",
+    "category": "Realtime Video",
+    "modality": "video",
+    "prompt": "Dynamic 24fps macro tracking shot of espresso crema swirling into cold milk inside a fluted glass tumbler under crisp morning window sidelight, razor-sharp fluid turbulence, 4-step distilled realtime video",
+    "camera": "LTX-Video-0.9.8-Distilled · 4 steps · TaylorSeer + Sage2",
+    "checkpoint": "ltx_video_098_distilled_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1216,
+    "height": 704,
+    "steps": 4,
+    "seed": 9804
+  },
+  {
+    "id": "skyreels-v2-infinite-df",
+    "name": "SkyReels-V2 — Infinite Diffusion-Forcing Film",
+    "category": "Long Video",
+    "modality": "video",
+    "prompt": "Multi-shot continuous narrative tracking shot following a vintage bicycle courier weaving through autumn Prague tram streets at dusk, smooth diffusion-forcing temporal continuity across extended duration",
+    "camera": "SkyReels-V2 Diffusion-Forcing · Causal3D + SpargeAttn",
+    "checkpoint": "skyreels_v2_df_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 960,
+    "height": 544,
+    "steps": 16,
+    "seed": 2027
+  },
+  {
+    "id": "step-video-t2v-high-motion",
+    "name": "Step-Video-T2V — 3D-RoPE High-Motion Action",
+    "category": "Video Action",
+    "modality": "video",
+    "prompt": "High-speed 35mm cinema tracking shot of a rally car drifting across wet gravel switchbacks in Scottish mist, dramatic rooster-tail spray and crisp headlight beams slicing through twilight fog",
+    "camera": "Step-Video-T2V · 3D-RoPE + TaylorSeer 2nd-Order · 12 steps",
+    "checkpoint": "step_video_t2v_30b_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 720,
+    "steps": 12,
+    "seed": 3009
+  },
+  {
+    "id": "wan22-ti2v-5b-realtime-compact",
+    "name": "Wan 2.2 TI2V-5B — Compact 5B Realtime T2V+I2V",
+    "category": "Realtime Video",
+    "modality": "video",
+    "prompt": "Crisp 720p24 dolly push-in on a master watchmaker assembling a gold balance wheel under warm jeweler lamp light, micro-sharp reflections and steady hands, compact 5B dense T2V+I2V W4A8 realtime path",
+    "camera": "Wan 2.2 TI2V-5B Compact · W4A8 + TaylorSeer + Causal3D",
+    "checkpoint": "wan2.2_ti2v_5b_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1280,
+    "height": 704,
+    "steps": 12,
+    "seed": 5022
+  },
+  {
+    "id": "flux1-kontext-multiturn-edit",
+    "name": "FLUX.1-Kontext-Dev — Realtime Multi-Turn Edit",
+    "category": "Image Edit",
+    "modality": "image",
+    "prompt": "Transform the daytime studio portrait seamlessly into moody rain-slicked twilight street lighting with neon reflections on glasses while locking subject identity, hair silhouette, and wardrobe weave verbatim",
+    "camera": "FLUX.1-Kontext-Dev · W4A8 + TaylorSeer + UniPC 10 steps",
+    "checkpoint": "flux1_kontext_dev_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 10,
+    "seed": 1099
+  },
+  {
+    "id": "qwen-image-edit-bilingual-rt",
+    "name": "Qwen-Image-Edit — Realtime Typography & Scene Edit",
+    "category": "Image Edit",
+    "modality": "image",
+    "prompt": "Replace the storefront awning sign cleanly with crisp gold-leaf typography reading 'EUREKA ATELIER 2026' matching exact perspective, brick texture, ambient shadows, and natural 35mm lens depth",
+    "camera": "Qwen-Image-Edit MSRoPE · W4A8 + SageAttn-2 · 10 steps",
+    "checkpoint": "qwen_image_bf16",
+    "lora": "",
+    "lora_strength": 0.0,
+    "width": 1024,
+    "height": 1024,
+    "steps": 10,
+    "seed": 2088
+  }
+];
+
+      function recipeModalityKey(m) {
+        if (m === "music") return "audio";
+        return m;
+      }
+
+      function recipeEndpoint(m) {
+        if (m === "video") return "POST /v1/videos/generations";
+        if (m === "music") return "POST /v1/audio/music";
+        if (m === "3d") return "POST /v1/3d/generations";
+        return "POST /v1/images/generations";
+      }
+
+      function recipeCli(r) {
+        const sub = r.modality === "music" ? "music" : r.modality === "video" ? "video" : r.modality === "3d" ? "3d" : "image";
+        const shortPrompt = r.prompt.length > 96 ? r.prompt.slice(0, 93) + "..." : r.prompt;
+        const safePrompt = shortPrompt.replace(/"/g, '\\"');
+        return `eureka creative ${sub} "${safePrompt}" --model ${r.checkpoint}`;
+      }
+
+      function recipePayload(r) {
+        const p = {
+          recipe_id: r.id,
+          prompt: r.prompt,
+          checkpoint: r.checkpoint,
+          steps: r.steps,
+          seed: r.seed
+        };
+        if (r.width > 0 && r.height > 0) {
+          p.width = r.width;
+          p.height = r.height;
+        }
+        if (r.lora) {
+          p.loras = [{ id: r.lora, strength: r.lora_strength }];
+        }
+        return JSON.stringify(p, null, 2);
+      }
+
+      function recipeMemEstimate(r) {
+        const ck = r.checkpoint || "";
+        if (ck.includes("sana")) return 8;
+        if (ck.includes("stable_audio")) return 8;
+        if (ck.includes("flux2_klein") || ck.includes("acestep")) return 12;
+        if (ck.includes("hunyuan") || ck.includes("ltx2") || ck.includes("mochi1") || ck.includes("hidream") || ck.includes("qwen_image") || ck.includes("cosmos")) return 24;
+        return 16;
+      }
+
+      function recipeBackends(r) {
+        const ck = r.checkpoint || "";
+        if (ck.includes("z_image") || ck.includes("flux2") || ck.includes("flux1") || ck.includes("sana") || ck.includes("wan2.2_ti2v") || ck.includes("ltx2") || ck.includes("acestep") || ck.includes("stable_audio")) {
+          return ["CUDA", "Vulkan", "Metal", "WebGPU"];
+        }
+        return ["CUDA", "Vulkan", "Metal"];
+      }
+
+      function esc(s) {
+        return String(s ?? "")
+          .replace(/&/g, "&amp;")
+          .replace(/</g, "&lt;")
+          .replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;");
+      }
+
+      const state = {
+        surface: "models", // "models" | "recipes"
+        modality: "all",
+        backend: "all",
+        maxMem: 999,
+        query: "",
+        activeId: null,
+        lastTrigger: null
+      };
+
+      const MODEL_MODS = [
+        { key: "all", label: "All" },
+        { key: "llm", label: "LLM" },
+        { key: "image", label: "Image" },
+        { key: "video", label: "Video" },
+        { key: "audio", label: "Audio" },
+        { key: "3d", label: "3D" },
+        { key: "perception", label: "Perception" },
+        { key: "quant", label: "Quant .eukc" }
+      ];
+
+      const RECIPE_MODS = [
+        { key: "all", label: "All Recipes" },
+        { key: "image", label: "Image" },
+        { key: "video", label: "Video" },
+        { key: "audio", label: "Audio & Music" },
+        { key: "3d", label: "3D" }
+      ];
+
+      const searchEl = document.getElementById("catalog-search");
+      const backendEl = document.getElementById("backend-filter");
+      const memEl = document.getElementById("mem-filter");
+      const modalityBarEl = document.getElementById("modality-bar");
+      const theadEl = document.getElementById("catalog-thead");
+      const tbodyEl = document.getElementById("catalog-tbody");
+      const metaEl = document.getElementById("result-meta");
+      const drawerBackdrop = document.getElementById("drawer-backdrop");
+      const drawerEl = document.getElementById("spec-drawer");
+      const drawerKicker = document.getElementById("drawer-kicker");
+      const drawerTitle = document.getElementById("drawer-title");
+      const drawerBody = document.getElementById("drawer-body");
+      const drawerCloseBtn = document.getElementById("drawer-close-btn");
+
+      function renderModalityButtons() {
+        const list = state.surface === "models" ? MODEL_MODS : RECIPE_MODS;
+        if (!list.some((x) => x.key === state.modality)) state.modality = "all";
+        modalityBarEl.innerHTML = list.map((item) => {
+          let count = 0;
+          if (state.surface === "models") {
+            count = item.key === "all" ? MODELS.length : MODELS.filter((m) => m.modality === item.key).length;
+          } else {
+            count = item.key === "all" ? RECIPES.length : RECIPES.filter((r) => recipeModalityKey(r.modality) === item.key).length;
+          }
+          const pressed = state.modality === item.key ? "true" : "false";
+          return `<button type="button" class="modality-btn" data-mod="${item.key}" aria-pressed="${pressed}">${esc(item.label)} <span>${count}</span></button>`;
+        }).join("");
+
+        modalityBarEl.querySelectorAll("[data-mod]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            state.modality = btn.dataset.mod;
+            renderModalityButtons();
+            renderTable();
+          });
+        });
+      }
+
+      function copyWithFeedback(btn, text) {
+        const orig = btn.textContent;
+        const done = () => {
+          btn.textContent = "Copied";
+          setTimeout(() => { btn.textContent = orig; }, 1400);
+        };
+        if (window.EurekaSite && typeof window.EurekaSite.copyText === "function") {
+          Promise.resolve(window.EurekaSite.copyText(text)).then(done).catch(() => {});
+          return;
+        }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(done).catch(() => {});
+        }
+      }
+
+      function openDrawer(kind, item, triggerEl) {
+        state.activeId = item.id;
+        state.lastTrigger = triggerEl || document.activeElement;
+        renderTable();
+
+        if (kind === "model") {
+          drawerKicker.textContent = `${item.pillar} · ${item.alias}`;
+          drawerTitle.textContent = item.name;
+          const compactJson = item.httpJson.replace(/\n\s*/g, " ").replace(/'/g, "'\\''");
+          const port = item.httpEndpoint.startsWith("POST /v1/vision/") || item.httpEndpoint.startsWith("POST /v1/images/") || item.httpEndpoint.startsWith("POST /v1/videos/") || item.httpEndpoint.startsWith("POST /v1/3d/") || item.httpEndpoint.startsWith("POST /v1/audio/music") ? 8080 : 9932;
+          const curlCmd = `curl -s http://127.0.0.1:${port}${item.httpEndpoint.split(" ")[1]} \\\n  -H 'Content-Type: application/json' \\\n  -d '${compactJson}'`;
+          drawerBody.innerHTML = `
+            <p class="drawer-desc">${esc(item.desc)}</p>
+
+            <div>
+              <h3 class="drawer-section-lbl">Verified Hardware Receipt (ddea0b7)</h3>
+              <div class="drawer-receipt-box">
+                <div>${esc(item.receipt)}</div>
+                <div class="drawer-receipt-meta">Source: receipts/v2-frontier-swarm/LEDGER.md · commit ddea0b7</div>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="drawer-section-lbl">Specification &amp; Fit</h3>
+              <table class="drawer-kv">
+                <tbody>
+                  <tr><th>Architecture</th><td>${esc(item.family)}</td></tr>
+                  <tr><th>Parameters</th><td>${esc(item.params)}</td></tr>
+                  <tr><th>Precision</th><td>${esc(item.quant)}</td></tr>
+                  <tr><th>Memory Fit</th><td>${esc(item.vramFit)}</td></tr>
+                  <tr><th>Backends</th><td>${esc(item.backends.join(" · "))}</td></tr>
+                  <tr><th>HTTP Route</th><td>${esc(item.httpEndpoint)}</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div>
+              <h3 class="drawer-section-lbl">CLI Command</h3>
+              <div class="drawer-code-wrap">
+                <div class="drawer-code-head">
+                  <span>shell · eureka cli</span>
+                  <button type="button" class="btn btn-sm" id="drawer-copy-cli">Copy CLI</button>
+                </div>
+                <pre class="drawer-code-pre is-wrap">${esc(item.cli)}</pre>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="drawer-section-lbl">HTTP JSON Request (${esc(item.httpEndpoint)})</h3>
+              <div class="drawer-code-wrap">
+                <div class="drawer-code-head">
+                  <span>application/json</span>
+                  <button type="button" class="btn btn-sm" id="drawer-copy-json">Copy JSON</button>
+                </div>
+                <pre class="drawer-code-pre">${esc(item.httpJson)}</pre>
+              </div>
+            </div>
+
+            <div class="drawer-actions">
+              <button type="button" class="btn btn-primary" id="drawer-copy-curl">Copy cURL</button>
+              ${item.actionHref ? `<a class="btn" href="${esc(item.actionHref)}">${esc(item.actionLabel)}</a>` : ""}
+              ${item.hf ? `<a class="btn" href="${esc(item.hf)}" target="_blank" rel="noopener">Hugging Face ↗</a>` : ""}
+            </div>
+          `;
+          document.getElementById("drawer-copy-cli").addEventListener("click", (e) => copyWithFeedback(e.currentTarget, item.cli));
+          document.getElementById("drawer-copy-json").addEventListener("click", (e) => copyWithFeedback(e.currentTarget, item.httpJson));
+          document.getElementById("drawer-copy-curl").addEventListener("click", (e) => copyWithFeedback(e.currentTarget, curlCmd));
+        } else {
+          const ep = recipeEndpoint(item.modality);
+          const cli = recipeCli(item);
+          const payload = recipePayload(item);
+          const compactPayload = payload.replace(/\n\s*/g, " ").replace(/'/g, "'\\''");
+          const curlCmd = `curl -s http://127.0.0.1:8080${ep.split(" ")[1]} \\\n  -H 'Content-Type: application/json' \\\n  -d '${compactPayload}'`;
+          const resText = item.width > 0 ? `${item.width} x ${item.height}` : "48 / 44.1 kHz Stereo Audio";
+          const loraText = item.lora ? `${item.lora} (strength ${item.lora_strength.toFixed(2)})` : "None (base checkpoint)";
+          drawerKicker.textContent = `Built-In Recipe · ${item.category} · ${item.id}`;
+          drawerTitle.textContent = item.name;
+          drawerBody.innerHTML = `
+            <div>
+              <h3 class="drawer-section-lbl">Verbatim Studio Prompt (creative/ec_recipes.c)</h3>
+              <div class="drawer-prompt-box">${esc(item.prompt)}</div>
+            </div>
+
+            <div>
+              <h3 class="drawer-section-lbl">Recipe Parameters</h3>
+              <table class="drawer-kv">
+                <tbody>
+                  <tr><th>Recipe ID</th><td>${esc(item.id)}</td></tr>
+                  <tr><th>Checkpoint</th><td>${esc(item.checkpoint)}</td></tr>
+                  <tr><th>Pipeline Note</th><td>${esc(item.camera)}</td></tr>
+                  <tr><th>LoRA Adapter</th><td>${esc(loraText)}</td></tr>
+                  <tr><th>Output Spec</th><td>${esc(resText)}</td></tr>
+                  <tr><th>Steps / Seed</th><td>${item.steps} steps · seed ${item.seed}</td></tr>
+                  <tr><th>Est. Memory</th><td>Fits ${recipeMemEstimate(item)} GB+ · ${esc(recipeBackends(item).join(" · "))}</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div>
+              <h3 class="drawer-section-lbl">CLI Command</h3>
+              <div class="drawer-code-wrap">
+                <div class="drawer-code-head">
+                  <span>shell · eureka creative</span>
+                  <button type="button" class="btn btn-sm" id="drawer-copy-cli">Copy CLI</button>
+                </div>
+                <pre class="drawer-code-pre is-wrap">${esc(cli)}</pre>
+              </div>
+            </div>
+
+            <div>
+              <h3 class="drawer-section-lbl">HTTP JSON Request (${esc(ep)})</h3>
+              <div class="drawer-code-wrap">
+                <div class="drawer-code-head">
+                  <span>application/json</span>
+                  <button type="button" class="btn btn-sm" id="drawer-copy-json">Copy JSON</button>
+                </div>
+                <pre class="drawer-code-pre">${esc(payload)}</pre>
+              </div>
+            </div>
+
+            <div class="drawer-actions">
+              <button type="button" class="btn btn-primary" id="drawer-copy-curl">Copy cURL</button>
+              <a class="btn" href="./studio.html#bridge">Run via Local Bridge →</a>
+            </div>
+          `;
+          document.getElementById("drawer-copy-cli").addEventListener("click", (e) => copyWithFeedback(e.currentTarget, cli));
+          document.getElementById("drawer-copy-json").addEventListener("click", (e) => copyWithFeedback(e.currentTarget, payload));
+          document.getElementById("drawer-copy-curl").addEventListener("click", (e) => copyWithFeedback(e.currentTarget, curlCmd));
+        }
+
+        drawerBackdrop.hidden = false;
+        drawerEl.hidden = false;
+        requestAnimationFrame(() => {
+          drawerEl.dataset.open = "true";
+          drawerCloseBtn.focus();
+        });
+      }
+
+      function closeDrawer() {
+        if (drawerEl.dataset.open !== "true") return;
+        drawerEl.dataset.open = "false";
+        drawerBackdrop.hidden = true;
+        setTimeout(() => {
+          if (drawerEl.dataset.open === "false") drawerEl.hidden = true;
+        }, 190);
+        const prev = state.lastTrigger;
+        state.activeId = null;
+        renderTable();
+        if (prev && typeof prev.focus === "function" && document.contains(prev)) {
+          prev.focus();
+        }
+      }
+
+      function renderTable() {
+        const q = state.query.trim().toLowerCase();
+
+        if (state.surface === "models") {
+          const filtered = MODELS.filter((m) => {
+            if (state.modality !== "all" && m.modality !== state.modality) return false;
+            if (state.backend !== "all" && !m.backends.includes(state.backend)) return false;
+            if (m.mem > state.maxMem) return false;
+            if (q) {
+              const hay = `${m.name} ${m.id} ${m.alias} ${m.pillar} ${m.family} ${m.params} ${m.quant} ${m.receipt} ${m.desc}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
+
+          metaEl.textContent = `Showing ${filtered.length} of ${MODELS.length} models & architectures`;
+          theadEl.innerHTML = `
+            <tr>
+              <th>Model / Architecture</th>
+              <th>Modality</th>
+              <th>Quant &amp; Fit</th>
+              <th>Measured Receipt</th>
+              <th class="col-num">Spec</th>
+            </tr>
+          `;
+
+          if (!filtered.length) {
+            tbodyEl.innerHTML = `<tr><td colspan="5" class="empty-row">No models match the active search, backend, or memory filters.</td></tr>`;
+            return;
+          }
+
+          tbodyEl.innerHTML = filtered.map((m) => `
+            <tr class="${state.activeId === m.id ? "is-active" : ""}">
+              <td>
+                <button type="button" class="row-title-btn" data-open-model="${esc(m.id)}">${esc(m.name)}</button>
+                <div class="row-sub">${esc(m.family)}</div>
+              </td>
+              <td>
+                <div class="row-tags">
+                  <span class="tag-mono${m.modality === "perception" ? " is-accent" : ""}">${esc(m.pillar)}</span>
+                  <span class="tag-mono">${m.backends.length} backends</span>
+                </div>
+              </td>
+              <td>
+                <div class="row-receipt">${esc(m.quant)}</div>
+                <div class="row-sub">Fits ${m.mem} GB+ · ${esc(m.params)}</div>
+              </td>
+              <td>
+                <div class="row-receipt">${esc(m.shortReceipt)}</div>
+                <div class="row-sub">${esc(m.backends.join(" · "))}</div>
+              </td>
+              <td class="col-num">
+                <div class="row-actions">
+                  ${m.modality === "perception" ? `<a class="btn btn-sm" href="${esc(m.actionHref || "./vision.html")}">Vision</a>` : ""}
+                  <button type="button" class="btn btn-sm" data-open-model="${esc(m.id)}">Inspect</button>
+                </div>
+              </td>
+            </tr>
+          `).join("");
+
+          tbodyEl.querySelectorAll("[data-open-model]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const item = MODELS.find((x) => x.id === btn.dataset.openModel);
+              if (item) openDrawer("model", item, btn);
+            });
+          });
+        } else {
+          const filtered = RECIPES.filter((r) => {
+            const mk = recipeModalityKey(r.modality);
+            const mem = recipeMemEstimate(r);
+            const bks = recipeBackends(r);
+            if (state.modality !== "all" && mk !== state.modality) return false;
+            if (state.backend !== "all" && !bks.includes(state.backend)) return false;
+            if (mem > state.maxMem) return false;
+            if (q) {
+              const hay = `${r.id} ${r.name} ${r.category} ${r.modality} ${r.checkpoint} ${r.lora} ${r.camera} ${r.prompt}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
+
+          metaEl.textContent = `Showing ${filtered.length} of ${RECIPES.length} built-in recipes (creative/ec_recipes.c)`;
+          theadEl.innerHTML = `
+            <tr>
+              <th>Recipe Title &amp; Prompt</th>
+              <th>Category</th>
+              <th>Checkpoint &amp; LoRA</th>
+              <th class="col-num">Resolution · Steps</th>
+              <th class="col-num">Spec</th>
+            </tr>
+          `;
+
+          if (!filtered.length) {
+            tbodyEl.innerHTML = `<tr><td colspan="5" class="empty-row">No recipes match the active filters.</td></tr>`;
+            return;
+          }
+
+          tbodyEl.innerHTML = filtered.map((r) => {
+            const res = r.width > 0 ? `${r.width}x${r.height}` : "Stereo Audio";
+            return `
+              <tr class="${state.activeId === r.id ? "is-active" : ""}">
+                <td>
+                  <button type="button" class="row-title-btn" data-open-recipe="${esc(r.id)}">${esc(r.name)}</button>
+                  <div class="recipe-prompt-preview">${esc(r.prompt.length > 130 ? r.prompt.slice(0, 127) + "..." : r.prompt)}</div>
+                </td>
+                <td>
+                  <div class="row-tags">
+                    <span class="tag-mono is-accent">${esc(r.modality === "music" ? "audio" : r.modality)}</span>
+                    <span class="tag-mono">${esc(r.category)}</span>
+                  </div>
+                </td>
+                <td>
+                  <div class="row-receipt">${esc(r.checkpoint)}</div>
+                  <div class="row-sub">${r.lora ? esc("LoRA: " + r.lora + " (" + r.lora_strength.toFixed(2) + ")") : esc(r.camera)}</div>
+                </td>
+                <td class="col-num">
+                  <div>${esc(res)}</div>
+                  <div class="row-sub">${r.steps} steps · seed ${r.seed}</div>
+                </td>
+                <td class="col-num">
+                  <div class="row-actions">
+                    <button type="button" class="btn btn-sm" data-open-recipe="${esc(r.id)}">Inspect</button>
+                  </div>
+                </td>
+              </tr>
+            `;
+          }).join("");
+
+          tbodyEl.querySelectorAll("[data-open-recipe]").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const item = RECIPES.find((x) => x.id === btn.dataset.openRecipe);
+              if (item) openDrawer("recipe", item, btn);
+            });
+          });
+        }
+      }
+
+      function setSurface(surface) {
+        state.surface = surface;
+        state.modality = "all";
+        document.querySelectorAll("[data-surface]").forEach((t) => {
+          const active = t.dataset.surface === surface;
+          t.setAttribute("aria-selected", active ? "true" : "false");
+        });
+        document.getElementById("panel-catalog").setAttribute(
+          "aria-labelledby",
+          surface === "models" ? "tab-models" : "tab-recipes"
+        );
+        renderModalityButtons();
+        renderTable();
+      }
+
+      document.getElementById("count-models-tab").textContent = String(MODELS.length);
+      document.getElementById("count-recipes-tab").textContent = String(RECIPES.length);
+
+      document.querySelectorAll("[data-surface]").forEach((btn) => {
+        btn.addEventListener("click", () => setSurface(btn.dataset.surface));
+        btn.addEventListener("keydown", (e) => {
+          if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            e.preventDefault();
+            const next = state.surface === "models" ? "recipes" : "models";
+            setSurface(next);
+            document.getElementById(next === "models" ? "tab-models" : "tab-recipes").focus();
+          }
+        });
+      });
+
+      searchEl.addEventListener("input", () => { state.query = searchEl.value; renderTable(); });
+      backendEl.addEventListener("change", () => { state.backend = backendEl.value; renderTable(); });
+      memEl.addEventListener("change", () => { state.maxMem = Number(memEl.value) || 999; renderTable(); });
+      document.getElementById("reset-filters-btn").addEventListener("click", () => {
+        state.modality = "all";
+        state.backend = "all";
+        state.maxMem = 999;
+        state.query = "";
+        searchEl.value = "";
+        backendEl.value = "all";
+        memEl.value = "999";
+        renderModalityButtons();
+        renderTable();
+      });
+
+      drawerCloseBtn.addEventListener("click", closeDrawer);
+      drawerBackdrop.addEventListener("click", closeDrawer);
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" && drawerEl.dataset.open === "true") {
+          e.preventDefault();
+          closeDrawer();
+        }
+      });
+
+      if (location.hash === "#recipes") {
+        setSurface("recipes");
+      } else {
+        renderModalityButtons();
+        renderTable();
+      }
+      window.addEventListener("hashchange", () => {
+        if (location.hash === "#recipes") setSurface("recipes");
+      });
+    })();
+  </script>
+</body>
+</html>

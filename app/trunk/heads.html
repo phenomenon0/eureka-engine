@@ -1,0 +1,40 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>decision heads in the page</title></head>
+<body style="background:#111;color:#ddd;font:13px ui-monospace,monospace;white-space:pre-wrap">
+<div id="st">loading…</div><div id="out"></div>
+<script>
+// heads.html (M2W): the gate harness for the in-page decision heads (clef 9B desk, openjev 0.8B pocket).
+//   ?m=<gguf under /models/>  &bodies=<url of a JSONL of {id, req}>  &from=0 &to=250  [&keep=1]
+// leaves window.__smoke.result = {open, ua, cases: [{id, answers, usage, stats}]} and sets document.title = "DONE".
+window.__smoke = { errors: [], result: null, progress: 0 };
+addEventListener("error", e => __smoke.errors.push(String(e.message)));
+addEventListener("unhandledrejection", e => __smoke.errors.push(String(e.reason?.stack ?? e.reason)));
+window.Module = { locateFile: (p) => "/engine/" + p };
+window.__tokReady = new Promise(r => { Module.onRuntimeInitialized = r; });
+</script>
+<script src="/engine/tok.js"></script>
+<script type="module">
+import { clef_tokenizer, ClefDecider } from "./clef_session.js";
+import { OpenjevDecider } from "./openjev_session.js";
+import { gguf_read } from "../engine/gguf.js";
+const q = new URLSearchParams(location.search), st = document.getElementById("st");
+const url = "/models/" + q.get("m");
+const read = async (o, n) => { const r = await fetch(url, { headers: { range: `bytes=${o}-${o + n - 1}` } }); if (r.status !== 206) throw new Error("range read " + r.status); return new Uint8Array(await r.arrayBuffer()); };
+try {
+  await __tokReady;
+  const encode = await clef_tokenizer(), g = await gguf_read(read), a = g.kv["general.architecture"];
+  const d = a === "clef" ? new ClefDecider() : new OpenjevDecider();
+  const hurl = q.get("head"), hread = hurl ? async (o, n) => { const r = await fetch(hurl, { headers: { range: `bytes=${o}-${o + n - 1}` } }); if (r.status !== 206) throw new Error("head range read " + r.status); return new Uint8Array(await r.arrayBuffer()); } : null;
+  const open = await d.open(read, { ctx: Number(q.get("ctx") ?? 4096), encode, gguf: g, headRead: hread, onProgress: ({ done, total }) => { st.textContent = `loading: ${(done / 1e9).toFixed(2)} / ${(total / 1e9).toFixed(2)} GB`; } });
+  window.decide = (body, o) => d.decide(body, o);
+  const rows = q.has("bodies") ? (await (await fetch(q.get("bodies"))).text()).trim().split("\n").map(l => JSON.parse(l)).slice(Number(q.get("from") ?? 0), Number(q.get("to") ?? 1e9)) : [], res = [];
+  for (const [i, k] of rows.entries()) {
+    st.textContent = `ready (open ${(open.open_ms / 1000).toFixed(1)} s) — ${i + 1}/${rows.length}: ${k.id}`; __smoke.progress = i + 1;
+    try { res.push({ id: k.id, ...(await d.decide(k.req)) }); } catch (err) { res.push({ id: k.id, error: String(err.message ?? err) }); }
+  }
+  __smoke.result = { open, ua: navigator.userAgent, cases: res };
+  st.textContent = `done — ${res.length} item(s)`;
+  if (q.get("keep") !== "1") d.free();
+} catch (err) { __smoke.errors.push(String(err.stack ?? err)); st.textContent = "ERROR " + (err.stack ?? err); __smoke.result = { error: String(err.message ?? err) }; }
+document.title = "DONE";
+</script></body></html>

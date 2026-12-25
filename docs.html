@@ -1,0 +1,1018 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Documentation — Eureka Engine v2</title>
+  <meta name="description" content="Complete Eureka Engine v2 engineering reference: Quick Install, eureka serve (Qwen3.5/Qwen4, Inkling .eukc/.strata, Gemma-4-26B-A4B MoE), Real HF CUDA Vision (SAM-ViT, SlimSAM, Depth-Anything-V2, YOLOS), Wan 2.2 HD &amp; LTX-2.3 Creative Studio, .eukc v1 quant, and Cross-Platform Build Matrix." />
+  <link rel="canonical" href="https://omenworks.dev/eureka-engine/docs.html" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500&display=swap" />
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("eureka-theme"); } catch (_) {}
+      document.documentElement.dataset.theme = saved === "dark" ? "dark" : "light";
+    })();
+  </script>
+  <link rel="stylesheet" href="./site.css" />
+  <style>
+    /* Page-scoped Swiss Engineering Reference styles (100% locked site.css tokens) */
+    .docs-layout {
+      max-width: var(--max-w, 1200px);
+      margin: 0 auto;
+      padding: 36px 24px 80px;
+      display: grid;
+      grid-template-columns: 244px minmax(0, 1fr);
+      gap: 48px;
+      align-items: start;
+    }
+
+    .docs-sidebar {
+      position: sticky;
+      top: calc(var(--nav-h, 56px) + 20px);
+      padding-right: 16px;
+      border-right: 1px solid var(--rule);
+    }
+    .docs-search-wrap {
+      margin-bottom: 16px;
+    }
+    .docs-search-wrap .input {
+      width: 100%;
+      height: 34px;
+      border-radius: var(--r, 2px);
+    }
+    .docs-group {
+      margin-bottom: 18px;
+    }
+    .docs-group:last-child {
+      margin-bottom: 0;
+    }
+    .docs-group-title {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--ink-muted);
+      margin-bottom: 6px;
+      padding-left: 8px;
+    }
+    .docs-toc-link {
+      display: block;
+      padding: 5px 8px;
+      border-left: 2px solid transparent;
+      border-radius: var(--r, 2px);
+      font-size: 13.5px;
+      font-weight: 400;
+      color: var(--ink-muted);
+      text-decoration: none;
+      transition: color 120ms ease, background 120ms ease, border-color 120ms ease;
+    }
+    .docs-toc-link:hover {
+      color: var(--ink);
+      background: var(--surface-2);
+    }
+    .docs-toc-link.active {
+      color: var(--accent);
+      border-left-color: var(--accent);
+      background: var(--accent-soft);
+      font-weight: 500;
+    }
+    .docs-toc-link:focus-visible {
+      outline: var(--focus-ring, 2px solid var(--accent));
+      outline-offset: 2px;
+    }
+
+    /* Mobile Collapsible TOC (<details>, zero cramped scrollbox) */
+    .mobile-toc {
+      display: none;
+      margin-bottom: 24px;
+      border: 1px solid var(--rule-strong, var(--rule));
+      border-radius: var(--r, 2px);
+      background: var(--surface);
+    }
+    .mobile-toc summary {
+      list-style: none;
+      padding: 10px 14px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--ink);
+      cursor: pointer;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .mobile-toc summary::-webkit-details-marker { display: none; }
+    .mobile-toc summary::after {
+      content: "+";
+      font-family: var(--font-mono);
+      color: var(--accent);
+      font-size: 14px;
+    }
+    .mobile-toc[open] summary::after {
+      content: "−";
+    }
+    .mobile-toc[open] summary {
+      border-bottom: 1px solid var(--rule);
+    }
+    .mobile-toc-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 2px;
+      padding: 8px;
+    }
+    .mobile-toc-grid a {
+      display: block;
+      padding: 7px 8px;
+      font-size: 13px;
+      color: var(--ink-muted);
+      text-decoration: none;
+      border-radius: var(--r, 2px);
+    }
+    .mobile-toc-grid a:hover {
+      background: var(--surface-2);
+      color: var(--ink);
+    }
+
+    /* Docs Article Content */
+    .docs-article {
+      min-width: 0;
+      max-width: 820px;
+    }
+    .docs-article section[id] {
+      scroll-margin-top: calc(var(--nav-h, 56px) + 24px);
+      padding-bottom: 34px;
+      margin-bottom: 34px;
+      border-bottom: 1px solid var(--rule);
+    }
+    .docs-article section[id]:last-child {
+      border-bottom: none;
+      margin-bottom: 0;
+      padding-bottom: 0;
+    }
+    .docs-eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 10px;
+    }
+    .docs-eyebrow::before {
+      content: "";
+      width: 5px;
+      height: 5px;
+      background: var(--accent);
+      display: inline-block;
+    }
+    .docs-article h1 {
+      margin: 0 0 12px;
+      font-size: clamp(30px, 3.8vw, 44px);
+      font-weight: 400;
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+    .docs-article h2 {
+      margin: 0 0 12px;
+      font-size: 22px;
+      font-weight: 500;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .docs-article h3 {
+      margin: 20px 0 8px;
+      font-size: 15px;
+      font-weight: 500;
+      color: var(--ink);
+      letter-spacing: -0.01em;
+    }
+    .docs-article p,
+    .docs-article li {
+      font-size: 14.5px;
+      line-height: 1.62;
+      color: var(--ink-soft, var(--ink-muted));
+    }
+    .docs-article p {
+      margin: 0 0 12px;
+    }
+    .docs-article ul {
+      margin: 8px 0 14px;
+      padding-left: 20px;
+    }
+    .docs-article li {
+      margin-bottom: 5px;
+    }
+    .docs-article a.inline-link {
+      color: var(--accent);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+    }
+    .docs-article code:not(pre code) {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      background: var(--surface-2);
+      border: 1px solid var(--rule);
+      border-radius: var(--r, 2px);
+      padding: 1px 5px;
+      color: var(--ink);
+      overflow-wrap: anywhere;
+      word-break: break-word;
+    }
+    .docs-article .metric-mono {
+      font-family: var(--font-mono);
+      font-size: 0.92em;
+      color: var(--ink);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    .docs-article .head-cta-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 16px;
+      margin-top: 18px;
+    }
+    .docs-article .quiet-link {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--ink-muted);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      transition: color 120ms ease;
+    }
+    .docs-article .quiet-link:hover {
+      color: var(--accent);
+    }
+
+    /* Warm-stone Light / Obsidian Dark Code Blocks with Header + Copy */
+    .doc-code {
+      margin: 12px 0 16px;
+      border: 1px solid var(--rule-strong, var(--rule));
+      border-radius: var(--r, 2px);
+      overflow: hidden;
+      background: var(--code-bg);
+    }
+    .doc-code-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 12px;
+      background: var(--surface-2);
+      border-bottom: 1px solid var(--rule);
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--ink-muted);
+    }
+    .doc-code pre {
+      margin: 0;
+      padding: 13px 14px;
+      background: var(--code-bg);
+      color: var(--code-ink);
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      line-height: 1.6;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    /* Clean 1px-ruled Spec Tables */
+    .doc-table-wrap {
+      width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      border: 1px solid var(--rule);
+      border-radius: var(--r, 2px);
+      background: var(--surface);
+      margin: 14px 0 18px;
+    }
+    .doc-table {
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 13px;
+      min-width: 560px;
+    }
+    .doc-table th {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--ink-muted);
+      background: var(--surface-2);
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--rule-strong, var(--rule));
+      white-space: nowrap;
+    }
+    .doc-table td {
+      padding: 9px 12px;
+      border-bottom: 1px solid var(--rule);
+      vertical-align: top;
+      color: var(--ink);
+      line-height: 1.5;
+    }
+    .doc-table tbody tr:last-child td {
+      border-bottom: none;
+    }
+    .doc-table td.mono-cell {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .method-tag {
+      display: inline-block;
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 1px 5px;
+      border: 1px solid var(--accent);
+      border-radius: var(--r, 2px);
+      color: var(--accent);
+      background: var(--accent-soft);
+      margin-right: 4px;
+    }
+
+    .callout-note {
+      padding: 12px 14px;
+      border: 1px solid var(--rule);
+      border-left: 3px solid var(--accent);
+      border-radius: var(--r, 2px);
+      background: var(--surface);
+      font-size: 13.5px;
+      line-height: 1.55;
+      color: var(--ink-soft, var(--ink));
+      margin: 14px 0;
+    }
+    .callout-note strong {
+      color: var(--ink);
+    }
+
+    @media (max-width: 960px) {
+      .docs-layout {
+        grid-template-columns: 1fr;
+        gap: 0;
+        padding: 24px 16px 64px;
+      }
+      .docs-sidebar {
+        display: none;
+      }
+      .mobile-toc {
+        display: block;
+      }
+      .docs-article {
+        max-width: 100%;
+      }
+    }
+    @media (max-width: 520px) {
+      .mobile-toc-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+  </style>
+</head>
+<body data-page="docs">
+  <header class="site-nav">
+    <div class="nav-inner">
+      <div class="nav-left">
+        <a class="omen-crumb" href="https://omenworks.dev/">← OmenWorks</a>
+        <a class="brand-link" href="./index.html">
+          <svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">
+            <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="2" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M6.5 7H17.5M6.5 12H14.5M6.5 17H17.5M6.5 7V17" stroke="currentColor" stroke-width="1.5" stroke-linecap="square"/>
+            <rect x="15.5" y="10.5" width="3" height="3" fill="var(--accent)"/>
+          </svg>
+          <span>Eureka</span>
+          <span class="brand-ver">v2</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="./index.html" data-nav="home">Home</a>
+          <a href="./models.html" data-nav="models">Models</a>
+          <a href="./vision.html" data-nav="vision">Vision</a>
+          <a href="./stage.html" data-nav="stage">Dev Stage</a>
+          <a href="./studio.html" data-nav="studio">Studio</a>
+          <a href="./docs.html" data-nav="docs" class="active" aria-current="page">Docs</a>
+          <a href="https://omenworks.dev/downloads" data-nav="downloads">Downloads</a>
+          <a href="./app/" data-nav="app">Try App</a>
+        </nav>
+      </div>
+      <div class="nav-right">
+        <a class="nav-ext" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+        <button class="btn btn-sm btn-theme" type="button" data-theme-toggle aria-label="Toggle color theme" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+    <nav class="mobile-subnav" aria-label="Mobile navigation">
+      <a href="./index.html" data-nav="home">Home</a>
+      <a href="./models.html" data-nav="models">Models</a>
+      <a href="./vision.html" data-nav="vision">Vision</a>
+      <a href="./stage.html" data-nav="stage">Stage</a>
+      <a href="./studio.html" data-nav="studio">Studio</a>
+      <a href="./docs.html" data-nav="docs" class="active" aria-current="page">Docs</a>
+      <a href="./app/" data-nav="app">App</a>
+    </nav>
+  </header>
+
+  <div class="docs-layout">
+    <aside class="docs-sidebar" aria-label="Documentation table of contents">
+      <div class="docs-search-wrap">
+        <label for="docs-filter" style="position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);">Filter documentation sections</label>
+        <input class="input" id="docs-filter" type="search" placeholder="Filter sections… (/)" />
+      </div>
+
+      <div class="docs-group">
+        <div class="docs-group-title">Getting Started</div>
+        <a class="docs-toc-link active" href="#introduction">Overview</a>
+        <a class="docs-toc-link" href="#installation">Quick Install</a>
+        <a class="docs-toc-link" href="#quickstart">Quickstart &amp; Cache</a>
+      </div>
+
+      <div class="docs-group">
+        <div class="docs-group-title">CLI &amp; Server</div>
+        <a class="docs-toc-link" href="#serve">eureka serve (Qwen4, Inkling, Gemma-4 exp.)</a>
+        <a class="docs-toc-link" href="#vision-cli">eureka vision CLI (17 Paradigms)</a>
+        <a class="docs-toc-link" href="#creative-cli">Creative Studio (28 Arch / 55 Recipes)</a>
+        <a class="docs-toc-link" href="#quant-eukc">eureka repack &amp; .eukc v1 Quant</a>
+      </div>
+
+      <div class="docs-group">
+        <div class="docs-group-title">HTTP Protocols</div>
+        <a class="docs-toc-link" href="#api">API Route Index</a>
+        <a class="docs-toc-link" href="#api-schemas">Request &amp; Response Schemas</a>
+        <a class="docs-toc-link" href="#agents">Coding Agents &amp; Decision API</a>
+      </div>
+
+      <div class="docs-group">
+        <div class="docs-group-title">Architecture &amp; Proofs</div>
+        <a class="docs-toc-link" href="#backends">5-Backend Build Matrix</a>
+        <a class="docs-toc-link" href="#security">Tolerance &amp; Security Gate</a>
+        <a class="docs-toc-link" href="#chronicle">Campaign Chronicle (Ed. 2)</a>
+      </div>
+    </aside>
+
+    <main class="docs-article">
+      <details class="mobile-toc">
+        <summary>On this page (13 sections)</summary>
+        <nav class="mobile-toc-grid" aria-label="Mobile table of contents">
+          <a href="#introduction">01 · Overview</a>
+          <a href="#installation">02 · Quick Install</a>
+          <a href="#quickstart">03 · Quickstart</a>
+          <a href="#serve">04 · eureka serve</a>
+          <a href="#vision-cli">05 · eureka vision CLI</a>
+          <a href="#creative-cli">06 · Creative Studio</a>
+          <a href="#quant-eukc">07 · .eukc &amp; repack</a>
+          <a href="#api">08 · API Route Index</a>
+          <a href="#api-schemas">09 · HTTP Schemas</a>
+          <a href="#agents">10 · Agents &amp; Decision</a>
+          <a href="#backends">11 · 5-Backend Matrix</a>
+          <a href="#security">12 · Security Gate</a>
+          <a href="#chronicle">13 · Campaign Chronicle</a>
+        </nav>
+      </details>
+
+      <!-- 01 · INTRODUCTION -->
+      <section id="introduction">
+        <div class="docs-eyebrow">Engineering Reference · Eureka Engine v2 (main · 112-Case 0-OOM Verified)</div>
+        <h1>Documentation</h1>
+        <p>
+          <strong>Eureka Engine v2</strong> is a zero-Python, zero-cuBLAS, zero-ggml, zero-ONNX native AI runtime written in C11, CUDA PTX, SPIR-V 1.3 Vulkan, Metal 4 MSL, WebGPU WGSL, and Rust. Verified across a <strong>112-case 0-OOM live RTX 3090 corpus</strong> (<code>102</code> pass, <code>68/80</code> Opus quality PASS, <code>2,536/2,536</code> Bend App tests), one CLI binary (<code>eureka</code>) and two focused local servers (<code>llb-serve</code> on <code>:8080</code> and <code>eureka-creative-serve</code> on <code>:8099</code>) expose all modalities over localhost HTTP:
+        </p>
+        <ul>
+          <li><strong>LLMs &amp; MoE</strong> — <strong>Inkling 2 Mini</strong> <span class="metric-mono">.eukc</span> (<span class="metric-mono">296.4 tok/s</span> live Bend App, Opus 9.62) &amp; <span class="metric-mono">.strata</span> (<span class="metric-mono">214.5 tok/s</span> live / <span class="metric-mono">240.8</span> raw C DSpark / <span class="metric-mono">156.5</span> Vulkan 1.3), <strong>Gemma-4-26B-A4B MoE</strong> (<span class="metric-mono">142.1 tok/s</span> live, Opus 9.62; dense/PLE variants cleanly refused upfront), <strong>Qwen3.5</strong> (<code>0.8B</code>→<code>35B-A3B</code>: <span class="metric-mono">1,244</span>→<span class="metric-mono">37.4</span>/<span class="metric-mono">148.7 tok/s</span> + VLM), and <strong>Qwen4-35B-A3B</strong> (<span class="metric-mono">214.9</span> B=1 · <span class="metric-mono">505–520</span> lossless MTP · <span class="metric-mono">5,512</span> pp2048).</li>
+          <li><strong>Creative Studio</strong> — <strong>Wan 2.2 TI2V-5B HD</strong> (<span class="metric-mono">1280×704 49f@24fps</span> default, <span class="metric-mono">35.4 dB</span> I2V VAE PSNR, 0% stretch, <span class="metric-mono">6.6–7×</span> warm DiT speedup), <strong>LTX-2.3-22B Joint A/V</strong> (<span class="metric-mono">49/49</span> frames + 48 kHz synced audio), <strong>FLUX.2 Klein/Base</strong>, <strong>Z-Image-Turbo + LoRA</strong>, <strong>ACE-Step 1.5 SFT/Turbo</strong>, <strong>TRELLIS.2 3D</strong>, and <strong>ComfyUI Flows</strong> across 28 HF architectures &amp; 55 recipes.</li>
+          <li><strong>Real HF CUDA Vision</strong> — Direct Hugging Face safetensors execution of <strong>SAM-ViT-Large/Base</strong>, <strong>SlimSAM-50/77</strong>, <strong>Depth-Anything-V2-Small/Base</strong>, and <strong>YOLOS-Small/Tiny</strong> with fused 2D rel-pos HMMA FA2 beating PyTorch 2.11+cu128 (up to <span class="metric-mono">9.48×</span> Eager / <span class="metric-mono">3.83×</span> <code>torch.compile</code> on SlimSAM-77; <span class="metric-mono">1.76×</span>/<span class="metric-mono">1.29×</span> on SAM-ViT-Large; <span class="metric-mono">2.74×</span>/<span class="metric-mono">1.25×</span> on YOLOS-Small) + <code>/v1/vision/unload</code>.</li>
+          <li><strong>Novel <code>.eukc</code> v1 Quantization &amp; Dev Stage</strong> — <code>EUQ-iMix</code>, <code>EUQ-H4</code> (835.5 GB/s), <code>EUQ-LoopMix</code>, <code>EUQ-SVD4</code> (344.7 TOPS core), <code>EUQ-MM4</code> (3.50–3.73× mmproj), interactive <a class="inline-link" href="./stage.html">Multimodal Dev Stage</a>, and zero-server <a class="inline-link" href="./studio.html">WebGPU Studio</a>.</li>
+        </ul>
+        <div class="head-cta-row">
+          <a class="btn btn-primary" href="./stage.html">Open Multimodal Dev Stage</a>
+          <a class="quiet-link" href="./models.html">Browse Models &amp; 55 Recipes</a>
+          <a class="quiet-link" href="./vision.html">Detection &amp; SAM 3 Workbench →</a>
+        </div>
+      </section>
+
+      <!-- 02 · INSTALLATION -->
+      <section id="installation">
+        <h2>Quick Install</h2>
+        <p>Install the native binary and optional desktop tray app for macOS, Linux, or Windows, then run <code>eureka doctor</code> to verify discovered GPU backends and shared cache paths.</p>
+
+        <h3>macOS &amp; Linux</h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · macOS / Linux</span><button type="button" class="btn btn-sm" data-copy="curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh">Copy</button></div>
+          <pre>curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh</pre>
+        </div>
+
+        <h3>Headless / Servers / Docker (CLI &amp; Engine Only)</h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · headless Linux</span><button type="button" class="btn btn-sm" data-copy="curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --cli-only&#10;eureka serve --no-webui">Copy</button></div>
+          <pre>curl -LsSf https://omenworks.dev/eureka-engine/install.sh | sh -s -- --cli-only
+eureka serve --no-webui</pre>
+        </div>
+
+        <h3>Windows (PowerShell)</h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>powershell · Windows x64</span><button type="button" class="btn btn-sm" data-copy="irm https://omenworks.dev/eureka-engine/install.ps1 | iex">Copy</button></div>
+          <pre>irm https://omenworks.dev/eureka-engine/install.ps1 | iex</pre>
+        </div>
+
+        <h3>Package Managers &amp; Hardware Probe</h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · Homebrew / Winget / Doctor</span><button type="button" class="btn btn-sm" data-copy="brew install phenomenon0/tap/eureka&#10;brew install --cask phenomenon0/tap/eureka-app&#10;winget install Phenomenon0.Eureka&#10;eureka doctor">Copy</button></div>
+          <pre>brew install phenomenon0/tap/eureka              # Engine + CLI only
+brew install --cask phenomenon0/tap/eureka-app   # macOS menu bar app + CLI
+winget install Phenomenon0.Eureka                # Windows package
+eureka doctor                                    # Verify CUDA / Vulkan / Metal / CPU &amp; binaries</pre>
+        </div>
+      </section>
+
+      <!-- 03 · QUICKSTART -->
+      <section id="quickstart">
+        <h2>Quickstart &amp; Shared Cache</h2>
+        <p>
+          Eureka stores downloaded checkpoints in your shared Hugging Face cache (<code>~/.cache/huggingface/hub</code>) with zero duplication alongside <code>llama.cpp</code> and other local tools. Models load lazily on first request and auto-unload after 5 minutes idle (<code>--idle-timeout 300</code>).
+        </p>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · pull, inspect, serve, chat</span><button type="button" class="btn btn-sm" data-copy="eureka pull qwen4&#10;eureka pull inkling&#10;eureka models recommend&#10;eureka serve&#10;eureka cli -m qwen4 -p &quot;Explain zero-VRAM Layer-1 PLE in two sentences.&quot;">Copy</button></div>
+          <pre>eureka pull qwen4          # Qwen4-35B-A3B UD-IQ4_XS (18.5 GB GPU · 24 GB VRAM)
+eureka pull inkling        # Inkling 2 Mini .strata SQ-10/15/20 (10.5–19.3 GB)
+eureka models recommend    # Match certified models to probed VRAM / unified RAM
+eureka serve               # Starts unified HTTP daemon on 127.0.0.1:9932
+eureka cli -m qwen4 -p "Explain zero-VRAM Layer-1 PLE in two sentences."</pre>
+        </div>
+
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr><th>Command</th><th>Behavior</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono-cell"><code>eureka cli -m qwen4</code></td><td>Interactive streaming terminal chat (<code>/model</code>, <code>/clear</code>, <code>/status</code>, <code>/unload</code>)</td></tr>
+              <tr><td class="mono-cell"><code>eureka models list --json</code></td><td>Print full certified model catalog with hardware fit verdicts as JSON</td></tr>
+              <tr><td class="mono-cell"><code>eureka models inspect file.gguf</code></td><td>Inspect GGUF v2/v3 header, quant histogram, and 8K/32K VRAM residency</td></tr>
+              <tr><td class="mono-cell"><code>eureka config show</code></td><td>Display resolved <code>~/.config/eureka/config.toml</code> runtime overrides</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 04 · EUREKA SERVE (QWEN4 MTP + INKLING) -->
+      <section id="serve">
+        <h2><code>eureka serve</code> — Qwen4 MTP K=4 &amp; Inkling 2 Mini</h2>
+        <p>
+          <code>eureka serve</code> binds to <code>127.0.0.1:9932</code> by default, auto-selects the fastest available native engine binary (<code>engine_gpu</code>, <code>engine_inkling_gpu</code>, <code>engine_vulkan</code>, <code>engine_metal</code>, or <code>engine_cpu</code>), and routes OpenAI, Anthropic, Decision, Creative Studio, and Vision HTTP traffic.
+        </p>
+
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr><th>Flag / Env</th><th>Default</th><th>Description</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono-cell"><code>-m, --model &lt;ID|PATH&gt;</code></td><td class="mono-cell">lazy</td><td>Preload catalog alias (<code>qwen4</code>, <code>inkling</code>, <code>4b</code>) or local GGUF / <code>.strata</code> path</td></tr>
+              <tr><td class="mono-cell"><code>-hf &lt;ORG/REPO[:QUANT]&gt;</code></td><td class="mono-cell">—</td><td>Resolve and serve directly from shared Hugging Face cache</td></tr>
+              <tr><td class="mono-cell"><code>--host</code> / <code>--port</code></td><td class="mono-cell">127.0.0.1:9932</td><td>Bind address and TCP port (Creative standalone server defaults to <code>:8080</code>)</td></tr>
+              <tr><td class="mono-cell"><code>-c, --ctx-size &lt;N&gt;</code></td><td class="mono-cell">0 (auto-fit)</td><td>Context token window; <code>0</code> probes VRAM and sets FP16/Q8 KV automatically</td></tr>
+              <tr><td class="mono-cell"><code>--idle-timeout &lt;SECS&gt;</code></td><td class="mono-cell">300</td><td>Unload idle models after N seconds to return 100% of VRAM</td></tr>
+              <tr><td class="mono-cell"><code>--engine-timeout &lt;SECS&gt;</code></td><td class="mono-cell">180 (900 &gt;10 GB)</td><td>Silence watchdog for large-model disk loads (e.g. 20 GB MoE streaming from HDD)</td></tr>
+              <tr><td class="mono-cell"><code>--api-key &lt;KEY&gt;</code></td><td class="mono-cell">none</td><td>Enforce constant-time Bearer / <code>x-api-key</code> verification on <code>/v1/*</code></td></tr>
+              <tr><td class="mono-cell"><code>--exact</code></td><td class="mono-cell">fast tier</td><td>Switch from tolerance-gated Fast tier to bit-exact oracle (<code>LLB_Q4_MTP_K=0</code>)</td></tr>
+              <tr><td class="mono-cell"><code>LLB_Q4_MTP_K</code></td><td class="mono-cell">4 (fast) / 0 (exact)</td><td>Qwen4 native Multi-Token Prediction draft horizon (<code>4</code> = lossless Top-8 MTP)</td></tr>
+              <tr><td class="mono-cell"><code>--no-webui</code> / <code>--no-creative</code></td><td class="mono-cell">enabled</td><td>Disable embedded browser UI or Creative Studio worker subsystem</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Qwen4-35B-A3B Execution Modes (1x RTX 3090, UD-IQ4_XS)</h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · Qwen4 Lossless MTP K=4..6 vs Pure B=1 vs Exact</span><button type="button" class="btn btn-sm" data-copy="# 1. Default Fast tier — Lossless Top-8 Native MTP K=5/6 (506.5–519.7 tok/s · 5,512 pp2048)&#10;LLB_Q4_MTP_K=6 eureka serve -m qwen4 --ctx-size 0&#10;&#10;# 2. Pure single-token B=1 decode without MTP (214.9 tok/s vs 181.4 Strata / 117.1 llama.cpp)&#10;LLB_Q4_MTP_K=0 eureka serve -m qwen4&#10;&#10;# 3. Bit-exact regression oracle (disables speculative &amp; fast approximations)&#10;eureka serve -m qwen4 --exact">Copy</button></div>
+          <pre># 1. Default Fast tier — Lossless Top-8 Native MTP K=5/6 (506.5–519.7 tok/s · 5,512 pp2048)
+LLB_Q4_MTP_K=6 eureka serve -m qwen4 --ctx-size 0
+
+# 2. Pure single-token B=1 decode without MTP (214.9 tok/s vs 181.4 Strata / 117.1 llama.cpp)
+LLB_Q4_MTP_K=0 eureka serve -m qwen4
+
+# 3. Bit-exact regression oracle (disables speculative &amp; fast approximations)
+eureka serve -m qwen4 --exact</pre>
+        </div>
+
+        <h3>Inkling 2 Mini (<code>.eukc</code> &amp; <code>.strata</code>) &amp; Gemma-4-26B-A4B MoE</h3>
+        <p>
+          Inkling 2 Mini runs natively inside unified <code>engine_gpu</code> with cross-platform canonical path resolution (<code>realpath()</code> / Win32 <code>_fullpath()</code>) for symlinked <code>.strata</code>/<code>.eukc</code> sibling tokenizers: live Bend App RTX 3090 receipts reach <span class="metric-mono">296.4 tok/s</span> on <code>EUQ-iMix-BALANCED.eukc</code> (1,580-tok needle exact, Opus 9.62), <span class="metric-mono">214.5 tok/s</span> on <code>SQ-10.strata</code> (Opus 9.62), <span class="metric-mono">240.8 tok/s</span> raw C DSpark, and <span class="metric-mono">156.5 tok/s</span> on Vulkan 1.3 CoopMat. <strong>Gemma-4-26B-A4B MoE</strong> runs live at <span class="metric-mono">142.1 tok/s</span> (Opus 9.62 PASS), while unsupported dense/PLE Gemma-4 variants (e.g. E4B) are cleanly refused upfront with HTTP 400 in &lt;0.5 s.
+        </p>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · Inkling 2 Mini serving &amp; direct CUDA/Vulkan launch</span><button type="button" class="btn btn-sm" data-copy="eureka pull inkling&#10;eureka serve -m inkling --dspark-tree --ctx-size 32768&#10;&#10;# Unified Vulkan 1.3 Graph engine (cross-vendor AMD / Intel / NVIDIA · 156.5 tok/s)&#10;engine_vulkan --inkling SQ-10.strata --ctx 8192">Copy</button></div>
+          <pre>eureka pull inkling
+eureka serve -m inkling --dspark-tree --ctx-size 32768
+
+# Unified Vulkan 1.3 Graph engine (cross-vendor AMD / Intel / NVIDIA · 156.5 tok/s)
+engine_vulkan --inkling SQ-10.strata --ctx 8192</pre>
+        </div>
+      </section>
+
+      <!-- 05 · EUREKA VISION CLI -->
+      <section id="vision-cli">
+        <h2><code>eureka vision</code> CLI — Real HF CUDA Vision &amp; 17-Paradigm Spine</h2>
+        <p>
+          The native perception stack (<code>vision/</code>) runs real Hugging Face safetensors checkpoints directly on CUDA with zero Python, zero PyTorch, zero ONNX Runtime, and zero cuBLAS/cuDNN. Fused zero-materialization 2D rel-pos HMMA FlashAttention-2 + HMMA ConvTranspose2d beat PyTorch 2.11+cu128 on RTX 3090 across <strong>SAM-ViT-Large</strong> (<span class="metric-mono">54.01 ms</span> enc, <span class="metric-mono">1.76×</span> Eager / <span class="metric-mono">1.29×</span> compile, IoU 0.9984), <strong>SAM-ViT-Base</strong> (<span class="metric-mono">23.94 ms</span>, <span class="metric-mono">1.60×</span> / <span class="metric-mono">1.12×</span>), <strong>SlimSAM-77</strong> (<span class="metric-mono">8.32 ms</span>, <span class="metric-mono">9.48×</span> / <span class="metric-mono">3.83×</span>, IoU 0.9988), and <strong>YOLOS-Small</strong> (<span class="metric-mono">5.47 ms</span>, <span class="metric-mono">2.74×</span> / <span class="metric-mono">1.25×</span>, IoU 0.9995), alongside <strong>Depth-Anything-V2-Small/Base</strong> (<span class="metric-mono">7.41</span> / <span class="metric-mono">15.67 ms</span> INT8, cos=0.99998). Note: aliases <code>sam3</code>, <code>dfine</code>, and <code>gdino</code> currently serve synthetic pipeline fixtures while real HF adapters are tracked separately. Inspect all live receipts in <a class="inline-link" href="./vision.html">Vision Studio</a>.
+        </p>
+
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr><th>Subcommand</th><th>HTTP Route / Local Binary</th><th>Purpose &amp; Key Flags</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="mono-cell"><code>eureka vision health</code></td><td class="mono-cell"><code>GET /v1/vision/health</code></td><td>Active backend (<code>cuda</code>/<code>vulkan</code>/<code>metal</code>/<code>cpu</code>), 17 paradigms, active track sessions</td></tr>
+              <tr><td class="mono-cell"><code>eureka vision detect</code></td><td class="mono-cell"><code>POST /v1/vision/detect</code></td><td>Open-vocab <code>yolo-world</code>, <code>gdino</code>, <code>owlv2</code>; real-time <code>deim</code>, <code>rtdetr</code>, <code>rfdetr</code>, <code>dfine</code>, <code>yolo11</code>, <code>yolo12</code>, <code>yolo11-pose</code>, <code>yolo11-obb</code></td></tr>
+              <tr><td class="mono-cell"><code>eureka vision segment</code></td><td class="mono-cell"><code>POST /v1/vision/segment</code></td><td>SAM 3 / SAM 2.1 text, point (<code>--point X,Y,L</code>), box (<code>--box X1,Y1,X2,Y2</code>), Presence Head (<code>--presence 0.45</code>)</td></tr>
+              <tr><td class="mono-cell"><code>eureka vision track</code></td><td class="mono-cell"><code>POST /v1/vision/track</code></td><td><code>bytetrack+sam3</code> hybrid or <code>sam3</code> tracker: <code>start</code>, <code>step --session ID [--occluded]</code>, <code>close</code></td></tr>
+              <tr><td class="mono-cell"><code>eureka vision depth</code></td><td class="mono-cell"><code>POST /v1/vision/depth</code></td><td>Zero-shot metric depth + FOV (<code>depth-pro</code>) &amp; monocular relative depth (<code>depthv3</code>, <code>depthv2</code>)</td></tr>
+              <tr><td class="mono-cell"><code>eureka vision probe</code></td><td class="mono-cell">local <code>ec-perception-cli</code></td><td>Auto-detect safetensors vision architecture, tensor dtypes, and input resolution</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · eureka vision CLI recipes (17 paradigms)</span><button type="button" class="btn btn-sm" data-copy="# 1. Query health and all 17 supported paradigms&#10;eureka vision health --port 8099&#10;&#10;# 2. Open-vocab YOLO-World &amp; real-time DEIM / Pose / OBB detection&#10;eureka vision detect street.png --model yolo-world --prompt &quot;person . car . drone . helmet&quot; --port 8099&#10;eureka vision detect frame.png  --model deim        --score 0.30 --port 8099&#10;eureka vision detect aerial.png --model yolo11-obb  --iou 0.45 --port 8099&#10;&#10;# 3. SAM 3 segmentation + ByteTrack+SAM3 hybrid tracking + Depth-Pro metric FOV&#10;eureka vision segment scene.png --model sam3 --prompt &quot;red ball&quot; --presence 0.45 --port 8099&#10;eureka vision track start frame0.png --model bytetrack+sam3 --prompt &quot;person . car . drone&quot; --port 8099&#10;eureka vision depth room.png --model depth-pro --out depth.png --port 8099">Copy</button></div>
+          <pre># 1. Query health and all 17 supported paradigms
+eureka vision health --port 8099
+
+# 2. Open-vocab YOLO-World &amp; real-time DEIM / Pose / OBB detection
+eureka vision detect street.png --model yolo-world --prompt "person . car . drone . helmet" --port 8099
+eureka vision detect frame.png  --model deim        --score 0.30 --port 8099
+eureka vision detect aerial.png --model yolo11-obb  --iou 0.45 --port 8099
+
+# 3. SAM 3 segmentation + ByteTrack+SAM3 hybrid tracking + Depth-Pro metric FOV
+eureka vision segment scene.png --model sam3 --prompt "red ball" --presence 0.45 --port 8099
+eureka vision track start frame0.png --model bytetrack+sam3 --prompt "person . car . drone" --port 8099
+eureka vision depth room.png --model depth-pro --out depth.png --port 8099</pre>
+        </div>
+      </section>
+
+      <!-- 06 · CREATIVE STUDIO CLI & RECIPES -->
+      <section id="creative-cli">
+        <h2>Creative Studio CLI — 28 Architectures &amp; 55 Built-In Recipes</h2>
+        <p>
+          <code>eureka-creative-serve</code> auto-detects all <strong>28</strong> Hugging Face safetensors architectures across Image, Video, 3D, and Audio (incl. Wave 5 <strong>Sana-Sprint</strong>, <strong>CausVid 1.3B/14B</strong>, <strong>FramePack 60s</strong>, <strong>LTX-Video-0.9.8-Distilled</strong>, <strong>SkyReels-V2</strong>, <strong>Step-Video-T2V</strong>, <strong>Wan 2.2 TI2V-5B</strong>, <strong>FLUX.1-Kontext</strong>, <strong>Qwen-Image-Edit</strong>, and <strong>LTX-2.3</strong> with Gemma-3-12B encoder) and ships <strong>55</strong> curated recipes in <code>creative/ec_recipes.c</code>. Explore all 55 in the <a class="inline-link" href="./models.html#recipes">Recipe Explorer</a>.
+        </p>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · Creative Studio CLI &amp; standalone server (:8099)</span><button type="button" class="btn btn-sm" data-copy="# Start native Creative + Vision HTTP server (CUDA or Vulkan)&#10;./eureka-creative-serve --port 8099 --models-dir ~/models --artifacts-dir /var/tmp/eureka-art&#10;&#10;# CLI generation shortcuts&#10;eureka creative image &quot;brushed titanium chronograph on dark slate, 100mm macro&quot; --model z_image_turbo_bf16&#10;eureka creative video &quot;continuous lantern-lit Kyoto alley glide, 4-step&quot; --model causvid_1.3b_rt_bf16&#10;eureka creative 3d    &quot;sculptural celadon stoneware teapot&quot; --model trellis2&#10;eureka creative music &quot;analog cinema score, Moog bass, felt piano, 118 BPM&quot; --model acestep">Copy</button></div>
+          <pre># Start native Creative + Vision HTTP server (CUDA or Vulkan)
+./eureka-creative-serve --port 8099 --models-dir ~/models --artifacts-dir /var/tmp/eureka-art
+
+# CLI generation shortcuts
+eureka creative image "brushed titanium chronograph on dark slate, 100mm macro" --model z_image_turbo_bf16
+eureka creative video "continuous lantern-lit Kyoto alley glide, 4-step" --model causvid_1.3b_rt_bf16
+eureka creative 3d    "sculptural celadon stoneware teapot" --model trellis2
+eureka creative music "analog cinema score, Moog bass, felt piano, 118 BPM" --model acestep</pre>
+        </div>
+      </section>
+
+      <!-- 07 · NOVEL .eukc v1 QUANTIZATION & eureka repack CLI -->
+      <section id="quant-eukc">
+        <h2><code>eureka repack</code> &amp; Novel <code>.eukc</code> v1 Quantization</h2>
+        <p>
+          Eureka's 16 KiB-aligned, CRC32C-verified <code>.eukc</code> v1 cartridge container unifies four hardware-gated quantization formats across LLM, DiT/Video, and Multimodal vision projectors (<code>quant/euq_{cartridge.h,llm,dit,mm}*</code>):
+        </p>
+        <ul>
+          <li><strong><code>EUQ-H4</code> &amp; <code>EUQ-LoopMix</code> (LLM):</strong> <span class="metric-mono">835.5 GB/s</span> effective bandwidth (<span class="metric-mono">4.45×</span> M=8 IMMA) and <span class="metric-mono">9.93×</span> lower KL divergence on real <code>SQ-20.strata</code> looped cores.</li>
+          <li><strong><code>EUQ-SVD4</code> (DiT / Video):</strong> <code>m16n8k64.s4</code> INT4 + low-rank FP16 SVD residual achieving <span class="metric-mono">344.7 TOPS</span> core (<span class="metric-mono">5.96×</span>) and <span class="metric-mono">278.3 TOPS</span> e2e (<span class="metric-mono">4.64×</span>) on RTX 3090, paired with <code>StepMix</code> and <code>VAE3D</code> temporal flicker guards.</li>
+          <li><strong><code>EUQ-MM4</code> (Multimodal):</strong> Outlier-split W4A8/W4A4 compressing real Qwen4 <code>mmproj</code> <span class="metric-mono">3.50×</span> (861→245.7 MiB) and Gemma-4 <code>mmproj</code> <span class="metric-mono">3.73×</span> (1,137.8→305.1 MiB) while preserving SAM 3 <code>MaskIoU 1.0000</code>.</li>
+        </ul>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · eureka repack CLI (mmproj, dit, inspect, verify)</span><button type="button" class="btn btn-sm" data-copy="eureka repack mmproj mmproj-google_gemma-4-26B-A4B-it-f16.gguf gemma4_mm4.eukc --mode w4a4 --json&#10;eureka repack dit    z_image_turbo.safetensors z_image_svd4.eukc --rank 32 --json&#10;eureka repack inspect gemma4_mm4.eukc --json&#10;eureka repack verify  gemma4_mm4.eukc --json">Copy</button></div>
+          <pre>eureka repack mmproj mmproj-google_gemma-4-26B-A4B-it-f16.gguf gemma4_mm4.eukc --mode w4a4 --json
+eureka repack dit    z_image_turbo.safetensors z_image_svd4.eukc --rank 32 --json
+eureka repack inspect gemma4_mm4.eukc --json
+eureka repack verify  gemma4_mm4.eukc --json</pre>
+        </div>
+      </section>
+
+      <!-- 07 · HTTP API ROUTE INDEX -->
+      <section id="api">
+        <h2>HTTP API Route Index</h2>
+        <p>All protocols share standard JSON payloads, SSE streaming where applicable, and optional constant-time Bearer / <code>x-api-key</code> auth.</p>
+
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr><th>Subsystem</th><th>Routes</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>OpenAI &amp; Anthropic LLM</strong></td>
+                <td>
+                  <span class="method-tag">POST</span><code>/v1/chat/completions</code>, <code>/v1/completions</code>, <code>/v1/responses</code>, <code>/v1/messages</code><br />
+                  <span class="method-tag">GET</span><code>/v1/models</code>, <code>/health</code>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Decision Models</strong></td>
+                <td><span class="method-tag">POST</span><code>/v1/systemone</code>, <code>/v1/decide</code></td>
+              </tr>
+              <tr>
+                <td><strong>Creative Studio Discovery</strong></td>
+                <td>
+                  <span class="method-tag">GET</span><code>/v1/creative/health</code>, <code>/v1/creative/architectures</code>, <code>/v1/creative/recipes</code>, <code>/v1/creative/models</code>, <code>/v1/creative/lora-catalog</code><br />
+                  <span class="method-tag">POST</span><code>/v1/creative/recipes</code>, <code>/v1/creative/models/scan</code>, <code>/v1/creative/upload</code>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Creative Generation &amp; Jobs</strong></td>
+                <td>
+                  <span class="method-tag">POST</span><code>/v1/images/generations</code>, <code>/v1/videos/generations</code>, <code>/v1/3d/generations</code>, <code>/v1/audio/music</code>, <code>/v1/jobs</code>, <code>/v1/flows/run</code><br />
+                  <span class="method-tag">GET</span><code>/v1/jobs/&lt;id&gt;</code>, <code>/v1/jobs/&lt;id&gt;/events</code> (SSE), <code>/artifacts/&lt;file&gt;</code>
+                </td>
+              </tr>
+              <tr>
+                <td><strong>Real HF Vision &amp; Perception</strong></td>
+                <td>
+                  <span class="method-tag">GET</span><code>/v1/vision/health</code>, <code>/v1/vision/models</code><br />
+                  <span class="method-tag">POST</span><code>/v1/vision/segment</code>, <code>/v1/vision/track</code>, <code>/v1/vision/detect</code>, <code>/v1/vision/depth</code>, <code>/v1/vision/unload</code>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- 08 · HTTP REQUEST & RESPONSE SCHEMAS -->
+      <section id="api-schemas">
+        <h2>HTTP API Schemas</h2>
+
+        <h3>1. LLM Chat Completions — <code>POST /v1/chat/completions</code></h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>http · OpenAI-compatible streaming / non-streaming chat</span><button type="button" class="btn btn-sm" data-copy="curl -s http://127.0.0.1:9932/v1/chat/completions \&#10;  -H 'Content-Type: application/json' \&#10;  -d '{&quot;model&quot;:&quot;qwen4-35b-a3b&quot;,&quot;messages&quot;:[{&quot;role&quot;:&quot;user&quot;,&quot;content&quot;:&quot;Explain Vulkan CoopMat 16x16x16 tiling.&quot;}],&quot;max_tokens&quot;:256,&quot;temperature&quot;:0}'">Copy</button></div>
+          <pre>curl -s http://127.0.0.1:9932/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "messages": [{"role": "user", "content": "Explain Vulkan CoopMat 16x16x16 tiling."}],
+    "max_tokens": 256,
+    "temperature": 0
+  }'</pre>
+        </div>
+
+        <h3>2. Creative Discovery &amp; Generation — <code>/v1/creative/{architectures,recipes}</code> &amp; <code>/v1/images/generations</code></h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>http · Query architectures &amp; 55 recipes, then generate</span><button type="button" class="btn btn-sm" data-copy="curl -s http://127.0.0.1:8099/v1/creative/architectures&#10;curl -s http://127.0.0.1:8099/v1/creative/recipes&#10;&#10;curl -s http://127.0.0.1:8099/v1/images/generations \&#10;  -H 'Content-Type: application/json' \&#10;  -d '{&quot;prompt&quot;:&quot;brutalist concrete pavilion over Norwegian fjord at dawn, 24mm tilt-shift&quot;,&quot;checkpoint&quot;:&quot;z_image_turbo_bf16&quot;,&quot;width&quot;:1152,&quot;height&quot;:896,&quot;steps&quot;:8,&quot;seed&quot;:2026,&quot;tier&quot;:&quot;fast&quot;}'">Copy</button></div>
+          <pre># List all 28 HF creative models + all 55 builtin recipes
+curl -s http://127.0.0.1:8099/v1/creative/architectures
+curl -s http://127.0.0.1:8099/v1/creative/recipes
+
+# Generate image (same pattern for /v1/videos/generations, /v1/audio/music, /v1/3d/generations)
+curl -s http://127.0.0.1:8099/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "prompt": "brutalist concrete pavilion over Norwegian fjord at dawn, 24mm tilt-shift",
+    "checkpoint": "z_image_turbo_bf16",
+    "width": 1152, "height": 896, "steps": 8, "seed": 2026, "tier": "fast"
+  }'
+# Response: {"ok":true,"artifact_url":"/artifacts/img_001.png","width":1152,"height":896,"steps_run":8,"gpu_ms":4270.0}</pre>
+        </div>
+
+        <h3>3. Native Perception — <code>/v1/vision/{health,models,segment,track,detect,depth}</code></h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>http · Vision Health, SAM 3 Segment, Multi-Object Track, Pose/OBB Detect &amp; Depth</span><button type="button" class="btn btn-sm" data-copy="# GET /v1/vision/health (or /v1/vision/models)&#10;curl -s http://127.0.0.1:8080/v1/vision/health&#10;&#10;# POST /v1/vision/segment (SAM 3 concept + point/box + Presence Gate)&#10;curl -s http://127.0.0.1:8080/v1/vision/segment -H 'Content-Type: application/json' -d '{&#10;  &quot;model&quot;:&quot;sam3&quot;,&quot;image&quot;:&quot;synthetic&quot;,&quot;prompt&quot;:&quot;red ball&quot;,&#10;  &quot;point_x&quot;:32,&quot;point_y&quot;:32,&quot;point_label&quot;:1,&quot;presence_thresh&quot;:0.45,&quot;export_mask&quot;:true&#10;}'&#10;&#10;# POST /v1/vision/track (actions: start | add_prompt | step | remove | close | list)&#10;curl -s http://127.0.0.1:8080/v1/vision/track -H 'Content-Type: application/json' -d '{&#10;  &quot;action&quot;:&quot;start&quot;,&quot;model&quot;:&quot;sam3&quot;,&quot;image&quot;:&quot;synthetic&quot;,&quot;prompt&quot;:&quot;red ball&quot;&#10;}'&#10;&#10;# POST /v1/vision/detect (yolo11-pose returns 17 [x,y,conf] keypoints; yolo11-obb returns angle_rad)&#10;curl -s http://127.0.0.1:8080/v1/vision/detect -H 'Content-Type: application/json' -d '{&#10;  &quot;model&quot;:&quot;yolo11-obb&quot;,&quot;image&quot;:&quot;synthetic&quot;,&quot;score_thresh&quot;:0.25,&quot;iou_thresh&quot;:0.45,&quot;max_dets&quot;:32&#10;}'&#10;&#10;# POST /v1/vision/depth (depthv2 | depthv3)&#10;curl -s http://127.0.0.1:8080/v1/vision/depth -H 'Content-Type: application/json' -d '{&#10;  &quot;model&quot;:&quot;depthv3&quot;,&quot;image&quot;:&quot;synthetic&quot;,&quot;export_png&quot;:true&#10;}'">Copy</button></div>
+          <pre># GET /v1/vision/health (alias: /v1/vision/models)
+curl -s http://127.0.0.1:8080/v1/vision/health
+# -> {"ok":true,"engine":"eureka-native-perception-v2","backend":"vulkan","architectures":["SAM3",...],"active_track_sessions":0,"max_track_sessions":8}
+
+# POST /v1/vision/segment (SAM 3 concept + geometric prompts + Presence Gate)
+curl -s http://127.0.0.1:8080/v1/vision/segment -H 'Content-Type: application/json' -d '{
+  "model": "sam3", "image": "synthetic", "prompt": "red ball",
+  "point_x": 32, "point_y": 32, "point_label": 1, "presence_thresh": 0.45, "export_mask": true
+}'
+# -> {"ok":true,"arch":"sam3","presence_prob":0.9965,"presence_passed":true,"n_dets":1,"mask_url":"/artifacts/vision_mask_1.png","detections":[...]}
+
+# POST /v1/vision/track (actions: start | add_prompt | step | remove | close | list)
+curl -s http://127.0.0.1:8080/v1/vision/track -H 'Content-Type: application/json' -d '{
+  "action": "start", "model": "sam3", "image": "synthetic", "prompt": "red ball"
+}'
+# -> {"ok":true,"action":"start","session_id":1,"track_id":1,"frame_idx":0,"mem_slots":1,"detections":[...]}
+
+# POST /v1/vision/detect (yolo11-pose -> 17 keypoints; yolo11-obb -> angle_rad)
+curl -s http://127.0.0.1:8080/v1/vision/detect -H 'Content-Type: application/json' -d '{
+  "model": "yolo11-obb", "image": "synthetic", "score_thresh": 0.25, "iou_thresh": 0.45, "max_dets": 32
+}'
+# -> {"ok":true,"arch":"yolov11_obb","n_dets":26,"detections":[{"box":[...],"score":0.84,"class_id":0,"angle_rad":1.05752},...]}
+
+# POST /v1/vision/depth (depthv2 | depthv3)
+curl -s http://127.0.0.1:8080/v1/vision/depth -H 'Content-Type: application/json' -d '{
+  "model": "depthv3", "image": "synthetic", "export_png": true
+}'
+# -> {"ok":true,"arch":"depth_anything_v3","min_depth":0.02,"max_depth":1.00,"has_confidence":true,"depth_url":"/artifacts/vision_depth_1.png"}</pre>
+        </div>
+      </section>
+
+      <!-- 09 · CODING AGENTS & DECISION API -->
+      <section id="agents">
+        <h2>Coding Agents &amp; Single-Pass Decision API</h2>
+
+        <h3>Claude Code (Anthropic Messages Protocol)</h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · Claude Code</span><button type="button" class="btn btn-sm" data-copy="ANTHROPIC_BASE_URL=http://127.0.0.1:9932 ANTHROPIC_API_KEY=local claude --model qwen4-35b-a3b">Copy</button></div>
+          <pre>ANTHROPIC_BASE_URL=http://127.0.0.1:9932 ANTHROPIC_API_KEY=local claude --model qwen4-35b-a3b</pre>
+        </div>
+
+        <h3>OpenAI Codex CLI (Responses API)</h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>toml · ~/.codex/config.toml</span><button type="button" class="btn btn-sm" data-copy="[model_providers.eureka]&#10;name = &quot;Eureka Engine&quot;&#10;base_url = &quot;http://127.0.0.1:9932/v1&quot;&#10;wire_api = &quot;responses&quot;&#10;requires_openai_auth = false">Copy</button></div>
+          <pre>[model_providers.eureka]
+name = "Eureka Engine"
+base_url = "http://127.0.0.1:9932/v1"
+wire_api = "responses"
+requires_openai_auth = false</pre>
+        </div>
+
+        <h3 id="decision-models">Decision Models — <code>POST /v1/systemone</code></h3>
+        <p>Evaluate yes/no (<code>noul</code>), ordinal scale (<code>score</code>), and multi-choice (<code>choice</code>) schemas in a single 18 ms forward pass.</p>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>http · single-pass calibrated decision head</span><button type="button" class="btn btn-sm" data-copy="curl -s http://127.0.0.1:9932/v1/systemone -H 'Content-Type: application/json' -d '{&quot;state&quot;:&quot;Export fails with error 503. Report due in 1 hour.&quot;,&quot;questions&quot;:{&quot;team&quot;:{&quot;type&quot;:&quot;choice&quot;,&quot;criteria&quot;:{&quot;billing&quot;:&quot;Billing&quot;,&quot;eng&quot;:&quot;Software errors&quot;}},&quot;priority&quot;:{&quot;type&quot;:&quot;score&quot;,&quot;criteria&quot;:[&quot;Low&quot;,&quot;Medium&quot;,&quot;High&quot;,&quot;Critical&quot;]},&quot;callback&quot;:{&quot;type&quot;:&quot;noul&quot;,&quot;instructions&quot;:&quot;Did the user ask for a callback?&quot;}}}'">Copy</button></div>
+          <pre>curl -s http://127.0.0.1:9932/v1/systemone \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "state": "Export fails with error 503. Report due in 1 hour.",
+    "questions": {
+      "team":     {"type": "choice", "criteria": {"billing": "Billing", "eng": "Software errors"}},
+      "priority": {"type": "score",  "criteria": ["Low", "Medium", "High", "Critical"]},
+      "callback": {"type": "noul",   "instructions": "Did the user ask for a callback?"}
+    }
+  }'</pre>
+        </div>
+      </section>
+
+      <!-- 10 · 5-BACKEND ARCHITECTURE & BUILD MATRIX -->
+      <section id="backends">
+        <h2>Honest Cross-Platform &amp; 5-Backend Build Matrix</h2>
+        <p>
+          All builds are scratch-only (outputting to <code>/var/tmp</code> or <code>/tmp</code>, never polluting source worktrees). Every CUDA kernel across LLMs, Creative Studio, and Vision compiles with <strong>0 B stack / 0 B spill stores / 0 B spill loads</strong> under <code>nvcc -Xptxas=-v</code>.
+        </p>
+
+        <div class="doc-table-wrap">
+          <table class="doc-table">
+            <thead>
+              <tr><th>Platform &amp; Backends</th><th>Targets &amp; ISA</th><th>Verified Capabilities &amp; Honest Status</th><th>Build Entrypoint</th></tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Linux (x86_64)</strong><br /><span class="mono-cell">CUDA · Vulkan · CPU</span></td>
+                <td class="mono-cell"><code>sm_75</code>–<code>sm_120</code><br />SPIR-V 1.3 · AVX2</td>
+                <td>Full verified flagship: 112-case 0-OOM RTX 3090 corpus, Inkling <code>.eukc</code> (<code>296.4</code>) &amp; <code>.strata</code> (<code>214.5</code>), Gemma-4 MoE (<code>142.1</code>), Qwen3.5/Qwen4, Wan 2.2 HD (<code>35.4 dB</code> I2V, 6.6–7× warm), LTX-2.3 (<code>49/49</code>), FLUX.2/Z-Image/ACE-Step/TRELLIS.2/Flows, Real HF CUDA Vision (beating PyTorch 2.11), and Vulkan 1.3 CoopMat (<code>156.5</code> Inkling / <code>138.2</code> Qwen4)</td>
+                <td class="mono-cell"><code>backends/linux/build.sh</code><br /><code>EC_BACKEND=cuda creative/build.sh</code><br /><code>EC_BACKEND=vulkan creative/build.sh</code></td>
+              </tr>
+              <tr>
+                <td><strong>macOS (Apple Silicon)</strong><br /><span class="mono-cell">Metal 4 · CPU NEON</span></td>
+                <td class="mono-cell">Apple M1–M4 / M5<br /><code>simdgroup_matrix</code></td>
+                <td>Native Metal unified-memory LLM &amp; decision serving (M5 Pro QuaRot4 <code>3,667</code> pp2048, M3 Ultra 9B <code>70.2 tok/s</code>, 10/10 Inkling MSL SIMD), Creative &amp; Perception Metal HAL. Prebuilt <code>.dmg</code> is Apple Silicon only (Intel macOS not prebuilt).</td>
+                <td class="mono-cell"><code>EC_BACKEND=metal creative/build.sh</code><br /><code>EC_BACKEND=metal vision/build_perception.sh</code></td>
+              </tr>
+              <tr>
+                <td><strong>Windows (x64)</strong><br /><span class="mono-cell">CUDA · Vulkan · CPU · WebGPU</span></td>
+                <td class="mono-cell">MSVC / Win32<br /><code>sm_75</code>–<code>sm_120</code> · SPIR-V</td>
+                <td>Desktop <code>.exe</code> + Engine CLI/Tray <code>.exe</code> with CUDA, Vulkan 1.3, CPU AVX2, and zero-install Chrome/Edge WebGPU (<code>Try App</code>). Real HF CUDA Vision &amp; Creative Studio parity tracks Linux CUDA builds via shared portable headers.</td>
+                <td class="mono-cell"><code>apps/windows/scripts/build-windows.ps1</code><br /><code>web/studio.html</code> · <code>web/app/</code></td>
+              </tr>
+              <tr>
+                <td><strong>Browser WebGPU</strong><br /><span class="mono-cell">WGSL + WASM</span></td>
+                <td class="mono-cell">Chrome / Edge<br />Dawn / Tint verified</td>
+                <td>Zero-server GGUF streaming + OPFS 16 MiB cache (Qwen3.5-0.8B <code>169 tok/s</code> M3 Ultra, 21 GGUF quants, 9/9 Inkling WGSL, 12/12 Creative WGSL, 11/11 Perception WGSL). Browser mode runs GGUF LLMs + TTS/STT locally without a native daemon.</td>
+                <td class="mono-cell"><code>web/studio.html</code><br /><code>web/app/</code></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h3>Scratch-Only Source Build Commands</h3>
+        <div class="doc-code">
+          <div class="doc-code-bar"><span>shell · full Linux release stage + subsystem builds</span><button type="button" class="btn btn-sm" data-copy="export TMPDIR=/var/tmp&#10;&#10;# 1. Full unified Linux release stage (CUDA + Vulkan + CPU + Perception + Creative)&#10;STAGE=/var/tmp/eureka-stage OUT=/var/tmp/eureka-out bash backends/linux/build.sh&#10;&#10;# 2. Standalone Perception build with 0-spill ptxas assertion&#10;EC_BACKEND=cuda PTXAS_V=1 bash vision/build_perception.sh /var/tmp/eureka-vision-cuda&#10;EC_BACKEND=vulkan         bash vision/build_perception.sh /var/tmp/eureka-vision-vk&#10;&#10;# 3. Standalone Creative Studio build (CUDA or Vulkan)&#10;EC_BACKEND=vulkan bash creative/build.sh /var/tmp/eureka-creative-vk&#10;&#10;# 4. Rust CLI build &amp; test suite (12/12 tests)&#10;CARGO_TARGET_DIR=/var/tmp/eureka-cargo cargo test --manifest-path cli/eureka/Cargo.toml">Copy</button></div>
+          <pre>export TMPDIR=/var/tmp
+
+# 1. Full unified Linux release stage (CUDA + Vulkan + CPU + Perception + Creative)
+STAGE=/var/tmp/eureka-stage OUT=/var/tmp/eureka-out bash backends/linux/build.sh
+
+# 2. Standalone Perception build with 0-spill ptxas assertion
+EC_BACKEND=cuda PTXAS_V=1 bash vision/build_perception.sh /var/tmp/eureka-vision-cuda
+EC_BACKEND=vulkan         bash vision/build_perception.sh /var/tmp/eureka-vision-vk
+
+# 3. Standalone Creative Studio build (CUDA or Vulkan)
+EC_BACKEND=vulkan bash creative/build.sh /var/tmp/eureka-creative-vk
+
+# 4. Rust CLI build &amp; test suite (12/12 tests)
+CARGO_TARGET_DIR=/var/tmp/eureka-cargo cargo test --manifest-path cli/eureka/Cargo.toml</pre>
+        </div>
+      </section>
+
+      <!-- 12 · TOLERANCE & SECURITY GATE -->
+      <section id="security">
+        <span id="tolerance" class="sr-only" aria-hidden="true"></span>
+        <h2>Tolerance Doctrine &amp; Security Hardening</h2>
+        <div class="callout-note">
+          <strong>Fast Tier vs Exact Oracle:</strong> Eureka ships its tolerance-gated <strong>Fast</strong> tier by default (W4A8/IMMA/HMMA TensorCores, SpargeAttn, TaylorSeer-2, Lossless MTP K=4..6, DSpark), while preserving a bit-exact regression oracle via <code>--exact</code> / <code>LLB_EXACT=1</code> (with isolated <code>dec_graph[4]</code> slots preventing fast/exact cross-poisoning).
+        </div>
+        <ul>
+          <li><strong>Zero-Spill &amp; Anti-Bloat Discipline</strong>: <strong>1,904/1,904</strong> Phase C CUDA builds verified with <strong>0 B stack / 0 B STL / 0 B LDL</strong>; Phase A pruned <code>-1.75 MiB</code> ELF / <code>-2.29 MiB</code> fatbin, and Wave 5 added 8 new creative models &amp; 10 recipes in just <code>+32–54 KiB</code> <code>.text</code>.</li>
+          <li><strong>Memory Safety &amp; Static Analysis</strong>: <code>0</code> errors under CUDA <code>compute-sanitizer --tool memcheck</code> &amp; <code>initcheck</code>, Clang 21 ASan+UBSan+LSan (including Vulkan Mesa Lavapipe), Valgrind <code>--leak-check=full</code>, <code>cppcheck</code>, and <code>semgrep</code>.</li>
+          <li><strong>HTTP, Media &amp; Cartridge Security Membrane</strong>: Strict <code>realpath()</code> containment inside <code>artifacts_dir</code> / <code>models_dir</code>, constant-time API auth, CRC32C + 128-fuzz verified <code>.eukc</code> v1 parser, hardened PNG/PPM/SHM decoders, and leading-<code>-</code> argument-injection blocks on <code>ffmpeg</code>/<code>ffprobe</code>.</li>
+        </ul>
+      </section>
+
+      <!-- 13 · EDITION 2 CAMPAIGN CHRONICLE -->
+      <section id="chronicle">
+        <h2>Campaign Chronicle &amp; 112-Case Corpus</h2>
+        <p>
+          Every hardware measurement, commit SHA, adversarial QA rejection, and Verdict Gates v2 dropped experiment is recorded verbatim in the repository receipts:
+        </p>
+        <ul>
+          <li><strong>Repository Paths:</strong> <code>receipts/CAMPAIGN_CHRONICLE.md</code>, <code>receipts/vision-vs-pytorch/</code> (Real HF CUDA Vision paired vs PyTorch 2.11+cu128), and <code>receipts/inkling-peak/</code> on branch <code>main</code>.</li>
+          <li><strong>Verified Scope:</strong> <strong>112-case 0-OOM</strong> live RTX 3090 Bend App corpus (<code>102</code> pass, <code>68/80</code> Opus quality PASS, <code>2,536/2,536</code> app tests), <strong>9</strong> real HF Vision models paired vs PyTorch 2.11, and <strong>1,904/1,904</strong> Phase C zero-spill kernel builds.</li>
+          <li><strong>Online Repository View:</strong> <a class="inline-link" href="https://github.com/phenomenon0/eureka-engine/blob/main/receipts/CAMPAIGN_CHRONICLE.md" target="_blank" rel="noopener">View CAMPAIGN_CHRONICLE.md on GitHub →</a></li>
+        </ul>
+      </section>
+    </main>
+  </div>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-colophon">
+        <span class="mono">EUREKA ENGINE v2</span>
+        <span aria-hidden="true">·</span>
+        <span>Apache-2.0 · Zero Python · Zero cuBLAS · Zero ggml</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="./index.html">Home</a>
+        <a href="./models.html">Models</a>
+        <a href="./vision.html">Vision</a>
+        <a href="./stage.html">Dev Stage</a>
+        <a href="./studio.html">Studio</a>
+        <a href="./docs.html">Docs</a>
+        <a href="./docs.html#chronicle">Chronicle</a>
+        <a href="https://omenworks.dev/downloads">Downloads</a>
+        <a href="./app/">Try App</a>
+        <a href="https://omenworks.dev/">OmenWorks</a>
+        <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./site.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      const filter = document.getElementById("docs-filter");
+      const tocLinks = Array.from(document.querySelectorAll(".docs-toc-link"));
+      const sections = Array.from(document.querySelectorAll(".docs-article section[id]"));
+      const mobileToc = document.querySelector(".mobile-toc");
+
+      if (filter) {
+        document.addEventListener("keydown", (e) => {
+          if ((e.key === "/" || ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k")) &&
+              document.activeElement !== filter &&
+              !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "")) {
+            e.preventDefault();
+            filter.focus();
+          }
+        });
+        filter.addEventListener("input", () => {
+          const q = filter.value.trim().toLowerCase();
+          tocLinks.forEach((a) => {
+            const match = !q || a.textContent.toLowerCase().includes(q);
+            a.style.display = match ? "block" : "none";
+          });
+        });
+      }
+
+      if (mobileToc) {
+        mobileToc.querySelectorAll("a").forEach((a) => {
+          a.addEventListener("click", () => { mobileToc.open = false; });
+        });
+      }
+
+      if ("IntersectionObserver" in window && sections.length && tocLinks.length) {
+        const byId = new Map(tocLinks.map((a) => [a.getAttribute("href")?.slice(1), a]));
+        const io = new IntersectionObserver((entries) => {
+          const visible = entries.filter((en) => en.isIntersecting);
+          if (!visible.length) return;
+          visible.sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+          const id = visible[0].target.id;
+          const active = byId.get(id);
+          if (active) {
+            tocLinks.forEach((a) => a.classList.toggle("active", a === active));
+          }
+        }, { rootMargin: "-76px 0px -65% 0px", threshold: 0 });
+        sections.forEach((sec) => io.observe(sec));
+      }
+    })();
+  </script>
+</body>
+</html>

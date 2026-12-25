@@ -1,0 +1,149 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Multimodal Nodes &amp; Dev API Stage — Eureka Engine v2</title>
+  <meta name="description" content="ComfyUI-compatible Multimodal Node Graph (38 nodes, 24 templates) and live API Drawer inside the shipping Eureka App across LLM, Image, Video, Audio, 3D, and Real HF Vision." />
+  <link rel="canonical" href="https://omenworks.dev/eureka-engine/stage.html" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500&display=swap" />
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("eureka-theme"); } catch (_) {}
+      document.documentElement.dataset.theme = saved === "dark" ? "dark" : "light";
+    })();
+  </script>
+  <link rel="stylesheet" href="./site.css" />
+  <style>
+    .stage-main { padding: 40px 0 72px; }
+    .stage-head { padding-bottom: 24px; border-bottom: 1px solid var(--rule); margin-bottom: 28px; }
+    .stage-head h1 {
+      margin: 10px 0 12px;
+      font-size: clamp(30px, 4vw, 46px);
+      font-weight: 400;
+      line-height: 1.07;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+    .stage-head h1 span { color: var(--ink-muted); }
+    .stage-lead {
+      margin: 0 0 20px;
+      max-width: 72ch;
+      font-size: 15px;
+      line-height: 1.58;
+      color: var(--ink-soft, var(--ink-muted));
+    }
+    .stage-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .stage-shot {
+      border: 1px solid var(--rule);
+      border-radius: var(--r, 2px);
+      background: var(--surface);
+      overflow: hidden;
+      margin-bottom: 24px;
+    }
+    .stage-shot img { display: block; width: 100%; height: auto; border-bottom: 1px solid var(--rule); }
+    .stage-shot-cap { padding: 14px 18px; font-size: 13.5px; line-height: 1.55; color: var(--ink-soft, var(--ink-muted)); }
+    .stage-shot-cap strong { color: var(--ink); font-weight: 500; }
+  </style>
+</head>
+<body data-page="stage">
+  <header class="site-nav">
+    <div class="nav-inner">
+      <div class="nav-left">
+        <a class="omen-crumb" href="https://omenworks.dev/">← OmenWorks</a>
+        <a class="brand-link" href="./index.html">
+          <svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">
+            <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="2" stroke="currentColor" stroke-width="1.5" />
+            <path d="M6.5 7H17.5M6.5 12H14.5M6.5 17H17.5M6.5 7V17" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" />
+            <rect x="15.5" y="10.5" width="3" height="3" fill="var(--accent)" />
+          </svg>
+          <span>Eureka</span>
+          <span class="brand-ver">v2</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="./index.html" data-nav="home">Home</a>
+          <a href="./models.html" data-nav="models">Models</a>
+          <a href="./vision.html" data-nav="vision">Vision</a>
+          <a href="./stage.html" data-nav="stage" class="active" aria-current="page">Dev Stage</a>
+          <a href="./studio.html" data-nav="studio">Studio</a>
+          <a href="./docs.html" data-nav="docs">Docs</a>
+          <a href="https://omenworks.dev/downloads" data-nav="downloads">Downloads</a>
+          <a href="./app/" data-nav="app">Try App</a>
+        </nav>
+      </div>
+      <div class="nav-right">
+        <a class="nav-ext" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+        <button class="btn btn-sm" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+    <nav class="mobile-subnav" aria-label="Mobile navigation">
+      <a href="./index.html" data-nav="home">Home</a>
+      <a href="./models.html" data-nav="models">Models</a>
+      <a href="./vision.html" data-nav="vision">Vision</a>
+      <a href="./stage.html" data-nav="stage" class="active" aria-current="page">Stage</a>
+      <a href="./studio.html" data-nav="studio">Studio</a>
+      <a href="./docs.html" data-nav="docs">Docs</a>
+      <a href="./app/" data-nav="app">App</a>
+    </nav>
+  </header>
+
+  <main class="container stage-main">
+    <section class="stage-head">
+      <div class="eyebrow">
+        <span class="sq-dot" aria-hidden="true"></span>
+        <span>SHIPPING INSIDE EUREKA APP · STUDIO → FLOWS + DEV API</span>
+      </div>
+      <h1>Multimodal Node Flows. <span>Live API &amp; Code Export.</span></h1>
+      <p class="stage-lead">
+        Chain Real HF Vision (<code>SAM-ViT</code>, <code>SlimSAM</code>, <code>Depth-Anything-V2</code>, <code>YOLOS</code>), LLMs (<code>Inkling .eukc/.strata</code>, <code>Gemma-4-26B-A4B MoE</code>, <code>Qwen3.5/Qwen4</code>), and Creative Studio (<code>Wan 2.2 HD</code>, <code>LTX-2.3 Joint A/V</code>, <code>FLUX.2</code>, <code>Z-Image</code>, <code>ACE-Step 1.5</code>, <code>TRELLIS.2</code>) in a typed 38-node / 24-template ComfyUI-compatible DAG with result caching, async job cancellation, and zero-OOM VRAM arbitration.
+      </p>
+      <div class="stage-actions">
+        <a class="btn btn-primary" href="./app/">Launch Shipping Eureka App →</a>
+        <a class="btn" href="https://omenworks.dev/downloads">Download Desktop (.exe · .dmg · .deb · .rpm)</a>
+        <a class="btn" href="./vision.html">Real HF Vision Receipts →</a>
+      </div>
+    </section>
+
+    <figure class="stage-shot" style="margin:0 0 24px;">
+      <img src="./assets/app-nodes-api.png" alt="Eureka App Studio Multimodal Flows canvas with live CodeMirror API Tester drawer" width="1280" height="800" />
+      <figcaption class="stage-shot-cap">
+        <strong>Verified DAG Execution &amp; Code Export:</strong> Typed wires (<code>IMAGE</code>, <code>BOXES</code>, <code>MASK</code>, <code>DEPTH</code>, <code>EUKC</code>, <code>TEXT</code>), cycle guards, cache hits across re-runs (verified in corpus case <code>C23</code>, Opus 8.88 PASS), Director multi-node planning (<code>C26</code>), and live <code>cURL</code> / Python / TypeScript / <code>eureka</code> CLI export.
+      </figcaption>
+    </figure>
+
+    <pre class="code-block"># Start unified local API + Flows daemon (127.0.0.1:9932) or standalone Creative/Vision server (:8099)
+eureka serve --port 9932
+eureka doctor
+eureka repack inspect Inkling-2-Mini-EUQ-iMix-BALANCED.eukc --json</pre>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-colophon">
+        <span class="mono">EUREKA ENGINE v2</span>
+        <span aria-hidden="true">·</span>
+        <span>Apache-2.0 · Zero Python · Zero cuBLAS · Zero ggml</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="./index.html">Home</a>
+        <a href="./models.html">Models</a>
+        <a href="./vision.html">Vision</a>
+        <a href="./stage.html">Dev Stage</a>
+        <a href="./studio.html">Studio</a>
+        <a href="./docs.html">Docs</a>
+        <a href="./docs.html#chronicle">Chronicle</a>
+        <a href="https://omenworks.dev/downloads">Downloads</a>
+        <a href="./app/">Try App</a>
+        <a href="https://omenworks.dev/">OmenWorks</a>
+        <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./site.js"></script>
+</body>
+</html>

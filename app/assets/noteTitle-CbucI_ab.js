@@ -1,0 +1,2 @@
+var e=/(^|\s)#[\p{L}\p{N}_][\p{L}\p{N}_/-]*/gu;function t(t){let n=t.indexOf(`
+`),r=(n<0?t:t.slice(0,n)).trim();return r?/^#{1,6}\s+\S/.test(r)?`heading`:r.length>60||/^([-*+]|\d+[.)]|>)\s/.test(r)||/[.,;…]$/.test(r)||/[.!?…]\s+\S/.test(r)?null:r.replace(e,` `).trim()?`short`:null:n>=0&&t.slice(n).trim()?`blank`:null}export{t};

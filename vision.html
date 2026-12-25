@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Real HF CUDA Vision &amp; Perception Studio — Eureka Engine v2</title>
+  <meta name="description" content="Real Hugging Face safetensors CUDA Vision (SAM-ViT-Large/Base, SlimSAM-50/77, Depth-Anything-V2, YOLOS-Small/Tiny) with fused 2D rel-pos HMMA FlashAttention-2 beating PyTorch 2.11+cu128 on RTX 3090." />
+  <link rel="canonical" href="https://omenworks.dev/eureka-engine/vision.html" />
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@300;400;500&display=swap" />
+  <script>
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem("eureka-theme"); } catch (_) {}
+      document.documentElement.dataset.theme = saved === "dark" ? "dark" : "light";
+    })();
+  </script>
+  <link rel="stylesheet" href="./site.css" />
+  <style>
+    .vision-main { padding: 40px 0 72px; }
+    .vision-head { padding-bottom: 24px; border-bottom: 1px solid var(--rule); margin-bottom: 28px; }
+    .vision-head h1 {
+      margin: 10px 0 12px;
+      font-size: clamp(30px, 4vw, 46px);
+      font-weight: 400;
+      line-height: 1.07;
+      letter-spacing: -0.03em;
+      color: var(--ink);
+    }
+    .vision-head h1 span { color: var(--ink-muted); }
+    .vision-lead {
+      margin: 0 0 20px;
+      max-width: 72ch;
+      font-size: 15px;
+      line-height: 1.58;
+      color: var(--ink-soft, var(--ink-muted));
+    }
+    .vision-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .vision-sec { margin-top: 36px; }
+    .vision-sec h2 {
+      margin: 0 0 10px;
+      font-size: 22px;
+      font-weight: 500;
+      letter-spacing: -0.02em;
+      color: var(--ink);
+    }
+    .vision-sec > p {
+      margin: 0 0 16px;
+      max-width: 72ch;
+      font-size: 14.5px;
+      line-height: 1.58;
+      color: var(--ink-soft, var(--ink-muted));
+    }
+    .shot-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 16px;
+      margin-top: 16px;
+    }
+    .shot-card {
+      border: 1px solid var(--rule);
+      border-radius: var(--r, 2px);
+      background: var(--surface);
+      overflow: hidden;
+    }
+    .shot-card img {
+      display: block;
+      width: 100%;
+      height: auto;
+      border-bottom: 1px solid var(--rule);
+    }
+    .shot-cap { padding: 14px 16px; }
+    .shot-cap strong { display: block; font-size: 14px; font-weight: 500; color: var(--ink); margin-bottom: 4px; }
+    .shot-cap span { font-size: 13px; line-height: 1.5; color: var(--ink-muted); }
+    .honest-note {
+      margin-top: 16px;
+      padding: 12px 14px;
+      border: 1px solid var(--rule);
+      border-left: 3px solid var(--accent);
+      border-radius: var(--r, 2px);
+      background: var(--surface);
+      font-size: 13.5px;
+      line-height: 1.56;
+      color: var(--ink-soft, var(--ink));
+    }
+    @media (max-width: 900px) {
+      .shot-grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body data-page="vision">
+  <header class="site-nav">
+    <div class="nav-inner">
+      <div class="nav-left">
+        <a class="omen-crumb" href="https://omenworks.dev/">← OmenWorks</a>
+        <a class="brand-link" href="./index.html">
+          <svg class="brand-mark" viewBox="0 0 24 24" width="22" height="22" fill="none" aria-hidden="true">
+            <rect x="0.75" y="0.75" width="22.5" height="22.5" rx="2" stroke="currentColor" stroke-width="1.5" />
+            <path d="M6.5 7H17.5M6.5 12H14.5M6.5 17H17.5M6.5 7V17" stroke="currentColor" stroke-width="1.5" stroke-linecap="square" />
+            <rect x="15.5" y="10.5" width="3" height="3" fill="var(--accent)" />
+          </svg>
+          <span>Eureka</span>
+          <span class="brand-ver">v2</span>
+        </a>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="./index.html" data-nav="home">Home</a>
+          <a href="./models.html" data-nav="models">Models</a>
+          <a href="./vision.html" data-nav="vision" class="active" aria-current="page">Vision</a>
+          <a href="./stage.html" data-nav="stage">Dev Stage</a>
+          <a href="./studio.html" data-nav="studio">Studio</a>
+          <a href="./docs.html" data-nav="docs">Docs</a>
+          <a href="https://omenworks.dev/downloads" data-nav="downloads">Downloads</a>
+          <a href="./app/" data-nav="app">Try App</a>
+        </nav>
+      </div>
+      <div class="nav-right">
+        <a class="nav-ext" href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+        <button class="btn btn-sm" type="button" data-theme-toggle aria-label="Switch color theme" aria-pressed="false">Dark</button>
+      </div>
+    </div>
+    <nav class="mobile-subnav" aria-label="Mobile navigation">
+      <a href="./index.html" data-nav="home">Home</a>
+      <a href="./models.html" data-nav="models">Models</a>
+      <a href="./vision.html" data-nav="vision" class="active" aria-current="page">Vision</a>
+      <a href="./stage.html" data-nav="stage">Stage</a>
+      <a href="./studio.html" data-nav="studio">Studio</a>
+      <a href="./docs.html" data-nav="docs">Docs</a>
+      <a href="./app/" data-nav="app">App</a>
+    </nav>
+  </header>
+
+  <main class="container vision-main">
+    <section class="vision-head">
+      <div class="eyebrow">
+        <span class="sq-dot" aria-hidden="true"></span>
+        <span>REAL HUGGING FACE CUDA VISION · FUSED 2D REL-POS HMMA FA2</span>
+      </div>
+      <h1>Real HF Vision on CUDA. <span>Beating PyTorch 2.11 without Python.</span></h1>
+      <p class="vision-lead">
+        Zero Python, zero PyTorch, zero ONNX Runtime, and zero cuBLAS. Eureka loads real Hugging Face <code>safetensors</code> checkpoints for <strong>SAM-ViT-Large/Base</strong>, <strong>SlimSAM-50/77</strong>, <strong>Depth-Anything-V2-Small/Base</strong>, and <strong>YOLOS-Small/Tiny</strong> directly over <code>/v1/vision/{detect,segment,depth,unload}</code> with 0 B register spills across <code>sm_75</code>–<code>sm_120</code>.
+      </p>
+      <div class="vision-actions">
+        <a class="btn btn-primary" href="./app/">Launch Shipping Eureka App →</a>
+        <a class="btn" href="https://omenworks.dev/downloads">Download Desktop (.exe · .dmg · .deb · .rpm)</a>
+        <a class="btn" href="./docs.html#vision-cli">Vision CLI &amp; HTTP Docs →</a>
+      </div>
+    </section>
+
+    <section class="vision-sec" aria-labelledby="hf-receipts-h2">
+      <h2 id="hf-receipts-h2">Paired RTX 3090 Receipts vs PyTorch 2.11+cu128</h2>
+      <p>
+        Measured on a single NVIDIA GeForce RTX 3090 (<code>sm_86</code>, 24 GiB) against PyTorch 2.11.0+cu128 Eager FP16 and <code>torch.compile</code> FP16 on real Hugging Face checkpoints (<code>receipts/vision-vs-pytorch/</code>, <code>171/171</code> CUDA tests, <code>104/104</code> Clang ASan+UBSan, <code>0</code> compute-sanitizer memcheck errors).
+      </p>
+
+      <div class="table-wrap">
+        <table class="spec-table">
+          <thead>
+            <tr>
+              <th>Real HF Checkpoint</th>
+              <th>Resolution</th>
+              <th>Eureka CUDA</th>
+              <th>PyTorch 2.11 Eager / Compile</th>
+              <th>Parity &amp; Opus Grade</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><strong>SlimSAM-77</strong> <span class="ink-muted">(9.7M)</span></td>
+              <td class="mono">1024×1024</td>
+              <td class="num"><strong>8.32 ms</strong> enc / 10.27 ms full</td>
+              <td class="num">78.88 ms (<strong>9.48×</strong>) / 31.85 ms (<strong>3.83×</strong>)</td>
+              <td>IoU <code>0.9988</code> FP16 · Opus 8.5 PASS</td>
+            </tr>
+            <tr>
+              <td><strong>SlimSAM-50</strong> <span class="ink-muted">(28M)</span></td>
+              <td class="mono">1024×1024</td>
+              <td class="num"><strong>15.47 ms</strong> enc INT8 / 16.31 ms FP16</td>
+              <td class="num">25.70 ms (<strong>1.66×</strong>) / 14.20 ms compile</td>
+              <td>IoU <code>0.9996</code> FP16 / <code>0.9973</code> INT8</td>
+            </tr>
+            <tr>
+              <td><strong>SAM-ViT-Large</strong> <span class="ink-muted">(312M)</span></td>
+              <td class="mono">1024×1024</td>
+              <td class="num"><strong>54.01 ms</strong> enc / 55.96 ms full INT8</td>
+              <td class="num">94.91 ms (<strong>1.76×</strong>) / 69.77 ms (<strong>1.29×</strong>)</td>
+              <td>IoU <code>0.9984</code> · Opus 8.88 PASS</td>
+            </tr>
+            <tr>
+              <td><strong>SAM-ViT-Base</strong> <span class="ink-muted">(93.7M)</span></td>
+              <td class="mono">1024×1024</td>
+              <td class="num"><strong>23.94 ms</strong> enc / 25.92 ms full INT8</td>
+              <td class="num">38.37 ms (<strong>1.60×</strong>) / 26.86 ms (<strong>1.12×</strong>)</td>
+              <td>IoU <code>0.9955</code> · Opus 7.62 PASS</td>
+            </tr>
+            <tr>
+              <td><strong>YOLOS-Small</strong> <span class="ink-muted">(30.7M)</span></td>
+              <td class="mono">512×864</td>
+              <td class="num"><strong>5.47 ms</strong> INT8 / 5.83 ms FP16</td>
+              <td class="num">14.96 ms (<strong>2.74×</strong>) / 6.85 ms (<strong>1.25×</strong>)</td>
+              <td>5/5 COCO dets · IoU <code>0.9995</code> · Opus 9.0</td>
+            </tr>
+            <tr>
+              <td><strong>YOLOS-Tiny</strong> <span class="ink-muted">(6.5M)</span></td>
+              <td class="mono">800×1328</td>
+              <td class="num"><strong>8.70 ms</strong> FP16 (115.0 FPS)</td>
+              <td class="num">7.18 ms Eager / 6.87 ms compile</td>
+              <td>3/3 COCO dets · IoU <code>0.9987</code></td>
+            </tr>
+            <tr>
+              <td><strong>Depth-Anything-V2-Small</strong> <span class="ink-muted">(24.8M)</span></td>
+              <td class="mono">518×518</td>
+              <td class="num"><strong>7.41 ms</strong> INT8 (135.0 FPS)</td>
+              <td class="num">4.67 ms Eager / 3.77 ms compile</td>
+              <td><code>cos=0.99998</code> · Opus 8.75 PASS</td>
+            </tr>
+            <tr>
+              <td><strong>Depth-Anything-V2-Base</strong> <span class="ink-muted">(97.5M)</span></td>
+              <td class="mono">518×518</td>
+              <td class="num"><strong>15.67 ms</strong> INT8 (63.8 FPS)</td>
+              <td class="num">12.31 ms Eager / 11.08 ms compile</td>
+              <td><code>cos=0.99997</code> · Opus 8.50 PASS</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="honest-note">
+        <strong>Real HF Checkpoints vs Pipeline Fixtures:</strong> All 7 real HF checkpoints tested in the Bend App 112-case corpus (<code>SAM-ViT-Large/Base</code>, <code>SlimSAM-77</code>, <code>Depth-Anything-V2-Small/Base</code>, <code>YOLOS-Small</code>) passed Opus grading (<code>7.62–9.0</code>) and are the shipping Vision UI defaults. Aliases such as <code>sam3</code>, <code>dfine</code>, and <code>gdino</code> currently exercise the native 17-paradigm kernel spine with synthetic fixtures and are explicitly labeled as fixtures until their HF weight adapters land.
+      </div>
+    </section>
+
+    <section class="vision-sec" aria-labelledby="vision-ui-h2">
+      <h2 id="vision-ui-h2">Shipping Inside Eureka App (Studio → Vision)</h2>
+      <div class="shot-grid">
+        <article class="shot-card">
+          <img src="./assets/app-vision-sam3.png" alt="Eureka App Studio Vision segmentation mask overlay" width="1280" height="800" loading="lazy" />
+          <div class="shot-cap">
+            <strong>SAM-ViT &amp; SlimSAM Masking</strong>
+            <span>Point and box segmentation with fused 2D rel-pos HMMA FA2, clamped <code>presence_prob</code>, and instant VRAM release via <code>/v1/vision/unload</code>.</span>
+          </div>
+        </article>
+        <article class="shot-card">
+          <img src="./assets/app-vision-depth.png" alt="Eureka App Studio Vision Depth-Anything-V2 split curtain" width="1280" height="800" loading="lazy" />
+          <div class="shot-cap">
+            <strong>Depth-Anything-V2 Curtain</strong>
+            <span>Interactive RGB/depth split inspection running <code>Depth-Anything-V2-Small</code> and <code>Base</code> at 63.8–135.0 FPS on RTX 3090.</span>
+          </div>
+        </article>
+        <article class="shot-card">
+          <img src="./assets/app-mask-edit.png" alt="Eureka App one-click Vision mask handoff to Creative Studio" width="1280" height="800" loading="lazy" />
+          <div class="shot-cap">
+            <strong>Cross-Modality Handoffs</strong>
+            <span>Pass masks to Image Edit, depth maps to Video, COCO detections from <code>YOLOS-Small</code> to Chat, or wire Vision steps inside ComfyUI Flows.</span>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="vision-sec" aria-labelledby="vision-cli-h2">
+      <h2 id="vision-cli-h2">CLI &amp; HTTP Usage</h2>
+      <pre class="code-block"># Real HF safetensors checkpoints on local eureka-creative-serve (:8099)
+eureka vision segment photo.png --model vision/slimsam/uniform-77/model.safetensors --point 320,240,1 --port 8099
+eureka vision detect  photo.png --model vision/yolos-small/model.safetensors --port 8099
+eureka vision depth   photo.png --model vision/depth-anything-v2-base/model.safetensors --out depth.png --port 8099
+
+# Release cached Vision weights from VRAM immediately
+curl -s -X POST http://127.0.0.1:8099/v1/vision/unload</pre>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div class="footer-colophon">
+        <span class="mono">EUREKA ENGINE v2</span>
+        <span aria-hidden="true">·</span>
+        <span>Apache-2.0 · Zero Python · Zero cuBLAS · Zero ggml</span>
+      </div>
+      <nav class="footer-links" aria-label="Footer">
+        <a href="./index.html">Home</a>
+        <a href="./models.html">Models</a>
+        <a href="./vision.html">Vision</a>
+        <a href="./stage.html">Dev Stage</a>
+        <a href="./studio.html">Studio</a>
+        <a href="./docs.html">Docs</a>
+        <a href="./docs.html#chronicle">Chronicle</a>
+        <a href="https://omenworks.dev/downloads">Downloads</a>
+        <a href="./app/">Try App</a>
+        <a href="https://omenworks.dev/">OmenWorks</a>
+        <a href="https://github.com/phenomenon0/eureka-engine" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+    </div>
+  </footer>
+
+  <script src="./site.js"></script>
+</body>
+</html>

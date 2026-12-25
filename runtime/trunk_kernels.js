@@ -115,6 +115,20 @@ fn unit(row: u32, u: u32, K: u32, xo: u32) -> f32 {
   }
   return d * (s8(b8(sca)) * s0 + s8(b8(sca + 1u)) * s1);
 }`,
+  Q5_1: BYTES + /* wgsl */`
+fn unit(row: u32, u: u32, K: u32, xo: u32) -> f32 {
+  let a = (row * (K / 32u) + u) * 24u;
+  let d = f16at(a); let m = f16at(a + 2u); let qh = w32(a + 4u);
+  let xb = xo + u * 32u; var sq = 0.0; var sx = 0.0;
+  for (var j = 0u; j < 16u; j++) {
+    let bv = b8(a + 8u + j);
+    let q0 = (bv & 0xfu) | (((qh >> j) & 1u) << 4u);
+    let q1 = (bv >> 4u) | (((qh >> (j + 16u)) & 1u) << 4u);
+    let x0 = X[xb + j]; let x1 = X[xb + j + 16u];
+    sq += f32(q0) * x0 + f32(q1) * x1; sx += x0 + x1;
+  }
+  return d * sq + m * sx;
+}`,
 };
 
 // grp(row, u, g, K): values 8g .. 8g+7 of 32-value unit u of a row, dequantized (ggml's dequantize_row_* order)
@@ -283,7 +297,7 @@ fn unit(row: u32, u: u32, K: u32, xo: u32) -> f32 {
   }
   return s;
 }`;
-for (const [q, code] of Object.entries(GRP)) UNIT[q] = code + GRP_UNIT;
+for (const [q, code] of Object.entries(GRP)) if (!UNIT[q]) UNIT[q] = code + GRP_UNIT;
 
 export const TRUNK_QUANTS = Object.keys(UNIT);
 /** Quants whose kernels read the IQ codebook table (an extra binding). */
@@ -427,13 +441,13 @@ fn main(@builtin(global_invocation_id) gi: vec3u) {
 
 // one gated-delta-net step for v-head h (workgroup), lane j = a value column (state S x S, S a power of two <= 256):
 //   g = softplus(alpha + dt) * a; beta = sigmoid(b); s *= exp(g); d = (v - s^T k) beta; s += k d^T; o = s^T q / sqrt(S)
-// then the gated norm: o * rsqrt(mean(o^2) + eps) * ssm_norm * silu(z). q, k = the (L2-normed) k-head h % HK (ggml_repeat tiling).
-// The state is s[h][i][j] (i = key dim) so lanes read adjacent words.
+// then the gated norm: o * rsqrt(mean(o^2) + eps) * ssm_norm * gate(z) [silu(z) for Qwen3.5, sigmoid(z) when flags&1 (Qwen4)].
+// flags&2: beta at AB[0..HV) and alpha at AB[HV..2*HV) (fused Qwen4 ssm_beta_alpha).
 export const delta = (S) => /* wgsl */`
 const S: u32 = ${S}u;
-struct P { HK: u32, HV: u32, eps: f32, _a: u32 }
+struct P { HK: u32, HV: u32, eps: f32, flags: u32 }
 @group(0) @binding(0) var<storage, read> QKV: array<f32>;    // conv output: q [HK*S], k [HK*S], v [HV*S]
-@group(0) @binding(1) var<storage, read> AB: array<f32>;     // alpha [HV] at 0, beta [HV] at HV (raw GEMV outputs)
+@group(0) @binding(1) var<storage, read> AB: array<f32>;     // alpha/beta raw GEMV outputs
 @group(0) @binding(2) var<storage, read> Pr: array<f32>;     // dt bias [HV] at 0, a [HV] at HV, ssm_norm [S] at 2 HV
 @group(0) @binding(3) var<storage, read_write> St: array<f32>;
 @group(0) @binding(4) var<storage, read> Z: array<f32>;
@@ -447,14 +461,17 @@ fn rsum(j: u32) -> f32 { for (var k = S / 2u; k > 0u; k >>= 1u) { if (j < k) { r
 fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u) {
   let h = g.x; let j = l.x; let kh = h % p.HK;
   let q0 = QKV[kh * S + j]; let k0 = QKV[p.HK * S + kh * S + j];
-  red[j] = q0 * q0; workgroupBarrier();                // the L2 norms of q and k (x / sqrt(sum x^2 + eps), build_gdn_l2_norm)
+  red[j] = q0 * q0; workgroupBarrier();
   let nq = rsum(j); workgroupBarrier();
   qs[j] = q0 * inverseSqrt(nq + p.eps);
   red[j] = k0 * k0; workgroupBarrier();
   let nk = rsum(j); workgroupBarrier();
   ks[j] = k0 * inverseSqrt(nk + p.eps); workgroupBarrier();
-  let a = AB[h] + Pr[h]; let sp = select(log(1.0 + exp(a)), a, a > 20.0);
-  let eg = exp(sp * Pr[p.HV + h]); let beta = 1.0 / (1.0 + exp(-AB[p.HV + h]));
+  let beta_first = (p.flags & 2u) != 0u;
+  let a_raw = select(AB[h], AB[p.HV + h], beta_first);
+  let b_raw = select(AB[p.HV + h], AB[h], beta_first);
+  let a = a_raw + Pr[h]; let sp = select(log(1.0 + exp(a)), a, a > 20.0);
+  let eg = exp(sp * Pr[p.HV + h]); let beta = 1.0 / (1.0 + exp(-b_raw));
   let base = h * S * S + j;
   var sk = 0.0;
   for (var i = 0u; i < S; i++) { sk += St[base + i * S] * eg * ks[i]; }
@@ -464,8 +481,11 @@ fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u)
   o *= inverseSqrt(f32(S));
   red[j] = o * o; workgroupBarrier();
   let no = rsum(j);
-  let z = Z[h * S + j];
-  O[h * S + j] = o * inverseSqrt(no / f32(S) + p.eps) * Pr[2u * p.HV + j] * (z / (1.0 + exp(-z)));
+  let z_off = select(0u, 2u * p.HK * S + p.HV * S, (p.flags & 4u) != 0u);
+  let z = Z[z_off + h * S + j];
+  let sig = 1.0 / (1.0 + exp(-z));
+  let zg = select(z * sig, sig, (p.flags & 1u) != 0u);
+  O[h * S + j] = o * inverseSqrt(no / f32(S) + p.eps) * Pr[2u * p.HV + j] * zg;
 }`;
 
 // full-attention prep, one workgroup a head (NH query heads, then NKV key heads), head size D (even, <= 512):
@@ -592,10 +612,10 @@ fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u)
   }
 }`;
 
-// MoE router: softmax over the expert logits, the top k (ties to the lower index), renormalized (norm_w);
+// MoE router: softmax over the expert logits, the top k (ties to the lower index), renormalized * w_scale;
 // writes sel[k] (expert ids) and wt[k]. One workgroup.
 export const topk = /* wgsl */`
-struct P { NE: u32, K: u32, _a: u32, _b: u32 }
+struct P { NE: u32, K: u32, w_scale: f32, _b: u32 }
 @group(0) @binding(0) var<storage, read> L: array<f32>;
 @group(0) @binding(1) var<storage, read_write> sel: array<u32>;
 @group(0) @binding(2) var<storage, read_write> wt: array<f32>;
@@ -620,15 +640,17 @@ fn main(@builtin(local_invocation_id) l: vec3u) {
     if (l.x == 0u) { taken[e] = 1u; sel[k] = e; wt[k] = v; }
     workgroupBarrier();
   }
-  if (l.x == 0u) {   // softmax(L)[sel] / sum over the selected = exp(L[sel] - max) / sum exp(...) (the full-softmax denominator cancels)
+  if (l.x == 0u) {   // softmax(L)[sel] / sum over the selected = exp(L[sel] - max) / sum exp(...)
     let m = wt[0]; var z = 0.0;
+    let sc = select(p.w_scale, 1.0, p.w_scale == 0.0);
     for (var k = 0u; k < p.K; k++) { let x = exp(wt[k] - m); wt[k] = x; z += x; }
-    for (var k = 0u; k < p.K; k++) { wt[k] = wt[k] / z; }
+    for (var k = 0u; k < p.K; k++) { wt[k] = (wt[k] / z) * sc; }
   }
 }`;
-// MoE combine: x[i] += sum_k wt[k] * E[k*d + i] (+ sigmoid(sg[0]) * SH[i] when there is a shared expert)
+// MoE combine: Xr[i] (+)= sum_k wt[k] * E[k*d + i] (+ sigmoid(sg[0]) * SH[i] when there is a shared expert).
+// mode == 0: Xr[i] += s (Qwen3.5); mode == 1: Xr[i] = s (Qwen4 block_out).
 export const moe_add = /* wgsl */`
-struct P { d: u32, K: u32, sh: u32, _a: u32 }   // (not "shared": a WGSL reserved word)
+struct P { d: u32, K: u32, sh: u32, mode: u32 }
 @group(0) @binding(0) var<storage, read> E: array<f32>;
 @group(0) @binding(1) var<storage, read> wt: array<f32>;
 @group(0) @binding(2) var<storage, read> SH: array<f32>;   // shared-expert output [d], then its gate logit at [d]
@@ -639,7 +661,141 @@ fn main(@builtin(global_invocation_id) gi: vec3u) {
   let i = gi.x; if (i >= p.d) { return; }
   var s = 0.0; for (var k = 0u; k < p.K; k++) { s += wt[k] * E[k * p.d + i]; }
   if (p.sh == 1u) { s += SH[i] / (1.0 + exp(-SH[p.d])); }
-  Xr[i] += s;
+  if (p.mode == 1u) { Xr[i] = s; } else { Xr[i] += s; }
+}`;
+
+// ---- Qwen4 (`qwen4exp`) Hyper-Connections (hc=4) + Layer-1 PLE / Engram WGSL kernels ----
+export const q4_bcast_hc = /* wgsl */`
+struct P { d: u32, hc: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(1) var<storage, read_write> H: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gi: vec3u) {
+  let d = gi.x; if (d >= p.d) { return; }
+  let v = X[d];
+  for (var s = 0u; s < p.hc; s++) { H[s * p.d + d] = v; }
+}`;
+
+export const q4_grouped_rmsnorm = /* wgsl */`
+struct P { dim: u32, hc: u32, eps: f32, _a: u32 }
+@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(1) var<storage, read> Wn: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+var<workgroup> red: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u) {
+  let s = g.x; if (s >= p.hc) { return; }
+  let off = s * p.dim;
+  var acc = 0.0;
+  for (var i = l.x; i < p.dim; i += 256u) { let v = X[off + i]; acc += v * v; }
+  red[l.x] = acc; workgroupBarrier();
+  for (var k = 128u; k > 0u; k >>= 1u) { if (l.x < k) { red[l.x] += red[l.x + k]; } workgroupBarrier(); }
+  let r = inverseSqrt(red[0] / f32(p.dim) + p.eps);
+  for (var i = l.x; i < p.dim; i += 256u) { Y[off + i] = X[off + i] * r * Wn[off + i]; }
+}`;
+
+export const q4_hc_scale_silu = /* wgsl */`
+struct P { lr: u32, hc: u32, has_inj: u32, _a: u32 }
+@group(0) @binding(0) var<storage, read> LoInj: array<f32>;
+@group(0) @binding(1) var<storage, read_write> LoSilu: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Inj: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) l: vec3u) {
+  let inv = 1.0 / f32(p.hc);
+  for (var i = l.x; i < p.lr; i += 256u) {
+    let v = LoInj[i] * inv;
+    LoSilu[i] = v / (1.0 + exp(-v));
+  }
+  if (p.has_inj != 0u && l.x < p.hc) {
+    Inj[l.x] = LoInj[p.lr + l.x] * inv;
+  }
+}`;
+
+export const q4_hc_pre_mix = /* wgsl */`
+struct P { d: u32, hc: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> Xn: array<f32>;
+@group(0) @binding(1) var<storage, read> Gate: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Mixed: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gi: vec3u) {
+  let d = gi.x; if (d >= p.d) { return; }
+  var acc = 0.0;
+  for (var s = 0u; s < p.hc; s++) {
+    let idx = s * p.d + d;
+    acc += Xn[idx] / (1.0 + exp(-Gate[idx]));
+  }
+  Mixed[d] = acc / f32(p.hc);
+}`;
+
+export const q4_hc_combine = /* wgsl */`
+struct P { d: u32, hc: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read_write> H: array<f32>;
+@group(0) @binding(1) var<storage, read> B: array<f32>;
+@group(0) @binding(2) var<storage, read> Inj: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gi: vec3u) {
+  let idx = gi.x; if (idx >= p.hc * p.d) { return; }
+  let s = idx / p.d; let d = idx % p.d;
+  let w = 2.0 / (1.0 + exp(-Inj[s]));
+  H[idx] += w * B[d];
+}`;
+
+export const q4_ple_gate_value = /* wgsl */`
+struct P { d: u32, hc: u32, eps: f32, _a: u32 }
+@group(0) @binding(0) var<storage, read> Key: array<f32>;
+@group(0) @binding(1) var<storage, read> H: array<f32>;
+@group(0) @binding(2) var<storage, read> Val: array<f32>;
+@group(0) @binding(3) var<storage, read> Wnk: array<f32>;
+@group(0) @binding(4) var<storage, read> Wnq: array<f32>;
+@group(0) @binding(5) var<storage, read_write> Gated: array<f32>;
+@group(0) @binding(6) var<uniform> p: P;
+var<workgroup> red: array<f32, 256>;
+fn rsum(t: u32) -> f32 {
+  workgroupBarrier();
+  for (var k = 128u; k > 0u; k >>= 1u) { if (t < k) { red[t] += red[t + k]; } workgroupBarrier(); }
+  return red[0];
+}
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u) {
+  let s = g.x; if (s >= p.hc) { return; }
+  let off = s * p.d;
+  var sk = 0.0; var sq = 0.0;
+  for (var d = l.x; d < p.d; d += 256u) { let kv = Key[off + d]; let hv = H[off + d]; sk += kv * kv; sq += hv * hv; }
+  red[l.x] = sk; let inv_k = inverseSqrt(rsum(l.x) / f32(p.d) + p.eps); workgroupBarrier();
+  red[l.x] = sq; let inv_q = inverseSqrt(rsum(l.x) / f32(p.d) + p.eps); workgroupBarrier();
+  var dp = 0.0;
+  for (var d = l.x; d < p.d; d += 256u) { dp += (Key[off + d] * inv_k * Wnk[off + d]) * (H[off + d] * inv_q * Wnq[off + d]); }
+  red[l.x] = dp; let dotv = rsum(l.x) * inverseSqrt(f32(p.d));
+  let sgn = select(select(0.0, -1.0, dotv < 0.0), 1.0, dotv > 0.0);
+  let gate = 1.0 / (1.0 + exp(-(sgn * sqrt(max(abs(dotv), 1e-6)))));
+  for (var d = l.x; d < p.d; d += 256u) { Gated[off + d] = Val[d] * gate; }
+}`;
+
+export const q4_ple_conv1d_add = /* wgsl */`
+struct P { hc_dim: u32, kern: u32, dil: u32, _a: u32 }
+@group(0) @binding(0) var<storage, read_write> H: array<f32>;
+@group(0) @binding(1) var<storage, read> Gated: array<f32>;
+@group(0) @binding(2) var<storage, read> Normed: array<f32>;
+@group(0) @binding(3) var<storage, read> ConvW: array<f32>;
+@group(0) @binding(4) var<storage, read_write> Hist: array<f32>;
+@group(0) @binding(5) var<uniform> p: P;
+@group(0) @binding(6) var<storage, read> stp: array<u32>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gi: vec3u) {
+  let c = gi.x; if (c >= p.hc_dim) { return; }
+  let pcur = i32(stp[0]);
+  Hist[u32(pcur & 15) * p.hc_dim + c] = Normed[c];
+  var acc = 0.0;
+  for (var k = 0u; k < p.kern; k++) {
+    let ptap = pcur - i32((p.kern - 1u - k) * p.dil);
+    if (ptap >= 0) { acc += ConvW[c * p.kern + k] * Hist[u32(ptap & 15) * p.hc_dim + c]; }
+  }
+  H[c] += Gated[c] + acc / (1.0 + exp(-acc));
 }`;
 
 // argmax over the logits: stage 1 (one workgroup per 4096 words) -> (max, index) pairs; stage 2 one workgroup over the pairs
@@ -669,3 +825,311 @@ fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u)
     if (p.stage == 0u) { Pm[g.x] = rv[0]; Pi[g.x] = ri[0]; } else { Pm[1048575u] = rv[0]; Pi[1048575u] = ri[0]; }
   }
 }`;
+
+// ---- Gemma-4-26B-A4B (`gemma4`) WebGPU WGSL Kernels ----
+// Scale / residual-add helper: mode 0: Y[i] = X[i] * sc; mode 1: Y[i] = X[i] * S[i] * sc;
+//                              mode 2: Y[i] += X[i];     mode 3: Y[i] = (Y[i] + X[i]) * S[0];
+export const g4_scale_vec = /* wgsl */`
+struct P { n: u32, mode: u32, _a: u32, sc: f32 }
+@group(0) @binding(0) var<storage, read> X: array<f32>;
+@group(0) @binding(1) var<storage, read> S: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Y: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gi: vec3u) {
+  let i = gi.x; if (i >= p.n) { return; }
+  if (p.mode == 0u) { Y[i] = X[i] * p.sc; }
+  else if (p.mode == 1u) { Y[i] = X[i] * S[i] * p.sc; }
+  else if (p.mode == 2u) { Y[i] += X[i]; }
+  else { Y[i] = (Y[i] + X[i]) * S[0]; }
+}`;
+
+// Gemma-4 GeGLU (tanh approx): y[i] = gelu_tanh(g) * u
+export const g4_geglu = /* wgsl */`
+struct P { n: u32, blk: u32, gs: u32, uo: u32 }
+@group(0) @binding(0) var<storage, read> GU: array<f32>;
+@group(0) @binding(1) var<storage, read_write> Y: array<f32>;
+@group(0) @binding(2) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gi: vec3u) {
+  let i = gi.x + gi.y * 65535u * 256u;
+  if (i < p.n) {
+    let a = (i / p.blk) * p.gs + i % p.blk;
+    let g = GU[a];
+    let c: f32 = 0.79788456080286535588;
+    let gelu = 0.5 * g * (1.0 + tanh(c * (g + 0.044715 * g * g * g)));
+    Y[i] = gelu * GU[a + p.uo];
+  }
+}`;
+
+// Gemma-4 Attention Prep: Q/K RMSNorm + unweighted V RMSNorm + proportional NeoX RoPE (rope_freqs >= 1e20 skips)
+// Supports SWA ring buffer (is_swa=1, slot=pos%CAP, hd=256) and Full V=K (is_swa=0, slot=pos, hd=512, V=rmsnorm(K_pre_rope))
+export const g4_attnprep = (D) => /* wgsl */`
+const D: u32 = ${D}u;
+const H: u32 = ${D / 2}u;
+struct P { NH: u32, NKV: u32, CAP: u32, flags: u32, eps: f32, base: f32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> QIn: array<f32>;
+@group(0) @binding(1) var<storage, read> KV: array<f32>;    // K [NKV*D] at 0, V [NKV*D] at NKV*D (if SWA)
+@group(0) @binding(2) var<storage, read> Nw: array<f32>;    // q_norm [D] at 0, k_norm [D] at D, rope_freqs [H] at 2*D
+@group(0) @binding(3) var<storage, read_write> Q: array<f32>;
+@group(0) @binding(4) var<storage, read_write> Kc: array<u32>;
+@group(0) @binding(5) var<storage, read_write> Vc: array<u32>;
+@group(0) @binding(6) var<uniform> p: P;
+@group(0) @binding(7) var<storage, read> stp: array<u32>;
+var<workgroup> v: array<f32, D>;
+var<workgroup> y: array<f32, D>;
+var<workgroup> red: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u) {
+  let isq = g.x < p.NH;
+  let pos = stp[0];
+  let is_swa = (p.flags & 1u) != 0u;
+  let has_rf = (p.flags & 2u) != 0u;
+  let kh = select(0u, g.x - p.NH, !isq);
+  var s = 0.0;
+  for (var i = l.x; i < D; i += 256u) {
+    let x = select(KV[kh * D + i], QIn[g.x * D + i], isq);
+    v[i] = x; s += x * x;
+  }
+  red[l.x] = s; workgroupBarrier();
+  for (var k = 128u; k > 0u; k >>= 1u) { if (l.x < k) { red[l.x] += red[l.x + k]; } workgroupBarrier(); }
+  let r = inverseSqrt(red[0] / f32(D) + p.eps);
+  for (var i = l.x; i < D; i += 256u) {
+    let nw = select(Nw[D + i], Nw[i], isq);
+    v[i] = v[i] * r * nw;
+  }
+  workgroupBarrier();
+  for (var i = l.x; i < D; i += 256u) {
+    let fi = i % H;
+    let base_inv = pow(p.base, -2.0 * f32(fi) / f32(D));
+    var inv_f = base_inv;
+    if (has_rf) {
+      let rf = Nw[2u * D + fi];
+      inv_f = select(base_inv / rf, 0.0, rf >= 1e20);
+    }
+    let th = f32(pos) * inv_f;
+    let c = cos(th); let sn = sin(th);
+    var o = v[i];
+    if (i < H) { o = v[i] * c - v[i + H] * sn; } else { o = v[i - H] * sn + v[i] * c; }
+    y[i] = o;
+  }
+  workgroupBarrier();
+  if (isq) {
+    for (var i = l.x; i < D; i += 256u) { Q[g.x * D + i] = y[i]; }
+  } else {
+    let slot = select(pos, pos % p.CAP, is_swa);
+    let vb = select(kh * D, p.NKV * D + kh * D, is_swa);
+    var vs = 0.0;
+    for (var i = l.x; i < D; i += 256u) { let xv = KV[vb + i]; vs += xv * xv; }
+    red[l.x] = vs; workgroupBarrier();
+    for (var k = 128u; k > 0u; k >>= 1u) { if (l.x < k) { red[l.x] += red[l.x + k]; } workgroupBarrier(); }
+    let rv = inverseSqrt(red[0] / f32(D) + p.eps);
+    let at = (slot * p.NKV + kh) * H;
+    for (var m = l.x; m < H; m += 256u) {
+      Kc[(kh * H + m) * p.CAP + slot] = pack2x16float(vec2f(y[2u * m], y[2u * m + 1u]));
+      Vc[at + m] = pack2x16float(vec2f(KV[vb + 2u * m] * rv, KV[vb + 2u * m + 1u] * rv));
+    }
+  }
+}`;
+
+// Gemma-4 split-KV attention (scale = 1.0, sliding window win when is_swa=1, full when is_swa=0)
+export const g4_attn_part = (D) => /* wgsl */`
+const D: u32 = ${D}u;
+const H: u32 = ${D / 2}u;
+const CH: u32 = ${ATTN_CH}u;
+struct P { NH: u32, NKV: u32, MC: u32, scale: f32, CAP: u32, is_swa: u32, win: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> Q: array<f32>;
+@group(0) @binding(1) var<storage, read> Kc: array<u32>;
+@group(0) @binding(2) var<storage, read> Vc: array<u32>;
+@group(0) @binding(3) var<storage, read_write> Pm: array<f32>;
+@group(0) @binding(4) var<storage, read_write> Pa: array<f32>;
+@group(0) @binding(5) var<uniform> p: P;
+@group(0) @binding(6) var<storage, read> stp: array<u32>;
+var<workgroup> q: array<f32, D>;
+var<workgroup> pr: array<f32, CH>;
+var<workgroup> red: array<f32, CH>;
+@compute @workgroup_size(CH)
+fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u) {
+  let c = g.x; let h = g.y; let t = l.x; let pos = stp[0]; let n = pos + 1u;
+  let kh = h / (p.NH / p.NKV);
+  let k_beg = select(0u, n - p.win, p.is_swa != 0u && n > p.win);
+  let span = n - k_beg;
+  for (var i = t; i < D; i += CH) { q[i] = Q[h * D + i]; }
+  workgroupBarrier();
+  let rel = c * CH + t; var s = -3.0e38;
+  if (rel < span) {
+    let kp = k_beg + rel;
+    let slot = select(kp, kp % p.CAP, p.is_swa != 0u);
+    let kb = kh * H * p.CAP + slot; var acc = 0.0;
+    for (var m = 0u; m < H; m++) { let k2 = unpack2x16float(Kc[kb + m * p.CAP]); acc += q[2u * m] * k2.x + q[2u * m + 1u] * k2.y; }
+    s = acc * p.scale;
+  }
+  red[t] = s; workgroupBarrier();
+  for (var k = CH / 2u; k > 0u; k >>= 1u) { if (t < k) { red[t] = max(red[t], red[t + k]); } workgroupBarrier(); }
+  let mx = red[0]; workgroupBarrier();
+  var e = 0.0; if (rel < span) { e = exp(s - mx); }
+  pr[t] = e; red[t] = e; workgroupBarrier();
+  for (var k = CH / 2u; k > 0u; k >>= 1u) { if (t < k) { red[t] += red[t + k]; } workgroupBarrier(); }
+  let pc = h * p.MC + c;
+  if (t == 0u) { Pm[pc * 2u] = mx; Pm[pc * 2u + 1u] = red[0]; }
+  var nt = 0u; if (c * CH < span) { nt = min(CH, span - c * CH); }
+  for (var m = t; m < H; m += CH) {
+    var a = vec2f(0.0);
+    for (var u = 0u; u < nt; u++) {
+      let kp = k_beg + c * CH + u;
+      let slot = select(kp, kp % p.CAP, p.is_swa != 0u);
+      a += pr[u] * unpack2x16float(Vc[(slot * p.NKV + kh) * H + m]);
+    }
+    Pa[pc * D + 2u * m] = a.x; Pa[pc * D + 2u * m + 1u] = a.y;
+  }
+}`;
+
+export const g4_attn_merge = (D) => /* wgsl */`
+const D: u32 = ${D}u;
+const CH: u32 = ${ATTN_CH}u;
+struct P { NH: u32, MC: u32, is_swa: u32, win: u32 }
+@group(0) @binding(0) var<storage, read> Pm: array<f32>;
+@group(0) @binding(1) var<storage, read> Pa: array<f32>;
+@group(0) @binding(2) var<storage, read_write> O: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+@group(0) @binding(4) var<storage, read> stp: array<u32>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u) {
+  let h = g.x; let n = stp[0] + 1u;
+  let span = select(n, min(n, p.win), p.is_swa != 0u);
+  let nc = (span + CH - 1u) / CH;
+  var M = -3.0e38; for (var c = 0u; c < nc; c++) { M = max(M, Pm[(h * p.MC + c) * 2u]); }
+  var den = 0.0; for (var c = 0u; c < nc; c++) { den += exp(Pm[(h * p.MC + c) * 2u] - M) * Pm[(h * p.MC + c) * 2u + 1u]; }
+  for (var i = l.x; i < D; i += 256u) {
+    var num = 0.0;
+    for (var c = 0u; c < nc; c++) { num += exp(Pm[(h * p.MC + c) * 2u] - M) * Pa[(h * p.MC + c) * D + i]; }
+    O[h * D + i] = num / max(den, 1e-20);
+  }
+}`;
+
+// Gemma-4 MoE Top-K router: softmax over ALL NE experts -> Top-K -> renorm -> multiply by down_exps_scale[e]
+export const g4_moe_topk = /* wgsl */`
+struct P { NE: u32, K: u32, _a: u32, _b: u32 }
+@group(0) @binding(0) var<storage, read> L: array<f32>;
+@group(0) @binding(1) var<storage, read> DSc: array<f32>;
+@group(0) @binding(2) var<storage, read_write> sel: array<u32>;
+@group(0) @binding(3) var<storage, read_write> wt: array<f32>;
+@group(0) @binding(4) var<uniform> p: P;
+var<workgroup> sc: array<f32, 256>;
+@compute @workgroup_size(256)
+fn main(@builtin(local_invocation_id) l: vec3u) {
+  if (l.x < p.NE) { sc[l.x] = L[l.x]; }
+  workgroupBarrier();
+  if (l.x == 0u) {
+    var mx = -3.4e38;
+    for (var e = 0u; e < p.NE; e++) { mx = max(mx, sc[e]); }
+    var z = 0.0;
+    for (var e = 0u; e < p.NE; e++) { let v = exp(sc[e] - mx); sc[e] = v; z += v; }
+    let inv_z = 1.0 / max(z, 1e-20);
+    for (var e = 0u; e < p.NE; e++) { sc[e] *= inv_z; }
+    var zk = 0.0;
+    for (var k = 0u; k < p.K; k++) {
+      var bv = -1.0; var bi = 0u;
+      for (var e = 0u; e < p.NE; e++) { if (sc[e] > bv) { bv = sc[e]; bi = e; } }
+      sel[k] = bi; wt[k] = bv; zk += bv; sc[bi] = -2.0;
+    }
+    let inv_k = 1.0 / max(zk, 1e-20);
+    for (var k = 0u; k < p.K; k++) { wt[k] = (wt[k] * inv_k) * DSc[sel[k]]; }
+  }
+}`;
+
+// Gemma-4 Logit Softcap in-place: L[i] = cap * tanh(L[i] / cap)
+export const g4_softcap = /* wgsl */`
+struct P { n: u32, _a: u32, _b: u32, cap: f32 }
+@group(0) @binding(0) var<storage, read_write> L: array<f32>;
+@group(0) @binding(1) var<uniform> p: P;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gi: vec3u) {
+  let i = gi.x + gi.y * 65535u * 256u;
+  if (i < p.n && p.cap > 0.0) { L[i] = p.cap * tanh(L[i] / p.cap); }
+}`;
+
+// ---- Qwen4 Phase C WebGPU Kernels (Q6_K_BP3 LM Head Screener + MTP K=4..6 Verify) ----
+// Q6_K_BP3 Screener: fast upper-4-bit (MSB plane) Q6_K dot screening over vocab rows -> partial scores
+export const q4_q6k_bp3_screen = BYTES + /* wgsl */`
+struct P { rows: u32, K: u32, gx: u32, r0: u32 }
+@group(0) @binding(0) var<storage, read> W: array<u32>;
+@group(0) @binding(1) var<storage, read> X: array<f32>;
+@group(0) @binding(2) var<storage, read_write> S: array<f32>;
+@group(0) @binding(3) var<uniform> p: P;
+var<workgroup> red: array<f32, 256>;
+@compute @workgroup_size(32, 8)
+fn main(@builtin(local_invocation_id) l: vec3u, @builtin(workgroup_id) g: vec3u) {
+  let row = (g.y * p.gx + g.x) * 8u + l.y;
+  var acc = 0.0;
+  if (row < p.rows) {
+    let nb = p.K / 256u;
+    for (var b = l.x; b < nb; b += 32u) {
+      let a = (row * nb + b) * 210u;
+      let d = f16at(a + 208u);
+      // Coarse MSB bit-plane (qh 2-bit + upper 2 bits of ql) over 16 sub-blocks
+      var bs = 0.0;
+      for (var sub = 0u; sub < 8u; sub++) {
+        let n = sub >> 2u; let sb = sub & 3u;
+        let qha = a + 128u + 32u * n; let sh = 2u * sb;
+        let sc = s8(b8(a + 192u + 8u * n + 2u * sb));
+        let xb = b * 256u + 128u * n + 32u * sb;
+        var ps = 0.0;
+        for (var j = 0u; j < 32u; j += 4u) {
+          let qh = w32(qha + j) >> sh;
+          let q = vec4f(f32((qh & 3u) << 4u), f32(((qh >> 8u) & 3u) << 4u),
+                        f32(((qh >> 16u) & 3u) << 4u), f32(((qh >> 24u) & 3u) << 4u)) - 24.0;
+          ps += dot(q, vec4f(X[xb + j], X[xb + j + 1u], X[xb + j + 2u], X[xb + j + 3u]));
+        }
+        bs += sc * ps;
+      }
+      acc += d * bs;
+    }
+  }
+  let i = l.y * 32u + l.x; red[i] = acc; workgroupBarrier();
+  for (var s = 16u; s > 0u; s >>= 1u) { if (l.x < s) { red[i] += red[i + s]; } workgroupBarrier(); }
+  if (l.x == 0u && row < p.rows) { S[p.r0 + row] = red[i]; }
+}`;
+
+// Qwen4 Phase C MTP K=4..6 Speculative Verify: compares K draft tokens vs K+1 target argmax IDs on GPU
+export const q4_mtp_verify = /* wgsl */`
+struct P { K: u32, _a: u32, _b: u32, _c: u32 }
+@group(0) @binding(0) var<storage, read> Draft: array<u32>;
+@group(0) @binding(1) var<storage, read> Target: array<u32>;
+@group(0) @binding(2) var<storage, read_write> Out: array<u32>;   // [0]=n_emit, [1..n_emit]=accepted+bonus
+@group(0) @binding(3) var<uniform> p: P;
+@compute @workgroup_size(1)
+fn main() {
+  let K = min(p.K, 6u);
+  var n_acc = 0u;
+  var bonus = Target[0];
+  for (var k = 0u; k < K; k++) {
+    if (Target[k] == Draft[k]) {
+      Out[1u + n_acc] = Draft[k];
+      n_acc += 1u;
+      bonus = Target[k + 1u];
+    } else {
+      bonus = Target[k];
+      break;
+    }
+  }
+  Out[1u + n_acc] = bonus;
+  Out[0] = n_acc + 1u;
+}`;
+
+// Exported Wave 2 Inkling + Gemma-4 WGSL shader manifests (paired with backends/webgpu/llb_{inkling,gemma4}.wgsl)
+export const INKLING_WAVE2_OPS = [
+  "ink_wg_rms_norm", "ink_wg_linear_q8row", "ink_wg_linear_s5k",
+  "ink_wg_moe_sf4_gu", "ink_wg_moe_sf4_dn", "ink_wg_flash_gqa",
+  "ink_wg_sconv4_seq", "ink_wg_moe_route", "ink_wg_unembed_s5k",
+  "ink_wg_rms_norm_q8", "ink_wg_linear_q8_vec4", "ink_wg_linear_s5k_vec4",
+  "ink_wg_moe_sf4_vec4", "ink_wg_moe_route_f32", "ink_wg_dspark_block8_draft",
+];
+
+export const GEMMA4_WGSL_OPS = [
+  "g4_wg_embed_scale", "g4_wg_rmsnorm", "g4_wg_post_attn_prep_ffn",
+  "g4_wg_post_ffn_combine_scale", "g4_wg_linear_q5k", "g4_wg_linear_q6k",
+  "g4_wg_linear_q8_0", "g4_wg_linear_q5_1", "g4_wg_qkv_norm_rope_kv",
+  "g4_wg_flash_gqa", "g4_wg_moe_router_topk8", "g4_wg_moe_gu_geglu",
+  "g4_wg_moe_dn_reduce", "g4_wg_softcap_argmax",
+];

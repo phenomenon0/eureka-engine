@@ -1,5 +1,5 @@
-// Eureka Engine Web — Interactive Controller
-// Wires WebGPU Chat, GGUF Inspector, Local Native Bridge (LLM + Creative), and Proofs.
+// Eureka Engine v2 Studio — Interactive Controller
+// Wires WebGPU Chat, GGUF Inspector, Explicit-Connect Local Bridge (LLM + 20 Creative / 45 Recipes + SAM 3 Vision), and Phase A v2 Proofs.
 
 import {
   CURATED_MODELS,
@@ -28,32 +28,18 @@ let genAbort = null;
 let loadAbort = null;
 let webGpuInfo = null;
 let lastInspectedSource = null;
+let liveRecipes = [];
+let lastVisionHealth = null;
+let lastArchitectures = null;
 
-// ── Theme & Routing ──────────────────────────────────────────────────────────
-function setTheme(theme) {
-  document.documentElement.setAttribute("data-theme", theme);
-  localStorage.setItem("eureka-web-theme", theme);
-  $("theme-toggle").textContent = theme === "dark" ? "Light" : "Dark";
-}
-
-function initTheme() {
-  const saved = localStorage.getItem("eureka-web-theme");
-  if (saved === "dark" || saved === "light") {
-    setTheme(saved);
-  } else {
-    setTheme("light");
-  }
-  $("theme-toggle").addEventListener("click", () => {
-    const cur = document.documentElement.getAttribute("data-theme") || "light";
-    setTheme(cur === "dark" ? "light" : "dark");
-  });
-}
-
+// ── Routing (Theme is managed uniformly by web/site.js via eureka-theme) ─────
 function switchView(viewName) {
   const valid = ["chat", "inspector", "bridge", "proofs"];
   const target = valid.includes(viewName) ? viewName : "chat";
   document.querySelectorAll(".nav-tab").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.view === target);
+    const active = btn.dataset.view === target;
+    btn.classList.toggle("active", active);
+    btn.setAttribute("aria-selected", active ? "true" : "false");
   });
   document.querySelectorAll(".view").forEach((el) => {
     el.classList.toggle("active", el.id === `view-${target}`);
@@ -64,8 +50,17 @@ function switchView(viewName) {
 }
 
 function initNav() {
-  document.querySelectorAll(".nav-tab").forEach((btn) => {
+  const tabs = Array.from(document.querySelectorAll(".nav-tab"));
+  tabs.forEach((btn, idx) => {
     btn.addEventListener("click", () => switchView(btn.dataset.view));
+    btn.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+        e.preventDefault();
+        const nextIdx = e.key === "ArrowRight" ? (idx + 1) % tabs.length : (idx - 1 + tabs.length) % tabs.length;
+        switchView(tabs[nextIdx].dataset.view);
+        tabs[nextIdx].focus();
+      }
+    });
   });
   const initial = location.hash.replace(/^#/, "");
   if (initial) switchView(initial);
@@ -141,15 +136,24 @@ function renderModelCards() {
   const wrap = $("curated-model-list");
   wrap.innerHTML = "";
   for (const m of CURATED_MODELS) {
+    // Keep top-row size compact so all 5 model buttons align cleanly on desktop & mobile (P1-4)
+    let compactSize = m.sizeLabel;
+    let extraNote = "";
+    const parenIdx = m.sizeLabel.indexOf(" (");
+    if (parenIdx > 0) {
+      compactSize = m.sizeLabel.slice(0, parenIdx).replace(/\s+GPU$/i, "");
+      extraNote = m.sizeLabel.slice(parenIdx + 2).replace(/\)$/, "").replace(/10\.7 GiB\s*/i, "");
+    }
+    const metaLine = extraNote ? `${m.tier} · ${extraNote}` : m.tier;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = `model-card${selectedSource.kind === "preset" && selectedSource.id === m.id ? " selected" : ""}`;
     btn.innerHTML = `
       <div class="model-card-top">
-        <span class="model-name">${escHtml(m.name)} <span style="color:var(--accent);font-family:var(--font-mono);font-size:11px;">${escHtml(m.quant)}</span></span>
-        <span class="model-size">${escHtml(m.sizeLabel)}</span>
+        <span class="model-name">${escHtml(m.name)} <span class="model-quant-inline">${escHtml(m.quant)}</span></span>
+        <span class="model-size">${escHtml(compactSize)}</span>
       </div>
-      <div class="model-meta">${escHtml(m.tier)}</div>
+      <div class="model-meta">${escHtml(metaLine)}</div>
     `;
     btn.addEventListener("click", () => {
       selectedSource = {
@@ -158,6 +162,7 @@ function renderModelCards() {
         label: `${m.name} ${m.quant}`,
         quant: m.quant,
         url: m.url,
+        urls: m.urls || null,
         sizeBytes: m.sizeBytes,
       };
       $("selected-quant-tag").textContent = m.quant;
@@ -167,17 +172,22 @@ function renderModelCards() {
   }
 }
 
-function selectLocalFile(file) {
-  if (!file) return;
+function selectLocalFile(fileOrFiles) {
+  const list = Array.isArray(fileOrFiles) ? fileOrFiles : (fileOrFiles ? [fileOrFiles] : []);
+  if (!list.length) return;
+  const sorted = [...list].sort((a, b) => a.name.localeCompare(b.name));
+  const totalBytes = sorted.reduce((a, f) => a + f.size, 0);
+  const label = sorted.length > 1 ? `${sorted[0].name} (+${sorted.length - 1} shard${sorted.length > 2 ? "s" : ""})` : sorted[0].name;
   selectedSource = {
     kind: "file",
-    label: file.name,
-    quant: "LOCAL",
-    file,
-    sizeBytes: file.size,
+    label,
+    quant: sorted.length > 1 ? `${sorted.length} SHARDS` : "LOCAL",
+    file: sorted.length === 1 ? sorted[0] : null,
+    files: sorted.length > 1 ? sorted : null,
+    sizeBytes: totalBytes,
   };
-  $("selected-quant-tag").textContent = formatBytes(file.size);
-  $("gguf-dropzone").innerHTML = `<strong>${escHtml(file.name)}</strong> (${formatBytes(file.size)}) · ready to load`;
+  $("selected-quant-tag").textContent = formatBytes(totalBytes);
+  $("gguf-dropzone").innerHTML = `<strong>${escHtml(label)}</strong> (${formatBytes(totalBytes)}) · ready to load`;
   renderModelCards();
 }
 
@@ -408,7 +418,7 @@ async function sendPrompt(overrideText = null) {
     });
   } catch (err) {
     const msg = String(err?.message || err);
-    metaEl.textContent = `error`;
+    metaEl.textContent = "error";
     bodyEl.textContent = msg;
     showNotice(msg, "err");
     updateTelemetry({ status: "Error" });
@@ -434,7 +444,7 @@ async function resetChat() {
 
 function autoResizeTextarea(el) {
   el.style.height = "auto";
-  el.style.height = `${Math.min(180, Math.max(40, el.scrollHeight))}px`;
+  el.style.height = `${Math.min(180, Math.max(38, el.scrollHeight))}px`;
 }
 
 // ── Mode 02: GGUF Inspector ──────────────────────────────────────────────────
@@ -453,8 +463,9 @@ function initInspector() {
   });
 
   $("inspector-file-input").addEventListener("change", (ev) => {
-    const f = ev.target.files?.[0];
-    if (f) runInspector({ kind: "file", file: f, label: f.name });
+    const fl = Array.from(ev.target.files || []);
+    if (fl.length === 1) runInspector({ kind: "file", file: fl[0], label: fl[0].name });
+    else if (fl.length > 1) runInspector({ kind: "file", files: fl, label: `${fl[0].name} (${fl.length} shards)` });
   });
 
   $("inspect-selected-btn").addEventListener("click", () => {
@@ -465,12 +476,14 @@ function initInspector() {
 
   $("inspector-load-chat-btn").addEventListener("click", () => {
     if (!lastInspectedSource) return;
-    if (lastInspectedSource.file) {
+    if (lastInspectedSource.files) {
+      selectLocalFile(lastInspectedSource.files);
+    } else if (lastInspectedSource.file) {
       selectLocalFile(lastInspectedSource.file);
     } else if (lastInspectedSource.url) {
       const preset = CURATED_MODELS.find((m) => m.url === lastInspectedSource.url);
       if (preset) {
-        selectedSource = { kind: "preset", id: preset.id, label: `${preset.name} ${preset.quant}`, quant: preset.quant, url: preset.url, sizeBytes: preset.sizeBytes };
+        selectedSource = { kind: "preset", id: preset.id, label: `${preset.name} ${preset.quant}`, quant: preset.quant, url: preset.url, urls: preset.urls || null, sizeBytes: preset.sizeBytes };
         $("selected-quant-tag").textContent = preset.quant;
         renderModelCards();
       } else {
@@ -510,6 +523,7 @@ async function runInspector(source) {
       ["MoE Routing", info.experts ? `${info.experts} experts (top-${info.expertsUsed ?? "?"})` : "Dense"],
       ["BPE Tokenizer", `${(info.vocab ?? 0).toLocaleString()} tokens · ${(info.merges ?? 0).toLocaleString()} merges`],
       ["Total Weights", formatBytes(info.totalWeightBytes)],
+      ...(info.pleStreamed ? [["Layer-1 PLE / Engram", `${formatBytes(info.pleBytes)} (0 B GPU VRAM · streamed)`]] : []),
     ];
     $("insp-meta-table").innerHTML = rows
       .map(([k, v]) => `<tr><th>${escHtml(k)}</th><td class="num">${escHtml(v)}</td></tr>`)
@@ -542,7 +556,7 @@ async function runInspector(source) {
           .join("") +
         `</tbody>`;
     } else {
-      $("insp-vram-table").innerHTML = `<tr><td style="color:var(--ink-muted);">Residency estimation requires a compatible Qwen3.5 / Qwen3.5-MoE GGUF.</td></tr>`;
+      $("insp-vram-table").innerHTML = `<tr><td style="color:var(--ink-muted);">Residency estimation requires a compatible Qwen3.5 / Qwen4 GGUF.</td></tr>`;
     }
   } catch (err) {
     notice.className = "notice-bar visible err";
@@ -552,11 +566,14 @@ async function runInspector(source) {
   }
 }
 
-// ── Mode 03: Local Native Bridge ─────────────────────────────────────────────
+// ── Mode 03: Local Native Bridge (Explicit-Connect + Vision/Creative Probe) ──
 function bridgeHeaders() {
   const h = { "Content-Type": "application/json" };
   const key = $("bridge-key").value.trim();
-  if (key) h["Authorization"] = `Bearer ${key}`;
+  if (key) {
+    h["Authorization"] = `Bearer ${key}`;
+    h["X-Api-Key"] = key;
+  }
   return h;
 }
 
@@ -564,44 +581,234 @@ function bridgeBase() {
   return $("bridge-url").value.trim().replace(/\/+$/, "");
 }
 
-function initBridge() {
-  $("bridge-port-34279").addEventListener("click", () => {
-    $("bridge-url").value = "http://127.0.0.1:34279";
+function setBridgeMode(mode) {
+  const modes = [
+    ["chat", "bridge-chat-panel", "bridge-mode-chat"],
+    ["image", "bridge-image-panel", "bridge-mode-image"],
+    ["vision", "bridge-vision-panel", "bridge-mode-vision"],
+  ];
+  modes.forEach(([key, panelId, btnId]) => {
+    const active = key === mode;
+    $(panelId).style.display = active ? "block" : "none";
+    $(btnId).classList.toggle("btn-active", active);
+    $(btnId).setAttribute("aria-selected", active ? "true" : "false");
   });
+}
 
-  $("bridge-mode-chat").addEventListener("click", () => {
-    $("bridge-chat-panel").style.display = "block";
-    $("bridge-image-panel").style.display = "none";
-    $("bridge-mode-chat").classList.add("btn-active");
-    $("bridge-mode-image").classList.remove("btn-active");
-  });
+async function fetchJsonWithTimeout(url, opts = {}, timeoutMs = 4500) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, { ...opts, signal: ctrl.signal });
+    const text = await res.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch (_) {}
+    if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 160)}`);
+    return json ?? { raw: text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
-  $("bridge-mode-image").addEventListener("click", () => {
-    $("bridge-chat-panel").style.display = "none";
-    $("bridge-image-panel").style.display = "block";
-    $("bridge-mode-image").classList.add("btn-active");
-    $("bridge-mode-chat").classList.remove("btn-active");
-  });
+async function probeLocalBridge() {
+  const base = bridgeBase();
+  const badge = $("bridge-status-badge");
+  const info = $("bridge-info");
+  const primaryLbl = $("probe-primary-label");
+  const mBadge = $("probe-models-badge");
+  const vBadge = $("probe-vision-badge");
+  const aBadge = $("probe-arch-badge");
+  const rBadge = $("probe-recipes-badge");
+  const vSum = $("bridge-vision-summary");
 
-  $("bridge-connect-btn").addEventListener("click", async () => {
-    const base = bridgeBase();
-    const badge = $("bridge-status-badge");
-    const info = $("bridge-info");
-    badge.className = "badge";
-    badge.textContent = "Probing…";
+  badge.className = "badge";
+  badge.textContent = "Probing…";
+  [mBadge, vBadge, aBadge, rBadge].forEach((b) => { b.className = "badge"; b.textContent = "Probing…"; });
+
+  const hdrs = bridgeHeaders();
+  // Probe Creative & Vision health/discovery routes first (supported by BOTH standalone
+  // eureka-creative-serve and unified eureka serve) to avoid HTTP 404 console errors (P0-3).
+  const [rCreativeHealth, rVision, rArchs, rRecipes] = await Promise.allSettled([
+    fetchJsonWithTimeout(`${base}/v1/creative/health`, { headers: hdrs }),
+    fetchJsonWithTimeout(`${base}/v1/vision/health`, { headers: hdrs }),
+    fetchJsonWithTimeout(`${base}/v1/creative/architectures`, { headers: hdrs }),
+    fetchJsonWithTimeout(`${base}/v1/creative/recipes`, { headers: hdrs }),
+  ]);
+
+  let anyOk = false;
+  let creativeHealth = null;
+  const summaryParts = [];
+
+  const isStandaloneCreative =
+    rCreativeHealth.status === "fulfilled" &&
+    String(rCreativeHealth.value?.engine || "").startsWith("eureka-creative-native");
+
+  if (rCreativeHealth.status === "fulfilled" && (rCreativeHealth.value?.status === "ok" || rCreativeHealth.value?.ok)) {
+    anyOk = true;
+    creativeHealth = rCreativeHealth.value;
+    const be = String(creativeHealth.backend || "native").toUpperCase();
+    if (primaryLbl) primaryLbl.textContent = "/v1/creative/health";
+    mBadge.className = "badge ok";
+    mBadge.textContent = `${be} · Ready`;
+    summaryParts.push(`Creative ${be}`);
+  }
+
+  // Only query /v1/models when NOT talking to standalone eureka-creative-serve (prevents 404).
+  if (!isStandaloneCreative) {
     try {
-      const r = await fetch(`${base}/v1/models`, { headers: bridgeHeaders() });
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const data = await r.json();
-      const ids = (data.data || data.models || []).map((m) => m.id || m.name).filter(Boolean);
+      const mData = await fetchJsonWithTimeout(`${base}/v1/models`, { headers: hdrs });
+      anyOk = true;
+      const ids = (mData?.data || mData?.models || []).map((m) => m.id || m.name).filter(Boolean);
       if (ids[0]) $("bridge-model").value = ids[0];
-      badge.className = "badge ok";
-      badge.textContent = "Connected";
-      info.textContent = `Connected to ${base} · ${ids.length ? `Models: ${ids.join(", ")}` : "Endpoint reachable"}`;
+      if (primaryLbl) primaryLbl.textContent = "/v1/models";
+      mBadge.className = "badge ok";
+      mBadge.textContent = ids.length ? `${ids.length} model(s)` : "200 OK";
+      summaryParts.push(`LLM (${ids.length || "OK"})`);
+    } catch (_) {
+      if (!creativeHealth) {
+        mBadge.className = "badge";
+        mBadge.textContent = "N/A";
+      }
+    }
+  }
+
+  if (rVision.status === "fulfilled" && rVision.value?.ok) {
+    anyOk = true;
+    lastVisionHealth = rVision.value;
+    const be = String(rVision.value.backend || "cpu").toUpperCase();
+    const nArch = Array.isArray(rVision.value.architectures) ? rVision.value.architectures.length : 17;
+    const sess = `${rVision.value.active_track_sessions ?? 0}/${rVision.value.max_track_sessions ?? 8}`;
+    vBadge.className = "badge ok";
+    vBadge.textContent = `${be} · ${nArch} archs`;
+    vSum.textContent = `Vision LIVE (${be}): ${nArch} paradigms (YOLO-World, DEIM, SAM 3, ByteTrack+SAM3, Depth-Pro/V3) · tracker sessions ${sess}.`;
+    $("bridge-open-vision-wb").href = `./vision.html?endpoint=${encodeURIComponent(base)}`;
+    summaryParts.push(`Vision ${be} (${nArch})`);
+  } else {
+    vBadge.className = "badge";
+    vBadge.textContent = "N/A";
+  }
+
+  if (rArchs.status === "fulfilled" && Array.isArray(rArchs.value?.architectures)) {
+    anyOk = true;
+    lastArchitectures = rArchs.value;
+    const n = rArchs.value.count ?? rArchs.value.architectures.length;
+    aBadge.className = "badge ok";
+    aBadge.textContent = `${n} families`;
+    summaryParts.push(`Creative (${n} families)`);
+  } else {
+    aBadge.className = "badge";
+    aBadge.textContent = "N/A";
+  }
+
+  if (rRecipes.status === "fulfilled" && Array.isArray(rRecipes.value?.recipes)) {
+    anyOk = true;
+    liveRecipes = rRecipes.value.recipes;
+    const n = rRecipes.value.count ?? liveRecipes.length;
+    rBadge.className = "badge ok";
+    rBadge.textContent = `${n} recipes`;
+    $("bridge-recipe-count").textContent = `${n} live recipes loaded`;
+    const sel = $("bridge-recipe-select");
+    sel.innerHTML = liveRecipes
+      .map((r, i) => `<option value="${i}">[${escHtml(r.modality)}] ${escHtml(r.name)} (${escHtml(r.checkpoint)})</option>`)
+      .join("");
+    $("bridge-apply-recipe").disabled = liveRecipes.length === 0;
+    summaryParts.push(`${n} recipes`);
+  } else {
+    rBadge.className = "badge";
+    rBadge.textContent = "N/A";
+  }
+
+  if (anyOk) {
+    badge.className = "badge ok";
+    badge.textContent = "Connected";
+    info.textContent = `Connected to ${base} · ${summaryParts.join(" · ")}`;
+    const snapshot = {
+      endpoint: base,
+      vision_health: lastVisionHealth,
+      creative_architectures_count: lastArchitectures?.count ?? null,
+      creative_recipes_count: liveRecipes.length || null,
+    };
+    $("bridge-discovery-json").textContent = JSON.stringify(snapshot, null, 2);
+  } else {
+    badge.className = "badge err";
+    badge.textContent = "Unreachable";
+    info.textContent = `Could not reach ${base}. Ensure llb-serve (:8080), eureka-creative-serve (:8099), or eureka serve (:9932) is running locally with CORS enabled.`;
+  }
+}
+
+function initBridge() {
+  $("bridge-port-8080").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:8099"; });
+  $("bridge-port-9932").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:8080"; });
+  $("bridge-port-34279").addEventListener("click", () => { $("bridge-url").value = "http://127.0.0.1:9932"; });
+
+  $("bridge-mode-chat").addEventListener("click", () => setBridgeMode("chat"));
+  $("bridge-mode-image").addEventListener("click", () => setBridgeMode("image"));
+  $("bridge-mode-vision").addEventListener("click", () => setBridgeMode("vision"));
+
+  $("bridge-connect-btn").addEventListener("click", () => probeLocalBridge());
+
+  $("bridge-apply-recipe").addEventListener("click", () => {
+    const idx = Number($("bridge-recipe-select").value);
+    const rec = liveRecipes[idx];
+    if (!rec) return;
+    $("bridge-img-prompt").value = rec.prompt || "";
+    $("bridge-img-seed").value = rec.seed || 0;
+    const sel = $("bridge-img-model");
+    if (rec.checkpoint && !Array.from(sel.options).some((o) => o.value === rec.checkpoint)) {
+      const opt = document.createElement("option");
+      opt.value = rec.checkpoint;
+      opt.textContent = rec.checkpoint;
+      sel.appendChild(opt);
+    }
+    if (rec.checkpoint) sel.value = rec.checkpoint;
+    $("bridge-img-status").textContent = `Applied recipe: ${rec.id} (${rec.steps} steps)`;
+  });
+
+  $("bridge-inspect-vision-health").addEventListener("click", async () => {
+    const out = $("bridge-discovery-json");
+    out.textContent = `GET ${bridgeBase()}/v1/vision/health…`;
+    try {
+      const data = await fetchJsonWithTimeout(`${bridgeBase()}/v1/vision/health`, { headers: bridgeHeaders() });
+      out.textContent = JSON.stringify(data, null, 2);
     } catch (err) {
-      badge.className = "badge err";
-      badge.textContent = "Unreachable";
-      info.textContent = `Could not reach ${base}/v1/models (${err?.message || err}). Ensure your local Eureka daemon allows CORS or runs on localhost.`;
+      out.textContent = `Error: ${err?.message || err}`;
+    }
+  });
+
+  $("bridge-inspect-archs").addEventListener("click", async () => {
+    const out = $("bridge-discovery-json");
+    out.textContent = `GET ${bridgeBase()}/v1/creative/architectures…`;
+    try {
+      const data = await fetchJsonWithTimeout(`${bridgeBase()}/v1/creative/architectures`, { headers: bridgeHeaders() });
+      out.textContent = JSON.stringify(data, null, 2);
+    } catch (err) {
+      out.textContent = `Error: ${err?.message || err}`;
+    }
+  });
+
+  $("bridge-inspect-recipes").addEventListener("click", async () => {
+    const out = $("bridge-discovery-json");
+    out.textContent = `GET ${bridgeBase()}/v1/creative/recipes…`;
+    try {
+      const data = await fetchJsonWithTimeout(`${bridgeBase()}/v1/creative/recipes`, { headers: bridgeHeaders() });
+      out.textContent = JSON.stringify({ count: data.count, sample: (data.recipes || []).slice(0, 6) }, null, 2);
+    } catch (err) {
+      out.textContent = `Error: ${err?.message || err}`;
+    }
+  });
+
+  $("bridge-smoke-sam3").addEventListener("click", async () => {
+    const out = $("bridge-discovery-json");
+    out.textContent = `POST ${bridgeBase()}/v1/vision/segment (SAM 3 synthetic "red ball")…`;
+    try {
+      const data = await fetchJsonWithTimeout(`${bridgeBase()}/v1/vision/segment`, {
+        method: "POST",
+        headers: bridgeHeaders(),
+        body: JSON.stringify({ model: "sam3", image: "synthetic", prompt: "red ball", presence_thresh: 0.45 }),
+      }, 15000);
+      out.textContent = JSON.stringify(data, null, 2);
+    } catch (err) {
+      out.textContent = `Error: ${err?.message || err}`;
     }
   });
 
@@ -612,7 +819,7 @@ function initBridge() {
     log.textContent = `> ${prompt}\n\nRunning on ${bridgeBase()}…`;
     $("bridge-send-chat").disabled = true;
     try {
-      const r = await fetch(`${bridgeBase()}/v1/chat/completions`, {
+      const data = await fetchJsonWithTimeout(`${bridgeBase()}/v1/chat/completions`, {
         method: "POST",
         headers: bridgeHeaders(),
         body: JSON.stringify({
@@ -621,9 +828,7 @@ function initBridge() {
           max_tokens: Number($("bridge-max-tokens").value) || 512,
           stream: false,
         }),
-      });
-      if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
-      const data = await r.json();
+      }, 60000);
       const reply = data?.choices?.[0]?.message?.content ?? JSON.stringify(data, null, 2);
       log.textContent = `> ${prompt}\n\n${reply}`;
     } catch (err) {
@@ -639,7 +844,7 @@ function initBridge() {
     const batch = Number($("bridge-img-batch").value) || 1;
     const div = Number($("bridge-img-div").value) || 0.35;
     const baseSeed = Number($("bridge-img-seed").value) || 0;
-    const model = $("bridge-img-model").value;
+    const checkpoint = $("bridge-img-model").value;
     const status = $("bridge-img-status");
     const grid = $("bridge-img-grid");
     $("bridge-gen-img").disabled = true;
@@ -648,19 +853,21 @@ function initBridge() {
     try {
       for (let i = 0; i < batch; i++) {
         const seed = baseSeed > 0 ? (baseSeed + i * 2654435761) >>> 0 : (crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff) || 1;
-        const r = await fetch(`${bridgeBase()}/v1/images/generations`, {
+        const data = await fetchJsonWithTimeout(`${bridgeBase()}/v1/images/generations`, {
           method: "POST",
           headers: bridgeHeaders(),
-          body: JSON.stringify({ prompt, model, seed, diversity: div, width: 1024, height: 1024 }),
-        });
-        if (!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
-        const data = await r.json();
-        const item = data?.data?.[0];
-        const src = item?.url ? (item.url.startsWith("http") ? item.url : `${bridgeBase()}${item.url}`) : item?.b64_json ? `data:image/png;base64,${item.b64_json}` : "";
+          body: JSON.stringify({ prompt, checkpoint, seed, diversity: div, width: 1024, height: 1024 }),
+        }, 120000);
+        const rawUrl = data?.artifact_url || data?.data?.[0]?.url || "";
+        const src = rawUrl
+          ? (rawUrl.startsWith("http") ? rawUrl : `${bridgeBase()}${rawUrl}`)
+          : data?.data?.[0]?.b64_json
+            ? `data:image/png;base64,${data.data[0].b64_json}`
+            : "";
         if (src) {
           const card = document.createElement("div");
           card.className = "creative-card";
-          card.innerHTML = `<img src="${escHtml(src)}" alt="Generated frame"><div class="creative-card-meta">${escHtml(model)} · seed ${seed} · div ${div.toFixed(2)}</div>`;
+          card.innerHTML = `<img src="${escHtml(src)}" alt="Generated frame"><div class="creative-card-meta">${escHtml(checkpoint)} · seed ${seed} · div ${div.toFixed(2)}</div>`;
           grid.prepend(card);
         }
       }
@@ -671,11 +878,18 @@ function initBridge() {
       $("bridge-gen-img").disabled = false;
     }
   });
+
+  // Explicit opt-in auto-probe ONLY when ?endpoint=<url> query param is supplied
+  const ep = new URLSearchParams(location.search).get("endpoint");
+  if (ep) {
+    $("bridge-url").value = ep;
+    switchView("bridge");
+    probeLocalBridge();
+  }
 }
 
 // ── Boot & Event Wiring ──────────────────────────────────────────────────────
 async function boot() {
-  initTheme();
   initNav();
   renderModelCards();
   initInspector();
@@ -687,11 +901,11 @@ async function boot() {
   const dot = $("gpu-dot");
   const pill = $("gpu-pill-text");
   if (webGpuInfo.supported) {
-    dot.className = "dot ok";
+    dot.className = "sq-dot ok";
     const name = [webGpuInfo.vendor, webGpuInfo.architecture].filter(Boolean).join(" ") || "WebGPU Ready";
     pill.textContent = name.toUpperCase();
   } else {
-    dot.className = "dot warn";
+    dot.className = "sq-dot warn";
     pill.textContent = "NO WEBGPU";
     showNotice(webGpuInfo.reason, "warn");
   }
@@ -702,7 +916,7 @@ async function boot() {
   $("chat-notice-close").addEventListener("click", hideNotice);
 
   $("use-custom-url-btn").addEventListener("click", () => selectCustomUrl($("custom-url-input").value));
-  $("gguf-file-input").addEventListener("change", (ev) => selectLocalFile(ev.target.files?.[0]));
+  $("gguf-file-input").addEventListener("change", (ev) => selectLocalFile(Array.from(ev.target.files || [])));
 
   const dz = $("gguf-dropzone");
   dz.addEventListener("dragover", (e) => { e.preventDefault(); dz.classList.add("dragover"); });
@@ -710,8 +924,8 @@ async function boot() {
   dz.addEventListener("drop", (e) => {
     e.preventDefault();
     dz.classList.remove("dragover");
-    const f = e.dataTransfer?.files?.[0];
-    if (f) selectLocalFile(f);
+    const fl = Array.from(e.dataTransfer?.files || []);
+    if (fl.length) selectLocalFile(fl);
   });
 
   $("ctx-select").addEventListener("change", (e) => {

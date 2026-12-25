@@ -1,0 +1,1 @@
+function e(e,t){let n={...e.ext??{}};for(let[e,r]of Object.entries(t))r===void 0?delete n[e]:n[e]=r;let{ext:r,...i}=e;return Object.keys(n).length?{...i,ext:n}:i}var t=[`text`,`proposal`,`decision`,`narration`];export{e as n,t};
