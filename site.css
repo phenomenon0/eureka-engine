@@ -2011,18 +2011,19 @@ pre.code-block {
 }
 
 .ee-rec-list li {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
+  position: relative;
+  padding-left: 14px;
+  line-height: 1.5;
 }
 
 .ee-rec-list li::before {
   content: "";
+  position: absolute;
+  left: 0;
+  top: 8px;
   width: 5px;
   height: 5px;
   background: var(--accent);
-  flex-shrink: 0;
-  transform: translateY(-2px);
 }
 
 .ee-api-tabs {
@@ -2316,6 +2317,10 @@ pre.code-block {
 @media (max-width: 640px) {
   .ee-hero-center {
     padding: 0 16px;
+  }
+
+  .ee-window-chrome span:nth-child(2) {
+    display: none;
   }
 
   .ee-hw-tabs {
