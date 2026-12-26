@@ -129,9 +129,41 @@ static inline uint16_t g4_suffix_f2bf16_cap(float f, uint16_t bmax) {
   return b;
 }
 
+// Exact Shewchuk floating-point expansion sum over stored BF16 entries:
+// Zero catastrophic cancellation across arbitrary exponent spreads (1e+16 .. 1e-38)!
+// Returns 0.0 IF AND ONLY IF the exact mathematical sum of all BF16 dyadic values is 0.
+static inline double g4_suffix_exact_bf16_sum(const uint16_t* dst, int E) {
+  double stack_exp[256];
+  double* exp_buf = (E <= 256) ? stack_exp : (double*)malloc((size_t)E * sizeof(double));
+  if (!exp_buf) return NAN;
+  int n = 0;
+  for (int e = 0; e < E; e++) {
+    double q = (double)g4_suffix_bf162f(dst[e]);
+    if (q == 0.0) continue;
+    int out = 0;
+    for (int i = 0; i < n; i++) {
+      double a = exp_buf[i];
+      double s = q + a;
+      double bv = s - q;
+      double err = (q - (s - bv)) + (a - bv);
+      if (err != 0.0) exp_buf[out++] = err;
+      q = s;
+    }
+    if (q != 0.0) exp_buf[out++] = q;
+    n = out;
+  }
+  double total = 0.0;
+  if (n > 0) {
+    for (int i = 0; i < n; i++) total += exp_buf[i];
+    if (total == 0.0) total = exp_buf[n - 1];
+  }
+  if (exp_buf != stack_exp) free(exp_buf);
+  return total;
+}
+
 // Pure-CPU exact Euclidean projection onto {v : |v_e| <= floor_bf16(max_abs), sum(v_e) == 0}
-// followed by discrete BF16 sum-balancing so EVERY stored BF16 entry strictly satisfies
-// |bf16(dst[e])| <= max_abs AND |mean(bf16(dst))| is driven to exact zero (or <= 0.5 ULP / E).
+// followed by Shewchuk-exact discrete BF16 sum-balancing so EVERY stored BF16 entry strictly
+// satisfies |bf16(dst[e])| <= max_abs AND exact mathematical sum(bf16(dst)) == 0.0!
 static inline int g4_agency_project_repulsive_layer_bf16_cpu(
     const float* r_fail, const float* r_base, int E, float scale, float max_abs, uint16_t* dst) {
   if (!r_fail || !r_base || !dst || E <= 0 || !isfinite(scale) || !isfinite(max_abs) || max_abs <= 0.0f) {
@@ -158,27 +190,35 @@ static inline int g4_agency_project_repulsive_layer_bf16_cpu(
   }
   mean0 /= (double)E;
 
-  double lo = 1e300, hi = -1e300;
+  double lo = 1e300, hi = -1e300, s_zero = 0.0;
   for (int e = 0; e < E; e++) {
     raw[e] = (double)scale * (raw[e] - mean0);
     if (raw[e] < lo) lo = raw[e];
     if (raw[e] > hi) hi = raw[e];
+    double v0 = raw[e];
+    if (v0 >  cap) v0 =  cap;
+    if (v0 < -cap) v0 = -cap;
+    s_zero += v0;
   }
 
   // Exact FP64 bisection on f(lam) = sum_e clamp(raw[e] - lam, -cap, +cap) == 0.
-  double lam_lo = lo - cap, lam_hi = hi + cap;
-  for (int it = 0; it < 60; it++) {
-    double mid = 0.5 * (lam_lo + lam_hi);
-    double s = 0.0;
-    for (int e = 0; e < E; e++) {
-      double v = raw[e] - mid;
-      if (v >  cap) v =  cap;
-      if (v < -cap) v = -cap;
-      s += v;
+  double lam = 0.0;
+  if (s_zero != 0.0) {
+    double lam_lo = lo - cap, lam_hi = hi + cap;
+    for (int it = 0; it < 64; it++) {
+      double mid = 0.5 * (lam_lo + lam_hi);
+      double s = 0.0;
+      for (int e = 0; e < E; e++) {
+        double v = raw[e] - mid;
+        if (v >  cap) v =  cap;
+        if (v < -cap) v = -cap;
+        s += v;
+      }
+      if (s == 0.0) { lam_lo = lam_hi = mid; break; }
+      if (s > 0.0) lam_lo = mid; else lam_hi = mid;
     }
-    if (s > 0.0) lam_lo = mid; else lam_hi = mid;
+    lam = 0.5 * (lam_lo + lam_hi);
   }
-  double lam = 0.5 * (lam_lo + lam_hi);
   for (int e = 0; e < E; e++) {
     double v = raw[e] - lam;
     if (v >  cap) v =  cap;
@@ -187,13 +227,11 @@ static inline int g4_agency_project_repulsive_layer_bf16_cpu(
     dst[e] = g4_suffix_f2bf16_cap((float)v, bmax);
   }
 
-  // Post-BF16 discrete sum-balancing strictly inside [-bmax, +bmax]:
-  //   1) 1-ULP nudges reduce rounding sum to <= 0.5 ULP;
-  //   2) Residual absorption into a small-magnitude entry drives exact BF16 sum to 0.0!
+  // Post-BF16 Shewchuk-exact discrete sum-balancing strictly inside [-bmax, +bmax]:
+  // Eliminates even 1e-17 symmetric-tie residuals hidden by naive sequential double addition!
   int32_t max_ord = (int32_t)(bmax & 0x7FFFu);
   for (int iter = 0; iter < 512; iter++) {
-    double s = 0.0;
-    for (int e = 0; e < E; e++) s += (double)g4_suffix_bf162f(dst[e]);
+    double s = g4_suffix_exact_bf16_sum(dst, E);
     double abs_s = fabs(s);
     if (abs_s == 0.0) break;
 
@@ -204,26 +242,32 @@ static inline int g4_agency_project_repulsive_layer_bf16_cpu(
     int dir = (s > 0.0) ? -1 : 1;
 
     for (int e = 0; e < E; e++) {
-      double cur_v = (double)g4_suffix_bf162f(dst[e]);
-      int32_t ord = g4_suffix_bf16_to_ord(dst[e]);
+      uint16_t orig_b = dst[e];
+      double cur_v = (double)g4_suffix_bf162f(orig_b);
+      int32_t ord = g4_suffix_bf16_to_ord(orig_b);
+      uint16_t cands[2];
+      int n_cand = 0;
       int32_t nord = ord + dir;
-      if (nord >= -max_ord && nord <= max_ord) {
-        uint16_t cb = g4_suffix_ord_to_bf16(nord);
-        double cv = (double)g4_suffix_bf162f(cb);
-        double rem = fabs(s + (cv - cur_v));
-        double dist = fabs(cv - proj[e]);
-        if (rem < best_rem - 1e-30 || (fabs(rem - best_rem) <= 1e-30 && dist < best_dist)) {
-          best_rem = rem; best_dist = dist; best_e = e; best_b = cb;
+      if (nord >= -max_ord && nord <= max_ord) cands[n_cand++] = g4_suffix_ord_to_bf16(nord);
+      if (abs_s <= 0.04 * cap) {
+        uint16_t ab = g4_suffix_f2bf16_cap((float)(cur_v - s), bmax);
+        if (ab != orig_b && (n_cand == 0 || ab != cands[0])) {
+          double dist_a = fabs((double)g4_suffix_bf162f(ab) - proj[e]);
+          if (dist_a <= 0.05 * cap) cands[n_cand++] = ab;
         }
       }
-      if (abs_s <= 0.02 * cap) {
-        uint16_t ab = g4_suffix_f2bf16_cap((float)(cur_v - s), bmax);
-        double av = (double)g4_suffix_bf162f(ab);
-        double rem = fabs(s + (av - cur_v));
-        double dist = fabs(av - proj[e]);
-        if (dist <= 0.04 * cap &&
-            (rem < best_rem - 1e-30 || (fabs(rem - best_rem) <= 1e-30 && dist < best_dist))) {
-          best_rem = rem; best_dist = dist; best_e = e; best_b = ab;
+      for (int ci = 0; ci < n_cand; ci++) {
+        uint16_t cb = cands[ci];
+        double cv = (double)g4_suffix_bf162f(cb);
+        double rem = fabs(s + (cv - cur_v));
+        if (rem < best_rem || rem == 0.0) {
+          dst[e] = cb;
+          double exact_rem = fabs(g4_suffix_exact_bf16_sum(dst, E));
+          dst[e] = orig_b;
+          double dist = fabs(cv - proj[e]);
+          if (exact_rem < best_rem || (exact_rem == best_rem && exact_rem < abs_s && dist < best_dist)) {
+            best_rem = exact_rem; best_dist = dist; best_e = e; best_b = cb;
+          }
         }
       }
     }

@@ -38,8 +38,6 @@ enum {
 
 #define SES_OMEGA_COMMIT_MAGIC   UINT64_C(0x4f4d434d30303032) /* "OMCM0002" */
 #define SES_OMEGA_COMMIT_VERSION 2u
-#define SES_OMEGA_COMMIT_MIN_SZ  320u
-#define SES_OMEGA_COMMIT_MAX_SZ  8192u
 #define SES_OMEGA_COMMIT_STD_SZ  1360u
 
 typedef struct {
@@ -50,6 +48,8 @@ typedef struct {
   float* push_x_pool;
   float* push_xn_pool;
   float* last_rlog;
+  int32_t* batch_lane_ids;
+  int    batch_lane_lens[G4_SUFFIX_MAX_LANES];
   int    last_rlog_lanes, last_rlog_valid, last_rlog_step;
   uint32_t last_rlog_active_mask;
   char   last_rlog_batch_id[64];
@@ -91,9 +91,16 @@ static int ses_parse_seed(const jv* req, uint64_t def_seed, uint64_t* out_seed) 
   const jv* js = req ? json_get(req, "seed") : NULL;
   if (!js) { *out_seed = def_seed; return 0; }
   if (js->type == J_NUM) {
-    if (!isfinite(js->num) || js->num < 0.0 || js->num > 9007199254740991.0 ||
-        (double)(uint64_t)js->num != js->num) return -1;
-    *out_seed = (uint64_t)js->num;
+    // Reject non-integer JSON number literals ("1e3", "2.0", "-0") by validating raw literal token.
+    if (!js->raw || !js->raw[0]) return -1;
+    for (const char* p = js->raw; *p; p++) {
+      if (*p < '0' || *p > '9') return -1;
+    }
+    char* end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(js->raw, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v > UINT64_C(9007199254740991)) return -1;
+    *out_seed = (uint64_t)v;
     return 0;
   }
   if (js->type == J_STR && js->str[0]) {
@@ -146,13 +153,33 @@ static void ses_put_u64_le(uint8_t* p, uint64_t v) {
   ses_put_u32_le(p + 4, (uint32_t)(v >> 32));
 }
 
+static void ses_compute_accepted_tape_cid(
+    uint64_t parent_pos, uint32_t accepted_prefix, const int32_t* tokens, LlbCid* out) {
+  LlbSha256Ctx ctx;
+  uint8_t b8[8], b4[4];
+  llb_sha256_init(&ctx);
+  llb_sha256_update(&ctx, "omega.accepted_tape.v1", 22u);
+  ses_put_u64_le(b8, parent_pos);
+  llb_sha256_update(&ctx, b8, 8u);
+  ses_put_u32_le(b4, accepted_prefix);
+  llb_sha256_update(&ctx, b4, 4u);
+  for (uint32_t i = 0u; i < accepted_prefix; i++) {
+    ses_put_u32_le(b4, (uint32_t)tokens[i]);
+    llb_sha256_update(&ctx, b4, 4u);
+  }
+  llb_sha256_final(&ctx, out->bytes);
+}
+
 typedef struct {
   uint64_t prev_epoch;
   uint64_t next_epoch;
+  uint64_t prev_pos;
+  uint64_t next_pos;
   uint32_t lane;
   uint32_t accepted_prefix;
   int32_t  winning_next_token;
   LlbCid   prev_commit_cid;
+  LlbCid   tape_cid;
   LlbCid   record_cid;
 } SesParsedCommit;
 
@@ -160,14 +187,12 @@ static int ses_read_and_verify_commit_file(const char* path, SesParsedCommit* ou
   int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return -1;
   struct stat st;
-  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-      st.st_size < (off_t)SES_OMEGA_COMMIT_MIN_SZ || st.st_size > (off_t)SES_OMEGA_COMMIT_MAX_SZ) {
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size != (off_t)SES_OMEGA_COMMIT_STD_SZ) {
     close(fd);
     return -1;
   }
-  size_t sz = (size_t)st.st_size;
-  uint8_t buf[SES_OMEGA_COMMIT_MAX_SZ];
-  size_t got = 0u;
+  uint8_t buf[SES_OMEGA_COMMIT_STD_SZ];
+  size_t sz = sizeof(buf), got = 0u;
   while (got < sz) {
     ssize_t r = read(fd, buf + got, sz - got);
     if (r < 0) { if (errno == EINTR) continue; close(fd); return -1; }
@@ -195,7 +220,10 @@ static int ses_read_and_verify_commit_file(const char* path, SesParsedCommit* ou
   out->prev_epoch         = ses_get_u64_le(buf + 160u);
   out->next_epoch         = ses_get_u64_le(buf + 168u);
   out->accepted_prefix    = ses_get_u32_le(buf + 268u);
+  out->prev_pos           = ses_get_u64_le(buf + 272u);
+  out->next_pos           = ses_get_u64_le(buf + 280u);
   out->winning_next_token = (int32_t)ses_get_u32_le(buf + 288u);
+  memcpy(out->tape_cid.bytes, buf + 304u, 32u);
   out->record_cid         = exp_cid;
   return (out->next_epoch >= 1ULL) ? 0 : -1;
 }
@@ -203,8 +231,9 @@ static int ses_read_and_verify_commit_file(const char* path, SesParsedCommit* ou
 static int ses_verify_omega_commit_artifact(
     const SessionState* st, const char* tx_dir, const char* tx_id_hex,
     int64_t expected_epoch_opt, int expected_lane, int expected_acc, int32_t expected_next_token,
-    LlbCid* out_verified_cid) {
-  if (!st || !tx_dir || !*tx_dir || !tx_id_hex || expected_lane < 0 || expected_acc <= 0) return -1;
+    const int32_t* expected_lane_ids, LlbCid* out_verified_cid) {
+  if (!st || !tx_dir || !*tx_dir || !tx_id_hex || !expected_lane_ids ||
+      expected_lane < 0 || expected_acc <= 0) return -1;
   if (expected_epoch_opt >= 0 && expected_epoch_opt < 2) return -1;
   if (strstr(tx_dir, "..") != NULL) return -1;
   LlbCid want_cid;
@@ -272,11 +301,15 @@ static int ses_verify_omega_commit_artifact(
     return -1;
   }
 
-  // Bind verified commit payload directly to requested epoch (if given), lane, prefix & next_token.
+  // Bind verified commit payload directly to epoch (if given), lane, prefix, next_token & accepted tape CID!
+  LlbCid exp_tape_cid;
+  ses_compute_accepted_tape_cid(matched.prev_pos, (uint32_t)expected_acc, expected_lane_ids, &exp_tape_cid);
   if ((expected_epoch_opt >= 2 && matched.next_epoch != (uint64_t)expected_epoch_opt) ||
       matched.lane != (uint32_t)expected_lane ||
       matched.accepted_prefix != (uint32_t)expected_acc ||
-      matched.winning_next_token != expected_next_token) {
+      matched.next_pos != matched.prev_pos + (uint64_t)matched.accepted_prefix ||
+      matched.winning_next_token != expected_next_token ||
+      !llb_cid_eq(&matched.tape_cid, &exp_tape_cid)) {
     return -1;
   }
   if (out_verified_cid) *out_verified_cid = want_cid;
@@ -285,7 +318,8 @@ static int ses_verify_omega_commit_artifact(
 
 static int ses_write_commit_artifact_file(
     const char* path, uint64_t prev_ep, uint64_t next_ep, const LlbCid* prev_cid,
-    uint32_t lane, uint32_t acc, int32_t win_tok, LlbCid* out_cid) {
+    uint64_t prev_pos, uint32_t lane, uint32_t acc, int32_t win_tok,
+    const int32_t* lane_ids, LlbCid* out_cid) {
   uint8_t buf[SES_OMEGA_COMMIT_STD_SZ];
   memset(buf, 0, sizeof buf);
   ses_put_u64_le(buf + 0u, SES_OMEGA_COMMIT_MAGIC);
@@ -296,7 +330,14 @@ static int ses_write_commit_artifact_file(
   ses_put_u64_le(buf + 160u, prev_ep);
   ses_put_u64_le(buf + 168u, next_ep);
   ses_put_u32_le(buf + 268u, acc);
+  ses_put_u64_le(buf + 272u, prev_pos);
+  ses_put_u64_le(buf + 280u, prev_pos + (uint64_t)acc);
   ses_put_u32_le(buf + 288u, (uint32_t)win_tok);
+  if (acc > 0u && lane_ids) {
+    LlbCid tcid;
+    ses_compute_accepted_tape_cid(prev_pos, acc, lane_ids, &tcid);
+    memcpy(buf + 304u, tcid.bytes, 32u);
+  }
   LlbSha256Ctx ctx;
   LlbCid cid;
   llb_sha256_init(&ctx);
@@ -1298,6 +1339,16 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
     return -1;
   }
   double el_us = (g4_now_ms() - t0) * 1000.0;
+  for (int l = 0; l < G4_SUFFIX_MAX_LANES; l++) bufs->batch_lane_lens[l] = 0;
+  if (bufs->batch_lane_ids) {
+    for (int l = 0; l < B; l++) {
+      bufs->batch_lane_lens[l] = acc_len[l];
+      if (acc_len[l] > 0) {
+        memcpy(bufs->batch_lane_ids + (size_t)l * 1024u,
+               lids + (size_t)l * (size_t)D, (size_t)acc_len[l] * sizeof(int32_t));
+      }
+    }
+  }
   st->batch_open = 1; st->batch_B = B; st->batch_D = D; st->batch_steps = steps_exec;
   st->last_batch_phys_rows = b_phys;
   st->physical_decode_rows += b_phys; st->useful_tokens += b_use; st->padding_rows += b_pad;
@@ -1336,7 +1387,8 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
   return 0;
 }
 
-static int ses_handle_promote_lane(G4SuffixRuntime* sbr, G4Runtime* rt, SessionState* st, const jv* req) {
+static int ses_handle_promote_lane(G4SuffixRuntime* sbr, G4Runtime* rt, SessionState* st,
+                                   const SessionBufs* bufs, const jv* req) {
   if (!st->batch_open) { ses_error("PROMOTE_LANE", "no open batch"); return -1; }
   const char* bid = g4_req_str(req, "batch_id", NULL);
   int lane = g4_req_count(req, "lane", -1);
@@ -1361,9 +1413,11 @@ static int ses_handle_promote_lane(G4SuffixRuntime* sbr, G4Runtime* rt, SessionS
       }
       tx_ep = (int64_t)jep->num;
     }
-    if (acc <= 0 || !tx_id || !*tx_id || !tx_dir || !*tx_dir ||
+    const int32_t* lane_ids = (bufs && bufs->batch_lane_ids && acc <= bufs->batch_lane_lens[lane])
+        ? (bufs->batch_lane_ids + (size_t)lane * 1024u) : NULL;
+    if (acc <= 0 || !lane_ids || !tx_id || !*tx_id || !tx_dir || !*tx_dir ||
         ses_verify_omega_commit_artifact(st, tx_dir, tx_id, tx_ep, lane, acc,
-                                         st->terminals[lane].next_token, &verified_tx_cid) != 0) {
+                                         st->terminals[lane].next_token, lane_ids, &verified_tx_cid) != 0) {
       ses_error("PROMOTE_LANE", "transactional mode requires verified on-disk LlbOmegaTx commit artifact {tx_dir, tx_id}");
       return -1;
     }
@@ -1439,43 +1493,50 @@ static int ses_run_cpu_selftest(void) {
   llb_work_record_rollback(&st.meter);
   ok &= (st.meter.gpu_decode_tokens == 16 && st.meter.rollbacks_recorded == 1);
 
-  // 1. Strict seed validation (incl. leading-space negative " -1", "+1", " 42", overflow)
+  // 1. Strict seed validation (digits-only JSON number literals & strings: rejects 1e3, 2.0, -0, " -1", "+1", " 42", overflow)
   {
     const char* jerr = NULL;
     jv *j1 = json_parse("{\"seed\":20261016}", &jerr), *j2 = json_parse("{\"seed\":\"18446744073709551615\"}", &jerr);
     jv *j3 = json_parse("{\"seed\":1.5}", &jerr), *j4 = json_parse("{\"seed\":-1}", &jerr);
     jv *j5 = json_parse("{\"seed\":\" -1\"}", &jerr), *j6 = json_parse("{\"seed\":\"+1\"}", &jerr);
     jv *j7 = json_parse("{\"seed\":\" 42\"}", &jerr), *j8 = json_parse("{\"seed\":\"18446744073709551616\"}", &jerr);
+    jv *j9 = json_parse("{\"seed\":1e3}", &jerr), *j10 = json_parse("{\"seed\":2.0}", &jerr), *j11 = json_parse("{\"seed\":-0}", &jerr);
     uint64_t sv = 0;
     ok &= (ses_parse_seed(j1, 0, &sv) == 0 && sv == UINT64_C(20261016));
     ok &= (ses_parse_seed(j2, 0, &sv) == 0 && sv == UINT64_MAX);
     ok &= (ses_parse_seed(j3, 0, &sv) != 0 && ses_parse_seed(j4, 0, &sv) != 0);
     ok &= (ses_parse_seed(j5, 0, &sv) != 0 && ses_parse_seed(j6, 0, &sv) != 0);
     ok &= (ses_parse_seed(j7, 0, &sv) != 0 && ses_parse_seed(j8, 0, &sv) != 0);
+    ok &= (ses_parse_seed(j9, 0, &sv) != 0 && ses_parse_seed(j10, 0, &sv) != 0 && ses_parse_seed(j11, 0, &sv) != 0);
     json_free(j1); json_free(j2); json_free(j3); json_free(j4);
     json_free(j5); json_free(j6); json_free(j7); json_free(j8);
+    json_free(j9); json_free(j10); json_free(j11);
   }
 
-  // 2. Post-BF16 repulsive projection exact |v| <= max_abs & zero-mean at max_abs=2.0 & 0.1
+  // 2. Post-BF16 repulsive projection Shewchuk-exact zero-sum & |v| <= max_abs (incl. symmetric-tie counterexample)
   {
-    float rf[128], rb[128];
+    float rf[128], rb[128], rf_sym[128], rb_sym[128];
     uint64_t rg = UINT64_C(0x51600128);
     for (int e = 0; e < 128; e++) {
       rf[e] = (float)(((double)(g4_agency_splitmix64(&rg) >> 11) / 9007199254740992.0) * 6.0 - 3.0) + (e < 32 ? 4.0f : 0.0f);
       rb[e] = (float)(((double)(g4_agency_splitmix64(&rg) >> 11) / 9007199254740992.0) * 4.0 - 2.0);
+      rb_sym[e] = 0.0f;
+      rf_sym[e] = (e < 2) ? 0.0f : ((e < 65) ? 1.0f : -1.0f);
     }
     const float caps[2] = { 2.0f, 0.1f };
-    for (int ci = 0; ci < 2; ci++) {
-      uint16_t bf[128];
-      ok &= (g4_agency_project_repulsive_layer_bf16_cpu(rf, rb, 128, -4.0f, caps[ci], bf) == 0);
-      double sum = 0.0, pk = 0.0;
-      for (int e = 0; e < 128; e++) {
-        float v = g4_suffix_bf162f(bf[e]);
-        ok &= isfinite(v);
-        if (fabs((double)v) > pk) pk = fabs((double)v);
-        sum += (double)v;
+    for (int kind = 0; kind < 2; kind++) {
+      const float *af = kind ? rf_sym : rf, *ab = kind ? rb_sym : rb;
+      for (int ci = 0; ci < 2; ci++) {
+        uint16_t bf[128];
+        ok &= (g4_agency_project_repulsive_layer_bf16_cpu(af, ab, 128, -4.0f, caps[ci], bf) == 0);
+        double pk = 0.0;
+        for (int e = 0; e < 128; e++) {
+          float v = g4_suffix_bf162f(bf[e]);
+          ok &= isfinite(v);
+          if (fabs((double)v) > pk) pk = fabs((double)v);
+        }
+        ok &= (pk <= (double)caps[ci] && g4_suffix_exact_bf16_sum(bf, 128) == 0.0);
       }
-      ok &= (pk <= (double)caps[ci] && fabs(sum / 128.0) <= 1e-6);
     }
   }
 
@@ -1498,7 +1559,7 @@ static int ses_run_cpu_selftest(void) {
     json_free(r_nost); json_free(r_bads); json_free(r_pad);
   }
 
-  // 4. Transactional PROMOTE_LANE on-disk LlbOmegaTx commit artifact verifier + anti-replay
+  // 4. Transactional PROMOTE_LANE on-disk LlbOmegaTx commit artifact verifier (1360 B + tape_cid + anti-replay)
   {
     char tdir[128], mdir[160], cdir[192], gpath[256], cpath[256], bpath[256];
     snprintf(tdir, sizeof tdir, "/tmp/ses_cpu_tx_%ld", (long)getpid());
@@ -1508,27 +1569,30 @@ static int ses_run_cpu_selftest(void) {
     snprintf(cpath, sizeof cpath, "%s/00000000000000000002.commit", cdir);
     snprintf(bpath, sizeof bpath, "%s/00000000000000000003.commit", cdir);
     (void)mkdir(tdir, 0700); (void)mkdir(mdir, 0700); (void)mkdir(cdir, 0700);
+    const int32_t tids[5] = { 101, 202, 303, 404, 505 };
+    const int32_t bad_tids[5] = { 101, 202, 303, 404, 506 };
     LlbCid gcid, c2cid, badpred_cid, ver_cid;
     memset(&gcid, 0, sizeof gcid);
-    ok &= (ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 0u, 0u, 0, &gcid) == 0);
-    ok &= (ses_write_commit_artifact_file(cpath, 1ULL, 2ULL, &gcid, 3u, 5u, 4242, &c2cid) == 0);
+    ok &= (ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 0ULL, 0u, 0u, 0, NULL, &gcid) == 0);
+    ok &= (ses_write_commit_artifact_file(cpath, 1ULL, 2ULL, &gcid, 10ULL, 3u, 5u, 4242, tids, &c2cid) == 0);
     LlbCid fake_pred = gcid; fake_pred.bytes[0] ^= 0xffu;
-    ok &= (ses_write_commit_artifact_file(bpath, 2ULL, 3ULL, &fake_pred, 3u, 5u, 4242, &badpred_cid) == 0);
+    ok &= (ses_write_commit_artifact_file(bpath, 2ULL, 3ULL, &fake_pred, 15ULL, 3u, 5u, 4242, tids, &badpred_cid) == 0);
     char ghex[65], c2hex[65], bhex[65];
     llb_cid_to_hex(&gcid, ghex);
     llb_cid_to_hex(&c2cid, c2hex);
     llb_cid_to_hex(&badpred_cid, bhex);
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, "x",    -1, 3, 5, 4242, &ver_cid) != 0); // arbitrary short tx_id
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, ghex,   -1, 0, 0,    0, &ver_cid) != 0); // genesis replay
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   3, 3, 5, 4242, &ver_cid) != 0); // wrong tx_epoch
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 2, 5, 4242, &ver_cid) != 0); // wrong lane
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 4, 4242, &ver_cid) != 0); // wrong prefix
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 9999, &ver_cid) != 0); // wrong next_token
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, bhex,    3, 3, 5, 4242, &ver_cid) != 0); // broken predecessor chain
-    ok &= (ses_verify_omega_commit_artifact(&st, "/tmp/nonexistent_tx_dir", c2hex, 2, 3, 5, 4242, &ver_cid) != 0);
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, &ver_cid) == 0 && llb_cid_eq(&ver_cid, &c2cid));
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, "x",    -1, 3, 5, 4242, tids, &ver_cid) != 0); // short tx_id
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, ghex,   -1, 0, 0,    0, tids, &ver_cid) != 0); // genesis replay
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   3, 3, 5, 4242, tids, &ver_cid) != 0); // wrong tx_epoch
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 2, 5, 4242, tids, &ver_cid) != 0); // wrong lane
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 4, 4242, tids, &ver_cid) != 0); // wrong prefix
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 9999, tids, &ver_cid) != 0); // wrong next_token
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, bad_tids, &ver_cid) != 0); // wrong tape_cid!
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, bhex,    3, 3, 5, 4242, tids, &ver_cid) != 0); // broken pred chain
+    ok &= (ses_verify_omega_commit_artifact(&st, "/tmp/nonexistent_tx_dir", c2hex, 2, 3, 5, 4242, tids, &ver_cid) != 0);
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, tids, &ver_cid) == 0 && llb_cid_eq(&ver_cid, &c2cid));
     st.used_tx_cids[st.n_used_tx_cids++] = ver_cid;
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, &ver_cid) != 0); // anti-replay!
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, tids, &ver_cid) != 0); // anti-replay!
     // 1-bit tamper on commit file must fail even if unused:
     st.n_used_tx_cids = 0;
     FILE* tf = fopen(cpath, "r+b");
@@ -1539,7 +1603,24 @@ static int ses_run_cpu_selftest(void) {
       }
       fclose(tf);
     }
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, &ver_cid) != 0);
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, tids, &ver_cid) != 0);
+    // Non-1360 B commit file (even with valid self-hash!) must fail:
+    {
+      uint8_t big[SES_OMEGA_COMMIT_STD_SZ + 16u];
+      memset(big, 0, sizeof big);
+      ses_put_u64_le(big, SES_OMEGA_COMMIT_MAGIC); ses_put_u32_le(big + 8u, SES_OMEGA_COMMIT_VERSION);
+      memcpy(big + 16u, gcid.bytes, 32u); ses_put_u32_le(big + 156u, 3u);
+      ses_put_u64_le(big + 160u, 1ULL); ses_put_u64_le(big + 168u, 2ULL);
+      ses_put_u32_le(big + 268u, 5u); ses_put_u64_le(big + 272u, 10ULL); ses_put_u64_le(big + 280u, 15ULL);
+      ses_put_u32_le(big + 288u, 4242u);
+      LlbCid tc, bc; ses_compute_accepted_tape_cid(10ULL, 5u, tids, &tc); memcpy(big + 304u, tc.bytes, 32u);
+      LlbSha256Ctx cx; llb_sha256_init(&cx); llb_sha256_update(&cx, "omega.commit.v2", 15u);
+      llb_sha256_update(&cx, big, sizeof(big) - 32u); llb_sha256_final(&cx, bc.bytes);
+      memcpy(big + sizeof(big) - 32u, bc.bytes, 32u);
+      FILE* bf = fopen(cpath, "wb"); if (bf) { (void)fwrite(big, 1u, sizeof big, bf); fclose(bf); }
+      char bchex[65]; llb_cid_to_hex(&bc, bchex);
+      ok &= (ses_verify_omega_commit_artifact(&st, tdir, bchex, 2, 3, 5, 4242, tids, &ver_cid) != 0);
+    }
     (void)unlink(gpath); (void)unlink(cpath); (void)unlink(bpath);
     (void)rmdir(cdir); (void)rmdir(mdir); (void)rmdir(tdir);
   }
@@ -1632,7 +1713,7 @@ static int ses_dispatch_line(G4Runtime* rt, G4SuffixRuntime* sbr, SessionState* 
   } else if (!strcasecmp(cmd, "GENERATE_BATCH")) {
     rc = ses_handle_generate_batch(sbr, rt, st, bufs, req);
   } else if (!strcasecmp(cmd, "PROMOTE_LANE")) {
-    rc = ses_handle_promote_lane(sbr, rt, st, req);
+    rc = ses_handle_promote_lane(sbr, rt, st, bufs, req);
   } else if (!strcasecmp(cmd, "ABORT_BATCH")) {
     rc = ses_handle_abort_batch(sbr, rt, st, req);
   } else if (!strcasecmp(cmd, "PUSH")) {
@@ -1971,8 +2052,16 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
 
   LlbCid gcid;
   memset(&gcid, 0, sizeof gcid);
-  if (ok && ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 0u, 0u, 0, &gcid) != 0) ok = 0;
+  if (ok && ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 0ULL, 0u, 0u, 0, NULL, &gcid) != 0) ok = 0;
   char ghex[65]; llb_cid_to_hex(&gcid, ghex);
+
+  // Exact KV byte count per accepted row (SWA K+V + Global active K/V) for strict promotion verification:
+  uint64_t exp_kv_row_bytes = (uint64_t)rt->n_swa_layers * 2ull * (uint64_t)rt->swa_row_bytes;
+  for (int gi = 0; gi < rt->n_glob_layers; gi++) {
+    const G4LayerDev* L = &rt->layers[rt->glob_layer_map[gi]];
+    if (L->kv_k) exp_kv_row_bytes += (uint64_t)rt->glob_row_bytes;
+    if (L->kv_v) exp_kv_row_bytes += (uint64_t)rt->glob_row_bytes;
+  }
 
   int promo_ok = 0, cont_matches = 0, cont_total = 0, tx_neg_rejects = 0, stats_reconciled = 1;
   for (int win = 0; win < 8 && ok; win++) {
@@ -2018,17 +2107,17 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
     LlbCid c2cid, badcid;
     char c2hex[65], badhex[65];
     (void)unlink(c2path); (void)unlink(badpath);
-    if (ses_write_commit_artifact_file(c2path, 1ULL, 2ULL, &gcid, (uint32_t)win, 5u, win_nxt, &c2cid) != 0) {
+    if (ses_write_commit_artifact_file(c2path, 1ULL, 2ULL, &gcid, 0ULL, (uint32_t)win, 5u, win_nxt, win_hist, &c2cid) != 0) {
       ok = 0; break;
     }
     llb_cid_to_hex(&c2cid, c2hex);
 
-    // On win == 0, run 6 transactional negative authorization controls through real PROMOTE_LANE handler!
+    // On win == 0, run 7 pre-promote transactional negative controls (incl. wrong tape_cid & 1-bit tamper)!
     if (win == 0) {
       // Valid chained epoch-3 commit with wrong lane (1 != 0)
-      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 1u, 5u, win_nxt, &badcid) != 0) { ok = 0; break; }
+      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 5ULL, 1u, 5u, win_nxt, win_hist, &badcid) != 0) { ok = 0; break; }
       llb_cid_to_hex(&badcid, badhex);
-      char neg_reqs[6][512];
+      char neg_reqs[7][512];
       snprintf(neg_reqs[0], sizeof neg_reqs[0], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\"}", bid, tdir);
       snprintf(neg_reqs[1], sizeof neg_reqs[1], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"x\"}", bid, tdir);
       snprintf(neg_reqs[2], sizeof neg_reqs[2], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_id\":\"%s\"}", bid, c2hex);
@@ -2039,16 +2128,25 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
         if (nr && !ses_resp_ok(nr)) tx_neg_rejects++; else ok = 0;
         json_free(nr);
       }
-      // 6th: valid chained epoch-3 commit for lane 0, then exact 1-bit tamper at offset 64!
-      LlbCid tam_cid; char tam_hex[65];
-      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 0u, 5u, win_nxt, &tam_cid) != 0) { ok = 0; break; }
-      llb_cid_to_hex(&tam_cid, tam_hex);
-      FILE* tf = fopen(badpath, "r+b");
-      if (tf) { if (fseek(tf, 64, SEEK_SET) == 0) { int c = fgetc(tf); if (c >= 0 && fseek(tf, 64, SEEK_SET) == 0) fputc(c ^ 1, tf); } fclose(tf); }
-      snprintf(neg_reqs[5], sizeof neg_reqs[5], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\"}", bid, tdir, tam_hex);
+      // 6th: valid chained epoch-3 commit for lane 0 with identical metadata EXCEPT 1 token flipped in tape_cid!
+      int32_t bad_hist[5]; memcpy(bad_hist, win_hist, sizeof bad_hist); bad_hist[4] ^= 1;
+      LlbCid wt_cid; char wt_hex[65];
+      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 0ULL, 0u, 5u, win_nxt, bad_hist, &wt_cid) != 0) { ok = 0; break; }
+      llb_cid_to_hex(&wt_cid, wt_hex);
+      snprintf(neg_reqs[5], sizeof neg_reqs[5], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\",\"tx_epoch\":3}", bid, tdir, wt_hex);
       jv* nr5 = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_reqs[5]);
       if (nr5 && !ses_resp_ok(nr5)) tx_neg_rejects++; else ok = 0;
       json_free(nr5);
+      // 7th: valid chained epoch-3 commit for lane 0 with matching tape_cid, then exact 1-bit tamper at offset 64!
+      LlbCid tam_cid; char tam_hex[65];
+      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 0ULL, 0u, 5u, win_nxt, win_hist, &tam_cid) != 0) { ok = 0; break; }
+      llb_cid_to_hex(&tam_cid, tam_hex);
+      FILE* tf = fopen(badpath, "r+b");
+      if (tf) { if (fseek(tf, 64, SEEK_SET) == 0) { int c = fgetc(tf); if (c >= 0 && fseek(tf, 64, SEEK_SET) == 0) fputc(c ^ 1, tf); } fclose(tf); }
+      snprintf(neg_reqs[6], sizeof neg_reqs[6], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\",\"tx_epoch\":3}", bid, tdir, tam_hex);
+      jv* nr6 = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_reqs[6]);
+      if (nr6 && !ses_resp_ok(nr6)) tx_neg_rejects++; else ok = 0;
+      json_free(nr6);
       (void)unlink(badpath);
     }
 
@@ -2058,22 +2156,24 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
              "\"tx_dir\":\"%s\",\"tx_id\":\"%s\",\"tx_epoch\":2}", bid, win, tdir, c2hex);
     r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, preq);
     int64_t copied = ses_resp_i64(r, "copied_bytes", -1);
+    uint64_t exp_copied = (win > 0) ? (UINT64_C(5) * exp_kv_row_bytes) : UINT64_C(0);
     const jv* jtv = r ? json_get(r, "tx_verified") : NULL;
     if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != 2052 ||
         ses_resp_i64(r, "accepted_prefix", -1) != 5 || ses_resp_i64(r, "next_token", -1) != win_nxt ||
         !jtv || jtv->type != J_BOOL || !jtv->b ||
-        ((win > 0) ? (copied <= 0) : (copied != 0))) ok = 0;
+        copied < 0 || (uint64_t)copied != exp_copied) ok = 0;
     json_free(r);
 
+    uint64_t win_term_rng = st.terminals[win].rng_state;
     if (ok && (cuMemcpyDtoH(chk_x, rt->d_x, hb) != CUDA_SUCCESS ||
                cuMemcpyDtoH(chk_xn, rt->d_x_norm, hb) != CUDA_SUCCESS ||
                memcmp(chk_x, st.terminals[win].h_x, hb) != 0 ||
                memcmp(chk_xn, st.terminals[win].h_x_norm, hb) != 0 ||
-               st.rng_state != st.terminals[win].rng_state)) {
+               st.rng_state != win_term_rng)) {
       both_anchors_exact = 0; ok = 0;
     }
 
-    // Back-to-back burst from promoted pos=2052 (+ replay rejection on win==0) -> ABORT_BATCH
+    // Back-to-back burst from promoted pos=2052 (+ 8th replay rejection on win==0) -> ABORT_BATCH
     r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch,
         "{\"cmd\":\"GENERATE_BATCH\",\"batch_id\":\"b_after\",\"B\":8,\"D\":2,\"temperature\":0.0,\"seed\":20261016}");
     if (!ses_resp_ok(r)) ok = 0;
@@ -2109,10 +2209,17 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
     }
     json_free(r);
 
-    // Independent uninterrupted B=1 serial baseline consuming strictly ids[0..2046] + win_hist[0..4] (NO padding rows!)
+    // Independent uninterrupted B=1 serial baseline consuming strictly ids[0..2046] + win_hist[0..4] (NO padding rows!):
+    // Sample exact step-4 terminal token with identical per-lane temperature & SplitMix64 RNG state, then greedy k=0..3!
     if (ok && (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, ids, 2047, &root_next, NULL) != 0)) ok = 0;
-    int32_t rtok = -1;
-    for (int s = 0; s < 5 && ok; s++) if (g4_forward_chunk(rt, &win_hist[s], 1, &rtok, NULL) != 0) ok = 0;
+    for (int s = 0; s < 5 && ok; s++) {
+      if (g4_forward_chunk(rt, &win_hist[s], 1, NULL, (s == 4) ? bufs->tmp_logits : NULL) != 0) ok = 0;
+    }
+    uint64_t ref_rng = UINT64_C(20261016) ^ ((uint64_t)(win + 1) * UINT64_C(0xbf58476d1ce4e5b9));
+    for (int dr = 0; dr < 6; dr++) (void)g4_agency_splitmix64(&ref_rng);
+    double temp_win = 0.7 + 0.15 * (double)win;
+    int32_t rtok = ok ? ses_sample_logits_f32(bufs->tmp_logits, V, temp_win, &ref_rng) : -1;
+    if (ok && (ref_rng != win_term_rng || rtok != win_nxt)) ok = 0;
     for (int k = 0; k < 4 && ok; k++) {
       ref_cont[k] = rtok;
       if (g4_forward_chunk(rt, &rtok, 1, &rtok, NULL) != 0) ok = 0;
@@ -2127,17 +2234,18 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
   free(prefill_req); free(ref_x); free(ref_xn); free(chk_x); free(chk_xn); free(ref_log);
 
   int all_pass = (ok && promo_ok == 8 && cont_matches == 32 && nested_rejects == 8 &&
-                  rep_guards_ok == 5 && tx_neg_rejects == 7 && push_pop_ok == 1 &&
+                  rep_guards_ok == 5 && tx_neg_rejects == 8 && push_pop_ok == 1 &&
                   both_anchors_exact == 1 && stats_reconciled == 1);
   printf("{\"ok\":%s,\"smoke_batch\":true,\"handler_routed\":true,\"ring_wrap_pos\":2047,"
          "\"promoted_lanes_ok\":%d,\"staggered_prefix\":5,\"batch_steps\":8,"
+         "\"expected_5row_kv_copy_bytes\":%" PRIu64 ","
          "\"continuation_matches\":%d,\"continuation_total\":%d,"
          "\"nested_rejects_ok\":%d,\"repulsive_guards_ok\":%d,\"tx_neg_rejects_ok\":%d,"
          "\"push_pop_ok\":%s,\"both_anchors_exact\":%s,\"stats_meter_reconciled\":%s,"
          "\"abort_logit_diff\":%.3e,\"abort_meter_decode\":%" PRId64 ",\"abort_meter_rollbacks\":%" PRId64 ","
          "\"added_kv_bytes\":0,\"host_anchor_bytes\":%" PRIu64 "}\n",
-         all_pass ? "true" : "false", promo_ok, cont_matches, cont_total,
-         nested_rejects, rep_guards_ok, tx_neg_rejects,
+         all_pass ? "true" : "false", promo_ok, UINT64_C(5) * exp_kv_row_bytes,
+         cont_matches, cont_total, nested_rejects, rep_guards_ok, tx_neg_rejects,
          push_pop_ok ? "true" : "false", both_anchors_exact ? "true" : "false",
          stats_reconciled ? "true" : "false", abort_logit_diff, m_dec_abort, m_rb_abort,
          sbr->host_anchor_bytes + bufs->host_anchor_bytes);
@@ -2224,15 +2332,17 @@ int main(int argc, char** argv) {
   bufs.term_xn_pool  = (float*)malloc((size_t)G4_SUFFIX_MAX_LANES * hb);
   bufs.push_x_pool   = (float*)malloc((size_t)G4_MINSKY_MAX_DEPTH * hb);
   bufs.push_xn_pool  = (float*)malloc((size_t)G4_MINSKY_MAX_DEPTH * hb);
-  bufs.last_rlog     = (float*)calloc(1, rb);
+  bufs.last_rlog      = (float*)calloc(1, rb);
+  bufs.batch_lane_ids = (int32_t*)calloc((size_t)G4_SUFFIX_MAX_LANES * 1024u, sizeof(int32_t));
   bufs.host_anchor_bytes = 2ull * (uint64_t)G4_SUFFIX_MAX_LANES * (uint64_t)hb;
   int32_t* ids = (int32_t*)malloc(SES_MAX_IDS * sizeof(int32_t));
   if (!sbr || !ids || !bufs.parent_logits || !bufs.tmp_logits || !bufs.term_x_pool ||
       !bufs.term_xn_pool || !bufs.push_x_pool || !bufs.push_xn_pool || !bufs.last_rlog ||
+      !bufs.batch_lane_ids ||
       g4_suffix_init(sbr, rt, G4_AGENCY_DEFAULT_POLS, no_graph, err, sizeof err) != 0) {
     fprintf(stderr, "gemma4_minsky_session: suffix init failed: %s\n", err);
     free(bufs.parent_logits); free(bufs.tmp_logits); free(bufs.term_x_pool); free(bufs.term_xn_pool);
-    free(bufs.push_x_pool); free(bufs.push_xn_pool); free(bufs.last_rlog);
+    free(bufs.push_x_pool); free(bufs.push_xn_pool); free(bufs.last_rlog); free(bufs.batch_lane_ids);
     free(ids); if (sbr) { g4_suffix_free(sbr, rt); free(sbr); }
     g4_rt_free(rt); free(rt); return 1;
   }
@@ -2242,7 +2352,7 @@ int main(int argc, char** argv) {
   if (do_smoke_batch) {
     int rc = ses_run_smoke_batch(rt, sbr, &bufs, ids);
     free(bufs.parent_logits); free(bufs.tmp_logits); free(bufs.term_x_pool); free(bufs.term_xn_pool);
-    free(bufs.push_x_pool); free(bufs.push_xn_pool); free(bufs.last_rlog);
+    free(bufs.push_x_pool); free(bufs.push_xn_pool); free(bufs.last_rlog); free(bufs.batch_lane_ids);
     free(ids); g4_suffix_free(sbr, rt); free(sbr); g4_rt_free(rt); free(rt);
     return rc;
   }
@@ -2275,6 +2385,7 @@ int main(int argc, char** argv) {
   free(bufs.push_x_pool);
   free(bufs.push_xn_pool);
   free(bufs.last_rlog);
+  free(bufs.batch_lane_ids);
   g4_suffix_free(sbr, rt);
   free(sbr);
   g4_rt_free(rt);

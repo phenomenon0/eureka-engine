@@ -317,39 +317,45 @@ static int run_cpu_selftest(void) {
     printf("  [qprobe] float64 LSE/margin/KL/dNLL/scramble -> %s\n", q_ok ? "PASS" : "FAIL");
     if (!q_ok) failures++;
   }
-  // 1d. Post-BF16 repulsive bias exact zero-mean & strict |bf16| <= max_abs invariant
+  // 1d. Post-BF16 repulsive bias Shewchuk-exact zero-sum & strict |bf16| <= max_abs invariant
+  //     Includes Astra R2C symmetric-tie counterexample r_base=0, r_fail=[0,0,63*+1,63*-1]!
   {
-    float rf[128], rb[128];
+    float rf[128], rb[128], rf_sym[128], rb_sym[128];
     uint64_t rng = UINT64_C(0x51600128);
     for (int e = 0; e < 128; e++) {
       double u1 = ((double)(g4_agency_splitmix64(&rng) >> 11)) / 9007199254740992.0;
       double u2 = ((double)(g4_agency_splitmix64(&rng) >> 11)) / 9007199254740992.0;
       rf[e] = (float)(u1 * 6.0 - 3.0) + ((e < 24) ? 4.0f : 0.0f);
       rb[e] = (float)(u2 * 4.0 - 2.0);
+      rb_sym[e] = 0.0f;
+      rf_sym[e] = (e < 2) ? 0.0f : ((e < 65) ? 1.0f : -1.0f);
     }
     const float caps[3] = { 2.0f, 0.1f, 0.37f };
     int rep_ok = 1;
     double worst_mean = 0.0, worst_over = 0.0;
-    for (int ci = 0; ci < 3; ci++) {
-      uint16_t bf[128];
-      if (g4_agency_project_repulsive_layer_bf16_cpu(rf, rb, 128, -4.0f, caps[ci], bf) != 0) {
-        rep_ok = 0; continue;
+    for (int kind = 0; kind < 2; kind++) {
+      const float *af = kind ? rf_sym : rf, *ab = kind ? rb_sym : rb;
+      for (int ci = 0; ci < 3; ci++) {
+        uint16_t bf[128];
+        if (g4_agency_project_repulsive_layer_bf16_cpu(af, ab, 128, -4.0f, caps[ci], bf) != 0) {
+          rep_ok = 0; continue;
+        }
+        double pk = 0.0;
+        for (int e = 0; e < 128; e++) {
+          float v = g4_suffix_bf162f(bf[e]);
+          if (!isfinite(v)) rep_ok = 0;
+          double av = fabs((double)v);
+          if (av > pk) pk = av;
+        }
+        double exact_sum = g4_suffix_exact_bf16_sum(bf, 128);
+        double mn = fabs(exact_sum / 128.0);
+        double ov = (pk > (double)caps[ci]) ? (pk - (double)caps[ci]) : 0.0;
+        if (mn > worst_mean) worst_mean = mn;
+        if (ov > worst_over) worst_over = ov;
+        if (pk > (double)caps[ci] || exact_sum != 0.0) rep_ok = 0;
       }
-      double s = 0.0, pk = 0.0;
-      for (int e = 0; e < 128; e++) {
-        float v = g4_suffix_bf162f(bf[e]);
-        if (!isfinite(v)) rep_ok = 0;
-        double av = fabs((double)v);
-        if (av > pk) pk = av;
-        s += (double)v;
-      }
-      double mn = fabs(s / 128.0);
-      double ov = (pk > (double)caps[ci]) ? (pk - (double)caps[ci]) : 0.0;
-      if (mn > worst_mean) worst_mean = mn;
-      if (ov > worst_over) worst_over = ov;
-      if (pk > (double)caps[ci] || mn > 1e-6) rep_ok = 0;
     }
-    printf("  [repuls] post-BF16 projection (max_abs=2.0/0.1/0.37) max_mean=%.3e max_over=%.3e -> %s\n",
+    printf("  [repuls] post-BF16 Shewchuk-exact projection (incl. symmetric-tie) max_mean=%.3e max_over=%.3e -> %s\n",
            worst_mean, worst_over, rep_ok ? "PASS" : "FAIL");
     if (!rep_ok) failures++;
   }
