@@ -1876,7 +1876,7 @@ static char* ses_build_batch_stop_req(const char* bid, const char* stop_str, siz
   FILE* ms = open_memstream(&buf, &len);
   if (!ms) return NULL;
   fprintf(ms, "{\"cmd\":\"GENERATE_BATCH\",\"batch_id\":\"%s\",\"B\":8,\"D\":8,"
-              "\"temperature\":[0.7,0.85,1.0,1.15,1.3,1.45,1.6,1.75],"
+              "\"temperature\":[1.4,1.7,2.0,2.3,2.6,2.9,3.2,3.5],"
               "\"seed\":20261016,\"return_ids\":true,\"stop_seqs\":[", bid);
   g4_json_escape_print_n(ms, stop_str, stop_len);
   fputs("]}", ms);
@@ -1884,20 +1884,54 @@ static char* ses_build_batch_stop_req(const char* bid, const char* stop_str, siz
   return buf;
 }
 
-static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs* bufs, int32_t* ids_scratch) {
+// Build a non-periodic prefix of exact length `target_pos` ending with an open-ended
+// post-<channel|> prompt so induction heads never lock all 8 lanes onto a periodic loop.
+static int ses_build_nonperiodic_smoke_prefix(const G4Tokenizer* tok, int target_pos, int32_t* out_ids) {
+  static const char* k_words[16] = {
+    "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel",
+    "india", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa"
+  };
+  const char* head_txt = "<bos><|turn>user\nReference notes:\n";
+  const char* tail_txt = "\nOutput 16 distinct random English nouns separated by commas:<turn|>\n"
+                         "<|turn>model\n<|channel>thought\n<channel|>";
+  int32_t head_ids[64], tail_ids[128], fill_ids[8192];
+  int hn = g4_tok_encode_ex(tok, head_txt, 0, 1, head_ids, 64);
+  int tn = g4_tok_encode_ex(tok, tail_txt, 0, 1, tail_ids, 128);
+  if (hn <= 0 || tn <= 0 || hn + tn >= target_pos) return -1;
+  int need_fill = target_pos - hn - tn;
+  sb fsb = {0};
+  for (int idx = 0; idx < 450; idx++) {
+    char row[96];
+    int rn = snprintf(row, sizeof row, "Item %d (%s-%d);\n",
+                      1001 + idx, k_words[(idx * 7 + 3) & 15], 137 + idx * 19);
+    if (rn <= 0 || g4_buf_append(&fsb, row, (size_t)rn) != 0) { free(fsb.p); return -1; }
+  }
+  int fn = g4_tok_encode_ex(tok, fsb.p ? fsb.p : "", 0, 0, fill_ids, 8192);
+  free(fsb.p);
+  if (fn < need_fill) return -1;
+  memcpy(out_ids, head_ids, (size_t)hn * sizeof(int32_t));
+  memcpy(out_ids + hn, fill_ids, (size_t)need_fill * sizeof(int32_t));
+  memcpy(out_ids + hn + need_fill, tail_ids, (size_t)tn * sizeof(int32_t));
+  return 0;
+}
+
+static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs* bufs,
+                               int32_t* ids_scratch, int short_memcheck) {
   int V = rt->meta.hp.n_vocab, H = rt->meta.hp.n_embd, ok = 1;
+  int target_pos = short_memcheck ? 63 : 2047;
+  int after_pos  = target_pos + 5;
   char err[256] = {0};
   if (g4_rt_set_exact_mode(rt, 1, err, sizeof err) != 0) return 1;
   int32_t ids[2100];
-  const char* ptxt = "<bos><|turn>user\nOptimize an 8-wire sorting network.<turn|>\n<|turn>model\n";
-  int pn = g4_tok_encode_ex(&rt->meta.tok, ptxt, 0, 1, ids, 256);
-  if (pn < 2) return 1;
-  for (int i = pn; i < 2047; i++) ids[i] = ids[1 + (i % (pn - 1))];
+  if (ses_build_nonperiodic_smoke_prefix(&rt->meta.tok, target_pos, ids) != 0) {
+    fprintf(stderr, "[smoke-batch] failed to build nonperiodic prefix len=%d\n", target_pos);
+    return 1;
+  }
   size_t hb = (size_t)H * sizeof(float);
   float *ref_x = (float*)malloc(hb), *ref_xn = (float*)malloc(hb);
   float *chk_x = (float*)malloc(hb), *chk_xn = (float*)malloc(hb);
   float *ref_log = (float*)malloc((size_t)V * sizeof(float));
-  char* prefill_req = ses_build_prefill_ids_req(ids, 2047);
+  char* prefill_req = ses_build_prefill_ids_req(ids, target_pos);
   if (!ref_x || !ref_xn || !chk_x || !chk_xn || !ref_log || !prefill_req) {
     free(ref_x); free(ref_xn); free(chk_x); free(chk_xn); free(ref_log); free(prefill_req);
     return 1;
@@ -1907,14 +1941,14 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
   ses_clear_stats(&st, 0ull, 0ull);
   st.transactional_mode = 1;
 
-  // 1. Real RESET + PREFILL(2047 tokens at SWA ring-wrap boundary) via live JSONL handlers
+  // 1. Real RESET + PREFILL(target_pos tokens) via live JSONL handlers
   jv* r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, "{\"cmd\":\"RESET\",\"max_decode_tokens\":4096}");
   if (!ses_resp_ok(r)) ok = 0;
   json_free(r);
   st.rng_state = UINT64_C(777);
   r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, prefill_req);
   int32_t root_next = (int32_t)ses_resp_i64(r, "next_token", -1);
-  if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != 2047 || root_next < 0) ok = 0;
+  if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != target_pos || root_next < 0) ok = 0;
   json_free(r);
   if (ok && (cuMemcpyDtoH(ref_x, rt->d_x, hb) != CUDA_SUCCESS ||
              cuMemcpyDtoH(ref_xn, rt->d_x_norm, hb) != CUDA_SUCCESS)) ok = 0;
@@ -1926,7 +1960,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
   int probe_lens[8] = {0};
   r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch,
       "{\"cmd\":\"GENERATE_BATCH\",\"batch_id\":\"b_abort\",\"B\":8,\"D\":8,"
-      "\"temperature\":[0.7,0.85,1.0,1.15,1.3,1.45,1.6,1.75],"
+      "\"temperature\":[1.4,1.7,2.0,2.3,2.6,2.9,3.2,3.5],"
       "\"seed\":20261016,\"capture_rlog_step\":4,\"return_ids\":true}");
   if (!ses_resp_ok(r) || ses_resp_i64(r, "steps_executed", -1) != 8 ||
       ses_resp_i64(r, "physical_decode_rows", -1) != 64) ok = 0;
@@ -1961,7 +1995,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
   json_free(r);
 
   r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, "{\"cmd\":\"ABORT_BATCH\",\"batch_id\":\"b_abort\"}");
-  if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != 2047 ||
+  if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != target_pos ||
       ses_resp_i64(r, "next_token", -1) != root_next || ses_resp_i64(r, "copied_bytes", -1) != 0) ok = 0;
   json_free(r);
 
@@ -2027,7 +2061,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
     }
     json_free(r);
     r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, "{\"cmd\":\"POP\",\"slot\":0}");
-    if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != 2047 || ses_resp_i64(r, "next_token", -1) != root_next) ok = 0;
+    if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != target_pos || ses_resp_i64(r, "next_token", -1) != root_next) ok = 0;
     json_free(r);
     if (ok && (cuMemcpyDtoH(chk_x, rt->d_x, hb) != CUDA_SUCCESS ||
                cuMemcpyDtoH(chk_xn, rt->d_x_norm, hb) != CUDA_SUCCESS ||
@@ -2064,7 +2098,9 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
   }
 
   int promo_ok = 0, cont_matches = 0, cont_total = 0, tx_neg_rejects = 0, stats_reconciled = 1;
+  int exp_promo_lanes = short_memcheck ? 2 : 8;
   for (int win = 0; win < 8 && ok; win++) {
+    if (short_memcheck && win != 0 && win != 3) continue;
     // Build exact 5-token stop_seq string for lane `win` from the deterministic probe_ids[win][0..4]
     sb stop_sb = {0};
     for (int k = 0; k < 5 && ok; k++) {
@@ -2076,7 +2112,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
     if (!ses_resp_ok(r)) ok = 0;
     json_free(r);
     r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, prefill_req);
-    if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != 2047) ok = 0;
+    if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != target_pos) ok = 0;
     json_free(r);
 
     char bid[32];
@@ -2090,12 +2126,16 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
     int64_t b_steps = ses_resp_i64(r, "steps_executed", -1);
     int64_t b_pad   = ses_resp_i64(r, "padding_rows", -1);
     const jv* bl = r ? json_get(r, "lanes") : NULL;
-    if (!ses_resp_ok(r) || b_steps != 8 || b_pad < 3 || !bl || bl->type != J_ARR || bl->n != 8) ok = 0;
-    else {
+    if (!ses_resp_ok(r) || b_steps != 8 || b_pad < 3 || !bl || bl->type != J_ARR || bl->n != 8) {
+      fprintf(stderr, "[smoke-batch] win=%d batch stop mismatch: steps=%" PRId64 " pad=%" PRId64 "\n", win, b_steps, b_pad);
+      ok = 0;
+    } else {
       const jv* wl = bl->items[win];
       const jv* wids = json_get(wl, "ids");
       win_nxt = (int32_t)ses_resp_i64(wl, "next_token", -1);
       if (ses_resp_i64(wl, "accepted_length", -1) != 5 || !wids || wids->type != J_ARR || wids->n != 5 || win_nxt < 0) {
+        fprintf(stderr, "[smoke-batch] win=%d accepted_length=%" PRId64 " win_nxt=%d\n",
+                win, ses_resp_i64(wl, "accepted_length", -1), win_nxt);
         ok = 0;
       } else {
         for (int k = 0; k < 5; k++) win_hist[k] = (int32_t)wids->items[k]->num;
@@ -2158,10 +2198,14 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
     int64_t copied = ses_resp_i64(r, "copied_bytes", -1);
     uint64_t exp_copied = (win > 0) ? (UINT64_C(5) * exp_kv_row_bytes) : UINT64_C(0);
     const jv* jtv = r ? json_get(r, "tx_verified") : NULL;
-    if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != 2052 ||
+    if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != after_pos ||
         ses_resp_i64(r, "accepted_prefix", -1) != 5 || ses_resp_i64(r, "next_token", -1) != win_nxt ||
         !jtv || jtv->type != J_BOOL || !jtv->b ||
-        copied < 0 || (uint64_t)copied != exp_copied) ok = 0;
+        copied < 0 || (uint64_t)copied != exp_copied) {
+      fprintf(stderr, "[smoke-batch] win=%d promote ack mismatch copied=%" PRId64 " exp=%" PRIu64 "\n",
+              win, copied, exp_copied);
+      ok = 0;
+    }
     json_free(r);
 
     uint64_t win_term_rng = st.terminals[win].rng_state;
@@ -2173,7 +2217,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
       both_anchors_exact = 0; ok = 0;
     }
 
-    // Back-to-back burst from promoted pos=2052 (+ 8th replay rejection on win==0) -> ABORT_BATCH
+    // Back-to-back burst from promoted after_pos (+ 8th replay rejection on win==0) -> ABORT_BATCH
     r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch,
         "{\"cmd\":\"GENERATE_BATCH\",\"batch_id\":\"b_after\",\"B\":8,\"D\":2,\"temperature\":0.0,\"seed\":20261016}");
     if (!ses_resp_ok(r)) ok = 0;
@@ -2187,10 +2231,10 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
       json_free(rr);
     }
     r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, "{\"cmd\":\"ABORT_BATCH\",\"batch_id\":\"b_after\"}");
-    if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != 2052 || ses_resp_i64(r, "next_token", -1) != win_nxt) ok = 0;
+    if (!ses_resp_ok(r) || ses_resp_i64(r, "pos", -1) != after_pos || ses_resp_i64(r, "next_token", -1) != win_nxt) ok = 0;
     json_free(r);
 
-    // 4 greedy continuation tokens via REAL GENERATE handler at promoted pos=2052
+    // 4 greedy continuation tokens via REAL GENERATE handler at promoted after_pos
     int32_t prom_cont[4] = {0}, ref_cont[4] = {0};
     r = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch,
         "{\"cmd\":\"GENERATE\",\"max_tokens\":4,\"think\":false,\"temperature\":0.0,\"return_ids\":true}");
@@ -2209,22 +2253,29 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
     }
     json_free(r);
 
-    // Independent uninterrupted B=1 serial baseline consuming strictly ids[0..2046] + win_hist[0..4] (NO padding rows!):
+    // Independent uninterrupted B=1 serial baseline consuming strictly ids[0..target_pos-1] + win_hist[0..4] (NO padding rows!):
     // Sample exact step-4 terminal token with identical per-lane temperature & SplitMix64 RNG state, then greedy k=0..3!
-    if (ok && (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, ids, 2047, &root_next, NULL) != 0)) ok = 0;
+    if (ok && (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, ids, target_pos, &root_next, NULL) != 0)) ok = 0;
     for (int s = 0; s < 5 && ok; s++) {
       if (g4_forward_chunk(rt, &win_hist[s], 1, NULL, (s == 4) ? bufs->tmp_logits : NULL) != 0) ok = 0;
     }
     uint64_t ref_rng = UINT64_C(20261016) ^ ((uint64_t)(win + 1) * UINT64_C(0xbf58476d1ce4e5b9));
     for (int dr = 0; dr < 6; dr++) (void)g4_agency_splitmix64(&ref_rng);
-    double temp_win = 0.7 + 0.15 * (double)win;
+    double temp_win = 1.4 + 0.3 * (double)win;
     int32_t rtok = ok ? ses_sample_logits_f32(bufs->tmp_logits, V, temp_win, &ref_rng) : -1;
-    if (ok && (ref_rng != win_term_rng || rtok != win_nxt)) ok = 0;
+    if (ok && (ref_rng != win_term_rng || rtok != win_nxt)) {
+      fprintf(stderr, "[smoke-batch] win=%d serial step4 sample mismatch rtok=%d win_nxt=%d\n", win, rtok, win_nxt);
+      ok = 0;
+    }
     for (int k = 0; k < 4 && ok; k++) {
       ref_cont[k] = rtok;
       if (g4_forward_chunk(rt, &rtok, 1, &rtok, NULL) != 0) ok = 0;
       cont_total++;
-      if (prom_cont[k] == ref_cont[k]) cont_matches++; else ok = 0;
+      if (prom_cont[k] == ref_cont[k]) cont_matches++;
+      else {
+        fprintf(stderr, "[smoke-batch] win=%d cont[%d] prom=%d != ref=%d\n", win, k, prom_cont[k], ref_cont[k]);
+        ok = 0;
+      }
     }
     if (ok) promo_ok++;
   }
@@ -2233,10 +2284,11 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
   (void)rmdir(cdir); (void)rmdir(mdir); (void)rmdir(tdir);
   free(prefill_req); free(ref_x); free(ref_xn); free(chk_x); free(chk_xn); free(ref_log);
 
-  int all_pass = (ok && promo_ok == 8 && cont_matches == 32 && nested_rejects == 8 &&
+  int exp_cont = exp_promo_lanes * 4;
+  int all_pass = (ok && promo_ok == exp_promo_lanes && cont_matches == exp_cont && nested_rejects == 8 &&
                   rep_guards_ok == 5 && tx_neg_rejects == 8 && push_pop_ok == 1 &&
                   both_anchors_exact == 1 && stats_reconciled == 1);
-  printf("{\"ok\":%s,\"smoke_batch\":true,\"handler_routed\":true,\"ring_wrap_pos\":2047,"
+  printf("{\"ok\":%s,\"smoke_batch\":true,\"short_memcheck\":%s,\"handler_routed\":true,\"ring_wrap_pos\":%d,"
          "\"promoted_lanes_ok\":%d,\"staggered_prefix\":5,\"batch_steps\":8,"
          "\"expected_5row_kv_copy_bytes\":%" PRIu64 ","
          "\"continuation_matches\":%d,\"continuation_total\":%d,"
@@ -2244,7 +2296,8 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
          "\"push_pop_ok\":%s,\"both_anchors_exact\":%s,\"stats_meter_reconciled\":%s,"
          "\"abort_logit_diff\":%.3e,\"abort_meter_decode\":%" PRId64 ",\"abort_meter_rollbacks\":%" PRId64 ","
          "\"added_kv_bytes\":0,\"host_anchor_bytes\":%" PRIu64 "}\n",
-         all_pass ? "true" : "false", promo_ok, UINT64_C(5) * exp_kv_row_bytes,
+         all_pass ? "true" : "false", short_memcheck ? "true" : "false", target_pos,
+         promo_ok, UINT64_C(5) * exp_kv_row_bytes,
          cont_matches, cont_total, nested_rejects, rep_guards_ok, tx_neg_rejects,
          push_pop_ok ? "true" : "false", both_anchors_exact ? "true" : "false",
          stats_reconciled ? "true" : "false", abort_logit_diff, m_dec_abort, m_rb_abort,
@@ -2255,7 +2308,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
 
 int main(int argc, char** argv) {
   const char* gguf_path = getenv("LLB_GGUF");
-  int ctx_cap = 8192, exact_mode = 0, no_graph = 0, fold_kv = 0, do_smoke = 0, do_smoke_batch = 0, do_cpu_test = 0, tx_mode = 0;
+  int ctx_cap = 8192, exact_mode = 0, no_graph = 0, fold_kv = 0, do_smoke = 0, do_smoke_batch = 0, do_memcheck_smoke_batch = 0, do_cpu_test = 0, tx_mode = 0;
 
   for (int i = 1; i < argc; i++) {
     const char* a = argv[i];
@@ -2281,10 +2334,12 @@ int main(int argc, char** argv) {
       do_smoke = 1;
     } else if (!strcmp(a, "--smoke-batch")) {
       do_smoke_batch = 1;
+    } else if (!strcmp(a, "--memcheck-smoke-batch")) {
+      do_memcheck_smoke_batch = 1;
     } else if (!strcmp(a, "--cpu-self-test")) {
       do_cpu_test = 1;
     } else {
-      fprintf(stderr, "usage: %s --gguf PATH [--ctx N] [--exact] [--no-graph] [--fold] [--transactional] [--smoke|--smoke-batch|--cpu-self-test]\n", argv[0]);
+      fprintf(stderr, "usage: %s --gguf PATH [--ctx N] [--exact] [--no-graph] [--fold] [--transactional] [--smoke|--smoke-batch|--memcheck-smoke-batch|--cpu-self-test]\n", argv[0]);
       return 1;
     }
   }
@@ -2349,8 +2404,8 @@ int main(int argc, char** argv) {
   SessionState st;
   ses_clear_stats(&st, 0ull, 0ull);
   st.transactional_mode = tx_mode;
-  if (do_smoke_batch) {
-    int rc = ses_run_smoke_batch(rt, sbr, &bufs, ids);
+  if (do_smoke_batch || do_memcheck_smoke_batch) {
+    int rc = ses_run_smoke_batch(rt, sbr, &bufs, ids, do_memcheck_smoke_batch);
     free(bufs.parent_logits); free(bufs.tmp_logits); free(bufs.term_x_pool); free(bufs.term_xn_pool);
     free(bufs.push_x_pool); free(bufs.push_xn_pool); free(bufs.last_rlog); free(bufs.batch_lane_ids);
     free(ids); g4_suffix_free(sbr, rt); free(sbr); g4_rt_free(rt); free(rt);
