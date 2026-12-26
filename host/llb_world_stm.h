@@ -1027,10 +1027,11 @@ typedef struct {
   char journal_dir[LLB_WSTM_MAX_FULLPATH];
   char journal_path[LLB_WSTM_MAX_FULLPATH];
   char commits_dir[LLB_WSTM_MAX_FULLPATH];
-  int  preferred_cow_mode;      // LLB_WSTM_COW_AUTO / FICLONE / HARDLINK
-  int  coordinated_mode;        // 1 = yield journal recovery to LlbOmegaTx coordinator
-  int  fail_at_publish_step;    // 0 = off; 1..K = after write i; K+1 = Merkle; K+2 = state-write
-  int  sigkill_at_publish_step; // 0 = off; 1..K+1 = raise(SIGKILL) mid-publication for crash test
+  int  preferred_cow_mode;             // LLB_WSTM_COW_AUTO / FICLONE / HARDLINK
+  int  coordinated_mode;               // 1 = yield journal recovery to LlbOmegaTx coordinator
+  int  fail_at_publish_step;           // 0 = off; 1..K = after write i; K+1 = Merkle; K+2 = state-write
+  int  sigkill_at_publish_step;        // 0 = off; 1..K+1 = raise(SIGKILL) mid-publication for crash test
+  int  sigkill_during_undo_after_step; // 0 = off; N = raise(SIGKILL) after rolling back N entries
 } LlbWorldStm;
 
 typedef struct {
@@ -1163,6 +1164,7 @@ static inline int llb_wstm_journal_rollback_locked(
   if (base_dfd < 0) return -1;
   int rc = 0;
 
+  int rolled = 0;
   for (int i = (int)jnl->n_entries - 1; i >= 0; i--) {
     const LlbWstmJournalEntry* je = &jnl->entries[i];
     if (!je->had_preimage) {
@@ -1236,6 +1238,11 @@ static inline int llb_wstm_journal_rollback_locked(
         }
       }
     }
+    rolled++;
+    // Astra Round 2 §2.6: True mid-UNDO SIGKILL hook fires *after* N entries have actually rolled back!
+    if (w->sigkill_during_undo_after_step > 0 && rolled == w->sigkill_during_undo_after_step) {
+      raise(SIGKILL);
+    }
   }
 
   // Remove any parent directories newly created during the aborted publication (deepest-first!)
@@ -1258,11 +1265,30 @@ static inline int llb_wstm_journal_rollback_locked(
   return rc;
 }
 
+static inline int llb_wstm_has_commit_records(const LlbWorldStm* w) {
+  if (!w || !w->commits_dir[0]) return 0;
+  DIR* d = opendir(w->commits_dir);
+  if (!d) return (errno == ENOENT) ? 0 : -1;
+  struct dirent* de;
+  int found = 0;
+  while ((de = readdir(d)) != NULL) {
+    size_t nl = strlen(de->d_name);
+    if (nl > 7u && strcmp(de->d_name + nl - 7u, ".commit") == 0) {
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
 // Check for & recover any interrupted mid-publication undo journal while holding `world.lock`!
 static inline int llb_wstm_recover_locked(const LlbWorldStm* w) {
   if (!w) return -1;
-  // Astra Ceiling 6.0 §5.1: Coordinated recovery takes priority over standalone journal recovery!
+  // Astra Ceiling 6.0 §5.1 / Round 2 §2.6: Coordinated recovery takes strict priority!
+  // Never let standalone recovery independently undo a coordinator-managed workspace.
   if (w->coordinated_mode) return 0;
+  if (llb_wstm_has_commit_records(w) != 0) return -1;
 
   struct stat jst;
   if (lstat(w->journal_path, &jst) != 0) {
@@ -1375,22 +1401,6 @@ static inline int llb_wstm_bind_paths(
       llb_wstm_mkdir_p(w->meta_dir) != 0 ||
       llb_wstm_mkdir_p(w->branches_dir) != 0) return -1;
   return 0;
-}
-
-static inline int llb_wstm_has_commit_records(const LlbWorldStm* w) {
-  DIR* d = opendir(w->commits_dir);
-  if (!d) return (errno == ENOENT) ? 0 : -1;
-  struct dirent* de;
-  int found = 0;
-  while ((de = readdir(d)) != NULL) {
-    size_t nl = strlen(de->d_name);
-    if (nl > 7u && strcmp(de->d_name + nl - 7u, ".commit") == 0) {
-      found = 1;
-      break;
-    }
-  }
-  closedir(d);
-  return found;
 }
 
 // Monotonic open-or-genesis initialization (Astra Ceiling 6.0 §5.2):
@@ -2214,7 +2224,9 @@ static inline int llb_wstm_commit_prepared_locked(
       llb_wstm_state_write(w, new_st) != 0) {
     return LLB_WSTM_ABORT_IO_ERROR;
   }
-  (void)llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir);
+  if (llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir) != 0) {
+    return LLB_WSTM_ABORT_IO_ERROR;
+  }
   p->journal_activated = 0;
   llb_wstm_prepared_release(p);
   return 0;
@@ -2236,17 +2248,21 @@ static inline int llb_wstm_abort_prepared_locked(
       }
     }
   }
+  int retire_ok = 1;
   if (!p->journal_activated || rollback_ok) {
-    (void)llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir);
-    p->journal_activated = 0;
-    if (update_abort_state) {
-      LlbWorldStateDisk st_ab = p->prev_state;
-      st_ab.abort_count++;
-      (void)llb_wstm_state_write(w, &st_ab);
+    if (llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir) != 0) {
+      retire_ok = 0;
+    } else {
+      p->journal_activated = 0;
+      if (update_abort_state) {
+        LlbWorldStateDisk st_ab = p->prev_state;
+        st_ab.abort_count++;
+        if (llb_wstm_state_write(w, &st_ab) != 0) retire_ok = 0;
+      }
     }
   }
   llb_wstm_prepared_release(p);
-  return rollback_ok ? 0 : -1;
+  return (rollback_ok && retire_ok) ? 0 : -1;
 }
 
 // Standalone single-resource wrapper: validates R_set + W_set, journals pre-images, & publishes!

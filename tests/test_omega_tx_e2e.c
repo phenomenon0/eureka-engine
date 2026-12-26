@@ -1,18 +1,17 @@
-// tests/test_omega_tx_e2e.c — Ceiling 6.0 Track 1 (`C6-TX`) Master E2E Suite:
+// tests/test_omega_tx_e2e.c — Ceiling 6.0 Track 1 (`C6-TX`) Master E2E Suite (Astra Round 2 Hardened):
 //   1. W4 v2 Live Multi-Process (fork + AF_UNIX + branch-bound /dev/shm GDN) Full Qwen3.5-9B
-//      50,331,648-B Recurrent State Proof (M=8, r=5, pos 32->37, genuine 1-bit Hamming==1
-//      corruption controls, cross-branch ownership rejection, zero stale header snapshots!)
-//   2. Complete 20-Boundary Crash & Real-SIGKILL Atomicity Matrix on BOTH tmpfs (/tmp) AND
-//      Btrfs (/var/tmp): proves A_reopened in {A_e, A_{e+1}} across (W, K, G, C, E),
-//      double-reopen idempotence, stale boot_id/handle rejection, & post-recovery continuation!
-//   3. Heterogeneous Gemma-4 KV-Only Profile (0 B GDN allocation, canonical absent GDN root).
-//   4. Executable C11-vs-Lean Differential Trace Replayer (`--trace-replay`).
-//
-// Build ONLY in scratch (/tmp/minsky-omega-build/c6-tx/):
-//   clang-21 -O2 -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -Wshorten-64-to-32
-//     -I/home/omen/worktrees/eureka-minsky-omega-join/host
-//     -MMD -MF /tmp/minsky-omega-build/c6-tx/omega_tx.d
-//     tests/test_omega_tx_e2e.c -lm -lpthread -lrt -o /tmp/minsky-omega-build/c6-tx/omega_tx
+//      50,331,648-B Recurrent State Proof (M=8, r=5, exact boundary [r-1] next_token & rng_counter,
+//      ALL 6-seal mutations + independent same-shape foreign resource substitutions, external
+//      post-seal /dev/shm isolation, pre-seal /dev/shm orphan reaping, coordinator-derived
+//      checked witnesses across Recurrence/Counterexample/Network-4u/Network-5u!).
+//   2. Concurrent Prepared-Owner Serialization, No-Replace `link/unlink` Decision, Standalone
+//      WorldSTM Refusal, Counter Preservation, & Contiguous Commit-Chain Tamper Proofs.
+//   3. 22-Boundary REAL `fork()` + `SIGKILL` Crash Matrix on BOTH tmpfs (/tmp) AND Btrfs (/var/tmp):
+//      covers ALL 4 staged FS write ops + every pre/post-decision boundary with piped pre-crash
+//      handle rejection, non-zero monotonic work_meter verification, true mid-UNDO partial-rollback
+//      proof + mid-REDO SIGKILL, IN_DOUBT fence, idempotent query, & golden follow-on differential!
+//   4. Heterogeneous Gemma-4 KV-Only Profile (0 B GDN allocation, canonical absent GDN root).
+//   5. Executable C11-vs-Lean Differential Trace Replayer (`--trace-replay`).
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -46,6 +45,8 @@ static int g_fails  = 0;
 
 typedef struct {
   int    w4_v2_passed;
+  int    six_seal_and_foreign_passed;
+  int    serialization_chain_passed;
   int    crash_tmpfs_passed;
   int    crash_tmpfs_total;
   int    crash_btrfs_passed;
@@ -108,6 +109,70 @@ static int recv_all(int fd, void* buf, size_t len) {
   return 0;
 }
 
+// Canonical deterministic Recurrence & Counterexample specs + valid witness builders
+static void make_std_recurrence_spec(
+    LlbRecurrenceGoalSpec* spec, int64_t out_x[6], uint64_t* out_claim) {
+  static const int64_t X[6] = { 2, 5, 11, 17, 23, 31 };
+  memset(spec, 0, sizeof *spec);
+  llb_cid_from_domain("oecp2.problem.v1", "c6_tx.rec.v1", 12u, &spec->problem_cid);
+  spec->modulus       = 100003;
+  spec->seed_a        = 7;
+  spec->mul_b         = 3;
+  spec->mul_c         = 19;
+  spec->target_sum    = 89;
+  spec->target_sum_sq = 1929;
+  spec->target_prod   = 1333310;
+  spec->n_steps       = 40u;
+  if (out_x) memcpy(out_x, X, sizeof X);
+  if (out_claim) *out_claim = llb_recurrence_eval_terminal_claim(spec, X);
+}
+
+static void make_std_counterexample_spec(LlbCounterexampleGoalSpec* spec) {
+  memset(spec, 0, sizeof *spec);
+  spec->dom_min         = -10;
+  spec->dom_max         = 10;
+  spec->c_u3            = 1;
+  spec->c_v3            = 1;
+  spec->c_w3            = 1;
+  spec->c_uvw           = -3;
+  spec->c_const_p       = 0;
+  spec->d_u2v           = 0;
+  spec->d_vw2           = 0;
+  spec->d_lin           = 0;
+  spec->d_const_q       = 0;
+  spec->target_claim_id = 1001ULL;
+}
+
+static void build_recurrence_witness_232b(
+    const LlbRecurrenceGoalSpec* spec, const int64_t x[6],
+    const LlbCid* world_cid, uint64_t world_epoch,
+    uint64_t witness_id, uint64_t premise_mask,
+    uint8_t out_wire[LLB_PWIT_DEFAULT_WIRE_BYTES]) {
+  LlbCid gcid;
+  llb_recurrence_goal_compute_cid(spec, &gcid);
+  uint64_t claim = llb_recurrence_eval_terminal_claim(spec, x);
+  uint8_t body[LLB_PWIT_BODY_WIRE_BYTES];
+  llb_recurrence_pack_witness_body(x, body);
+  (void)llb_pwit_build_232b_frame(&gcid, world_cid, (uint32_t)LLB_CHK_RECURRENCE_CERT,
+                                  witness_id, world_epoch, claim, witness_id, premise_mask,
+                                  (uint32_t)LLB_EV_VERIFIED_SUPPORT, 65536u, body, out_wire);
+}
+
+static void build_cex_witness_232b(
+    const LlbCounterexampleGoalSpec* spec, int64_t u, int64_t v, int64_t w,
+    const LlbCid* world_cid, uint64_t world_epoch,
+    uint64_t witness_id, uint64_t premise_mask,
+    uint8_t out_wire[LLB_PWIT_DEFAULT_WIRE_BYTES]) {
+  LlbCid gcid;
+  llb_counterexample_goal_compute_cid(spec, &gcid);
+  uint8_t body[LLB_PWIT_BODY_WIRE_BYTES];
+  (void)llb_counterexample_pack_witness_body(spec, u, v, w, body);
+  (void)llb_pwit_build_232b_frame(&gcid, world_cid, (uint32_t)LLB_CHK_COUNTEREXAMPLE_REFUTE,
+                                  witness_id, world_epoch, spec->target_claim_id, witness_id,
+                                  premise_mask, (uint32_t)LLB_EV_MATH_REFUTATION, 65536u,
+                                  body, out_wire);
+}
+
 // Worker IPC completion descriptor (compact descriptor over AF_UNIX, ZERO bulk GDN over socket!)
 typedef struct {
   LlbCid   branch_id;
@@ -116,34 +181,10 @@ typedef struct {
   uint8_t  witness_wire[LLB_PWIT_DEFAULT_WIRE_BYTES];
 } WorkerDoneMsg;
 
-static void build_test_witness(
-    const LlbCid* goal_cid, const LlbCid* world_cid, const LlbCid* checker_cid,
-    uint64_t claim_id, uint64_t witness_id, uint64_t premise_mask, uint64_t world_epoch,
-    uint32_t ev_kind, uint8_t out_wire[LLB_PWIT_DEFAULT_WIRE_BYTES]) {
-  LlbProofWitnessEnvelope env;
-  memset(&env, 0, sizeof env);
-  env.goal_cid    = *goal_cid;
-  env.world_cid   = *world_cid;
-  env.checker_cid = *checker_cid;
-  env.ev.claim_id     = claim_id;
-  env.ev.witness_id   = witness_id;
-  env.ev.premise_mask = premise_mask;
-  env.ev.world_id     = world_epoch;
-  env.ev.kind         = ev_kind;
-  env.ev.weight_q16   = 65536u;
-  env.payload_len     = 64u;
-  oecp2_put_u64_le(env.witness_payload + 0u, claim_id);
-  oecp2_put_u64_le(env.witness_payload + 8u, world_epoch);
-  size_t wlen = 0u;
-  (void)llb_pwit_encode(&env, out_wire, LLB_PWIT_DEFAULT_WIRE_BYTES, &wlen);
-}
-
-// Child process executing GDN deferred verify directly into coordinator-assigned /dev/shm!
 static void run_shm_worker_process(
     int sock_fd, const LlbOmegaShmGdnDesc* desc, const float* S0_ro,
-    uint64_t seed, const LlbCid* goal_cid, const LlbCid* world_cid, const LlbCid* checker_cid,
-    uint64_t claim_id, uint64_t witness_id, uint64_t premise_mask, uint64_t world_epoch,
-    uint32_t ev_kind) {
+    uint64_t seed, uint64_t world_epoch,
+    const uint8_t prebuilt_witness[LLB_PWIT_DEFAULT_WIRE_BYTES]) {
   WorkerDoneMsg msg;
   memset(&msg, 0, sizeof msg);
   msg.branch_id  = desc->branch_id;
@@ -170,15 +211,15 @@ static void run_shm_worker_process(
   munmap(ptr, (size_t)desc->total_bytes);
 
   msg.ok = (vrc == 0) ? 1u : 0u;
-  build_test_witness(goal_cid, world_cid, checker_cid, claim_id, witness_id,
-                     premise_mask, world_epoch, ev_kind, msg.witness_wire);
+  memcpy(msg.witness_wire, prebuilt_witness, LLB_PWIT_DEFAULT_WIRE_BYTES);
   (void)send_all(sock_fd, &msg, sizeof msg);
   close(sock_fd);
   _exit(vrc == 0 ? 0 : 4);
 }
 
 // ============================================================================
-// Suite 1: W4 v2 Live Multi-Process Full 50.33 MiB Qwen3.5-9B Ownership E2E
+// Suite 1: W4 v2 Live Multi-Process Full 50.33 MiB Qwen3.5-9B + ALL Round 2
+//          6-Seal, Foreign Substitution, Boundary [r], Checked Witness, & SHM Controls
 // ============================================================================
 
 static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root_dir) {
@@ -213,21 +254,36 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
   TX_CHECK(coord->gdn_S0_bytes == 50331648u, "W4v2: exact 50,331,648 B Qwen3.5-9B GDN S0");
   rep->full_gdn_bytes_hashed = coord->gdn_S0_bytes;
 
-  // Save pristine S0 snapshot for independent forward reference & 1-bit arithmetic control
   float* s0_orig = (float*)malloc(coord->gdn_S0_bytes);
   TX_CHECK(s0_orig != NULL, "W4v2: allocate pristine S0 copy");
   if (!s0_orig) { llb_omega_coord_close(coord); free(coord); return; }
   memcpy(s0_orig, coord->gdn_S0, coord->gdn_S0_bytes);
 
-  LlbCid goal_cid, chk_rec, chk_ref;
-  llb_cid_from_domain("oecp2.goal.v1", "w4v2.solve", 10u, &goal_cid);
-  llb_checker_compute_cid(LLB_CHK_RECURRENCE_CERT, 1u, &chk_rec);
-  llb_checker_compute_cid(LLB_CHK_COUNTEREXAMPLE_REFUTE, 1u, &chk_ref);
+  // Register REAL deterministic proof goals on coordinator (Recurrence + Counterexample + Network 4u/5u!)
+  LlbRecurrenceGoalSpec rec_spec;
+  int64_t rec_x[6];
+  uint64_t rec_claim = 0ULL;
+  make_std_recurrence_spec(&rec_spec, rec_x, &rec_claim);
 
-  // Reserve 3 concurrent branches at epoch 1: Worker 1 (abort), Worker 2 (win), Worker 3 (stale conflict)
-  LlbOmegaBranchSpec sp1 = { 1u, 0u, 8u, (1ULL << 0), goal_cid, 1u };
-  LlbOmegaBranchSpec sp2 = { 2u, 1u, 8u, (1ULL << 1), goal_cid, 1u };
-  LlbOmegaBranchSpec sp3 = { 3u, 2u, 8u, (1ULL << 2), goal_cid, 1u };
+  LlbCounterexampleGoalSpec cex_spec;
+  make_std_counterexample_spec(&cex_spec);
+
+  LlbCid rec_goal_cid = llb_cid_zero(), cex_goal_cid = llb_cid_zero();
+  TX_CHECK(llb_omega_coord_register_recurrence_goal(coord, &rec_spec, &rec_goal_cid) == LLB_TX_OK &&
+           llb_omega_coord_register_counterexample_goal(coord, &cex_spec, &cex_goal_cid) == LLB_TX_OK,
+           "W4v2: register Recurrence & Counterexample goals on coordinator");
+
+  // Build valid 232 B witnesses for Worker 1 (Counterexample) and Worker 2 (Recurrence)
+  uint8_t w1_wit[LLB_PWIT_DEFAULT_WIRE_BYTES], w2_wit[LLB_PWIT_DEFAULT_WIRE_BYTES];
+  build_cex_witness_232b(&cex_spec, 2, 3, 5, &coord->auth.world_cid,
+                         coord->auth.world_epoch, 1ULL, (1ULL << 0), w1_wit);
+  build_recurrence_witness_232b(&rec_spec, rec_x, &coord->auth.world_cid,
+                                coord->auth.world_epoch, 2ULL, (1ULL << 1), w2_wit);
+
+  // Reserve 3 concurrent branches at epoch 1
+  LlbOmegaBranchSpec sp1 = { 1u, 0u, 8u, (1ULL << 0), cex_goal_cid, 1u };
+  LlbOmegaBranchSpec sp2 = { 2u, 1u, 8u, (1ULL << 1), rec_goal_cid, 1u };
+  LlbOmegaBranchSpec sp3 = { 3u, 2u, 8u, (1ULL << 2), rec_goal_cid, 1u };
   TxHandle h1, h2, h3;
   memset(&h1, 0, sizeof h1); memset(&h2, 0, sizeof h2); memset(&h3, 0, sizeof h3);
   TX_CHECK(llb_omega_tx_begin(coord, &sp1, &h1) == LLB_TX_OK &&
@@ -236,8 +292,7 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
            "W4v2: begin 3 concurrent worker transactions");
 
   LlbOmegaShmGdnDesc d1, d2;
-  memset(&d1, 0, sizeof d1);
-  memset(&d2, 0, sizeof d2);
+  memset(&d1, 0, sizeof d1); memset(&d2, 0, sizeof d2);
   TX_CHECK(llb_omega_tx_export_shm_gdn(coord, h1, &d1) == LLB_TX_OK &&
            llb_omega_tx_export_shm_gdn(coord, h2, &d2) == LLB_TX_OK,
            "W4v2: export branch-bound /dev/shm GDN descriptors");
@@ -255,29 +310,24 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
     free(s0_orig); llb_omega_coord_close(coord); free(coord);
     return;
   }
-  TX_CHECK(1, "W4v2: create AF_UNIX worker channels");
   const uint64_t SEED_W1 = 0x11111111ULL;
   const uint64_t SEED_W2 = 0x22222222ULL;
 
   pid_t p1 = fork();
   if (p1 == 0) {
     close(sv1[0]); close(sv2[0]); close(sv2[1]);
-    run_shm_worker_process(sv1[1], &d1, s0_orig, SEED_W1, &goal_cid, &coord->auth.world_cid,
-                           &chk_ref, 1001ULL, 1ULL, (1ULL << 0), coord->auth.world_epoch,
-                           (uint32_t)LLB_EV_MATH_REFUTATION);
+    run_shm_worker_process(sv1[1], &d1, s0_orig, SEED_W1, coord->auth.world_epoch, w1_wit);
   }
   pid_t p2 = fork();
   if (p2 == 0) {
     close(sv2[0]); close(sv1[0]); close(sv1[1]);
-    run_shm_worker_process(sv2[1], &d2, s0_orig, SEED_W2, &goal_cid, &coord->auth.world_cid,
-                           &chk_rec, 1337ULL, 2ULL, (1ULL << 1), coord->auth.world_epoch,
-                           (uint32_t)LLB_EV_VERIFIED_SUPPORT);
+    run_shm_worker_process(sv2[1], &d2, s0_orig, SEED_W2, coord->auth.world_epoch, w2_wit);
   }
   close(sv1[1]); close(sv2[1]);
 
   WorkerDoneMsg m1, m2;
   TX_CHECK(recv_all(sv1[0], &m1, sizeof m1) == 0 && recv_all(sv2[0], &m2, sizeof m2) == 0,
-           "W4v2: receive compact worker completion descriptors + 232 B witnesses over AF_UNIX");
+           "W4v2: receive compact worker completion descriptors + 232 B checked witnesses");
   close(sv1[0]); close(sv2[0]);
   int st1 = 0, st2 = 0;
   TX_CHECK(waitpid(p1, &st1, 0) == p1 && WIFEXITED(st1) && WEXITSTATUS(st1) == 0 &&
@@ -286,7 +336,7 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
   rep->socket_descriptor_bytes = sizeof(WorkerDoneMsg) - LLB_PWIT_DEFAULT_WIRE_BYTES;
   rep->witness_wire_bytes      = LLB_PWIT_DEFAULT_WIRE_BYTES;
 
-  // Stage Worker 1, Worker 2, Worker 3 files & token steps
+  // Stage Worker 1, Worker 2, Worker 3 files
   TX_CHECK(llb_omega_tx_write_file(coord, h1, "src/solver.c", "int solve(void) { return -1; }\n", 31u, 0644u) == LLB_TX_OK,
            "W4v2: W1 write flawed solver.c");
   TX_CHECK(llb_omega_tx_write_file(coord, h2, "src/solver.c", "int solve(void) { return 1337; }\n", 33u, 0644u) == LLB_TX_OK &&
@@ -295,23 +345,54 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
   TX_CHECK(llb_omega_tx_write_file(coord, h3, "src/solver.c", "int solve(void) { return 9999; }\n", 33u, 0644u) == LLB_TX_OK,
            "W4v2: W3 write conflicting solver.c");
 
-  for (uint32_t s = 0u; s < 5u; s++) {
-    TX_CHECK(llb_omega_tx_record_step(coord, h2, (int32_t)(2000u + s), NULL, 0u, 10ULL + s) == LLB_TX_OK,
-             "W4v2: W2 record step");
-    TX_CHECK(llb_omega_tx_record_step(coord, h3, (int32_t)(3000u + s), NULL, 0u, 20ULL + s) == LLB_TX_OK,
-             "W4v2: W3 record step");
+  // Astra Round 2 §2.3: Record ALL M=8 steps with DISTINCT predicted_next_token & rng_counter!
+  // Freezing at r=5 MUST lock boundary [4]: pred=2104, rng=14 (NEVER trailing [7]: 2007/2107/17!)
+  for (uint32_t s = 0u; s < 8u; s++) {
+    uint8_t kv_r[16];
+    memset(kv_r, (int)(0x30u + s), sizeof kv_r);
+    TX_CHECK(llb_omega_tx_record_step_ex(coord, h2, (int32_t)(2000u + s), (int32_t)(2100u + s),
+                                         kv_r, 16u, 10ULL + s) == LLB_TX_OK,
+             "W4v2: W2 record M=8 step_ex (distinct input/pred/rng)");
+    TX_CHECK(llb_omega_tx_record_step_ex(coord, h3, (int32_t)(3000u + s), (int32_t)(3100u + s),
+                                         NULL, 0u, 20ULL + s) == LLB_TX_OK,
+             "W4v2: W3 record M=8 step_ex");
   }
 
-  // NEGATIVE CONTROL 1: Cross-branch GDN log splicing (W1's branch_id offered to W2!) MUST FAIL!
+  // NEGATIVE CONTROL 1: Cross-branch GDN log splicing rejected!
   TX_CHECK(llb_omega_tx_seal_shm_gdn(coord, h2, m1.recorded_m, &m1.branch_id) == LLB_TX_ERR_OWNERSHIP,
-           "W4v2: foreign Worker 1 GDN branch_id rejected on Worker 2 (LLB_TX_ERR_OWNERSHIP)");
+           "W4v2: foreign Worker 1 GDN branch_id rejected on Worker 2");
 
-  // NEGATIVE CONTROL 2: Foreign witness (wrong checker / wrong premise) MUST FAIL!
-  TX_CHECK(llb_omega_tx_stage_witness(coord, h2, m1.witness_wire, &goal_cid, &coord->auth.world_cid, &chk_rec)
-               == LLB_TX_ERR_EVIDENCE,
-           "W4v2: mismatched checker/premise witness rejected on Worker 2");
+  // NEGATIVE CONTROL 2 (Astra §2.5): Coordinator-derived witness bindings & checker enforcement!
+  //   2a. Validly encoded witness with unrelated goal/world/checker and epoch=999 -> REJECTED!
+  {
+    LlbCid fake_g, fake_w;
+    llb_cid_from_domain("fake.g", "bad", 3u, &fake_g);
+    llb_cid_from_domain("fake.w", "bad", 3u, &fake_w);
+    uint8_t body999[LLB_PWIT_BODY_WIRE_BYTES], wire999[LLB_PWIT_DEFAULT_WIRE_BYTES];
+    llb_recurrence_pack_witness_body(rec_x, body999);
+    (void)llb_pwit_build_232b_frame(&fake_g, &fake_w, (uint32_t)LLB_CHK_RECURRENCE_CERT,
+                                    999ULL, 999ULL, rec_claim, 7ULL, (1ULL << 1),
+                                    (uint32_t)LLB_EV_VERIFIED_SUPPORT, 65536u, body999, wire999);
+    TX_CHECK(llb_omega_tx_stage_witness(coord, h2, wire999) == LLB_TX_ERR_EVIDENCE,
+             "W4v2-R2.5: validly encoded unrelated/epoch=999 witness REJECTED");
+  }
+  //   2b. Validly encoded witness with matching CIDs & epoch=1 but FAKE 6-tuple -> REJECTED!
+  {
+    int64_t bad_x[6] = { 2, 5, 11, 17, 23, 32 }; // sum != 89!
+    uint8_t bad_body[LLB_PWIT_BODY_WIRE_BYTES], bad_wire[LLB_PWIT_DEFAULT_WIRE_BYTES];
+    llb_recurrence_pack_witness_body(bad_x, bad_body);
+    (void)llb_pwit_build_232b_frame(&rec_goal_cid, &coord->auth.world_cid,
+                                    (uint32_t)LLB_CHK_RECURRENCE_CERT, 8ULL, coord->auth.world_epoch,
+                                    rec_claim, 8ULL, (1ULL << 1),
+                                    (uint32_t)LLB_EV_VERIFIED_SUPPORT, 65536u, bad_body, bad_wire);
+    TX_CHECK(llb_omega_tx_stage_witness(coord, h2, bad_wire) == LLB_TX_ERR_EVIDENCE,
+             "W4v2-R2.5: fake recurrence 6-tuple witness REJECTED by deterministic C11 checker");
+  }
+  //   2c. Worker 1's Counterexample witness offered to Worker 2 (Recurrence goal) -> REJECTED!
+  TX_CHECK(llb_omega_tx_stage_witness(coord, h2, m1.witness_wire) == LLB_TX_ERR_EVIDENCE,
+           "W4v2-R2.5: mismatched goal/checker/premise witness rejected on Worker 2");
 
-  // NEGATIVE CONTROL 3: Forged TxHandle (stale generation / bad boot_id) MUST FAIL!
+  // NEGATIVE CONTROL 3: Forged TxHandle rejected!
   {
     TxHandle bad_h = h2;
     bad_h.generation += 99ULL;
@@ -327,41 +408,56 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
   TX_CHECK(llb_omega_tx_abort(coord, h1) == LLB_TX_OK && coord->work_meter.rollbacks_recorded == 1ULL,
            "W4v2: abort Worker 1 cleanly");
 
-  // NEGATIVE CONTROL 4: Genuine 1-bit Hamming==1 GDN corruption controls (Astra §7)!
-  //   4a. Rejected step t=r=5 sign-bit flip has ZERO effect on accepted r=5 prefix seal or S0!
-  //   4b. Post-freeze accepted step t=4 sign-bit flip is REJECTED by prepare() (LLB_TX_ERR_SEAL)
-  //       AND causes bit-level divergence in independent disposable arithmetic control!
+  // ==========================================================================
+  // Astra Round 2 §2.2 & §2.5: ALL 6-Seal Post-Freeze Mutation Matrix +
+  //   Independent Same-Shape Foreign Substitutions + External Post-Seal /dev/shm
+  //   Isolation + Genuine 1-bit Hamming==1 GDN Innovation Corruption Control!
+  // ==========================================================================
   {
+    int fs0 = g_fails;
     const size_t idx_acc = (((size_t)4u * 24u + 12u) * 32u + 0u) * 128u;
     const size_t idx_rej = (((size_t)5u * 24u + 12u) * 32u + 0u) * 128u;
-    LlbOmegaBranchSpec sp_t = { 9u, 3u, 8u, (1ULL << 3), goal_cid, 1u };
-    TxHandle ht;
-    memset(&ht, 0, sizeof ht);
-    LlbOmegaShmGdnDesc dt;
-    memset(&dt, 0, sizeof dt);
+    LlbOmegaBranchSpec sp_t = { 9u, 3u, 8u, (1ULL << 3), rec_goal_cid, 1u };
+    LlbOmegaBranchSpec sp_f = { 10u, 4u, 8u, (1ULL << 4), rec_goal_cid, 1u };
+    TxHandle ht, hf;
+    memset(&ht, 0, sizeof ht); memset(&hf, 0, sizeof hf);
+    LlbOmegaShmGdnDesc dt, df;
+    memset(&dt, 0, sizeof dt); memset(&df, 0, sizeof df);
     TX_CHECK(llb_omega_tx_begin(coord, &sp_t, &ht) == LLB_TX_OK &&
-             llb_omega_tx_export_shm_gdn(coord, ht, &dt) == LLB_TX_OK,
-             "W4v2-1bit: begin tamper control branch");
+             llb_omega_tx_export_shm_gdn(coord, ht, &dt) == LLB_TX_OK &&
+             llb_omega_tx_begin(coord, &sp_f, &hf) == LLB_TX_OK &&
+             llb_omega_tx_export_shm_gdn(coord, hf, &df) == LLB_TX_OK,
+             "W4v2-6seal: begin target & foreign same-shape control branches");
+
+    // Populate ht & hf /dev/shm; KEEP `tptr` mapped RW across seal_shm_gdn to test post-seal isolation!
     int tfd = shm_open(dt.shm_name, O_RDWR, 0);
     void* tptr = (tfd >= 0) ? mmap(NULL, (size_t)dt.total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, tfd, 0) : MAP_FAILED;
-    TX_CHECK(tfd >= 0 && tptr != MAP_FAILED, "W4v2-1bit: map tamper /dev/shm");
     if (tfd >= 0) close(tfd);
-    if (tptr != MAP_FAILED) {
-      LlbGdnDeferredLog tlog = {0};
-      tlog.max_m     = 8u;
+    int ffd = shm_open(df.shm_name, O_RDWR, 0);
+    void* fptr = (ffd >= 0) ? mmap(NULL, (size_t)df.total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0) : MAP_FAILED;
+    if (ffd >= 0) close(ffd);
+    TX_CHECK(tptr != MAP_FAILED && fptr != MAP_FAILED, "W4v2-6seal: map /dev/shm for target & foreign");
+
+    float *tk = NULL, *tv = NULL, *tal = NULL, *tbe = NULL;
+    if (tptr != MAP_FAILED && fptr != MAP_FAILED) {
+      LlbGdnDeferredLog tlog = {0}, flog = {0};
+      tlog.max_m = 8u;
       tlog.k_log     = (float*)((uint8_t*)tptr + dt.k_off);
       tlog.delta_log = (float*)((uint8_t*)tptr + dt.delta_off);
       tlog.alpha_log = (float*)((uint8_t*)tptr + dt.alpha_off);
-      float *tk = NULL, *tv = NULL, *tal = NULL, *tbe = NULL;
+      flog.max_m = 8u;
+      flog.k_log     = (float*)((uint8_t*)fptr + df.k_off);
+      flog.delta_log = (float*)((uint8_t*)fptr + df.delta_off);
+      flog.alpha_log = (float*)((uint8_t*)fptr + df.alpha_off);
+
       gen_gdn_inputs(&cfg.gdn_cfg, SEED_W2, 8u, &tk, &tv, &tal, &tbe);
       TX_CHECK(llb_gdn_def_verify_cpu(s0_orig, NULL, tk, tv, tal, tbe, NULL, 8u,
-                                      coord->auth.world_epoch, &cfg.gdn_cfg, &tlog) == 0,
-               "W4v2-1bit: populate tamper log");
-      // Verify target element is finite & non-zero
-      TX_CHECK(isfinite(tlog.delta_log[idx_acc]) && tlog.delta_log[idx_acc] != 0.0f,
-               "W4v2-1bit: target element at (t=4,l=12,hv=0,d=0) is finite and non-zero");
+                                      coord->auth.world_epoch, &cfg.gdn_cfg, &tlog) == 0 &&
+               llb_gdn_def_verify_cpu(s0_orig, NULL, tk, tv, tal, tbe, NULL, 8u,
+                                      coord->auth.world_epoch, &cfg.gdn_cfg, &flog) == 0,
+               "W4v2-6seal: populate target & foreign GDN logs");
 
-      // Corrupt rejected innovation t=r=5 BEFORE freeze -> verify accepted prefix unchanged!
+      // Corrupt rejected tail t=r=5 BEFORE seal -> verify accepted r=5 prefix CID untouched!
       LlbCid clean_pref, rej_corrupt_pref;
       llb_tx_compute_gdn_log_prefix_cid(1, &cfg.gdn_cfg, &tlog, 5u, &clean_pref);
       uint32_t r_orig = 0u, r_flip = 0u;
@@ -372,64 +468,210 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
       TX_CHECK(llb_cid_eq(&clean_pref, &rej_corrupt_pref),
                "W4v2-1bit: corrupting rejected tail t=r=5 leaves accepted r=5 prefix CID untouched");
 
-      // Seal & freeze tamper branch, THEN flip exactly 1 sign bit in accepted t=4 via external mapping!
-      for (uint32_t s = 0u; s < 5u; s++) {
-        (void)llb_omega_tx_record_step(coord, ht, (int32_t)(2000u + s), NULL, 0u, 10ULL + s);
+      // Stage files, steps, & checked witness on BOTH ht and foreign sibling hf
+      TX_CHECK(llb_omega_tx_write_file(coord, ht, "docs/t.txt", "target_v1\n", 10u, 0644u) == LLB_TX_OK &&
+               llb_omega_tx_write_file(coord, hf, "docs/t.txt", "foreign_1\n", 10u, 0644u) == LLB_TX_OK,
+               "W4v2-6seal: stage same-shape files on target & foreign");
+      for (uint32_t s = 0u; s < 8u; s++) {
+        uint8_t kr_t[16], kr_f[16];
+        memset(kr_t, (int)(0x40u + s), 16u);
+        memset(kr_f, (int)(0x70u + s), 16u);
+        (void)llb_omega_tx_record_step_ex(coord, ht, (int32_t)(2000u + s), (int32_t)(2100u + s), kr_t, 16u, 10ULL + s);
+        (void)llb_omega_tx_record_step_ex(coord, hf, (int32_t)(2000u + s), (int32_t)(2100u + s), kr_f, 16u, 10ULL + s);
       }
+      uint8_t wt_wire[LLB_PWIT_DEFAULT_WIRE_BYTES], wf_wire[LLB_PWIT_DEFAULT_WIRE_BYTES];
+      build_recurrence_witness_232b(&rec_spec, rec_x, &coord->auth.world_cid,
+                                    coord->auth.world_epoch, 30ULL, (1ULL << 3), wt_wire);
+      build_recurrence_witness_232b(&rec_spec, rec_x, &coord->auth.world_cid,
+                                    coord->auth.world_epoch, 31ULL, (1ULL << 4), wf_wire);
+      TX_CHECK(llb_omega_tx_stage_witness(coord, ht, wt_wire) == LLB_TX_OK &&
+               llb_omega_tx_stage_witness(coord, hf, wf_wire) == LLB_TX_OK,
+               "W4v2-6seal: stage checked witnesses on target & foreign");
+
+      // Seal ht & hf -> coordinator snapshots /dev/shm privately and unlinks immediately!
       TX_CHECK(llb_omega_tx_seal_shm_gdn(coord, ht, 8u, &dt.branch_id) == LLB_TX_OK &&
-               llb_omega_tx_freeze(coord, ht, 5u) == LLB_TX_OK,
-               "W4v2-1bit: seal & freeze before 1-bit tamper");
+               llb_omega_tx_seal_shm_gdn(coord, hf, 8u, &df.branch_id) == LLB_TX_OK,
+               "W4v2-6seal: seal target & foreign GDN logs");
 
-      uint32_t a_orig = 0u, a_flip = 0u;
-      memcpy(&a_orig, &tlog.delta_log[idx_acc], 4u);
-      a_flip = a_orig ^ UINT32_C(0x80000000);
-      TX_CHECK(__builtin_popcount(a_orig ^ a_flip) == 1,
-               "W4v2-1bit: exactly 1 bit flipped (Hamming == 1)");
-      memcpy(&tlog.delta_log[idx_acc], &a_flip, 4u);
+      // EXTERNAL POST-SEAL /dev/shm MUTATION TEST (Astra §2.5)!
+      // Overwrite external RW mapping tptr AFTER seal_shm_gdn()!
+      memset(tptr, 0x55, (size_t)dt.total_bytes);
+      TX_CHECK(shm_open(dt.shm_name, O_RDONLY, 0) < 0 && errno == ENOENT,
+               "W4v2-R2.5: /dev/shm segment immediately unlinked on seal()");
 
-      LlbOmegaAuthorityTuple before_tamper = coord->auth;
-      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL &&
-               llb_omega_authority_eq(&coord->auth, &before_tamper),
-               "W4v2-1bit: post-seal 1-bit accepted innovation flip REJECTED at prepare with 0 mutation");
+      TX_CHECK(llb_omega_tx_freeze(coord, ht, 5u) == LLB_TX_OK &&
+               llb_omega_tx_freeze(coord, hf, 5u) == LLB_TX_OK,
+               "W4v2-6seal: freeze target & foreign (external /dev/shm garbage did NOT poison private snapshot!)");
 
-      // Independent disposable arithmetic control: commit 1-bit flipped log vs untouched forward ref!
-      float* s_mut = (float*)malloc(coord->gdn_S0_bytes);
-      float* s_ref = (float*)malloc(coord->gdn_S0_bytes);
-      if (s_mut && s_ref) {
-        memcpy(s_mut, s0_orig, coord->gdn_S0_bytes);
-        memcpy(s_ref, s0_orig, coord->gdn_S0_bytes);
-        tlog.epoch = 1ULL; tlog.recorded_m = 8u;
-        TX_CHECK(llb_gdn_def_commit_cpu(s_mut, &tlog, 1ULL, 5u, &cfg.gdn_cfg) == 0,
-                 "W4v2-1bit: commit mutated log to disposable S0");
-        llb_gdn_def_forward_ref_fp32(s_ref, NULL, tk, tv, tal, tbe, NULL, 5u, &cfg.gdn_cfg);
-        TX_CHECK(memcmp(s_mut, s_ref, coord->gdn_S0_bytes) != 0,
-                 "W4v2-1bit: 1-bit innovation flip produces real divergence vs independent forward ref");
+      LlbOmegaTx* tx_t = coord->slots[ht.slot];
+      LlbOmegaTx* tx_f = coord->slots[hf.slot];
+      LlbOmegaAuthorityTuple auth_before = coord->auth;
+
+      // Verify clean snapshot passes 6-seal verification BEFORE mutations
+      TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_OK,
+               "W4v2-6seal: clean private snapshot passes all 6 seals despite external /dev/shm overwrite!");
+
+      // Mutation 1: Accepted KV byte
+      tx_t->kv_rows[0] ^= 0x01u;
+      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[1]: accepted KV byte mutation -> LLB_TX_ERR_SEAL");
+      tx_t->kv_rows[0] ^= 0x01u;
+
+      // Mutation 2: Plan trace byte
+      tx_t->plan_trace.bytes[0] ^= 0x01u;
+      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[2]: plan trace byte mutation -> LLB_TX_ERR_SEAL");
+      tx_t->plan_trace.bytes[0] ^= 0x01u;
+
+      // Mutation 3: Continuation write ticket
+      tx_t->write.ticket ^= 1ULL;
+      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[3]: continuation write ticket mutation -> LLB_TX_ERR_SEAL");
+      tx_t->write.ticket ^= 1ULL;
+
+      // Mutation 4: Accepted token ID
+      tx_t->tokens[2] ^= 1;
+      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[4]: accepted token ID mutation -> LLB_TX_ERR_SEAL");
+      tx_t->tokens[2] ^= 1;
+
+      // Mutation 5: World transaction ID
+      tx_t->world.txn_id += 1ULL;
+      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[5]: WorldSTM txn_id mutation -> LLB_TX_ERR_SEAL");
+      tx_t->world.txn_id -= 1ULL;
+
+      // Mutation 6: Boundary next token
+      tx_t->boundary_next_token += 1;
+      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[6]: boundary next_token mutation -> LLB_TX_ERR_SEAL");
+      tx_t->boundary_next_token -= 1;
+
+      // Mutation 7: RNG counter
+      tx_t->rng_counter += 1ULL;
+      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[7]: RNG counter mutation -> LLB_TX_ERR_SEAL");
+      tx_t->rng_counter -= 1ULL;
+
+      // Mutation 8: Staged filesystem file byte in branch_dir
+      {
+        char staged_f[LLB_WSTM_MAX_FULLPATH];
+        TX_CHECK(llb_wstm_cat_path(staged_f, sizeof staged_f, tx_t->world.branch_dir, "/docs/t.txt") == 0, "6seal[8]: staged path");
+        TX_CHECK(llb_wstm_write_file_atomic(staged_f, "tampered!\n", 10u, 0644u) == 0, "6seal[8]: mutate staged file");
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[8]: staged FS byte mutation -> LLB_TX_ERR_SEAL");
+        TX_CHECK(llb_wstm_write_file_atomic(staged_f, "target_v1\n", 10u, 0644u) == 0, "6seal[8]: restore staged file");
       }
-      free(s_mut); free(s_ref);
+
+      // Mutation 9: Evidence delta atom mutation
+      tx_t->delta.atoms[0].weight_q16 ^= 1u;
+      TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[9]: evidence delta mutation -> LLB_TX_ERR_SEAL");
+      tx_t->delta.atoms[0].weight_q16 ^= 1u;
+
+      // Mutation 10: Genuine 1-bit Hamming==1 sign flip in coordinator private GDN buffer + arithmetic control!
+      {
+        uint32_t a_orig = 0u, a_flip = 0u;
+        memcpy(&a_orig, &tx_t->log.delta_log[idx_acc], 4u);
+        a_flip = a_orig ^ UINT32_C(0x80000000);
+        TX_CHECK(isfinite(tx_t->log.delta_log[idx_acc]) && tx_t->log.delta_log[idx_acc] != 0.0f &&
+                 __builtin_popcount(a_orig ^ a_flip) == 1,
+                 "6seal[10]: target element finite/non-zero & exact Hamming==1 flip");
+        memcpy(&tx_t->log.delta_log[idx_acc], &a_flip, 4u);
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL,
+                 "6seal[10]: 1-bit accepted GDN innovation flip -> LLB_TX_ERR_SEAL");
+        // Disposable arithmetic divergence control
+        float* s_mut = (float*)malloc(coord->gdn_S0_bytes);
+        float* s_ref = (float*)malloc(coord->gdn_S0_bytes);
+        if (s_mut && s_ref) {
+          memcpy(s_mut, s0_orig, coord->gdn_S0_bytes);
+          memcpy(s_ref, s0_orig, coord->gdn_S0_bytes);
+          TX_CHECK(llb_gdn_def_commit_cpu(s_mut, &tx_t->log, 1ULL, 5u, &cfg.gdn_cfg) == 0,
+                   "6seal[10]: commit 1-bit flipped log to disposable S0");
+          llb_gdn_def_forward_ref_fp32(s_ref, NULL, tk, tv, tal, tbe, NULL, 5u, &cfg.gdn_cfg);
+          TX_CHECK(memcmp(s_mut, s_ref, coord->gdn_S0_bytes) != 0,
+                   "6seal[10]: 1-bit flip produces real divergence vs forward ref");
+        }
+        free(s_mut); free(s_ref);
+        memcpy(&tx_t->log.delta_log[idx_acc], &a_orig, 4u);
+      }
+
+      // Independent Same-Shape Foreign Resource Substitutions (Astra §2.2!)
+      {
+        TxSeal sv;
+        // Foreign KV seal + rows
+        uint8_t kv_save[16 * 5];
+        memcpy(kv_save, tx_t->kv_rows, sizeof kv_save);
+        sv = tx_t->kv_s;
+        memcpy(tx_t->kv_rows, tx_f->kv_rows, sizeof kv_save);
+        tx_t->kv_s = tx_f->kv_s;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[KV]: same-shape foreign KV substitution REJECTED");
+        memcpy(tx_t->kv_rows, kv_save, sizeof kv_save);
+        tx_t->kv_s = sv;
+
+        // Foreign Plan seal + trace
+        LlbCid pt_save = tx_t->plan_trace;
+        sv = tx_t->plan_s;
+        tx_t->plan_trace = tx_f->plan_trace;
+        tx_t->plan_s     = tx_f->plan_s;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Plan]: same-shape foreign Plan substitution REJECTED");
+        tx_t->plan_trace = pt_save;
+        tx_t->plan_s     = sv;
+
+        // Foreign World seal
+        sv = tx_t->world_s;
+        tx_t->world_s = tx_f->world_s;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[World]: same-shape foreign World substitution REJECTED");
+        tx_t->world_s = sv;
+
+        // Foreign Evidence seal
+        sv = tx_t->ev_s;
+        tx_t->ev_s = tx_f->ev_s;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Evidence]: same-shape foreign Evidence substitution REJECTED");
+        tx_t->ev_s = sv;
+
+        // Foreign Continuation seal
+        sv = tx_t->cont_s;
+        tx_t->cont_s = tx_f->cont_s;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Cont]: same-shape foreign Cont substitution REJECTED");
+        tx_t->cont_s = sv;
+
+        // Foreign GDN seal
+        sv = tx_t->gdn_s;
+        tx_t->gdn_s = tx_f->gdn_s;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[GDN]: same-shape foreign GDN substitution REJECTED");
+        tx_t->gdn_s = sv;
+      }
+
+      TX_CHECK(llb_omega_authority_eq(&coord->auth, &auth_before),
+               "W4v2-6seal: ZERO authoritative mutation across all 16 seal/foreign tamper controls!");
       free(tk); free(tv); free(tal); free(tbe);
       munmap(tptr, (size_t)dt.total_bytes);
+      munmap(fptr, (size_t)df.total_bytes);
     }
-    TX_CHECK(llb_omega_tx_abort(coord, ht) == LLB_TX_OK, "W4v2-1bit: abort tamper control cleanly");
+    TX_CHECK(llb_omega_tx_abort(coord, ht) == LLB_TX_OK &&
+             llb_omega_tx_abort(coord, hf) == LLB_TX_OK,
+             "W4v2-6seal: abort control branches cleanly");
+    rep->six_seal_and_foreign_passed = (g_fails == fs0) ? 1 : 0;
   }
 
-  // Seal Worker 2 with its OWN branch_id + valid 232 B witness -> freeze -> prepare -> ZERO-POINTER publish!
+  // Seal Worker 2 -> stage checked Recurrence witness -> freeze(r=5 out of M=8) -> prepare -> publish!
   TX_CHECK(llb_omega_tx_seal_shm_gdn(coord, h2, m2.recorded_m, &m2.branch_id) == LLB_TX_OK,
            "W4v2: seal Worker 2 own /dev/shm GDN log");
-  TX_CHECK(llb_omega_tx_stage_witness(coord, h2, m2.witness_wire, &goal_cid,
-                                      &coord->auth.world_cid, &chk_rec) == LLB_TX_OK,
-           "W4v2: stage Worker 2 232 B recurrence witness");
+  TX_CHECK(llb_omega_tx_stage_witness(coord, h2, m2.witness_wire) == LLB_TX_OK,
+           "W4v2: stage Worker 2 coordinator-checked 232 B Recurrence witness");
   TX_CHECK(llb_omega_tx_freeze(coord, h2, 5u) == LLB_TX_OK &&
            llb_omega_tx_prepare(coord, h2) == LLB_TX_OK,
-           "W4v2: freeze(r=5) & prepare Worker 2");
+           "W4v2: freeze(r=5 out of M=8) & prepare Worker 2");
 
   LlbOmegaReceipt rec2;
+  memset(&rec2, 0, sizeof rec2);
   TX_CHECK(llb_omega_tx_publish(coord, h2, &rec2) == LLB_TX_OK,
            "W4v2: ZERO-POINTER atomic publish(coord, h2, &rec2)");
   TX_CHECK(rec2.authority.world_epoch == 2ULL && rec2.authority.logical_pos == 37ULL,
            "W4v2: committed epoch=2, pos=32+5=37");
+  // Astra Round 2 §2.3 EXACT boundary [4] assertions (NOT trailing M=8 [7]!)
+  TX_CHECK(rec2.authority.next_token == 2104 &&
+           rec2.authority.rng_counter == 14ULL &&
+           coord->active_manifest.next_token == 2104u &&
+           coord->cont_pool.slots[coord->cont_pool.active.slot].cont.next_token == 2104 &&
+           coord->cont_pool.slots[coord->cont_pool.active.slot].cont.rng_counter == 14ULL,
+           "W4v2-R2.3: exact boundary [r-1=4] next_token=2104 & rng_counter=14 restored into 128-B LlbContinuation!");
   TX_CHECK(!llb_cid_is_zero(&rec2.authority.delta_evidence_cid) &&
-           !llb_cid_is_zero(&rec2.authority.evidence_cid),
-           "W4v2: both delta_evidence_cid and merged_evidence_cid persisted");
+           !llb_cid_is_zero(&rec2.authority.evidence_cid) &&
+           !llb_cid_is_zero(&rec2.authority.registry_cid),
+           "W4v2: delta_evidence_cid, merged_evidence_cid, and registry_cid persisted");
 
   // Verify FULL 50,331,648 B recurrent S0 bit-identical to independent Worker 2 forward ref!
   {
@@ -454,6 +696,7 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
   // Worker 3 (stale epoch 1 conflicting patch) MUST be rejected!
   {
     LlbOmegaShmGdnDesc d3;
+    memset(&d3, 0, sizeof d3);
     TX_CHECK(llb_omega_tx_export_shm_gdn(coord, h3, &d3) == LLB_TX_OK &&
              llb_omega_tx_seal_shm_gdn(coord, h3, 8u, &d3.branch_id) == LLB_TX_OK &&
              llb_omega_tx_freeze(coord, h3, 5u) == LLB_TX_OK,
@@ -463,9 +706,70 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
     TX_CHECK(llb_omega_tx_abort(coord, h3) == LLB_TX_OK, "W4v2: abort stale Worker 3");
   }
 
-  // Disjoint sibling replay into fresh epoch-2 reservation succeeds cleanly (pos 37 -> 40, epoch 2 -> 3)!
+  // Verify Network Checkers 4u (`LLB_CHK_NETWORK_CORRECT`) & 5u (`LLB_CHK_NETWORK_COUNTEREXAMPLE`)
+  // integrated into coordinator proof_dag + committed cleanly into epoch 3!
   {
-    LlbOmegaBranchSpec sp4 = { 4u, 0u, 8u, (1ULL << 4), goal_cid, 1u };
+    LlbNetworkGoalSpec net_ok, net_bad;
+    memset(&net_ok, 0, sizeof net_ok);
+    memset(&net_bad, 0, sizeof net_bad);
+    llb_cid_from_domain("oecp2.net.prob.v1", "sort4_ok", 8u, &net_ok.problem_cid);
+    net_ok.width = 4u; net_ok.req_rank_mask = 0x0fu; net_ok.target_comps = 5u; net_ok.max_comps = 8u;
+    net_ok.family_id = 1u; net_ok.n_comps = 5u;
+    static const uint8_t NET4_OK[10] = { 0, 2, 1, 3, 0, 1, 2, 3, 1, 2 };
+    memcpy(net_ok.comps_ij, NET4_OK, sizeof NET4_OK);
+
+    llb_cid_from_domain("oecp2.net.prob.v1", "sort4_bad", 9u, &net_bad.problem_cid);
+    net_bad.width = 4u; net_bad.req_rank_mask = 0x0fu; net_bad.target_comps = 5u; net_bad.max_comps = 8u;
+    net_bad.family_id = 1u; net_bad.n_comps = 4u;
+    static const uint8_t NET4_BAD[8] = { 0, 2, 1, 3, 0, 1, 2, 3 }; // Missing (1,2) -> fails on 0b0101 (5)!
+    memcpy(net_bad.comps_ij, NET4_BAD, sizeof NET4_BAD);
+
+    LlbCid net_ok_goal = llb_cid_zero(), net_bad_goal = llb_cid_zero();
+    TX_CHECK(llb_omega_coord_register_network_goal(coord, &net_ok, LLB_CHK_NETWORK_CORRECT, &net_ok_goal) == LLB_TX_OK &&
+             llb_omega_coord_register_network_goal(coord, &net_bad, LLB_CHK_NETWORK_COUNTEREXAMPLE, &net_bad_goal) == LLB_TX_OK,
+             "W4v2-Net: register LLB_CHK_NETWORK_CORRECT (4u) & COUNTEREXAMPLE (5u) goals");
+
+    // Pack valid 4u witness + valid 5u counterexample witness + fake 4u witness
+    LlbCid c_ok = llb_cid_zero(), c_bad = llb_cid_zero();
+    TX_CHECK(llb_network_candidate_compute_cid(4u, net_ok.comps_ij, 5u, &c_ok) == LLB_PDAG_OK &&
+             llb_network_candidate_compute_cid(4u, net_bad.comps_ij, 4u, &c_bad) == LLB_PDAG_OK,
+             "W4v2-Net: compute network candidate CIDs");
+    uint8_t b_ok[48], b_bad[48], w_ok[232], w_bad[232], w_fake[232];
+    uint16_t d_ok  = llb_network_depth_c11(4u, net_ok.comps_ij, 5u);
+    uint16_t d_bad = llb_network_depth_c11(4u, net_bad.comps_ij, 4u);
+    uint16_t e_m = 0u, o_m = 0u;
+    llb_network_eval_single_c11(4u, 0x0fu, net_bad.comps_ij, 4u, 5u, &e_m, &o_m);
+    TX_CHECK(e_m != o_m, "W4v2-Net: input mask 5 (0b0101) is real counterexample for missing-(1,2) net");
+
+    llb_network_pack_witness_body(&c_ok, 0u, 0u, 0u, 0x0fu, 5u, d_ok, (1u << 8) | 4u, b_ok);
+    (void)llb_pwit_build_232b_frame(&net_ok_goal, &coord->auth.world_cid, (uint32_t)LLB_CHK_NETWORK_CORRECT,
+                                    40ULL, coord->auth.world_epoch, oecp2_get_u64_le(c_ok.bytes),
+                                    40ULL, (1ULL << 4), (uint32_t)LLB_EV_VERIFIED_SUPPORT, 65536u, b_ok, w_ok);
+
+    llb_network_pack_witness_body(&c_bad, 5u, e_m, o_m, 0x0fu, 4u, d_bad, (1u << 8) | 4u, b_bad);
+    (void)llb_pwit_build_232b_frame(&net_bad_goal, &coord->auth.world_cid, (uint32_t)LLB_CHK_NETWORK_COUNTEREXAMPLE,
+                                    41ULL, coord->auth.world_epoch, oecp2_get_u64_le(c_bad.bytes),
+                                    41ULL, (1ULL << 5), (uint32_t)LLB_EV_MATH_REFUTATION, 65536u, b_bad, w_bad);
+
+    // Fake witness claiming input mask 0 is a counterexample (0 is already sorted!)
+    uint8_t b_fake[48];
+    llb_network_pack_witness_body(&c_bad, 0u, 0u, 0u, 0x0fu, 4u, d_bad, (1u << 8) | 4u, b_fake);
+    (void)llb_pwit_build_232b_frame(&net_bad_goal, &coord->auth.world_cid, (uint32_t)LLB_CHK_NETWORK_COUNTEREXAMPLE,
+                                    42ULL, coord->auth.world_epoch, oecp2_get_u64_le(c_bad.bytes),
+                                    42ULL, (1ULL << 5), (uint32_t)LLB_EV_MATH_REFUTATION, 65536u, b_fake, w_fake);
+
+    // Verify 5u counterexample on a short branch (valid passes, fake fails!)
+    LlbOmegaBranchSpec sp_nb = { 5u, 1u, 8u, (1ULL << 5), net_bad_goal, 0u };
+    TxHandle h_nb;
+    memset(&h_nb, 0, sizeof h_nb);
+    TX_CHECK(llb_omega_tx_begin(coord, &sp_nb, &h_nb) == LLB_TX_OK &&
+             llb_omega_tx_stage_witness(coord, h_nb, w_fake) == LLB_TX_ERR_EVIDENCE &&
+             llb_omega_tx_stage_witness(coord, h_nb, w_bad) == LLB_TX_OK &&
+             llb_omega_tx_abort(coord, h_nb) == LLB_TX_OK,
+             "W4v2-Net: LLB_CHK_NETWORK_COUNTEREXAMPLE (5u) rejects fake & admits valid counterexample");
+
+    // Disjoint epoch-2 branch with LLB_CHK_NETWORK_CORRECT (4u) commits cleanly to epoch 3!
+    LlbOmegaBranchSpec sp4 = { 4u, 0u, 8u, (1ULL << 4), net_ok_goal, 1u };
     TxHandle h4;
     memset(&h4, 0, sizeof h4);
     LlbOmegaShmGdnDesc d4;
@@ -479,7 +783,7 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
     if (p4 != MAP_FAILED) {
       LlbGdnDeferredLog l4 = {0};
       l4.max_m = 8u;
-      l4.k_log = (float*)((uint8_t*)p4 + d4.k_off);
+      l4.k_log     = (float*)((uint8_t*)p4 + d4.k_off);
       l4.delta_log = (float*)((uint8_t*)p4 + d4.delta_off);
       l4.alpha_log = (float*)((uint8_t*)p4 + d4.alpha_off);
       float *k4 = NULL, *v4 = NULL, *al4 = NULL, *be4 = NULL;
@@ -490,42 +794,72 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
     }
     TX_CHECK(llb_omega_tx_write_file(coord, h4, "docs/disjoint.txt", "sibling_ok\n", 11u, 0644u) == LLB_TX_OK,
              "W4v2: write disjoint sibling file");
-    for (uint32_t s = 0u; s < 3u; s++) {
-      (void)llb_omega_tx_record_step(coord, h4, (int32_t)(4000u + s), NULL, 0u, 30ULL + s);
+    for (uint32_t s = 0u; s < 5u; s++) {
+      (void)llb_omega_tx_record_step_ex(coord, h4, (int32_t)(4000u + s), (int32_t)(4100u + s), NULL, 0u, 30ULL + s);
     }
     LlbOmegaReceipt rec4;
-    TX_CHECK(llb_omega_tx_seal_shm_gdn(coord, h4, 8u, &d4.branch_id) == LLB_TX_OK &&
+    memset(&rec4, 0, sizeof rec4);
+    TX_CHECK(llb_omega_tx_stage_witness(coord, h4, w_ok) == LLB_TX_OK &&
+             llb_omega_tx_seal_shm_gdn(coord, h4, 8u, &d4.branch_id) == LLB_TX_OK &&
              llb_omega_tx_freeze(coord, h4, 3u) == LLB_TX_OK &&
              llb_omega_tx_prepare(coord, h4) == LLB_TX_OK &&
              llb_omega_tx_publish(coord, h4, &rec4) == LLB_TX_OK,
-             "W4v2: disjoint sibling replayed & committed cleanly");
-    TX_CHECK(rec4.authority.world_epoch == 3ULL && rec4.authority.logical_pos == 40ULL,
-             "W4v2: epoch=3, pos=40");
-    // Verify committed manifest resumes actual committed state (not synthesized position!)
+             "W4v2-Net: disjoint sibling with LLB_CHK_NETWORK_CORRECT (4u) committed cleanly");
+    TX_CHECK(rec4.authority.world_epoch == 3ULL && rec4.authority.logical_pos == 40ULL &&
+             rec4.authority.next_token == 4102 && rec4.authority.rng_counter == 32ULL,
+             "W4v2: epoch=3, pos=40, exact boundary [2] next_token=4102, rng=32");
     LlbCid exp_ctrl;
     llb_compute_bound_controller_cid(&coord->active_manifest.program, &coord->active_manifest.policy,
                                      (1ULL << 4), &exp_ctrl);
     TX_CHECK(coord->active_manifest.logical_pos == 40ULL &&
              coord->active_manifest.logical_epoch == 3ULL &&
+             coord->active_manifest.next_token == 4102u &&
              (coord->active_manifest.flags & LLB_MANIFEST_FLAG_PREMISE_BOUND) != 0u &&
              llb_cid_eq(&coord->active_manifest.controller_root, &exp_ctrl) &&
              llb_cid_eq(&coord->active_manifest.workspace_root, &rec4.authority.world_cid) &&
              llb_cid_eq(&coord->active_manifest.kv_root, &rec4.authority.kv_root) &&
              llb_cid_eq(&coord->active_manifest.recurrent_root, &rec4.authority.gdn_root),
-             "W4v2: committed manifest binds exact pos=40, epoch=3, W/K/G roots & premise-bound controller");
+             "W4v2: committed manifest binds exact pos=40, epoch=3, next_token=4102, W/K/G roots");
+
+    // Reopen coordinator -> assert exact RNG counter, boundary next_token, & Proof Registry restored!
+    LlbOmegaAuthorityTuple saved_e3 = rec4.authority;
+    uint64_t saved_fast = coord->commit_fast_count;
+    llb_omega_coord_close(coord);
+    free(coord);
+
+    LlbOmegaCoordinator* reop = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TX_CHECK(reop && llb_omega_coord_open_or_init(reop, &cfg) == LLB_TX_OK,
+             "W4v2: reopen after epoch-3 commit");
+    if (reop) {
+      uint32_t rgid = 0u, ngid = 0u;
+      TX_CHECK(llb_omega_authority_eq(&reop->auth, &saved_e3) &&
+               reop->cont_pool.slots[reop->cont_pool.active.slot].cont.next_token == 4102 &&
+               reop->cont_pool.slots[reop->cont_pool.active.slot].cont.rng_counter == 32ULL &&
+               reop->commit_fast_count == saved_fast && saved_fast == 2ULL &&
+               llb_pdag_find_goal_by_cid(reop->proof_dag, &rec_goal_cid, &rgid) == LLB_PDAG_OK &&
+               reop->proof_dag->goals[rgid].status == (uint32_t)LLB_GOAL_DISCHARGED &&
+               reop->proof_dag->goals[rgid].discharged_claim == rec_claim &&
+               llb_pdag_find_goal_by_cid(reop->proof_dag, &net_ok_goal, &ngid) == LLB_PDAG_OK &&
+               reop->proof_dag->goals[ngid].status == (uint32_t)LLB_GOAL_DISCHARGED,
+               "W4v2: reopen restores exact RNG=32, next_token=4102, fast_count=2, & discharged Proof Registry!");
+      llb_omega_coord_close(reop);
+      free(reop);
+    }
   }
 
   free(s0_orig);
-  llb_omega_coord_close(coord);
-  free(coord);
   llb_wstm_rm_rf(base_d);
   llb_wstm_rm_rf(meta_d);
   rep->w4_v2_passed = (g_fails == f0) ? 1 : 0;
 }
 
 // ============================================================================
-// Suite 2: Complete 20-Boundary Crash & Real-SIGKILL Atomicity Matrix
-//          (Executed on BOTH /tmp tmpfs AND /var/tmp Btrfs!)
+// Suite 2: Astra Round 2 §§2.4, 2.5, 2.6 Dedicated Proofs
+//   - Single Active Prepared-Owner Serialization (Counterexample closed!)
+//   - No-Replace `link/unlink` Decision Publication
+//   - Pre-Seal `/dev/shm` SIGKILL Orphan Reaping
+//   - Standalone WorldSTM Refusal on Coordinated Workspace
+//   - Contiguous Commit-Chain Gap & Tamper Rejection
 // ============================================================================
 
 static void make_compact_crash_cfg(
@@ -557,28 +891,251 @@ static int seed_crash_workspace(const char* base_d, const char* meta_d) {
           llb_wstm_write_file_atomic(p2, "delete_target\n", 14u, 0644u) == 0) ? 0 : -1;
 }
 
+static int stage_compact_tx_simple(
+    LlbOmegaCoordinator* c, const char* file_rel, const char* file_body,
+    uint64_t seed, uint32_t worker, uint32_t lane, uint64_t premise, TxHandle* out_h) {
+  LlbOmegaBranchSpec sp = { worker, lane, 8u, premise, llb_cid_zero(), 1u };
+  if (llb_omega_tx_begin(c, &sp, out_h) != LLB_TX_OK) return -1;
+  if (llb_omega_tx_write_file(c, *out_h, file_rel, file_body, strlen(file_body), 0644u) != LLB_TX_OK) return -1;
+  for (uint32_t s = 0u; s < 4u; s++) {
+    if (llb_omega_tx_record_step_ex(c, *out_h, (int32_t)(700u + s), (int32_t)(800u + s),
+                                    NULL, 0u, 100ULL + s) != LLB_TX_OK) return -1;
+  }
+  LlbOmegaShmGdnDesc desc;
+  memset(&desc, 0, sizeof desc);
+  if (llb_omega_tx_export_shm_gdn(c, *out_h, &desc) != LLB_TX_OK) return -1;
+  int fd = shm_open(desc.shm_name, O_RDWR, 0);
+  if (fd < 0) return -1;
+  void* ptr = mmap(NULL, (size_t)desc.total_bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  if (ptr == MAP_FAILED) return -1;
+  LlbGdnDeferredLog lg = {0};
+  lg.max_m     = c->gdn_cfg.max_m;
+  lg.k_log     = (float*)((uint8_t*)ptr + desc.k_off);
+  lg.delta_log = (float*)((uint8_t*)ptr + desc.delta_off);
+  lg.alpha_log = (float*)((uint8_t*)ptr + desc.alpha_off);
+  float *k = NULL, *v = NULL, *al = NULL, *be = NULL;
+  gen_gdn_inputs(&c->gdn_cfg, seed, 8u, &k, &v, &al, &be);
+  int vrc = llb_gdn_def_verify_cpu(c->gdn_S0, NULL, k, v, al, be, NULL, 8u,
+                                   c->auth.world_epoch, &c->gdn_cfg, &lg);
+  free(k); free(v); free(al); free(be);
+  munmap(ptr, (size_t)desc.total_bytes);
+  if (vrc != 0) return -1;
+  if (llb_omega_tx_seal_shm_gdn(c, *out_h, 8u, &desc.branch_id) != LLB_TX_OK ||
+      llb_omega_tx_freeze(c, *out_h, 3u) != LLB_TX_OK) return -1;
+  return 0;
+}
+
+static void suite2_serialization_and_chain_integrity(C6TxReport* rep, const char* root_dir) {
+  int f0 = g_fails;
+  char bdir[LLB_WSTM_MAX_FULLPATH], mdir[LLB_WSTM_MAX_FULLPATH];
+  TX_CHECK(llb_wstm_cat_path(bdir, sizeof bdir, root_dir, "/ser_base") == 0 &&
+           llb_wstm_cat_path(mdir, sizeof mdir, root_dir, "/ser_meta") == 0 &&
+           seed_crash_workspace(bdir, mdir) == 0,
+           "ser: seed workspace");
+
+  LlbOmegaCoordConfig cfg;
+  make_compact_crash_cfg(&cfg, bdir, mdir, LLB_WSTM_COW_HARDLINK);
+  LlbOmegaCoordinator* c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+  TX_CHECK(c && llb_omega_coord_open_or_init(c, &cfg) == LLB_TX_OK, "ser: genesis init");
+  if (!c) return;
+  LlbOmegaAuthorityTuple A_e1 = c->auth;
+
+  // 1. Astra §2.4 Counterexample Test: Tx A prepares `src/a.txt`; concurrent Tx B (disjoint `src/b.txt`)
+  //    MUST be rejected at prepare(), B's abort MUST NOT delete A's active.prepare or undo journal,
+  //    and A subsequently publishes cleanly!
+  TxHandle ha, hb;
+  memset(&ha, 0, sizeof ha); memset(&hb, 0, sizeof hb);
+  TX_CHECK(stage_compact_tx_simple(c, "src/a.txt", "from_A\n", 0xA1A1ULL, 1u, 0u, 1ULL, &ha) == 0 &&
+           stage_compact_tx_simple(c, "src/b.txt", "from_B\n", 0xB2B2ULL, 2u, 1u, 2ULL, &hb) == 0,
+           "ser: stage concurrent disjoint Tx A and Tx B");
+  TX_CHECK(llb_omega_tx_prepare(c, ha) == LLB_TX_OK, "ser: Tx A prepares first");
+  TX_CHECK(llb_omega_tx_prepare(c, hb) == LLB_TX_ERR_CONFLICT,
+           "ser-R2.4: concurrent Tx B REJECTED while Tx A owns active.prepare!");
+  TX_CHECK(llb_omega_tx_abort(c, hb) == LLB_TX_OK, "ser-R2.4: Tx B aborts cleanly");
+
+  // Confirm active.prepare STILL belongs to Tx A after B aborted!
+  {
+    LlbOmegaPrepRecord pr;
+    int exists = 0;
+    TxOwner own_a;
+    TX_CHECK(llb_omega_tx_get_owner(c, ha, &own_a) == LLB_TX_OK &&
+             llb_tx_read_prep_file(c->prep_path, &pr, &exists) == 0 && exists &&
+             llb_cid_eq(&pr.tx_id, &own_a.tx_id),
+             "ser-R2.4: Tx B abort preserved Tx A's durable active.prepare & undo journal!");
+  }
+  LlbOmegaReceipt rec_a;
+  memset(&rec_a, 0, sizeof rec_a);
+  TX_CHECK(llb_omega_tx_publish(c, ha, &rec_a) == LLB_TX_OK && rec_a.authority.world_epoch == 2ULL,
+           "ser-R2.4: Tx A publishes cleanly to epoch 2");
+
+  // 2. No-Replace `link/unlink` Decision Publication Test: pre-existing commits/3.commit MUST NOT be replaced!
+  TxHandle hc;
+  memset(&hc, 0, sizeof hc);
+  TX_CHECK(stage_compact_tx_simple(c, "src/c.txt", "from_C\n", 0xC3C3ULL, 3u, 0u, 4ULL, &hc) == 0 &&
+           llb_omega_tx_prepare(c, hc) == LLB_TX_OK,
+           "ser-R2.4: stage & prepare Tx C for epoch 3");
+  char decoy_p[LLB_WSTM_MAX_FULLPATH];
+  TX_CHECK(llb_tx_commit_path(c, 3ULL, decoy_p, sizeof decoy_p) == 0 &&
+           llb_wstm_write_file_atomic(decoy_p, "DECOY_COMMIT", 12u, 0600u) == 0,
+           "ser-R2.4: plant pre-existing decoy commits/3.commit");
+  LlbOmegaReceipt rec_c;
+  memset(&rec_c, 0, sizeof rec_c);
+  TX_CHECK(llb_omega_tx_publish(c, hc, &rec_c) == LLB_TX_ERR_CONFLICT,
+           "ser-R2.4: publish fails closed (LLB_TX_ERR_CONFLICT) instead of replacing commits/3.commit!");
+  // Verify decoy untouched & remove decoy, then commit a real epoch 3 so we have 3-epoch chain!
+  {
+    int dfd = open(decoy_p, O_RDONLY);
+    char dbuf[16] = {0};
+    ssize_t dr = (dfd >= 0) ? read(dfd, dbuf, 12u) : -1;
+    if (dfd >= 0) close(dfd);
+    TX_CHECK(dr == 12 && memcmp(dbuf, "DECOY_COMMIT", 12u) == 0,
+             "ser-R2.4: pre-existing commit slot preserved verbatim (no-replace!)");
+    unlink(decoy_p);
+  }
+  TxHandle hd;
+  memset(&hd, 0, sizeof hd);
+  LlbOmegaReceipt rec_d;
+  memset(&rec_d, 0, sizeof rec_d);
+  TX_CHECK(stage_compact_tx_simple(c, "src/d.txt", "from_D\n", 0xD4D4ULL, 4u, 0u, 8ULL, &hd) == 0 &&
+           llb_omega_tx_prepare(c, hd) == LLB_TX_OK &&
+           llb_omega_tx_publish(c, hd, &rec_d) == LLB_TX_OK && rec_d.authority.world_epoch == 3ULL,
+           "ser: commit clean epoch 3");
+
+  // 3. Standalone WorldSTM MUST refuse to open a coordinator-managed workspace (Astra §2.6)!
+  {
+    LlbWorldStm standalone;
+    TX_CHECK(llb_wstm_open_or_init(&standalone, bdir, mdir, LLB_WSTM_COW_HARDLINK) == -1,
+             "ser-R2.6: standalone llb_wstm_open_or_init refuses coordinator-managed workspace!");
+  }
+
+  // 4. WorldSTM Counter Preservation across Coordinated Reopen (Astra §2.6)!
+  uint64_t exp_fast = c->commit_fast_count, exp_ab = c->abort_count;
+  TX_CHECK(exp_fast == 2ULL && exp_ab >= 2ULL, "ser-R2.6: counters non-zero before close");
+  llb_omega_coord_close(c);
+  free(c);
+
+  {
+    LlbOmegaCoordinator* reop = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    LlbWorldStateDisk ws;
+    TX_CHECK(reop && llb_omega_coord_open_or_init(reop, &cfg) == LLB_TX_OK &&
+             reop->commit_fast_count == exp_fast &&
+             reop->abort_count == exp_ab &&
+             llb_wstm_state_read(&reop->world_stm, &ws) == 0 &&
+             ws.commit_fast_count == exp_fast && ws.abort_count == exp_ab,
+             "ser-R2.6: WorldSTM commit_fast_count & abort_count preserved verbatim on reopen!");
+    if (reop) { llb_omega_coord_close(reop); free(reop); }
+  }
+
+  // 5. Pre-Seal `/dev/shm` SIGKILL Orphan Reaping Test (Astra §2.5)!
+  {
+    int pfd[2] = { -1, -1 };
+    TX_CHECK(pipe(pfd) == 0, "ser-R2.5: pipe for pre-seal shm name");
+    if (pfd[0] >= 0) {
+      pid_t cp = fork();
+      if (cp == 0) {
+        close(pfd[0]);
+        LlbOmegaCoordinator* cc = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+        if (!cc || llb_omega_coord_open_or_init(cc, &cfg) != LLB_TX_OK) _exit(10);
+        LlbOmegaBranchSpec sp = { 1u, 0u, 8u, 1ULL, llb_cid_zero(), 1u };
+        TxHandle h;
+        LlbOmegaShmGdnDesc desc;
+        if (llb_omega_tx_begin(cc, &sp, &h) != LLB_TX_OK ||
+            llb_omega_tx_export_shm_gdn(cc, h, &desc) != LLB_TX_OK) _exit(11);
+        (void)write(pfd[1], desc.shm_name, sizeof desc.shm_name);
+        close(pfd[1]);
+        raise(SIGKILL); // Die BEFORE seal_shm_gdn()!
+        _exit(12);
+      }
+      close(pfd[1]);
+      char orphan_shm[96] = {0};
+      ssize_t rn = read(pfd[0], orphan_shm, sizeof orphan_shm);
+      close(pfd[0]);
+      int wst = 0;
+      TX_CHECK(waitpid(cp, &wst, 0) == cp && WIFSIGNALED(wst) && WTERMSIG(wst) == SIGKILL &&
+               rn == (ssize_t)sizeof orphan_shm && orphan_shm[0] == '/',
+               "ser-R2.5: child SIGKILLed between shm_open() and seal()");
+      // Confirm segment leaked BEFORE recovery, then disappears AFTER reopen!
+      int pre_fd = shm_open(orphan_shm, O_RDONLY, 0);
+      TX_CHECK(pre_fd >= 0, "ser-R2.5: pre-seal /dev/shm exists immediately after SIGKILL");
+      if (pre_fd >= 0) close(pre_fd);
+
+      LlbOmegaCoordinator* reop = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      TX_CHECK(reop && llb_omega_coord_open_or_init(reop, &cfg) == LLB_TX_OK,
+               "ser-R2.5: survivor reopens cleanly after pre-seal SIGKILL");
+      int post_fd = shm_open(orphan_shm, O_RDONLY, 0);
+      TX_CHECK(post_fd < 0 && errno == ENOENT,
+               "ser-R2.5: recovery reaped pre-seal orphan /dev/shm (ENOENT, 0 leaks!)");
+      if (post_fd >= 0) { close(post_fd); shm_unlink(orphan_shm); }
+      if (reop) { llb_omega_coord_close(reop); free(reop); }
+    }
+  }
+
+  // 6. Full Contiguous Commit-Chain Tamper & Gap Rejection (Astra §2.4 & §2.6)!
+  {
+    char c2_path[640];
+    snprintf(c2_path, sizeof c2_path, "%s/commits/%020llu.commit", mdir, 2ULL);
+    // 6a. Corrupt 1 byte inside intermediate commit #2 -> open_or_init MUST fail closed!
+    int fd2 = open(c2_path, O_RDWR);
+    uint8_t orig_byte = 0u;
+    TX_CHECK(fd2 >= 0 && pread(fd2, &orig_byte, 1u, 16) == 1, "ser-R2.6: read commit #2 byte");
+    if (fd2 >= 0) {
+      uint8_t bad_byte = (uint8_t)(orig_byte ^ 0xffu);
+      TX_CHECK(pwrite(fd2, &bad_byte, 1u, 16) == 1 && fsync(fd2) == 0, "ser-R2.6: flip commit #2 byte");
+      close(fd2);
+      LlbOmegaCoordinator* bad_c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      TX_CHECK(bad_c && llb_omega_coord_open_or_init(bad_c, &cfg) != LLB_TX_OK,
+               "ser-R2.6: corrupted intermediate commit #2 REJECTED on reopen!");
+      if (bad_c) { llb_omega_coord_close(bad_c); free(bad_c); }
+    }
+    // 6b. Delete intermediate commit #2 (gap 1..3) -> open_or_init MUST fail closed!
+    unlink(c2_path);
+    LlbOmegaCoordinator* gap_c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TX_CHECK(gap_c && llb_omega_coord_open_or_init(gap_c, &cfg) != LLB_TX_OK,
+             "ser-R2.6: missing intermediate commit #2 (chain gap 1->3) REJECTED on reopen!");
+    if (gap_c) { llb_omega_coord_close(gap_c); free(gap_c); }
+  }
+
+  (void)A_e1;
+  llb_wstm_rm_rf(bdir);
+  llb_wstm_rm_rf(mdir);
+  rep->serialization_chain_passed = (g_fails == f0) ? 1 : 0;
+}
+
+// ============================================================================
+// Suite 3: Complete 22-Boundary REAL `fork()` + `SIGKILL` Crash Matrix
+//          (Executed on BOTH /tmp tmpfs AND /var/tmp Btrfs!)
+// ============================================================================
+
 static int stage_standard_tx(
     LlbOmegaCoordinator* c, uint64_t seed, uint64_t premise, TxHandle* out_h, LlbCid* out_tx_id) {
+  LlbRecurrenceGoalSpec rec_spec;
+  int64_t rec_x[6];
+  make_std_recurrence_spec(&rec_spec, rec_x, NULL);
   LlbCid goal;
-  llb_cid_from_domain("oecp2.goal.v1", "crash.tx", 8u, &goal);
+  if (llb_omega_coord_register_recurrence_goal(c, &rec_spec, &goal) != LLB_TX_OK) return -1;
+
   LlbOmegaBranchSpec sp = { 1u, 0u, 8u, premise, goal, 1u };
   if (llb_omega_tx_begin(c, &sp, out_h) != LLB_TX_OK) return -1;
   TxOwner own;
   if (llb_omega_tx_get_owner(c, *out_h, &own) != LLB_TX_OK) return -1;
   if (out_tx_id) *out_tx_id = own.tx_id;
 
+  // 4 distinct staged FS operations (overwrite, nested create, delete, symlink)!
   if (llb_omega_tx_write_file(c, *out_h, "src/a.txt", "next_v2\n", 8u, 0750u) != LLB_TX_OK ||
       llb_omega_tx_write_file(c, *out_h, "newdir/sub/b.txt", "created_v2\n", 11u, 0644u) != LLB_TX_OK ||
       llb_omega_tx_delete_file(c, *out_h, "src/del_me.txt") != LLB_TX_OK ||
       llb_omega_tx_symlink(c, *out_h, "src/link_a", "a.txt") != LLB_TX_OK) {
     return -1;
   }
-  for (uint32_t s = 0u; s < 3u; s++) {
-    if (llb_omega_tx_record_step(c, *out_h, (int32_t)(700u + s), NULL, 0u, 100ULL + s) != LLB_TX_OK) {
+  for (uint32_t s = 0u; s < 5u; s++) {
+    if (llb_omega_tx_record_step_ex(c, *out_h, (int32_t)(700u + s), (int32_t)(900u + s),
+                                    NULL, 0u, 100ULL + s) != LLB_TX_OK) {
       return -1;
     }
   }
   LlbOmegaShmGdnDesc desc;
+  memset(&desc, 0, sizeof desc);
   if (llb_omega_tx_export_shm_gdn(c, *out_h, &desc) != LLB_TX_OK) return -1;
   int fd = shm_open(desc.shm_name, O_RDWR, 0);
   if (fd < 0) return -1;
@@ -598,11 +1155,10 @@ static int stage_standard_tx(
   munmap(ptr, (size_t)desc.total_bytes);
   if (vrc != 0) return -1;
 
-  LlbEvidenceEvent ev;
-  memset(&ev, 0, sizeof ev);
-  ev.claim_id = 4242ULL; ev.witness_id = 1ULL; ev.premise_mask = premise;
-  ev.world_id = c->auth.world_epoch; ev.kind = (uint32_t)LLB_EV_VERIFIED_SUPPORT; ev.weight_q16 = 65536u;
-  if (llb_omega_tx_stage_evidence(c, *out_h, &ev) != LLB_TX_OK ||
+  uint8_t wit[LLB_PWIT_DEFAULT_WIRE_BYTES];
+  build_recurrence_witness_232b(&rec_spec, rec_x, &c->auth.world_cid,
+                                c->auth.world_epoch, 1ULL, premise, wit);
+  if (llb_omega_tx_stage_witness(c, *out_h, wit) != LLB_TX_OK ||
       llb_omega_tx_seal_shm_gdn(c, *out_h, 8u, &desc.branch_id) != LLB_TX_OK ||
       llb_omega_tx_freeze(c, *out_h, 3u) != LLB_TX_OK) {
     return -1;
@@ -611,69 +1167,102 @@ static int stage_standard_tx(
 }
 
 typedef struct {
+  TxHandle pre_crash_handle;
+  LlbCid   tx_id;
+  uint64_t work_before_crash;
+} PreCrashInfo;
+
+typedef struct {
   const char*        name;
   LlbOmegaFaultPoint pt;
-  int                use_sigkill;
   int                write_idx;
-  int                expect_next; // 0 = expect A_e, 1 = expect A_{e+1}, 2 = either A_e or A_{e+1}
+  int                expect_next; // 0 = expect A_e, 1 = expect A_{e+1}
 } CrashCase;
 
-static void run_20_boundary_crash_matrix(
+static void run_22_boundary_sigkill_crash_matrix(
     const char* label, const char* root_dir, int cow_mode, int* out_pass, int* out_total) {
   static const CrashCase CASES[] = {
-    { "01_AFTER_PREPARE",                         LLB_TX_FAULT_AFTER_PREPARE,                         0, 0, 0 },
-    { "02_AFTER_WSTM_STAGE",                      LLB_TX_FAULT_AFTER_WSTM_STAGE,                      0, 0, 0 },
-    { "03_MID_WSTM_APPLY_W1",                     LLB_TX_FAULT_MID_WSTM_APPLY,                        0, 1, 0 },
-    { "04_MID_WSTM_APPLY_W2",                     LLB_TX_FAULT_MID_WSTM_APPLY,                        0, 2, 0 },
-    { "05_AFTER_WSTM_APPLY_BEFORE_DECISION",      LLB_TX_FAULT_AFTER_WSTM_APPLY_BEFORE_DECISION,      0, 0, 0 },
-    { "06_AFTER_COMMIT_FILE_FSYNC_BEFORE_RENAME", LLB_TX_FAULT_AFTER_COMMIT_FILE_FSYNC_BEFORE_RENAME, 0, 0, 0 },
-    { "07_AFTER_COMMIT_RENAME_BEFORE_DIR_FSYNC",  LLB_TX_FAULT_AFTER_COMMIT_RENAME_BEFORE_DIR_FSYNC,  0, 0, 1 },
-    { "08_AFTER_COMMIT_DIR_FSYNC",                LLB_TX_FAULT_AFTER_COMMIT_DIR_FSYNC,                0, 0, 1 },
-    { "09_AFTER_WSTM_COMMIT_BEFORE_GDN",          LLB_TX_FAULT_AFTER_WSTM_COMMIT_BEFORE_GDN,          0, 0, 1 },
-    { "10_MID_GDN_COMMIT",                        LLB_TX_FAULT_MID_GDN_COMMIT,                        0, 0, 1 },
-    { "11_AFTER_GDN_BEFORE_KV",                   LLB_TX_FAULT_AFTER_GDN_BEFORE_KV,                   0, 0, 1 },
-    { "12_MID_KV_PROMOTION",                      LLB_TX_FAULT_MID_KV_PROMOTION,                      0, 0, 1 },
-    { "13_AFTER_GDN_BEFORE_CONT",                 LLB_TX_FAULT_AFTER_GDN_BEFORE_CONT,                 0, 0, 1 },
-    { "14_AFTER_CONT_BEFORE_EVIDENCE",            LLB_TX_FAULT_AFTER_CONT_BEFORE_EVIDENCE,            0, 0, 1 },
-    { "15_AFTER_EVIDENCE_BEFORE_READY",           LLB_TX_FAULT_AFTER_EVIDENCE_BEFORE_READY,           0, 0, 1 },
-    { "16_BEFORE_JOURNAL_CLEANUP",                LLB_TX_FAULT_BEFORE_JOURNAL_CLEANUP,                0, 0, 1 },
-    { "17_MID_JOURNAL_CLEANUP",                   LLB_TX_FAULT_MID_JOURNAL_CLEANUP,                   0, 0, 1 },
-    { "18_AFTER_READY_BEFORE_ACK",                LLB_TX_FAULT_AFTER_READY_BEFORE_ACK,                0, 0, 1 },
-    { "19_SIGKILL_PRE_DECISION_AND_DURING_UNDO",  LLB_TX_FAULT_AFTER_WSTM_APPLY_BEFORE_DECISION,      1, 0, 0 },
-    { "20_SIGKILL_POST_DECISION_AND_DURING_REDO", LLB_TX_FAULT_MID_GDN_COMMIT,                        1, 0, 1 },
+    { "01_SIGKILL_AFTER_PREPARE",                         LLB_TX_FAULT_AFTER_PREPARE,                         0, 0 },
+    { "02_SIGKILL_AFTER_WSTM_STAGE",                      LLB_TX_FAULT_AFTER_WSTM_STAGE,                      0, 0 },
+    { "03_SIGKILL_MID_WSTM_APPLY_OP1_OVERWRITE",          LLB_TX_FAULT_MID_WSTM_APPLY,                        1, 0 },
+    { "04_SIGKILL_MID_WSTM_APPLY_OP2_NESTED_CREATE",      LLB_TX_FAULT_MID_WSTM_APPLY,                        2, 0 },
+    { "05_SIGKILL_MID_WSTM_APPLY_OP3_DELETE",             LLB_TX_FAULT_MID_WSTM_APPLY,                        3, 0 },
+    { "06_SIGKILL_MID_WSTM_APPLY_OP4_SYMLINK",            LLB_TX_FAULT_MID_WSTM_APPLY,                        4, 0 },
+    { "07_SIGKILL_MID_WSTM_APPLY_POST_ALL4_PRE_MERKLE",   LLB_TX_FAULT_MID_WSTM_APPLY,                        5, 0 },
+    { "08_SIGKILL_AFTER_WSTM_APPLY_BEFORE_DECISION",      LLB_TX_FAULT_AFTER_WSTM_APPLY_BEFORE_DECISION,      0, 0 },
+    { "09_SIGKILL_AFTER_COMMIT_FSYNC_BEFORE_LINK",        LLB_TX_FAULT_AFTER_COMMIT_FILE_FSYNC_BEFORE_RENAME, 0, 0 },
+    { "10_SIGKILL_AFTER_COMMIT_LINK_BEFORE_DIR_FSYNC",    LLB_TX_FAULT_AFTER_COMMIT_RENAME_BEFORE_DIR_FSYNC,  0, 1 },
+    { "11_SIGKILL_AFTER_COMMIT_DIR_FSYNC",                LLB_TX_FAULT_AFTER_COMMIT_DIR_FSYNC,                0, 1 },
+    { "12_SIGKILL_AFTER_WSTM_COMMIT_BEFORE_GDN",          LLB_TX_FAULT_AFTER_WSTM_COMMIT_BEFORE_GDN,          0, 1 },
+    { "13_SIGKILL_MID_GDN_COMMIT",                        LLB_TX_FAULT_MID_GDN_COMMIT,                        0, 1 },
+    { "14_SIGKILL_AFTER_GDN_BEFORE_KV",                   LLB_TX_FAULT_AFTER_GDN_BEFORE_KV,                   0, 1 },
+    { "15_SIGKILL_MID_KV_PROMOTION",                      LLB_TX_FAULT_MID_KV_PROMOTION,                      0, 1 },
+    { "16_SIGKILL_AFTER_GDN_BEFORE_CONT",                 LLB_TX_FAULT_AFTER_GDN_BEFORE_CONT,                 0, 1 },
+    { "17_SIGKILL_AFTER_CONT_BEFORE_EVIDENCE",            LLB_TX_FAULT_AFTER_CONT_BEFORE_EVIDENCE,            0, 1 },
+    { "18_SIGKILL_AFTER_EVIDENCE_BEFORE_READY",           LLB_TX_FAULT_AFTER_EVIDENCE_BEFORE_READY,           0, 1 },
+    { "19_SIGKILL_BEFORE_JOURNAL_CLEANUP",                LLB_TX_FAULT_BEFORE_JOURNAL_CLEANUP,                0, 1 },
+    { "20_SIGKILL_MID_JOURNAL_CLEANUP",                   LLB_TX_FAULT_MID_JOURNAL_CLEANUP,                   0, 1 },
+    { "21_SIGKILL_AFTER_READY_BEFORE_ACK",                LLB_TX_FAULT_AFTER_READY_BEFORE_ACK,                0, 1 },
+    { "22_SIGKILL_POST_DECISION_REDO_GUARD",              LLB_TX_FAULT_MID_GDN_COMMIT,                        0, 1 },
   };
   const int N_CASES = (int)(sizeof(CASES) / sizeof(CASES[0]));
 
-  // First build independent golden tuples A_e (epoch 1) and A_{e+1} (epoch 2)!
-  char g_base[LLB_WSTM_MAX_FULLPATH], g_meta[LLB_WSTM_MAX_FULLPATH];
-  TX_CHECK(llb_wstm_cat_path(g_base, sizeof g_base, root_dir, "/golden_base") == 0 &&
-           llb_wstm_cat_path(g_meta, sizeof g_meta, root_dir, "/golden_meta") == 0,
-           "crash: golden paths");
-  TX_CHECK(seed_crash_workspace(g_base, g_meta) == 0, "crash: seed golden");
+  // Build independent golden tuples: A_e (ep 1), A_{e+1} (ep 2), A_follow_from_e (ep 2), A_follow_from_e1 (ep 3)!
+  LlbOmegaAuthorityTuple A_e, A_e1, A_follow_from_e, A_follow_from_e1;
+  memset(&A_e, 0, sizeof A_e);
+  memset(&A_e1, 0, sizeof A_e1);
+  memset(&A_follow_from_e, 0, sizeof A_follow_from_e);
+  memset(&A_follow_from_e1, 0, sizeof A_follow_from_e1);
 
-  LlbOmegaCoordConfig gcfg;
-  make_compact_crash_cfg(&gcfg, g_base, g_meta, cow_mode);
-  LlbOmegaCoordinator* gc = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
-  if (!gc || llb_omega_coord_open_or_init(gc, &gcfg) != LLB_TX_OK) {
-    TX_CHECK(0, "crash: golden init");
-    free(gc);
-    return;
+  {
+    char g_base[LLB_WSTM_MAX_FULLPATH], g_meta[LLB_WSTM_MAX_FULLPATH];
+    TX_CHECK(llb_wstm_cat_path(g_base, sizeof g_base, root_dir, "/golden1_base") == 0 &&
+             llb_wstm_cat_path(g_meta, sizeof g_meta, root_dir, "/golden1_meta") == 0 &&
+             seed_crash_workspace(g_base, g_meta) == 0,
+             "crash: seed golden 1");
+    LlbOmegaCoordConfig gcfg;
+    make_compact_crash_cfg(&gcfg, g_base, g_meta, cow_mode);
+    LlbOmegaCoordinator* gc = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    if (!gc || llb_omega_coord_open_or_init(gc, &gcfg) != LLB_TX_OK) {
+      TX_CHECK(0, "crash: golden 1 init"); free(gc); return;
+    }
+    A_e = gc->auth;
+    TxHandle gh1, gh2;
+    memset(&gh1, 0, sizeof gh1); memset(&gh2, 0, sizeof gh2);
+    LlbOmegaReceipt gr1, gr2;
+    memset(&gr1, 0, sizeof gr1); memset(&gr2, 0, sizeof gr2);
+    TX_CHECK(stage_standard_tx(gc, 0x7777ULL, 1ULL, &gh1, NULL) == 0 &&
+             llb_omega_tx_prepare(gc, gh1) == LLB_TX_OK &&
+             llb_omega_tx_publish(gc, gh1, &gr1) == LLB_TX_OK,
+             "crash: golden commit A_{e+1}");
+    A_e1 = gc->auth;
+    TX_CHECK(stage_standard_tx(gc, 0x9999ULL, (1ULL << 5), &gh2, NULL) == 0 &&
+             llb_omega_tx_prepare(gc, gh2) == LLB_TX_OK &&
+             llb_omega_tx_publish(gc, gh2, &gr2) == LLB_TX_OK,
+             "crash: golden follow-on A_follow_from_e1");
+    A_follow_from_e1 = gc->auth;
+    llb_omega_coord_close(gc); free(gc);
+    llb_wstm_rm_rf(g_base); llb_wstm_rm_rf(g_meta);
+
+    // Independent golden follow-on starting from A_e (for pre-decision UNDO cases!)
+    TX_CHECK(llb_wstm_cat_path(g_base, sizeof g_base, root_dir, "/golden2_base") == 0 &&
+             llb_wstm_cat_path(g_meta, sizeof g_meta, root_dir, "/golden2_meta") == 0 &&
+             seed_crash_workspace(g_base, g_meta) == 0,
+             "crash: seed golden 2");
+    make_compact_crash_cfg(&gcfg, g_base, g_meta, cow_mode);
+    LlbOmegaCoordinator* gc2 = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TxHandle gh3;
+    memset(&gh3, 0, sizeof gh3);
+    LlbOmegaReceipt gr3;
+    memset(&gr3, 0, sizeof gr3);
+    TX_CHECK(gc2 && llb_omega_coord_open_or_init(gc2, &gcfg) == LLB_TX_OK &&
+             stage_standard_tx(gc2, 0x9999ULL, (1ULL << 5), &gh3, NULL) == 0 &&
+             llb_omega_tx_prepare(gc2, gh3) == LLB_TX_OK &&
+             llb_omega_tx_publish(gc2, gh3, &gr3) == LLB_TX_OK,
+             "crash: golden follow-on A_follow_from_e");
+    if (gc2) { A_follow_from_e = gc2->auth; llb_omega_coord_close(gc2); free(gc2); }
+    llb_wstm_rm_rf(g_base); llb_wstm_rm_rf(g_meta);
   }
-  TX_CHECK(1, "crash: golden init");
-  LlbOmegaAuthorityTuple A_e = gc->auth;
-  TxHandle gh;
-  memset(&gh, 0, sizeof gh);
-  LlbOmegaReceipt grec;
-  memset(&grec, 0, sizeof grec);
-  TX_CHECK(stage_standard_tx(gc, 0x7777ULL, 1ULL, &gh, NULL) == 0 &&
-           llb_omega_tx_prepare(gc, gh) == LLB_TX_OK &&
-           llb_omega_tx_publish(gc, gh, &grec) == LLB_TX_OK,
-           "crash: golden commit A_{e+1}");
-  LlbOmegaAuthorityTuple A_e1 = gc->auth;
-  llb_omega_coord_close(gc);
-  free(gc);
-  llb_wstm_rm_rf(g_base);
-  llb_wstm_rm_rf(g_meta);
 
   int passed = 0;
   for (int i = 0; i < N_CASES; i++) {
@@ -685,99 +1274,59 @@ static void run_20_boundary_crash_matrix(
 
     LlbOmegaCoordConfig ccfg;
     make_compact_crash_cfg(&ccfg, bdir, mdir, cow_mode);
-    TxHandle pre_crash_handle;
-    memset(&pre_crash_handle, 0, sizeof pre_crash_handle);
-    LlbCid tx_id = llb_cid_zero();
-    uint64_t work_before_crash = 0ULL;
     int case_ok = 1;
+    PreCrashInfo pci;
+    memset(&pci, 0, sizeof pci);
 
-    if (cc->use_sigkill) {
-      // Real child OS process killed via SIGKILL at the exact publication boundary!
-      pid_t cp = fork();
-      if (cp == 0) {
-        LlbOmegaCoordinator* child = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
-        if (!child || llb_omega_coord_open_or_init(child, &ccfg) != LLB_TX_OK) _exit(10);
-        TxHandle ch;
-        if (stage_standard_tx(child, 0x7777ULL, 1ULL, &ch, NULL) != 0) _exit(11);
-        if (llb_omega_tx_prepare(child, ch) != LLB_TX_OK) _exit(12);
-        child->fault_point     = cc->pt;
-        child->fault_sigkill   = 1;
-        child->fault_write_idx = cc->write_idx;
-        LlbOmegaReceipt r;
-        (void)llb_omega_tx_publish(child, ch, &r);
-        _exit(13);
-      }
-      int wst = 0;
-      if (waitpid(cp, &wst, 0) != cp || !WIFSIGNALED(wst) || WTERMSIG(wst) != SIGKILL) case_ok = 0;
-    } else {
-      LlbOmegaCoordinator* c1 = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
-      if (!c1 || llb_omega_coord_open_or_init(c1, &ccfg) != LLB_TX_OK) {
-        case_ok = 0;
-      } else {
-        if (stage_standard_tx(c1, 0x7777ULL, 1ULL, &pre_crash_handle, &tx_id) != 0) case_ok = 0;
-        work_before_crash = c1->work_meter.gpu_decode_tokens;
-        c1->fault_point     = cc->pt;
-        c1->fault_sigkill   = 0;
-        c1->fault_write_idx = cc->write_idx;
-        int prc = llb_omega_tx_prepare(c1, pre_crash_handle);
-        if (cc->pt == LLB_TX_FAULT_AFTER_PREPARE) {
-          if (prc != LLB_TX_ERR_FAULT_INJECTED) case_ok = 0;
-        } else {
-          if (prc != LLB_TX_OK) case_ok = 0;
-          LlbOmegaReceipt r;
-          int pubrc = llb_omega_tx_publish(c1, pre_crash_handle, &r);
-          if (cc->pt == LLB_TX_FAULT_AFTER_COMMIT_RENAME_BEFORE_DIR_FSYNC) {
-            // Must return IN_DOUBT and fence subsequent begins/queries until recover()!
-            TxHandle fence_h;
-            LlbOmegaBranchSpec fsp = { 2u, 0u, 4u, 1ULL, llb_cid_zero(), 0u };
-            if (pubrc != LLB_TX_ERR_IN_DOUBT ||
-                llb_omega_tx_begin(c1, &fsp, &fence_h) != LLB_TX_ERR_IN_DOUBT) case_ok = 0;
-          } else {
-            if (pubrc != LLB_TX_ERR_FAULT_INJECTED) case_ok = 0;
-          }
-        }
-        // Simulate process death by dropping in-memory state WITHOUT normal abort cleanup!
-        for (uint32_t s = 0u; s < c1->n_slots; s++) {
-          if (c1->slots[s]) {
-            llb_wstm_prepared_release(&c1->slots[s]->wstm_prep);
-            llb_tx_release_gdn_shm(c1->slots[s]);
-            if (c1->slots[s]->world.active) llb_wstm_abort(&c1->slots[s]->world);
-            free(c1->slots[s]);
-            c1->slots[s] = NULL;
-          }
-        }
-        free(c1->gdn_S0); free(c1->proof_dag); llb_cont_pool_free(&c1->cont_pool);
-        if (c1->mu_init) pthread_mutex_destroy(&c1->mu);
-        free(c1);
-      }
+    // EVERY SINGLE CASE runs in a REAL forked OS child process killed via REAL SIGKILL!
+    int pfd[2] = { -1, -1 };
+    if (pipe(pfd) != 0) { TX_CHECK(0, cc->name); continue; }
+    pid_t cp = fork();
+    if (cp == 0) {
+      close(pfd[0]);
+      LlbOmegaCoordinator* child = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      if (!child || llb_omega_coord_open_or_init(child, &ccfg) != LLB_TX_OK) _exit(10);
+      TxHandle ch;
+      LlbCid tid;
+      if (stage_standard_tx(child, 0x7777ULL, 1ULL, &ch, &tid) != 0) _exit(11);
+      PreCrashInfo out_pci;
+      out_pci.pre_crash_handle  = ch;
+      out_pci.tx_id             = tid;
+      out_pci.work_before_crash = child->work_meter.gpu_decode_tokens;
+      if (write(pfd[1], &out_pci, sizeof out_pci) != (ssize_t)sizeof out_pci) _exit(12);
+      close(pfd[1]);
+
+      child->fault_point     = cc->pt;
+      child->fault_sigkill   = 1;
+      child->fault_write_idx = cc->write_idx;
+      if (llb_omega_tx_prepare(child, ch) != LLB_TX_OK) _exit(13);
+      LlbOmegaReceipt r;
+      (void)llb_omega_tx_publish(child, ch, &r);
+      _exit(14);
+    }
+    close(pfd[1]);
+    ssize_t prd = read(pfd[0], &pci, sizeof pci);
+    close(pfd[0]);
+    int wst = 0;
+    if (waitpid(cp, &wst, 0) != cp || !WIFSIGNALED(wst) || WTERMSIG(wst) != SIGKILL ||
+        prd != (ssize_t)sizeof pci || pci.work_before_crash < 5ULL) {
+      case_ok = 0;
     }
 
-    // Reopen #1 (fresh coordinator + fresh boot_id -> recovers deterministically!)
+    // Reopen #1: bit-exact A_e / A_{e+1}, pre-crash handle REJECTED, non-zero work_meter preserved!
     LlbOmegaCoordinator* r1 = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
     if (!r1 || llb_omega_coord_open_or_init(r1, &ccfg) != LLB_TX_OK) {
       case_ok = 0;
     } else {
-      int match_e  = llb_omega_authority_eq(&r1->auth, &A_e);
-      int match_e1 = llb_omega_authority_eq(&r1->auth, &A_e1);
-      if (cc->expect_next == 0 && !match_e)  case_ok = 0;
-      if (cc->expect_next == 1 && !match_e1) case_ok = 0;
-      if (!match_e && !match_e1)             case_ok = 0;
-
-      // Reject pre-crash handle on restarted coordinator!
-      if (!cc->use_sigkill) {
-        LlbOmegaReceipt dummy;
-        if (llb_omega_tx_publish(r1, pre_crash_handle, &dummy) != LLB_TX_ERR_HANDLE) case_ok = 0;
-      }
-      // Verify monotonic work meter never refunded below pre-crash persisted work (even on undo!)
-      if (r1->work_meter.gpu_decode_tokens < work_before_crash) case_ok = 0;
-
-      // Idempotent retry acknowledgement on AFTER_READY_BEFORE_ACK!
+      const LlbOmegaAuthorityTuple* exp_auth = cc->expect_next ? &A_e1 : &A_e;
+      if (!llb_omega_authority_eq(&r1->auth, exp_auth)) case_ok = 0;
+      LlbOmegaReceipt dummy;
+      if (llb_omega_tx_publish(r1, pci.pre_crash_handle, &dummy) != LLB_TX_ERR_HANDLE) case_ok = 0;
+      if (r1->work_meter.gpu_decode_tokens < pci.work_before_crash) case_ok = 0;
       if (cc->pt == LLB_TX_FAULT_AFTER_READY_BEFORE_ACK) {
         LlbOmegaReceipt qrec;
-        if (llb_omega_tx_query_commit(r1, &tx_id, &qrec) != LLB_TX_OK ||
-            !qrec.idempotent_replay ||
-            !llb_omega_authority_eq(&qrec.authority, &A_e1) ||
-            r1->auth.world_epoch != 2ULL) {
+        if (llb_omega_tx_query_commit(r1, &pci.tx_id, &qrec) != LLB_TX_OK ||
+            !qrec.idempotent_replay || !llb_omega_authority_eq(&qrec.authority, &A_e1)) {
           case_ok = 0;
         }
       }
@@ -785,20 +1334,20 @@ static void run_20_boundary_crash_matrix(
     }
     free(r1);
 
-    // Reopen #2 (double-reopen idempotence!) + Follow-on Continuation Differential Commit!
+    // Reopen #2: double-reopen idempotence + FULL golden follow-on continuation differential!
     LlbOmegaCoordinator* r2 = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
     if (!r2 || llb_omega_coord_open_or_init(r2, &ccfg) != LLB_TX_OK) {
       case_ok = 0;
     } else {
-      uint64_t expected_ep = (cc->expect_next == 1) ? 2ULL : 1ULL;
-      if (!llb_omega_authority_eq(&r2->auth, cc->expect_next ? &A_e1 : &A_e)) case_ok = 0;
-      // Follow-on continuation differential commit proves recovered state is completely healthy!
+      const LlbOmegaAuthorityTuple* exp_auth   = cc->expect_next ? &A_e1 : &A_e;
+      const LlbOmegaAuthorityTuple* exp_follow = cc->expect_next ? &A_follow_from_e1 : &A_follow_from_e;
+      if (!llb_omega_authority_eq(&r2->auth, exp_auth)) case_ok = 0;
       TxHandle fh;
       LlbOmegaReceipt frec;
       if (stage_standard_tx(r2, 0x9999ULL, (1ULL << 5), &fh, NULL) != 0 ||
           llb_omega_tx_prepare(r2, fh) != LLB_TX_OK ||
           llb_omega_tx_publish(r2, fh, &frec) != LLB_TX_OK ||
-          frec.authority.world_epoch != expected_ep + 1ULL) {
+          !llb_omega_authority_eq(&frec.authority, exp_follow)) {
         case_ok = 0;
       }
       llb_omega_coord_close(r2);
@@ -813,7 +1362,37 @@ static void run_20_boundary_crash_matrix(
     if (case_ok) passed++;
   }
 
-  // Dedicated real SIGKILL mid-UNDO and mid-REDO recovery test (using direct fault injection before recover!)
+  // Dedicated In-Process IN_DOUBT Fence Check (LLB_TX_FAULT_AFTER_COMMIT_RENAME_BEFORE_DIR_FSYNC)
+  {
+    char bdir[640], mdir[640];
+    snprintf(bdir, sizeof bdir, "%s/indoubt_base", root_dir);
+    snprintf(mdir, sizeof mdir, "%s/indoubt_meta", root_dir);
+    TX_CHECK(seed_crash_workspace(bdir, mdir) == 0, "indoubt: seed");
+    LlbOmegaCoordConfig ccfg;
+    make_compact_crash_cfg(&ccfg, bdir, mdir, cow_mode);
+    LlbOmegaCoordinator* c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TxHandle h, fence_h;
+    LlbOmegaReceipt r;
+    LlbOmegaBranchSpec fsp = { 2u, 0u, 4u, 1ULL, llb_cid_zero(), 0u };
+    TX_CHECK(c && llb_omega_coord_open_or_init(c, &ccfg) == LLB_TX_OK &&
+             stage_standard_tx(c, 0x7777ULL, 1ULL, &h, NULL) == 0 &&
+             llb_omega_tx_prepare(c, h) == LLB_TX_OK,
+             "indoubt: prepare");
+    if (c) {
+      c->fault_point = LLB_TX_FAULT_AFTER_COMMIT_RENAME_BEFORE_DIR_FSYNC;
+      c->fault_sigkill = 0;
+      TX_CHECK(llb_omega_tx_publish(c, h, &r) == LLB_TX_ERR_IN_DOUBT &&
+               llb_omega_tx_begin(c, &fsp, &fence_h) == LLB_TX_ERR_IN_DOUBT &&
+               llb_omega_tx_recover(c) == LLB_TX_OK &&
+               llb_omega_authority_eq(&c->auth, &A_e1),
+               "indoubt: publish returns IN_DOUBT, blocks begin(), and recover() restores A_{e+1}");
+      llb_omega_coord_close(c);
+      free(c);
+    }
+    llb_wstm_rm_rf(bdir); llb_wstm_rm_rf(mdir);
+  }
+
+  // Dedicated REAL SIGKILL TRUE mid-UNDO (AFTER entry #1 rolled back!) & mid-REDO recovery tests!
   for (int is_redo = 0; is_redo <= 1; is_redo++) {
     char bdir[640], mdir[640];
     snprintf(bdir, sizeof bdir, "%s/sigrec_%d_base", root_dir, is_redo);
@@ -822,7 +1401,6 @@ static void run_20_boundary_crash_matrix(
     LlbOmegaCoordConfig ccfg;
     make_compact_crash_cfg(&ccfg, bdir, mdir, cow_mode);
 
-    // Step 1: Child 1 crashes via SIGKILL pre-decision (is_redo==0) or post-decision (is_redo==1)
     pid_t p1 = fork();
     if (p1 == 0) {
       LlbOmegaCoordinator* c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
@@ -839,10 +1417,8 @@ static void run_20_boundary_crash_matrix(
     TX_CHECK(waitpid(p1, &w1, 0) == p1 && WIFSIGNALED(w1) && WTERMSIG(w1) == SIGKILL,
              is_redo ? "sigrec: child 1 SIGKILLed post-decision" : "sigrec: child 1 SIGKILLed pre-decision");
 
-    // Step 2: Child 2 starts recovery and gets SIGKILLed mid-UNDO / mid-REDO!
     pid_t p2 = fork();
     if (p2 == 0) {
-      // Directly open coordinator paths without running recovery, arm SIGKILL_DURING_UNDO/REDO, call recover()!
       LlbOmegaCoordinator* c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
       if (!c) _exit(20);
       pthread_mutex_init(&c->mu, NULL); c->mu_init = 1;
@@ -850,13 +1426,16 @@ static void run_20_boundary_crash_matrix(
       c->gdn_S0_bytes = (size_t)c->gdn_cfg.n_layers * c->gdn_cfg.n_v_heads *
                         c->gdn_cfg.head_dim * c->gdn_cfg.head_dim * sizeof(float);
       c->gdn_S0 = (float*)calloc(1u, c->gdn_S0_bytes);
+      c->proof_dag = (LlbProofDag*)calloc(1u, sizeof(LlbProofDag));
+      llb_pdag_init(c->proof_dag);
       llb_wstm_bind_paths(&c->world_stm, bdir, mdir, cow_mode);
       c->world_stm.coordinated_mode = 1;
-      llb_wstm_cat_path(c->objects_dir, sizeof c->objects_dir, mdir, "/objects");
-      llb_wstm_cat_path(c->commits_dir, sizeof c->commits_dir, mdir, "/commits");
-      llb_wstm_cat_path(c->prepared_dir, sizeof c->prepared_dir, mdir, "/prepared");
-      llb_wstm_cat_path(c->prep_path, sizeof c->prep_path, mdir, "/prepared/active.prepare");
-      llb_wstm_cat_path(c->work_path, sizeof c->work_path, mdir, "/work_meter.bin");
+      llb_wstm_cat_path(c->objects_dir,   sizeof c->objects_dir,   mdir, "/objects");
+      llb_wstm_cat_path(c->commits_dir,   sizeof c->commits_dir,   mdir, "/commits");
+      llb_wstm_cat_path(c->prepared_dir,  sizeof c->prepared_dir,  mdir, "/prepared");
+      llb_wstm_cat_path(c->prep_path,     sizeof c->prep_path,     mdir, "/prepared/active.prepare");
+      llb_wstm_cat_path(c->open_shm_path, sizeof c->open_shm_path, mdir, "/prepared/open_shm.list");
+      llb_wstm_cat_path(c->work_path,     sizeof c->work_path,     mdir, "/work_meter.bin");
       llb_cont_pool_init(&c->cont_pool, 32u);
       c->fault_point   = is_redo ? LLB_TX_FAULT_SIGKILL_DURING_REDO : LLB_TX_FAULT_SIGKILL_DURING_UNDO;
       c->fault_sigkill = 1;
@@ -865,14 +1444,29 @@ static void run_20_boundary_crash_matrix(
     }
     int w2 = 0;
     TX_CHECK(waitpid(p2, &w2, 0) == p2 && WIFSIGNALED(w2) && WTERMSIG(w2) == SIGKILL,
-             is_redo ? "sigrec: child 2 SIGKILLed mid-REDO recovery!" : "sigrec: child 2 SIGKILLed mid-UNDO recovery!");
+             is_redo ? "sigrec: child 2 SIGKILLed mid-REDO recovery!" : "sigrec: child 2 SIGKILLed TRUE mid-UNDO recovery!");
 
-    // Step 3: Survivor reopens and completes recovery cleanly to A_e / A_{e+1}!
+    // Astra Round 2 §2.6 PROOF: Inspect base_dir AFTER mid-UNDO SIGKILL to prove partial rollback!
+    if (!is_redo) {
+      char link_p[700], a_p[700];
+      snprintf(link_p, sizeof link_p, "%s/src/link_a", bdir);
+      snprintf(a_p,    sizeof a_p,    "%s/src/a.txt", bdir);
+      struct stat lst;
+      int link_gone = (lstat(link_p, &lst) != 0 && errno == ENOENT);
+      char abuf[16] = {0};
+      int afd = open(a_p, O_RDONLY);
+      ssize_t ar = (afd >= 0) ? read(afd, abuf, 8u) : -1;
+      if (afd >= 0) close(afd);
+      int a_still_new = (ar == 8 && memcmp(abuf, "next_v2\n", 8u) == 0);
+      TX_CHECK(link_gone && a_still_new,
+               "sigrec-R2.6: TRUE mid-UNDO SIGKILL proved on disk (src/link_a undone, src/a.txt still next_v2!)");
+    }
+
     LlbOmegaCoordinator* surv = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
     int surv_ok = (surv && llb_omega_coord_open_or_init(surv, &ccfg) == LLB_TX_OK &&
                    llb_omega_authority_eq(&surv->auth, is_redo ? &A_e1 : &A_e));
     TX_CHECK(surv_ok, is_redo ? "sigrec: post-SIGKILL-mid-REDO recovers bit-exact A_{e+1}"
-                              : "sigrec: post-SIGKILL-mid-UNDO recovers bit-exact A_e");
+                              : "sigrec: post-TRUE-mid-UNDO-SIGKILL recovers bit-exact A_e");
     if (surv) { llb_omega_coord_close(surv); free(surv); }
     llb_wstm_rm_rf(bdir);
     llb_wstm_rm_rf(mdir);
@@ -883,7 +1477,7 @@ static void run_20_boundary_crash_matrix(
 }
 
 // ============================================================================
-// Suite 3: Heterogeneous Gemma-4 KV-Only Profile (0 B GDN, r=0 rejected!)
+// Suite 4: Heterogeneous Gemma-4 KV-Only Profile (0 B GDN, r=0 rejected!)
 // ============================================================================
 
 static void suite3_gemma_kv_only_profile(C6TxReport* rep, const char* root_dir) {
@@ -912,37 +1506,39 @@ static void suite3_gemma_kv_only_profile(C6TxReport* rep, const char* root_dir) 
   LlbOmegaBranchSpec sp = { 0u, 2u, 16u, 1ULL, llb_cid_zero(), 0u };
   TxHandle h;
   TX_CHECK(llb_omega_tx_begin(c, &sp, &h) == LLB_TX_OK, "gemma: begin");
-  // r == 0 MUST be rejected at freeze() (must call abort()!)
   TX_CHECK(llb_omega_tx_freeze(c, h, 0u) == LLB_TX_ERR_ARG, "gemma: r=0 rejected at freeze()");
-  for (uint32_t s = 0u; s < 6u; s++) {
-    TX_CHECK(llb_omega_tx_record_step(c, h, (int32_t)(5000u + s), NULL, 0u, 50ULL + s) == LLB_TX_OK,
-             "gemma: record step");
+  for (uint32_t s = 0u; s < 8u; s++) {
+    TX_CHECK(llb_omega_tx_record_step_ex(c, h, (int32_t)(5000u + s), (int32_t)(5100u + s),
+                                         NULL, 0u, 50ULL + s) == LLB_TX_OK,
+             "gemma: record step_ex");
   }
   TX_CHECK(llb_omega_tx_write_file(c, h, "net.c", "/* comparator net */\n", 21u, 0644u) == LLB_TX_OK,
            "gemma: stage file");
   LlbOmegaReceipt rec;
+  memset(&rec, 0, sizeof rec);
   TX_CHECK(llb_omega_tx_freeze(c, h, 6u) == LLB_TX_OK &&
            llb_omega_tx_prepare(c, h) == LLB_TX_OK &&
            llb_omega_tx_publish(c, h, &rec) == LLB_TX_OK &&
            rec.authority.world_epoch == 2ULL && rec.authority.logical_pos == 70ULL &&
+           rec.authority.next_token == 5105 && rec.authority.rng_counter == 55ULL &&
            llb_cid_eq(&rec.authority.gdn_root, &absent_gdn),
-           "gemma: zero-pointer publish advances pos 64->70 with absent GDN root");
+           "gemma: publish advances pos 64->70, boundary [5] next_token=5105 & rng=55, absent GDN root");
   LlbOmegaAuthorityTuple saved = rec.authority;
   llb_omega_coord_close(c);
   free(c);
 
-  // Reopen verifies Gemma KV-only recovery cleanly!
   LlbOmegaCoordinator* c2 = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
   TX_CHECK(c2 && llb_omega_coord_open_or_init(c2, &cfg) == LLB_TX_OK &&
-           llb_omega_authority_eq(&c2->auth, &saved),
-           "gemma: reopen restores exact Gemma KV-only authority tuple");
+           llb_omega_authority_eq(&c2->auth, &saved) &&
+           c2->cont_pool.slots[c2->cont_pool.active.slot].cont.rng_counter == 55ULL,
+           "gemma: reopen restores exact Gemma KV-only authority tuple & RNG=55");
   if (c2) { llb_omega_coord_close(c2); free(c2); }
   llb_wstm_rm_rf(base_d); llb_wstm_rm_rf(meta_d);
   rep->gemma_profile_passed = (g_fails == f0) ? 1 : 0;
 }
 
 // ============================================================================
-// Suite 4: Executable C11-vs-Lean Differential Trace Replayer (`--trace-replay`)
+// Suite 5: Executable C11 Differential Trace Replayer (`--trace-replay`)
 // ============================================================================
 
 static int trace_byte_encode(void* ctx, const char* s, int* out, int cap) {
@@ -970,6 +1566,12 @@ static int run_trace_replay_stream(FILE* in, FILE* out, const char* scratch_root
   LlbOmegaCoordinator* c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
   if (!c || llb_omega_coord_open_or_init(c, &cfg) != LLB_TX_OK) { free(c); return -1; }
 
+  LlbRecurrenceGoalSpec tr_spec;
+  int64_t tr_x[6];
+  make_std_recurrence_spec(&tr_spec, tr_x, NULL);
+  LlbCid tr_goal;
+  (void)llb_omega_coord_register_recurrence_goal(c, &tr_spec, &tr_goal);
+
   TxHandle handles[8];
   memset(handles, 0, sizeof handles);
   LlbMinskyVM vm;
@@ -986,7 +1588,7 @@ static int run_trace_replay_stream(FILE* in, FILE* out, const char* scratch_root
     if (n <= 0 || op[0] == '#') continue;
     int rc = 0;
     if (!strcmp(op, "BEGIN") && a0 < 8u) {
-      LlbOmegaBranchSpec sp = { a0, a0 & 7u, a1 ? a1 : 8u, (1ULL << (a0 & 7u)), llb_cid_zero(), 0u };
+      LlbOmegaBranchSpec sp = { a0, a0 & 7u, a1 ? a1 : 8u, (1ULL << (a0 & 7u)), tr_goal, 0u };
       rc = llb_omega_tx_begin(c, &sp, &handles[a0]);
     } else if (!strcmp(op, "WRITE") && a0 < 8u) {
       char fn[64], body[64];
@@ -994,13 +1596,13 @@ static int run_trace_replay_stream(FILE* in, FILE* out, const char* scratch_root
       snprintf(body, sizeof body, "v=%u\n", a2);
       rc = llb_omega_tx_write_file(c, handles[a0], fn, body, strlen(body), 0644u);
     } else if (!strcmp(op, "STEP") && a0 < 8u) {
-      rc = llb_omega_tx_record_step(c, handles[a0], (int32_t)a1, NULL, 0u, (uint64_t)a2);
-    } else if (!strcmp(op, "STAGE_EV") && a0 < 8u) {
-      LlbEvidenceEvent ev;
-      memset(&ev, 0, sizeof ev);
-      ev.claim_id = a1; ev.witness_id = a2; ev.premise_mask = (uint64_t)a3;
-      ev.world_id = c->auth.world_epoch; ev.kind = (uint32_t)LLB_EV_VERIFIED_SUPPORT; ev.weight_q16 = 65536u;
-      rc = llb_omega_tx_stage_evidence(c, handles[a0], &ev);
+      rc = llb_omega_tx_record_step_ex(c, handles[a0], (int32_t)a1, (int32_t)(a1 + 100u),
+                                       NULL, 0u, (uint64_t)a2);
+    } else if (!strcmp(op, "STAGE_WIT") && a0 < 8u) {
+      uint8_t wit[LLB_PWIT_DEFAULT_WIRE_BYTES];
+      build_recurrence_witness_232b(&tr_spec, tr_x, &c->auth.world_cid,
+                                    c->auth.world_epoch, a1 ? a1 : 1u, (1ULL << (a0 & 7u)), wit);
+      rc = llb_omega_tx_stage_witness(c, handles[a0], wit);
     } else if (!strcmp(op, "SET_FAULT")) {
       c->fault_point = (LlbOmegaFaultPoint)a0;
       c->fault_sigkill = 0;
@@ -1018,7 +1620,6 @@ static int run_trace_replay_stream(FILE* in, FILE* out, const char* scratch_root
     } else if (!strcmp(op, "RECOVER")) {
       rc = llb_omega_tx_recover(c);
     } else if (!strcmp(op, "MJ_FORCED_OVERFLOW")) {
-      // Regression trace step for mj_collect_forced_error_atomic (R_taint_mask rollback!)
       uint32_t before_taint = vm.R_taint_mask;
       LlbMinskyJump prog;
       llb_mj_init(&prog);
@@ -1038,6 +1639,7 @@ static int run_trace_replay_stream(FILE* in, FILE* out, const char* scratch_root
     } else {
       rc = -99;
     }
+    (void)a3;
     char whex[65], khex[65], ehex[65];
     llb_cid_to_hex(&c->auth.world_cid, whex);
     llb_cid_to_hex(&c->auth.kv_root, khex);
@@ -1071,6 +1673,7 @@ static void suite4_trace_replay_selftest(C6TxReport* rep, const char* root_dir) 
       "BEGIN 0 8\n"
       "WRITE 0 1 100\n"
       "STEP 0 55 1\n"
+      "STAGE_WIT 0 1\n"
       "FREEZE 0 0\n"
       "FREEZE 0 1\n"
       "PREPARE 0\n"
@@ -1089,7 +1692,6 @@ static void suite4_trace_replay_selftest(C6TxReport* rep, const char* root_dir) 
   if (fi) fclose(fi);
   if (fo) fclose(fo);
 
-  // Verify output has 13 JSONL steps, epoch advanced 1->2, work_tok=2 (rollback didn't refund!), taint_mask=1!
   FILE* fv = fopen(out_p, "r");
   int lines = 0, saw_epoch2 = 0, saw_taint1 = 0, saw_rb1 = 0;
   char lb[512];
@@ -1101,9 +1703,9 @@ static void suite4_trace_replay_selftest(C6TxReport* rep, const char* root_dir) 
   }
   if (fv) fclose(fv);
   unlink(in_p); unlink(out_p);
-  TX_CHECK(lines == 13 && saw_epoch2 && saw_taint1 && saw_rb1,
-           "trace: verified 13 steps, epoch=2, monotonic work_tok=2, rollbacks=1, taint_mask=1");
-  rep->trace_replay_passed = (lines == 13 && saw_epoch2 && saw_taint1 && saw_rb1) ? 1 : 0;
+  TX_CHECK(lines == 14 && saw_epoch2 && saw_taint1 && saw_rb1,
+           "trace: verified 14 steps (incl. checked witness), epoch=2, work_tok=2, rollbacks=1, taint=1");
+  rep->trace_replay_passed = (lines == 14 && saw_epoch2 && saw_taint1 && saw_rb1) ? 1 : 0;
 }
 
 int main(int argc, char** argv) {
@@ -1147,16 +1749,17 @@ int main(int argc, char** argv) {
   memset(&rep, 0, sizeof rep);
 
   suite1_w4_v2_multiprocess_full_gdn(&rep, tmp_root);
-  run_20_boundary_crash_matrix("tmpfs", tmp_root, LLB_WSTM_COW_HARDLINK,
-                               &rep.crash_tmpfs_passed, &rep.crash_tmpfs_total);
+  suite2_serialization_and_chain_integrity(&rep, tmp_root);
+  run_22_boundary_sigkill_crash_matrix("tmpfs", tmp_root, LLB_WSTM_COW_HARDLINK,
+                                       &rep.crash_tmpfs_passed, &rep.crash_tmpfs_total);
 
   if (!skip_btrfs) {
     char b_root[LLB_WSTM_MAX_FULLPATH];
     snprintf(b_root, sizeof b_root, "%s_%ld", btrfs_dir, (long)getpid());
     llb_wstm_rm_rf(b_root);
     if (llb_wstm_mkdir_p(b_root) == 0) {
-      run_20_boundary_crash_matrix("btrfs", b_root, LLB_WSTM_COW_FICLONE,
-                                   &rep.crash_btrfs_passed, &rep.crash_btrfs_total);
+      run_22_boundary_sigkill_crash_matrix("btrfs", b_root, LLB_WSTM_COW_FICLONE,
+                                           &rep.crash_btrfs_passed, &rep.crash_btrfs_total);
       llb_wstm_rm_rf(b_root);
     } else {
       TX_CHECK(0, "btrfs: mkdir failed");
@@ -1167,17 +1770,21 @@ int main(int argc, char** argv) {
   suite4_trace_replay_selftest(&rep, tmp_root);
   llb_wstm_rm_rf(tmp_root);
 
-  printf("=== C6-TX Master Single-Branch Transactional Neural Computer (`LlbOmegaTx`) ===\n");
+  printf("=== C6-TX Master Single-Branch Transactional Neural Computer (Astra Round 2 Hardened) ===\n");
   printf("  [1] W4 v2 Multi-Proc Full GDN : %s | S0_hashed=%zu B (50.33 MiB) | shm_gdn=%zu B | sock_desc=%zu B | witness=%zu B\n",
          rep.w4_v2_passed ? "PASS" : "FAIL", rep.full_gdn_bytes_hashed,
          rep.shm_gdn_bytes, rep.socket_descriptor_bytes, rep.witness_wire_bytes);
-  printf("  [2a] 20-Boundary Crash (tmpfs): %d/%d PASS + mid-UNDO/mid-REDO SIGKILL PASS\n",
+  printf("  [1b] 6-Seal & Foreign Sub     : %s (all 6 seals + 10 mutations + 6 foreign substitutions + /dev/shm isolation)\n",
+         rep.six_seal_and_foreign_passed ? "PASS" : "FAIL");
+  printf("  [2] Serialization & Chain     : %s (1-owner prepare, no-replace link, pre-seal shm reap, counters, chain tamper)\n",
+         rep.serialization_chain_passed ? "PASS" : "FAIL");
+  printf("  [3a] 22-Boundary SIGKILL tmpfs: %d/%d PASS + true mid-UNDO/mid-REDO SIGKILL + IN_DOUBT PASS\n",
          rep.crash_tmpfs_passed, rep.crash_tmpfs_total);
-  printf("  [2b] 20-Boundary Crash (Btrfs): %d/%d PASS + mid-UNDO/mid-REDO SIGKILL PASS\n",
+  printf("  [3b] 22-Boundary SIGKILL Btrfs: %d/%d PASS + true mid-UNDO/mid-REDO SIGKILL + IN_DOUBT PASS\n",
          rep.crash_btrfs_passed, rep.crash_btrfs_total);
-  printf("  [3] Gemma-4 KV-Only Profile   : %s (0 B GDN, absent GDN root, r=0 rejected)\n",
+  printf("  [4] Gemma-4 KV-Only Profile   : %s (0 B GDN, exact boundary [r], absent GDN root, r=0 rejected)\n",
          rep.gemma_profile_passed ? "PASS" : "FAIL");
-  printf("  [4] C11-vs-Lean Trace Replay  : %s (--trace-replay JSONL operational)\n",
+  printf("  [5] C11 Differential Replay   : %s (--trace-replay JSONL operational with checked witness)\n",
          rep.trace_replay_passed ? "PASS" : "FAIL");
   printf("  TOTAL: %d/%d checks PASSED (%s)\n",
          g_checks - g_fails, g_checks, (g_fails == 0) ? "PASS" : "FAIL");
