@@ -1022,7 +1022,7 @@ static inline void llb_tx_sync_open_shm_list(const LlbOmegaCoordinator* c) {
 // Astra Round 2D P0.2: Fail closed on ANY open/stat/read/shm_unlink error on orphan `shm_*.list`!
 // NEVER unlink `.list` (or its sibling `.lock`) unless reading & reaping succeeded or file is ENOENT!
 static inline int llb_tx_unlink_shm_list_file(const char* list_path) {
-  int fd = open(list_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+  int fd = open(list_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
   if (fd < 0) {
     return (errno == ENOENT) ? LLB_TX_OK : LLB_TX_ERR_IO;
   }
@@ -1077,8 +1077,9 @@ static inline int llb_tx_acquire_shm_lock_locked(LlbOmegaCoordinator* c) {
       return LLB_TX_ERR_IO;
     }
     struct stat fst, pst;
-    if (fstat(fd, &fst) == 0 && lstat(c->shm_lock_path, &pst) == 0 &&
-        fst.st_nlink > 0 && fst.st_dev == pst.st_dev && fst.st_ino == pst.st_ino) {
+    if (fstat(fd, &fst) == 0 && S_ISREG(fst.st_mode) && lstat(c->shm_lock_path, &pst) == 0 &&
+        S_ISREG(pst.st_mode) && fst.st_nlink > 0 &&
+        fst.st_dev == pst.st_dev && fst.st_ino == pst.st_ino) {
       if (llb_wstm_fsync_dir(c->prepared_dir) != 0) {
         (void)unlink(c->shm_lock_path);
         flock(fd, LOCK_UN);
@@ -1104,15 +1105,20 @@ static inline void llb_tx_release_shm_lock(LlbOmegaCoordinator* c) {
   c->shm_track_fd = -1;
 }
 
-// Always called under `world.lock`! Preserves `.list` & `.lock` on any I/O failure and propagates LLB_TX_ERR_IO.
+// Always called under `world.lock`! Preserves `.list` & `.lock` on any I/O or metadata failure and propagates LLB_TX_ERR_IO.
 static inline int llb_tx_reap_orphan_shms(const LlbOmegaCoordinator* c) {
   if (!c || !c->prepared_dir[0]) return LLB_TX_ERR_IO;
   DIR* d = opendir(c->prepared_dir);
   if (!d) return LLB_TX_ERR_IO;
   int rc = LLB_TX_OK;
   int removed = 0;
-  struct dirent* de;
-  while ((de = readdir(d)) != NULL) {
+  for (;;) {
+    errno = 0;
+    struct dirent* de = readdir(d);
+    if (!de) {
+      if (errno != 0) rc = LLB_TX_ERR_IO;
+      break;
+    }
     size_t nl = strlen(de->d_name);
     if (strncmp(de->d_name, "shm_", 4u) != 0 || nl < 10u || strcmp(de->d_name + nl - 5u, ".lock") != 0) {
       continue;
@@ -1123,9 +1129,15 @@ static inline int llb_tx_reap_orphan_shms(const LlbOmegaCoordinator* c) {
       continue;
     }
     if (c->shm_lock_path[0] && strcmp(lock_full, c->shm_lock_path) == 0) continue;
-    int lfd = open(lock_full, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    int lfd = open(lock_full, O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
     if (lfd < 0) {
       if (errno != ENOENT) rc = LLB_TX_ERR_IO;
+      continue;
+    }
+    struct stat fst, pst;
+    if (fstat(lfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+      rc = LLB_TX_ERR_IO;
+      close(lfd);
       continue;
     }
     // Only reap if owning coordinator is DEAD (flock LOCK_EX | LOCK_NB succeeds)!
@@ -1135,9 +1147,25 @@ static inline int llb_tx_reap_orphan_shms(const LlbOmegaCoordinator* c) {
       if (ferr != EWOULDBLOCK && ferr != EAGAIN) rc = LLB_TX_ERR_IO;
       continue;
     }
-    struct stat fst, pst;
-    if (fstat(lfd, &fst) != 0 || lstat(lock_full, &pst) != 0 ||
-        fst.st_nlink == 0 || fst.st_dev != pst.st_dev || fst.st_ino != pst.st_ino) {
+    if (fstat(lfd, &fst) != 0 || !S_ISREG(fst.st_mode)) {
+      rc = LLB_TX_ERR_IO;
+      flock(lfd, LOCK_UN);
+      close(lfd);
+      continue;
+    }
+    if (lstat(lock_full, &pst) != 0) {
+      if (errno != ENOENT) rc = LLB_TX_ERR_IO;
+      flock(lfd, LOCK_UN);
+      close(lfd);
+      continue;
+    }
+    if (fst.st_nlink == 0 || fst.st_dev != pst.st_dev || fst.st_ino != pst.st_ino) {
+      flock(lfd, LOCK_UN);
+      close(lfd);
+      continue;
+    }
+    if (!S_ISREG(pst.st_mode)) {
+      rc = LLB_TX_ERR_IO;
       flock(lfd, LOCK_UN);
       close(lfd);
       continue;
@@ -1167,7 +1195,7 @@ static inline int llb_tx_reap_orphan_shms(const LlbOmegaCoordinator* c) {
     flock(lfd, LOCK_UN);
     close(lfd);
   }
-  closedir(d);
+  if (closedir(d) != 0) rc = LLB_TX_ERR_IO;
   if (removed && llb_wstm_fsync_dir(c->prepared_dir) != 0) rc = LLB_TX_ERR_IO;
   return rc;
 }

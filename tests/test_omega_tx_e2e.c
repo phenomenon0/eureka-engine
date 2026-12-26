@@ -1468,6 +1468,54 @@ static void suite2_serialization_and_chain_integrity(C6TxReport* rep, const char
       if (ok_c) { llb_omega_coord_close(ok_c); free(ok_c); }
     }
 
+    // (c2) Astra Round 2E: Non-regular FIFO `.lock`, symlink `.lock`, and FIFO `.list` ->
+    //      ALL return LLB_TX_ERR_IO without blocking AND preserve BOTH `.lock` & `.list`!
+    {
+      char bad_lk[LLB_WSTM_MAX_FULLPATH], bad_ls[LLB_WSTM_MAX_FULLPATH];
+      TX_CHECK(llb_wstm_cat_path(bad_lk, sizeof bad_lk, mdir, "/prepared/shm_999997_fifotest.lock") == 0 &&
+               llb_wstm_cat_path(bad_ls, sizeof bad_ls, mdir, "/prepared/shm_999997_fifotest.list") == 0,
+               "ser-R2E-P0.2: fifo paths");
+      // FIFO `.lock` + regular `.list`
+      TX_CHECK(mkfifo(bad_lk, 0600) == 0 &&
+               llb_wstm_write_file_atomic(bad_ls, "/llb_c6_fifo_probe\n", 19u, 0600u) == 0,
+               "ser-R2E-P0.2: plant FIFO .lock + regular .list");
+      {
+        LlbOmegaCoordinator* fc = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+        struct stat s1, s2;
+        TX_CHECK(fc && llb_omega_coord_open_or_init(fc, &cfg) == LLB_TX_ERR_IO &&
+                 lstat(bad_lk, &s1) == 0 && S_ISFIFO(s1.st_mode) && lstat(bad_ls, &s2) == 0,
+                 "ser-R2E-P0.2: non-regular FIFO .lock returns LLB_TX_ERR_IO AND preserves BOTH .lock & .list!");
+        if (fc) { llb_omega_coord_close(fc); free(fc); }
+      }
+      unlink(bad_lk);
+      // Symlink `.lock` + regular `.list`
+      TX_CHECK(symlink("/dev/null", bad_lk) == 0, "ser-R2E-P0.2: plant symlink .lock");
+      {
+        LlbOmegaCoordinator* fc = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+        struct stat s1, s2;
+        TX_CHECK(fc && llb_omega_coord_open_or_init(fc, &cfg) == LLB_TX_ERR_IO &&
+                 lstat(bad_lk, &s1) == 0 && S_ISLNK(s1.st_mode) && lstat(bad_ls, &s2) == 0,
+                 "ser-R2E-P0.2: symlink .lock returns LLB_TX_ERR_IO AND preserves BOTH .lock & .list!");
+        if (fc) { llb_omega_coord_close(fc); free(fc); }
+      }
+      unlink(bad_lk);
+      unlink(bad_ls);
+      // Regular `.lock` + FIFO `.list` (non-blocking O_NONBLOCK!)
+      TX_CHECK(llb_wstm_write_file_atomic(bad_lk, "", 0u, 0600u) == 0 &&
+               mkfifo(bad_ls, 0600) == 0,
+               "ser-R2E-P0.2: plant regular .lock + FIFO .list");
+      {
+        LlbOmegaCoordinator* fc = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+        struct stat s1, s2;
+        TX_CHECK(fc && llb_omega_coord_open_or_init(fc, &cfg) == LLB_TX_ERR_IO &&
+                 lstat(bad_lk, &s1) == 0 && lstat(bad_ls, &s2) == 0 && S_ISFIFO(s2.st_mode),
+                 "ser-R2E-P0.2: FIFO .list fails non-blocking (LLB_TX_ERR_IO) AND preserves BOTH .lock & .list!");
+        if (fc) { llb_omega_coord_close(fc); free(fc); }
+      }
+      unlink(bad_lk);
+      unlink(bad_ls);
+    }
+
     // (d) Concurrent multi-process open_or_init race: 4 sibling processes open simultaneously ->
     //     EVERY process gets a visible locked `shm_*.lock` matching its own fd inode (`st_nlink > 0`)!
     {
