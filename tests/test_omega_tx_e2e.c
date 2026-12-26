@@ -272,6 +272,9 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
   TX_CHECK(llb_omega_coord_register_recurrence_goal(coord, &rec_spec, &rec_goal_cid) == LLB_TX_OK &&
            llb_omega_coord_register_counterexample_goal(coord, &cex_spec, &cex_goal_cid) == LLB_TX_OK,
            "W4v2: register Recurrence & Counterexample goals on coordinator");
+  TX_CHECK(llb_omega_coord_register_recurrence_goal(coord, &rec_spec, NULL) == LLB_TX_ERR_EVIDENCE &&
+           llb_omega_coord_register_counterexample_goal(coord, &cex_spec, NULL) == LLB_TX_ERR_EVIDENCE,
+           "W4v2-P0.2: exact duplicate Recurrence & Counterexample goal registrations REJECTED!");
 
   // Build valid 232 B witnesses for Worker 1 (Counterexample) and Worker 2 (Recurrence)
   uint8_t w1_wit[LLB_PWIT_DEFAULT_WIRE_BYTES], w2_wit[LLB_PWIT_DEFAULT_WIRE_BYTES];
@@ -635,6 +638,43 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
         TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[18]: post-freeze tx->kv_obj_cid mutation -> LLB_TX_ERR_SEAL");
         tx_t->kv_obj_cid.bytes[0] ^= 0x01u;
 
+        // 18b-f. Astra Round 2C P0.1: ALL 5 remaining cached decision fields (post-freeze)!
+        tx_t->next_ev.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL &&
+                 llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL,
+                 "6seal[18b]: post-freeze tx->next_ev mutation -> LLB_TX_ERR_SEAL");
+        tx_t->next_ev.bytes[0] ^= 0x01u;
+
+        tx_t->gdn_after.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL &&
+                 llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL,
+                 "6seal[18c]: post-freeze tx->gdn_after mutation -> LLB_TX_ERR_SEAL");
+        tx_t->gdn_after.bytes[0] ^= 0x01u;
+
+        tx_t->log_prefix.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL &&
+                 llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL,
+                 "6seal[18d]: post-freeze tx->log_prefix mutation -> LLB_TX_ERR_SEAL");
+        tx_t->log_prefix.bytes[0] ^= 0x01u;
+
+        tx_t->delta_ev_cid.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL &&
+                 llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL,
+                 "6seal[18e]: post-freeze tx->delta_ev_cid mutation -> LLB_TX_ERR_SEAL");
+        tx_t->delta_ev_cid.bytes[0] ^= 0x01u;
+
+        tx_t->problem.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL &&
+                 llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL,
+                 "6seal[18f]: post-freeze tx->problem mutation -> LLB_TX_ERR_SEAL");
+        tx_t->problem.bytes[0] ^= 0x01u;
+
+        tx_t->gdn_base_obj_cid.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL &&
+                 llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL,
+                 "6seal[18g]: post-freeze tx->gdn_base_obj_cid mutation -> LLB_TX_ERR_SEAL");
+        tx_t->gdn_base_obj_cid.bytes[0] ^= 0x01u;
+
         // 19. Corrupted same-sized existing object in CAS `objects/<cid>` rejected by llb_tx_obj_put!
         {
           const char* sample = "cas_integrity_probe_1234";
@@ -719,18 +759,58 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
         tx_t->gdn_s = sv;
       }
 
-      // 20. Post-prepare mutation of tx->kv_obj_cid MUST fail at publish() with LLB_TX_ERR_SEAL!
+      // 20. Astra Round 2C P0.1: Post-prepare mutations of ALL 5 cached decision fields + kv_obj_cid!
+      //     Includes forging prep_objs_seal to match mutated next_ev/gdn_after -> STILL rejected by re-derivation!
       {
         TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_OK, "6seal[20]: clean ht prepares cleanly");
+        LlbCid orig_prep_seal = tx_t->prep_objs_seal;
+
+        // 20a. tx->next_ev (raw AND with forged prep_objs_seal!)
+        tx_t->next_ev.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL,
+                 "6seal[20a]: post-prepare tx->next_ev mutation -> LLB_TX_ERR_SEAL");
+        llb_tx_compute_prep_objs_seal(tx_t, &tx_t->prep_objs_seal);
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL,
+                 "6seal[20a-forge]: post-prepare tx->next_ev + forged prep_objs_seal STILL REJECTED (re-derived!)");
+        tx_t->next_ev.bytes[0] ^= 0x01u;
+        tx_t->prep_objs_seal = orig_prep_seal;
+
+        // 20b. tx->gdn_after (raw AND with forged prep_objs_seal!)
+        tx_t->gdn_after.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL,
+                 "6seal[20b]: post-prepare tx->gdn_after mutation -> LLB_TX_ERR_SEAL");
+        llb_tx_compute_prep_objs_seal(tx_t, &tx_t->prep_objs_seal);
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL,
+                 "6seal[20b-forge]: post-prepare tx->gdn_after + forged prep_objs_seal STILL REJECTED (re-derived!)");
+        tx_t->gdn_after.bytes[0] ^= 0x01u;
+        tx_t->prep_objs_seal = orig_prep_seal;
+
+        // 20c. tx->log_prefix, tx->delta_ev_cid, tx->problem post-prepare!
+        tx_t->log_prefix.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL,
+                 "6seal[20c]: post-prepare tx->log_prefix mutation -> LLB_TX_ERR_SEAL");
+        tx_t->log_prefix.bytes[0] ^= 0x01u;
+
+        tx_t->delta_ev_cid.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL,
+                 "6seal[20d]: post-prepare tx->delta_ev_cid mutation -> LLB_TX_ERR_SEAL");
+        tx_t->delta_ev_cid.bytes[0] ^= 0x01u;
+
+        tx_t->problem.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL,
+                 "6seal[20e]: post-prepare tx->problem mutation -> LLB_TX_ERR_SEAL");
+        tx_t->problem.bytes[0] ^= 0x01u;
+
+        // 20f. tx->kv_obj_cid mutated post-prepare -> rejected at publish() with LLB_TX_ERR_SEAL!
         tx_t->kv_obj_cid.bytes[0] ^= 0x01u;
         LlbOmegaReceipt bad_pub;
         memset(&bad_pub, 0, sizeof bad_pub);
         TX_CHECK(llb_omega_tx_publish(coord, ht, &bad_pub) == LLB_TX_ERR_SEAL,
-                 "6seal[20]: post-prepare tx->kv_obj_cid mutation REJECTED at publish (LLB_TX_ERR_SEAL)!");
+                 "6seal[20f]: post-prepare tx->kv_obj_cid mutation REJECTED at publish (LLB_TX_ERR_SEAL)!");
       }
 
       TX_CHECK(llb_omega_authority_eq(&coord->auth, &auth_before),
-               "W4v2-6seal: ZERO authoritative mutation across all 26 seal/foreign/CAS tamper controls!");
+               "W4v2-6seal: ZERO authoritative mutation across all 39 seal/foreign/P0.1/CAS tamper controls!");
       free(tk); free(tv); free(tal); free(tbe);
       munmap(tptr, (size_t)dt.total_bytes);
       munmap(fptr, (size_t)df.total_bytes);
@@ -913,6 +993,8 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
                "W4v2-R2.3: network goal CID strictly binds comparator payload (5-comp != 4-comp)");
       TX_CHECK(llb_omega_coord_register_network_goal(coord, &net_ok, LLB_CHK_NETWORK_COUNTEREXAMPLE, NULL) == LLB_TX_ERR_EVIDENCE,
                "W4v2-R2.3: overwriting registered network goal with different checker_kind REJECTED");
+      TX_CHECK(llb_omega_coord_register_network_goal(coord, &net_ok, LLB_CHK_NETWORK_CORRECT, NULL) == LLB_TX_ERR_EVIDENCE,
+               "W4v2-R2.3-P0.2: exact duplicate network goal registration REJECTED (LLB_TX_ERR_EVIDENCE)!");
       uint32_t ngid_mut = 0u;
       TX_CHECK(llb_tx_find_partitioned_goal(coord->proof_dag, &net_ok_goal, &coord->auth.world_cid,
                                             coord->auth.world_epoch, &ngid_mut) == LLB_PDAG_OK,
@@ -1304,8 +1386,69 @@ static void suite2_serialization_and_chain_integrity(C6TxReport* rep, const char
       TX_CHECK(post_fd < 0 && errno == ENOENT,
                "ser-R2.5: recovery reaped pre-seal orphan /dev/shm (ENOENT, 0 leaks!)");
       if (post_fd >= 0) { close(post_fd); shm_unlink(orphan_shm); }
-      if (reop) { llb_omega_coord_close(reop); free(reop); }
+      // Confirm atomic shm_*.lock + shm_*.list exist cleanly on open branch and leave ZERO artifacts on close!
+      if (reop) {
+        struct stat st_l, st_f;
+        TX_CHECK(lstat(reop->shm_lock_path, &st_l) == 0,
+                 "ser-R2C-P0.2: dedicated flock-held shm_*.lock exists while coordinator is open");
+        TxHandle h_shm;
+        memset(&h_shm, 0, sizeof h_shm);
+        LlbOmegaBranchSpec sp_shm = { 9u, 0u, 8u, 1ULL, llb_cid_zero(), 1u };
+        TX_CHECK(llb_omega_tx_begin(reop, &sp_shm, &h_shm) == LLB_TX_OK &&
+                 lstat(reop->open_shm_path, &st_f) == 0 && st_f.st_size > 0 &&
+                 llb_omega_tx_abort(reop, h_shm) == LLB_TX_OK &&
+                 lstat(reop->open_shm_path, &st_f) != 0 && errno == ENOENT,
+                 "ser-R2C-P0.2: atomic shm_*.list populated on open & unlinked cleanly when empty");
+        char saved_lock[LLB_WSTM_MAX_FULLPATH];
+        snprintf(saved_lock, sizeof saved_lock, "%s", reop->shm_lock_path);
+        llb_omega_coord_close(reop);
+        free(reop);
+        TX_CHECK(lstat(saved_lock, &st_l) != 0 && errno == ENOENT,
+                 "ser-R2C-P0.2: shm_*.lock cleaned up on coord_close (0 leftovers!)");
+      }
     }
+  }
+
+  // 5b. Astra Round 2C P0.2: Fail-closed `work_meter.bin`, `world_state.bin`, & atomic `shm_*.list`!
+  {
+    // (a) Invalid `world_state.bin` path -> llb_tx_persist_abort_locked() MUST return LLB_TX_ERR_IO (NEVER 0!)
+    LlbOmegaCoordinator* bad_ab = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TX_CHECK(bad_ab != NULL, "ser-R2C-P0.2: alloc bad_ab");
+    if (bad_ab) {
+      TX_CHECK(llb_wstm_cat_path(bad_ab->world_stm.state_path, sizeof bad_ab->world_stm.state_path,
+                                 mdir, "/nonexistent_dir/world_state.bin") == 0 &&
+               llb_tx_persist_abort_locked(bad_ab) == LLB_TX_ERR_IO,
+               "ser-R2C-P0.2: unreadable world_state.bin fails closed in llb_tx_persist_abort_locked (LLB_TX_ERR_IO)!");
+      free(bad_ab);
+    }
+
+    // (b) Truncated `work_meter.bin` (4 bytes) -> load, persist, AND open_or_init MUST ALL fail closed!
+    char wm_path[LLB_WSTM_MAX_FULLPATH];
+    TX_CHECK(llb_wstm_cat_path(wm_path, sizeof wm_path, mdir, "/work_meter.bin") == 0, "ser-R2C-P0.2: wm_path");
+    uint8_t saved_wm[sizeof(LlbWorkMeter)];
+    int wm_fd = open(wm_path, O_RDONLY);
+    ssize_t wm_rd = (wm_fd >= 0) ? read(wm_fd, saved_wm, sizeof saved_wm) : -1;
+    if (wm_fd >= 0) close(wm_fd);
+    TX_CHECK(wm_rd == (ssize_t)sizeof saved_wm, "ser-R2C-P0.2: backup valid work_meter.bin");
+    TX_CHECK(llb_wstm_write_file_atomic(wm_path, "BAD!", 4u, 0600u) == 0,
+             "ser-R2C-P0.2: plant truncated 4-byte work_meter.bin");
+    {
+      LlbOmegaCoordinator* bad_wm = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      TX_CHECK(bad_wm != NULL, "ser-R2C-P0.2: alloc bad_wm");
+      if (bad_wm) {
+        TX_CHECK(llb_wstm_cat_path(bad_wm->work_path, sizeof bad_wm->work_path, wm_path, "") == 0 &&
+                 llb_tx_load_work_meter(bad_wm) == LLB_TX_ERR_IO &&
+                 llb_tx_persist_work_meter_locked(bad_wm) == LLB_TX_ERR_IO,
+                 "ser-R2C-P0.2: truncated work_meter.bin fails closed in load & persist (LLB_TX_ERR_IO)!");
+        memset(bad_wm, 0, sizeof *bad_wm);
+        TX_CHECK(llb_omega_coord_open_or_init(bad_wm, &cfg) == LLB_TX_ERR_IO,
+                 "ser-R2C-P0.2: truncated work_meter.bin fails closed in open_or_init (LLB_TX_ERR_IO)!");
+        llb_omega_coord_close(bad_wm);
+        free(bad_wm);
+      }
+    }
+    TX_CHECK(llb_wstm_write_file_atomic(wm_path, saved_wm, sizeof saved_wm, 0600u) == 0,
+             "ser-R2C-P0.2: restore valid work_meter.bin");
   }
 
   // 6. Full Contiguous Commit-Chain Tamper & Gap Rejection (Astra §2.4 & §2.6)!
@@ -2012,9 +2155,9 @@ int main(int argc, char** argv) {
   printf("  [1] W4 v2 Multi-Proc Full GDN : %s | S0_hashed=%zu B (50.33 MiB) | shm_gdn=%zu B | sock_desc=%zu B | witness=%zu B\n",
          rep.w4_v2_passed ? "PASS" : "FAIL", rep.full_gdn_bytes_hashed,
          rep.shm_gdn_bytes, rep.socket_descriptor_bytes, rep.witness_wire_bytes);
-  printf("  [1b] 6-Seal & Foreign Sub     : %s (all 6 seals + 10 mutations + 6 foreign substitutions + /dev/shm isolation)\n",
+  printf("  [1b] 6-Seal & Foreign Sub     : %s (all 6 seals + 33 field/P0.1/CAS mutations + 6 foreign substitutions + /dev/shm isolation)\n",
          rep.six_seal_and_foreign_passed ? "PASS" : "FAIL");
-  printf("  [2] Serialization & Chain     : %s (1-owner prepare, no-replace link, pre-seal shm reap, counters, chain tamper)\n",
+  printf("  [2] Serialization & Chain     : %s (1-owner prepare, no-replace link, atomic shm_*.list, fail-closed IO, chain tamper)\n",
          rep.serialization_chain_passed ? "PASS" : "FAIL");
   printf("  [3a] 22-Boundary SIGKILL tmpfs: %d/%d PASS + true mid-UNDO/mid-REDO SIGKILL + IN_DOUBT PASS\n",
          rep.crash_tmpfs_passed, rep.crash_tmpfs_total);
