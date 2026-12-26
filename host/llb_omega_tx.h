@@ -1019,31 +1019,97 @@ static inline void llb_tx_sync_open_shm_list(const LlbOmegaCoordinator* c) {
   (void)llb_tx_write_shm_list_atomic(c, NULL);
 }
 
-static inline void llb_tx_unlink_shm_list_file(const char* list_path) {
+// Astra Round 2D P0.2: Fail closed on ANY open/stat/read/shm_unlink error on orphan `shm_*.list`!
+// NEVER unlink `.list` (or its sibling `.lock`) unless reading & reaping succeeded or file is ENOENT!
+static inline int llb_tx_unlink_shm_list_file(const char* list_path) {
   int fd = open(list_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd >= 0) {
-    char rbuf[4096];
-    ssize_t rn = read(fd, rbuf, sizeof(rbuf) - 1u);
-    close(fd);
-    if (rn > 0) {
-      rbuf[rn] = '\0';
-      char* cur = rbuf;
-      while (*cur) {
-        char* nl = strchr(cur, '\n');
-        if (nl) *nl = '\0';
-        if (cur[0] == '/') (void)shm_unlink(cur);
-        if (!nl) break;
-        cur = nl + 1;
-      }
-    }
+  if (fd < 0) {
+    return (errno == ENOENT) ? LLB_TX_OK : LLB_TX_ERR_IO;
   }
-  (void)unlink(list_path);
+  struct stat st;
+  char rbuf[(LLB_OMEGA_TX_MAX_SLOTS + 1u) * 112u + 1u];
+  if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+      (size_t)st.st_size >= sizeof(rbuf)) {
+    close(fd);
+    return LLB_TX_ERR_IO;
+  }
+  size_t want = (size_t)st.st_size;
+  size_t got = 0u;
+  while (got < want) {
+    ssize_t rn = read(fd, rbuf + got, want - got);
+    if (rn < 0) {
+      if (errno == EINTR) continue;
+      close(fd);
+      return LLB_TX_ERR_IO;
+    }
+    if (rn == 0) {
+      close(fd);
+      return LLB_TX_ERR_IO;
+    }
+    got += (size_t)rn;
+  }
+  close(fd);
+  rbuf[got] = '\0';
+  char* cur = rbuf;
+  while (*cur) {
+    char* nl = strchr(cur, '\n');
+    if (nl) *nl = '\0';
+    if (cur[0] == '/') {
+      if (shm_unlink(cur) != 0 && errno != ENOENT) return LLB_TX_ERR_IO;
+    }
+    if (!nl) break;
+    cur = nl + 1;
+  }
+  if (unlink(list_path) != 0 && errno != ENOENT) return LLB_TX_ERR_IO;
+  return LLB_TX_OK;
 }
 
-static inline void llb_tx_reap_orphan_shms(const LlbOmegaCoordinator* c) {
-  if (!c || !c->prepared_dir[0]) return;
+// Astra Round 2D P0.2: Acquire per-coordinator `shm_*.lock` under `world.lock` AND verify
+// post-flock inode identity (`st_nlink > 0` && `fstat == lstat`) so a concurrent reaper can
+// NEVER unlink our lock inode before we lock it!
+static inline int llb_tx_acquire_shm_lock_locked(LlbOmegaCoordinator* c) {
+  if (!c || !c->shm_lock_path[0] || !c->prepared_dir[0]) return LLB_TX_ERR_IO;
+  for (int attempt = 0; attempt < 4; attempt++) {
+    int fd = open(c->shm_lock_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return LLB_TX_ERR_IO;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      close(fd);
+      return LLB_TX_ERR_IO;
+    }
+    struct stat fst, pst;
+    if (fstat(fd, &fst) == 0 && lstat(c->shm_lock_path, &pst) == 0 &&
+        fst.st_nlink > 0 && fst.st_dev == pst.st_dev && fst.st_ino == pst.st_ino) {
+      if (llb_wstm_fsync_dir(c->prepared_dir) != 0) {
+        (void)unlink(c->shm_lock_path);
+        flock(fd, LOCK_UN);
+        close(fd);
+        return LLB_TX_ERR_IO;
+      }
+      c->shm_track_fd = fd;
+      return LLB_TX_OK;
+    }
+    flock(fd, LOCK_UN);
+    close(fd);
+  }
+  return LLB_TX_ERR_IO;
+}
+
+static inline void llb_tx_release_shm_lock(LlbOmegaCoordinator* c) {
+  if (!c || c->shm_track_fd < 0) return;
+  if (c->open_shm_path[0]) (void)unlink(c->open_shm_path);
+  if (c->shm_lock_path[0]) (void)unlink(c->shm_lock_path);
+  if (c->prepared_dir[0])  (void)llb_wstm_fsync_dir(c->prepared_dir);
+  flock(c->shm_track_fd, LOCK_UN);
+  close(c->shm_track_fd);
+  c->shm_track_fd = -1;
+}
+
+// Always called under `world.lock`! Preserves `.list` & `.lock` on any I/O failure and propagates LLB_TX_ERR_IO.
+static inline int llb_tx_reap_orphan_shms(const LlbOmegaCoordinator* c) {
+  if (!c || !c->prepared_dir[0]) return LLB_TX_ERR_IO;
   DIR* d = opendir(c->prepared_dir);
-  if (!d) return;
+  if (!d) return LLB_TX_ERR_IO;
+  int rc = LLB_TX_OK;
   int removed = 0;
   struct dirent* de;
   while ((de = readdir(d)) != NULL) {
@@ -1052,28 +1118,58 @@ static inline void llb_tx_reap_orphan_shms(const LlbOmegaCoordinator* c) {
       continue;
     }
     char lock_full[LLB_WSTM_MAX_FULLPATH];
-    if (snprintf(lock_full, sizeof lock_full, "%s/%s", c->prepared_dir, de->d_name) >= (int)sizeof lock_full) continue;
+    if (snprintf(lock_full, sizeof lock_full, "%s/%s", c->prepared_dir, de->d_name) >= (int)sizeof lock_full) {
+      rc = LLB_TX_ERR_IO;
+      continue;
+    }
     if (c->shm_lock_path[0] && strcmp(lock_full, c->shm_lock_path) == 0) continue;
     int lfd = open(lock_full, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
-    if (lfd < 0) continue;
+    if (lfd < 0) {
+      if (errno != ENOENT) rc = LLB_TX_ERR_IO;
+      continue;
+    }
     // Only reap if owning coordinator is DEAD (flock LOCK_EX | LOCK_NB succeeds)!
     if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+      int ferr = errno;
+      close(lfd);
+      if (ferr != EWOULDBLOCK && ferr != EAGAIN) rc = LLB_TX_ERR_IO;
+      continue;
+    }
+    struct stat fst, pst;
+    if (fstat(lfd, &fst) != 0 || lstat(lock_full, &pst) != 0 ||
+        fst.st_nlink == 0 || fst.st_dev != pst.st_dev || fst.st_ino != pst.st_ino) {
+      flock(lfd, LOCK_UN);
       close(lfd);
       continue;
     }
     char list_full[LLB_WSTM_MAX_FULLPATH];
     size_t stem_len = nl - 5u;
     if (snprintf(list_full, sizeof list_full, "%s/%.*s.list",
-                 c->prepared_dir, (int)stem_len, de->d_name) < (int)sizeof list_full) {
-      llb_tx_unlink_shm_list_file(list_full);
+                 c->prepared_dir, (int)stem_len, de->d_name) >= (int)sizeof list_full) {
+      rc = LLB_TX_ERR_IO;
+      flock(lfd, LOCK_UN);
+      close(lfd);
+      continue;
     }
-    (void)unlink(lock_full);
+    int lrc = llb_tx_unlink_shm_list_file(list_full);
+    if (lrc != LLB_TX_OK) {
+      // Preserve BOTH `.list` AND `.lock` so orphan tracking is NEVER discarded on I/O failure!
+      rc = lrc;
+      flock(lfd, LOCK_UN);
+      close(lfd);
+      continue;
+    }
+    if (unlink(lock_full) != 0 && errno != ENOENT) {
+      rc = LLB_TX_ERR_IO;
+    } else {
+      removed = 1;
+    }
     flock(lfd, LOCK_UN);
     close(lfd);
-    removed = 1;
   }
   closedir(d);
-  if (removed) (void)llb_wstm_fsync_dir(c->prepared_dir);
+  if (removed && llb_wstm_fsync_dir(c->prepared_dir) != 0) rc = LLB_TX_ERR_IO;
+  return rc;
 }
 
 static inline void llb_tx_release_prep_lock(LlbOmegaTx* tx) {
@@ -1502,7 +1598,7 @@ static inline int llb_omega_tx_recover_locked(LlbOmegaCoordinator* c) {
     if (c->slots[i] && c->slots[i]->state != TX_FREE) llb_tx_slot_cleanup(c, c->slots[i]);
   }
   if (llb_tx_load_work_meter(c) != LLB_TX_OK) return LLB_TX_ERR_IO;
-  llb_tx_reap_orphan_shms(c);
+  if (llb_tx_reap_orphan_shms(c) != LLB_TX_OK) return LLB_TX_ERR_IO;
   llb_tx_reap_orphan_tmp_commits(c);
 
   LlbOmegaCommitRecord latest;
@@ -1665,12 +1761,6 @@ static inline int llb_omega_coord_open_or_init(
                c->boot_id.bytes[2], c->boot_id.bytes[3]) >= (int)sizeof c->open_shm_path) {
     return LLB_TX_ERR_IO;
   }
-  c->shm_track_fd = open(c->shm_lock_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-  if (c->shm_track_fd < 0 || flock(c->shm_track_fd, LOCK_EX | LOCK_NB) != 0 ||
-      llb_wstm_fsync_dir(c->prepared_dir) != 0) {
-    if (c->shm_track_fd >= 0) { close(c->shm_track_fd); c->shm_track_fd = -1; }
-    return LLB_TX_ERR_IO;
-  }
 
   if (llb_cont_pool_init(&c->cont_pool, cfg->cont_capacity ? cfg->cont_capacity : 64u) != LLB_CONT_OK) {
     return LLB_TX_ERR_OOM;
@@ -1715,23 +1805,32 @@ static inline int llb_omega_coord_open_or_init(
     llb_wstm_prepared_init(&c->slots[i]->wstm_prep);
   }
 
-  // Astra Round 2 §2.6: Acquire raw `world.lock` BEFORE discovering existing authority vs genesis!
+  // Astra Round 2 §2.6 + Round 2D P0.2: Acquire raw `world.lock` BEFORE creating `shm_*.lock`
+  // or discovering authority, serializing lock creation against concurrent orphan-shm recovery!
   int lfd = llb_wstm_lock_raw(&c->world_stm);
   if (lfd < 0) return LLB_TX_ERR_IO;
+
+  if (llb_tx_acquire_shm_lock_locked(c) != LLB_TX_OK) {
+    llb_wstm_unlock(lfd);
+    return LLB_TX_ERR_IO;
+  }
 
   LlbOmegaCommitRecord existing;
   int have_commit = 0;
   if (llb_tx_find_latest_commit(c, &existing, &have_commit) != 0) {
+    llb_tx_release_shm_lock(c);
     llb_wstm_unlock(lfd);
     return LLB_TX_ERR_IO;
   }
   if (have_commit) {
     int rrc = llb_omega_tx_recover_locked(c);
+    if (rrc != LLB_TX_OK) llb_tx_release_shm_lock(c);
     llb_wstm_unlock(lfd);
     return rrc;
   }
 
   // Genuinely new genesis workspace -> create epoch 1 atomically under `world.lock`!
+  int irc = LLB_TX_OK;
   LlbOmegaCommitRecord gen;
   memset(&gen, 0, sizeof gen);
   gen.magic              = LLB_OMEGA_COMMIT_MAGIC;
@@ -1744,8 +1843,7 @@ static inline int llb_omega_coord_open_or_init(
   gen.winning_next_token = cfg->initial_next_token;
   gen.rng_counter        = 1ULL;
   if (llb_wstm_merkle_dir(c->world_stm.base_dir, gen.target_world_cid.bytes) != 0) {
-    llb_wstm_unlock(lfd);
-    return LLB_TX_ERR_IO;
+    irc = LLB_TX_ERR_IO; goto fail_genesis;
   }
   gen.base_world_cid = gen.target_world_cid;
 
@@ -1757,35 +1855,32 @@ static inline int llb_omega_coord_open_or_init(
   llb_tx_compute_kv_state_cid(c->kv_len, c->kv_row_stride, c->kv_tokens, c->kv_bytes, &gen.next_kv_root);
   gen.prev_kv_root = gen.next_kv_root;
   if (llb_tx_persist_kv_snapshot(c, c->kv_len, c->kv_tokens, c->kv_bytes, &gen.kv_obj_cid, NULL) != LLB_TX_OK) {
-    llb_wstm_unlock(lfd);
-    return LLB_TX_ERR_IO;
+    irc = LLB_TX_ERR_IO; goto fail_genesis;
   }
 
   llb_tx_compute_gdn_state_cid(c->gdn_enabled, c->gdn_S0, c->gdn_S0_bytes, &gen.next_gdn_root);
   gen.prev_gdn_root = gen.next_gdn_root;
   if (c->gdn_enabled) {
     if (llb_tx_obj_put(c, c->gdn_S0, c->gdn_S0_bytes, &gen.gdn_base_obj_cid, NULL) != LLB_TX_OK) {
-      llb_wstm_unlock(lfd);
-      return LLB_TX_ERR_IO;
+      irc = LLB_TX_ERR_IO; goto fail_genesis;
     }
   }
 
   if (llb_compute_evidence_store_cid(&c->evidence_store, &gen.merged_evidence_cid) != OECP2_OK ||
       llb_tx_obj_put(c, &c->evidence_store, sizeof c->evidence_store, &gen.merged_ev_obj_cid, NULL) != LLB_TX_OK) {
-    llb_wstm_unlock(lfd);
-    return LLB_TX_ERR_IO;
+    irc = LLB_TX_ERR_IO; goto fail_genesis;
   }
   gen.prev_evidence_cid  = gen.merged_evidence_cid;
   gen.delta_evidence_cid = gen.merged_evidence_cid;
 
   {
     LlbOmegaRegistryDisk* grd = (LlbOmegaRegistryDisk*)calloc(1u, sizeof(LlbOmegaRegistryDisk));
-    if (!grd) { llb_wstm_unlock(lfd); return LLB_TX_ERR_OOM; }
+    if (!grd) { irc = LLB_TX_ERR_OOM; goto fail_genesis; }
     size_t grd_sz = 0u;
     llb_tx_build_registry_disk(c->proof_dag, NULL, 0u, grd, &grd_sz, &gen.registry_cid);
     int rprc = llb_tx_obj_put(c, grd, grd_sz, &gen.registry_obj_cid, NULL);
     free(grd);
-    if (rprc != LLB_TX_OK) { llb_wstm_unlock(lfd); return LLB_TX_ERR_IO; }
+    if (rprc != LLB_TX_OK) { irc = LLB_TX_ERR_IO; goto fail_genesis; }
   }
 
   LlbContinuationManifest gm;
@@ -1806,11 +1901,12 @@ static inline int llb_omega_coord_open_or_init(
   char cpath[LLB_WSTM_MAX_FULLPATH];
   if (llb_tx_commit_path(c, 1ULL, cpath, sizeof cpath) != 0 ||
       llb_wstm_write_file_atomic(cpath, &gen, sizeof gen, 0600u) != 0) {
-    llb_wstm_unlock(lfd);
-    return LLB_TX_ERR_IO;
+    irc = LLB_TX_ERR_IO; goto fail_genesis;
   }
-  int irc = llb_tx_install_from_commit(c, &gen);
+  irc = llb_tx_install_from_commit(c, &gen);
   if (irc == LLB_TX_OK) irc = llb_tx_persist_work_meter_locked(c);
+fail_genesis:
+  if (irc != LLB_TX_OK) llb_tx_release_shm_lock(c);
   llb_wstm_unlock(lfd);
   return irc;
 }
@@ -1824,14 +1920,7 @@ static inline void llb_omega_coord_close(LlbOmegaCoordinator* c) {
       c->slots[i] = NULL;
     }
   }
-  if (c->shm_track_fd >= 0) {
-    if (c->open_shm_path[0]) (void)unlink(c->open_shm_path);
-    if (c->shm_lock_path[0]) (void)unlink(c->shm_lock_path);
-    if (c->prepared_dir[0])  (void)llb_wstm_fsync_dir(c->prepared_dir);
-    flock(c->shm_track_fd, LOCK_UN);
-    close(c->shm_track_fd);
-    c->shm_track_fd = -1;
-  }
+  llb_tx_release_shm_lock(c);
   free(c->gdn_S0);     c->gdn_S0 = NULL;
   free(c->proof_dag);  c->proof_dag = NULL;
   llb_cont_pool_free(&c->cont_pool);

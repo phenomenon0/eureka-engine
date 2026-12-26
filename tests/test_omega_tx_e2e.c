@@ -1388,9 +1388,11 @@ static void suite2_serialization_and_chain_integrity(C6TxReport* rep, const char
       if (post_fd >= 0) { close(post_fd); shm_unlink(orphan_shm); }
       // Confirm atomic shm_*.lock + shm_*.list exist cleanly on open branch and leave ZERO artifacts on close!
       if (reop) {
-        struct stat st_l, st_f;
-        TX_CHECK(lstat(reop->shm_lock_path, &st_l) == 0,
-                 "ser-R2C-P0.2: dedicated flock-held shm_*.lock exists while coordinator is open");
+        struct stat st_l, st_f, st_fd;
+        TX_CHECK(lstat(reop->shm_lock_path, &st_l) == 0 &&
+                 fstat(reop->shm_track_fd, &st_fd) == 0 &&
+                 st_fd.st_nlink > 0 && st_fd.st_dev == st_l.st_dev && st_fd.st_ino == st_l.st_ino,
+                 "ser-R2D-P0.2: flock-held shm_*.lock matches live visible inode (st_nlink>0, dev/ino exact)");
         TxHandle h_shm;
         memset(&h_shm, 0, sizeof h_shm);
         LlbOmegaBranchSpec sp_shm = { 9u, 0u, 8u, 1ULL, llb_cid_zero(), 1u };
@@ -1406,6 +1408,94 @@ static void suite2_serialization_and_chain_integrity(C6TxReport* rep, const char
         TX_CHECK(lstat(saved_lock, &st_l) != 0 && errno == ENOENT,
                  "ser-R2C-P0.2: shm_*.lock cleaned up on coord_close (0 leftovers!)");
       }
+    }
+  }
+
+  // 5a-R2D. Astra Round 2D P0.2: Failed orphan `shm_*.list` reads preserve `.list` & `.lock`
+  //         and propagate LLB_TX_ERR_IO + concurrent `open_or_init` serializes `shm_*.lock` under `world.lock`!
+  {
+    char orphan_lk[LLB_WSTM_MAX_FULLPATH], orphan_ls[LLB_WSTM_MAX_FULLPATH];
+    TX_CHECK(llb_wstm_cat_path(orphan_lk, sizeof orphan_lk, mdir, "/prepared/shm_999999_deadbeef.lock") == 0 &&
+             llb_wstm_cat_path(orphan_ls, sizeof orphan_ls, mdir, "/prepared/shm_999999_deadbeef.list") == 0,
+             "ser-R2D-P0.2: orphan paths");
+    // (a) Unreadable regular `.list` (chmod 0000 when non-root) OR symlink (ELOOP even as root)!
+    TX_CHECK(llb_wstm_write_file_atomic(orphan_lk, "", 0u, 0600u) == 0 &&
+             symlink("/dev/null", orphan_ls) == 0,
+             "ser-R2D-P0.2: plant orphan .lock + symlink .list (ELOOP)");
+    {
+      LlbOmegaCoordinator* fail_c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      struct stat st_lk, st_ls;
+      TX_CHECK(fail_c && llb_omega_coord_open_or_init(fail_c, &cfg) == LLB_TX_ERR_IO &&
+               lstat(orphan_lk, &st_lk) == 0 && lstat(orphan_ls, &st_ls) == 0,
+               "ser-R2D-P0.2: symlink/open-fail orphan .list returns LLB_TX_ERR_IO AND preserves BOTH .list & .lock!");
+      if (fail_c) { llb_omega_coord_close(fail_c); free(fail_c); }
+    }
+    unlink(orphan_ls);
+
+    // (b) Non-regular directory `.list` -> preserves BOTH `.list` & `.lock` and returns LLB_TX_ERR_IO!
+    TX_CHECK(mkdir(orphan_ls, 0700) == 0, "ser-R2D-P0.2: plant dir orphan .list");
+    {
+      LlbOmegaCoordinator* fail_c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      struct stat st_lk, st_ls;
+      TX_CHECK(fail_c && llb_omega_coord_open_or_init(fail_c, &cfg) == LLB_TX_ERR_IO &&
+               lstat(orphan_lk, &st_lk) == 0 && lstat(orphan_ls, &st_ls) == 0,
+               "ser-R2D-P0.2: non-regular dir orphan .list returns LLB_TX_ERR_IO AND preserves BOTH .list & .lock!");
+      if (fail_c) { llb_omega_coord_close(fail_c); free(fail_c); }
+    }
+    rmdir(orphan_ls);
+
+    // (c) chmod 0000 regular `.list` (EACCES when non-root) -> preserves BOTH `.list` & `.lock`, then chmod 0600 reaps both!
+    TX_CHECK(llb_wstm_write_file_atomic(orphan_ls, "/llb_c6_nonexistent_probe\n", 26u, 0600u) == 0,
+             "ser-R2D-P0.2: plant regular orphan .list");
+    if (geteuid() != 0) {
+      TX_CHECK(chmod(orphan_ls, 0000) == 0, "ser-R2D-P0.2: chmod 0000 orphan .list");
+      LlbOmegaCoordinator* fail_c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      struct stat st_lk, st_ls;
+      TX_CHECK(fail_c && llb_omega_coord_open_or_init(fail_c, &cfg) == LLB_TX_ERR_IO &&
+               lstat(orphan_lk, &st_lk) == 0 && lstat(orphan_ls, &st_ls) == 0,
+               "ser-R2D-P0.2: EACCES orphan .list returns LLB_TX_ERR_IO AND preserves BOTH .list & .lock!");
+      if (fail_c) { llb_omega_coord_close(fail_c); free(fail_c); }
+      TX_CHECK(chmod(orphan_ls, 0600) == 0, "ser-R2D-P0.2: restore 0600 on orphan .list");
+    }
+    // Once readable again, recovery reaps BOTH `.list` and `.lock` cleanly!
+    {
+      LlbOmegaCoordinator* ok_c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      struct stat st_lk, st_ls;
+      TX_CHECK(ok_c && llb_omega_coord_open_or_init(ok_c, &cfg) == LLB_TX_OK &&
+               lstat(orphan_lk, &st_lk) != 0 && errno == ENOENT &&
+               lstat(orphan_ls, &st_ls) != 0 && errno == ENOENT,
+               "ser-R2D-P0.2: readable orphan .list & .lock cleanly reaped on next open_or_init!");
+      if (ok_c) { llb_omega_coord_close(ok_c); free(ok_c); }
+    }
+
+    // (d) Concurrent multi-process open_or_init race: 4 sibling processes open simultaneously ->
+    //     EVERY process gets a visible locked `shm_*.lock` matching its own fd inode (`st_nlink > 0`)!
+    {
+      pid_t kids[4] = { -1, -1, -1, -1 };
+      for (int i = 0; i < 4; i++) {
+        kids[i] = fork();
+        if (kids[i] == 0) {
+          LlbOmegaCoordinator* kc = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+          if (!kc || llb_omega_coord_open_or_init(kc, &cfg) != LLB_TX_OK) _exit(20 + i);
+          struct stat fst, pst;
+          int ok = (kc->shm_track_fd >= 0 &&
+                    fstat(kc->shm_track_fd, &fst) == 0 &&
+                    lstat(kc->shm_lock_path, &pst) == 0 &&
+                    fst.st_nlink > 0 && fst.st_dev == pst.st_dev && fst.st_ino == pst.st_ino);
+          llb_omega_coord_close(kc);
+          free(kc);
+          _exit(ok ? 0 : (30 + i));
+        }
+      }
+      int all_ok = 1;
+      for (int i = 0; i < 4; i++) {
+        int st = 0;
+        if (kids[i] <= 0 || waitpid(kids[i], &st, 0) != kids[i] || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+          all_ok = 0;
+        }
+      }
+      TX_CHECK(all_ok,
+               "ser-R2D-P0.2: 4-way concurrent open_or_init preserves visible locked shm_*.lock inode for ALL owners!");
     }
   }
 
