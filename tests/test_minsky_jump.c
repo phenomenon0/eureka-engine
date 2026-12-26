@@ -539,6 +539,130 @@ static void test_bpe_json_filter_and_escaping(void) {
   CHECK(llb_mj_atomic_tok_span_fits(1, 16, 0) == 0);
 }
 
+static void test_transactional_taint_rollback(void) {
+  // Astra Round 0 §1.3 regression: tainted register writes inside llb_mj_collect_forced()
+  // followed by forced-span overflow / loop-limit / arithmetic error MUST restore ALL
+  // visible LlbMinskyVM state bit-for-bit (including vm->R_taint_mask)!
+
+  // Case A: Active frame is tainted; SET_IMM, INC, DECJZ mutate previously clean registers,
+  // then LITERAL triggers LLB_MJ_ERR_OVERFLOW.
+  LlbMinskyJump prog;
+  llb_mj_init(&prog);
+  int32_t n0 = llb_mj_add_set_imm(&prog, 2, 99, -1);
+  int32_t n1 = llb_mj_add_inc(&prog, 3, -1);
+  int32_t n2 = llb_mj_add_decjz(&prog, 4, -1, -1);
+  int32_t n3 = llb_mj_add_literal_str(&prog, byte_encode, NULL, "overflow_payload", -1);
+  int32_t n4 = llb_mj_add_halt(&prog);
+  llb_mj_patch_next(&prog, n0, n1);
+  llb_mj_patch_next(&prog, n1, n2);
+  llb_mj_patch_next(&prog, n2, n3);
+  llb_mj_patch_next_z(&prog, n2, n4);
+  llb_mj_patch_next(&prog, n3, n4);
+
+  LlbMinskyVM vm;
+  llb_minsky_vm_init(&vm);
+  CHECK(llb_minsky_set(&vm, 0, 123) == LLB_MR_OK);
+  CHECK(llb_minsky_set(&vm, 4, 5) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_taint_reg(&vm, 0) == LLB_MR_OK);
+  CHECK(llb_minsky_meta_push(&vm, 64, 0, 7u, (1u << 2) | (1u << 3) | (1u << 4)) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  CHECK(vm.R_taint_mask == (1u << 0));
+
+  LlbMjExec ex;
+  llb_mj_exec_init(&ex, 0);
+
+  LlbMinskyVM vm_snap;
+  LlbMjExec   ex_snap;
+  memcpy(&vm_snap, &vm, sizeof(vm_snap));
+  memcpy(&ex_snap, &ex, sizeof(ex_snap));
+
+  int32_t tiny[4];
+  int n_out = -1;
+  CHECK(llb_mj_collect_forced(&prog, &vm, &ex, byte_encode, NULL, tiny, 4, &n_out) == LLB_MJ_ERR_OVERFLOW);
+  CHECK(n_out == 0);
+  CHECK(vm.R_taint_mask == (1u << 0));
+  CHECK(memcmp(&vm, &vm_snap, sizeof(vm)) == 0);
+  CHECK(memcmp(&ex, &ex_snap, sizeof(ex)) == 0);
+
+  // Case B: Untainted frame, but R[0] is tainted; ADD propagates taint into R[5],
+  // SUB propagates taint into R[6], then LITERAL overflows -> R_taint_mask MUST roll back!
+  llb_mj_free(&prog);
+  llb_mj_init(&prog);
+  int32_t b0 = llb_mj_add_add(&prog, 5, 0, -1);
+  int32_t b1 = llb_mj_add_sub(&prog, 6, 5, -1);
+  int32_t b2 = llb_mj_add_literal_str(&prog, byte_encode, NULL, "0123456789", -1);
+  int32_t b3 = llb_mj_add_halt(&prog);
+  llb_mj_patch_next(&prog, b0, b1);
+  llb_mj_patch_next(&prog, b1, b2);
+  llb_mj_patch_next(&prog, b2, b3);
+
+  llb_minsky_vm_reset(&vm);
+  CHECK(llb_minsky_set(&vm, 0, 42) == LLB_MR_OK);
+  CHECK(llb_minsky_set(&vm, 5, 10) == LLB_MR_OK);
+  CHECK(llb_minsky_set(&vm, 6, 100) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_taint_reg(&vm, 0) == LLB_MR_OK);
+  CHECK(vm.R_taint_mask == (1u << 0));
+
+  llb_mj_exec_init(&ex, 0);
+  memcpy(&vm_snap, &vm, sizeof(vm_snap));
+  memcpy(&ex_snap, &ex, sizeof(ex_snap));
+
+  CHECK(llb_mj_collect_forced(&prog, &vm, &ex, byte_encode, NULL, tiny, 4, &n_out) == LLB_MJ_ERR_OVERFLOW);
+  CHECK(vm.R_taint_mask == (1u << 0));
+  CHECK(memcmp(&vm, &vm_snap, sizeof(vm)) == 0);
+  CHECK(memcmp(&ex, &ex_snap, sizeof(ex)) == 0);
+
+  // Retry with adequate buffer -> succeeds and legitimately taints R[5] and R[6]!
+  int32_t big[32];
+  CHECK(llb_mj_collect_forced(&prog, &vm, &ex, byte_encode, NULL, big, 32, &n_out) == LLB_MJ_OK);
+  CHECK(n_out == 10 && ex.halted == 1);
+  CHECK(vm.R[5] == 52 && vm.R[6] == 48);
+  CHECK(vm.R_taint_mask == ((1u << 0) | (1u << 5) | (1u << 6)));
+
+  // Case C (Astra Round 1A §1.2): Tainted register write followed by arithmetic INT64_MAX overflow
+  // (LLB_MJ_ERR_REG) -> MUST restore R_taint_mask and all VM state bit-for-bit!
+  llb_mj_free(&prog);
+  llb_mj_init(&prog);
+  int32_t c0 = llb_mj_add_set_imm(&prog, 7, 1234, -1); // taints R[7] in tainted frame
+  int32_t c1 = llb_mj_add_add(&prog, 8, 9, -1);        // overflows INT64_MAX + 1 -> LLB_MJ_ERR_REG
+  int32_t c2 = llb_mj_add_halt(&prog);
+  llb_mj_patch_next(&prog, c0, c1);
+  llb_mj_patch_next(&prog, c1, c2);
+
+  llb_minsky_vm_reset(&vm);
+  CHECK(llb_minsky_set(&vm, 8, INT64_MAX) == LLB_MR_OK);
+  CHECK(llb_minsky_set(&vm, 9, 1) == LLB_MR_OK);
+  CHECK(llb_minsky_meta_push(&vm, 32, 0, 9u, 0xFFFFFFFFu) == LLB_MR_OK);
+  CHECK(llb_minsky_vm_mark_frame_tainted(&vm) == LLB_MR_OK);
+  llb_mj_exec_init(&ex, 0);
+  memcpy(&vm_snap, &vm, sizeof(vm_snap));
+  memcpy(&ex_snap, &ex, sizeof(ex_snap));
+
+  CHECK(llb_mj_collect_forced(&prog, &vm, &ex, byte_encode, NULL, big, 32, &n_out) == LLB_MJ_ERR_REG);
+  CHECK(vm.R_taint_mask == 0u);
+  CHECK(memcmp(&vm, &vm_snap, sizeof(vm)) == 0);
+  CHECK(memcmp(&ex, &ex_snap, sizeof(ex)) == 0);
+
+  // Case D (Astra Round 1A §1.2): Tainted register self-loop hitting LLB_MJ_ERR_LOOP_LIMIT ->
+  // MUST restore R_taint_mask and all VM state bit-for-bit!
+  llb_mj_free(&prog);
+  llb_mj_init(&prog);
+  prog.max_cpu_steps = 16u;
+  int32_t d0 = llb_mj_add_inc(&prog, 10, 0); // self-loop tainting & incrementing R[10]
+  CHECK(d0 == 0);
+  llb_mj_exec_init(&ex, 0);
+  memcpy(&vm_snap, &vm, sizeof(vm_snap));
+  memcpy(&ex_snap, &ex, sizeof(ex_snap));
+
+  CHECK(llb_mj_collect_forced(&prog, &vm, &ex, byte_encode, NULL, big, 32, &n_out) == LLB_MJ_ERR_LOOP_LIMIT);
+  CHECK(vm.R_taint_mask == 0u);
+  CHECK(memcmp(&vm, &vm_snap, sizeof(vm)) == 0);
+  CHECK(memcmp(&ex, &ex_snap, sizeof(ex)) == 0);
+
+  llb_mj_free(&prog);
+  llb_minsky_vm_free(&vm);
+}
+
 int main(void) {
   test_lifecycle_and_null_guards();
   test_coalesced_utf8_and_mixed_literals();
@@ -549,6 +673,7 @@ int main(void) {
   test_nested_depth_tracking();
   test_exact_decjz_budget_and_wrapup();
   test_transactional_overflow_and_loop_limit();
+  test_transactional_taint_rollback();
   test_bpe_json_filter_and_escaping();
 
   printf("test_minsky_jump: %d checks, %d failures\n", g_checks, g_fails);
