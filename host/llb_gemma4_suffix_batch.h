@@ -16,6 +16,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifndef LLB_G4_SUFFIX_CPU_ONLY
@@ -91,6 +92,148 @@ static inline float g4_agency_band_weight(int layer, int l_min, int l_max, float
   if (layer < l_min || layer > l_max || sigma <= 0.0f) return 0.0f;
   float dl = (float)layer - mu;
   return expf(-0.5f * (dl * dl) / (sigma * sigma));
+}
+
+static inline uint16_t g4_suffix_f2bf16(float f) {
+  uint32_t u = 0;
+  memcpy(&u, &f, 4);
+  if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0x7FC0u;
+  uint32_t r = u + 0x7FFFu + ((u >> 16) & 1u);
+  return (uint16_t)(r >> 16);
+}
+
+static inline float g4_suffix_bf162f(uint16_t b) {
+  uint32_t u = (uint32_t)b << 16;
+  float f = 0.0f;
+  memcpy(&f, &u, 4);
+  return f;
+}
+
+static inline int32_t g4_suffix_bf16_to_ord(uint16_t b) {
+  uint16_t mag = (uint16_t)(b & 0x7FFFu);
+  if (mag == 0u) return 0;
+  return (b & 0x8000u) ? -(int32_t)mag : (int32_t)mag;
+}
+
+static inline uint16_t g4_suffix_ord_to_bf16(int32_t ord) {
+  if (ord == 0) return 0u;
+  return (ord > 0) ? (uint16_t)ord : (uint16_t)(0x8000u | (uint32_t)(-ord));
+}
+
+static inline uint16_t g4_suffix_f2bf16_cap(float f, uint16_t bmax) {
+  if (!isfinite(f)) return 0u;
+  uint16_t b = g4_suffix_f2bf16(f);
+  uint16_t mag = (uint16_t)(b & 0x7FFFu);
+  if (mag == 0u) return 0u;
+  if (mag > bmax) b = (uint16_t)((b & 0x8000u) | bmax);
+  return b;
+}
+
+// Pure-CPU exact Euclidean projection onto {v : |v_e| <= floor_bf16(max_abs), sum(v_e) == 0}
+// followed by discrete BF16 sum-balancing so EVERY stored BF16 entry strictly satisfies
+// |bf16(dst[e])| <= max_abs AND |mean(bf16(dst))| is driven to exact zero (or <= 0.5 ULP / E).
+static inline int g4_agency_project_repulsive_layer_bf16_cpu(
+    const float* r_fail, const float* r_base, int E, float scale, float max_abs, uint16_t* dst) {
+  if (!r_fail || !r_base || !dst || E <= 0 || !isfinite(scale) || !isfinite(max_abs) || max_abs <= 0.0f) {
+    return -1;
+  }
+  memset(dst, 0, (size_t)E * sizeof(uint16_t));
+  if (scale == 0.0f) return 0;
+
+  // Largest BF16 value strictly <= max_abs (never exceeds requested max_abs after rounding!).
+  uint16_t bmax = g4_suffix_f2bf16(max_abs);
+  if (g4_suffix_bf162f(bmax) > max_abs && (bmax & 0x7FFFu) > 0u) bmax--;
+  double cap = (double)g4_suffix_bf162f(bmax);
+  if (cap <= 0.0) return 0;
+
+  double* raw  = (double*)malloc((size_t)E * sizeof(double));
+  double* proj = (double*)malloc((size_t)E * sizeof(double));
+  if (!raw || !proj) { free(raw); free(proj); return -1; }
+
+  double mean0 = 0.0;
+  for (int e = 0; e < E; e++) {
+    double d = (isfinite(r_fail[e]) && isfinite(r_base[e])) ? ((double)r_fail[e] - (double)r_base[e]) : 0.0;
+    raw[e] = d;
+    mean0 += d;
+  }
+  mean0 /= (double)E;
+
+  double lo = 1e300, hi = -1e300;
+  for (int e = 0; e < E; e++) {
+    raw[e] = (double)scale * (raw[e] - mean0);
+    if (raw[e] < lo) lo = raw[e];
+    if (raw[e] > hi) hi = raw[e];
+  }
+
+  // Exact FP64 bisection on f(lam) = sum_e clamp(raw[e] - lam, -cap, +cap) == 0.
+  double lam_lo = lo - cap, lam_hi = hi + cap;
+  for (int it = 0; it < 60; it++) {
+    double mid = 0.5 * (lam_lo + lam_hi);
+    double s = 0.0;
+    for (int e = 0; e < E; e++) {
+      double v = raw[e] - mid;
+      if (v >  cap) v =  cap;
+      if (v < -cap) v = -cap;
+      s += v;
+    }
+    if (s > 0.0) lam_lo = mid; else lam_hi = mid;
+  }
+  double lam = 0.5 * (lam_lo + lam_hi);
+  for (int e = 0; e < E; e++) {
+    double v = raw[e] - lam;
+    if (v >  cap) v =  cap;
+    if (v < -cap) v = -cap;
+    proj[e] = v;
+    dst[e] = g4_suffix_f2bf16_cap((float)v, bmax);
+  }
+
+  // Post-BF16 discrete sum-balancing strictly inside [-bmax, +bmax]:
+  //   1) 1-ULP nudges reduce rounding sum to <= 0.5 ULP;
+  //   2) Residual absorption into a small-magnitude entry drives exact BF16 sum to 0.0!
+  int32_t max_ord = (int32_t)(bmax & 0x7FFFu);
+  for (int iter = 0; iter < 512; iter++) {
+    double s = 0.0;
+    for (int e = 0; e < E; e++) s += (double)g4_suffix_bf162f(dst[e]);
+    double abs_s = fabs(s);
+    if (abs_s == 0.0) break;
+
+    int best_e = -1;
+    uint16_t best_b = 0u;
+    double best_rem = abs_s;
+    double best_dist = 1e300;
+    int dir = (s > 0.0) ? -1 : 1;
+
+    for (int e = 0; e < E; e++) {
+      double cur_v = (double)g4_suffix_bf162f(dst[e]);
+      int32_t ord = g4_suffix_bf16_to_ord(dst[e]);
+      int32_t nord = ord + dir;
+      if (nord >= -max_ord && nord <= max_ord) {
+        uint16_t cb = g4_suffix_ord_to_bf16(nord);
+        double cv = (double)g4_suffix_bf162f(cb);
+        double rem = fabs(s + (cv - cur_v));
+        double dist = fabs(cv - proj[e]);
+        if (rem < best_rem - 1e-30 || (fabs(rem - best_rem) <= 1e-30 && dist < best_dist)) {
+          best_rem = rem; best_dist = dist; best_e = e; best_b = cb;
+        }
+      }
+      if (abs_s <= 0.02 * cap) {
+        uint16_t ab = g4_suffix_f2bf16_cap((float)(cur_v - s), bmax);
+        double av = (double)g4_suffix_bf162f(ab);
+        double rem = fabs(s + (av - cur_v));
+        double dist = fabs(av - proj[e]);
+        if (dist <= 0.04 * cap &&
+            (rem < best_rem - 1e-30 || (fabs(rem - best_rem) <= 1e-30 && dist < best_dist))) {
+          best_rem = rem; best_dist = dist; best_e = e; best_b = ab;
+        }
+      }
+    }
+    if (best_e < 0 || best_rem >= abs_s) break;
+    dst[best_e] = best_b;
+  }
+
+  free(raw);
+  free(proj);
+  return 0;
 }
 
 // ---- Per-Step Telemetry Snapshot --------------------------------------------
@@ -511,41 +654,17 @@ static inline int g4_agency_compile_repulsive_bias(
   int E = (int)sb->agency.n_expert;
   size_t n_elems = (size_t)L * (size_t)E;
   uint16_t* h_pol = (uint16_t*)calloc(n_elems, sizeof(uint16_t));
-  float* tmp = (float*)malloc((size_t)E * sizeof(float));
-  if (!h_pol || !tmp) { free(h_pol); free(tmp); return -1; }
+  if (!h_pol) return -1;
 
   for (int il = 0; il < L; il++) {
     float wl = g4_agency_band_weight(il, l_min, l_max, mu, sigma);
     if (wl == 0.0f || eta == 0.0f) continue;
     const float* rf = r_fail + (size_t)il * (size_t)E;
     const float* rb = r_base + (size_t)il * (size_t)E;
-    double mean = 0.0;
-    for (int e = 0; e < E; e++) {
-      float d = (isfinite(rf[e]) && isfinite(rb[e])) ? (rf[e] - rb[e]) : 0.0f;
-      tmp[e] = d;
-      mean += (double)d;
-    }
-    mean /= (double)E;
-    for (int e = 0; e < E; e++) {
-      tmp[e] = -eta * wl * (float)((double)tmp[e] - mean);
-    }
-    // Alternating projection onto {v : |v_e| <= max_abs, mean(v) == 0}
-    for (int it = 0; it < 8; it++) {
-      double s = 0.0;
-      for (int e = 0; e < E; e++) {
-        if (tmp[e] >  max_abs) tmp[e] =  max_abs;
-        if (tmp[e] < -max_abs) tmp[e] = -max_abs;
-        s += (double)tmp[e];
-      }
-      double m = s / (double)E;
-      for (int e = 0; e < E; e++) tmp[e] = (float)((double)tmp[e] - m);
-    }
     uint16_t* dst = h_pol + (size_t)il * (size_t)E;
-    for (int e = 0; e < E; e++) {
-      float v = tmp[e];
-      if (v >  max_abs) v =  max_abs;
-      if (v < -max_abs) v = -max_abs;
-      dst[e] = g4_host_f2bf16(v);
+    if (g4_agency_project_repulsive_layer_bf16_cpu(rf, rb, E, -eta * wl, max_abs, dst) != 0) {
+      free(h_pol);
+      return -1;
     }
   }
 
@@ -555,7 +674,6 @@ static inline int g4_agency_compile_repulsive_bias(
   int rc = (cuMemcpyHtoDAsync(dst_d, h_pol, n_elems * sizeof(uint16_t), st) == CUDA_SUCCESS &&
             cuStreamSynchronize(st) == CUDA_SUCCESS) ? 0 : -1;
   free(h_pol);
-  free(tmp);
   return rc;
 }
 
