@@ -60,7 +60,7 @@ _Static_assert(sizeof(LlbExecPlan)     == 408, "LlbExecPlan ABI must remain 408 
 #define LLB_OMEGA_TX_MAX_TOKENS   512u
 #define LLB_OMEGA_TX_MAX_KV_BYTES (LLB_OMEGA_TX_MAX_TOKENS * 64u)
 #define LLB_OMEGA_COMMIT_MAGIC    0x4f4d434d30303032ULL /* "OMCM0002" */
-#define LLB_OMEGA_PREP_MAGIC      0x4f4d505230303032ULL /* "OMPR0002" */
+#define LLB_OMEGA_PREP_MAGIC      0x4f4d505230303033ULL /* "OMPR0003" */
 #define LLB_OMEGA_REDO_MAGIC      0x4f4d524430303031ULL /* "OMRD0001" */
 #define LLB_OMEGA_REG_MAGIC       0x4f4d524730303031ULL /* "OMRG0001" */
 #define LLB_OMEGA_COMMIT_VERSION  2u
@@ -118,6 +118,7 @@ typedef enum {
   LLB_TX_FAULT_AFTER_GDN_BEFORE_CONT,
   LLB_TX_FAULT_AFTER_CONT_BEFORE_EVIDENCE,
   LLB_TX_FAULT_AFTER_EVIDENCE_BEFORE_READY,
+  LLB_TX_FAULT_AFTER_AUTH_BEFORE_WORK_METER,
   LLB_TX_FAULT_BEFORE_JOURNAL_CLEANUP,
   LLB_TX_FAULT_MID_JOURNAL_CLEANUP,
   LLB_TX_FAULT_AFTER_READY_BEFORE_ACK,
@@ -253,12 +254,19 @@ typedef struct {
   uint64_t magic;
   uint64_t prev_epoch;
   uint64_t next_epoch;
+  uint64_t wstm_txn_id;
   LlbCid   prev_commit_cid;
   LlbCid   tx_id;
   LlbCid   branch_id;
   LlbCid   prev_world_cid;
   LlbCid   target_world_cid;
+  LlbCid   journal_cid;
   LlbCid   gdn_base_obj_cid;
+  LlbCid   gdn_log_obj_cid;
+  LlbCid   next_kv_obj_cid;
+  LlbCid   next_ev_obj_cid;
+  LlbCid   next_reg_obj_cid;
+  LlbCid   redo_fs_obj_cid;
   LlbCid   prev_kv_obj_cid;
   LlbCid   prev_ev_obj_cid;
   char     shm_name[96];
@@ -339,7 +347,8 @@ typedef struct LlbOmegaTx {
   LlbCid plan_trace, kv_root, gdn_base, log_prefix;
   LlbCid gdn_after, manifest_cid, delta_ev_cid;
   LlbCid gdn_base_obj_cid, gdn_log_obj_cid, kv_obj_cid, merged_ev_obj_cid, redo_fs_obj_cid;
-  LlbCid registry_obj_cid;
+  LlbCid registry_obj_cid, prep_objs_seal;
+  int    prep_owner_lock_fd;
   LlbOmegaGoalUpdate staged_goal_updates[8];
   uint32_t           n_staged_goal_updates;
 
@@ -384,8 +393,10 @@ typedef struct {
   char                 commits_dir[LLB_WSTM_MAX_FULLPATH];
   char                 prepared_dir[LLB_WSTM_MAX_FULLPATH];
   char                 prep_path[LLB_WSTM_MAX_FULLPATH];
+  char                 prep_lock_path[LLB_WSTM_MAX_FULLPATH];
   char                 open_shm_path[LLB_WSTM_MAX_FULLPATH];
   char                 work_path[LLB_WSTM_MAX_FULLPATH];
+  int                  shm_track_fd;
 
   uint32_t             backend;
   uint32_t             kv_row_stride;
@@ -508,16 +519,37 @@ static inline void llb_tx_compute_seal(
 static inline void llb_tx_compute_cont_payload_cid(const LlbOmegaTx* tx, LlbCid* out) {
   LlbSha256Ctx ctx;
   llb_sha256_init(&ctx);
-  llb_sha256_update(&ctx, "omega.cont_res.v2", 17u);
+  llb_sha256_update(&ctx, "omega.cont_res.v3", 17u);
+  llb_tx_sha_cid(&ctx, &tx->prev_commit);
   llb_tx_sha_cid(&ctx, &tx->key.owner.parent_cont_cid);
   llb_tx_sha_u32(&ctx, tx->child.slot);
   llb_tx_sha_u32(&ctx, tx->child.generation);
+  llb_tx_sha_u32(&ctx, tx->write.target.slot);
+  llb_tx_sha_u32(&ctx, tx->write.target.generation);
+  llb_tx_sha_u64(&ctx, tx->write.base_pos);
   llb_tx_sha_u64(&ctx, tx->write.ticket);
   llb_tx_sha_u32(&ctx, tx->write.reserved_tokens);
+  llb_tx_sha_u64(&ctx, tx->write.staged_premise_mask);
+  llb_tx_sha_u64(&ctx, tx->premise_mask);
   llb_tx_sha_u32(&ctx, tx->key.accepted_prefix);
   llb_tx_sha_u32(&ctx, (uint32_t)tx->boundary_next_token);
   llb_tx_sha_u64(&ctx, tx->rng_counter);
   llb_tx_sha_cid(&ctx, &tx->key.tape_cid);
+  llb_sha256_final(&ctx, out->bytes);
+}
+
+static inline void llb_tx_compute_prep_objs_seal(const LlbOmegaTx* tx, LlbCid* out) {
+  LlbSha256Ctx ctx;
+  llb_sha256_init(&ctx);
+  llb_sha256_update(&ctx, "omega.prep_objs.v1", 18u);
+  llb_tx_hash_owner(&ctx, &tx->key.owner);
+  llb_tx_sha_cid(&ctx, &tx->prev_commit);
+  llb_tx_sha_cid(&ctx, &tx->gdn_base_obj_cid);
+  llb_tx_sha_cid(&ctx, &tx->gdn_log_obj_cid);
+  llb_tx_sha_cid(&ctx, &tx->kv_obj_cid);
+  llb_tx_sha_cid(&ctx, &tx->merged_ev_obj_cid);
+  llb_tx_sha_cid(&ctx, &tx->registry_obj_cid);
+  llb_tx_sha_cid(&ctx, &tx->redo_fs_obj_cid);
   llb_sha256_final(&ctx, out->bytes);
 }
 
@@ -568,6 +600,9 @@ static inline int llb_tx_compute_world_meta_cid(const LlbWorldTxn* w, LlbCid* ou
     llb_tx_sha_u32(&ctx, we->new_id.mode);
     llb_tx_sha_u64(&ctx, we->new_id.size);
     llb_sha256_update(&ctx, we->new_id.digest, 32u);
+    uint32_t tlen = (uint32_t)strlen(we->link_target);
+    llb_tx_sha_u32(&ctx, tlen);
+    if (tlen > 0u) llb_sha256_update(&ctx, we->link_target, tlen);
   }
   llb_tx_sha_cid(&ctx, &staged_cid);
   llb_sha256_final(&ctx, out->bytes);
@@ -635,7 +670,7 @@ static inline void llb_tx_compute_commit_cid(const LlbOmegaCommitRecord* rec, Ll
 static inline void llb_tx_compute_prep_cid(const LlbOmegaPrepRecord* rec, LlbCid* out) {
   LlbSha256Ctx ctx;
   llb_sha256_init(&ctx);
-  llb_sha256_update(&ctx, "omega.prepare.v2", 16u);
+  llb_sha256_update(&ctx, "omega.prepare.v3", 16u);
   llb_sha256_update(&ctx, rec, offsetof(LlbOmegaPrepRecord, record_cid));
   llb_sha256_final(&ctx, out->bytes);
 }
@@ -692,7 +727,7 @@ static inline void llb_tx_build_registry_disk(
   if (out_cid) {
     LlbSha256Ctx ctx;
     llb_sha256_init(&ctx);
-    llb_sha256_update(&ctx, "omega.proof_registry.v1", 23u);
+    llb_sha256_update(&ctx, "omega.proof_registry.v2", 23u);
     llb_tx_sha_u32(&ctx, out_disk->n_goals);
     for (uint32_t k = 0u; k < 5u; k++) llb_tx_sha_cid(&ctx, &out_disk->checker_cids[k]);
     for (uint32_t i = 0u; i < out_disk->n_goals; i++) {
@@ -704,6 +739,23 @@ static inline void llb_tx_build_registry_disk(
       llb_tx_sha_u32(&ctx, e->checker_kind);
       llb_tx_sha_u32(&ctx, e->status);
       llb_tx_sha_u64(&ctx, e->discharged_claim);
+      if (e->checker_kind == (uint32_t)LLB_CHK_RECURRENCE_CERT) {
+        LlbCid sc;
+        llb_recurrence_goal_compute_cid(&e->rec_spec, &sc);
+        llb_tx_sha_cid(&ctx, &sc);
+      } else if (e->checker_kind == (uint32_t)LLB_CHK_COUNTEREXAMPLE_REFUTE) {
+        LlbCid sc;
+        llb_counterexample_goal_compute_cid(&e->cex_spec, &sc);
+        llb_tx_sha_cid(&ctx, &sc);
+      } else if (e->checker_kind == (uint32_t)LLB_CHK_NETWORK_CORRECT ||
+                 e->checker_kind == (uint32_t)LLB_CHK_NETWORK_COUNTEREXAMPLE) {
+        LlbCid sc;
+        llb_network_goal_compute_cid(&e->net_spec, &sc);
+        llb_tx_sha_cid(&ctx, &sc);
+        uint16_t nc = (e->net_spec.n_comps <= LLB_NET_MAX_COMPS) ? e->net_spec.n_comps : (uint16_t)LLB_NET_MAX_COMPS;
+        llb_tx_sha_u32(&ctx, (uint32_t)nc);
+        if (nc > 0u) llb_sha256_update(&ctx, e->net_spec.comps_ij, (size_t)nc * 2u);
+      }
     }
     llb_sha256_final(&ctx, out_cid->bytes);
   }
@@ -734,9 +786,28 @@ static inline int llb_tx_obj_put(
   char path[LLB_WSTM_MAX_FULLPATH];
   if (llb_tx_obj_path(c, out_cid, path, sizeof path) != 0) return LLB_TX_ERR_IO;
   struct stat st;
-  if (lstat(path, &st) == 0 && S_ISREG(st.st_mode) && (size_t)st.st_size == len) {
-    return LLB_TX_OK;
+  if (lstat(path, &st) == 0) {
+    // Astra Round 2B §2.2: Never trust same-size existing object without full SHA-256 verification!
+    if (!S_ISREG(st.st_mode) || (size_t)st.st_size != len) return LLB_TX_ERR_SEAL;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return LLB_TX_ERR_IO;
+    uint8_t* ex = (uint8_t*)malloc(len > 0u ? len : 1u);
+    if (!ex) { close(fd); return LLB_TX_ERR_OOM; }
+    size_t got = 0u;
+    while (got < len) {
+      ssize_t r = read(fd, ex + got, len - got);
+      if (r < 0) { if (errno == EINTR) continue; free(ex); close(fd); return LLB_TX_ERR_IO; }
+      if (r == 0) break;
+      got += (size_t)r;
+    }
+    close(fd);
+    LlbCid actual;
+    if (got != len) { free(ex); return LLB_TX_ERR_SEAL; }
+    llb_cid_from_domain("omega.obj.v1", ex, len, &actual);
+    free(ex);
+    return llb_cid_eq(&actual, out_cid) ? LLB_TX_OK : LLB_TX_ERR_SEAL;
   }
+  if (errno != ENOENT) return LLB_TX_ERR_IO;
   if (llb_wstm_write_file_atomic(path, data ? data : "", len, 0600u) != 0) return LLB_TX_ERR_IO;
   if (io_written_bytes) *io_written_bytes += (uint64_t)len;
   return LLB_TX_OK;
@@ -899,8 +970,28 @@ static inline size_t llb_tx_gdn_shm_total_bytes(
   return k_sz + d_sz + a_sz;
 }
 
+// Astra Round 2B §2.4: Per-coordinator flock-held tracking file registered durably BEFORE shm_open()!
+// Sibling live coordinators hold LOCK_EX on their own `shm_*.list`, so recovery ONLY reaps dead owners!
+static inline int llb_tx_register_shm_precreate(
+    const LlbOmegaCoordinator* c, const char* shm_name) {
+  if (!c || c->shm_track_fd < 0 || !shm_name || shm_name[0] != '/') return LLB_TX_ERR_IO;
+  char line[112];
+  int n = snprintf(line, sizeof line, "%s\n", shm_name);
+  if (n <= 0 || (size_t)n >= sizeof line) return LLB_TX_ERR_IO;
+  if (lseek(c->shm_track_fd, 0, SEEK_END) < 0) return LLB_TX_ERR_IO;
+  size_t left = (size_t)n;
+  const char* p = line;
+  while (left > 0u) {
+    ssize_t w = write(c->shm_track_fd, p, left);
+    if (w < 0) { if (errno == EINTR) continue; return LLB_TX_ERR_IO; }
+    p += (size_t)w; left -= (size_t)w;
+  }
+  if (fsync(c->shm_track_fd) != 0) return LLB_TX_ERR_IO;
+  return LLB_TX_OK;
+}
+
 static inline void llb_tx_sync_open_shm_list(const LlbOmegaCoordinator* c) {
-  if (!c || !c->open_shm_path[0]) return;
+  if (!c || c->shm_track_fd < 0) return;
   char buf[LLB_OMEGA_TX_MAX_SLOTS * 112u];
   size_t off = 0u;
   for (uint32_t i = 0u; i < c->n_slots; i++) {
@@ -910,27 +1001,58 @@ static inline void llb_tx_sync_open_shm_list(const LlbOmegaCoordinator* c) {
       if (n > 0 && (size_t)n < sizeof(buf) - off) off += (size_t)n;
     }
   }
-  if (off == 0u) {
-    (void)unlink(c->open_shm_path);
-    (void)llb_wstm_fsync_dir(c->prepared_dir);
-  } else {
-    (void)llb_wstm_write_file_atomic(c->open_shm_path, buf, off, 0600u);
+  if (ftruncate(c->shm_track_fd, 0) == 0 && lseek(c->shm_track_fd, 0, SEEK_SET) == 0) {
+    if (off > 0u) (void)write(c->shm_track_fd, buf, off);
+    (void)fsync(c->shm_track_fd);
   }
 }
 
 static inline void llb_tx_reap_orphan_shms(const LlbOmegaCoordinator* c) {
-  if (!c || !c->open_shm_path[0]) return;
-  FILE* f = fopen(c->open_shm_path, "r");
-  if (!f) return;
-  char line[128];
-  while (fgets(line, sizeof line, f)) {
-    size_t l = strlen(line);
-    while (l > 0u && (line[l - 1u] == '\n' || line[l - 1u] == '\r')) line[--l] = '\0';
-    if (l > 0u && line[0] == '/') (void)shm_unlink(line);
+  if (!c || !c->prepared_dir[0]) return;
+  DIR* d = opendir(c->prepared_dir);
+  if (!d) return;
+  int removed = 0;
+  struct dirent* de;
+  while ((de = readdir(d)) != NULL) {
+    if (strncmp(de->d_name, "shm_", 4u) != 0) continue;
+    char full[LLB_WSTM_MAX_FULLPATH];
+    if (snprintf(full, sizeof full, "%s/%s", c->prepared_dir, de->d_name) >= (int)sizeof full) continue;
+    if (c->open_shm_path[0] && strcmp(full, c->open_shm_path) == 0) continue;
+    int fd = open(full, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) continue;
+    // Only reap if the owning coordinator process is DEAD (flock LOCK_EX | LOCK_NB succeeds)!
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+      close(fd);
+      continue;
+    }
+    char rbuf[4096];
+    ssize_t rn = read(fd, rbuf, sizeof(rbuf) - 1u);
+    if (rn > 0) {
+      rbuf[rn] = '\0';
+      char* cur = rbuf;
+      while (*cur) {
+        char* nl = strchr(cur, '\n');
+        if (nl) *nl = '\0';
+        if (cur[0] == '/') (void)shm_unlink(cur);
+        if (!nl) break;
+        cur = nl + 1;
+      }
+    }
+    (void)unlink(full);
+    flock(fd, LOCK_UN);
+    close(fd);
+    removed = 1;
   }
-  fclose(f);
-  (void)unlink(c->open_shm_path);
-  (void)llb_wstm_fsync_dir(c->prepared_dir);
+  closedir(d);
+  if (removed) (void)llb_wstm_fsync_dir(c->prepared_dir);
+}
+
+static inline void llb_tx_release_prep_lock(LlbOmegaTx* tx) {
+  if (tx && tx->prep_owner_lock_fd >= 0) {
+    flock(tx->prep_owner_lock_fd, LOCK_UN);
+    close(tx->prep_owner_lock_fd);
+    tx->prep_owner_lock_fd = -1;
+  }
 }
 
 static inline void llb_tx_release_gdn_mem(LlbOmegaTx* tx) {
@@ -954,6 +1076,7 @@ static inline void llb_tx_release_gdn_mem(LlbOmegaTx* tx) {
 static inline void llb_tx_slot_cleanup(LlbOmegaCoordinator* c, LlbOmegaTx* tx) {
   if (!tx) return;
   int had_shm = tx->gdn_shm_mapped;
+  llb_tx_release_prep_lock(tx);
   llb_wstm_prepared_release(&tx->wstm_prep);
   llb_tx_release_gdn_mem(tx);
   if (tx->world.active) llb_wstm_abort(&tx->world);
@@ -1101,18 +1224,25 @@ static inline int llb_tx_install_from_commit(
   int rc = llb_tx_apply_redo_fs(c, &rec->redo_fs_obj_cid, &rec->target_world_cid);
   if (rc != LLB_TX_OK) return rc;
 
-  // Astra Round 2 §2.6: Preserve WorldSTM counters verbatim from immutable commit record!
-  LlbWorldStateDisk ws;
+  // Astra Round 2B §2.4: Preserve WorldSTM counters & durable post-commit abort increments!
+  LlbWorldStateDisk ws, old_ws;
   memset(&ws, 0, sizeof ws);
+  memset(&old_ws, 0, sizeof old_ws);
+  uint64_t merged_aborts = rec->abort_count;
+  if (llb_wstm_state_read_ex(&c->world_stm, &old_ws) == 0 &&
+      old_ws.world_epoch == rec->next_epoch &&
+      old_ws.abort_count > merged_aborts) {
+    merged_aborts = old_ws.abort_count;
+  }
   ws.world_epoch         = rec->next_epoch;
   ws.commit_fast_count   = rec->commit_fast_count;
   ws.commit_merged_count = rec->commit_merged_count;
-  ws.abort_count         = rec->abort_count;
+  ws.abort_count         = merged_aborts;
   memcpy(ws.world_cid, rec->target_world_cid.bytes, 32u);
   if (llb_wstm_state_write(&c->world_stm, &ws) != 0) return LLB_TX_ERR_IO;
   c->commit_fast_count   = rec->commit_fast_count;
   c->commit_merged_count = rec->commit_merged_count;
-  c->abort_count         = rec->abort_count;
+  c->abort_count         = merged_aborts;
 
   if (llb_tx_check_fault(c, LLB_TX_FAULT_SIGKILL_DURING_REDO) != LLB_TX_OK) {
     return LLB_TX_ERR_FAULT_INJECTED;
@@ -1236,17 +1366,20 @@ static inline int llb_tx_install_from_commit(
   uint32_t cap = c->cont_pool.capacity ? c->cont_pool.capacity : 64u;
   llb_cont_pool_free(&c->cont_pool);
   if (llb_cont_pool_init(&c->cont_pool, cap) != LLB_CONT_OK) return LLB_TX_ERR_OOM;
+  // Astra Round 2B §2.4: Pass `rec->premise_mask` as 4th arg (premise_mask, NOT next_epoch!),
+  // and synchronize exact `commit_epoch`, `epoch_counter`, and `rng_counter`!
   LlbRef root_ref = llb_ref_nil();
   if (llb_cont_create_root(&c->cont_pool, rec->next_pos, rec->winning_next_token,
-                           rec->next_epoch, &root_ref) != LLB_CONT_OK ||
+                           rec->premise_mask, &root_ref) != LLB_CONT_OK ||
       llb_cont_resume(&c->cont_pool, root_ref) != LLB_CONT_OK) {
     return LLB_TX_ERR_IO;
   }
-  // Astra Round 2 §2.3: Restore exact RNG counter & premise mask on recovered 128-B LlbContinuation!
   if (root_ref.slot < c->cont_pool.capacity) {
-    c->cont_pool.slots[root_ref.slot].cont.rng_counter = rec->rng_counter;
-    c->cont_pool.slots[root_ref.slot].premise_mask     = rec->premise_mask;
+    c->cont_pool.slots[root_ref.slot].cont.rng_counter  = rec->rng_counter;
+    c->cont_pool.slots[root_ref.slot].cont.commit_epoch = rec->next_epoch;
+    c->cont_pool.slots[root_ref.slot].premise_mask      = rec->premise_mask;
   }
+  c->cont_pool.epoch_counter = rec->next_epoch;
   c->active_manifest = m;
 
   c->auth.world_epoch        = rec->next_epoch;
@@ -1268,12 +1401,6 @@ static inline int llb_tx_install_from_commit(
 // 3. Monotonic Work Meter Persistence & Crash Recovery (`llb_omega_tx_recover`)
 // ============================================================================
 
-static inline int llb_tx_persist_work_meter(const LlbOmegaCoordinator* c) {
-  return (llb_wstm_write_file_atomic(c->work_path, &c->work_meter, sizeof c->work_meter, 0600u) == 0)
-             ? LLB_TX_OK
-             : LLB_TX_ERR_IO;
-}
-
 static inline void llb_tx_load_work_meter(LlbOmegaCoordinator* c) {
   int fd = open(c->work_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
   if (fd < 0) return;
@@ -1288,6 +1415,29 @@ static inline void llb_tx_load_work_meter(LlbOmegaCoordinator* c) {
     if (wm.rollbacks_recorded > c->work_meter.rollbacks_recorded) c->work_meter.rollbacks_recorded = wm.rollbacks_recorded;
   }
   close(fd);
+}
+
+// Astra Round 2B §2.4: Always merge elementwise max(disk_meter, local_meter) before persisting
+// so independent coordinator snapshots NEVER overwrite a higher persisted meter with a stale value!
+static inline int llb_tx_persist_work_meter_locked(LlbOmegaCoordinator* c) {
+  llb_tx_load_work_meter(c);
+  return (llb_wstm_write_file_atomic(c->work_path, &c->work_meter, sizeof c->work_meter, 0600u) == 0)
+             ? LLB_TX_OK
+             : LLB_TX_ERR_IO;
+}
+
+static inline int llb_tx_persist_abort_locked(LlbOmegaCoordinator* c) {
+  LlbWorldStateDisk ws;
+  if (llb_wstm_state_read_ex(&c->world_stm, &ws) == 0) {
+    uint64_t next_ab = (ws.abort_count > c->abort_count) ? ws.abort_count : c->abort_count;
+    next_ab++;
+    ws.abort_count = next_ab;
+    c->abort_count = next_ab;
+    if (llb_wstm_state_write(&c->world_stm, &ws) != 0) return LLB_TX_ERR_IO;
+  } else {
+    c->abort_count++;
+  }
+  return LLB_TX_OK;
 }
 
 static inline void llb_tx_reap_orphan_tmp_commits(const LlbOmegaCoordinator* c) {
@@ -1330,51 +1480,82 @@ static inline int llb_omega_tx_recover_locked(LlbOmegaCoordinator* c) {
   }
 
   int rc = LLB_TX_OK;
+  int live_prep_owner = 0;
+  int probe_pfd = -1;
   if (have_prep && latest.next_epoch < prep.next_epoch) {
-    // PRE-DECISION CRASH -> UNDO via non-destructive preimages!
-    struct stat jst;
-    if (lstat(c->world_stm.journal_path, &jst) == 0) {
-      LlbWstmJournalDisk* jnl = (LlbWstmJournalDisk*)calloc(1u, sizeof(LlbWstmJournalDisk));
-      if (!jnl) { rc = LLB_TX_ERR_OOM; }
-      else {
-        int jfd = open(c->world_stm.journal_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        ssize_t jr = (jfd >= 0) ? read(jfd, jnl, sizeof(*jnl)) : -1;
-        if (jfd >= 0) close(jfd);
-        if (jr != (ssize_t)sizeof(*jnl) || jnl->magic != LLB_WSTM_JOURNAL_MAGIC) {
-          rc = LLB_TX_ERR_SEAL;
-        } else {
-          // Astra Round 2 §2.6: True mid-UNDO SIGKILL fires AFTER entry #1 actually rolled back!
-          if (c->fault_point == LLB_TX_FAULT_SIGKILL_DURING_UNDO && !c->fault_fired) {
-            c->fault_fired = 1;
-            if (c->fault_sigkill) c->world_stm.sigkill_during_undo_after_step = 1;
-            else { free(jnl); return LLB_TX_ERR_FAULT_INJECTED; }
-          }
-          int rrc = llb_wstm_journal_rollback_locked(&c->world_stm, jnl);
-          c->world_stm.sigkill_during_undo_after_step = 0;
-          if (rrc != 0) rc = LLB_TX_ERR_IO;
-        }
-        free(jnl);
+    // Astra Round 2B §2.4: Probe `active.prepare.lock` via non-blocking flock!
+    // If another LIVE coordinator holds the prepare lock, DO NOT treat it as crashed!
+    probe_pfd = open(c->prep_lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (probe_pfd < 0) return LLB_TX_ERR_IO;
+    if (flock(probe_pfd, LOCK_EX | LOCK_NB) != 0) {
+      int ferr = errno;
+      close(probe_pfd);
+      probe_pfd = -1;
+      if (ferr == EWOULDBLOCK) {
+        live_prep_owner = 1;
+        rc = llb_tx_install_from_commit(c, &latest);
+      } else {
+        return LLB_TX_ERR_IO;
       }
+    } else {
+      // Owner is genuinely dead -> verify journal ownership & execute UNDO via non-destructive preimages!
+      struct stat jst;
+      if (lstat(c->world_stm.journal_path, &jst) == 0) {
+        LlbWstmJournalDisk* jnl = (LlbWstmJournalDisk*)calloc(1u, sizeof(LlbWstmJournalDisk));
+        if (!jnl) { rc = LLB_TX_ERR_OOM; }
+        else {
+          int jfd = open(c->world_stm.journal_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+          ssize_t jr = (jfd >= 0) ? read(jfd, jnl, sizeof(*jnl)) : -1;
+          if (jfd >= 0) close(jfd);
+          LlbCid actual_jcid;
+          if (jr != (ssize_t)sizeof(*jnl) || jnl->magic != LLB_WSTM_JOURNAL_MAGIC) {
+            rc = LLB_TX_ERR_SEAL;
+          } else {
+            llb_cid_from_domain("omega.wstm_journal.v1", jnl, sizeof(*jnl), &actual_jcid);
+            if (jnl->prev_state.world_epoch != prep.prev_epoch ||
+                memcmp(jnl->prev_state.world_cid, prep.prev_world_cid.bytes, 32u) != 0 ||
+                !llb_cid_eq(&actual_jcid, &prep.journal_cid)) {
+              rc = LLB_TX_ERR_SEAL;
+            } else {
+              // Astra Round 2 §2.6: True mid-UNDO SIGKILL fires AFTER entry #1 actually rolled back!
+              if (c->fault_point == LLB_TX_FAULT_SIGKILL_DURING_UNDO && !c->fault_fired) {
+                c->fault_fired = 1;
+                if (c->fault_sigkill) c->world_stm.sigkill_during_undo_after_step = 1;
+                else { free(jnl); flock(probe_pfd, LOCK_UN); close(probe_pfd); return LLB_TX_ERR_FAULT_INJECTED; }
+              }
+              int rrc = llb_wstm_journal_rollback_locked(&c->world_stm, jnl);
+              c->world_stm.sigkill_during_undo_after_step = 0;
+              if (rrc != 0) rc = LLB_TX_ERR_IO;
+            }
+          }
+          free(jnl);
+        }
+      }
+      if (rc == LLB_TX_OK) rc = llb_tx_install_from_commit(c, &latest);
     }
-    if (rc == LLB_TX_OK) rc = llb_tx_install_from_commit(c, &latest);
   } else {
     // POST-DECISION CRASH OR CLEAN REOPEN -> IDEMPOTENT REDO to `latest`!
     rc = llb_tx_install_from_commit(c, &latest);
   }
 
-  if (rc == LLB_TX_OK) {
+  if (rc == LLB_TX_OK && !live_prep_owner) {
     if (have_prep) {
       if (prep.shm_name[0]) (void)shm_unlink(prep.shm_name);
       if ((unlink(c->prep_path) != 0 && errno != ENOENT) ||
           llb_wstm_fsync_dir(c->prepared_dir) != 0) {
+        if (probe_pfd >= 0) { flock(probe_pfd, LOCK_UN); close(probe_pfd); }
         return LLB_TX_ERR_IO;
       }
     }
     if (llb_wstm_retire_dir_durable(c->world_stm.meta_dir, c->world_stm.journal_dir) != 0) {
+      if (probe_pfd >= 0) { flock(probe_pfd, LOCK_UN); close(probe_pfd); }
       return LLB_TX_ERR_IO;
     }
     c->in_doubt = 0;
+  } else if (rc == LLB_TX_OK && live_prep_owner) {
+    c->in_doubt = 0;
   }
+  if (probe_pfd >= 0) { flock(probe_pfd, LOCK_UN); close(probe_pfd); }
   return rc;
 }
 
@@ -1420,17 +1601,30 @@ static inline int llb_omega_coord_open_or_init(
   }
   c->world_stm.coordinated_mode = 1;
 
-  if (llb_wstm_cat_path(c->objects_dir,   sizeof c->objects_dir,   cfg->meta_dir, "/objects") != 0 ||
-      llb_wstm_cat_path(c->commits_dir,   sizeof c->commits_dir,   cfg->meta_dir, "/commits") != 0 ||
-      llb_wstm_cat_path(c->prepared_dir,  sizeof c->prepared_dir,  cfg->meta_dir, "/prepared") != 0 ||
-      llb_wstm_cat_path(c->prep_path,     sizeof c->prep_path,     cfg->meta_dir, "/prepared/active.prepare") != 0 ||
-      llb_wstm_cat_path(c->open_shm_path, sizeof c->open_shm_path, cfg->meta_dir, "/prepared/open_shm.list") != 0 ||
-      llb_wstm_cat_path(c->work_path,     sizeof c->work_path,     cfg->meta_dir, "/work_meter.bin") != 0) {
+  c->shm_track_fd = -1;
+  if (llb_wstm_cat_path(c->objects_dir,    sizeof c->objects_dir,    cfg->meta_dir, "/objects") != 0 ||
+      llb_wstm_cat_path(c->commits_dir,    sizeof c->commits_dir,    cfg->meta_dir, "/commits") != 0 ||
+      llb_wstm_cat_path(c->prepared_dir,   sizeof c->prepared_dir,   cfg->meta_dir, "/prepared") != 0 ||
+      llb_wstm_cat_path(c->prep_path,      sizeof c->prep_path,      cfg->meta_dir, "/prepared/active.prepare") != 0 ||
+      llb_wstm_cat_path(c->prep_lock_path, sizeof c->prep_lock_path, cfg->meta_dir, "/prepared/active.prepare.lock") != 0 ||
+      llb_wstm_cat_path(c->work_path,      sizeof c->work_path,      cfg->meta_dir, "/work_meter.bin") != 0) {
     return LLB_TX_ERR_IO;
   }
   if (llb_wstm_mkdir_p(c->objects_dir) != 0 ||
       llb_wstm_mkdir_p(c->commits_dir) != 0 ||
       llb_wstm_mkdir_p(c->prepared_dir) != 0) {
+    return LLB_TX_ERR_IO;
+  }
+  if (snprintf(c->open_shm_path, sizeof c->open_shm_path, "%s/shm_%ld_%02x%02x%02x%02x.list",
+               c->prepared_dir, (long)getpid(),
+               c->boot_id.bytes[0], c->boot_id.bytes[1],
+               c->boot_id.bytes[2], c->boot_id.bytes[3]) >= (int)sizeof c->open_shm_path) {
+    return LLB_TX_ERR_IO;
+  }
+  c->shm_track_fd = open(c->open_shm_path, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+  if (c->shm_track_fd < 0 || flock(c->shm_track_fd, LOCK_EX | LOCK_NB) != 0 ||
+      llb_wstm_fsync_dir(c->prepared_dir) != 0) {
+    if (c->shm_track_fd >= 0) { close(c->shm_track_fd); c->shm_track_fd = -1; }
     return LLB_TX_ERR_IO;
   }
 
@@ -1473,6 +1667,7 @@ static inline int llb_omega_coord_open_or_init(
     c->slots[i] = (LlbOmegaTx*)calloc(1u, sizeof(LlbOmegaTx));
     if (!c->slots[i]) return LLB_TX_ERR_OOM;
     c->slots[i]->log_fd = c->slots[i]->kv_fd = c->slots[i]->branch_fd = -1;
+    c->slots[i]->prep_owner_lock_fd = -1;
     llb_wstm_prepared_init(&c->slots[i]->wstm_prep);
   }
 
@@ -1571,7 +1766,7 @@ static inline int llb_omega_coord_open_or_init(
     return LLB_TX_ERR_IO;
   }
   int irc = llb_tx_install_from_commit(c, &gen);
-  if (irc == LLB_TX_OK) irc = llb_tx_persist_work_meter(c);
+  if (irc == LLB_TX_OK) irc = llb_tx_persist_work_meter_locked(c);
   llb_wstm_unlock(lfd);
   return irc;
 }
@@ -1584,6 +1779,15 @@ static inline void llb_omega_coord_close(LlbOmegaCoordinator* c) {
       free(c->slots[i]);
       c->slots[i] = NULL;
     }
+  }
+  if (c->shm_track_fd >= 0) {
+    if (c->open_shm_path[0]) {
+      (void)unlink(c->open_shm_path);
+      (void)llb_wstm_fsync_dir(c->prepared_dir);
+    }
+    flock(c->shm_track_fd, LOCK_UN);
+    close(c->shm_track_fd);
+    c->shm_track_fd = -1;
   }
   free(c->gdn_S0);     c->gdn_S0 = NULL;
   free(c->proof_dag);  c->proof_dag = NULL;
@@ -1612,6 +1816,7 @@ static inline int llb_omega_tx_begin(
   LlbOmegaTx* tx = c->slots[slot];
   memset(tx, 0, sizeof *tx);
   tx->log_fd = tx->kv_fd = tx->branch_fd = -1;
+  tx->prep_owner_lock_fd = -1;
   llb_wstm_prepared_init(&tx->wstm_prep);
 
   uint64_t seq = ++c->next_seq;
@@ -1669,6 +1874,13 @@ static inline int llb_omega_tx_begin(
     char bhex[65];
     llb_cid_to_hex(&tx->key.owner.branch_id, bhex);
     snprintf(tx->gdn_shm_name, sizeof tx->gdn_shm_name, "/llb_c6_%ld_%.16s", (long)getpid(), bhex);
+    // Astra Round 2B §2.4: Durably register `/dev/shm` name BEFORE calling `shm_open()`!
+    if (llb_tx_register_shm_precreate(c, tx->gdn_shm_name) != LLB_TX_OK) {
+      tx->gdn_shm_name[0] = '\0';
+      llb_tx_slot_cleanup(c, tx);
+      pthread_mutex_unlock(&c->mu);
+      return LLB_TX_ERR_IO;
+    }
     (void)shm_unlink(tx->gdn_shm_name);
     int fd = shm_open(tx->gdn_shm_name, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0 || ftruncate(fd, (off_t)tot) != 0) {
@@ -1859,9 +2071,24 @@ static inline int llb_omega_tx_record_step(
   return llb_omega_tx_record_step_ex(c, h, token_id, token_id, kv_row, kv_row_len, rng_counter);
 }
 
-// Astra Round 2 §2.5: Coordinator-owned Goal Registration & Checked Witness Admission!
-// No raw unverified evidence bypass: every evidence atom MUST pass a registered C11 checker
-// with coordinator-derived `(goal_cid, world_cid, checker_cid, epoch)` bindings!
+// Lookup registered proof goal strictly partitioned by (goal_cid, world_cid, world_epoch)!
+static inline int llb_tx_find_partitioned_goal(
+    const LlbProofDag* dag, const LlbCid* goal_cid, const LlbCid* world_cid,
+    uint64_t world_epoch, uint32_t* out_gid) {
+  if (!dag || !goal_cid || !world_cid) return LLB_PDAG_ERR_ARG;
+  for (uint32_t i = 0u; i < dag->n_goals; i++) {
+    const LlbProofGoal* g = &dag->goals[i];
+    if (llb_cid_eq(&g->goal_cid, goal_cid) &&
+        llb_cid_eq(&g->world_cid, world_cid) &&
+        g->expected_world_id == world_epoch) {
+      if (out_gid) *out_gid = i;
+      return LLB_PDAG_OK;
+    }
+  }
+  return LLB_PDAG_ERR_NOT_FOUND;
+}
+
+// Astra Round 2B §2.3: Immutable world/epoch-partitioned Goal Registration (NEVER overwrites!)
 static inline int llb_omega_coord_register_recurrence_goal(
     LlbOmegaCoordinator* c, const LlbRecurrenceGoalSpec* spec, LlbCid* out_goal_cid) {
   if (!c || !spec) return LLB_TX_ERR_ARG;
@@ -1870,11 +2097,19 @@ static inline int llb_omega_coord_register_recurrence_goal(
   LlbCid gcid;
   llb_recurrence_goal_compute_cid(spec, &gcid);
   uint32_t gid = 0u;
-  if (llb_pdag_find_goal_by_cid(c->proof_dag, &gcid, &gid) != LLB_PDAG_OK) {
+  if (llb_tx_find_partitioned_goal(c->proof_dag, &gcid, &c->auth.world_cid,
+                                   c->auth.world_epoch, &gid) != LLB_PDAG_OK) {
     if (llb_pdag_add_recurrence_goal(c->proof_dag, spec, &c->auth.world_cid,
                                      c->auth.world_epoch, &gid) != LLB_PDAG_OK) {
       pthread_mutex_unlock(&c->mu);
       return LLB_TX_ERR_CAPACITY;
+    }
+  } else {
+    const LlbProofGoal* g = &c->proof_dag->goals[gid];
+    if (g->checker_kind != (uint32_t)LLB_CHK_RECURRENCE_CERT ||
+        memcmp(&g->rec_spec, spec, sizeof(*spec)) != 0) {
+      pthread_mutex_unlock(&c->mu);
+      return LLB_TX_ERR_EVIDENCE;
     }
   }
   if (out_goal_cid) *out_goal_cid = gcid;
@@ -1890,11 +2125,19 @@ static inline int llb_omega_coord_register_counterexample_goal(
   LlbCid gcid;
   llb_counterexample_goal_compute_cid(spec, &gcid);
   uint32_t gid = 0u;
-  if (llb_pdag_find_goal_by_cid(c->proof_dag, &gcid, &gid) != LLB_PDAG_OK) {
+  if (llb_tx_find_partitioned_goal(c->proof_dag, &gcid, &c->auth.world_cid,
+                                   c->auth.world_epoch, &gid) != LLB_PDAG_OK) {
     if (llb_pdag_add_counterexample_goal(c->proof_dag, spec, &c->auth.world_cid,
                                          c->auth.world_epoch, &gid) != LLB_PDAG_OK) {
       pthread_mutex_unlock(&c->mu);
       return LLB_TX_ERR_CAPACITY;
+    }
+  } else {
+    const LlbProofGoal* g = &c->proof_dag->goals[gid];
+    if (g->checker_kind != (uint32_t)LLB_CHK_COUNTEREXAMPLE_REFUTE ||
+        memcmp(&g->cex_spec, spec, sizeof(*spec)) != 0) {
+      pthread_mutex_unlock(&c->mu);
+      return LLB_TX_ERR_EVIDENCE;
     }
   }
   if (out_goal_cid) *out_goal_cid = gcid;
@@ -1909,23 +2152,33 @@ static inline int llb_omega_coord_register_network_goal(
   if (checker_kind != LLB_CHK_NETWORK_CORRECT && checker_kind != LLB_CHK_NETWORK_COUNTEREXAMPLE) {
     return LLB_TX_ERR_ARG;
   }
+  if (spec->n_comps > LLB_NET_MAX_COMPS) return LLB_TX_ERR_ARG;
   pthread_mutex_lock(&c->mu);
   if (c->in_doubt) { pthread_mutex_unlock(&c->mu); return LLB_TX_ERR_IN_DOUBT; }
   LlbCid gcid;
   llb_network_goal_compute_cid(spec, &gcid);
   uint32_t gid = 0u;
-  if (llb_pdag_find_goal_by_cid(c->proof_dag, &gcid, &gid) != LLB_PDAG_OK) {
+  if (llb_tx_find_partitioned_goal(c->proof_dag, &gcid, &c->auth.world_cid,
+                                   c->auth.world_epoch, &gid) != LLB_PDAG_OK) {
     if (llb_pdag_add_network_goal(c->proof_dag, spec, (uint32_t)checker_kind,
                                   &c->auth.world_cid, c->auth.world_epoch, &gid) != LLB_PDAG_OK) {
       pthread_mutex_unlock(&c->mu);
       return LLB_TX_ERR_CAPACITY;
     }
   } else {
-    if (c->proof_dag->goals[gid].checker_kind != (uint32_t)checker_kind) {
+    // Astra Round 2B §2.3: NEVER overwrite a registered network goal spec!
+    const LlbProofGoal* g = &c->proof_dag->goals[gid];
+    if (g->checker_kind != (uint32_t)checker_kind ||
+        g->net_spec.width != spec->width ||
+        g->net_spec.req_rank_mask != spec->req_rank_mask ||
+        g->net_spec.target_comps != spec->target_comps ||
+        g->net_spec.max_comps != spec->max_comps ||
+        g->net_spec.family_id != spec->family_id ||
+        g->net_spec.n_comps != spec->n_comps ||
+        (spec->n_comps > 0u && memcmp(g->net_spec.comps_ij, spec->comps_ij, (size_t)spec->n_comps * 2u) != 0)) {
       pthread_mutex_unlock(&c->mu);
       return LLB_TX_ERR_EVIDENCE;
     }
-    c->proof_dag->goals[gid].net_spec = *spec;
   }
   if (out_goal_cid) *out_goal_cid = gcid;
   pthread_mutex_unlock(&c->mu);
@@ -1947,21 +2200,22 @@ static inline int llb_omega_tx_stage_witness(
     return LLB_TX_ERR_EVIDENCE;
   }
 
-  // Look up registered problem goal strictly inside coordinator's ProofDag!
+  // Astra Round 2B §2.3: Strictly match (goal_cid, world_cid, expected_world_id) partition!
   uint32_t gid = 0u;
   if (!c->proof_dag || llb_cid_is_zero(&tx->problem) ||
-      llb_pdag_find_goal_by_cid(c->proof_dag, &tx->problem, &gid) != LLB_PDAG_OK) {
+      llb_tx_find_partitioned_goal(c->proof_dag, &tx->problem, &tx->key.owner.base_world_cid,
+                                   tx->key.owner.world_epoch, &gid) != LLB_PDAG_OK) {
     pthread_mutex_unlock(&c->mu);
     return LLB_TX_ERR_EVIDENCE;
   }
   const LlbProofGoal* g = &c->proof_dag->goals[gid];
 
-  // Coordinator derives ALL bindings internally (goal, world, checker, header epoch, event epoch, premises)
-  if (!llb_cid_eq(&env.goal_cid, &tx->problem) ||
-      !llb_cid_eq(&env.world_cid, &tx->key.owner.base_world_cid) ||
+  // Coordinator derives ALL bindings strictly from registered goal partition & tx ownership!
+  if (!llb_cid_eq(&env.goal_cid, &g->goal_cid) ||
+      !llb_cid_eq(&env.world_cid, &g->world_cid) ||
       !llb_cid_eq(&env.checker_cid, &g->checker_cid) ||
-      env.hdr.epoch != tx->key.owner.world_epoch ||
-      env.ev.world_id != tx->key.owner.world_epoch ||
+      env.hdr.epoch != g->expected_world_id ||
+      env.ev.world_id != g->expected_world_id ||
       (env.ev.premise_mask & ~tx->premise_mask) != 0ULL) {
     pthread_mutex_unlock(&c->mu);
     return LLB_TX_ERR_EVIDENCE;
@@ -2163,14 +2417,38 @@ static inline int llb_tx_seal_matches(const TxSeal* a, const TxSeal* b) {
          llb_cid_eq(&a->seal, &b->seal);
 }
 
-// Verify ALL 6 seals + tape + continuation slot/ticket + boundary [r] invariants (Astra Round 2 §2.2)
+// Verify ALL 6 seals + live slot ticket + write fields + prev_commit + prepared obj seal (Astra §2.2)
 static inline int llb_tx_verify_all_six_seals(
     const LlbOmegaCoordinator* c, const LlbOmegaTx* tx) {
   uint32_t r = tx->key.accepted_prefix;
   if (r == 0u || r > tx->recorded_steps || r > tx->write.reserved_tokens) return LLB_TX_ERR_SEAL;
-  if (!tx->write.active || tx->write.ticket != tx->expected_ticket) return LLB_TX_ERR_SEAL;
+  if (!tx->write.active || tx->write.pool != &c->cont_pool ||
+      tx->write.ticket != tx->expected_ticket ||
+      tx->write.target.slot != tx->child.slot ||
+      tx->write.target.generation != tx->child.generation ||
+      tx->write.base_pos != c->auth.logical_pos ||
+      tx->write.staged_premise_mask != tx->premise_mask ||
+      !llb_cid_eq(&tx->prev_commit, &c->auth.commit_cid)) {
+    return LLB_TX_ERR_SEAL;
+  }
   const LlbContinuationSlot* cs = NULL;
   if (llb_cont_resolve_slot_const(&c->cont_pool, tx->child, &cs) != LLB_CONT_OK) return LLB_TX_ERR_SEAL;
+  if ((cs->cont.flags & LLB_CONT_FLAG_WRITING) == 0u ||
+      cs->write_ticket != tx->write.ticket ||
+      cs->cont.logical_pos != tx->write.base_pos) {
+    return LLB_TX_ERR_SEAL;
+  }
+  if (tx->state == TX_FROZEN) {
+    if (!llb_cid_is_zero(&tx->kv_obj_cid) || !llb_cid_is_zero(&tx->merged_ev_obj_cid) ||
+        !llb_cid_is_zero(&tx->registry_obj_cid) || !llb_cid_is_zero(&tx->redo_fs_obj_cid) ||
+        !llb_cid_is_zero(&tx->gdn_log_obj_cid)) {
+      return LLB_TX_ERR_SEAL;
+    }
+  } else if (tx->state >= TX_PREPARED) {
+    LlbCid re_prep_objs;
+    llb_tx_compute_prep_objs_seal(tx, &re_prep_objs);
+    if (!llb_cid_eq(&re_prep_objs, &tx->prep_objs_seal)) return LLB_TX_ERR_SEAL;
+  }
   if (tx->boundary_next_token != tx->step_pred_next[r - 1u] ||
       tx->rng_counter         != tx->step_rng[r - 1u] ||
       !llb_cid_eq(&tx->plan_trace, &tx->step_plan_trace[r - 1u])) {
@@ -2264,17 +2542,30 @@ static inline int llb_omega_tx_prepare(LlbOmegaCoordinator* c, TxHandle h) {
   LlbOmegaRedoManifest* rm = NULL;
   float* tmp_S = NULL;
 
-  // Astra Round 2 §2.4: Enforce SINGLE active durable prepared owner across processes!
+  // Astra Round 2B §2.4: Acquire non-blocking live prepare-owner lock BEFORE touching active.prepare!
   {
+    int pfd = open(c->prep_lock_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (pfd < 0) { rc = LLB_TX_ERR_IO; goto out_unlock; }
+    if (flock(pfd, LOCK_EX | LOCK_NB) != 0) {
+      int ferr = errno;
+      close(pfd);
+      rc = (ferr == EWOULDBLOCK) ? LLB_TX_ERR_CONFLICT : LLB_TX_ERR_IO;
+      goto out_unlock;
+    }
     struct stat pst;
     if (lstat(c->prep_path, &pst) == 0) {
+      flock(pfd, LOCK_UN);
+      close(pfd);
       rc = LLB_TX_ERR_CONFLICT;
       goto out_unlock;
     }
     if (errno != ENOENT) {
+      flock(pfd, LOCK_UN);
+      close(pfd);
       rc = LLB_TX_ERR_IO;
       goto out_unlock;
     }
+    tx->prep_owner_lock_fd = pfd;
   }
 
   // 1. Verify active continuation, epoch, predecessor commit, and base world CID
@@ -2426,22 +2717,33 @@ static inline int llb_omega_tx_prepare(LlbOmegaCoordinator* c, TxHandle h) {
   rm = NULL;
   if (rc != LLB_TX_OK) goto fail_wstm_abort;
 
-  // 8. Persist monotonic work meter & single-owner `active.prepare` BEFORE leaving prepare()!
-  if (llb_tx_persist_work_meter(c) != LLB_TX_OK) {
+  // 8. Persist monotonic work meter (max of disk & local) + full-sealed `active.prepare`!
+  if (llb_tx_persist_work_meter_locked(c) != LLB_TX_OK) {
     rc = LLB_TX_ERR_IO;
     goto fail_wstm_abort;
   }
+  llb_tx_compute_prep_objs_seal(tx, &tx->prep_objs_seal);
   {
     LlbOmegaPrepRecord pr;
     memset(&pr, 0, sizeof pr);
     pr.magic            = LLB_OMEGA_PREP_MAGIC;
     pr.prev_epoch       = c->auth.world_epoch;
     pr.next_epoch       = c->auth.world_epoch + 1ULL;
+    pr.wstm_txn_id      = tx->world.txn_id;
     pr.prev_commit_cid  = c->auth.commit_cid;
     pr.tx_id            = tx->key.owner.tx_id;
     pr.branch_id        = tx->key.owner.branch_id;
     pr.prev_world_cid   = c->auth.world_cid;
-    pr.gdn_base_obj_cid = c->gdn_base_obj_cid;
+    if (tx->wstm_prep.jnl) {
+      llb_cid_from_domain("omega.wstm_journal.v1", tx->wstm_prep.jnl,
+                          sizeof(*tx->wstm_prep.jnl), &pr.journal_cid);
+    }
+    pr.gdn_base_obj_cid = tx->gdn_base_obj_cid;
+    pr.gdn_log_obj_cid  = tx->gdn_log_obj_cid;
+    pr.next_kv_obj_cid  = tx->kv_obj_cid;
+    pr.next_ev_obj_cid  = tx->merged_ev_obj_cid;
+    pr.next_reg_obj_cid = tx->registry_obj_cid;
+    pr.redo_fs_obj_cid  = tx->redo_fs_obj_cid;
     pr.prev_kv_obj_cid  = c->kv_obj_cid;
     pr.prev_ev_obj_cid  = c->ev_obj_cid;
     if (tx->gdn_shm_name[0]) snprintf(pr.shm_name, sizeof pr.shm_name, "%s", tx->gdn_shm_name);
@@ -2458,8 +2760,16 @@ static inline int llb_omega_tx_prepare(LlbOmegaCoordinator* c, TxHandle h) {
 
 fail_wstm_abort:
   free(rm);
-  (void)llb_wstm_abort_prepared_locked(&c->world_stm, &tx->wstm_prep, 0);
+  if (llb_wstm_abort_prepared_locked(&c->world_stm, &tx->wstm_prep, 0) != 0) {
+    c->in_doubt = 1;
+    rc = LLB_TX_ERR_IO;
+  } else {
+    llb_tx_release_prep_lock(tx);
+  }
 out_unlock:
+  if (rc != LLB_TX_OK && rc != LLB_TX_ERR_FAULT_INJECTED && tx->state != TX_PREPARED) {
+    llb_tx_release_prep_lock(tx);
+  }
   free(tmp_S);
   llb_wstm_unlock(lfd);
   pthread_mutex_unlock(&c->mu);
@@ -2487,7 +2797,7 @@ static inline int llb_omega_tx_publish(
   memset(&rec, 0, sizeof rec);
   char tmp_cpath[LLB_WSTM_MAX_FULLPATH], final_cpath[LLB_WSTM_MAX_FULLPATH];
 
-  // Astra Round 2 §2.4: Confirm THIS transaction owns durable `active.prepare` + matching predecessor!
+  // Astra Round 2B §2.2 & §2.4: Confirm THIS tx owns durable `active.prepare` + exact prepared objects!
   {
     LlbOmegaPrepRecord pr;
     int have_pr = 0;
@@ -2498,6 +2808,16 @@ static inline int llb_omega_tx_publish(
         !llb_cid_eq(&pr.prev_commit_cid, &c->auth.commit_cid)) {
       rc = LLB_TX_ERR_CONFLICT;
       goto fail_not_owner;
+    }
+    if (!llb_cid_eq(&pr.prev_commit_cid, &tx->prev_commit) ||
+        !llb_cid_eq(&pr.gdn_base_obj_cid, &tx->gdn_base_obj_cid) ||
+        !llb_cid_eq(&pr.gdn_log_obj_cid, &tx->gdn_log_obj_cid) ||
+        !llb_cid_eq(&pr.next_kv_obj_cid, &tx->kv_obj_cid) ||
+        !llb_cid_eq(&pr.next_ev_obj_cid, &tx->merged_ev_obj_cid) ||
+        !llb_cid_eq(&pr.next_reg_obj_cid, &tx->registry_obj_cid) ||
+        !llb_cid_eq(&pr.redo_fs_obj_cid, &tx->redo_fs_obj_cid)) {
+      rc = LLB_TX_ERR_SEAL;
+      goto fail_pre_decision;
     }
   }
 
@@ -2583,7 +2903,14 @@ static inline int llb_omega_tx_publish(
   rec.next_epoch          = c->auth.world_epoch + 1ULL;
   rec.commit_fast_count   = c->commit_fast_count   + (tx->wstm_prep.is_fast ? 1ULL : 0ULL);
   rec.commit_merged_count = c->commit_merged_count + (tx->wstm_prep.is_fast ? 0ULL : 1ULL);
-  rec.abort_count         = c->abort_count;
+  {
+    LlbWorldStateDisk cur_ab;
+    uint64_t ab = c->abort_count;
+    if (llb_wstm_state_read_ex(&c->world_stm, &cur_ab) == 0 && cur_ab.abort_count > ab) {
+      ab = cur_ab.abort_count;
+    }
+    rec.abort_count = ab;
+  }
   rec.base_world_cid      = c->auth.world_cid;
   rec.target_world_cid    = tx->new_world;
   rec.is_fast             = (uint32_t)tx->wstm_prep.is_fast;
@@ -2771,7 +3098,10 @@ static inline int llb_omega_tx_publish(
   c->auth.registry_cid       = rec.registry_cid;
   c->auth.commit_cid         = rec.record_cid;
   tx->state = TX_READY;
-  if (llb_tx_persist_work_meter(c) != LLB_TX_OK) {
+  if ((rc = llb_tx_check_fault(c, LLB_TX_FAULT_AFTER_AUTH_BEFORE_WORK_METER)) != LLB_TX_OK) {
+    goto fail_post_decision;
+  }
+  if (llb_tx_persist_work_meter_locked(c) != LLB_TX_OK) {
     rc = LLB_TX_ERR_IO;
     goto fail_post_decision;
   }
@@ -2821,13 +3151,21 @@ fail_injected_crash:
   return rc;
 
 fail_pre_decision:
-  if (llb_wstm_abort_prepared_locked(&c->world_stm, &tx->wstm_prep, 0) == 0) {
-    (void)unlink(c->prep_path);
-    (void)llb_wstm_fsync_dir(c->prepared_dir);
+  if (llb_wstm_abort_prepared_locked(&c->world_stm, &tx->wstm_prep, 0) != 0) {
+    c->in_doubt = 1;
+    rc = LLB_TX_ERR_IO;
+  } else {
+    if ((unlink(c->prep_path) != 0 && errno != ENOENT) ||
+        llb_wstm_fsync_dir(c->prepared_dir) != 0) {
+      c->in_doubt = 1;
+      rc = LLB_TX_ERR_IO;
+    } else {
+      llb_tx_release_prep_lock(tx);
+    }
   }
-  c->abort_count++;
+  if (llb_tx_persist_abort_locked(c) != LLB_TX_OK) rc = LLB_TX_ERR_IO;
   llb_work_record_rollback(&c->work_meter);
-  (void)llb_tx_persist_work_meter(c);
+  if (llb_tx_persist_work_meter_locked(c) != LLB_TX_OK) rc = LLB_TX_ERR_IO;
   llb_tx_slot_cleanup(c, tx);
   out->status = rc;
   llb_wstm_unlock(lfd);
@@ -2857,25 +3195,30 @@ static inline int llb_omega_tx_abort(LlbOmegaCoordinator* c, TxHandle h) {
   LlbOmegaTx* tx = llb_tx_resolve(c, h, TX_FREE, &err);
   if (!tx) { pthread_mutex_unlock(&c->mu); return err; }
   int rc = LLB_TX_OK;
+  int lfd = llb_wstm_lock_raw(&c->world_stm);
+  if (lfd < 0) { pthread_mutex_unlock(&c->mu); return LLB_TX_ERR_IO; }
   if (tx->state == TX_PREPARED) {
-    int lfd = llb_wstm_lock_raw(&c->world_stm);
-    if (lfd < 0) { pthread_mutex_unlock(&c->mu); return LLB_TX_ERR_IO; }
     LlbOmegaPrepRecord pr;
     int have_pr = 0;
-    // Astra Round 2 §2.4: Only remove shared preparation state if THIS tx owns `active.prepare`!
-    if (llb_tx_read_prep_file(c->prep_path, &pr, &have_pr) == 0 && have_pr &&
-        llb_cid_eq(&pr.tx_id, &tx->key.owner.tx_id)) {
-      if (llb_wstm_abort_prepared_locked(&c->world_stm, &tx->wstm_prep, 0) != 0 ||
-          (unlink(c->prep_path) != 0 && errno != ENOENT) ||
-          llb_wstm_fsync_dir(c->prepared_dir) != 0) {
-        rc = LLB_TX_ERR_IO;
-      }
+    // Astra Round 2B §2.4: Fail closed if active.prepare is missing, unreadable, or owned by another tx!
+    if (llb_tx_read_prep_file(c->prep_path, &pr, &have_pr) != 0 || !have_pr ||
+        !llb_cid_eq(&pr.tx_id, &tx->key.owner.tx_id) ||
+        !llb_cid_eq(&pr.branch_id, &tx->key.owner.branch_id) ||
+        pr.prev_epoch != tx->key.owner.world_epoch) {
+      rc = LLB_TX_ERR_CONFLICT;
+    } else if (llb_wstm_abort_prepared_locked(&c->world_stm, &tx->wstm_prep, 0) != 0 ||
+               (unlink(c->prep_path) != 0 && errno != ENOENT) ||
+               llb_wstm_fsync_dir(c->prepared_dir) != 0) {
+      c->in_doubt = 1;
+      rc = LLB_TX_ERR_IO;
+    } else {
+      llb_tx_release_prep_lock(tx);
     }
-    llb_wstm_unlock(lfd);
   }
-  c->abort_count++;
+  if (llb_tx_persist_abort_locked(c) != LLB_TX_OK && rc == LLB_TX_OK) rc = LLB_TX_ERR_IO;
   llb_work_record_rollback(&c->work_meter);
-  if (llb_tx_persist_work_meter(c) != LLB_TX_OK) rc = LLB_TX_ERR_IO;
+  if (llb_tx_persist_work_meter_locked(c) != LLB_TX_OK && rc == LLB_TX_OK) rc = LLB_TX_ERR_IO;
+  llb_wstm_unlock(lfd);
   llb_tx_slot_cleanup(c, tx);
   pthread_mutex_unlock(&c->mu);
   return rc;

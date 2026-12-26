@@ -1310,14 +1310,17 @@ static inline int llb_network_candidate_compute_cid(
 }
 
 static inline void llb_network_goal_compute_cid(const LlbNetworkGoalSpec* s, LlbCid* out_goal_cid) {
-  uint8_t buf[44];
+  uint8_t buf[46u + LLB_NET_MAX_COMPS * 2u];
+  uint16_t nc = (s->n_comps <= LLB_NET_MAX_COMPS) ? s->n_comps : (uint16_t)LLB_NET_MAX_COMPS;
   memcpy(buf, s->problem_cid.bytes, 32u);
   oecp2_put_u16_le(buf + 32u, s->width);
   oecp2_put_u16_le(buf + 34u, s->req_rank_mask);
   oecp2_put_u16_le(buf + 36u, s->target_comps);
   oecp2_put_u16_le(buf + 38u, s->max_comps);
   oecp2_put_u32_le(buf + 40u, s->family_id);
-  llb_cid_from_domain("oecp2.proof_goal.network.v1", buf, sizeof(buf), out_goal_cid);
+  oecp2_put_u16_le(buf + 44u, nc);
+  if (nc > 0u) memcpy(buf + 46u, s->comps_ij, (size_t)nc * 2u);
+  llb_cid_from_domain("oecp2.proof_goal.network.v2", buf, 46u + (size_t)nc * 2u, out_goal_cid);
 }
 
 static inline uint16_t llb_network_depth_c11(uint16_t width, const uint8_t* comps_ij, uint16_t n_comps) {

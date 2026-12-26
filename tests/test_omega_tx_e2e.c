@@ -468,10 +468,12 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
       TX_CHECK(llb_cid_eq(&clean_pref, &rej_corrupt_pref),
                "W4v2-1bit: corrupting rejected tail t=r=5 leaves accepted r=5 prefix CID untouched");
 
-      // Stage files, steps, & checked witness on BOTH ht and foreign sibling hf
+      // Stage files + symlink, steps, & checked witness on BOTH ht and foreign sibling hf
       TX_CHECK(llb_omega_tx_write_file(coord, ht, "docs/t.txt", "target_v1\n", 10u, 0644u) == LLB_TX_OK &&
-               llb_omega_tx_write_file(coord, hf, "docs/t.txt", "foreign_1\n", 10u, 0644u) == LLB_TX_OK,
-               "W4v2-6seal: stage same-shape files on target & foreign");
+               llb_omega_tx_symlink(coord, ht, "docs/t_link", "t.txt") == LLB_TX_OK &&
+               llb_omega_tx_write_file(coord, hf, "docs/t.txt", "foreign_1\n", 10u, 0644u) == LLB_TX_OK &&
+               llb_omega_tx_symlink(coord, hf, "docs/t_link", "t.txt") == LLB_TX_OK,
+               "W4v2-6seal: stage same-shape files+symlinks on target & foreign");
       for (uint32_t s = 0u; s < 8u; s++) {
         uint8_t kr_t[16], kr_f[16];
         memset(kr_t, (int)(0x40u + s), 16u);
@@ -587,62 +589,154 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
         memcpy(&tx_t->log.delta_log[idx_acc], &a_orig, 4u);
       }
 
-      // Independent Same-Shape Foreign Resource Substitutions (Astra §2.2!)
+      // Mutation 11..18 (Astra Round 2B §2.2: ALL 8 remaining installation-input mutations!)
+      {
+        // 11. Live continuation slot write_ticket
+        LlbContinuationSlot* live_cs = &coord->cont_pool.slots[tx_t->child.slot];
+        uint32_t orig_live_tkt = live_cs->write_ticket;
+        live_cs->write_ticket ^= 1u;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[11]: live cont slot write_ticket mutation -> LLB_TX_ERR_SEAL");
+        live_cs->write_ticket = orig_live_tkt;
+
+        // 12. Write-target generation
+        tx_t->write.target.generation += 1u;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[12]: write.target.generation mutation -> LLB_TX_ERR_SEAL");
+        tx_t->write.target.generation -= 1u;
+
+        // 13. Write base_pos (32 -> 33, Astra's exact pos 38 vs 37 reproduction!)
+        tx_t->write.base_pos += 1ULL;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[13]: write.base_pos (32->33) mutation -> LLB_TX_ERR_SEAL");
+        tx_t->write.base_pos -= 1ULL;
+
+        // 14. Write staged_premise_mask
+        tx_t->write.staged_premise_mask ^= 0x100ULL;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[14]: write.staged_premise_mask mutation -> LLB_TX_ERR_SEAL");
+        tx_t->write.staged_premise_mask ^= 0x100ULL;
+
+        // 15. Transaction premise_mask
+        tx_t->premise_mask ^= 0x100ULL;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[15]: tx->premise_mask mutation -> LLB_TX_ERR_SEAL");
+        tx_t->premise_mask ^= 0x100ULL;
+
+        // 16. Symlink target in world.writes[]
+        tx_t->world.writes[1].link_target[0] ^= 1;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[16]: world.writes[].link_target mutation -> LLB_TX_ERR_SEAL");
+        tx_t->world.writes[1].link_target[0] ^= 1;
+
+        // 17. Predecessor commit CID (caught by BOTH 6-seal verifier AND prepare epoch/commit gate!)
+        tx_t->prev_commit.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_tx_verify_all_six_seals(coord, tx_t) == LLB_TX_ERR_SEAL &&
+                 llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_CONFLICT,
+                 "6seal[17]: tx->prev_commit mutation -> SEAL in verifier & CONFLICT in prepare");
+        tx_t->prev_commit.bytes[0] ^= 0x01u;
+
+        // 18. Prepared KV object CID (post-freeze check!)
+        tx_t->kv_obj_cid.bytes[0] ^= 0x01u;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "6seal[18]: post-freeze tx->kv_obj_cid mutation -> LLB_TX_ERR_SEAL");
+        tx_t->kv_obj_cid.bytes[0] ^= 0x01u;
+
+        // 19. Corrupted same-sized existing object in CAS `objects/<cid>` rejected by llb_tx_obj_put!
+        {
+          const char* sample = "cas_integrity_probe_1234";
+          LlbCid scid;
+          TX_CHECK(llb_tx_obj_put(coord, sample, 24u, &scid, NULL) == LLB_TX_OK, "cas: put clean sample");
+          char spath[LLB_WSTM_MAX_FULLPATH];
+          TX_CHECK(llb_tx_obj_path(coord, &scid, spath, sizeof spath) == 0, "cas: path");
+          int sfd = open(spath, O_RDWR);
+          if (sfd >= 0) {
+            uint8_t b0 = 0u;
+            (void)pread(sfd, &b0, 1u, 0);
+            b0 ^= 0xffu;
+            (void)pwrite(sfd, &b0, 1u, 0);
+            close(sfd);
+          }
+          LlbCid scid2;
+          TX_CHECK(llb_tx_obj_put(coord, sample, 24u, &scid2, NULL) == LLB_TX_ERR_SEAL,
+                   "6seal[19]: corrupted same-sized CAS object rejected by llb_tx_obj_put (LLB_TX_ERR_SEAL)!");
+          unlink(spath);
+        }
+      }
+
+      // Independent Same-Shape Foreign Resource Substitutions (DATA + SEAL swapped for ALL 6!)
       {
         TxSeal sv;
-        // Foreign KV seal + rows
+        // 1. Foreign KV data + seal
         uint8_t kv_save[16 * 5];
         memcpy(kv_save, tx_t->kv_rows, sizeof kv_save);
         sv = tx_t->kv_s;
         memcpy(tx_t->kv_rows, tx_f->kv_rows, sizeof kv_save);
         tx_t->kv_s = tx_f->kv_s;
-        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[KV]: same-shape foreign KV substitution REJECTED");
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[KV]: same-shape foreign KV data+seal REJECTED");
         memcpy(tx_t->kv_rows, kv_save, sizeof kv_save);
         tx_t->kv_s = sv;
 
-        // Foreign Plan seal + trace
+        // 2. Foreign Plan data + seal
         LlbCid pt_save = tx_t->plan_trace;
         sv = tx_t->plan_s;
         tx_t->plan_trace = tx_f->plan_trace;
         tx_t->plan_s     = tx_f->plan_s;
-        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Plan]: same-shape foreign Plan substitution REJECTED");
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Plan]: same-shape foreign Plan data+seal REJECTED");
         tx_t->plan_trace = pt_save;
         tx_t->plan_s     = sv;
 
-        // Foreign World seal
+        // 3. Foreign World staged data + seal
+        LlbWorldTxn w_save = tx_t->world;
         sv = tx_t->world_s;
+        tx_t->world   = tx_f->world;
         tx_t->world_s = tx_f->world_s;
-        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[World]: same-shape foreign World substitution REJECTED");
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[World]: same-shape foreign World txn+dir+seal REJECTED");
+        tx_t->world   = w_save;
         tx_t->world_s = sv;
 
-        // Foreign Evidence seal
+        // 4. Foreign Evidence store + seal
+        LlbEvidenceStore d_save = tx_t->delta;
         sv = tx_t->ev_s;
-        tx_t->ev_s = tx_f->ev_s;
-        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Evidence]: same-shape foreign Evidence substitution REJECTED");
-        tx_t->ev_s = sv;
+        tx_t->delta = tx_f->delta;
+        tx_t->ev_s  = tx_f->ev_s;
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Evidence]: same-shape foreign Evidence store+seal REJECTED");
+        tx_t->delta = d_save;
+        tx_t->ev_s  = sv;
 
-        // Foreign Continuation seal
+        // 5. Foreign Continuation ref/write + seal
+        LlbRef ch_save = tx_t->child;
+        LlbWrite wr_save = tx_t->write;
         sv = tx_t->cont_s;
+        tx_t->child  = tx_f->child;
+        tx_t->write  = tx_f->write;
         tx_t->cont_s = tx_f->cont_s;
-        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Cont]: same-shape foreign Cont substitution REJECTED");
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Cont]: same-shape foreign Cont ref+write+seal REJECTED");
+        tx_t->child  = ch_save;
+        tx_t->write  = wr_save;
         tx_t->cont_s = sv;
 
-        // Foreign GDN seal
+        // 6. Foreign GDN log pointers + seal
+        LlbGdnDeferredLog lg_save = tx_t->log;
         sv = tx_t->gdn_s;
+        tx_t->log   = tx_f->log;
         tx_t->gdn_s = tx_f->gdn_s;
-        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[GDN]: same-shape foreign GDN substitution REJECTED");
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[GDN]: same-shape foreign GDN log+seal REJECTED");
+        tx_t->log   = lg_save;
         tx_t->gdn_s = sv;
       }
 
+      // 20. Post-prepare mutation of tx->kv_obj_cid MUST fail at publish() with LLB_TX_ERR_SEAL!
+      {
+        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_OK, "6seal[20]: clean ht prepares cleanly");
+        tx_t->kv_obj_cid.bytes[0] ^= 0x01u;
+        LlbOmegaReceipt bad_pub;
+        memset(&bad_pub, 0, sizeof bad_pub);
+        TX_CHECK(llb_omega_tx_publish(coord, ht, &bad_pub) == LLB_TX_ERR_SEAL,
+                 "6seal[20]: post-prepare tx->kv_obj_cid mutation REJECTED at publish (LLB_TX_ERR_SEAL)!");
+      }
+
       TX_CHECK(llb_omega_authority_eq(&coord->auth, &auth_before),
-               "W4v2-6seal: ZERO authoritative mutation across all 16 seal/foreign tamper controls!");
+               "W4v2-6seal: ZERO authoritative mutation across all 26 seal/foreign/CAS tamper controls!");
       free(tk); free(tv); free(tal); free(tbe);
       munmap(tptr, (size_t)dt.total_bytes);
       munmap(fptr, (size_t)df.total_bytes);
     }
-    TX_CHECK(llb_omega_tx_abort(coord, ht) == LLB_TX_OK &&
-             llb_omega_tx_abort(coord, hf) == LLB_TX_OK,
-             "W4v2-6seal: abort control branches cleanly");
+    TX_CHECK(llb_omega_tx_abort(coord, hf) == LLB_TX_OK,
+             "W4v2-6seal: abort foreign control branch cleanly");
     rep->six_seal_and_foreign_passed = (g_fails == fs0) ? 1 : 0;
   }
 
@@ -801,8 +895,47 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
     memset(&rec4, 0, sizeof rec4);
     TX_CHECK(llb_omega_tx_stage_witness(coord, h4, w_ok) == LLB_TX_OK &&
              llb_omega_tx_seal_shm_gdn(coord, h4, 8u, &d4.branch_id) == LLB_TX_OK &&
-             llb_omega_tx_freeze(coord, h4, 3u) == LLB_TX_OK &&
-             llb_omega_tx_prepare(coord, h4) == LLB_TX_OK &&
+             llb_omega_tx_freeze(coord, h4, 3u) == LLB_TX_OK,
+             "W4v2-Net: freeze epoch-2 sibling with LLB_CHK_NETWORK_CORRECT (4u)");
+
+    // Astra Round 2B §2.3 NEGATIVE CONTROLS:
+    //  (a) Network goal CID binds comparator payload (5-comp != 4-comp even with same problem_cid!)
+    //  (b) Re-registering same network goal with different checker_kind fails (LLB_TX_ERR_EVIDENCE)
+    //  (c) Post-freeze mutation of registered net_spec in ProofDag fails 6-seal verification!
+    //  (d) Epoch-2 witness against an epoch-1-only registered goal (rec_goal_cid) fails!
+    {
+      LlbNetworkGoalSpec same_prob_bad = net_ok;
+      same_prob_bad.n_comps = 4u;
+      LlbCid cid_5c, cid_4c;
+      llb_network_goal_compute_cid(&net_ok, &cid_5c);
+      llb_network_goal_compute_cid(&same_prob_bad, &cid_4c);
+      TX_CHECK(!llb_cid_eq(&cid_5c, &cid_4c),
+               "W4v2-R2.3: network goal CID strictly binds comparator payload (5-comp != 4-comp)");
+      TX_CHECK(llb_omega_coord_register_network_goal(coord, &net_ok, LLB_CHK_NETWORK_COUNTEREXAMPLE, NULL) == LLB_TX_ERR_EVIDENCE,
+               "W4v2-R2.3: overwriting registered network goal with different checker_kind REJECTED");
+      uint32_t ngid_mut = 0u;
+      TX_CHECK(llb_tx_find_partitioned_goal(coord->proof_dag, &net_ok_goal, &coord->auth.world_cid,
+                                            coord->auth.world_epoch, &ngid_mut) == LLB_PDAG_OK,
+               "W4v2-R2.3: locate epoch-2 network goal");
+      coord->proof_dag->goals[ngid_mut].net_spec.comps_ij[0] ^= 1u;
+      TX_CHECK(llb_omega_tx_prepare(coord, h4) == LLB_TX_ERR_SEAL,
+               "W4v2-R2.3: post-freeze ProofDag net_spec mutation REJECTED by 6-seal verifier!");
+      coord->proof_dag->goals[ngid_mut].net_spec.comps_ij[0] ^= 1u;
+
+      // Epoch-2 witness offered against rec_goal_cid (registered ONLY at epoch 1!) MUST FAIL!
+      LlbOmegaBranchSpec sp_e2_old = { 6u, 3u, 4u, 1ULL, rec_goal_cid, 0u };
+      TxHandle h_old;
+      memset(&h_old, 0, sizeof h_old);
+      uint8_t w_e2_old[LLB_PWIT_DEFAULT_WIRE_BYTES];
+      build_recurrence_witness_232b(&rec_spec, rec_x, &coord->auth.world_cid,
+                                    coord->auth.world_epoch, 99ULL, 1ULL, w_e2_old);
+      TX_CHECK(llb_omega_tx_begin(coord, &sp_e2_old, &h_old) == LLB_TX_OK &&
+               llb_omega_tx_stage_witness(coord, h_old, w_e2_old) == LLB_TX_ERR_EVIDENCE &&
+               llb_omega_tx_abort(coord, h_old) == LLB_TX_OK,
+               "W4v2-R2.3: epoch-2 witness against epoch-1-only registered goal REJECTED!");
+    }
+
+    TX_CHECK(llb_omega_tx_prepare(coord, h4) == LLB_TX_OK &&
              llb_omega_tx_publish(coord, h4, &rec4) == LLB_TX_OK,
              "W4v2-Net: disjoint sibling with LLB_CHK_NETWORK_CORRECT (4u) committed cleanly");
     TX_CHECK(rec4.authority.world_epoch == 3ULL && rec4.authority.logical_pos == 40ULL &&
@@ -832,16 +965,20 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
              "W4v2: reopen after epoch-3 commit");
     if (reop) {
       uint32_t rgid = 0u, ngid = 0u;
+      const LlbContinuationSlot* act_s = &reop->cont_pool.slots[reop->cont_pool.active.slot];
       TX_CHECK(llb_omega_authority_eq(&reop->auth, &saved_e3) &&
-               reop->cont_pool.slots[reop->cont_pool.active.slot].cont.next_token == 4102 &&
-               reop->cont_pool.slots[reop->cont_pool.active.slot].cont.rng_counter == 32ULL &&
+               act_s->cont.next_token == 4102 &&
+               act_s->cont.rng_counter == 32ULL &&
+               act_s->cont.commit_epoch == 3ULL &&
+               act_s->premise_mask == (1ULL << 4) &&
+               reop->cont_pool.epoch_counter == 3ULL &&
                reop->commit_fast_count == saved_fast && saved_fast == 2ULL &&
                llb_pdag_find_goal_by_cid(reop->proof_dag, &rec_goal_cid, &rgid) == LLB_PDAG_OK &&
                reop->proof_dag->goals[rgid].status == (uint32_t)LLB_GOAL_DISCHARGED &&
                reop->proof_dag->goals[rgid].discharged_claim == rec_claim &&
                llb_pdag_find_goal_by_cid(reop->proof_dag, &net_ok_goal, &ngid) == LLB_PDAG_OK &&
                reop->proof_dag->goals[ngid].status == (uint32_t)LLB_GOAL_DISCHARGED,
-               "W4v2: reopen restores exact RNG=32, next_token=4102, fast_count=2, & discharged Proof Registry!");
+               "W4v2: reopen restores exact RNG=32, next_token=4102, commit_epoch=3, premise_mask, fast_count=2, & Proof Registry!");
       llb_omega_coord_close(reop);
       free(reop);
     }
@@ -1009,9 +1146,21 @@ static void suite2_serialization_and_chain_integrity(C6TxReport* rep, const char
              "ser-R2.6: standalone llb_wstm_open_or_init refuses coordinator-managed workspace!");
   }
 
-  // 4. WorldSTM Counter Preservation across Coordinated Reopen (Astra §2.6)!
-  uint64_t exp_fast = c->commit_fast_count, exp_ab = c->abort_count;
-  TX_CHECK(exp_fast == 2ULL && exp_ab >= 2ULL, "ser-R2.6: counters non-zero before close");
+  // 4. WorldSTM Counter Preservation + Durable Immediate Abort + Stale Meter Max-Merge (Astra §2.4)!
+  uint64_t exp_fast = c->commit_fast_count;
+  // Perform an immediate abort right BEFORE close (with ZERO subsequent commits!) -> MUST persist!
+  {
+    TxHandle hab;
+    memset(&hab, 0, sizeof hab);
+    LlbOmegaBranchSpec sp_ab = { 7u, 0u, 4u, 1ULL, llb_cid_zero(), 0u };
+    TX_CHECK(llb_omega_tx_begin(c, &sp_ab, &hab) == LLB_TX_OK &&
+             llb_omega_tx_abort(c, hab) == LLB_TX_OK,
+             "ser-R2.4: immediate abort before close");
+  }
+  uint64_t exp_ab = c->abort_count;
+  uint64_t exp_work_tok = c->work_meter.gpu_decode_tokens;
+  TX_CHECK(exp_fast == 2ULL && exp_ab >= 3ULL && exp_work_tok >= 8ULL,
+           "ser-R2.4: counters & work_meter non-zero before close");
   llb_omega_coord_close(c);
   free(c);
 
@@ -1021,10 +1170,98 @@ static void suite2_serialization_and_chain_integrity(C6TxReport* rep, const char
     TX_CHECK(reop && llb_omega_coord_open_or_init(reop, &cfg) == LLB_TX_OK &&
              reop->commit_fast_count == exp_fast &&
              reop->abort_count == exp_ab &&
+             reop->work_meter.gpu_decode_tokens >= exp_work_tok &&
              llb_wstm_state_read(&reop->world_stm, &ws) == 0 &&
              ws.commit_fast_count == exp_fast && ws.abort_count == exp_ab,
-             "ser-R2.6: WorldSTM commit_fast_count & abort_count preserved verbatim on reopen!");
-    if (reop) { llb_omega_coord_close(reop); free(reop); }
+             "ser-R2.4: durable immediate abort_count, fast_count, & work_meter preserved on reopen!");
+    if (reop) {
+      // Stale-snapshot monotonicity: artificially lower local work_meter and abort -> disk MUST keep max!
+      reop->work_meter.gpu_decode_tokens = 1ULL;
+      TxHandle hst;
+      memset(&hst, 0, sizeof hst);
+      LlbOmegaBranchSpec sp_st = { 8u, 0u, 4u, 1ULL, llb_cid_zero(), 0u };
+      TX_CHECK(llb_omega_tx_begin(reop, &sp_st, &hst) == LLB_TX_OK &&
+               llb_omega_tx_abort(reop, hst) == LLB_TX_OK &&
+               reop->work_meter.gpu_decode_tokens >= exp_work_tok,
+               "ser-R2.4: stale coordinator snapshot NEVER overwrites higher persisted work_meter!");
+      llb_omega_coord_close(reop);
+      free(reop);
+    }
+  }
+
+  // 4b. Astra Round 2B §2.4: Concurrent LIVE Process Open MUST NOT clobber Process A's active.prepare!
+  {
+    int p_ready[2] = { -1, -1 }, p_go[2] = { -1, -1 };
+    TX_CHECK(pipe(p_ready) == 0 && pipe(p_go) == 0, "ser-R2.4-live: pipes");
+    if (p_ready[0] >= 0 && p_go[0] >= 0) {
+      pid_t pa = fork();
+      if (pa == 0) {
+        close(p_ready[0]); close(p_go[1]);
+        LlbOmegaCoordinator* ca = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+        if (!ca || llb_omega_coord_open_or_init(ca, &cfg) != LLB_TX_OK) _exit(10);
+        TxHandle h_live;
+        if (stage_compact_tx_simple(ca, "src/live_a.txt", "live_ok\n", 0xE5E5ULL, 1u, 0u, 1ULL, &h_live) != 0 ||
+            llb_omega_tx_prepare(ca, h_live) != LLB_TX_OK) _exit(11);
+        char okb = 'R';
+        (void)write(p_ready[1], &okb, 1u);
+        close(p_ready[1]);
+        char gob = 0;
+        if (read(p_go[0], &gob, 1u) != 1) _exit(12);
+        close(p_go[0]);
+        LlbOmegaReceipt rlive;
+        int pubrc = llb_omega_tx_publish(ca, h_live, &rlive);
+        llb_omega_coord_close(ca);
+        free(ca);
+        _exit((pubrc == LLB_TX_OK && rlive.authority.world_epoch == 4ULL) ? 0 : 13);
+      }
+      close(p_ready[1]); close(p_go[0]);
+      char rdy = 0;
+      TX_CHECK(read(p_ready[0], &rdy, 1u) == 1 && rdy == 'R',
+               "ser-R2.4-live: Process A prepared tx and is ALIVE");
+      close(p_ready[0]);
+
+      // While Process A is ALIVE holding active.prepare.lock, Parent opens a second coordinator!
+      LlbOmegaCoordinator* cb = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      TX_CHECK(cb && llb_omega_coord_open_or_init(cb, &cfg) == LLB_TX_OK && cb->auth.world_epoch == 3ULL,
+               "ser-R2.4-live: concurrent Process B opens cleanly WITHOUT clobbering Process A's active.prepare!");
+      if (cb) {
+        // Process B's prepare MUST fail with CONFLICT (never stealing Process A's lock!)
+        TxHandle h_b;
+        memset(&h_b, 0, sizeof h_b);
+        TX_CHECK(stage_compact_tx_simple(cb, "src/live_b.txt", "blocked\n", 0xF6F6ULL, 2u, 1u, 2ULL, &h_b) == 0 &&
+                 llb_omega_tx_prepare(cb, h_b) == LLB_TX_ERR_CONFLICT &&
+                 llb_omega_tx_abort(cb, h_b) == LLB_TX_OK,
+                 "ser-R2.4-live: Process B prepare blocked by Process A's live lock");
+        llb_omega_coord_close(cb);
+        free(cb);
+      }
+
+      // Let Process A proceed -> MUST publish cleanly to epoch 4!
+      char go = 'G';
+      (void)write(p_go[1], &go, 1u);
+      close(p_go[1]);
+      int ast = 0;
+      TX_CHECK(waitpid(pa, &ast, 0) == pa && WIFEXITED(ast) && WEXITSTATUS(ast) == 0,
+               "ser-R2.4-live: Process A published cleanly to epoch 4 after concurrent Process B open!");
+    }
+  }
+
+  // 4c. Prepared abort with missing active.prepare MUST return error (never silently LLB_TX_OK)!
+  {
+    LlbOmegaCoordinator* cm = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TxHandle hm;
+    memset(&hm, 0, sizeof hm);
+    TX_CHECK(cm && llb_omega_coord_open_or_init(cm, &cfg) == LLB_TX_OK &&
+             stage_compact_tx_simple(cm, "src/miss.txt", "x\n", 0x1234ULL, 1u, 0u, 1ULL, &hm) == 0 &&
+             llb_omega_tx_prepare(cm, hm) == LLB_TX_OK,
+             "ser-R2.4-miss: prepare tx");
+    if (cm) {
+      unlink(cm->prep_path);
+      TX_CHECK(llb_omega_tx_abort(cm, hm) == LLB_TX_ERR_CONFLICT,
+               "ser-R2.4-miss: prepared abort with missing active.prepare returns LLB_TX_ERR_CONFLICT!");
+      llb_omega_coord_close(cm);
+      free(cm);
+    }
   }
 
   // 5. Pre-Seal `/dev/shm` SIGKILL Orphan Reaping Test (Astra §2.5)!
@@ -1200,10 +1437,10 @@ static void run_22_boundary_sigkill_crash_matrix(
     { "16_SIGKILL_AFTER_GDN_BEFORE_CONT",                 LLB_TX_FAULT_AFTER_GDN_BEFORE_CONT,                 0, 1 },
     { "17_SIGKILL_AFTER_CONT_BEFORE_EVIDENCE",            LLB_TX_FAULT_AFTER_CONT_BEFORE_EVIDENCE,            0, 1 },
     { "18_SIGKILL_AFTER_EVIDENCE_BEFORE_READY",           LLB_TX_FAULT_AFTER_EVIDENCE_BEFORE_READY,           0, 1 },
-    { "19_SIGKILL_BEFORE_JOURNAL_CLEANUP",                LLB_TX_FAULT_BEFORE_JOURNAL_CLEANUP,                0, 1 },
-    { "20_SIGKILL_MID_JOURNAL_CLEANUP",                   LLB_TX_FAULT_MID_JOURNAL_CLEANUP,                   0, 1 },
-    { "21_SIGKILL_AFTER_READY_BEFORE_ACK",                LLB_TX_FAULT_AFTER_READY_BEFORE_ACK,                0, 1 },
-    { "22_SIGKILL_POST_DECISION_REDO_GUARD",              LLB_TX_FAULT_MID_GDN_COMMIT,                        0, 1 },
+    { "19_SIGKILL_AFTER_AUTH_BEFORE_WORK_METER",          LLB_TX_FAULT_AFTER_AUTH_BEFORE_WORK_METER,          0, 1 },
+    { "20_SIGKILL_BEFORE_JOURNAL_CLEANUP",                LLB_TX_FAULT_BEFORE_JOURNAL_CLEANUP,                0, 1 },
+    { "21_SIGKILL_MID_JOURNAL_CLEANUP",                   LLB_TX_FAULT_MID_JOURNAL_CLEANUP,                   0, 1 },
+    { "22_SIGKILL_AFTER_READY_BEFORE_ACK",                LLB_TX_FAULT_AFTER_READY_BEFORE_ACK,                0, 1 },
   };
   const int N_CASES = (int)(sizeof(CASES) / sizeof(CASES[0]));
 
@@ -1430,12 +1667,13 @@ static void run_22_boundary_sigkill_crash_matrix(
       llb_pdag_init(c->proof_dag);
       llb_wstm_bind_paths(&c->world_stm, bdir, mdir, cow_mode);
       c->world_stm.coordinated_mode = 1;
-      llb_wstm_cat_path(c->objects_dir,   sizeof c->objects_dir,   mdir, "/objects");
-      llb_wstm_cat_path(c->commits_dir,   sizeof c->commits_dir,   mdir, "/commits");
-      llb_wstm_cat_path(c->prepared_dir,  sizeof c->prepared_dir,  mdir, "/prepared");
-      llb_wstm_cat_path(c->prep_path,     sizeof c->prep_path,     mdir, "/prepared/active.prepare");
-      llb_wstm_cat_path(c->open_shm_path, sizeof c->open_shm_path, mdir, "/prepared/open_shm.list");
-      llb_wstm_cat_path(c->work_path,     sizeof c->work_path,     mdir, "/work_meter.bin");
+      c->shm_track_fd = -1;
+      llb_wstm_cat_path(c->objects_dir,    sizeof c->objects_dir,    mdir, "/objects");
+      llb_wstm_cat_path(c->commits_dir,    sizeof c->commits_dir,    mdir, "/commits");
+      llb_wstm_cat_path(c->prepared_dir,   sizeof c->prepared_dir,   mdir, "/prepared");
+      llb_wstm_cat_path(c->prep_path,      sizeof c->prep_path,      mdir, "/prepared/active.prepare");
+      llb_wstm_cat_path(c->prep_lock_path, sizeof c->prep_lock_path, mdir, "/prepared/active.prepare.lock");
+      llb_wstm_cat_path(c->work_path,      sizeof c->work_path,      mdir, "/work_meter.bin");
       llb_cont_pool_init(&c->cont_pool, 32u);
       c->fault_point   = is_redo ? LLB_TX_FAULT_SIGKILL_DURING_REDO : LLB_TX_FAULT_SIGKILL_DURING_UNDO;
       c->fault_sigkill = 1;
