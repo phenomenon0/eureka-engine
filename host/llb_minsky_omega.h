@@ -1,7 +1,7 @@
 // host/llb_minsky_omega.h — Minsky-Omega v1 Master Unified Umbrella Header
 // (`feat/minsky-omega-v1-unified` — Waves 1, 2, and Ceiling 5.0 Wave 3 Primitives I–III).
 //
-// Proves zero-collision single-translation-unit co-compilation across ALL 12 verified
+// Proves zero-collision single-translation-unit co-compilation across ALL 13 verified
 // Minsky-Omega v1 C11 / CUDA substrate headers:
 //   1. `llb_minsky_reg.h`           — Minsky Register VM & ISA
 //   2. `llb_minsky_jump.h`          — Forced-Span Jump Table (transactional `R_taint_mask` rollback)
@@ -18,14 +18,16 @@
 //                                     `JOIN`, `Portal` 1-Bit Masking & Transactional `Hogwild!` Board
 //   9. `llb_qwen_gdn_unroll.h`      — Certified FP64+Gerschgorin+QR GDN Micro-Unroller Comparator
 //  10. `llb_qwen_gdn_deferred.h`    — Ceiling 5.0 Primitive I: Deferred GDN State Commitment
-//  11. `llb_gemma4_qjl.h`           — `W2-1` TurboQuant + 1-Bit QJL Residual Sign Sketch
+//  11. `llb_gemma4_qjl.h`           — `W2-1/W2-2` TurboQuant + 1-Bit QJL Residual Sign Sketch
 //  12. `llb_gemma4_retree.h`        — `W2-3` Cost-Aware Asymmetric ReTree + 4-Layer DualGate Censor
+//  13. `llb_gemma4_suffix_batch.h`  — `W1-A` Zero-Alloc Ring-Slack `G4SuffixBatch`, `G4AgencyBank`
+//                                     (AIM-516 `H_128` + Repulsive Censor) & `LlbMonitor`
 //
-// By default, compiles in zero-CUDA-driver C11 mode (`LLB_G4_JOIN_CPU_ONLY` + `LLB_G4_RETREE_CPU_ONLY`)
-// while still exposing all `#ifdef __CUDACC__` native `sm_86` kernels (`llb_qwen_gdn_unroll.h`,
-// `llb_qwen_gdn_deferred.cuh`, `llb_gemma4_qjl.h`) when compiled with `nvcc -x cu`.
-// Define `LLB_MINSKY_OMEGA_WITH_DRIVER_CUDA` before inclusion to also pull in the Driver/NVRTC
-// Gemma-4 runtime layers (`llb_gemma4.h` and `llb_gemma4_mtp.h`).
+// By default, compiles in zero-CUDA-driver C11 mode (`LLB_G4_JOIN_CPU_ONLY`, `LLB_G4_RETREE_CPU_ONLY`,
+// `LLB_G4_SUFFIX_CPU_ONLY`) while still exposing all `#ifdef __CUDACC__` native `sm_86` kernels
+// (`llb_qwen_gdn_unroll.h`, `llb_qwen_gdn_deferred.cuh`, `llb_gemma4_qjl.h`) under `nvcc -x cu`.
+// Define `LLB_MINSKY_OMEGA_WITH_DRIVER_CUDA` before inclusion to pull in the full Driver/NVRTC
+// Gemma-4 runtime layers (`llb_gemma4.h`, `llb_gemma4_mtp.h`, `G4SuffixRuntime`, `G4ReTree`, `G4Join`).
 #ifndef LLB_MINSKY_OMEGA_H
 #define LLB_MINSKY_OMEGA_H
 
@@ -39,6 +41,9 @@
 #endif
 #ifndef LLB_G4_RETREE_CPU_ONLY
 #define LLB_G4_RETREE_CPU_ONLY 1
+#endif
+#ifndef LLB_G4_SUFFIX_CPU_ONLY
+#define LLB_G4_SUFFIX_CPU_ONLY 1
 #endif
 #endif
 
@@ -54,6 +59,7 @@
 #include "llb_qwen_gdn_deferred.h"
 #include "llb_gemma4_qjl.h"
 #include "llb_gemma4_retree.h"
+#include "llb_gemma4_suffix_batch.h"
 
 #ifdef __CUDACC__
 #include "llb_qwen_gdn_deferred.cuh"
@@ -67,11 +73,12 @@ _Static_assert(sizeof(LlbKvSeg)        ==  16, "LlbKvSeg ABI must be 16 bytes");
 _Static_assert(sizeof(LlbKvView)       == 320, "LlbKvView ABI must be 320 bytes");
 _Static_assert(sizeof(LlbFrontier)     ==  88, "LlbFrontier ABI must be 88 bytes");
 _Static_assert(sizeof(LlbExecPlan)     == 408, "LlbExecPlan ABI must be 408 bytes");
+_Static_assert(sizeof(LlbMonitor)      ==  72, "LlbMonitor ABI must be 72 bytes");
 #endif
 
 #define LLB_MINSKY_OMEGA_VERSION_MAJOR 1u
 #define LLB_MINSKY_OMEGA_VERSION_MINOR 0u
-#define LLB_MINSKY_OMEGA_HEADERS_COUNT 12u
+#define LLB_MINSKY_OMEGA_HEADERS_COUNT 13u
 
 static inline const char* llb_minsky_omega_version_tag(void) {
   return "minsky-omega-v1.0-unified";

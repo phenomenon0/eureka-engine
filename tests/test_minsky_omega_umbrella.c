@@ -168,7 +168,20 @@ int main(void) {
     U_CHECK(g4_retree_check_admission_info(&adm, 1, err, sizeof(err)) != 0);
   }
 
-  printf("PASS test_minsky_omega_umbrella (12 co-compiled headers: %d/%d checks, %d failures)\n",
+  // 6. Suffix-Batch Ring-Slack Address Parity (W1-A vs W3-PII LlbKvView) & AIM-516 Banding
+  {
+    U_CHECK(sizeof(LlbMonitor) == 72u);
+    LlbKvView vw;
+    U_CHECK(llb_kv_view_init_suffix_lane(&vw, 2047, 64, 5, 17, 2047) == 0);
+    U_CHECK(vw.total_len == 2047 + 17);
+    U_CHECK(llb_kv_view_resolve(&vw, 2046, NULL, NULL, NULL) == g4_suffix_slot(2046, 5, 2047, 64, 2047));
+    U_CHECK(llb_kv_view_resolve(&vw, 2047, NULL, NULL, NULL) == g4_suffix_slot(2047, 5, 2047, 64, 2047));
+    U_CHECK(llb_kv_view_resolve(&vw, 2063, NULL, NULL, NULL) == g4_suffix_slot(2063, 5, 2047, 64, 2047));
+    U_CHECK(g4_agency_band_weight(5, 6, 24, 15.0f, 4.0f) == 0.0f);
+    U_CHECK(g4_agency_band_weight(15, 6, 24, 15.0f, 4.0f) == 1.0f);
+  }
+
+  printf("PASS test_minsky_omega_umbrella (13 co-compiled headers: %d/%d checks, %d failures)\n",
          g_checks - g_fails, g_checks, g_fails);
   return (g_fails == 0) ? 0 : 1;
 }
