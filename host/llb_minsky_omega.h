@@ -1,8 +1,8 @@
 // host/llb_minsky_omega.h — Minsky-Omega v1 Master Unified Umbrella Header
 // (`feat/minsky-omega-v1-unified` — Waves 1, 2, and Ceiling 5.0 Wave 3 Primitives I–III).
 //
-// Proves zero-collision single-translation-unit co-compilation across ALL 13 verified
-// Minsky-Omega v1 C11 / CUDA substrate headers:
+// Proves zero-collision single-translation-unit co-compilation across ALL 14 verified
+// Minsky-Omega C11 / CUDA substrate headers:
 //   1. `llb_minsky_reg.h`           — Minsky Register VM & ISA
 //   2. `llb_minsky_jump.h`          — Forced-Span Jump Table (transactional `R_taint_mask` rollback)
 //   3. `llb_continuation.h`         — 128-B Generation-Checked Continuation Pool, Monotonic Work Meter,
@@ -22,6 +22,8 @@
 //  12. `llb_gemma4_retree.h`        — `W2-3` Cost-Aware Asymmetric ReTree + 4-Layer DualGate Censor
 //  13. `llb_gemma4_suffix_batch.h`  — `W1-A` Zero-Alloc Ring-Slack `G4SuffixBatch`, `G4AgencyBank`
 //                                     (AIM-516 `H_128` + Repulsive Censor) & `LlbMonitor`
+//  14. `llb_omega_tx.h`             — Ceiling 6.0 Track 1 (`C6-TX`): Single-Branch Transactional
+//                                     Neural Computer (`LlbOmegaTx`, Zero-Pointer 2PC & Recovery)
 //
 // By default, compiles in zero-CUDA-driver C11 mode (`LLB_G4_JOIN_CPU_ONLY`, `LLB_G4_RETREE_CPU_ONLY`,
 // `LLB_G4_SUFFIX_CPU_ONLY`) while still exposing all `#ifdef __CUDACC__` native `sm_86` kernels
@@ -60,6 +62,7 @@
 #include "llb_gemma4_qjl.h"
 #include "llb_gemma4_retree.h"
 #include "llb_gemma4_suffix_batch.h"
+#include "llb_omega_tx.h"
 
 #ifdef __CUDACC__
 #include "llb_qwen_gdn_deferred.cuh"
@@ -77,11 +80,11 @@ _Static_assert(sizeof(LlbMonitor)      ==  72, "LlbMonitor ABI must be 72 bytes"
 #endif
 
 #define LLB_MINSKY_OMEGA_VERSION_MAJOR 1u
-#define LLB_MINSKY_OMEGA_VERSION_MINOR 0u
-#define LLB_MINSKY_OMEGA_HEADERS_COUNT 13u
+#define LLB_MINSKY_OMEGA_VERSION_MINOR 1u
+#define LLB_MINSKY_OMEGA_HEADERS_COUNT 14u
 
 static inline const char* llb_minsky_omega_version_tag(void) {
-  return "minsky-omega-v1.0-unified";
+  return "minsky-omega-v1.1-c6-tx";
 }
 
 #endif // LLB_MINSKY_OMEGA_H

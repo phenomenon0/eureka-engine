@@ -934,10 +934,47 @@ static void gate5_astra_round3a_regressions(WstmReport* rep, const char* root_tm
             "R3B §6: child SIGKILLed mid-publication before re-init");
     LlbWorldStm reinit_world;
     uint8_t after_reinit_cid[32];
-    W_CHECK(rep, llb_wstm_init(&reinit_world, base_d, meta_d, LLB_WSTM_COW_HARDLINK) == 0 &&
+    LlbWorldStateDisk st_before_reinit, st_after_reinit;
+    W_CHECK(rep, llb_wstm_state_read(&world, &st_before_reinit) == 0 &&
+                 llb_wstm_init(&reinit_world, base_d, meta_d, LLB_WSTM_COW_HARDLINK) == 0 &&
                  llb_wstm_merkle_dir(base_d, after_reinit_cid) == 0 &&
-                 memcmp(after_reinit_cid, steady_cid, 32) == 0,
-            "R3B §6: llb_wstm_init replays existing journal and restores pre-crash base_d bit-identically");
+                 memcmp(after_reinit_cid, steady_cid, 32) == 0 &&
+                 llb_wstm_state_read(&reinit_world, &st_after_reinit) == 0 &&
+                 st_after_reinit.world_epoch == st_before_reinit.world_epoch &&
+                 st_after_reinit.world_epoch > 1ULL,
+            "R3B/C6 §5.2: llb_wstm_init replays journal and preserves monotonic world_epoch (>1)");
+
+    // C6 §5.1: ABA is_fast guard (base_dir returns to identical world_cid at epoch+2 -> MUST NOT fast-commit!)
+    W_CHECK(rep, llb_wstm_fork(&reinit_world, 11, (1ULL << 16), &tx[0]) == 0 &&
+                 llb_wstm_fork(&reinit_world, 12, (1ULL << 17), &tx[1]) == 0 &&
+                 llb_wstm_write_file(&tx[1], "src/aba.tmp", "tmp\n", 4, 0644u) == 0 &&
+                 llb_wstm_validate_and_commit(&reinit_world, &tx[1], &cf_good) == LLB_WSTM_COMMIT_FAST &&
+                 llb_wstm_fork(&reinit_world, 13, (1ULL << 18), &tx[2]) == 0 &&
+                 llb_wstm_delete_file(&tx[2], "src/aba.tmp") == 0 &&
+                 llb_wstm_validate_and_commit(&reinit_world, &tx[2], &cf_good) == LLB_WSTM_COMMIT_FAST &&
+                 memcmp(cf_good.committed_world_cid, tx[0].base_world_cid, 32) == 0 &&
+                 llb_wstm_write_file(&tx[0], "src/aba_out.c", "int aba = 1;\n", 13, 0644u) == 0 &&
+                 llb_wstm_validate_and_commit(&reinit_world, &tx[0], &cf_good) == LLB_WSTM_COMMIT_MERGED,
+            "C6 §5.1: ABA identical-CID later-epoch transaction takes MERGED path (never FAST shortcut)");
+
+    // C6 §5.2: Corrupt world_state.bin (1-bit tamper) MUST fail closed on reopen!
+    {
+      LlbWorldStateDisk raw_st;
+      int sfd = open(reinit_world.state_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC);
+      int corrupt_rej = 0;
+      if (sfd >= 0 && read(sfd, &raw_st, sizeof raw_st) == (ssize_t)sizeof raw_st) {
+        raw_st.world_epoch ^= 1ULL;
+        if (lseek(sfd, 0, SEEK_SET) == 0 && write(sfd, &raw_st, sizeof raw_st) == (ssize_t)sizeof raw_st) {
+          close(sfd);
+          sfd = -1;
+          LlbWorldStm bad_w;
+          corrupt_rej = (llb_wstm_open_or_init(&bad_w, base_d, meta_d, LLB_WSTM_COW_HARDLINK) != 0);
+        }
+      }
+      if (sfd >= 0) close(sfd);
+      W_CHECK(rep, corrupt_rej == 1,
+              "C6 §5.2: tampered world_state.bin fails closed on llb_wstm_open_or_init");
+    }
   }
 
   free(tx);
