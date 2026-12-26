@@ -33,8 +33,12 @@ typedef struct {
   float* tmp_logits;
   float* term_x_pool;
   float* term_xn_pool;
+  float* push_x_pool;
+  float* push_xn_pool;
   float* last_rlog;
-  int    last_rlog_lanes;
+  int    last_rlog_lanes, last_rlog_valid, last_rlog_step;
+  uint32_t last_rlog_active_mask;
+  char   last_rlog_batch_id[64];
   uint64_t host_anchor_bytes;
 } SessionBufs;
 
@@ -42,6 +46,8 @@ typedef struct {
   int32_t  next_tok;
   int      slot_ids[G4_MINSKY_MAX_DEPTH];
   int32_t  saved_next[G4_MINSKY_MAX_DEPTH];
+  uint64_t saved_rng[G4_MINSKY_MAX_DEPTH];
+  int      saved_anchor_valid[G4_MINSKY_MAX_DEPTH];
   int      peak_pos;
   uint64_t total_prefill_tokens;
   uint64_t total_generated_tokens;
@@ -58,12 +64,32 @@ typedef struct {
   uint64_t max_decode_tokens;
   uint64_t physical_decode_rows, useful_tokens, padding_rows, eos_stop_rows, promoted_rows, rejected_rows;
   uint64_t rng_state, saved_batch_rng, last_batch_phys_rows;
-  int      parent_logits_valid, saved_batch_logits_valid;
+  int      parent_logits_valid, saved_batch_logits_valid, transactional_mode;
   int      batch_open, batch_B, batch_D, batch_steps;
   int32_t  saved_batch_next;
   char     batch_id[64];
   G4LaneTerminal terminals[G4_SUFFIX_MAX_LANES];
 } SessionState;
+
+static int ses_parse_seed(const jv* req, uint64_t def_seed, uint64_t* out_seed) {
+  const jv* js = req ? json_get(req, "seed") : NULL;
+  if (!js) { *out_seed = def_seed; return 0; }
+  if (js->type == J_NUM) {
+    if (!isfinite(js->num) || js->num < 0.0 || js->num > 9007199254740991.0 ||
+        (double)(uint64_t)js->num != js->num) return -1;
+    *out_seed = (uint64_t)js->num;
+    return 0;
+  }
+  if (js->type == J_STR && js->str[0]) {
+    char* end = NULL;
+    errno = 0;
+    unsigned long long v = strtoull(js->str, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || js->str[0] == '-') return -1;
+    *out_seed = (uint64_t)v;
+    return 0;
+  }
+  return -1;
+}
 
 static void ses_clear_stats(SessionState* st, uint64_t max_gpu_toks, uint64_t max_dec_toks) {
   memset(st, 0, sizeof *st);
@@ -280,16 +306,19 @@ static int ses_resolve_ch_end(const G4Tokenizer* tok, int32_t* out_id) {
   return 0;
 }
 
-static int ses_handle_reset(G4Runtime* rt, SessionState* st, const jv* req) {
+static int ses_handle_reset(G4Runtime* rt, SessionState* st, SessionBufs* bufs, const jv* req) {
   if (st->batch_open) { ses_error("RESET", "open batch must be promoted or aborted first"); return -1; }
   int mg = req ? g4_req_count(req, "max_gpu_tokens", 0) : 0;
   int md = req ? g4_req_count(req, "max_decode_tokens", 0) : 0;
+  int txm = st->transactional_mode;
   if (mg < 0 || md < 0) { ses_error("RESET", "invalid budget option"); return -1; }
   if (g4_rt_reset_checked(rt) != 0 || cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) {
     ses_error("RESET", "cuda reset failed");
     return -1;
   }
   ses_clear_stats(st, (uint64_t)mg, (uint64_t)md);
+  st->transactional_mode = txm;
+  if (bufs) { bufs->last_rlog_valid = 0; bufs->last_rlog_lanes = 0; bufs->last_rlog_active_mask = 0u; bufs->last_rlog_batch_id[0] = 0; }
   puts("{\"ok\":true,\"cmd\":\"RESET\",\"pos\":0,\"depth\":0}");
   fflush(stdout);
   return 0;
@@ -393,9 +422,9 @@ static int ses_handle_prefill(G4Runtime* rt, SessionState* st, SessionBufs* bufs
   st->total_prefill_tokens += (uint64_t)n;
   (void)llb_work_charge_tokens(&st->meter, (uint64_t)n, 0ull, 0ull);
 
-  printf("{\"ok\":true,\"cmd\":\"PREFILL\",\"added_tokens\":%d,\"tokens\":%d,\"pos\":%d,"
+  printf("{\"ok\":true,\"cmd\":\"PREFILL\",\"added_tokens\":%d,\"tokens\":%d,\"n_tokens\":%d,\"pos\":%d,"
          "\"peak_pos\":%d,\"peak_kv_pos\":%d,\"next_token\":%d,\"elapsed_us\":%.3f}\n",
-         n, n, rt->pos, st->peak_pos, st->peak_pos, st->next_tok, elapsed_us);
+         n, n, n, rt->pos, st->peak_pos, st->peak_pos, st->next_tok, elapsed_us);
   fflush(stdout);
   return 0;
 }
@@ -410,7 +439,6 @@ static int ses_handle_generate(G4Runtime* rt, SessionState* st, SessionBufs* buf
   int return_ids = g4_req_bool(req, "return_ids", 0);
   const char* rf_suffix = g4_req_str(req, "rf_suffix", "<channel|>\nFinal Answer:");
   const jv* j_temp = json_get(req, "temperature");
-  const jv* j_seed = json_get(req, "seed");
   double temp = 0.0;
   if (j_temp) {
     if (j_temp->type != J_NUM || !isfinite(j_temp->num) || j_temp->num < 0.0) {
@@ -419,8 +447,11 @@ static int ses_handle_generate(G4Runtime* rt, SessionState* st, SessionBufs* buf
     }
     temp = j_temp->num;
   }
-  uint64_t rng = (j_seed && j_seed->type == J_NUM && isfinite(j_seed->num) && j_seed->num >= 0.0)
-      ? (uint64_t)j_seed->num : (st->rng_state ? st->rng_state : 20261016ull);
+  uint64_t rng = 0;
+  if (ses_parse_seed(req, st->rng_state ? st->rng_state : UINT64_C(20261016), &rng) != 0) {
+    ses_error("GENERATE", "invalid seed (must be integral 0..2^53-1 or u64 string)");
+    return -1;
+  }
   if (max_tokens < 0 || max_think_req == -1 || rf_toks < 0 || think < 0 || return_ids < 0 || !rf_suffix) {
     ses_error("GENERATE", "invalid generation parameters");
     return -1;
@@ -647,7 +678,7 @@ cleanup:
   return rc;
 }
 
-static int ses_handle_push(G4Runtime* rt, SessionState* st, const jv* req) {
+static int ses_handle_push(G4Runtime* rt, SessionState* st, SessionBufs* bufs, const jv* req) {
   if (st->batch_open) { ses_error("PUSH", "open batch must be promoted or aborted first"); return -1; }
   int slot = g4_req_count(req, "slot", rt->minsky_depth);
   int eager = g4_req_bool(req, "eager", 0);
@@ -674,10 +705,20 @@ static int ses_handle_push(G4Runtime* rt, SessionState* st, const jv* req) {
     ses_error("PUSH", "g4_minsky_push failed");
     return -1;
   }
-  double lat_us = (g4_now_ms() - t0) * 1000.0;
   int d = rt->minsky_depth - 1;
+  size_t hb = (size_t)rt->meta.hp.n_embd * sizeof(float);
+  if (bufs && bufs->push_x_pool && bufs->push_xn_pool &&
+      (cuMemcpyDtoHAsync(bufs->push_x_pool + (size_t)d * (size_t)rt->meta.hp.n_embd, rt->d_x, hb, rt->gc.stream) != CUDA_SUCCESS ||
+       cuMemcpyDtoHAsync(bufs->push_xn_pool + (size_t)d * (size_t)rt->meta.hp.n_embd, rt->d_x_norm, hb, rt->gc.stream) != CUDA_SUCCESS ||
+       cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS)) {
+    ses_error("PUSH", "anchor save failed");
+    return -1;
+  }
+  double lat_us = (g4_now_ms() - t0) * 1000.0;
   st->slot_ids[d] = slot;
   st->saved_next[d] = st->next_tok;
+  st->saved_rng[d] = st->rng_state;
+  st->saved_anchor_valid[d] = (bufs && bufs->push_x_pool && bufs->push_xn_pool) ? 1 : 0;
   uint64_t sb_bytes = rt->minsky_stack[d].saved_bytes;
   st->n_pushes++;
   st->last_push_us = lat_us;
@@ -691,7 +732,7 @@ static int ses_handle_push(G4Runtime* rt, SessionState* st, const jv* req) {
   return 0;
 }
 
-static int ses_handle_pop(G4Runtime* rt, SessionState* st, const jv* req) {
+static int ses_handle_pop(G4Runtime* rt, SessionState* st, SessionBufs* bufs, const jv* req) {
   if (st->batch_open) { ses_error("POP", "open batch must be promoted or aborted first"); return -1; }
   if (rt->minsky_depth <= 0) {
     ses_error("POP", "minsky stack empty");
@@ -715,6 +756,8 @@ static int ses_handle_pop(G4Runtime* rt, SessionState* st, const jv* req) {
 
   int pos_before = rt->pos;
   int32_t target_next = st->saved_next[idx];
+  uint64_t target_rng = st->saved_rng[idx];
+  int had_anchor = st->saved_anchor_valid[idx];
   st->next_tok = -1;
   uint64_t total_rb = 0;
   double t0 = g4_now_ms();
@@ -726,7 +769,17 @@ static int ses_handle_pop(G4Runtime* rt, SessionState* st, const jv* req) {
     }
     st->slot_ids[rt->minsky_depth] = -1;
     st->saved_next[rt->minsky_depth] = -1;
+    st->saved_rng[rt->minsky_depth] = 0;
+    st->saved_anchor_valid[rt->minsky_depth] = 0;
     total_rb += rb;
+  }
+  if (had_anchor && bufs && bufs->push_x_pool && bufs->push_xn_pool) {
+    size_t hb = (size_t)rt->meta.hp.n_embd * sizeof(float);
+    if (cuMemcpyHtoDAsync(rt->d_x, bufs->push_x_pool + (size_t)idx * (size_t)rt->meta.hp.n_embd, hb, rt->gc.stream) != CUDA_SUCCESS ||
+        cuMemcpyHtoDAsync(rt->d_x_norm, bufs->push_xn_pool + (size_t)idx * (size_t)rt->meta.hp.n_embd, hb, rt->gc.stream) != CUDA_SUCCESS) {
+      ses_error("POP", "anchor restore failed");
+      return -1;
+    }
   }
   if (cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) {
     ses_error("POP", "post-pop stream sync failed");
@@ -734,6 +787,8 @@ static int ses_handle_pop(G4Runtime* rt, SessionState* st, const jv* req) {
   }
   double lat_us = (g4_now_ms() - t0) * 1000.0;
   st->next_tok = target_next;
+  st->rng_state = target_rng;
+  st->parent_logits_valid = 0; // force lazy refresh from restored d_x_norm[0]
   st->n_pops++;
   st->last_pop_us = lat_us;
   st->total_pop_us += lat_us;
@@ -785,20 +840,28 @@ static int ses_handle_set_agency_bank(G4SuffixRuntime* sbr, G4Runtime* rt, Sessi
   if (st->batch_open) { ses_error("SET_AGENCY_BANK", "open batch must be promoted or aborted first"); return -1; }
   const char* mode = g4_req_str(req, "mode", "hadamard");
   int B = g4_req_count(req, "B", 8);
-  const jv *ja = json_get(req, "alpha"), *js = json_get(req, "seed");
+  const jv* ja = json_get(req, "alpha");
   float alpha = (ja && ja->type == J_NUM && isfinite(ja->num)) ? (float)ja->num : 0.35f;
-  uint64_t seed = (js && js->type == J_NUM && isfinite(js->num) && js->num >= 0.0) ? (uint64_t)js->num : 0x51600128ull;
+  uint64_t seed = 0;
+  if (ses_parse_seed(req, UINT64_C(0x51600128), &seed) != 0) {
+    ses_error("SET_AGENCY_BANK", "invalid seed"); return -1;
+  }
   int rc = 0;
   if (!strcasecmp(mode, "clear")) {
     rc = g4_agency_bank_clear_policies(sbr, rt);
   } else if (!strcasecmp(mode, "repulsive")) {
     int fail_l = g4_req_count(req, "fail_lane", 1), base_l = g4_req_count(req, "base_lane", 0), pol_id = g4_req_count(req, "policy_id", 1);
+    const char* req_bid = g4_req_str(req, "batch_id", NULL);
     const jv *je = json_get(req, "eta"), *jm = json_get(req, "max_abs");
     float eta = (je && je->type == J_NUM && isfinite(je->num)) ? (float)je->num : 4.0f;
     float mabs = (jm && jm->type == J_NUM && isfinite(jm->num)) ? (float)jm->num : 2.0f;
     size_t stride = (size_t)rt->meta.hp.n_layer * (size_t)rt->meta.hp.n_expert;
-    if (!bufs->last_rlog || fail_l < 0 || base_l < 0 || fail_l >= bufs->last_rlog_lanes || base_l >= bufs->last_rlog_lanes) {
-      ses_error("SET_AGENCY_BANK", "no captured router logits for repulsive compile");
+    if (!bufs->last_rlog || !bufs->last_rlog_valid ||
+        (req_bid && strcmp(req_bid, bufs->last_rlog_batch_id) != 0) ||
+        fail_l < 0 || base_l < 0 || fail_l >= bufs->last_rlog_lanes || base_l >= bufs->last_rlog_lanes ||
+        !(bufs->last_rlog_active_mask & (1u << (unsigned)fail_l)) ||
+        !(bufs->last_rlog_active_mask & (1u << (unsigned)base_l))) {
+      ses_error("SET_AGENCY_BANK", "missing, stale, or padded router logits for repulsive compile");
       return -1;
     }
     rc = g4_agency_compile_repulsive_bias(sbr, rt, (uint32_t)pol_id,
@@ -837,6 +900,10 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
   int B = g4_req_count(req, "B", 8), D = g4_req_count(req, "D", 128);
   int return_ids = g4_req_bool(req, "return_ids", 1), cap_step = g4_req_count(req, "capture_rlog_step", -1);
   const char* bid = g4_req_str(req, "batch_id", NULL);
+  if (!bid || !*bid || strlen(bid) >= sizeof(st->batch_id)) {
+    ses_error("GENERATE_BATCH", "missing, empty, or oversized batch_id");
+    return -1;
+  }
   if (B < 1 || B > G4_SUFFIX_MAX_LANES || D < 1 || D > 1024 || return_ids < 0 ||
       g4_suffix_validate_geometry(rt, rt->pos, B, D) != 0) {
     ses_error("GENERATE_BATCH", "invalid B/D or suffix geometry");
@@ -869,18 +936,20 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
       stops[n_stops] = j_stops->items[i]->str; stop_lens[n_stops] = strlen(stops[n_stops]); n_stops++;
     }
   }
-  const jv* j_seed = json_get(req, "seed");
-  uint64_t base_seed = (j_seed && j_seed->type == J_NUM && isfinite(j_seed->num) && j_seed->num >= 0.0)
-      ? (uint64_t)j_seed->num : UINT64_C(20261016);
+  uint64_t base_seed = 0;
+  if (ses_parse_seed(req, UINT64_C(20261016), &base_seed) != 0) {
+    ses_error("GENERATE_BATCH", "invalid seed"); return -1;
+  }
   if (any_stoch && ses_refresh_parent_logits(rt, st, bufs) != 0) { ses_error("GENERATE_BATCH", "parent logits failed"); return -1; }
 
+  bufs->last_rlog_valid = 0; bufs->last_rlog_lanes = 0; bufs->last_rlog_active_mask = 0u; bufs->last_rlog_batch_id[0] = 0;
   double t0 = g4_now_ms();
   if (g4_suffix_begin(sbr, rt, B, D) != 0) { ses_error("GENERATE_BATCH", "g4_suffix_begin failed"); return -1; }
   sbr->skip_auto_monitor_update = 1;
   st->saved_batch_next = st->next_tok;
   st->saved_batch_rng = st->rng_state;
   st->saved_batch_logits_valid = st->parent_logits_valid;
-  snprintf(st->batch_id, sizeof st->batch_id, "%s", (bid && *bid) ? bid : "batch");
+  snprintf(st->batch_id, sizeof st->batch_id, "%s", bid);
 
   const G4Tokenizer* tok = &rt->meta.tok;
   int V = rt->meta.hp.n_vocab, H = rt->meta.hp.n_embd;
@@ -899,7 +968,8 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
   for (int l = 0; l < B && ok; l++) {
     st->terminals[l].h_x = bufs->term_x_pool + (size_t)l * (size_t)H;
     st->terminals[l].h_x_norm = bufs->term_xn_pool + (size_t)l * (size_t)H;
-    rng[l] = base_seed ^ (sbr->batch_gen * UINT64_C(0x9e3779b97f4a7c15)) ^ ((uint64_t)(l + 1) * UINT64_C(0xbf58476d1ce4e5b9));
+    // Deterministic per-lane RNG decoupled from mutable batch_gen (aborts cannot mutate later seeds!)
+    rng[l] = base_seed ^ ((uint64_t)(l + 1) * UINT64_C(0xbf58476d1ce4e5b9));
     (void)g4_agency_splitmix64(&rng[l]);
     cur_id[l] = (temps[l] > 0.0) ? ses_sample_logits_f32(bufs->parent_logits, V, temps[l], &rng[l]) : st->next_tok;
     term_nxt[l] = cur_id[l];
@@ -918,12 +988,22 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
     (void)llb_work_charge_tokens(&st->meter, 0, (uint64_t)B, 0);
     b_phys += (uint64_t)B; steps_exec++;
     int32_t in_ids[G4_SUFFIX_MAX_LANES], gr_nxt[G4_SUFFIX_MAX_LANES], mon_ids[G4_SUFFIX_MAX_LANES];
-    for (int l = 0; l < B; l++) { in_ids[l] = finished[l] ? pad_id : cur_id[l]; if (finished[l]) b_pad++; }
-    if (s == cap_step && bufs->last_rlog) { sbr->capture_rlog_dst = bufs->last_rlog; sbr->capture_rlog_lanes = B; bufs->last_rlog_lanes = B; }
+    uint32_t step_active_mask = 0u;
+    for (int l = 0; l < B; l++) {
+      in_ids[l] = finished[l] ? pad_id : cur_id[l];
+      if (finished[l]) b_pad++; else step_active_mask |= (1u << (unsigned)l);
+    }
+    int did_cap = (s == cap_step && bufs->last_rlog != NULL);
+    if (did_cap) { sbr->capture_rlog_dst = bufs->last_rlog; sbr->capture_rlog_lanes = B; }
     G4SuffixStepTelemetry tel;
     int src = g4_suffix_step(sbr, rt, in_ids, gr_nxt, &tel);
     sbr->capture_rlog_dst = NULL; sbr->capture_rlog_lanes = 0;
     if (src != 0) { ok = 0; break; }
+    if (did_cap) {
+      bufs->last_rlog_valid = 1; bufs->last_rlog_lanes = B; bufs->last_rlog_step = s;
+      bufs->last_rlog_active_mask = step_active_mask;
+      snprintf(bufs->last_rlog_batch_id, sizeof bufs->last_rlog_batch_id, "%s", st->batch_id);
+    }
     sum_ub += tel.mean_unique_experts; sum_bw_ub += tel.byte_weighted_u_b; sum_act_b += tel.active_expert_bytes;
     int newly_fin[G4_SUFFIX_MAX_LANES] = {0};
     for (int l = 0; l < B && ok; l++) {
@@ -973,8 +1053,8 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
   printf(",\"B\":%d,\"D\":%d,\"steps_executed\":%d,\"budget_exhausted\":%s,\"lanes\":[",
          B, D, steps_exec, budget_hit ? "true" : "false");
   for (int l = 0; l < B; l++) {
-    printf("%s{\"lane\":%d,\"accepted_length\":%d,\"finish\":\"%s\",\"stop_seq\":",
-           l ? "," : "", l, acc_len[l], fin_rsn[l]);
+    printf("%s{\"lane\":%d,\"accepted_length\":%d,\"finish\":\"%s\",\"finish_reason\":\"%s\",\"stop_seq\":",
+           l ? "," : "", l, acc_len[l], fin_rsn[l], fin_rsn[l]);
     if (m_stop[l]) g4_json_escape_print(stdout, m_stop[l]); else fputs("null", stdout);
     fputs(",\"text\":", stdout);
     g4_json_escape_print_n(stdout, ltxt[l].p ? ltxt[l].p : "", vis_len[l]);
@@ -1010,6 +1090,13 @@ static int ses_handle_promote_lane(G4SuffixRuntime* sbr, G4Runtime* rt, SessionS
   }
   int acc = (json_get(req, "accepted_prefix") != NULL)
       ? g4_req_count(req, "accepted_prefix", -1) : st->terminals[lane].accepted;
+  if (st->transactional_mode) {
+    const char* tx_id = g4_req_str(req, "tx_id", NULL);
+    if (acc <= 0 || !tx_id || !*tx_id) {
+      ses_error("PROMOTE_LANE", "transactional mode requires accepted_prefix > 0 and non-empty tx_id");
+      return -1;
+    }
+  }
   uint64_t copied = 0;
   double t0 = g4_now_ms();
   if (g4_suffix_promote_prefix(sbr, rt, lane, acc, &st->terminals[lane], &copied) != 0) {
@@ -1074,6 +1161,17 @@ static int ses_run_cpu_selftest(void) {
   ok &= (ses_can_afford_decode(&st, 8) == 0);
   llb_work_record_rollback(&st.meter);
   ok &= (st.meter.gpu_decode_tokens == 16 && st.meter.rollbacks_recorded == 1);
+  // Seed validation checks (integral <= 2^53-1, u64 decimal string, reject non-integral & negative)
+  {
+    const char* jerr = NULL;
+    jv *j1 = json_parse("{\"seed\":20261016}", &jerr), *j2 = json_parse("{\"seed\":\"18446744073709551615\"}", &jerr);
+    jv *j3 = json_parse("{\"seed\":1.5}", &jerr), *j4 = json_parse("{\"seed\":-1}", &jerr);
+    uint64_t sv = 0;
+    ok &= (ses_parse_seed(j1, 0, &sv) == 0 && sv == UINT64_C(20261016));
+    ok &= (ses_parse_seed(j2, 0, &sv) == 0 && sv == UINT64_MAX);
+    ok &= (ses_parse_seed(j3, 0, &sv) != 0 && ses_parse_seed(j4, 0, &sv) != 0);
+    json_free(j1); json_free(j2); json_free(j3); json_free(j4);
+  }
   printf("gemma4_minsky_session --cpu-self-test: %s\n", ok ? "PASS" : "FAIL");
   return ok ? 0 : 1;
 }
@@ -1216,61 +1314,121 @@ cleanup:
 
 static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs* bufs) {
   int V = rt->meta.hp.n_vocab, H = rt->meta.hp.n_embd, ok = 1;
+  char err[256] = {0};
+  if (g4_rt_set_exact_mode(rt, 1, err, sizeof err) != 0) return 1;
   int32_t ids[2100];
   const char* ptxt = "<bos><|turn>user\nOptimize an 8-wire sorting network.<turn|>\n<|turn>model\n";
   int pn = g4_tok_encode_ex(&rt->meta.tok, ptxt, 0, 1, ids, 256);
   if (pn <= 0) return 1;
   for (int i = pn; i < 2047; i++) ids[i] = ids[1 + (i % (pn - 1))];
+  size_t hb = (size_t)H * sizeof(float);
+  float *ref_x = (float*)malloc(hb), *ref_xn = (float*)malloc(hb), *chk_xn = (float*)malloc(hb);
+  float *ref_log = (float*)malloc((size_t)V * sizeof(float));
+  if (!ref_x || !ref_xn || !chk_xn || !ref_log) { free(ref_x); free(ref_xn); free(chk_xn); free(ref_log); return 1; }
+
   int32_t root_next = -1;
-  // 1. Prefill to ring-wrap boundary p=2047 with parent logits retained + anchor normalized
-  if (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, ids, 2047, &root_next, bufs->parent_logits) != 0) return 1;
+  if (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, ids, 2047, &root_next, bufs->parent_logits) != 0) ok = 0;
   int last_r = (2047 - 1) % rt->m_max;
-  if (last_r > 0) {
-    size_t hb = (size_t)H * sizeof(float);
-    if (cuMemcpyDtoDAsync(rt->d_x, rt->d_x + (uint64_t)last_r * (uint64_t)hb, hb, rt->gc.stream) != CUDA_SUCCESS ||
-        cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return 1;
-  }
-  // 2. Test ABORT_BATCH anchor + position restoration & T=0.7 independent first-token sampling
-  if (g4_agency_bank_set_hadamard_aim516(sbr, rt, 8, 0.35f, 6, 24, 15.0f, 4.0f, 0x51600128ull) != 0) return 1;
-  int32_t in0[8], out0[8];
+  if (ok && last_r > 0 &&
+      (cuMemcpyDtoDAsync(rt->d_x, rt->d_x + (uint64_t)last_r * (uint64_t)hb, hb, rt->gc.stream) != CUDA_SUCCESS ||
+       cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS)) ok = 0;
+  if (ok && (cuMemcpyDtoH(ref_x, rt->d_x, hb) != CUDA_SUCCESS || cuMemcpyDtoH(ref_xn, rt->d_x_norm, hb) != CUDA_SUCCESS)) ok = 0;
+  if (ok) memcpy(ref_log, bufs->parent_logits, (size_t)V * sizeof(float));
+
+  // 1. T=0.7 independent first-token sampling + ABORT_BATCH exact anchor & continuation restore + LlbWorkMeter no-refund
+  SessionState st; ses_clear_stats(&st, 0, 128);
+  st.next_tok = root_next; st.parent_logits_valid = 1; st.rng_state = UINT64_C(777);
+  int32_t in0[8], out0[8], base_c1 = -1, ab_c1 = -1;
   for (int l = 0; l < 8; l++) {
     uint64_t rg = UINT64_C(20261016) ^ ((uint64_t)(l + 1) * UINT64_C(0xbf58476d1ce4e5b9));
+    (void)g4_agency_splitmix64(&rg);
     in0[l] = ses_sample_logits_f32(bufs->parent_logits, V, 0.7, &rg);
   }
-  if (g4_suffix_begin(sbr, rt, 8, 16) != 0 || g4_suffix_step(sbr, rt, in0, out0, NULL) != 0 ||
-      g4_suffix_abort(sbr, rt) != 0 || rt->pos != 2047) return 1;
-  // 3. Test ALL 8 winner promotions (0..7) with staggered early-stop accepted_prefix=5 < step=8!
-  int promo_ok = 0;
+  if (ok && (g4_suffix_begin(sbr, rt, 8, 16) != 0 || g4_suffix_step(sbr, rt, in0, out0, NULL) != 0 ||
+             g4_suffix_abort(sbr, rt) != 0 || rt->pos != 2047)) ok = 0;
+  (void)llb_work_charge_tokens(&st.meter, 0, 8, 0);
+  llb_work_record_rollback(&st.meter);
+  if (ok && (st.meter.gpu_decode_tokens != 8 || st.meter.rollbacks_recorded != 1)) ok = 0;
+  if (ok && (cuMemcpyDtoH(chk_xn, rt->d_x_norm, hb) != CUDA_SUCCESS || memcmp(chk_xn, ref_xn, hb) != 0)) ok = 0;
+  st.parent_logits_valid = 0;
+  if (ok && ses_refresh_parent_logits(rt, &st, bufs) != 0) ok = 0;
+  double abort_logit_diff = 0.0;
+  for (int v = 0; v < V && ok; v++) {
+    double d = fabs((double)bufs->parent_logits[v] - (double)ref_log[v]);
+    if (d > abort_logit_diff) abort_logit_diff = d;
+  }
+  if (abort_logit_diff > 1e-4) ok = 0;
+
+  // 2. PUSH -> child decode -> POP exact restoration check
+  int fid = 0;
+  if (ok && (g4_minsky_push(rt, 0, &fid) != 0 || g4_forward_chunk(rt, &root_next, 1, &base_c1, NULL) != 0 ||
+             g4_minsky_pop(rt, NULL) != 0 || cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS || rt->pos != 2047)) ok = 0;
+  if (ok && (g4_minsky_push(rt, 0, &fid) != 0 || g4_forward_chunk(rt, &root_next, 1, &ab_c1, NULL) != 0 ||
+             ab_c1 != base_c1 || g4_minsky_pop(rt, NULL) != 0 || cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS)) ok = 0;
+
+  // 3. ALL 8 winner promotions (0..7) with staggered early-stop accepted=5 < step=8 (padding on steps 5..7)
+  //    Verified against independent uninterrupted B=1 serial baseline consuming strictly the 5 accepted tokens!
+  int promo_ok = 0, cont_matches = 0, cont_total = 0;
+  int32_t pad_id = (rt->meta.hp.bos_token_id >= 0) ? rt->meta.hp.bos_token_id : 0;
+  if (ok && g4_agency_bank_clear_policies(sbr, rt) != 0) ok = 0;
   for (int win = 0; win < 8 && ok; win++) {
     if (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, ids, 2047, &root_next, NULL) != 0) { ok = 0; break; }
     if (g4_suffix_begin(sbr, rt, 8, 16) != 0) { ok = 0; break; }
     G4LaneTerminal term; memset(&term, 0, sizeof term);
     term.h_x = bufs->term_x_pool + (size_t)win * (size_t)H;
     term.h_x_norm = bufs->term_xn_pool + (size_t)win * (size_t)H;
-    int32_t cur[8], nxt[8];
+    int32_t cur[8], nxt[8], win_hist[5] = {0};
     for (int l = 0; l < 8; l++) cur[l] = in0[l];
     for (int s = 0; s < 8 && ok; s++) {
-      if (g4_suffix_step(sbr, rt, cur, nxt, NULL) != 0) { ok = 0; break; }
-      if (s == 4 && g4_suffix_capture_lane_terminal(sbr, rt, win, nxt[win], 42ull, &term) != 0) ok = 0;
+      int32_t step_in[8];
+      for (int l = 0; l < 8; l++) step_in[l] = (l == win && s >= 5) ? pad_id : cur[l];
+      if (s < 5) win_hist[s] = step_in[win];
+      if (g4_suffix_step(sbr, rt, step_in, nxt, NULL) != 0) { ok = 0; break; }
+      if (s == 4 && g4_suffix_capture_lane_terminal(sbr, rt, win, nxt[win], UINT64_C(42) + (uint64_t)win, &term) != 0) ok = 0;
       for (int l = 0; l < 8; l++) cur[l] = nxt[l];
     }
     uint64_t copied = 0;
-    if (ok && (g4_suffix_promote_prefix(sbr, rt, win, 5, &term, &copied) != 0 || rt->pos != 2052)) ok = 0;
-    // Immediately launch a back-to-back burst from promoted pos=2052!
-    if (ok && (g4_suffix_begin(sbr, rt, 8, 16) != 0 || g4_suffix_step(sbr, rt, cur, nxt, NULL) != 0 ||
+    if (ok && (g4_suffix_promote_prefix(sbr, rt, win, 5, &term, &copied) != 0 || rt->pos != 2052 ||
+               ((win > 0) ? (copied == 0ull) : (copied != 0ull)))) ok = 0;
+    if (ok && (cuMemcpyDtoH(chk_xn, rt->d_x_norm, hb) != CUDA_SUCCESS || memcmp(chk_xn, term.h_x_norm, hb) != 0)) ok = 0;
+    // Back-to-back burst from promoted pos=2052 using term.next_token (NOT step-8 cur!)
+    int32_t b2_in[8], b2_out[8];
+    for (int l = 0; l < 8; l++) b2_in[l] = term.next_token;
+    if (ok && (g4_suffix_begin(sbr, rt, 8, 16) != 0 || g4_suffix_step(sbr, rt, b2_in, b2_out, NULL) != 0 ||
                g4_suffix_abort(sbr, rt) != 0 || rt->pos != 2052)) ok = 0;
+    // 4 serial continuation tokens from promoted pos=2052 starting at term.next_token!
+    int32_t prom_cont[4] = {0}, ref_cont[4] = {0}, tok = term.next_token;
+    for (int k = 0; k < 4 && ok; k++) {
+      prom_cont[k] = tok;
+      if (g4_forward_chunk(rt, &tok, 1, &tok, NULL) != 0) ok = 0;
+    }
+    // Independent uninterrupted B=1 serial baseline consuming strictly win_hist[0..4] (NO padding rows 5..7!)
+    if (ok && (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, ids, 2047, &root_next, NULL) != 0)) ok = 0;
+    int32_t rtok = -1;
+    for (int s = 0; s < 5 && ok; s++) if (g4_forward_chunk(rt, &win_hist[s], 1, &rtok, NULL) != 0) ok = 0;
+    for (int k = 0; k < 4 && ok; k++) {
+      ref_cont[k] = rtok;
+      if (g4_forward_chunk(rt, &rtok, 1, &rtok, NULL) != 0) ok = 0;
+      cont_total++;
+      if (prom_cont[k] == ref_cont[k]) cont_matches++; else ok = 0;
+    }
     if (ok) promo_ok++;
   }
-  printf("{\"ok\":%s,\"smoke_batch\":true,\"ring_wrap_pos\":2047,\"promoted_lanes_ok\":%d,\"staggered_prefix\":5,"
-         "\"batch_steps\":8,\"added_kv_bytes\":0,\"host_anchor_bytes\":%" PRIu64 "}\n",
-         (ok && promo_ok == 8) ? "true" : "false", promo_ok, sbr->host_anchor_bytes + bufs->host_anchor_bytes);
+  free(ref_x); free(ref_xn); free(chk_xn); free(ref_log);
+  printf("{\"ok\":%s,\"smoke_batch\":true,\"ring_wrap_pos\":2047,\"promoted_lanes_ok\":%d,"
+         "\"staggered_prefix\":5,\"batch_steps\":8,\"continuation_matches\":%d,\"continuation_total\":%d,"
+         "\"abort_logit_diff\":%.3e,\"meter_decode\":%" PRIu64 ",\"meter_rollbacks\":%" PRIu64 ","
+         "\"added_kv_bytes\":0,\"host_anchor_bytes\":%" PRIu64 "}\n",
+         (ok && promo_ok == 8 && cont_matches == 32) ? "true" : "false", promo_ok,
+         cont_matches, cont_total, abort_logit_diff, st.meter.gpu_decode_tokens,
+         st.meter.rollbacks_recorded, sbr->host_anchor_bytes + bufs->host_anchor_bytes);
   fflush(stdout);
-  return (ok && promo_ok == 8) ? 0 : 1;
+  return (ok && promo_ok == 8 && cont_matches == 32) ? 0 : 1;
 }
 
 int main(int argc, char** argv) {
   const char* gguf_path = getenv("LLB_GGUF");
-  int ctx_cap = 8192, exact_mode = 0, no_graph = 0, fold_kv = 0, do_smoke = 0, do_smoke_batch = 0, do_cpu_test = 0;
+  int ctx_cap = 8192, exact_mode = 0, no_graph = 0, fold_kv = 0, do_smoke = 0, do_smoke_batch = 0, do_cpu_test = 0, tx_mode = 0;
 
   for (int i = 1; i < argc; i++) {
     const char* a = argv[i];
@@ -1290,6 +1448,8 @@ int main(int argc, char** argv) {
       no_graph = 1;
     } else if (!strcmp(a, "--fold")) {
       fold_kv = 1;
+    } else if (!strcmp(a, "--transactional")) {
+      tx_mode = 1;
     } else if (!strcmp(a, "--smoke")) {
       do_smoke = 1;
     } else if (!strcmp(a, "--smoke-batch")) {
@@ -1297,7 +1457,7 @@ int main(int argc, char** argv) {
     } else if (!strcmp(a, "--cpu-self-test")) {
       do_cpu_test = 1;
     } else {
-      fprintf(stderr, "usage: %s --gguf PATH [--ctx N] [--exact] [--no-graph] [--fold] [--smoke|--smoke-batch|--cpu-self-test]\n", argv[0]);
+      fprintf(stderr, "usage: %s --gguf PATH [--ctx N] [--exact] [--no-graph] [--fold] [--transactional] [--smoke|--smoke-batch|--cpu-self-test]\n", argv[0]);
       return 1;
     }
   }
@@ -1343,22 +1503,27 @@ int main(int argc, char** argv) {
   bufs.tmp_logits    = (float*)malloc(vb);
   bufs.term_x_pool   = (float*)malloc((size_t)G4_SUFFIX_MAX_LANES * hb);
   bufs.term_xn_pool  = (float*)malloc((size_t)G4_SUFFIX_MAX_LANES * hb);
+  bufs.push_x_pool   = (float*)malloc((size_t)G4_MINSKY_MAX_DEPTH * hb);
+  bufs.push_xn_pool  = (float*)malloc((size_t)G4_MINSKY_MAX_DEPTH * hb);
   bufs.last_rlog     = (float*)calloc(1, rb);
   bufs.host_anchor_bytes = 2ull * (uint64_t)G4_SUFFIX_MAX_LANES * (uint64_t)hb;
   int32_t* ids = (int32_t*)malloc(SES_MAX_IDS * sizeof(int32_t));
   if (!sbr || !ids || !bufs.parent_logits || !bufs.tmp_logits || !bufs.term_x_pool ||
-      !bufs.term_xn_pool || !bufs.last_rlog ||
+      !bufs.term_xn_pool || !bufs.push_x_pool || !bufs.push_xn_pool || !bufs.last_rlog ||
       g4_suffix_init(sbr, rt, G4_AGENCY_DEFAULT_POLS, no_graph, err, sizeof err) != 0) {
     fprintf(stderr, "gemma4_minsky_session: suffix init failed: %s\n", err);
-    free(bufs.parent_logits); free(bufs.tmp_logits); free(bufs.term_x_pool); free(bufs.term_xn_pool); free(bufs.last_rlog);
+    free(bufs.parent_logits); free(bufs.tmp_logits); free(bufs.term_x_pool); free(bufs.term_xn_pool);
+    free(bufs.push_x_pool); free(bufs.push_xn_pool); free(bufs.last_rlog);
     free(ids); if (sbr) { g4_suffix_free(sbr, rt); free(sbr); }
     g4_rt_free(rt); free(rt); return 1;
   }
   SessionState st;
   ses_clear_stats(&st, 0ull, 0ull);
+  st.transactional_mode = tx_mode;
   if (do_smoke_batch) {
     int rc = ses_run_smoke_batch(rt, sbr, &bufs);
-    free(bufs.parent_logits); free(bufs.tmp_logits); free(bufs.term_x_pool); free(bufs.term_xn_pool); free(bufs.last_rlog);
+    free(bufs.parent_logits); free(bufs.tmp_logits); free(bufs.term_x_pool); free(bufs.term_xn_pool);
+    free(bufs.push_x_pool); free(bufs.push_xn_pool); free(bufs.last_rlog);
     free(ids); g4_suffix_free(sbr, rt); free(sbr); g4_rt_free(rt); free(rt);
     return rc;
   }
@@ -1399,7 +1564,7 @@ int main(int argc, char** argv) {
     }
 
     if (!strcasecmp(cmd, "RESET")) {
-      (void)ses_handle_reset(rt, &st, req);
+      (void)ses_handle_reset(rt, &st, &bufs, req);
     } else if (!strcasecmp(cmd, "COUNT_TOKENS")) {
       (void)ses_handle_count_tokens(rt, req, ids, SES_MAX_IDS);
     } else if (!strcasecmp(cmd, "PREFILL")) {
@@ -1415,15 +1580,15 @@ int main(int argc, char** argv) {
     } else if (!strcasecmp(cmd, "ABORT_BATCH")) {
       (void)ses_handle_abort_batch(sbr, rt, &st, req);
     } else if (!strcasecmp(cmd, "PUSH")) {
-      (void)ses_handle_push(rt, &st, req);
+      (void)ses_handle_push(rt, &st, &bufs, req);
     } else if (!strcasecmp(cmd, "POP")) {
-      (void)ses_handle_pop(rt, &st, req);
+      (void)ses_handle_pop(rt, &st, &bufs, req);
     } else if (!strcasecmp(cmd, "COMMIT")) {
       (void)ses_handle_commit(rt, &st, req);
     } else if (!strcasecmp(cmd, "STATS")) {
       ses_handle_stats(rt, sbr, &st, &bufs);
     } else if (!strcasecmp(cmd, "QUIT")) {
-      if (st.batch_open) (void)g4_suffix_abort(sbr, rt);
+      if (st.batch_open) { (void)g4_suffix_abort(sbr, rt); st.batch_open = 0; }
       puts("{\"ok\":true,\"cmd\":\"QUIT\"}");
       fflush(stdout);
       json_free(req);
@@ -1434,13 +1599,15 @@ int main(int argc, char** argv) {
     json_free(req);
   }
 
-  if (st.batch_open) (void)g4_suffix_abort(sbr, rt);
+  if (st.batch_open) { (void)g4_suffix_abort(sbr, rt); st.batch_open = 0; }
   free(line);
   free(ids);
   free(bufs.parent_logits);
   free(bufs.tmp_logits);
   free(bufs.term_x_pool);
   free(bufs.term_xn_pool);
+  free(bufs.push_x_pool);
+  free(bufs.push_xn_pool);
   free(bufs.last_rlog);
   g4_suffix_free(sbr, rt);
   free(sbr);

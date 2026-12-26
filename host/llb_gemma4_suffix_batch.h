@@ -526,18 +526,26 @@ static inline int g4_agency_compile_repulsive_bias(
       mean += (double)d;
     }
     mean /= (double)E;
-    double sum_post = 0.0;
     for (int e = 0; e < E; e++) {
-      float v = -eta * wl * (float)((double)tmp[e] - mean);
-      if (v >  max_abs) v =  max_abs;
-      if (v < -max_abs) v = -max_abs;
-      tmp[e] = v;
-      sum_post += (double)v;
+      tmp[e] = -eta * wl * (float)((double)tmp[e] - mean);
     }
-    double mean_post = sum_post / (double)E;
+    // Alternating projection onto {v : |v_e| <= max_abs, mean(v) == 0}
+    for (int it = 0; it < 8; it++) {
+      double s = 0.0;
+      for (int e = 0; e < E; e++) {
+        if (tmp[e] >  max_abs) tmp[e] =  max_abs;
+        if (tmp[e] < -max_abs) tmp[e] = -max_abs;
+        s += (double)tmp[e];
+      }
+      double m = s / (double)E;
+      for (int e = 0; e < E; e++) tmp[e] = (float)((double)tmp[e] - m);
+    }
     uint16_t* dst = h_pol + (size_t)il * (size_t)E;
     for (int e = 0; e < E; e++) {
-      dst[e] = g4_host_f2bf16((float)((double)tmp[e] - mean_post));
+      float v = tmp[e];
+      if (v >  max_abs) v =  max_abs;
+      if (v < -max_abs) v = -max_abs;
+      dst[e] = g4_host_f2bf16(v);
     }
   }
 

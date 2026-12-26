@@ -1046,16 +1046,21 @@ static int dg_inputs(const G4Tokenizer* tok, const int32_t* p,
 }
 
 static int rt_preflight_dualgate_suffixes(const char* gguf_path) {
+  static const int32_t k_exp_sfx[8][2] = {
+    {236743, 236770}, {236743, 236778}, {236743, 236800}, {236743, 236812},
+    {236743, 236810}, {236743, 236825}, {236743, 236832}, {236743, 236828}
+  };
   G4ModelMeta meta;
   char err[256] = {0};
   if (g4_model_open(&meta, gguf_path, err, sizeof err) != 0) {
     fprintf(stderr, "preflight g4_model_open failed: %s\n", err);
     return -1;
   }
-  int ok = 1;
+  int ok = 1, dom0_np = 0, dom0_len = 0;
+  int32_t dom0_sfx[8][2];
+  memset(dom0_sfx, 0, sizeof dom0_sfx);
   for (int d = 0; d < RT_N_DOMAINS && ok; d++) {
-    int32_t prompt[128];
-    int32_t lane_inputs[8][128];
+    int32_t prompt[128], lane_inputs[8][128];
     int lane_lengths[8];
     int np = rt_encode_domain_meta(&meta, d, prompt, 128);
     if (np <= 0 ||
@@ -1064,16 +1069,25 @@ static int rt_preflight_dualgate_suffixes(const char* gguf_path) {
       fprintf(stderr, "preflight dg_inputs failed for domain %d (%s, np=%d)\n",
               d, k_rt_domain_names[d], np);
       ok = 0;
-    } else if (d == 0) {
-      printf("[preflight] dg_inputs PASS (4 domains, 8 lanes, 28/28 distinct pairs; dom0 np=%d->%d, sfx=[",
-             np, lane_lengths[0]);
-      for (int l = 0; l < 8; l++) {
-        printf("%s(%d,%d)", l ? "," : "", lane_inputs[l][np], lane_inputs[l][np + 1]);
+      break;
+    }
+    for (int l = 0; l < 8 && ok; l++) {
+      if (lane_lengths[l] != np + 2 ||
+          lane_inputs[l][np] != k_exp_sfx[l][0] || lane_inputs[l][np + 1] != k_exp_sfx[l][1]) {
+        fprintf(stderr, "preflight pinned suffix mismatch dom=%d lane=%d got=(%d,%d)\n",
+                d, l, lane_inputs[l][np], lane_inputs[l][np + 1]);
+        ok = 0;
       }
-      printf("])\n");
+      if (d == 0) { dom0_np = np; dom0_len = lane_lengths[0]; dom0_sfx[l][0] = lane_inputs[l][np]; dom0_sfx[l][1] = lane_inputs[l][np + 1]; }
     }
   }
   g4_model_close(&meta);
+  if (ok) {
+    printf("[preflight] dg_inputs PASS (4 domains, 8 lanes, 28/28 distinct pairs; dom0 np=%d->%d, sfx=[",
+           dom0_np, dom0_len);
+    for (int l = 0; l < 8; l++) printf("%s(%d,%d)", l ? "," : "", dom0_sfx[l][0], dom0_sfx[l][1]);
+    printf("])\n");
+  }
   return ok ? 0 : -1;
 }
 
@@ -1419,13 +1433,35 @@ static int rt_zero_all_kv_allocations(G4Runtime* rt) {
   return 0;
 }
 
+typedef struct {
+  int      suffix_2tok_count;
+  int      pairwise_token_ne_count;
+  int      pairwise_h0_ne_count;
+  int      ctrl_treat_h0_match_count;
+  int      post_probe_h0_match_count;
+  int      continuation_id_match_count;
+  int      continuation_id_total;
+  int      terminal_h16_match_count;
+  uint64_t reported_probe_kv_bytes_written;
+  int      injected_hash_fail_rejected;
+  int      single_lane_control_pass;
+  int      sibling_isolation_pass;
+  double   med_probe_ms;
+} RtDualGateAudit;
+
 static int rt_verify_dualgate_contract_gpu(G4ReTreeRuntime* rtr, G4MtpRuntime* mtp, G4Runtime* rt,
                                            const int32_t* prompt, int np, int n_lanes,
-                                           double* out_med_probe_ms) {
+                                           double* out_med_probe_ms, RtDualGateAudit* out_audit) {
   if (out_med_probe_ms) *out_med_probe_ms = 0.0;
+  RtDualGateAudit au;
+  memset(&au, 0, sizeof au);
   uint64_t dummy_h = 0ull;
   // Failure-injection check: hash failure MUST return -1 (never silent 0==0 pass!)
-  if (rt_hash_full_target_state(rt, mtp, 1 /* inject_fail */, &dummy_h) == 0) return -1;
+  if (rt_hash_full_target_state(rt, mtp, 1 /* inject_fail */, &dummy_h) == 0) {
+    if (out_audit) *out_audit = au;
+    return -1;
+  }
+  au.injected_hash_fail_rejected = 1;
 
   int32_t cue[16];
   int n_cue = g4_tok_encode_ex(&rt->meta.tok, "\nFinal Answer:", 0, 0, cue, 16);
@@ -1439,21 +1475,22 @@ static int rt_verify_dualgate_contract_gpu(G4ReTreeRuntime* rtr, G4MtpRuntime* m
   uint64_t lane_h0[G4_DG_MAX_LANES];
   memset(lane_h0, 0, sizeof(lane_h0));
 
-  // Astra Round 3B §2:
-  //   1. Deterministically zero inactive KV rows before BOTH Control and Treatment prefills so
-  //      Control's 16-token decode never leaves dirty SWA ring suffix rows before Treatment's H0 check!
-  //   2. For multi-lane (`lanes == 8`), give each lane `l` its own distinct continuation suffix `S_l`
-  //      (`[prompt || lane_tok_l]`), verifying pairwise-distinct initial state hashes `H0_l` AND
-  //      direct post-probe `decode_16(S_l) == decode_16(probe_l(S_l))` across all 8 continuations!
   int32_t lane_inputs[8][128];
   int lane_lengths[8];
   if (dg_inputs(&rt->meta.tok, prompt, np, lanes, lane_inputs, lane_lengths) != 0) return -1;
+  if (lanes == 8) {
+    for (int l = 0; l < 8; l++) if (lane_lengths[l] == np + 2) au.suffix_2tok_count++;
+    for (int a = 0; a < 8; a++)
+      for (int b = a + 1; b < 8; b++)
+        if (lane_lengths[a] != lane_lengths[b] ||
+            memcmp(lane_inputs[a], lane_inputs[b], (size_t)lane_lengths[a] * sizeof(int32_t)) != 0)
+          au.pairwise_token_ne_count++;
+  }
 
   for (int l = 0; l < lanes; l++) {
     const int32_t* lane_prompt = lane_inputs[l];
     int np_l = lane_lengths[l];
 
-    // Control Arm for lane `l`: clean KV -> prefill S_l -> H0_ctrl -> decode_16(S_l) -> H16_ctrl
     if (g4_rt_reset_checked(rt) != 0 || rt_zero_all_kv_allocations(rt) != 0) return -1;
     int32_t ctrl_anchor = 0;
     if (g4_mtp_prefill(mtp, rt, lane_prompt, np_l, &ctrl_anchor) != 0) return -1;
@@ -1462,14 +1499,13 @@ static int rt_verify_dualgate_contract_gpu(G4ReTreeRuntime* rtr, G4MtpRuntime* m
     if (rt_hash_full_target_state(rt, mtp, 0, &h0_ctrl) != 0) return -1;
     lane_h0[l] = h0_ctrl;
     for (int prev = 0; prev < l; prev++) {
-      if (lane_h0[prev] == h0_ctrl) return -1; // Enforce 8 genuinely distinct continuations!
+      if (lane_h0[prev] == h0_ctrl) { if (out_audit) *out_audit = au; return -1; }
+      au.pairwise_h0_ne_count++;
     }
     int32_t ctrl_toks[16];
     if (rt_continue_decode_exact(rt, ctrl_anchor, 16, ctrl_toks) != 0) return -1;
     if (rt_hash_full_target_state(rt, mtp, 0, &h16_ctrl) != 0) return -1;
 
-    // Treatment Arm for lane `l`: clean KV -> prefill S_l -> verify H0_before == H0_ctrl ->
-    // DualGate probe on lane `l` -> verify H0_after == H0_ctrl -> IMMEDIATELY decode_16(probe(S_l))!
     if (g4_rt_reset_checked(rt) != 0 || rt_zero_all_kv_allocations(rt) != 0) return -1;
     int32_t treat_anchor = 0;
     if (g4_mtp_prefill(mtp, rt, lane_prompt, np_l, &treat_anchor) != 0) return -1;
@@ -1477,6 +1513,7 @@ static int rt_verify_dualgate_contract_gpu(G4ReTreeRuntime* rtr, G4MtpRuntime* m
 
     uint64_t h0_before = 0ull, h0_after = 0ull, h16_treat = 0ull;
     if (rt_hash_full_target_state(rt, mtp, 0, &h0_before) != 0 || h0_before != h0_ctrl) return -1;
+    au.ctrl_treat_h0_match_count++;
 
     G4DualGateProbeResult pr;
     memset(&pr, 0, sizeof pr);
@@ -1485,19 +1522,28 @@ static int rt_verify_dualgate_contract_gpu(G4ReTreeRuntime* rtr, G4MtpRuntime* m
                                       cue, n_cue, 4, 0.0f, &pr) != 0) {
       return -1;
     }
+    au.reported_probe_kv_bytes_written += pr.target_kv_bytes_written;
     if (pr.target_kv_bytes_written != 0ull || pr.converged_with_prev != 0) return -1;
     if (n_samples < 16) sample_ms[n_samples++] = pr.probe_ms;
 
     if (rt->pos != pos0) return -1;
     if (rt_hash_full_target_state(rt, mtp, 0, &h0_after) != 0 || h0_after != h0_ctrl) return -1;
+    au.post_probe_h0_match_count++;
 
     int32_t treat_toks[16];
     if (rt_continue_decode_exact(rt, treat_anchor, 16, treat_toks) != 0) return -1;
-    if (memcmp(ctrl_toks, treat_toks, sizeof ctrl_toks) != 0) return -1;
+    for (int k = 0; k < 16; k++) {
+      au.continuation_id_total++;
+      if (ctrl_toks[k] == treat_toks[k]) au.continuation_id_match_count++;
+    }
+    if (memcmp(ctrl_toks, treat_toks, sizeof ctrl_toks) != 0) { if (out_audit) *out_audit = au; return -1; }
     if (rt_hash_full_target_state(rt, mtp, 0, &h16_treat) != 0 || h16_treat != h16_ctrl) return -1;
+    au.terminal_h16_match_count++;
   }
 
-  if (out_med_probe_ms && n_samples > 0) *out_med_probe_ms = rt_median(sample_ms, n_samples);
+  au.med_probe_ms = (n_samples > 0) ? rt_median(sample_ms, n_samples) : 0.0;
+  if (out_med_probe_ms) *out_med_probe_ms = au.med_probe_ms;
+  if (out_audit) *out_audit = au;
   return 0;
 }
 
@@ -1545,8 +1591,8 @@ static int run_gpu_memcheck_smoke(G4Runtime* rt, const char* st_path, int quant_
 
   // 2. DualGate 1-lane & 8-lane 30-layer 0-byte mutation + direct decode_16(S)==decode_16(probe(S))!
   double dg1_ms = 0.0, dg8_ms = 0.0;
-  int dg1_rc = rt_verify_dualgate_contract_gpu(rtr, mtp, rt, prompt, np, 1, &dg1_ms);
-  int dg8_rc = rt_verify_dualgate_contract_gpu(rtr, mtp, rt, prompt, np, 8, &dg8_ms);
+  int dg1_rc = rt_verify_dualgate_contract_gpu(rtr, mtp, rt, prompt, np, 1, &dg1_ms, NULL);
+  int dg8_rc = rt_verify_dualgate_contract_gpu(rtr, mtp, rt, prompt, np, 8, &dg8_ms, NULL);
   if (dg1_rc != 0 || dg8_rc != 0) ok = 0;
   printf("  [2] DualGate 30-Layer + Anchor + decode_16(probe(S)) Parity (1-lane=%.2fms, 8-lane=%.2fms/lane): %s\n",
          dg1_ms, dg8_ms, (dg1_rc == 0 && dg8_rc == 0) ? "PASS" : "FAIL");
@@ -1654,16 +1700,62 @@ static int run_gpu_bench_or_exact(G4Runtime* rt, const char* gguf_path, const ch
     g4_retree_free(rtr); free(rtr); g4_mtp_free(mtp, rt); free(mtp); return 1;
   }
 
-  // Stage A2: DualGate 8-lane full 30-layer + anchor state preservation & 16-tok continuation parity
-  double dg_exact_ms = 0.0;
-  if (rt_verify_dualgate_contract_gpu(rtr, mtp, rt, prompts[1], plens[1], 8, &dg_exact_ms) != 0) {
-    fprintf(stderr, "ERROR: Stage A2 DualGate 30-layer continuation contract failed!\n");
+  // Stage A2: DualGate 1-lane control + 8-lane 30-layer + anchor state preservation & 128-tok parity
+  double dg1_exact_ms = 0.0, dg_exact_ms = 0.0;
+  RtDualGateAudit dg_au;
+  memset(&dg_au, 0, sizeof dg_au);
+  int dg1_ok = (rt_verify_dualgate_contract_gpu(rtr, mtp, rt, prompts[1], plens[1], 1, &dg1_exact_ms, NULL) == 0);
+  int dg8_ok = (rt_verify_dualgate_contract_gpu(rtr, mtp, rt, prompts[1], plens[1], 8, &dg_exact_ms, &dg_au) == 0);
+  dg_au.single_lane_control_pass = dg1_ok;
+  dg_au.sibling_isolation_pass = (sib_rc == 0 && isfinite(sib_diff) && sib_diff == 0.0f);
+  int dg10_pass = (dg1_ok && dg8_ok && dg_au.suffix_2tok_count == 8 &&
+                   dg_au.pairwise_token_ne_count == 28 && dg_au.pairwise_h0_ne_count == 28 &&
+                   dg_au.ctrl_treat_h0_match_count == 8 && dg_au.post_probe_h0_match_count == 8 &&
+                   dg_au.continuation_id_match_count == 128 && dg_au.continuation_id_total == 128 &&
+                   dg_au.terminal_h16_match_count == 8 && dg_au.reported_probe_kv_bytes_written == 0ull &&
+                   dg_au.injected_hash_fail_rejected && dg_au.sibling_isolation_pass);
+  if (!dg10_pass) {
+    fprintf(stderr, "ERROR: Stage A2 DualGate 10-point contract failed (1L=%d 8L=%d cont=%d/%d)!\n",
+            dg1_ok, dg8_ok, dg_au.continuation_id_match_count, dg_au.continuation_id_total);
     g4_retree_free(rtr); free(rtr); g4_mtp_free(mtp, rt); free(mtp); return 1;
   }
-  printf("  [exact] DualGate 8-lane 30-layer + anchor + decode_16(probe(S)) parity: PASS (%.2f ms/lane)\n", dg_exact_ms);
+  printf("  [exact] DualGate 10-point contract (1L=%.2fms, 8L=%.2fms/lane, 28/28 tok+H0, %d/%d cont): PASS\n",
+         dg1_exact_ms, dg_exact_ms, dg_au.continuation_id_match_count, dg_au.continuation_id_total);
 
   if (exact_only) {
-    g4_retree_free(rtr); free(rtr); g4_mtp_free(mtp, rt); free(mtp); return 0;
+    int wr_ok = 1;
+    if (out_json && out_json[0]) {
+      FILE* jf = fopen(out_json, "wb");
+      if (!jf) wr_ok = 0;
+      else {
+        fprintf(jf, "{\n  \"upgrade\": \"w2_3_gemma4_retree_dualgate_c6\",\n  \"mode\": \"exact_only\",\n"
+                    "  \"target_model\": \"%s\",\n  \"assistant_model\": \"%s\",\n"
+                    "  \"exact_parity_matched\": %d,\n  \"exact_parity_total\": %d,\n"
+                    "  \"sibling_corruption_max_diff\": %.9e,\n"
+                    "  \"dualgate_8lane_continuation16_exact\": %s,\n"
+                    "  \"dualgate_10point_pass\": %s,\n"
+                    "  \"dualgate_10point\": {\"suffix_2tok_count\": %d, \"pairwise_token_ne\": %d, \"pairwise_h0_ne\": %d, "
+                    "\"ctrl_treat_h0_match\": %d, \"post_probe_h0_match\": %d, \"continuation_id_match\": %d, "
+                    "\"continuation_id_total\": %d, \"terminal_h16_match\": %d, \"reported_probe_kv_bytes_written\": %llu, "
+                    "\"injected_hash_fail_rejected\": %s, \"single_lane_control_pass\": %s, \"sibling_isolation_pass\": %s, "
+                    "\"observed_30layer_state_preserved\": %s, \"exact_median_probe_ms\": %.4f}\n}\n",
+                gguf_path, st_path, exact_ok, exact_tot, (double)sib_diff,
+                (dg_au.continuation_id_match_count == 128 && dg_au.continuation_id_total == 128) ? "true" : "false",
+                dg10_pass ? "true" : "false",
+                dg_au.suffix_2tok_count, dg_au.pairwise_token_ne_count, dg_au.pairwise_h0_ne_count,
+                dg_au.ctrl_treat_h0_match_count, dg_au.post_probe_h0_match_count,
+                dg_au.continuation_id_match_count, dg_au.continuation_id_total, dg_au.terminal_h16_match_count,
+                (unsigned long long)dg_au.reported_probe_kv_bytes_written,
+                dg_au.injected_hash_fail_rejected ? "true" : "false",
+                dg_au.single_lane_control_pass ? "true" : "false",
+                dg_au.sibling_isolation_pass ? "true" : "false",
+                (dg_au.post_probe_h0_match_count == 8 && dg_au.terminal_h16_match_count == 8) ? "true" : "false",
+                dg_exact_ms);
+        if (fclose(jf) != 0) wr_ok = 0;
+      }
+    }
+    g4_retree_free(rtr); free(rtr); g4_mtp_free(mtp, rt); free(mtp);
+    return wr_ok ? 0 : 1;
   }
 
   // Stage B: Fast Interleaved Benchmark with Alternating/Rotated Mode Order & Useful-Token Accounting!
@@ -1806,7 +1898,22 @@ static int run_gpu_bench_or_exact(G4Runtime* rt, const char* gguf_path, const ch
     fprintf(jf, "  \"exact_parity_matched\": %d,\n", exact_ok);
     fprintf(jf, "  \"exact_parity_total\": %d,\n", exact_tot);
     fprintf(jf, "  \"sibling_corruption_max_diff\": %.9e,\n", (double)sib_diff);
-    fprintf(jf, "  \"dualgate_8lane_continuation16_exact\": true,\n");
+    fprintf(jf, "  \"dualgate_8lane_continuation16_exact\": %s,\n",
+            (dg_au.continuation_id_match_count == 128 && dg_au.continuation_id_total == 128) ? "true" : "false");
+    fprintf(jf, "  \"dualgate_10point_pass\": %s,\n", dg10_pass ? "true" : "false");
+    fprintf(jf, "  \"dualgate_10point\": {\"suffix_2tok_count\": %d, \"pairwise_token_ne\": %d, \"pairwise_h0_ne\": %d, "
+                "\"ctrl_treat_h0_match\": %d, \"post_probe_h0_match\": %d, \"continuation_id_match\": %d, "
+                "\"continuation_id_total\": %d, \"terminal_h16_match\": %d, \"reported_probe_kv_bytes_written\": %llu, "
+                "\"injected_hash_fail_rejected\": %s, \"single_lane_control_pass\": %s, \"sibling_isolation_pass\": %s, "
+                "\"observed_30layer_state_preserved\": %s},\n",
+            dg_au.suffix_2tok_count, dg_au.pairwise_token_ne_count, dg_au.pairwise_h0_ne_count,
+            dg_au.ctrl_treat_h0_match_count, dg_au.post_probe_h0_match_count,
+            dg_au.continuation_id_match_count, dg_au.continuation_id_total, dg_au.terminal_h16_match_count,
+            (unsigned long long)dg_au.reported_probe_kv_bytes_written,
+            dg_au.injected_hash_fail_rejected ? "true" : "false",
+            dg_au.single_lane_control_pass ? "true" : "false",
+            dg_au.sibling_isolation_pass ? "true" : "false",
+            (dg_au.post_probe_h0_match_count == 8 && dg_au.terminal_h16_match_count == 8) ? "true" : "false");
     fprintf(jf, "  \"dualgate_median_probe_ms\": %.4f,\n", dg_med_ms);
     fprintf(jf, "  \"dualgate_target_30layer_state_unchanged\": %s,\n", dg_kv_ok ? "true" : "false");
     fprintf(jf, "  \"extra_kv_bytes\": 0,\n");

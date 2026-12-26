@@ -2034,6 +2034,8 @@ static inline int g4_dualgate_probe_readonly_ex(
   }
   if (lane_id == 0) rtr->dg_state = *lst;
   out->probe_ms = probe_ms;
+  // Constant read-only API contract report (0 target KV writes); independent 30-layer
+  // target-state preservation MUST be verified externally by full-state hashing.
   out->target_kv_bytes_written = 0ull;
   return 0;
 }

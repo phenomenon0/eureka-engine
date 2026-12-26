@@ -2106,19 +2106,19 @@ static void write_gdn_raw_us_arm(FILE* fp, const char* name, const double arr[3]
 }
 
 static int write_gdn_deferred_gpu_receipt_json(
-    const char* path, int ga_ok, int ex_p, uint32_t M, int ex_o, int neg_c, int nf,
+    const char* path, const char* exp_id, int ga_ok, int ex_p, uint32_t M, int ex_o, int neg_c, int nf,
     const char* verdict, double pa, double palo, double pahi, double pb, double pblo, double pbhi,
     const int RS[3], const double ra[3], const double alo[3], const double ahi[3],
     const double rb[3], const double blo[3], const double bhi[3],
     const double us_def[3][15], const double us_ring[3][15], const double us_bak[3][15]) {
   FILE* fp = fopen(path, "wb");
   if (!fp) return -1;
-  fprintf(fp, "{\n  \"experiment_id\": \"W3-GDN-DEFERRED-GPU\",\n  \"gpu_gate_a_pass\": %s,\n"
+  fprintf(fp, "{\n  \"experiment_id\": \"%s\",\n  \"gpu_gate_a_pass\": %s,\n"
               "  \"gpu_gate_a_details\": {\"exact_prefixes\": %d, \"total_prefixes\": %u, \"exact_outputs\": %d, \"total_outputs\": %u, \"neg_controls_caught\": %d, \"non_finite\": %d},\n"
               "  \"gate_c_verdict\": \"%s\",\n"
               "  \"pooled_vs_ring\": {\"ratio\": %.17g, \"ci90\": [%.17g, %.17g]},\n"
               "  \"pooled_vs_bak\": {\"ratio\": %.17g, \"ci90\": [%.17g, %.17g]},\n  \"regimes\": [\n",
-          ga_ok ? "true" : "false", ex_p, M + 1u, ex_o, M, neg_c, nf, verdict, pa, palo, pahi, pb, pblo, pbhi);
+          exp_id, ga_ok ? "true" : "false", ex_p, M + 1u, ex_o, M, neg_c, nf, verdict, pa, palo, pahi, pb, pblo, pbhi);
   for (int ri = 0; ri < 3; ri++) {
     fprintf(fp, "    {\"r\": %d, \"ratio_vs_ring\": %.17g, \"ci90_vs_ring\": [%.17g, %.17g], \"ratio_vs_bak\": %.17g, \"ci90_vs_bak\": [%.17g, %.17g]}%s\n",
             RS[ri], ra[ri], alo[ri], ahi[ri], rb[ri], blo[ri], bhi[ri], (ri < 2) ? "," : "");
@@ -2334,7 +2334,7 @@ static int run_deferred_cpu_suite(const char* gguf_path, const char* receipt_pat
       char syn_path[512];
       snprintf(syn_path, sizeof syn_path, "%s.raw_schema_selftest.json", receipt_path);
       CHECK(write_gdn_deferred_gpu_receipt_json(
-          syn_path, 1, 8, 7u, 7, 2, 0, "PASS_SPEED",
+          syn_path, "W3-GDN-DEFERRED-CPU-SYNTHETIC", 1, 8, 7u, 7, 2, 0, "PASS_SPEED",
           spa, spalo, spahi, spb, spblo, spbhi, RS_SYN,
           sra, salo, sahi, srb, sblo, sbhi, pd_us, pr_us, sbak) == 0);
     }
@@ -2381,6 +2381,10 @@ static int run_deferred_cpu_suite(const char* gguf_path, const char* receipt_pat
 
 #ifdef __CUDACC__
 static int run_deferred_gpu_bench(const char* gguf_path, const char* receipt_path) {
+  if (!receipt_path || !receipt_path[0]) {
+    fprintf(stderr, "ERROR: --gpu-receipt-json PATH is required for --deferred-gpu-bench\n");
+    return 2;
+  }
   Q35RealGdnWeights q35;
   if (load_qwen35_real_gdn_weights(gguf_path, &q35) != 0) return 1;
   LlbGdnDeferredConfig cfg;
@@ -2643,14 +2647,12 @@ static int run_deferred_gpu_bench(const char* gguf_path, const char* receipt_pat
          gpu_gate_a_ok ? "PASS" : "FAIL");
 
   int write_ok = 1;
-  if (receipt_path) {
-    if (write_gdn_deferred_gpu_receipt_json(
-            receipt_path, gpu_gate_a_ok, gpu_exact_prefixes, M, gpu_exact_outputs,
-            gpu_neg_caught, gpu_non_finite, gate_c_verdict,
-            pa, palo, pahi, pb, pblo, pbhi, RS,
-            ra, alo, ahi, rb, blo, bhi, us_def, us_ring, us_bak) != 0) {
-      write_ok = 0;
-    }
+  if (write_gdn_deferred_gpu_receipt_json(
+          receipt_path, "W3-GDN-DEFERRED-GPU", gpu_gate_a_ok, gpu_exact_prefixes, M, gpu_exact_outputs,
+          gpu_neg_caught, gpu_non_finite, gate_c_verdict,
+          pa, palo, pahi, pb, pblo, pbhi, RS,
+          ra, alo, ahi, rb, blo, bhi, us_def, us_ring, us_bak) != 0) {
+    write_ok = 0;
   }
   cudaEventDestroy(e0); cudaEventDestroy(e1);
   cudaFree(d_S0); cudaFree(d_S_orig); cudaFree(d_S_ring); cudaFree(d_S_bak);
