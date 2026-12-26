@@ -2095,6 +2095,47 @@ static int deferred_bootstrap_pooled_ci90(
   return 0;
 }
 
+static void write_gdn_raw_us_arm(FILE* fp, const char* name, const double arr[3][15], int comma) {
+  fprintf(fp, "    \"%s\": [\n", name);
+  for (int ri = 0; ri < 3; ri++) {
+    fprintf(fp, "      [");
+    for (int b = 0; b < 15; b++) fprintf(fp, "%s%.17g", b ? ", " : "", arr[ri][b]);
+    fprintf(fp, "]%s\n", (ri < 2) ? "," : "");
+  }
+  fprintf(fp, "    ]%s\n", comma ? "," : "");
+}
+
+static int write_gdn_deferred_gpu_receipt_json(
+    const char* path, int ga_ok, int ex_p, uint32_t M, int ex_o, int neg_c, int nf,
+    const char* verdict, double pa, double palo, double pahi, double pb, double pblo, double pbhi,
+    const int RS[3], const double ra[3], const double alo[3], const double ahi[3],
+    const double rb[3], const double blo[3], const double bhi[3],
+    const double us_def[3][15], const double us_ring[3][15], const double us_bak[3][15]) {
+  FILE* fp = fopen(path, "wb");
+  if (!fp) return -1;
+  fprintf(fp, "{\n  \"experiment_id\": \"W3-GDN-DEFERRED-GPU\",\n  \"gpu_gate_a_pass\": %s,\n"
+              "  \"gpu_gate_a_details\": {\"exact_prefixes\": %d, \"total_prefixes\": %u, \"exact_outputs\": %d, \"total_outputs\": %u, \"neg_controls_caught\": %d, \"non_finite\": %d},\n"
+              "  \"gate_c_verdict\": \"%s\",\n"
+              "  \"pooled_vs_ring\": {\"ratio\": %.17g, \"ci90\": [%.17g, %.17g]},\n"
+              "  \"pooled_vs_bak\": {\"ratio\": %.17g, \"ci90\": [%.17g, %.17g]},\n  \"regimes\": [\n",
+          ga_ok ? "true" : "false", ex_p, M + 1u, ex_o, M, neg_c, nf, verdict, pa, palo, pahi, pb, pblo, pbhi);
+  for (int ri = 0; ri < 3; ri++) {
+    fprintf(fp, "    {\"r\": %d, \"ratio_vs_ring\": %.17g, \"ci90_vs_ring\": [%.17g, %.17g], \"ratio_vs_bak\": %.17g, \"ci90_vs_bak\": [%.17g, %.17g]}%s\n",
+            RS[ri], ra[ri], alo[ri], ahi[ri], rb[ri], blo[ri], bhi[ri], (ri < 2) ? "," : "");
+  }
+  fprintf(fp, "  ],\n  \"raw_timing_schema\": \"gdn-paired-blocks-v1\",\n  \"timing_unit\": \"us\",\n"
+              "  \"timing_source\": \"cudaEventElapsedTime\",\n  \"M\": %u,\n  \"r_order\": [%d, %d, %d],\n"
+              "  \"blocks_per_regime\": 15,\n  \"arm_order\": [\"deferred\", \"ring\", \"backup_replay\"],\n"
+              "  \"execution_order\": \"(block + turn) %% 3\",\n"
+              "  \"bootstrap\": {\"rng\": \"splitmix64\", \"seed\": 20261016, \"resamples\": 4000, \"order_stat_indices\": [200, 3800], \"index_base\": 0},\n"
+              "  \"raw_us\": {\n", M, RS[0], RS[1], RS[2]);
+  write_gdn_raw_us_arm(fp, "deferred", us_def, 1);
+  write_gdn_raw_us_arm(fp, "ring", us_ring, 1);
+  write_gdn_raw_us_arm(fp, "backup_replay", us_bak, 0);
+  fprintf(fp, "  }\n}\n");
+  return (fclose(fp) == 0) ? 0 : -1;
+}
+
 static inline int deferred_popcount32(uint32_t x) {
   int c = 0;
   while (x) { c += (int)(x & 1u); x >>= 1; }
@@ -2278,6 +2319,25 @@ static int run_deferred_cpu_suite(const char* gguf_path, const char* receipt_pat
     // Reject invalid non-positive denominators fail-closed (never emit 0.0 ratio!)
     r_us[0] = 0.0;
     CHECK(deferred_bootstrap_ci90(d_us, r_us, 15, &br, &blo, &bhi) != 0);
+    // Exercise gdn-paired-blocks-v1 raw-timing serializer from CPU if receipt_path is given
+    if (receipt_path) {
+      static const int RS_SYN[3] = { 1, 4, 7 };
+      double sra[3], salo[3], sahi[3], srb[3], sblo[3], sbhi[3], sbak[3][15];
+      double spa = 0.0, spalo = 0.0, spahi = 0.0, spb = 0.0, spblo = 0.0, spbhi = 0.0;
+      for (int ri = 0; ri < 3; ri++) {
+        for (int b = 0; b < 15; b++) sbak[ri][b] = pr_us[ri][b] * 0.92;
+        CHECK(deferred_bootstrap_ci90(pd_us[ri], pr_us[ri], 15, &sra[ri], &salo[ri], &sahi[ri]) == 0);
+        CHECK(deferred_bootstrap_ci90(pd_us[ri], sbak[ri],  15, &srb[ri], &sblo[ri], &sbhi[ri]) == 0);
+      }
+      CHECK(deferred_bootstrap_pooled_ci90(pd_us, pr_us, 15, &spa, &spalo, &spahi) == 0);
+      CHECK(deferred_bootstrap_pooled_ci90(pd_us, sbak,  15, &spb, &spblo, &spbhi) == 0);
+      char syn_path[512];
+      snprintf(syn_path, sizeof syn_path, "%s.raw_schema_selftest.json", receipt_path);
+      CHECK(write_gdn_deferred_gpu_receipt_json(
+          syn_path, 1, 8, 7u, 7, 2, 0, "PASS_SPEED",
+          spa, spalo, spahi, spb, spblo, spbhi, RS_SYN,
+          sra, salo, sahi, srb, sblo, sbhi, pd_us, pr_us, sbak) == 0);
+    }
   }
 
   printf("=== Ceiling 5.0 Primitive I: Deferred GDN State Commitment (CPU Gate A+B, ZERO GPU) ===\n");
@@ -2584,25 +2644,12 @@ static int run_deferred_gpu_bench(const char* gguf_path, const char* receipt_pat
 
   int write_ok = 1;
   if (receipt_path) {
-    FILE* fp = fopen(receipt_path, "wb");
-    if (!fp) {
+    if (write_gdn_deferred_gpu_receipt_json(
+            receipt_path, gpu_gate_a_ok, gpu_exact_prefixes, M, gpu_exact_outputs,
+            gpu_neg_caught, gpu_non_finite, gate_c_verdict,
+            pa, palo, pahi, pb, pblo, pbhi, RS,
+            ra, alo, ahi, rb, blo, bhi, us_def, us_ring, us_bak) != 0) {
       write_ok = 0;
-    } else {
-      fprintf(fp, "{\n");
-      fprintf(fp, "  \"experiment_id\": \"W3-GDN-DEFERRED-GPU\",\n");
-      fprintf(fp, "  \"gpu_gate_a_pass\": %s,\n", gpu_gate_a_ok ? "true" : "false");
-      fprintf(fp, "  \"gpu_gate_a_details\": {\"exact_prefixes\": %d, \"total_prefixes\": %u, \"exact_outputs\": %d, \"total_outputs\": %u, \"neg_controls_caught\": %d, \"non_finite\": %d},\n",
-              gpu_exact_prefixes, M + 1u, gpu_exact_outputs, M, gpu_neg_caught, gpu_non_finite);
-      fprintf(fp, "  \"gate_c_verdict\": \"%s\",\n", gate_c_verdict);
-      fprintf(fp, "  \"pooled_vs_ring\": {\"ratio\": %.4f, \"ci90\": [%.4f, %.4f]},\n", pa, palo, pahi);
-      fprintf(fp, "  \"pooled_vs_bak\": {\"ratio\": %.4f, \"ci90\": [%.4f, %.4f]},\n", pb, pblo, pbhi);
-      fprintf(fp, "  \"regimes\": [\n");
-      for (int ri = 0; ri < 3; ri++) {
-        fprintf(fp, "    {\"r\": %d, \"ratio_vs_ring\": %.4f, \"ci90_vs_ring\": [%.4f, %.4f], \"ratio_vs_bak\": %.4f, \"ci90_vs_bak\": [%.4f, %.4f]}%s\n",
-                RS[ri], ra[ri], alo[ri], ahi[ri], rb[ri], blo[ri], bhi[ri], (ri < 2) ? "," : "");
-      }
-      fprintf(fp, "  ]\n}\n");
-      if (fclose(fp) != 0) write_ok = 0;
     }
   }
   cudaEventDestroy(e0); cudaEventDestroy(e1);

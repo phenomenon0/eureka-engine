@@ -145,6 +145,11 @@ static void build_lane_tapes(const G4Runtime* rt, int D, int32_t tapes[8][128], 
   }
 }
 
+static int qprobe_lse_stats(const float* z, int V, int32_t* out_top1,
+                            double* out_lse, double* out_marg, double* out_sump);
+static void qprobe_kl_dnll(const float* zr, double lr, const float* za, double la,
+                           const int32_t* perm, int V, int32_t y, double* out_kl, double* out_dnll);
+
 // ============================================================================
 // Part 1: Pure CPU Exhaustive Verification (ASan/UBSan clean, 0 GPU needed!)
 // ============================================================================
@@ -283,8 +288,322 @@ static int run_cpu_selftest(void) {
     printf("  [guards] fail-closed geometry validation -> %s\n", g_ok ? "PASS" : "FAIL");
     if (!g_ok) failures++;
   }
+  {
+    float dummy_x[4] = {0}, dummy_xn[4] = {0};
+    G4LaneTerminal term;
+    memset(&term, 0, sizeof term);
+    term.batch_gen = 7ull; term.lane = 3; term.accepted = 79; term.hidden_dim = 4;
+    term.h_x = dummy_x; term.h_x_norm = dummy_xn;
+    int t_ok = (g4_suffix_validate_terminal_cpu(7ull, 8, 128, 4, 3, 79, &term) == 0 &&
+                g4_suffix_validate_terminal_cpu(7ull, 8, 128, 4, 3, 79, NULL) != 0 &&
+                g4_suffix_validate_terminal_cpu(7ull, 8, 128, 4, 3, 128, NULL) == 0 &&
+                g4_suffix_validate_terminal_cpu(8ull, 8, 128, 4, 3, 79, &term) != 0 &&
+                g4_suffix_validate_terminal_cpu(7ull, 8, 128, 4, 2, 79, &term) != 0 &&
+                g4_suffix_validate_terminal_cpu(7ull, 8, 128, 4, 3, 80, &term) != 0);
+    printf("  [term]   early-stop terminal binding validation -> %s\n", t_ok ? "PASS" : "FAIL");
+    if (!t_ok) failures++;
+  }
+  {
+    float zr[4] = { 2.0f, 1.0f, 0.0f, -1.0f }, zf[4] = { 1.8f, 1.1f, 0.1f, -0.9f };
+    int32_t tR = -1, tF = -1, perm[4] = { 1, 0, 3, 2 };
+    double lR = 0, lF = 0, mR = 0, mF = 0, sR = 0, sF = 0, kl0 = 0, dn0 = 0, kl1 = 0, dn1 = 0, klS = 0, dnS = 0;
+    int q_ok = (qprobe_lse_stats(zr, 4, &tR, &lR, &mR, &sR) == 0 &&
+                qprobe_lse_stats(zf, 4, &tF, &lF, &mF, &sF) == 0 &&
+                tR == 0 && tF == 0 && fabs(sR - 1.0) < 1e-12 && fabs(sF - 1.0) < 1e-12 && mR > 0.35 && mR < 0.45);
+    qprobe_kl_dnll(zr, lR, zr, lR, NULL, 4, 1, &kl0, &dn0);
+    qprobe_kl_dnll(zr, lR, zf, lF, NULL, 4, 1, &kl1, &dn1);
+    qprobe_kl_dnll(zr, lR, zf, lF, perm, 4, 1, &klS, &dnS);
+    q_ok &= (kl0 == 0.0 && fabs(dn0) < 1e-15 && kl1 > 0.0 && klS > kl1);
+    printf("  [qprobe] float64 LSE/margin/KL/dNLL/scramble -> %s\n", q_ok ? "PASS" : "FAIL");
+    if (!q_ok) failures++;
+  }
 
   return failures;
+}
+
+// ============================================================================
+// Part 1b: Ceiling 6.0 W1-A 2,304-Pos Float64 v2core Quality Probe & Tokenizer
+// ============================================================================
+#define QPROBE_MAGIC   0x54415031u
+#define QPROBE_D       128
+#define QPROBE_POS_BLK 8
+#define QPROBE_CHUNK   32
+
+typedef struct {
+  int32_t  block_id, pos_in_block, root_pos, suffix_step, focal_lane;
+  int32_t  target_id, top1_R, top1_F, top1_C, native_top1_C, top1_S;
+  uint32_t valid_flags;
+  double   marg_R, marg_F, marg_C, kl_F, kl_C, dnll_F, dnll_C, kl_S, dnll_S, sum_pR, sum_pF, sum_pC;
+} QProbeRecord;
+
+typedef struct {
+  int32_t block_id, pos_in_block, top1_Frep, pad;
+  double  kl_F_Frep, max_abs_diff;
+} QRepeatRecord;
+
+typedef struct {
+  int32_t block_id, root_pos, score_start, focal_lane, n_tokens;
+  int32_t* tokens;
+} QTapeBlock;
+
+static int qprobe_lse_stats(const float* z, int V, int32_t* out_top1,
+                            double* out_lse, double* out_marg, double* out_sump) {
+  if (!z || V < 2) return -1;
+  double mx = -INFINITY;
+  int32_t argm = 0;
+  for (int v = 0; v < V; v++) {
+    double x = (double)z[v];
+    if (!isfinite(x)) return -1;
+    if (x > mx) { mx = x; argm = (int32_t)v; }
+  }
+  double sum = 0.0, comp = 0.0, e1 = -1.0, e2 = -1.0;
+  for (int v = 0; v < V; v++) {
+    double e = exp((double)z[v] - mx);
+    if (e > e1) { e2 = e1; e1 = e; } else if (e > e2) { e2 = e; }
+    double t = sum + e;
+    comp += (fabs(sum) >= fabs(e)) ? ((sum - t) + e) : ((e - t) + sum);
+    sum = t;
+  }
+  sum += comp;
+  if (!isfinite(sum) || sum <= 0.0) return -1;
+  double lse = mx + log(sum);
+  *out_top1 = argm;
+  *out_lse  = lse;
+  *out_marg = (e1 - e2) / sum;
+  *out_sump = sum * exp(mx - lse);
+  return 0;
+}
+
+static void qprobe_kl_dnll(const float* zr, double lr, const float* za, double la,
+                           const int32_t* perm, int V, int32_t y, double* out_kl, double* out_dnll) {
+  double sum = 0.0, comp = 0.0;
+  for (int v = 0; v < V; v++) {
+    double lrv = (double)zr[v] - lr;
+    double lav = (double)za[perm ? perm[v] : v] - la;
+    double term = exp(lrv) * (lrv - lav);
+    double t = sum + term;
+    comp += (fabs(sum) >= fabs(term)) ? ((sum - t) + term) : ((term - t) + sum);
+    sum = t;
+  }
+  sum += comp;
+  if (sum < 0.0 && sum > -1e-12) sum = 0.0;
+  *out_kl = sum;
+  *out_dnll = ((double)zr[y] - lr) - ((double)za[perm ? perm[y] : y] - la);
+}
+
+static int run_tokenize_corpus(const char* model_path, const char* tsv_path, const char* out_tapes) {
+  G4ModelMeta meta;
+  char err[256] = {0};
+  if (g4_model_open(&meta, model_path, err, sizeof err) != 0) {
+    fprintf(stderr, "tokenize g4_model_open failed: %s\n", err); return 1;
+  }
+  FILE* in = fopen(tsv_path, "rb");
+  FILE* out = fopen(out_tapes, "wb");
+  if (!in || !out) { if (in) fclose(in); if (out) fclose(out); g4_model_close(&meta); return 1; }
+  uint32_t hdr[4] = { QPROBE_MAGIC, 0u, (uint32_t)meta.hp.n_vocab, (uint32_t)QPROBE_D };
+  int32_t distractors[7][QPROBE_D];
+  memset(distractors, 0, sizeof distractors);
+  int dist_seen = 0;
+  if (fwrite(hdr, sizeof hdr, 1, out) != 1 || fwrite(distractors, sizeof distractors, 1, out) != 1) {
+    fclose(in); fclose(out); g4_model_close(&meta); return 1;
+  }
+  int32_t* tok_buf = (int32_t*)malloc(65536u * sizeof(int32_t));
+  char line[2048];
+  int ok = (tok_buf != NULL);
+  while (ok && fgets(line, (int)sizeof line, in)) {
+    char kind[16], path[1024];
+    int id = 0, rpos = 0, sstart = 0, flane = 0;
+    long off = 0, len = 0;
+    if (line[0] == '#' || line[0] == '\n') continue;
+    if (sscanf(line, "%15s\t%d\t%d\t%d\t%d\t%1023[^\t]\t%ld\t%ld",
+               kind, &id, &rpos, &sstart, &flane, path, &off, &len) != 8 ||
+        rpos < 0 || sstart < 0 || flane < 0 || flane >= 8 || rpos + QPROBE_D + 1 > 65535) { ok = 0; break; }
+    FILE* sf = fopen(path, "rb");
+    char* text = (len > 0 && len <= 524288) ? (char*)malloc((size_t)len + 1u) : NULL;
+    if (!sf || !text || fseek(sf, off, SEEK_SET) != 0 || fread(text, 1, (size_t)len, sf) != (size_t)len) {
+      if (sf) fclose(sf);
+      free(text);
+      ok = 0;
+      break;
+    }
+    fclose(sf);
+    text[len] = '\0';
+    for (long k = 0; k < len; k++) if (text[k] == '\0') text[k] = ' ';
+    int n_tok = 0;
+    if (strcmp(kind, "DIST") == 0) {
+      n_tok = g4_tok_encode_ex(&meta.tok, text, 0, 0, tok_buf, 65536);
+      if (id < 0 || id >= 7 || n_tok < QPROBE_D) { ok = 0; }
+      else { memcpy(distractors[id], tok_buf, (size_t)QPROBE_D * sizeof(int32_t)); dist_seen++; }
+    } else if (strcmp(kind, "BLK") == 0) {
+      int need = rpos + QPROBE_D + 1;
+      tok_buf[0] = meta.hp.bos_token_id;
+      n_tok = 1 + g4_tok_encode_ex(&meta.tok, text, 0, 0, tok_buf + 1, 65535);
+      if (n_tok < need) { fprintf(stderr, "block %d short: %d < %d (%s)\n", id, n_tok, need, path); ok = 0; }
+      else {
+        int32_t bh[5] = { (int32_t)id, (int32_t)rpos, (int32_t)sstart, (int32_t)flane, (int32_t)need };
+        if (fwrite(bh, sizeof bh, 1, out) != 1 ||
+            fwrite(tok_buf, sizeof(int32_t), (size_t)need, out) != (size_t)need) ok = 0;
+        hdr[1]++;
+      }
+    } else ok = 0;
+    free(text);
+  }
+  if (ok && dist_seen == 7) {
+    for (int a = 0; a < 7 && ok; a++)
+      for (int b = a + 1; b < 7 && ok; b++)
+        if (memcmp(distractors[a], distractors[b], sizeof distractors[0]) == 0) ok = 0;
+    if (ok && (fseek(out, 0, SEEK_SET) != 0 || fwrite(hdr, sizeof hdr, 1, out) != 1 ||
+               fwrite(distractors, sizeof distractors, 1, out) != 1)) ok = 0;
+  } else ok = 0;
+  free(tok_buf); fclose(in); fclose(out); g4_model_close(&meta);
+  printf("[tokenize-corpus] blocks=%u distractors=%d vocab=%u -> %s\n", hdr[1], dist_seen, hdr[2], ok ? "PASS" : "FAIL");
+  return ok ? 0 : 1;
+}
+
+static int qprobe_load_tapes(const char* path, int expect_vocab,
+                             int32_t distractors[7][QPROBE_D], QTapeBlock** out_blks, int* out_n) {
+  FILE* fp = fopen(path, "rb");
+  if (!fp) return -1;
+  uint32_t hdr[4] = {0};
+  if (fread(hdr, sizeof hdr, 1, fp) != 1 || hdr[0] != QPROBE_MAGIC ||
+      (int)hdr[2] != expect_vocab || hdr[3] != QPROBE_D || hdr[1] == 0u || hdr[1] > 4096u ||
+      fread(distractors, sizeof(int32_t), 7u * QPROBE_D, fp) != 7u * QPROBE_D) {
+    fclose(fp); return -1;
+  }
+  QTapeBlock* blks = (QTapeBlock*)calloc(hdr[1], sizeof *blks);
+  if (!blks) { fclose(fp); return -1; }
+  for (uint32_t i = 0; i < hdr[1]; i++) {
+    int32_t bh[5];
+    if (fread(bh, sizeof bh, 1, fp) != 1 || bh[4] != bh[1] + QPROBE_D + 1) goto fail;
+    blks[i].block_id = bh[0]; blks[i].root_pos = bh[1]; blks[i].score_start = bh[2];
+    blks[i].focal_lane = bh[3]; blks[i].n_tokens = bh[4];
+    blks[i].tokens = (int32_t*)malloc((size_t)bh[4] * sizeof(int32_t));
+    if (!blks[i].tokens || fread(blks[i].tokens, sizeof(int32_t), (size_t)bh[4], fp) != (size_t)bh[4]) goto fail;
+  }
+  fclose(fp); *out_blks = blks; *out_n = (int)hdr[1]; return 0;
+fail:
+  for (uint32_t i = 0; i < hdr[1]; i++) free(blks[i].tokens);
+  free(blks); fclose(fp); return -1;
+}
+
+static int qprobe_run_serial_block(G4Runtime* rt, const QTapeBlock* B, int V, float* dst_8v) {
+  for (int s = 0; s < B->score_start + QPROBE_POS_BLK; s++) {
+    int32_t tok = B->tokens[B->root_pos + s];
+    if (s < B->score_start) {
+      if (g4_forward_chunk(rt, &tok, 1, NULL, NULL) != 0) return -1;
+    } else if (g4_forward_decode_dpos(rt, tok, NULL, dst_8v + (size_t)(s - B->score_start) * (size_t)V) != 0) {
+      return -1;
+    }
+  }
+  return 0;
+}
+
+static int run_quality_probe(G4Runtime* rt, G4SuffixRuntime* sb, const char* tapes_path,
+                             const char* phase, const char* out_path, const char* f_cache_path,
+                             int blk_start, int blk_end) {
+  int V = rt->meta.hp.n_vocab;
+  int32_t dist[7][QPROBE_D];
+  QTapeBlock* blks = NULL;
+  int n_blks = 0;
+  if (qprobe_load_tapes(tapes_path, V, dist, &blks, &n_blks) != 0) return 1;
+  if (blk_start < 0) blk_start = 0;
+  if (blk_end <= 0 || blk_end > n_blks) blk_end = n_blks;
+  int is_repeat = (strcmp(phase, "f-repeat") == 0);
+  FILE* out_fp = fopen(out_path, "wb");
+  FILE* fc_fp = f_cache_path ? fopen(f_cache_path, is_repeat ? "rb" : "wb") : NULL;
+  int32_t *perm = NULL, *invp = NULL;
+  float *r_buf = NULL, *f_buf = (float*)malloc((size_t)QPROBE_POS_BLK * (size_t)V * sizeof(float));
+  float *c_tmp = (float*)malloc((size_t)(is_repeat ? QPROBE_POS_BLK : 1) * (size_t)V * sizeof(float));
+  int ok = (out_fp && f_buf && c_tmp && (!is_repeat || fc_fp));
+  if (ok && !is_repeat) {
+    r_buf = (float*)malloc((size_t)QPROBE_CHUNK * QPROBE_POS_BLK * (size_t)V * sizeof(float));
+    perm  = (int32_t*)malloc((size_t)V * sizeof(int32_t));
+    invp  = (int32_t*)malloc((size_t)V * sizeof(int32_t));
+    ok = (r_buf && perm && invp);
+    if (ok) {
+      for (int v = 0; v < V; v++) perm[v] = (int32_t)v;
+      uint64_t rng = 0x5C8A0B1E20261016ull;
+      for (int v = V - 1; v > 0; v--) {
+        int j = (int)(g4_agency_splitmix64(&rng) % (uint64_t)(v + 1));
+        int32_t t = perm[v]; perm[v] = perm[j]; perm[j] = t;
+      }
+      for (int v = 0; v < V; v++) invp[perm[v]] = (int32_t)v;
+    }
+  }
+  char err[256] = {0};
+  if (ok && is_repeat) {
+    ok = (g4_rt_set_exact_mode(rt, 0, err, sizeof err) == 0);
+    for (int bi = blk_start; bi < blk_end && ok; bi++) {
+      const QTapeBlock* B = &blks[bi];
+      if (fread(f_buf, sizeof(float), (size_t)QPROBE_POS_BLK * (size_t)V, fc_fp) != (size_t)QPROBE_POS_BLK * (size_t)V ||
+          g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, B->tokens, B->root_pos, NULL, NULL) != 0 ||
+          qprobe_run_serial_block(rt, B, V, c_tmp) != 0) { ok = 0; break; }
+      for (int p = 0; p < QPROBE_POS_BLK && ok; p++) {
+        const float* zf = f_buf + (size_t)p * (size_t)V;
+        const float* zr = c_tmp + (size_t)p * (size_t)V;
+        int32_t tf = 0, tr = 0; double lf = 0, lr = 0, mf = 0, mr = 0, spf = 0, spr = 0, kl = 0, dn = 0, mad = 0;
+        if (qprobe_lse_stats(zf, V, &tf, &lf, &mf, &spf) != 0 || qprobe_lse_stats(zr, V, &tr, &lr, &mr, &spr) != 0) { ok = 0; break; }
+        qprobe_kl_dnll(zf, lf, zr, lr, NULL, V, B->tokens[B->root_pos + B->score_start + p + 1], &kl, &dn);
+        for (int v = 0; v < V; v++) { double d = fabs((double)zf[v] - (double)zr[v]); if (d > mad) mad = d; }
+        QRepeatRecord rec = { B->block_id, p, tr, 0, kl, mad };
+        if (fwrite(&rec, sizeof rec, 1, out_fp) != 1) ok = 0;
+      }
+    }
+  } else if (ok) {
+    if (g4_agency_bank_clear_policies(sb, rt) != 0) ok = 0;
+    for (int c0 = blk_start; c0 < blk_end && ok; c0 += QPROBE_CHUNK) {
+      int c1 = (c0 + QPROBE_CHUNK < blk_end) ? (c0 + QPROBE_CHUNK) : blk_end;
+      if (g4_rt_set_exact_mode(rt, 1, err, sizeof err) != 0) { ok = 0; break; }
+      for (int bi = c0; bi < c1 && ok; bi++) {
+        const QTapeBlock* B = &blks[bi];
+        if (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, B->tokens, B->root_pos, NULL, NULL) != 0 ||
+            qprobe_run_serial_block(rt, B, V, r_buf + (size_t)(bi - c0) * QPROBE_POS_BLK * (size_t)V) != 0) ok = 0;
+      }
+      if (!ok || g4_rt_set_exact_mode(rt, 0, err, sizeof err) != 0) { ok = 0; break; }
+      for (int bi = c0; bi < c1 && ok; bi++) {
+        const QTapeBlock* B = &blks[bi];
+        int fid = 0;
+        if (g4_rt_reset_checked(rt) != 0 || g4_prefill_ids(rt, B->tokens, B->root_pos, NULL, NULL) != 0 ||
+            g4_minsky_push(rt, 0, &fid) != 0 || qprobe_run_serial_block(rt, B, V, f_buf) != 0 ||
+            g4_minsky_pop(rt, NULL) != 0 || cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) { ok = 0; break; }
+        if (fc_fp && fwrite(f_buf, sizeof(float), (size_t)QPROBE_POS_BLK * (size_t)V, fc_fp) != (size_t)QPROBE_POS_BLK * (size_t)V) { ok = 0; break; }
+        if (g4_suffix_begin(sb, rt, 8, QPROBE_D) != 0) { ok = 0; break; }
+        for (int s = 0; s < B->score_start + QPROBE_POS_BLK && ok; s++) {
+          int32_t in_ids[8], out_ids[8];
+          int di = 0;
+          for (int m = 0; m < 8; m++) in_ids[m] = (m == B->focal_lane) ? B->tokens[B->root_pos + s] : dist[di++][s];
+          if (g4_suffix_step(sb, rt, in_ids, out_ids, NULL) != 0) { ok = 0; break; }
+          if (s < B->score_start) continue;
+          int p = s - B->score_start;
+          if (g4_suffix_compute_lane_logits(sb, rt, B->focal_lane, c_tmp) != 0) { ok = 0; break; }
+          const float* zr = r_buf + ((size_t)(bi - c0) * QPROBE_POS_BLK + (size_t)p) * (size_t)V;
+          const float* zf = f_buf + (size_t)p * (size_t)V;
+          int32_t y = B->tokens[B->root_pos + s + 1];
+          QProbeRecord rec;
+          memset(&rec, 0, sizeof rec);
+          double lR = 0, lF = 0, lC = 0;
+          if (qprobe_lse_stats(zr, V, &rec.top1_R, &lR, &rec.marg_R, &rec.sum_pR) != 0 ||
+              qprobe_lse_stats(zf, V, &rec.top1_F, &lF, &rec.marg_F, &rec.sum_pF) != 0 ||
+              qprobe_lse_stats(c_tmp, V, &rec.top1_C, &lC, &rec.marg_C, &rec.sum_pC) != 0) { ok = 0; break; }
+          rec.block_id = B->block_id; rec.pos_in_block = p; rec.root_pos = B->root_pos;
+          rec.suffix_step = s; rec.focal_lane = B->focal_lane; rec.target_id = y;
+          rec.native_top1_C = out_ids[B->focal_lane]; rec.top1_S = invp[rec.top1_C]; rec.valid_flags = 1u;
+          qprobe_kl_dnll(zr, lR, zf, lF, NULL, V, y, &rec.kl_F, &rec.dnll_F);
+          qprobe_kl_dnll(zr, lR, c_tmp, lC, NULL, V, y, &rec.kl_C, &rec.dnll_C);
+          qprobe_kl_dnll(zr, lR, c_tmp, lC, perm, V, y, &rec.kl_S, &rec.dnll_S);
+          if (fwrite(&rec, sizeof rec, 1, out_fp) != 1) ok = 0;
+        }
+        if (g4_suffix_abort(sb, rt) != 0) ok = 0;
+      }
+      printf("[quality-probe] completed blocks %d..%d / %d\n", c0, c1 - 1, blk_end); fflush(stdout);
+    }
+  }
+  free(r_buf); free(f_buf); free(c_tmp); free(perm); free(invp);
+  if (out_fp && fclose(out_fp) != 0) ok = 0;
+  if (fc_fp && fclose(fc_fp) != 0) ok = 0;
+  for (int i = 0; i < n_blks; i++) free(blks[i].tokens);
+  free(blks);
+  return ok ? 0 : 1;
 }
 
 // ============================================================================
@@ -1522,6 +1841,13 @@ int main(int argc, char** argv) {
   int mode_smoke    = 0;
   int mode_diff     = 0;
   int mode_bench    = 0;
+  const char* tok_tsv = NULL;
+  const char* tok_out = NULL;
+  const char* qp_phase = NULL;
+  const char* qp_tapes = NULL;
+  const char* qp_out   = NULL;
+  const char* qp_fcache = NULL;
+  int qp_b0 = 0, qp_b1 = 0;
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--model") && i + 1 < argc)        model_path  = argv[++i];
@@ -1532,12 +1858,20 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--diff-only"))               mode_diff = 1;
     else if (!strcmp(argv[i], "--bench-only"))              mode_bench = 1;
     else if (!strcmp(argv[i], "--all"))                     { mode_diff = 1; mode_bench = 1; }
+    else if (!strcmp(argv[i], "--tokenize-corpus") && i + 2 < argc) { tok_tsv = argv[++i]; tok_out = argv[++i]; }
+    else if (!strcmp(argv[i], "--quality-probe") && i + 1 < argc)   qp_phase = argv[++i];
+    else if (!strcmp(argv[i], "--tapes") && i + 1 < argc)           qp_tapes = argv[++i];
+    else if (!strcmp(argv[i], "--out-records") && i + 1 < argc)     qp_out = argv[++i];
+    else if (!strcmp(argv[i], "--f-logits-cache") && i + 1 < argc)  qp_fcache = argv[++i];
+    else if (!strcmp(argv[i], "--block-start") && i + 1 < argc)     qp_b0 = atoi(argv[++i]);
+    else if (!strcmp(argv[i], "--block-end") && i + 1 < argc)       qp_b1 = atoi(argv[++i]);
     else {
-      fprintf(stderr, "Usage: %s [--model PATH] [--receipt-dir DIR] [--ctx N] [--cpu-selftest|--sanitizer-smoke|--diff-only|--bench-only|--all]\n", argv[0]);
+      fprintf(stderr, "Usage: %s [--model PATH] [--receipt-dir DIR] [--ctx N] [--cpu-selftest|--sanitizer-smoke|--diff-only|--bench-only|--all|--tokenize-corpus TSV OUT|--quality-probe main|f-repeat ...]\n", argv[0]);
       return 1;
     }
   }
-  if (!mode_cpu_only && !mode_smoke && !mode_diff && !mode_bench) {
+  if (tok_tsv && tok_out) return run_tokenize_corpus(model_path, tok_tsv, tok_out);
+  if (!mode_cpu_only && !mode_smoke && !mode_diff && !mode_bench && !qp_phase) {
     mode_diff = 1;
     mode_bench = 1;
   }
@@ -1578,7 +1912,9 @@ int main(int argc, char** argv) {
          (double)vf_after / 1073741824.0);
 
   int rc = 0;
-  if (mode_smoke) {
+  if (qp_phase) {
+    rc = (qp_tapes && qp_out) ? run_quality_probe(rt, sb, qp_tapes, qp_phase, qp_out, qp_fcache, qp_b0, qp_b1) : 1;
+  } else if (mode_smoke) {
     rc = run_sanitizer_smoke(rt, sb);
   } else {
     DiffAuditReport diff;

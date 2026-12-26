@@ -1007,13 +1007,74 @@ static void rt_paired_bootstrap_ci90(const double* num, const double* den, int n
   free(ratios);
 }
 
-static int rt_encode_domain(const G4Runtime* rt, int dom, int32_t* out, int cap) {
+static int rt_encode_domain_meta(const G4ModelMeta* meta, int dom, int32_t* out, int cap) {
+  if (!meta || !out || cap < 8 || dom < 0 || dom >= RT_N_DOMAINS) return -1;
   int n = 0;
-  out[n++] = rt->meta.hp.bos_token_id;
-  n += g4_tok_encode_ex(&rt->meta.tok, "<|turn>user\n", 0, 1, out + n, cap - n);
-  n += g4_tok_encode_ex(&rt->meta.tok, k_rt_domain_prompts[dom], 0, 0, out + n, cap - n);
-  n += g4_tok_encode_ex(&rt->meta.tok, "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>", 0, 1, out + n, cap - n);
+  out[n++] = meta->hp.bos_token_id;
+  n += g4_tok_encode_ex(&meta->tok, "<|turn>user\n", 0, 1, out + n, cap - n);
+  n += g4_tok_encode_ex(&meta->tok, k_rt_domain_prompts[dom], 0, 0, out + n, cap - n);
+  n += g4_tok_encode_ex(&meta->tok, "<turn|>\n<|turn>model\n<|channel>thought\n<channel|>", 0, 1, out + n, cap - n);
   return n;
+}
+
+static int rt_encode_domain(const G4Runtime* rt, int dom, int32_t* out, int cap) {
+  return rt ? rt_encode_domain_meta(&rt->meta, dom, out, cap) : -1;
+}
+
+static int dg_inputs(const G4Tokenizer* tok, const int32_t* p,
+                     int np, int lanes,
+                     int32_t s[8][128], int len[8]) {
+  static const char* const text[8] =
+    { " 1", " 2", " 3", " 4", " 5", " 6", " 7", " 8" };
+  if (!tok || !p || np <= 0 || np > 128 ||
+      (lanes != 1 && lanes != 8)) return -1;
+  for (int l = 0; l < lanes; ++l) {
+    memcpy(s[l], p, (size_t)np * sizeof *p);
+    len[l] = np;
+    if (lanes == 1) continue;
+    int32_t sfx[4];
+    int nsfx = g4_tok_encode_ex(tok, text[l], 0, 0, sfx, 4);
+    if (nsfx != 2 || nsfx > 128 - np) return -1;
+    memcpy(s[l] + np, sfx, (size_t)nsfx * sizeof *sfx);
+    len[l] += nsfx;
+    for (int j = 0; j < l; ++j)
+      if (len[j] == len[l] &&
+          memcmp(s[j], s[l], (size_t)len[l] * sizeof *p) == 0)
+        return -1;
+  }
+  return 0;
+}
+
+static int rt_preflight_dualgate_suffixes(const char* gguf_path) {
+  G4ModelMeta meta;
+  char err[256] = {0};
+  if (g4_model_open(&meta, gguf_path, err, sizeof err) != 0) {
+    fprintf(stderr, "preflight g4_model_open failed: %s\n", err);
+    return -1;
+  }
+  int ok = 1;
+  for (int d = 0; d < RT_N_DOMAINS && ok; d++) {
+    int32_t prompt[128];
+    int32_t lane_inputs[8][128];
+    int lane_lengths[8];
+    int np = rt_encode_domain_meta(&meta, d, prompt, 128);
+    if (np <= 0 ||
+        dg_inputs(&meta.tok, prompt, np, 1, lane_inputs, lane_lengths) != 0 ||
+        dg_inputs(&meta.tok, prompt, np, 8, lane_inputs, lane_lengths) != 0) {
+      fprintf(stderr, "preflight dg_inputs failed for domain %d (%s, np=%d)\n",
+              d, k_rt_domain_names[d], np);
+      ok = 0;
+    } else if (d == 0) {
+      printf("[preflight] dg_inputs PASS (4 domains, 8 lanes, 28/28 distinct pairs; dom0 np=%d->%d, sfx=[",
+             np, lane_lengths[0]);
+      for (int l = 0; l < 8; l++) {
+        printf("%s(%d,%d)", l ? "," : "", lane_inputs[l][np], lane_inputs[l][np + 1]);
+      }
+      printf("])\n");
+    }
+  }
+  g4_model_close(&meta);
+  return ok ? 0 : -1;
 }
 
 // Fail-closed full 30-layer KV + 11,264 B hidden anchor + device/host pos + frame_meta hash!
@@ -1384,18 +1445,13 @@ static int rt_verify_dualgate_contract_gpu(G4ReTreeRuntime* rtr, G4MtpRuntime* m
   //   2. For multi-lane (`lanes == 8`), give each lane `l` its own distinct continuation suffix `S_l`
   //      (`[prompt || lane_tok_l]`), verifying pairwise-distinct initial state hashes `H0_l` AND
   //      direct post-probe `decode_16(S_l) == decode_16(probe_l(S_l))` across all 8 continuations!
-  int32_t lane_prompt[128];
-  if (np <= 0 || np + 2 > (int)(sizeof(lane_prompt) / sizeof(lane_prompt[0]))) return -1;
+  int32_t lane_inputs[8][128];
+  int lane_lengths[8];
+  if (dg_inputs(&rt->meta.tok, prompt, np, lanes, lane_inputs, lane_lengths) != 0) return -1;
 
   for (int l = 0; l < lanes; l++) {
-    memcpy(lane_prompt, prompt, (size_t)np * sizeof(int32_t));
-    int np_l = np;
-    if (lanes > 1) {
-      static const char* LANE_SUFFIXES[8] = { " 1", " 2", " 3", " 4", " 5", " 6", " 7", " 8" };
-      int32_t sfx[4] = {0};
-      int nsfx = g4_tok_encode_ex(&rt->meta.tok, LANE_SUFFIXES[l & 7], 0, 0, sfx, 4);
-      lane_prompt[np_l++] = (nsfx > 0) ? sfx[0] : prompt[(l + 1) % np];
-    }
+    const int32_t* lane_prompt = lane_inputs[l];
+    int np_l = lane_lengths[l];
 
     // Control Arm for lane `l`: clean KV -> prefill S_l -> H0_ctrl -> decode_16(S_l) -> H16_ctrl
     if (g4_rt_reset_checked(rt) != 0 || rt_zero_all_kv_allocations(rt) != 0) return -1;
@@ -1812,6 +1868,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--rounds") && i + 1 < argc)     n_rounds = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--exact-parity"))               mode = 1;
     else if (!strcmp(argv[i], "--memcheck-smoke"))             mode = 2;
+    else if (!strcmp(argv[i], "--preflight-only"))             mode = 3;
     else if (!strcmp(argv[i], "--bench"))                      mode = 0;
     else if (!strcmp(argv[i], "--quant") && i + 1 < argc) {
       const char* q = argv[++i];
@@ -1834,6 +1891,11 @@ int main(int argc, char** argv) {
 #ifdef LLB_G4_RETREE_CPU_ONLY
   return run_cpu_oracle_suite(out_json);
 #else
+  if (rt_preflight_dualgate_suffixes(gguf_path) != 0) {
+    fprintf(stderr, "ERROR: pre-GPU DualGate suffix preflight failed!\n");
+    return 1;
+  }
+  if (mode == 3) return 0;
   if (mode != 2 && (n_gen < 2 || n_rounds < 1)) {
     fprintf(stderr, "ERROR: --gen-tokens must be >= 2 (got %d) and --rounds >= 1 (got %d)\n", n_gen, n_rounds);
     return 2;
