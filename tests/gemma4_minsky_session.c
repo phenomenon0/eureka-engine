@@ -2308,7 +2308,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
 
 int main(int argc, char** argv) {
   const char* gguf_path = getenv("LLB_GGUF");
-  int ctx_cap = 8192, exact_mode = 0, no_graph = 0, fold_kv = 0, do_smoke = 0, do_smoke_batch = 0, do_memcheck_smoke_batch = 0, do_cpu_test = 0, tx_mode = 0;
+  int ctx_cap = 8192, swa_cap = 0, exact_mode = 0, no_graph = 0, fold_kv = 0, do_smoke = 0, do_smoke_batch = 0, do_memcheck_smoke_batch = 0, do_cpu_test = 0, tx_mode = 0;
 
   for (int i = 1; i < argc; i++) {
     const char* a = argv[i];
@@ -2322,6 +2322,14 @@ int main(int argc, char** argv) {
         return 1;
       }
       ctx_cap = (int)v;
+    } else if (!strcmp(a, "--swa-cap") && i + 1 < argc) {
+      char* end = NULL;
+      long v = strtol(argv[++i], &end, 10);
+      if (!end || *end || v < 2048 || v > 65536 || (v & (v - 1)) != 0) {
+        fprintf(stderr, "gemma4_minsky_session: invalid --swa-cap (must be power-of-2 in 2048..65536)\n");
+        return 1;
+      }
+      swa_cap = (int)v;
     } else if (!strcmp(a, "--exact")) {
       exact_mode = 1;
     } else if (!strcmp(a, "--no-graph")) {
@@ -2339,7 +2347,7 @@ int main(int argc, char** argv) {
     } else if (!strcmp(a, "--cpu-self-test")) {
       do_cpu_test = 1;
     } else {
-      fprintf(stderr, "usage: %s --gguf PATH [--ctx N] [--exact] [--no-graph] [--fold] [--transactional] [--smoke|--smoke-batch|--memcheck-smoke-batch|--cpu-self-test]\n", argv[0]);
+      fprintf(stderr, "usage: %s --gguf PATH [--ctx N] [--swa-cap N] [--exact] [--no-graph] [--fold] [--transactional] [--smoke|--smoke-batch|--memcheck-smoke-batch|--cpu-self-test]\n", argv[0]);
       return 1;
     }
   }
@@ -2359,6 +2367,11 @@ int main(int argc, char** argv) {
   }
 #endif
 
+  if (swa_cap > 0) {
+    char swa_buf[32];
+    snprintf(swa_buf, sizeof swa_buf, "%d", swa_cap);
+    setenv("LLB_G4_SWA_MIN_CAP", swa_buf, 1);
+  }
   G4Runtime* rt = (G4Runtime*)calloc(1, sizeof *rt);
   if (!rt) { fprintf(stderr, "gemma4_minsky_session: oom\n"); return 1; }
   char err[256] = {0};

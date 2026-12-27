@@ -1128,6 +1128,14 @@ static inline int g4_rt_init_opts(G4Runtime* rt, const char* gguf_path, int ctx_
       int64_t want = (int64_t)ctx_cap;
       if (hp->sliding_window > 0) {
         int64_t swa_need = (int64_t)hp->sliding_window - 1ll + (int64_t)rt->m_max;
+        const char* env_swa = getenv("LLB_G4_SWA_MIN_CAP");
+        if (env_swa && *env_swa) {
+          char* send = NULL;
+          long long req_swa = strtoll(env_swa, &send, 10);
+          if (send && *send == '\0' && req_swa > swa_need) {
+            swa_need = (int64_t)req_swa;
+          }
+        }
         if (swa_need < want) want = swa_need;
       }
       int cap = 0;
