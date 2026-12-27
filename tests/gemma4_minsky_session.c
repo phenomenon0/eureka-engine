@@ -1199,7 +1199,7 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
     ses_error("GENERATE_BATCH", "missing, empty, or oversized batch_id");
     return -1;
   }
-  if (B < 1 || B > G4_SUFFIX_MAX_LANES || D < 1 || D > 1024 || return_ids < 0 ||
+  if (B < 1 || B > G4_SUFFIX_MAX_LANES || D < 1 || D > 4096 || return_ids < 0 ||
       g4_suffix_validate_geometry(rt, rt->pos, B, D) != 0) {
     ses_error("GENERATE_BATCH", "invalid B/D or suffix geometry");
     return -1;
@@ -1344,7 +1344,7 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
     for (int l = 0; l < B; l++) {
       bufs->batch_lane_lens[l] = acc_len[l];
       if (acc_len[l] > 0) {
-        memcpy(bufs->batch_lane_ids + (size_t)l * 1024u,
+        memcpy(bufs->batch_lane_ids + (size_t)l * 4096u,
                lids + (size_t)l * (size_t)D, (size_t)acc_len[l] * sizeof(int32_t));
       }
     }
@@ -1414,7 +1414,7 @@ static int ses_handle_promote_lane(G4SuffixRuntime* sbr, G4Runtime* rt, SessionS
       tx_ep = (int64_t)jep->num;
     }
     const int32_t* lane_ids = (bufs && bufs->batch_lane_ids && acc <= bufs->batch_lane_lens[lane])
-        ? (bufs->batch_lane_ids + (size_t)lane * 1024u) : NULL;
+        ? (bufs->batch_lane_ids + (size_t)lane * 4096u) : NULL;
     if (acc <= 0 || !lane_ids || !tx_id || !*tx_id || !tx_dir || !*tx_dir ||
         ses_verify_omega_commit_artifact(st, tx_dir, tx_id, tx_ep, lane, acc,
                                          st->terminals[lane].next_token, lane_ids, &verified_tx_cid) != 0) {
@@ -2401,7 +2401,7 @@ int main(int argc, char** argv) {
   bufs.push_x_pool   = (float*)malloc((size_t)G4_MINSKY_MAX_DEPTH * hb);
   bufs.push_xn_pool  = (float*)malloc((size_t)G4_MINSKY_MAX_DEPTH * hb);
   bufs.last_rlog      = (float*)calloc(1, rb);
-  bufs.batch_lane_ids = (int32_t*)calloc((size_t)G4_SUFFIX_MAX_LANES * 1024u, sizeof(int32_t));
+  bufs.batch_lane_ids = (int32_t*)calloc((size_t)G4_SUFFIX_MAX_LANES * 4096u, sizeof(int32_t));
   bufs.host_anchor_bytes = 2ull * (uint64_t)G4_SUFFIX_MAX_LANES * (uint64_t)hb;
   int32_t* ids = (int32_t*)malloc(SES_MAX_IDS * sizeof(int32_t));
   if (!sbr || !ids || !bufs.parent_logits || !bufs.tmp_logits || !bufs.term_x_pool ||

@@ -57,7 +57,7 @@ _Static_assert(sizeof(LlbExecPlan)     == 408, "LlbExecPlan ABI must remain 408 
 #endif
 
 #define LLB_OMEGA_TX_MAX_SLOTS    16u
-#define LLB_OMEGA_TX_MAX_TOKENS   1024u
+#define LLB_OMEGA_TX_MAX_TOKENS   2048u
 #define LLB_OMEGA_TX_MAX_KV_BYTES (LLB_OMEGA_TX_MAX_TOKENS * 64u)
 #define LLB_OMEGA_COMMIT_MAGIC    0x4f4d434d30303032ULL /* "OMCM0002" */
 #define LLB_OMEGA_PREP_MAGIC      0x4f4d505230303033ULL /* "OMPR0003" */
