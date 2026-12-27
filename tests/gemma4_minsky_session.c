@@ -232,8 +232,8 @@ static int ses_read_and_verify_commit_file(const char* path, SesParsedCommit* ou
 
 static int ses_verify_omega_commit_artifact(
     const SessionState* st, const char* tx_dir, const char* tx_id_hex,
-    int64_t expected_epoch_opt, int expected_lane, int expected_acc, int32_t expected_next_token,
-    const int32_t* expected_lane_ids, LlbCid* out_verified_cid) {
+    int64_t expected_epoch_opt, uint64_t expected_root_pos, int expected_lane, int expected_acc,
+    int32_t expected_next_token, const int32_t* expected_lane_ids, LlbCid* out_verified_cid) {
   if (!st || !tx_dir || !*tx_dir || !tx_id_hex || !expected_lane_ids ||
       expected_lane < 0 || expected_acc <= 0) return -1;
   if (expected_epoch_opt >= 0 && expected_epoch_opt < 2) return -1;
@@ -303,13 +303,16 @@ static int ses_verify_omega_commit_artifact(
     return -1;
   }
 
-  // Bind verified commit payload directly to epoch (if given), lane, prefix, next_token & accepted tape CID!
+  // Bind verified commit payload directly to GPU root_pos, predecessor continuity, epoch, lane,
+  // prefix, next_token & accepted tape CID!
   LlbCid exp_tape_cid;
-  ses_compute_accepted_tape_cid(matched.prev_pos, (uint32_t)expected_acc, expected_lane_ids, &exp_tape_cid);
+  ses_compute_accepted_tape_cid(expected_root_pos, (uint32_t)expected_acc, expected_lane_ids, &exp_tape_cid);
   if ((expected_epoch_opt >= 2 && matched.next_epoch != (uint64_t)expected_epoch_opt) ||
+      matched.prev_pos != expected_root_pos ||
+      pred.next_pos != matched.prev_pos ||
       matched.lane != (uint32_t)expected_lane ||
       matched.accepted_prefix != (uint32_t)expected_acc ||
-      matched.next_pos != matched.prev_pos + (uint64_t)matched.accepted_prefix ||
+      matched.next_pos != expected_root_pos + (uint64_t)expected_acc ||
       matched.winning_next_token != expected_next_token ||
       !llb_cid_eq(&matched.tape_cid, &exp_tape_cid)) {
     return -1;
@@ -1465,8 +1468,10 @@ static int ses_handle_promote_lane(G4SuffixRuntime* sbr, G4Runtime* rt, SessionS
     const int32_t* lane_ids = (bufs && bufs->batch_lane_ids && acc <= bufs->batch_lane_lens[lane])
         ? (bufs->batch_lane_ids + (size_t)lane * bufs->batch_lane_stride) : NULL;
     if (acc <= 0 || !lane_ids || !tx_id || !*tx_id || !tx_dir || !*tx_dir ||
-        ses_verify_omega_commit_artifact(st, tx_dir, tx_id, tx_ep, lane, acc,
-                                         st->terminals[lane].next_token, lane_ids, &verified_tx_cid) != 0) {
+        sbr->batch.root_pos < 0 ||
+        ses_verify_omega_commit_artifact(st, tx_dir, tx_id, tx_ep, (uint64_t)sbr->batch.root_pos,
+                                         lane, acc, st->terminals[lane].next_token,
+                                         lane_ids, &verified_tx_cid) != 0) {
       ses_error("PROMOTE_LANE", "transactional mode requires verified on-disk LlbOmegaTx commit artifact {tx_dir, tx_id}");
       return -1;
     }
@@ -1676,7 +1681,7 @@ static int ses_run_cpu_selftest(void) {
     const int32_t bad_tids[5] = { 101, 202, 303, 404, 506 };
     LlbCid gcid, c2cid, badpred_cid, ver_cid;
     memset(&gcid, 0, sizeof gcid);
-    ok &= (ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 0ULL, 0u, 0u, 0, NULL, &gcid) == 0);
+    ok &= (ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 10ULL, 0u, 0u, 0, NULL, &gcid) == 0);
     ok &= (ses_write_commit_artifact_file(cpath, 1ULL, 2ULL, &gcid, 10ULL, 3u, 5u, 4242, tids, &c2cid) == 0);
     LlbCid fake_pred = gcid; fake_pred.bytes[0] ^= 0xffu;
     ok &= (ses_write_commit_artifact_file(bpath, 2ULL, 3ULL, &fake_pred, 15ULL, 3u, 5u, 4242, tids, &badpred_cid) == 0);
@@ -1684,18 +1689,34 @@ static int ses_run_cpu_selftest(void) {
     llb_cid_to_hex(&gcid, ghex);
     llb_cid_to_hex(&c2cid, c2hex);
     llb_cid_to_hex(&badpred_cid, bhex);
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, "x",    -1, 3, 5, 4242, tids, &ver_cid) != 0); // short tx_id
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, ghex,   -1, 0, 0,    0, tids, &ver_cid) != 0); // genesis replay
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   3, 3, 5, 4242, tids, &ver_cid) != 0); // wrong tx_epoch
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 2, 5, 4242, tids, &ver_cid) != 0); // wrong lane
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 4, 4242, tids, &ver_cid) != 0); // wrong prefix
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 9999, tids, &ver_cid) != 0); // wrong next_token
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, bad_tids, &ver_cid) != 0); // wrong tape_cid!
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, bhex,    3, 3, 5, 4242, tids, &ver_cid) != 0); // broken pred chain
-    ok &= (ses_verify_omega_commit_artifact(&st, "/tmp/nonexistent_tx_dir", c2hex, 2, 3, 5, 4242, tids, &ver_cid) != 0);
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, tids, &ver_cid) == 0 && llb_cid_eq(&ver_cid, &c2cid));
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, "x",    -1, 10ULL, 3, 5, 4242, tids, &ver_cid) != 0); // short tx_id
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, ghex,   -1, 10ULL, 0, 0,    0, tids, &ver_cid) != 0); // genesis replay
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   3, 10ULL, 3, 5, 4242, tids, &ver_cid) != 0); // wrong tx_epoch
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 11ULL, 3, 5, 4242, tids, &ver_cid) != 0); // wrong root_pos!
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2,  0ULL, 3, 5, 4242, tids, &ver_cid) != 0); // zero root_pos mismatch!
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 10ULL, 2, 5, 4242, tids, &ver_cid) != 0); // wrong lane
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 10ULL, 3, 4, 4242, tids, &ver_cid) != 0); // wrong prefix
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 10ULL, 3, 5, 9999, tids, &ver_cid) != 0); // wrong next_token
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 10ULL, 3, 5, 4242, bad_tids, &ver_cid) != 0); // wrong tape_cid!
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, bhex,    3, 15ULL, 3, 5, 4242, tids, &ver_cid) != 0); // broken pred chain
+    ok &= (ses_verify_omega_commit_artifact(&st, "/tmp/nonexistent_tx_dir", c2hex, 2, 10ULL, 3, 5, 4242, tids, &ver_cid) != 0);
+    // Disjoint predecessor next_pos (0 != 10) must fail even with valid prev_commit_cid!
+    {
+      LlbCid g0cid, c2badpos_cid;
+      char c2badpos_hex[65];
+      ok &= (ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 0ULL, 0u, 0u, 0, NULL, &g0cid) == 0);
+      ok &= (ses_write_commit_artifact_file(bpath, 1ULL, 2ULL, &g0cid, 10ULL, 3u, 5u, 4242, tids, &c2badpos_cid) == 0);
+      (void)rename(bpath, cpath);
+      llb_cid_to_hex(&c2badpos_cid, c2badpos_hex);
+      ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2badpos_hex, 2, 10ULL, 3, 5, 4242, tids, &ver_cid) != 0);
+      // Restore valid genesis@10 -> c2@10
+      ok &= (ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 10ULL, 0u, 0u, 0, NULL, &gcid) == 0);
+      ok &= (ses_write_commit_artifact_file(cpath, 1ULL, 2ULL, &gcid, 10ULL, 3u, 5u, 4242, tids, &c2cid) == 0);
+      llb_cid_to_hex(&c2cid, c2hex);
+    }
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 10ULL, 3, 5, 4242, tids, &ver_cid) == 0 && llb_cid_eq(&ver_cid, &c2cid));
     st.used_tx_cids[st.n_used_tx_cids++] = ver_cid;
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, tids, &ver_cid) != 0); // anti-replay!
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 10ULL, 3, 5, 4242, tids, &ver_cid) != 0); // anti-replay!
     // 1-bit tamper on commit file must fail even if unused:
     st.n_used_tx_cids = 0;
     FILE* tf = fopen(cpath, "r+b");
@@ -1706,7 +1727,7 @@ static int ses_run_cpu_selftest(void) {
       }
       fclose(tf);
     }
-    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 3, 5, 4242, tids, &ver_cid) != 0);
+    ok &= (ses_verify_omega_commit_artifact(&st, tdir, c2hex,   2, 10ULL, 3, 5, 4242, tids, &ver_cid) != 0);
     // Non-1360 B commit file (even with valid self-hash!) must fail:
     {
       uint8_t big[SES_OMEGA_COMMIT_STD_SZ + 16u];
@@ -1722,7 +1743,7 @@ static int ses_run_cpu_selftest(void) {
       memcpy(big + sizeof(big) - 32u, bc.bytes, 32u);
       FILE* bf = fopen(cpath, "wb"); if (bf) { (void)fwrite(big, 1u, sizeof big, bf); fclose(bf); }
       char bchex[65]; llb_cid_to_hex(&bc, bchex);
-      ok &= (ses_verify_omega_commit_artifact(&st, tdir, bchex, 2, 3, 5, 4242, tids, &ver_cid) != 0);
+      ok &= (ses_verify_omega_commit_artifact(&st, tdir, bchex, 2, 10ULL, 3, 5, 4242, tids, &ver_cid) != 0);
     }
     (void)unlink(gpath); (void)unlink(cpath); (void)unlink(bpath);
     (void)rmdir(cdir); (void)rmdir(mdir); (void)rmdir(tdir);
@@ -2010,24 +2031,27 @@ static int ses_build_nonperiodic_smoke_prefix(const G4Tokenizer* tok, int target
   const char* head_txt = "<bos><|turn>user\nReference notes:\n";
   const char* tail_txt = "\nOutput 16 distinct random English nouns separated by commas:<turn|>\n"
                          "<|turn>model\n<|channel>thought\n<channel|>";
-  int32_t head_ids[64], tail_ids[128], fill_ids[8192];
+  int32_t head_ids[64], tail_ids[128];
+  int32_t* fill_ids = (int32_t*)malloc(8192u * sizeof(int32_t));
+  if (!fill_ids) return -1;
   int hn = g4_tok_encode_ex(tok, head_txt, 0, 1, head_ids, 64);
   int tn = g4_tok_encode_ex(tok, tail_txt, 0, 1, tail_ids, 128);
-  if (hn <= 0 || tn <= 0 || hn + tn >= target_pos) return -1;
+  if (hn <= 0 || tn <= 0 || hn + tn >= target_pos) { free(fill_ids); return -1; }
   int need_fill = target_pos - hn - tn;
   sb fsb = {0};
   for (int idx = 0; idx < 450; idx++) {
     char row[96];
     int rn = snprintf(row, sizeof row, "Item %d (%s-%d);\n",
                       1001 + idx, k_words[(idx * 7 + 3) & 15], 137 + idx * 19);
-    if (rn <= 0 || g4_buf_append(&fsb, row, (size_t)rn) != 0) { free(fsb.p); return -1; }
+    if (rn <= 0 || g4_buf_append(&fsb, row, (size_t)rn) != 0) { free(fsb.p); free(fill_ids); return -1; }
   }
   int fn = g4_tok_encode_ex(tok, fsb.p ? fsb.p : "", 0, 0, fill_ids, 8192);
   free(fsb.p);
-  if (fn < need_fill) return -1;
+  if (fn < need_fill) { free(fill_ids); return -1; }
   memcpy(out_ids, head_ids, (size_t)hn * sizeof(int32_t));
   memcpy(out_ids + hn, fill_ids, (size_t)need_fill * sizeof(int32_t));
   memcpy(out_ids + hn + need_fill, tail_ids, (size_t)tn * sizeof(int32_t));
+  free(fill_ids);
   return 0;
 }
 
@@ -2038,9 +2062,11 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
   int after_pos  = target_pos + 5;
   char err[256] = {0};
   if (g4_rt_set_exact_mode(rt, 1, err, sizeof err) != 0) return 1;
-  int32_t ids[2100];
+  int32_t* ids = (int32_t*)malloc(2100u * sizeof(int32_t));
+  if (!ids) return 1;
   if (ses_build_nonperiodic_smoke_prefix(&rt->meta.tok, target_pos, ids) != 0) {
     fprintf(stderr, "[smoke-batch] failed to build nonperiodic prefix len=%d\n", target_pos);
+    free(ids);
     return 1;
   }
   size_t hb = (size_t)H * sizeof(float);
@@ -2049,7 +2075,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
   float *ref_log = (float*)malloc((size_t)V * sizeof(float));
   char* prefill_req = ses_build_prefill_ids_req(ids, target_pos);
   if (!ref_x || !ref_xn || !chk_x || !chk_xn || !ref_log || !prefill_req) {
-    free(ref_x); free(ref_xn); free(chk_x); free(chk_xn); free(ref_log); free(prefill_req);
+    free(ids); free(ref_x); free(ref_xn); free(chk_x); free(chk_xn); free(ref_log); free(prefill_req);
     return 1;
   }
 
@@ -2202,7 +2228,7 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
 
   LlbCid gcid;
   memset(&gcid, 0, sizeof gcid);
-  if (ok && ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, 0ULL, 0u, 0u, 0, NULL, &gcid) != 0) ok = 0;
+  if (ok && ses_write_commit_artifact_file(gpath, 0ULL, 1ULL, NULL, (uint64_t)target_pos, 0u, 0u, 0, NULL, &gcid) != 0) ok = 0;
   char ghex[65]; llb_cid_to_hex(&gcid, ghex);
 
   // Exact KV byte count per accepted row (SWA K+V + Global active K/V) for strict promotion verification:
@@ -2264,46 +2290,54 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
     LlbCid c2cid, badcid;
     char c2hex[65], badhex[65];
     (void)unlink(c2path); (void)unlink(badpath);
-    if (ses_write_commit_artifact_file(c2path, 1ULL, 2ULL, &gcid, 0ULL, (uint32_t)win, 5u, win_nxt, win_hist, &c2cid) != 0) {
+    if (ses_write_commit_artifact_file(c2path, 1ULL, 2ULL, &gcid, (uint64_t)target_pos, (uint32_t)win, 5u, win_nxt, win_hist, &c2cid) != 0) {
       ok = 0; break;
     }
     llb_cid_to_hex(&c2cid, c2hex);
 
-    // On win == 0, run 7 pre-promote transactional negative controls (incl. wrong tape_cid & 1-bit tamper)!
+    // On win == 0, run 8 pre-promote transactional negative controls (incl. wrong root_pos, tape_cid & 1-bit tamper)!
     if (win == 0) {
       // Valid chained epoch-3 commit with wrong lane (1 != 0)
-      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 5ULL, 1u, 5u, win_nxt, win_hist, &badcid) != 0) { ok = 0; break; }
+      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, (uint64_t)target_pos + 5ULL, 1u, 5u, win_nxt, win_hist, &badcid) != 0) { ok = 0; break; }
       llb_cid_to_hex(&badcid, badhex);
-      char neg_reqs[7][512];
-      snprintf(neg_reqs[0], sizeof neg_reqs[0], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\"}", bid, tdir);
-      snprintf(neg_reqs[1], sizeof neg_reqs[1], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"x\"}", bid, tdir);
-      snprintf(neg_reqs[2], sizeof neg_reqs[2], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_id\":\"%s\"}", bid, c2hex);
-      snprintf(neg_reqs[3], sizeof neg_reqs[3], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\"}", bid, tdir, ghex);
-      snprintf(neg_reqs[4], sizeof neg_reqs[4], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\"}", bid, tdir, badhex);
+      char neg_req[512];
       for (int ni = 0; ni < 5 && ok; ni++) {
-        jv* nr = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_reqs[ni]);
+        if (ni == 0) snprintf(neg_req, sizeof neg_req, "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\"}", bid, tdir);
+        else if (ni == 1) snprintf(neg_req, sizeof neg_req, "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"x\"}", bid, tdir);
+        else if (ni == 2) snprintf(neg_req, sizeof neg_req, "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_id\":\"%s\"}", bid, c2hex);
+        else if (ni == 3) snprintf(neg_req, sizeof neg_req, "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\"}", bid, tdir, ghex);
+        else snprintf(neg_req, sizeof neg_req, "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\"}", bid, tdir, badhex);
+        jv* nr = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_req);
         if (nr && !ses_resp_ok(nr)) tx_neg_rejects++; else ok = 0;
         json_free(nr);
       }
       // 6th: valid chained epoch-3 commit for lane 0 with identical metadata EXCEPT 1 token flipped in tape_cid!
       int32_t bad_hist[5]; memcpy(bad_hist, win_hist, sizeof bad_hist); bad_hist[4] ^= 1;
       LlbCid wt_cid; char wt_hex[65];
-      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 0ULL, 0u, 5u, win_nxt, bad_hist, &wt_cid) != 0) { ok = 0; break; }
+      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, (uint64_t)target_pos, 0u, 5u, win_nxt, bad_hist, &wt_cid) != 0) { ok = 0; break; }
       llb_cid_to_hex(&wt_cid, wt_hex);
-      snprintf(neg_reqs[5], sizeof neg_reqs[5], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\",\"tx_epoch\":3}", bid, tdir, wt_hex);
-      jv* nr5 = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_reqs[5]);
+      snprintf(neg_req, sizeof neg_req, "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\",\"tx_epoch\":3}", bid, tdir, wt_hex);
+      jv* nr5 = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_req);
       if (nr5 && !ses_resp_ok(nr5)) tx_neg_rejects++; else ok = 0;
       json_free(nr5);
       // 7th: valid chained epoch-3 commit for lane 0 with matching tape_cid, then exact 1-bit tamper at offset 64!
       LlbCid tam_cid; char tam_hex[65];
-      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 0ULL, 0u, 5u, win_nxt, win_hist, &tam_cid) != 0) { ok = 0; break; }
+      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, (uint64_t)target_pos, 0u, 5u, win_nxt, win_hist, &tam_cid) != 0) { ok = 0; break; }
       llb_cid_to_hex(&tam_cid, tam_hex);
       FILE* tf = fopen(badpath, "r+b");
       if (tf) { if (fseek(tf, 64, SEEK_SET) == 0) { int c = fgetc(tf); if (c >= 0 && fseek(tf, 64, SEEK_SET) == 0) fputc(c ^ 1, tf); } fclose(tf); }
-      snprintf(neg_reqs[6], sizeof neg_reqs[6], "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\",\"tx_epoch\":3}", bid, tdir, tam_hex);
-      jv* nr6 = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_reqs[6]);
+      snprintf(neg_req, sizeof neg_req, "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\",\"tx_epoch\":3}", bid, tdir, tam_hex);
+      jv* nr6 = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_req);
       if (nr6 && !ses_resp_ok(nr6)) tx_neg_rejects++; else ok = 0;
       json_free(nr6);
+      // 8th: valid commit with prev_pos=0 != target_pos must be REJECTED (P0-03 root-pos binding)!
+      LlbCid zp_cid; char zp_hex[65];
+      if (ses_write_commit_artifact_file(badpath, 2ULL, 3ULL, &c2cid, 0ULL, 0u, 5u, win_nxt, win_hist, &zp_cid) != 0) { ok = 0; break; }
+      llb_cid_to_hex(&zp_cid, zp_hex);
+      snprintf(neg_req, sizeof neg_req, "{\"cmd\":\"PROMOTE_LANE\",\"batch_id\":\"%s\",\"lane\":0,\"accepted_prefix\":5,\"tx_dir\":\"%s\",\"tx_id\":\"%s\",\"tx_epoch\":3}", bid, tdir, zp_hex);
+      jv* nr7 = ses_smoke_rpc(rt, sbr, &st, bufs, ids_scratch, neg_req);
+      if (nr7 && !ses_resp_ok(nr7)) tx_neg_rejects++; else ok = 0;
+      json_free(nr7);
       (void)unlink(badpath);
     }
 
@@ -2401,11 +2435,11 @@ static int ses_run_smoke_batch(G4Runtime* rt, G4SuffixRuntime* sbr, SessionBufs*
 
   (void)unlink(gpath); (void)unlink(c2path); (void)unlink(badpath);
   (void)rmdir(cdir); (void)rmdir(mdir); (void)rmdir(tdir);
-  free(prefill_req); free(ref_x); free(ref_xn); free(chk_x); free(chk_xn); free(ref_log);
+  free(ids); free(prefill_req); free(ref_x); free(ref_xn); free(chk_x); free(chk_xn); free(ref_log);
 
   int exp_cont = exp_promo_lanes * 4;
   int all_pass = (ok && promo_ok == exp_promo_lanes && cont_matches == exp_cont && nested_rejects == 8 &&
-                  rep_guards_ok == 5 && tx_neg_rejects == 8 && push_pop_ok == 1 &&
+                  rep_guards_ok == 5 && tx_neg_rejects == 9 && push_pop_ok == 1 &&
                   both_anchors_exact == 1 && stats_reconciled == 1);
   printf("{\"ok\":%s,\"smoke_batch\":true,\"short_memcheck\":%s,\"handler_routed\":true,\"ring_wrap_pos\":%d,"
          "\"promoted_lanes_ok\":%d,\"staggered_prefix\":5,\"batch_steps\":8,"
