@@ -51,6 +51,14 @@ typedef struct {
   uint32_t last_progress;
 } LlbMonitor;
 
+enum {
+  G4S_META_ROOT   = 0,
+  G4S_META_DEPTH  = 1,
+  G4S_META_STEP   = 2,
+  G4S_META_LANES  = 3,
+  G4S_META_ACTIVE = 4
+};
+
 // ---- Core Suffix-Batch Descriptor & Host Address Helper ---------------------
 typedef struct {
   int32_t root_pos;
@@ -74,6 +82,39 @@ static inline int g4_suffix_validate_terminal_cpu(
   if (!term) return (accepted == step) ? 0 : -1;
   return (term->batch_gen == batch_gen && term->lane == lane && term->accepted == accepted &&
           term->hidden_dim == hidden_dim && term->h_x && term->h_x_norm) ? 0 : -1;
+}
+
+static inline int g4_suffix_first_destructive_step_cpu(int accepted, int swa_win) {
+  return (accepted >= swa_win) ? accepted : swa_win;
+}
+
+static inline int g4_suffix_validate_promotion_cpu(
+    uint64_t batch_gen, int lanes, int step, int hidden_dim,
+    int unbounded_swa_max_lanes, int promotion_poisoned, int parent_anchor_valid,
+    const int32_t* written, int lane, int accepted, const G4LaneTerminal* term) {
+  if (promotion_poisoned != 0) return -1;
+  if (g4_suffix_validate_terminal_cpu(batch_gen, lanes, step, hidden_dim, lane, accepted, term) != 0) return -1;
+  if (accepted == 0 && !parent_anchor_valid) return -1;
+  if (unbounded_swa_max_lanes > 0) {
+    if (!written || lane < 0 || lane >= G4_SUFFIX_MAX_LANES) return -1;
+    if (accepted != written[lane]) return -1;
+  }
+  return 0;
+}
+
+static inline uint64_t g4_suffix_expected_copied_bytes_cpu(
+    int unbounded_swa, int swa_win, int n_swa_layers, int swa_row_bytes,
+    uint64_t glob_active_row_bytes, int winner_lane, int accepted) {
+  if (accepted <= 0 || winner_lane < 0) return UINT64_C(0);
+  uint64_t swa_per_tok = (n_swa_layers > 0 && swa_row_bytes > 0)
+      ? ((uint64_t)n_swa_layers * 2ull * (uint64_t)swa_row_bytes) : UINT64_C(0);
+  if (unbounded_swa) {
+    int n_copy = (swa_win > 0 && accepted > swa_win) ? swa_win : accepted;
+    uint64_t swa_b = (uint64_t)n_copy * swa_per_tok;
+    uint64_t glb_b = (winner_lane > 0) ? ((uint64_t)accepted * glob_active_row_bytes) : UINT64_C(0);
+    return swa_b + glb_b;
+  }
+  return (winner_lane > 0) ? ((uint64_t)accepted * (swa_per_tok + glob_active_row_bytes)) : UINT64_C(0);
 }
 
 static inline int g4_suffix_slot(int logical, int lane, int root_pos, int depth, int kv_cap_mask) {
@@ -315,9 +356,12 @@ typedef struct {
 typedef struct {
   CUfunction fn_inc_step;
   CUfunction fn_qkv_norm_rope_kv_suffix;
+  CUfunction fn_qkv_norm_rope_kv_suffix_unb;
   CUfunction fn_qkv_norm_rope_kv_folded_suffix;
   CUfunction fn_flash_decode_256_suffix_le4;
   CUfunction fn_flash_decode_256_suffix_gt4;
+  CUfunction fn_flash_decode_256_suffix_le4_unb;
+  CUfunction fn_flash_decode_256_suffix_gt4_unb;
   CUfunction fn_flash_decode_512_folded_suffix;
   CUfunction fn_flash_decode_512_suffix;
   CUfunction fn_flash_reduce_q8_batch;
@@ -330,6 +374,7 @@ typedef struct {
   CUfunction fn_top2_part_f32;
   CUfunction fn_argmax_top2_merge_batch;
   CUfunction fn_promote_swa_kv;
+  CUfunction fn_promote_swa_kv_unb;
   CUfunction fn_promote_glob_kv;
 } G4SuffixCuda;
 
@@ -344,10 +389,21 @@ typedef struct {
   uint64_t       batch_gen, host_anchor_bytes;
   float         *h_parent_x, *h_parent_x_norm;
 
-  // Exact scratch accounting (0 B added KV!)
+  // Exact scratch & optional unbounded-SWA KV accounting
   uint64_t       added_kv_bytes;
   uint64_t       scratch_vram_bytes;
   uint64_t       agency_vram_bytes;
+
+  // Engine V2.1: Optional O(B_max * W) Per-Lane Circular SWA Slabs + META_ACTIVE Retirement
+  int            unbounded_swa_max_lanes; // 0 = V2.0 flat slack; 1..8 = O(B_max * W) private SWA
+  int            unbounded_swa_win;       // W = 1024
+  int            unbounded_swa_mask;      // W - 1 = 1023
+  int            promotion_poisoned;      // 1 if mid-promotion CUDA failure occurred before sync
+  uint32_t       live_mask;               // host mirror of step_meta[G4S_META_ACTIVE]
+  int32_t        written[G4_SUFFIX_MAX_LANES]; // active KV rows written per lane in current batch
+  uint64_t       unb_layer_stride_bytes;  // B_max * W * swa_row_bytes (constant across B <= B_max)
+  CUdeviceptr    d_unb_swa_k;             // zeroed FP16 [25, B_max, W, 8, 256]
+  CUdeviceptr    d_unb_swa_v;             // zeroed FP16 [25, B_max, W, 8, 256]
 
   // Per-layer packed expert byte table (from G4LayerDev)
   uint64_t       layer_expert_bytes[G4_MAX_LAYERS]; // stride0(gate_up) + stride0(down) for 1 expert
@@ -356,7 +412,7 @@ typedef struct {
   uint64_t       lm_head_bytes;
 
   // Compact device scratch buffers (<= 9 MiB total!)
-  CUdeviceptr    d_step_meta;       // i32[4]: { root_pos, depth, step, lanes }
+  CUdeviceptr    d_step_meta;       // i32[8]: { root_pos, depth, step, lanes, live_mask, pad... }
   CUdeviceptr    d_lane_ids;        // i32[8]
   CUdeviceptr    d_part_o;          // f32[8 * 16 * G4_SPLIT_K_FUL * 512] = 8.0 MiB
   CUdeviceptr    d_part_ml;         // f32[8 * 16 * G4_SPLIT_K_FUL * 2]   = 32 KiB
@@ -376,32 +432,46 @@ typedef struct {
   float*         capture_rlog_dst;  // [B * n_layer * n_expert]
   int            capture_rlog_lanes;
 
-  // Per-B CUDA Graphs (0 graph resets on agency bias/policy update!)
+  // Per-B CUDA Graphs (0 graph resets on agency bias/policy/live_mask update!)
   CUgraph        step_graph[G4_SUFFIX_MAX_LANES + 1];
   CUgraphExec    step_exec[G4_SUFFIX_MAX_LANES + 1];
   int            step_graph_ready[G4_SUFFIX_MAX_LANES + 1];
   int            graph_fold_key;
   int            graph_exact_key;
   int            graph_mon_key;
+  int            graph_unb_key;
+  uint64_t       graph_capture_count;
+  uint64_t       graph_reset_count;
+  uint64_t       graph_launch_count;
 } G4SuffixRuntime;
 
 // ---- Graph Cleanup & Module Loading -----------------------------------------
-static inline void g4_suffix_free_graphs(G4SuffixRuntime* sb) {
+static inline void g4_suffix_free_graphs_counted(G4SuffixRuntime* sb, int count_reset) {
   if (!sb) return;
+  int had_any = 0;
   for (int b = 0; b <= G4_SUFFIX_MAX_LANES; b++) {
+    if (sb->step_graph_ready[b] || sb->step_exec[b] || sb->step_graph[b]) had_any = 1;
     if (sb->step_exec[b])  { cuGraphExecDestroy(sb->step_exec[b]);  sb->step_exec[b]  = NULL; }
     if (sb->step_graph[b]) { cuGraphDestroy(sb->step_graph[b]);     sb->step_graph[b] = NULL; }
     sb->step_graph_ready[b] = 0;
   }
+  if (count_reset && had_any) sb->graph_reset_count++;
+}
+
+static inline void g4_suffix_free_graphs(G4SuffixRuntime* sb) {
+  g4_suffix_free_graphs_counted(sb, 0);
 }
 
 static inline int g4_suffix_load_syms(G4SuffixCuda* sc, CUmodule mod, char* err, size_t err_cap) {
   struct { CUfunction* fn; const char* name; } syms[] = {
     { &sc->fn_inc_step,                        "g4s_inc_step" },
     { &sc->fn_qkv_norm_rope_kv_suffix,         "g4s_qkv_norm_rope_kv_suffix" },
+    { &sc->fn_qkv_norm_rope_kv_suffix_unb,     "g4s_qkv_norm_rope_kv_suffix_unb" },
     { &sc->fn_qkv_norm_rope_kv_folded_suffix,  "g4s_qkv_norm_rope_kv_folded_suffix" },
     { &sc->fn_flash_decode_256_suffix_le4,     "g4s_flash_decode_256_suffix_le4" },
     { &sc->fn_flash_decode_256_suffix_gt4,     "g4s_flash_decode_256_suffix_gt4" },
+    { &sc->fn_flash_decode_256_suffix_le4_unb, "g4s_flash_decode_256_suffix_le4_unb" },
+    { &sc->fn_flash_decode_256_suffix_gt4_unb, "g4s_flash_decode_256_suffix_gt4_unb" },
     { &sc->fn_flash_decode_512_folded_suffix,  "g4s_flash_decode_512_folded_suffix" },
     { &sc->fn_flash_decode_512_suffix,         "g4s_flash_decode_512_suffix" },
     { &sc->fn_flash_reduce_q8_batch,           "g4s_flash_reduce_q8_batch" },
@@ -414,6 +484,7 @@ static inline int g4_suffix_load_syms(G4SuffixCuda* sc, CUmodule mod, char* err,
     { &sc->fn_top2_part_f32,                   "g4s_top2_part_f32" },
     { &sc->fn_argmax_top2_merge_batch,         "g4s_argmax_top2_merge_batch" },
     { &sc->fn_promote_swa_kv,                  "g4s_promote_swa_kv" },
+    { &sc->fn_promote_swa_kv_unb,              "g4s_promote_swa_kv_unb" },
     { &sc->fn_promote_glob_kv,                 "g4s_promote_glob_kv" },
   };
   for (size_t i = 0; i < sizeof(syms) / sizeof(syms[0]); i++) {
@@ -447,6 +518,8 @@ static inline void g4_suffix_free(G4SuffixRuntime* sb, const G4Runtime* rt) {
   g4_dfree(&sb->d_unique_experts);
   g4_dfree(&sb->d_glob_kv_k_ptrs);
   g4_dfree(&sb->d_glob_kv_v_ptrs);
+  g4_dfree(&sb->d_unb_swa_k);
+  g4_dfree(&sb->d_unb_swa_v);
   free(sb->h_parent_x);
   free(sb->h_parent_x_norm);
 
@@ -460,7 +533,7 @@ static inline int g4_suffix_sync_exact_mode(G4SuffixRuntime* sb, const G4Runtime
   int want_fm = rt->exact_mode ? 0 : 1;
   if (sb->mc.fast_math != want_fm || sb->mc.mod == NULL) {
     if (rt->gc.stream && cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
-    g4_suffix_free_graphs(sb);
+    g4_suffix_free_graphs_counted(sb, sb->mc.mod != NULL);
     char lerr[256] = {0};
     char* ebuf = (err && err_cap) ? err : lerr;
     size_t ecap = (err && err_cap) ? err_cap : sizeof lerr;
@@ -530,7 +603,7 @@ static inline int g4_suffix_init(G4SuffixRuntime* sb, const G4Runtime* rt,
   size_t gap_bytes     = (size_t)G4_SUFFIX_MAX_LANES * (size_t)hp->n_layer * sizeof(float);
   size_t glob_pt_bytes = (size_t)(rt->n_glob_layers > 0 ? rt->n_glob_layers : 1) * sizeof(uint64_t);
 
-  G4S_ALLOC(sb->d_step_meta,      4u * sizeof(int32_t));
+  G4S_ALLOC(sb->d_step_meta,      8u * sizeof(int32_t));
   G4S_ALLOC(sb->d_lane_ids,       (size_t)G4_SUFFIX_MAX_LANES * sizeof(int32_t));
   G4S_ALLOC(sb->d_part_o,         part_o_bytes);
   G4S_ALLOC(sb->d_part_ml,        part_ml_bytes);
@@ -594,7 +667,79 @@ static inline int g4_suffix_init(G4SuffixRuntime* sb, const G4Runtime* rt,
   sb->graph_fold_key  = rt->fold_global_kv;
   sb->graph_exact_key = rt->exact_mode;
   sb->graph_mon_key   = sb->monitor_enabled;
+  sb->graph_unb_key   = 0;
   return 0;
+}
+
+// Enable Engine V2.1 O(B_max * W) Per-Lane Circular SWA Slabs (`--unbounded-swa B_max`):
+//   - Canonical SWA ring must remain at default C == 2048 (rejects conflicting --swa-cap != 2048).
+//   - Zero-initializes both d_unb_swa_k and d_unb_swa_v via cuMemsetD8 so no slot holds residual NaN/Inf.
+static inline int g4_suffix_enable_unbounded_swa(
+    G4SuffixRuntime* sb, const G4Runtime* rt, int b_max, char* err, size_t err_cap) {
+  if (!sb || !rt || rt->paged.enabled || sb->batch.active || sb->promotion_poisoned) {
+    if (err && err_cap) snprintf(err, err_cap, "cannot configure unbounded SWA on active/poisoned/paged runtime");
+    return -1;
+  }
+  if (b_max < 1 || b_max > G4_SUFFIX_MAX_LANES || b_max > rt->m_max) {
+    if (err && err_cap) snprintf(err, err_cap, "invalid unbounded SWA B_max=%d (must be 1..%d)", b_max, G4_SUFFIX_MAX_LANES);
+    return -1;
+  }
+  int W = rt->meta.hp.sliding_window;
+  if (rt->n_swa_layers <= 0 || W <= 0 || (W & (W - 1)) != 0 || rt->swa_row_bytes <= 0) {
+    if (err && err_cap) snprintf(err, err_cap, "invalid SWA geometry for unbounded ring (n_swa=%d W=%d)", rt->n_swa_layers, W);
+    return -1;
+  }
+  if (rt->swa_kv_cap != 2048) {
+    if (err && err_cap) {
+      snprintf(err, err_cap, "unbounded SWA requires canonical swa_kv_cap == 2048 (got %d; conflict with --swa-cap)",
+               rt->swa_kv_cap);
+    }
+    return -1;
+  }
+  for (int si = 0; si < rt->n_swa_layers; si++) {
+    const G4LayerDev* L = &rt->layers[rt->swa_layer_map[si]];
+    if (L->swa_idx != si || L->head_dim != 256 || L->n_kv * 2 != rt->meta.hp.n_head || L->kv_cap_mask != rt->swa_kv_mask) {
+      if (err && err_cap) snprintf(err, err_cap, "SWA layer %d swa_idx/geometry mismatch", rt->swa_layer_map[si]);
+      return -1;
+    }
+  }
+  if (rt->gc.stream && cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
+  if (sb->unbounded_swa_max_lanes != b_max) {
+    g4_suffix_free_graphs_counted(sb, 1);
+  }
+  g4_dfree(&sb->d_unb_swa_k);
+  g4_dfree(&sb->d_unb_swa_v);
+  sb->unbounded_swa_max_lanes = 0;
+  sb->added_kv_bytes = 0ull;
+
+  uint64_t layer_stride = (uint64_t)b_max * (uint64_t)W * (uint64_t)rt->swa_row_bytes;
+  uint64_t slab_bytes   = (uint64_t)rt->n_swa_layers * layer_stride;
+  if (g4_dalloc(&sb->d_unb_swa_k, (size_t)slab_bytes) != 0 ||
+      g4_dalloc(&sb->d_unb_swa_v, (size_t)slab_bytes) != 0 ||
+      cuMemsetD8(sb->d_unb_swa_k, 0, (size_t)slab_bytes) != CUDA_SUCCESS ||
+      cuMemsetD8(sb->d_unb_swa_v, 0, (size_t)slab_bytes) != CUDA_SUCCESS) {
+    g4_dfree(&sb->d_unb_swa_k);
+    g4_dfree(&sb->d_unb_swa_v);
+    if (err && err_cap) snprintf(err, err_cap, "OOM allocating unbounded SWA slabs (%.2f MiB)", (double)(2ull * slab_bytes) / 1048576.0);
+    return -1;
+  }
+  sb->unbounded_swa_max_lanes = b_max;
+  sb->unbounded_swa_win       = W;
+  sb->unbounded_swa_mask      = W - 1;
+  sb->unb_layer_stride_bytes  = layer_stride;
+  sb->added_kv_bytes          = 2ull * slab_bytes;
+  sb->graph_unb_key           = b_max;
+  return 0;
+}
+
+static inline void g4_suffix_recover_after_reset(G4SuffixRuntime* sb) {
+  if (!sb) return;
+  sb->promotion_poisoned  = 0;
+  sb->batch.active        = 0;
+  sb->batch.step          = 0;
+  sb->parent_anchor_valid = 0;
+  sb->live_mask           = 0u;
+  memset(sb->written, 0, sizeof sb->written);
 }
 
 // ---- G4AgencyBank Builders (AIM-516 Level-Banded H_128 + Repulsive Censor) --
@@ -722,8 +867,10 @@ static inline int g4_agency_compile_repulsive_bias(
 }
 
 // ---- Suffix-Batch Lifecycle: Begin / Step / Compute Logits / Promote / Abort -
-static inline int g4_suffix_validate_geometry(const G4Runtime* rt, int root_pos, int lanes, int depth) {
+static inline int g4_suffix_validate_geometry_ex(
+    const G4Runtime* rt, const G4SuffixRuntime* sb, int root_pos, int lanes, int depth) {
   if (!rt || rt->paged.enabled) return -1;
+  if (sb && sb->promotion_poisoned) return -1;
   if (rt->minsky_depth != 0) return -1; // reject nested snapshots cleanly
   if (lanes < 1 || lanes > G4_SUFFIX_MAX_LANES || lanes > rt->m_max) return -1;
   if (depth < 1 || root_pos < 0) return -1;
@@ -735,19 +882,29 @@ static inline int g4_suffix_validate_geometry(const G4Runtime* rt, int root_pos,
   int W = hp->sliding_window;
   if (rt->n_swa_layers > 0) {
     if (rt->swa_kv_mask <= 0 || W <= 0) return -1;
-    if (bd > (int64_t)rt->swa_kv_cap - (int64_t)W) return -1; // strict B*D <= C - W!
+    if (sb && sb->unbounded_swa_max_lanes > 0) {
+      if (lanes > sb->unbounded_swa_max_lanes) return -1;
+      if (rt->swa_kv_cap != 2048 || sb->unbounded_swa_win != W || (W & (W - 1)) != 0) return -1;
+      if (!sb->d_unb_swa_k || !sb->d_unb_swa_v) return -1;
+    } else {
+      if (bd > (int64_t)rt->swa_kv_cap - (int64_t)W) return -1; // strict B*D <= C - W in flat mode!
+    }
     for (int si = 0; si < rt->n_swa_layers; si++) {
       const G4LayerDev* L = &rt->layers[rt->swa_layer_map[si]];
-      if (L->head_dim != 256 || L->n_kv * 2 != hp->n_head || L->kv_cap_mask != rt->swa_kv_mask) return -1;
+      if (L->swa_idx != si || L->head_dim != 256 || L->n_kv * 2 != hp->n_head || L->kv_cap_mask != rt->swa_kv_mask) return -1;
     }
   }
   return 0;
 }
 
+static inline int g4_suffix_validate_geometry(const G4Runtime* rt, int root_pos, int lanes, int depth) {
+  return g4_suffix_validate_geometry_ex(rt, NULL, root_pos, lanes, depth);
+}
+
 static inline int g4_suffix_begin(G4SuffixRuntime* sb, G4Runtime* rt, int lanes, int depth) {
   if (!sb || !rt) return -1;
   int root_pos = rt->pos;
-  if (g4_suffix_validate_geometry(rt, root_pos, lanes, depth) != 0) return -1;
+  if (g4_suffix_validate_geometry_ex(rt, sb, root_pos, lanes, depth) != 0) return -1;
   if (g4_suffix_sync_exact_mode(sb, rt, NULL, 0) != 0) return -1;
 
   sb->batch.root_pos = root_pos;
@@ -757,12 +914,14 @@ static inline int g4_suffix_begin(G4SuffixRuntime* sb, G4Runtime* rt, int lanes,
   sb->batch.active   = 1;
   sb->batch_gen++;
   sb->parent_anchor_valid = 0;
+  sb->live_mask = (1u << (unsigned)lanes) - 1u;
+  memset(sb->written, 0, sizeof sb->written);
 
   for (int m = 0; m < G4_SUFFIX_MAX_LANES; m++) {
     memset(&sb->mon[m], 0, sizeof(LlbMonitor));
   }
 
-  int32_t meta[4] = { root_pos, depth, 0, lanes };
+  int32_t meta[5] = { root_pos, depth, 0, lanes, (int32_t)sb->live_mask };
   CUstream st = rt->gc.stream;
   size_t h_bytes = (size_t)rt->meta.hp.n_embd * sizeof(float);
   if (cuMemcpyHtoDAsync(sb->d_step_meta, meta, sizeof meta, st) != CUDA_SUCCESS ||
@@ -776,6 +935,21 @@ static inline int g4_suffix_begin(G4SuffixRuntime* sb, G4Runtime* rt, int lanes,
     return -1;
   }
   sb->parent_anchor_valid = 1;
+  return 0;
+}
+
+// Monotonically retire finished lanes on-stream via d_step_meta[G4S_META_ACTIVE] (0 CUDA Graph resets!)
+static inline int g4_suffix_set_live_mask(G4SuffixRuntime* sb, const G4Runtime* rt, uint32_t new_mask) {
+  if (!sb || !rt || !sb->batch.active || sb->promotion_poisoned) return -1;
+  uint32_t valid_bits = (1u << (unsigned)sb->batch.lanes) - 1u;
+  new_mask &= valid_bits;
+  if ((new_mask & ~sb->live_mask) != 0u) return -1; // retired lanes cannot un-retire mid-batch
+  if (new_mask != sb->live_mask) {
+    int32_t iv = (int32_t)new_mask;
+    if (cuMemcpyHtoDAsync(sb->d_step_meta + (uint64_t)G4S_META_ACTIVE * sizeof(int32_t),
+                          &iv, sizeof iv, rt->gc.stream) != CUDA_SUCCESS) return -1;
+    sb->live_mask = new_mask;
+  }
   return 0;
 }
 
@@ -863,7 +1037,10 @@ static inline int g4_suffix_emit_step(G4SuffixRuntime* sb, G4Runtime* rt, int B)
       if (has_v && g4_apply_lora_pair(rt, &rt->lora->proj[il][2], rt->d_x_norm, rt->d_v, B, 1) != 0) return -1;
     }
 
-    // 2c. QKV Norm + Logical-Pos RoPE + Private Suffix KV Store
+    // 2c. QKV Norm + Logical-Pos RoPE + Private Suffix KV Store (Three-Way Dispatch!)
+    const int use_unb_swa = (sb->unbounded_swa_max_lanes > 0 && L->is_swa);
+    CUdeviceptr unb_lk = use_unb_swa ? (sb->d_unb_swa_k + (uint64_t)L->swa_idx * sb->unb_layer_stride_bytes) : null_p;
+    CUdeviceptr unb_lv = use_unb_swa ? (sb->d_unb_swa_v + (uint64_t)L->swa_idx * sb->unb_layer_stride_bytes) : null_p;
     {
       unsigned gx = (unsigned)(n_head + n_kv);
       if (use_fold) {
@@ -871,6 +1048,13 @@ static inline int g4_suffix_emit_step(G4SuffixRuntime* sb, G4Runtime* rt, int B)
         void* args[] = { &rt->d_q, &rt->d_k, (void*)&L->attn_q_norm.ptr, &rope_inv,
                          (void*)&L->kv_v, &sb->d_step_meta, &B, &n_head, &n_kv, &hd_l, &fc, &eps };
         if (g4_launch(sb->sc.fn_qkv_norm_rope_kv_folded_suffix, st, gx, (unsigned)B, 1, 256, 1, 1, args) != 0) return -1;
+      } else if (use_unb_swa) {
+        CUdeviceptr v_src = has_v ? rt->d_v : null_p;
+        int swa_w = sb->unbounded_swa_win, swa_m = sb->unbounded_swa_mask;
+        void* args[] = { &rt->d_q, &rt->d_k, &v_src, (void*)&L->attn_q_norm.ptr, (void*)&L->attn_k_norm.ptr,
+                         &rope_inv, &unb_lk, &unb_lv,
+                         &sb->d_step_meta, &B, &n_head, &n_kv, &hd_l, &swa_w, &swa_m, &eps };
+        if (g4_launch(sb->sc.fn_qkv_norm_rope_kv_suffix_unb, st, gx, (unsigned)B, 1, 256, 1, 1, args) != 0) return -1;
       } else {
         CUdeviceptr v_src = has_v ? rt->d_v : null_p;
         int kv_mask = L->kv_cap_mask;
@@ -886,7 +1070,19 @@ static inline int g4_suffix_emit_step(G4SuffixRuntime* sb, G4Runtime* rt, int B)
       int swa_win = L->is_swa ? hp->sliding_window : 0;
       int kv_mask = L->kv_cap_mask;
       int sk = L->is_swa ? G4_SPLIT_K_SWA : G4_SPLIT_K_FUL;
-      if (hd_l == 256) {
+      if (hd_l == 256 && use_unb_swa) {
+        int swa_w = sb->unbounded_swa_win, swa_m = sb->unbounded_swa_mask;
+        void* args[] = { &rt->d_q, (void*)&L->kv_k, (void*)&L->kv_v, &unb_lk, &unb_lv,
+                         &sb->d_part_o, &sb->d_part_ml,
+                         &sb->d_step_meta, &B, &n_head, &n_kv, &swa_w, &swa_m, &kv_mask, &sk };
+        if (B <= 4) {
+          if (g4_launch(sb->sc.fn_flash_decode_256_suffix_le4_unb, st, (unsigned)n_kv, (unsigned)sk, 1,
+                        (unsigned)(64 * B), 1, 1, args) != 0) return -1;
+        } else {
+          if (g4_launch(sb->sc.fn_flash_decode_256_suffix_gt4_unb, st, (unsigned)n_kv, (unsigned)sk, 1,
+                        256, 1, 1, args) != 0) return -1;
+        }
+      } else if (hd_l == 256) {
         void* args[] = { &rt->d_q, (void*)&L->kv_k, (void*)&L->kv_v,
                          &sb->d_part_o, &sb->d_part_ml,
                          &sb->d_step_meta, &B, &n_head, &n_kv, &swa_win, &kv_mask, &sk };
@@ -1155,7 +1351,7 @@ static inline void g4_suffix_update_monitors(G4SuffixRuntime* sb, const int32_t*
 static inline int g4_suffix_step(G4SuffixRuntime* sb, G4Runtime* rt,
                                  const int32_t* lane_in_ids, int32_t* out_next_ids,
                                  G4SuffixStepTelemetry* out_tel) {
-  if (!sb || !rt || !lane_in_ids || !sb->batch.active) return -1;
+  if (!sb || !rt || !lane_in_ids || !sb->batch.active || sb->promotion_poisoned) return -1;
   int B = sb->batch.lanes;
   if (sb->batch.step >= sb->batch.depth) return -1;
   int n_vocab = rt->meta.hp.n_vocab;
@@ -1165,13 +1361,16 @@ static inline int g4_suffix_step(G4SuffixRuntime* sb, G4Runtime* rt,
 
   if (g4_suffix_sync_exact_mode(sb, rt, NULL, 0) != 0) return -1;
   int mon_on = sb->monitor_enabled ? 1 : 0;
+  int unb_key = (sb->unbounded_swa_max_lanes > 0) ? sb->unbounded_swa_max_lanes : 0;
   if (sb->graph_fold_key != rt->fold_global_kv ||
       sb->graph_exact_key != rt->exact_mode ||
-      sb->graph_mon_key != mon_on) {
-    g4_suffix_free_graphs(sb);
+      sb->graph_mon_key != mon_on ||
+      sb->graph_unb_key != unb_key) {
+    g4_suffix_free_graphs_counted(sb, 1);
     sb->graph_fold_key  = rt->fold_global_kv;
     sb->graph_exact_key = rt->exact_mode;
     sb->graph_mon_key   = mon_on;
+    sb->graph_unb_key   = unb_key;
   }
 
   CUstream st = rt->gc.stream;
@@ -1187,6 +1386,7 @@ static inline int g4_suffix_step(G4SuffixRuntime* sb, G4Runtime* rt,
         if (rc == 0 && er == CUDA_SUCCESS && sb->step_graph[B] != NULL) {
           if (cuGraphInstantiate(&sb->step_exec[B], sb->step_graph[B], 0) == CUDA_SUCCESS) {
             sb->step_graph_ready[B] = 1;
+            sb->graph_capture_count++;
           } else {
             cuGraphDestroy(sb->step_graph[B]);
             sb->step_graph[B] = NULL;
@@ -1196,6 +1396,7 @@ static inline int g4_suffix_step(G4SuffixRuntime* sb, G4Runtime* rt,
     }
     if (sb->step_graph_ready[B]) {
       if (cuGraphLaunch(sb->step_exec[B], st) != CUDA_SUCCESS) return -1;
+      sb->graph_launch_count++;
     } else {
       if (g4_suffix_emit_step(sb, rt, B) != 0) return -1;
     }
@@ -1228,6 +1429,9 @@ static inline int g4_suffix_step(G4SuffixRuntime* sb, G4Runtime* rt,
 
   if (cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
   sb->batch.step += 1;
+  for (int m = 0; m < B; m++) {
+    if ((sb->live_mask >> (unsigned)m) & 1u) sb->written[m] += 1;
+  }
 
   if (out_tel) {
     if (mon_on) {
@@ -1284,11 +1488,12 @@ static inline int g4_suffix_compute_lane_logits(G4SuffixRuntime* sb, G4Runtime* 
 static inline int g4_suffix_capture_lane_terminal(
     const G4SuffixRuntime* sb, const G4Runtime* rt, int lane,
     int32_t next_token, uint64_t rng_state, G4LaneTerminal* out_term) {
-  if (!sb || !rt || !out_term || !sb->batch.active || lane < 0 || lane >= sb->batch.lanes ||
-      !out_term->h_x || !out_term->h_x_norm) return -1;
+  if (!sb || !rt || !out_term || !sb->batch.active || sb->promotion_poisoned ||
+      lane < 0 || lane >= sb->batch.lanes || !out_term->h_x || !out_term->h_x_norm) return -1;
   int H = rt->meta.hp.n_embd;
   size_t hb = (size_t)H * sizeof(float);
-  if (sb->batch.step == 0) {
+  int acc = (sb->unbounded_swa_max_lanes > 0) ? sb->written[lane] : sb->batch.step;
+  if (acc == 0) {
     if (!sb->parent_anchor_valid) return -1;
     memcpy(out_term->h_x, sb->h_parent_x, hb);
     memcpy(out_term->h_x_norm, sb->h_parent_x_norm, hb);
@@ -1299,55 +1504,88 @@ static inline int g4_suffix_capture_lane_terminal(
         cuMemcpyDtoHAsync(out_term->h_x_norm, rt->d_x_norm + off, hb, st) != CUDA_SUCCESS ||
         cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
   }
-  out_term->batch_gen = sb->batch_gen; out_term->lane = lane; out_term->accepted = sb->batch.step;
+  out_term->batch_gen = sb->batch_gen; out_term->lane = lane; out_term->accepted = acc;
   out_term->next_token = next_token; out_term->hidden_dim = H;
   out_term->rng_state = rng_state; out_term->monitor = sb->mon[lane];
   return 0;
 }
 
-// Prefix-Safe Winner-Lane Promotion: copies strictly `accepted` KV rows into canonical lane 0,
-// restores exact boundary hidden anchors (including for lane 0 when early-stopped!), and
-// advances rt->pos & *rt->d_pos to root_pos + accepted.
+// Prefix-Safe Winner-Lane Promotion:
+//   - Flat mode: copies `accepted` KV rows for lane > 0 into canonical lane 0.
+//   - Unbounded SWA mode: enforces accepted == sb->written[lane], copies n_copy = min(accepted, W)
+//     SWA rows for ALL lanes 0..B-1 (including lane == 0!) into canonical SWA ring with atomic
+//     ERROR_REQUIRES_RECOVERY poisoning on mid-promotion failure, and copies global KV for lane > 0.
 static inline int g4_suffix_promote_prefix(
     G4SuffixRuntime* sb, G4Runtime* rt, int lane, int accepted,
     const G4LaneTerminal* terminal, uint64_t* out_copied_bytes) {
   if (!sb || !rt || !sb->batch.active) return -1;
   int H = rt->meta.hp.n_embd;
-  if (g4_suffix_validate_terminal_cpu(sb->batch_gen, sb->batch.lanes, sb->batch.step,
-                                      H, lane, accepted, terminal) != 0) return -1;
+  if (g4_suffix_validate_promotion_cpu(
+          sb->batch_gen, sb->batch.lanes, sb->batch.step, H,
+          sb->unbounded_swa_max_lanes, sb->promotion_poisoned, sb->parent_anchor_valid,
+          sb->written, lane, accepted, terminal) != 0) {
+    return -1;
+  }
   int root_pos = sb->batch.root_pos;
   int depth    = sb->batch.depth;
+  int unb_on   = (sb->unbounded_swa_max_lanes > 0);
   uint64_t copied = 0ull;
   CUstream st = rt->gc.stream;
   size_t h_bytes = (size_t)H * sizeof(float);
 
-  if (lane > 0 && accepted > 0) {
-    int src_off = lane * depth;
-    if (rt->n_swa_layers > 0) {
+  // Enter destructive canonical promotion region: fail-closed to ERROR_REQUIRES_RECOVERY on mid-flight error!
+  sb->batch.active = 0;
+  if (unb_on && accepted > 0) sb->promotion_poisoned = 1;
+
+  if (unb_on) {
+    if (accepted > 0 && rt->n_swa_layers > 0) {
+      int W = sb->unbounded_swa_win;
+      int w_mask = sb->unbounded_swa_mask;
+      int b_max = sb->unbounded_swa_max_lanes;
+      int n_copy = (accepted < W) ? accepted : W;
+      int start_pos = root_pos + accepted - n_copy;
       int row_u4 = rt->swa_row_bytes / 16;
       void* sargs[] = { &rt->d_swa_ring_k_ptrs, &rt->d_swa_ring_v_ptrs,
-                        &rt->n_swa_layers, &accepted, &root_pos, &src_off,
-                        &rt->swa_kv_mask, &row_u4 };
-      if (g4_launch(sb->sc.fn_promote_swa_kv, st, (unsigned)accepted, (unsigned)rt->n_swa_layers, 1,
+                        &sb->d_unb_swa_k, &sb->d_unb_swa_v,
+                        &rt->n_swa_layers, &b_max, &W, &w_mask,
+                        &lane, &start_pos, &n_copy, &rt->swa_kv_mask, &row_u4 };
+      if (g4_launch(sb->sc.fn_promote_swa_kv_unb, st, (unsigned)n_copy, (unsigned)rt->n_swa_layers, 1,
                     256, 1, 1, sargs) != 0) return -1;
-      copied += (uint64_t)accepted * (uint64_t)rt->n_swa_layers * 2ull * (uint64_t)rt->swa_row_bytes;
+      copied += (uint64_t)n_copy * (uint64_t)rt->n_swa_layers * 2ull * (uint64_t)rt->swa_row_bytes;
     }
-    if (rt->n_glob_layers > 0) {
-      int row_u4 = rt->glob_row_bytes / 16;
-      void* gargs[] = { &sb->d_glob_kv_k_ptrs, &sb->d_glob_kv_v_ptrs,
-                        &rt->n_glob_layers, &accepted, &root_pos, &src_off, &row_u4 };
-      if (g4_launch(sb->sc.fn_promote_glob_kv, st, (unsigned)accepted, (unsigned)rt->n_glob_layers, 1,
-                    128, 1, 1, gargs) != 0) return -1;
-      uint64_t g_mult = 0ull;
-      for (int gi = 0; gi < rt->n_glob_layers; gi++) {
-        const G4LayerDev* L = &rt->layers[rt->glob_layer_map[gi]];
-        if (L->kv_v) g_mult += 1ull;
-        if (L->kv_k) g_mult += 1ull;
-      }
-      copied += (uint64_t)accepted * g_mult * (uint64_t)rt->glob_row_bytes;
-    }
+  } else if (lane > 0 && accepted > 0 && rt->n_swa_layers > 0) {
+    int src_off = lane * depth;
+    int row_u4 = rt->swa_row_bytes / 16;
+    void* sargs[] = { &rt->d_swa_ring_k_ptrs, &rt->d_swa_ring_v_ptrs,
+                      &rt->n_swa_layers, &accepted, &root_pos, &src_off,
+                      &rt->swa_kv_mask, &row_u4 };
+    if (g4_launch(sb->sc.fn_promote_swa_kv, st, (unsigned)accepted, (unsigned)rt->n_swa_layers, 1,
+                  256, 1, 1, sargs) != 0) return -1;
+    copied += (uint64_t)accepted * (uint64_t)rt->n_swa_layers * 2ull * (uint64_t)rt->swa_row_bytes;
   }
-  if (terminal) {
+
+  if (lane > 0 && accepted > 0 && rt->n_glob_layers > 0) {
+    int src_off = lane * depth;
+    int row_u4 = rt->glob_row_bytes / 16;
+    void* gargs[] = { &sb->d_glob_kv_k_ptrs, &sb->d_glob_kv_v_ptrs,
+                      &rt->n_glob_layers, &accepted, &root_pos, &src_off, &row_u4 };
+    if (g4_launch(sb->sc.fn_promote_glob_kv, st, (unsigned)accepted, (unsigned)rt->n_glob_layers, 1,
+                  128, 1, 1, gargs) != 0) return -1;
+    uint64_t g_mult = 0ull;
+    for (int gi = 0; gi < rt->n_glob_layers; gi++) {
+      const G4LayerDev* L = &rt->layers[rt->glob_layer_map[gi]];
+      if (L->kv_v) g_mult += 1ull;
+      if (L->kv_k) g_mult += 1ull;
+    }
+    copied += (uint64_t)accepted * g_mult * (uint64_t)rt->glob_row_bytes;
+  }
+
+  if (accepted == 0) {
+    if (cuMemcpyHtoDAsync(rt->d_x, sb->h_parent_x, h_bytes, st) != CUDA_SUCCESS ||
+        cuMemcpyHtoDAsync(rt->d_x_norm, sb->h_parent_x_norm, h_bytes, st) != CUDA_SUCCESS) {
+      return -1;
+    }
+  } else if (terminal) {
     if (cuMemcpyHtoDAsync(rt->d_x, terminal->h_x, h_bytes, st) != CUDA_SUCCESS ||
         cuMemcpyHtoDAsync(rt->d_x_norm, terminal->h_x_norm, h_bytes, st) != CUDA_SUCCESS) {
       return -1;
@@ -1362,8 +1600,8 @@ static inline int g4_suffix_promote_prefix(
 
   if (g4_minsky_set_device_state(rt, root_pos + accepted, 0) != 0 ||
       cuStreamSynchronize(st) != CUDA_SUCCESS) return -1;
-  sb->batch.active = 0;
-  sb->batch.step = 0;
+  sb->promotion_poisoned  = 0;
+  sb->batch.step          = 0;
   sb->parent_anchor_valid = 0;
   if (out_copied_bytes) *out_copied_bytes = copied;
   return 0;
@@ -1371,12 +1609,14 @@ static inline int g4_suffix_promote_prefix(
 
 static inline int g4_suffix_promote_lane(G4SuffixRuntime* sb, G4Runtime* rt, int lane,
                                          uint64_t* out_copied_bytes) {
-  return sb ? g4_suffix_promote_prefix(sb, rt, lane, sb->batch.step, NULL, out_copied_bytes) : -1;
+  if (!sb || lane < 0 || lane >= sb->batch.lanes) return -1;
+  int acc = (sb->unbounded_swa_max_lanes > 0) ? sb->written[lane] : sb->batch.step;
+  return (acc == sb->batch.step) ? g4_suffix_promote_prefix(sb, rt, lane, acc, NULL, out_copied_bytes) : -1;
 }
 
 // Parent Abort / Restore: 0 B KV copied! Restores rt->pos, *rt->d_pos, and parent hidden anchors.
 static inline int g4_suffix_abort(G4SuffixRuntime* sb, G4Runtime* rt) {
-  if (!sb || !rt || !sb->batch.active) return -1;
+  if (!sb || !rt || !sb->batch.active || sb->promotion_poisoned) return -1;
   int root_pos = sb->batch.root_pos;
   CUstream st = rt->gc.stream;
   if (sb->parent_anchor_valid && sb->h_parent_x && sb->h_parent_x_norm) {

@@ -53,6 +53,7 @@ typedef struct {
   int    crash_btrfs_total;
   int    gemma_profile_passed;
   int    trace_replay_passed;
+  int    v21_long_horizon_passed;
   size_t full_gdn_bytes_hashed;
   size_t shm_gdn_bytes;
   size_t socket_descriptor_bytes;
@@ -719,23 +720,33 @@ static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root
         tx_t->plan_trace = pt_save;
         tx_t->plan_s     = sv;
 
-        // 3. Foreign World staged data + seal
-        LlbWorldTxn w_save = tx_t->world;
-        sv = tx_t->world_s;
-        tx_t->world   = tx_f->world;
-        tx_t->world_s = tx_f->world_s;
-        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[World]: same-shape foreign World txn+dir+seal REJECTED");
-        tx_t->world   = w_save;
-        tx_t->world_s = sv;
+        // 3. Foreign World staged data + seal (heap-allocated to stay < 16 KiB stack frame!)
+        LlbWorldTxn* w_save = (LlbWorldTxn*)malloc(sizeof(LlbWorldTxn));
+        TX_CHECK(w_save != NULL, "foreign[World]: alloc w_save");
+        if (w_save) {
+          *w_save = tx_t->world;
+          sv = tx_t->world_s;
+          tx_t->world   = tx_f->world;
+          tx_t->world_s = tx_f->world_s;
+          TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[World]: same-shape foreign World txn+dir+seal REJECTED");
+          tx_t->world   = *w_save;
+          tx_t->world_s = sv;
+          free(w_save);
+        }
 
-        // 4. Foreign Evidence store + seal
-        LlbEvidenceStore d_save = tx_t->delta;
-        sv = tx_t->ev_s;
-        tx_t->delta = tx_f->delta;
-        tx_t->ev_s  = tx_f->ev_s;
-        TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Evidence]: same-shape foreign Evidence store+seal REJECTED");
-        tx_t->delta = d_save;
-        tx_t->ev_s  = sv;
+        // 4. Foreign Evidence store + seal (heap-allocated to stay < 16 KiB stack frame!)
+        LlbEvidenceStore* d_save = (LlbEvidenceStore*)malloc(sizeof(LlbEvidenceStore));
+        TX_CHECK(d_save != NULL, "foreign[Evidence]: alloc d_save");
+        if (d_save) {
+          *d_save = tx_t->delta;
+          sv = tx_t->ev_s;
+          tx_t->delta = tx_f->delta;
+          tx_t->ev_s  = tx_f->ev_s;
+          TX_CHECK(llb_omega_tx_prepare(coord, ht) == LLB_TX_ERR_SEAL, "foreign[Evidence]: same-shape foreign Evidence store+seal REJECTED");
+          tx_t->delta = *d_save;
+          tx_t->ev_s  = sv;
+          free(d_save);
+        }
 
         // 5. Foreign Continuation ref/write + seal
         LlbRef ch_save = tx_t->child;
@@ -2093,10 +2104,11 @@ static int run_trace_replay_stream(FILE* in, FILE* out, const char* scratch_root
 
   TxHandle handles[8];
   memset(handles, 0, sizeof handles);
-  LlbMinskyVM vm;
-  llb_minsky_vm_init(&vm);
-  (void)llb_minsky_set(&vm, 0, 42);
-  (void)llb_minsky_vm_taint_reg(&vm, 0);
+  LlbMinskyVM* vm = (LlbMinskyVM*)calloc(1u, sizeof(LlbMinskyVM));
+  if (!vm) { llb_omega_coord_close(c); free(c); return -1; }
+  llb_minsky_vm_init(vm);
+  (void)llb_minsky_set(vm, 0, 42);
+  (void)llb_minsky_vm_taint_reg(vm, 0);
 
   char line[512];
   int step = 0;
@@ -2139,22 +2151,31 @@ static int run_trace_replay_stream(FILE* in, FILE* out, const char* scratch_root
     } else if (!strcmp(op, "RECOVER")) {
       rc = llb_omega_tx_recover(c);
     } else if (!strcmp(op, "MJ_FORCED_OVERFLOW")) {
-      uint32_t before_taint = vm.R_taint_mask;
-      LlbMinskyJump prog;
-      llb_mj_init(&prog);
-      int32_t b0 = llb_mj_add_add(&prog, 5, 0, -1);
-      int32_t b1 = llb_mj_add_literal_str(&prog, trace_byte_encode, NULL, "0123456789", -1);
-      int32_t b2 = llb_mj_add_halt(&prog);
-      llb_mj_patch_next(&prog, b0, b1);
-      llb_mj_patch_next(&prog, b1, b2);
-      LlbMjExec ex;
-      llb_mj_exec_init(&ex, 0);
-      LlbMinskyVM vm_snap = vm;
-      int32_t tiny[4] = {0};
-      int n_out = -1;
-      rc = llb_mj_collect_forced(&prog, &vm, &ex, trace_byte_encode, NULL, tiny, 4, &n_out);
-      if (vm.R_taint_mask != before_taint || memcmp(&vm, &vm_snap, sizeof vm) != 0 || n_out != 0) rc = -999;
-      llb_mj_free(&prog);
+      uint32_t before_taint = vm->R_taint_mask;
+      LlbMinskyJump* prog = (LlbMinskyJump*)calloc(1u, sizeof(LlbMinskyJump));
+      LlbMjExec* ex = (LlbMjExec*)calloc(1u, sizeof(LlbMjExec));
+      LlbMinskyVM* vm_snap = (LlbMinskyVM*)calloc(1u, sizeof(LlbMinskyVM));
+      if (!prog || !ex || !vm_snap) {
+        free(prog); free(ex); free(vm_snap);
+        rc = -998;
+      } else {
+        llb_mj_init(prog);
+        int32_t b0 = llb_mj_add_add(prog, 5, 0, -1);
+        int32_t b1 = llb_mj_add_literal_str(prog, trace_byte_encode, NULL, "0123456789", -1);
+        int32_t b2 = llb_mj_add_halt(prog);
+        llb_mj_patch_next(prog, b0, b1);
+        llb_mj_patch_next(prog, b1, b2);
+        llb_mj_exec_init(ex, 0);
+        *vm_snap = *vm;
+        int32_t tiny[4] = {0};
+        int n_out = -1;
+        rc = llb_mj_collect_forced(prog, vm, ex, trace_byte_encode, NULL, tiny, 4, &n_out);
+        if (vm->R_taint_mask != before_taint || memcmp(vm, vm_snap, sizeof(*vm)) != 0 || n_out != 0) rc = -999;
+        llb_mj_free(prog);
+        free(prog);
+        free(ex);
+        free(vm_snap);
+      }
     } else {
       rc = -99;
     }
@@ -2172,9 +2193,10 @@ static int run_trace_replay_stream(FILE* in, FILE* out, const char* scratch_root
             (unsigned long long)c->auth.logical_pos,
             (unsigned long long)c->work_meter.gpu_decode_tokens,
             (unsigned long long)c->work_meter.rollbacks_recorded,
-            vm.R_taint_mask, whex, khex, ehex);
+            vm->R_taint_mask, whex, khex, ehex);
   }
 
+  free(vm);
   llb_omega_coord_close(c);
   free(c);
   llb_wstm_rm_rf(bdir);
@@ -2225,6 +2247,278 @@ static void suite4_trace_replay_selftest(C6TxReport* rep, const char* root_dir) 
   TX_CHECK(lines == 14 && saw_epoch2 && saw_taint1 && saw_rb1,
            "trace: verified 14 steps (incl. checked witness), epoch=2, work_tok=2, rollbacks=1, taint=1");
   rep->trace_replay_passed = (lines == 14 && saw_epoch2 && saw_taint1 && saw_rb1) ? 1 : 0;
+}
+
+// ============================================================================
+// Suite 6: Engine V2.1 Long-Horizon Heap-Backed LlbOmegaTx
+//   - 16,384-token single commit with initial_pos = 4,096 (> 2,048 physical ring),
+//     kv_row_stride == 0 (0 B KV allocations), unmasked Gemma logical plan trace,
+//     and exact 1,360 B OMCM0002 commit record verification.
+//   - 65,536-token multi-round cumulative history (4 x 16,384) + post-decision
+//     crash-recovery verification + capacity/overflow negative controls.
+// ============================================================================
+
+static void suite5_v21_long_horizon_heap_commits(C6TxReport* rep, const char* root_dir) {
+  int f0 = g_fails;
+  TX_CHECK(sizeof(LlbOmegaCommitRecord) == 1360u, "v21: sizeof(LlbOmegaCommitRecord) == 1360 B (OMCM0002)");
+
+  // 1. Overflow-checked wire size helper negative controls
+  {
+    size_t t_sz = 0u, p_sz = 0u, tot_sz = 0u;
+    TX_CHECK(llb_tx_kv_snapshot_wire_bytes(16384u, 0u, &t_sz, &p_sz, &tot_sz) == LLB_TX_OK &&
+             t_sz == 65536u && p_sz == 0u && tot_sz == 65544u,
+             "v21: wire size 8 + 16384*(4 + 0) = 65,544 B (0 B KV payload)");
+    TX_CHECK(llb_tx_kv_snapshot_wire_bytes(65536u, 16u, &t_sz, &p_sz, &tot_sz) == LLB_TX_OK &&
+             t_sz == 262144u && p_sz == 1048576u && tot_sz == 1310728u,
+             "v21: wire size 8 + 65536*(4 + 16) = 1,310,728 B");
+    TX_CHECK(llb_tx_kv_snapshot_wire_bytes(1u, 65u, &t_sz, &p_sz, &tot_sz) == LLB_TX_ERR_ARG,
+             "v21: row_stride > 64 rejected");
+    if (sizeof(size_t) == 4u) {
+      TX_CHECK(llb_tx_kv_snapshot_wire_bytes(UINT32_MAX, 64u, &t_sz, &p_sz, &tot_sz) == LLB_TX_ERR_CAPACITY,
+               "v21: 32-bit size_t overflow rejected");
+    }
+  }
+
+  // 2. 16,384-token single commit in Gemma-4 token-tape mode (initial_pos = 4096 > 2048,
+  //    8 workers, kv_row_stride == 0 -> 0 B KV buffers, unmasked logical step_plan_trace!)
+  {
+    char b1[LLB_WSTM_MAX_FULLPATH], m1[LLB_WSTM_MAX_FULLPATH];
+    TX_CHECK(llb_wstm_cat_path(b1, sizeof b1, root_dir, "/v21_16k_base") == 0 &&
+             llb_wstm_cat_path(m1, sizeof m1, root_dir, "/v21_16k_meta") == 0,
+             "v21-16k: paths");
+    llb_wstm_rm_rf(b1); llb_wstm_rm_rf(m1);
+    TX_CHECK(llb_wstm_mkdir_p(b1) == 0, "v21-16k: mkdir base");
+
+    // Non-Gemma HYBRID_W4 with initial_pos = 4096 STILL enforces 2048-slot Hogwild ring mask!
+    {
+      LlbOmegaCoordConfig bad_hw;
+      memset(&bad_hw, 0, sizeof bad_hw);
+      bad_hw.base_dir = b1; bad_hw.meta_dir = m1;
+      bad_hw.backend = LLB_TX_BACKEND_HYBRID_W4;
+      bad_hw.initial_pos = 4096u;
+      LlbOmegaCoordinator* cb = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      TX_CHECK(cb && llb_omega_coord_open_or_init(cb, &bad_hw) == LLB_TX_ERR_ARG,
+               "v21-16k: HYBRID_W4 keeps 2048-slot Hogwild ring guard (0 leaks on fail)");
+      free(cb);
+      llb_wstm_rm_rf(m1);
+    }
+
+    LlbOmegaCoordConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.base_dir           = b1;
+    cfg.meta_dir           = m1;
+    cfg.preferred_cow_mode = LLB_WSTM_COW_HARDLINK;
+    cfg.backend            = LLB_TX_BACKEND_GEMMA_KV;
+    cfg.initial_pos        = 4096u;
+    cfg.initial_next_token = 321;
+    cfg.hogwild_n_workers  = 8u;
+    cfg.kv_row_stride      = 0u; // 0 B KV row buffers!
+    cfg.gdn_enabled        = 0;
+
+    LlbOmegaCoordinator* c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TX_CHECK(c && llb_omega_coord_open_or_init(c, &cfg) == LLB_TX_OK,
+             "v21-16k: Gemma KV init at initial_pos=4096 (>2048) with 8 workers succeeds");
+    if (c) {
+      TX_CHECK(c->kv_row_stride == 0u && c->kv_bytes == NULL &&
+               c->branch_token_cap == 16384u && c->history_token_cap == 65536u &&
+               c->hogwild.kv_cap_mask == 0,
+               "v21-16k: kv_row_stride==0 allocates 0 B kv_bytes & bypasses 2048 Hogwild mask");
+
+      // Branch > branch_token_cap (16385 > 16384) must fail closed
+      LlbOmegaBranchSpec sp_over = { 1u, 3u, 16385u, 1ULL, llb_cid_zero(), 0u };
+      TxHandle h_over;
+      TX_CHECK(llb_omega_tx_begin(c, &sp_over, &h_over) == LLB_TX_ERR_ARG,
+               "v21-16k: reserved_tokens=16385 (>16384) rejected with LLB_TX_ERR_ARG");
+
+      LlbOmegaBranchSpec sp = { 1u, 3u, 16384u, (1ULL << 2), llb_cid_zero(), 0u };
+      TxHandle h;
+      memset(&h, 0, sizeof h);
+      TX_CHECK(llb_omega_tx_begin(c, &sp, &h) == LLB_TX_OK,
+               "v21-16k: begin 16,384-token branch on lane 3");
+      LlbOmegaTx* tx = c->slots[h.slot];
+      TX_CHECK(tx->capacity == 16384u && tx->kv_rows == NULL && tx->plan.view.kv_cap_mask == 0,
+               "v21-16k: slot allocated 16,384 token tape with 0 B kv_rows and unmasked view");
+
+      int step_ok = 1;
+      for (uint32_t s = 0u; s < 16384u; s++) {
+        int32_t in_tok   = (int32_t)(10000u + (s & 0x7fffu));
+        int32_t pred_tok = (int32_t)(50000u + s);
+        if (llb_omega_tx_record_step_ex(c, h, in_tok, pred_tok, NULL, 0u, 1000ULL + s) != LLB_TX_OK) {
+          step_ok = 0;
+          break;
+        }
+      }
+      TX_CHECK(step_ok && tx->recorded_steps == 16384u &&
+               tx->plan.frontier.logical_pos[0] == (int32_t)(4096 + 16383) &&
+               tx->plan.frontier.physical_slot[0] == (int32_t)(4096 + 16383),
+               "v21-16k: recorded all 16,384 steps with unmasked logical position 20,479 in plan trace");
+      TX_CHECK(llb_omega_tx_write_file(c, h, "horizon_16k.txt", "accepted=16384\n", 15u, 0644u) == LLB_TX_OK,
+               "v21-16k: stage workspace file");
+
+      LlbOmegaReceipt rec;
+      memset(&rec, 0, sizeof rec);
+      TX_CHECK(llb_omega_tx_freeze(c, h, 16384u) == LLB_TX_OK &&
+               llb_omega_tx_prepare(c, h) == LLB_TX_OK &&
+               llb_omega_tx_publish(c, h, &rec) == LLB_TX_OK,
+               "v21-16k: freeze + prepare + 2PC publish of 16,384-token single commit");
+      TX_CHECK(rec.authority.world_epoch == 2ULL &&
+               rec.authority.logical_pos == 20480ULL &&
+               rec.authority.next_token == (int32_t)(50000u + 16383u) &&
+               rec.authority.rng_counter == (1000ULL + 16383ULL) &&
+               c->kv_len == 20480u && c->kv_bytes == NULL,
+               "v21-16k: pos advanced 4,096 -> 20,480, exact boundary [16,383], 0 B kv_bytes");
+
+      // Verify on-disk 00000000000000000002.commit is EXACTLY 1,360 B OMCM0002!
+      char cpath[LLB_WSTM_MAX_FULLPATH];
+      struct stat cst;
+      LlbOmegaCommitRecord disk_rec;
+      memset(&disk_rec, 0, sizeof disk_rec);
+      TX_CHECK(llb_tx_commit_path(c, 2ULL, cpath, sizeof cpath) == 0 &&
+               stat(cpath, &cst) == 0 && cst.st_size == 1360 &&
+               llb_tx_read_commit_file(cpath, &disk_rec) == 0 &&
+               disk_rec.accepted_prefix == 16384u &&
+               disk_rec.prev_pos == 4096ULL && disk_rec.next_pos == 20480ULL,
+               "v21-16k: on-disk epoch-2 commit record is exact 1,360 B OMCM0002");
+
+      LlbOmegaAuthorityTuple saved_16k = rec.authority;
+      llb_omega_coord_close(c);
+      free(c);
+
+      LlbOmegaCoordinator* c_re = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      TX_CHECK(c_re && llb_omega_coord_open_or_init(c_re, &cfg) == LLB_TX_OK &&
+               llb_omega_authority_eq(&c_re->auth, &saved_16k) &&
+               c_re->kv_len == 20480u && c_re->kv_bytes == NULL,
+               "v21-16k: clean reopen restores exact 20,480-token authority with 0 B kv_bytes");
+      if (c_re) { llb_omega_coord_close(c_re); free(c_re); }
+    }
+    llb_wstm_rm_rf(b1); llb_wstm_rm_rf(m1);
+  }
+
+  // 3. 65,536-token multi-round cumulative history (4 x 16,384) + post-decision crash recovery
+  //    at full 65,536-token capacity (with kv_row_stride = 16 B/row = 1.00 MiB KV + 256 KiB tape)!
+  {
+    char b2[LLB_WSTM_MAX_FULLPATH], m2[LLB_WSTM_MAX_FULLPATH];
+    TX_CHECK(llb_wstm_cat_path(b2, sizeof b2, root_dir, "/v21_64k_base") == 0 &&
+             llb_wstm_cat_path(m2, sizeof m2, root_dir, "/v21_64k_meta") == 0,
+             "v21-64k: paths");
+    llb_wstm_rm_rf(b2); llb_wstm_rm_rf(m2);
+    TX_CHECK(llb_wstm_mkdir_p(b2) == 0, "v21-64k: mkdir base");
+
+    LlbOmegaCoordConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.base_dir           = b2;
+    cfg.meta_dir           = m2;
+    cfg.preferred_cow_mode = LLB_WSTM_COW_HARDLINK;
+    cfg.backend            = LLB_TX_BACKEND_GEMMA_KV;
+    cfg.initial_pos        = 0u;
+    cfg.initial_next_token = 7;
+    cfg.hogwild_n_workers  = 4u;
+    cfg.kv_row_stride      = 16u;
+    cfg.gdn_enabled        = 0;
+
+    LlbOmegaCoordinator* c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TX_CHECK(c && llb_omega_coord_open_or_init(c, &cfg) == LLB_TX_OK,
+             "v21-64k: init cumulative 65,536-cap coordinator (stride=16)");
+    if (c) {
+      int rounds_ok = 1;
+      for (uint32_t rnd = 0u; rnd < 4u; rnd++) {
+        LlbOmegaBranchSpec sp = { rnd + 1u, rnd & 3u, 16384u, (1ULL << rnd), llb_cid_zero(), 0u };
+        TxHandle h;
+        memset(&h, 0, sizeof h);
+        if (llb_omega_tx_begin(c, &sp, &h) != LLB_TX_OK) { rounds_ok = 0; break; }
+        for (uint32_t s = 0u; s < 16384u; s++) {
+          uint32_t gidx = rnd * 16384u + s;
+          uint8_t row[16];
+          memset(row, (int)((gidx * 131u + 17u) & 0xffu), sizeof row);
+          if (llb_omega_tx_record_step_ex(c, h, (int32_t)(1000u + gidx),
+                                          (int32_t)(200000u + gidx),
+                                          row, sizeof row, 9000ULL + gidx) != LLB_TX_OK) {
+            rounds_ok = 0;
+            break;
+          }
+        }
+        if (!rounds_ok) break;
+        char fbody[64];
+        int flen = snprintf(fbody, sizeof fbody, "round=%u total=%u\n", rnd + 1u, (rnd + 1u) * 16384u);
+        if (llb_omega_tx_write_file(c, h, "progress.txt", fbody, (size_t)flen, 0644u) != LLB_TX_OK ||
+            llb_omega_tx_freeze(c, h, 16384u) != LLB_TX_OK ||
+            llb_omega_tx_prepare(c, h) != LLB_TX_OK) {
+          rounds_ok = 0;
+          break;
+        }
+        LlbOmegaReceipt rec;
+        memset(&rec, 0, sizeof rec);
+        if (rnd == 3u) {
+          // On Round 4 (49,152 -> 65,536), inject post-decision crash right after commit dir fsync!
+          c->fault_point   = LLB_TX_FAULT_AFTER_COMMIT_DIR_FSYNC;
+          c->fault_sigkill = 0;
+          c->fault_fired   = 0;
+          int prc = llb_omega_tx_publish(c, h, &rec);
+          if (prc != LLB_TX_ERR_FAULT_INJECTED || !c->in_doubt) rounds_ok = 0;
+        } else {
+          if (llb_omega_tx_publish(c, h, &rec) != LLB_TX_OK ||
+              rec.authority.logical_pos != (uint64_t)(rnd + 1u) * 16384ULL) {
+            rounds_ok = 0;
+            break;
+          }
+        }
+      }
+      TX_CHECK(rounds_ok, "v21-64k: executed 4 x 16,384 rounds (65,536 tokens) + post-decision crash on Round 4");
+      llb_omega_coord_close(c);
+      free(c);
+
+      // Reopen fresh coordinator -> automatic REDO recovery of full 65,536-token history!
+      LlbOmegaCoordinator* rec_c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+      TX_CHECK(rec_c && llb_omega_coord_open_or_init(rec_c, &cfg) == LLB_TX_OK,
+               "v21-64k: post-crash recovery of 65,536-token cumulative history succeeds");
+      if (rec_c) {
+        int tape_exact = (rec_c->kv_len == 65536u && rec_c->kv_tokens != NULL && rec_c->kv_bytes != NULL);
+        for (uint32_t gidx = 0u; tape_exact && gidx < 65536u; gidx += 257u) {
+          uint8_t want_b = (uint8_t)((gidx * 131u + 17u) & 0xffu);
+          if (rec_c->kv_tokens[gidx] != (int32_t)(1000u + gidx) ||
+              rec_c->kv_bytes[(size_t)gidx * 16u] != want_b ||
+              rec_c->kv_bytes[(size_t)gidx * 16u + 15u] != want_b) {
+            tape_exact = 0;
+          }
+        }
+        if (tape_exact &&
+            (rec_c->kv_tokens[65535u] != (int32_t)(1000u + 65535u) ||
+             rec_c->kv_bytes[65535u * 16u] != (uint8_t)((65535u * 131u + 17u) & 0xffu))) {
+          tape_exact = 0;
+        }
+        char pfile[LLB_WSTM_MAX_FULLPATH], pbuf[64] = {0};
+        (void)llb_wstm_cat_path(pfile, sizeof pfile, b2, "/progress.txt");
+        int pfd = open(pfile, O_RDONLY);
+        ssize_t pr = (pfd >= 0) ? read(pfd, pbuf, sizeof(pbuf) - 1u) : -1;
+        if (pfd >= 0) close(pfd);
+
+        TX_CHECK(tape_exact &&
+                 rec_c->auth.world_epoch == 5ULL &&
+                 rec_c->auth.logical_pos == 65536ULL &&
+                 rec_c->auth.next_token == (int32_t)(200000u + 65535u) &&
+                 rec_c->auth.rng_counter == (9000ULL + 65535ULL) &&
+                 pr > 0 && strcmp(pbuf, "round=4 total=65536\n") == 0,
+                 "v21-64k: recovered exact epoch=5, pos=65,536, 1.00 MiB KV + 256 KiB tape, boundary [65,535], & progress.txt");
+
+        // Capacity fence at 65,536: 65,536 + 1 > history_token_cap -> LLB_TX_ERR_CAPACITY at freeze!
+        LlbOmegaAuthorityTuple auth_64k = rec_c->auth;
+        LlbOmegaBranchSpec sp5 = { 5u, 0u, 4u, 1ULL, llb_cid_zero(), 0u };
+        TxHandle h5;
+        TX_CHECK(llb_omega_tx_begin(rec_c, &sp5, &h5) == LLB_TX_OK &&
+                 llb_omega_tx_record_step_ex(rec_c, h5, 999999, 1000000, NULL, 0u, 1ULL) == LLB_TX_OK &&
+                 llb_omega_tx_freeze(rec_c, h5, 1u) == LLB_TX_ERR_CAPACITY &&
+                 llb_omega_tx_abort(rec_c, h5) == LLB_TX_OK &&
+                 llb_omega_authority_eq(&rec_c->auth, &auth_64k),
+                 "v21-64k: 65,537th token rejected fail-closed with LLB_TX_ERR_CAPACITY");
+
+        llb_omega_coord_close(rec_c);
+        free(rec_c);
+      }
+    }
+    llb_wstm_rm_rf(b2); llb_wstm_rm_rf(m2);
+  }
+
+  rep->v21_long_horizon_passed = (g_fails == f0) ? 1 : 0;
 }
 
 int main(int argc, char** argv) {
@@ -2287,6 +2581,7 @@ int main(int argc, char** argv) {
 
   suite3_gemma_kv_only_profile(&rep, tmp_root);
   suite4_trace_replay_selftest(&rep, tmp_root);
+  suite5_v21_long_horizon_heap_commits(&rep, tmp_root);
   llb_wstm_rm_rf(tmp_root);
 
   printf("=== C6-TX Master Single-Branch Transactional Neural Computer (Astra Round 2 Hardened) ===\n");
@@ -2305,6 +2600,8 @@ int main(int argc, char** argv) {
          rep.gemma_profile_passed ? "PASS" : "FAIL");
   printf("  [5] C11 Differential Replay   : %s (--trace-replay JSONL operational with checked witness)\n",
          rep.trace_replay_passed ? "PASS" : "FAIL");
+  printf("  [6] V2.1 Long-Horizon Heap Tx : %s (16,384 single + 65,536 4-round + crash recovery + 0 B stride=0 + 1,360 B OMCM0002)\n",
+         rep.v21_long_horizon_passed ? "PASS" : "FAIL");
   printf("  TOTAL: %d/%d checks PASSED (%s)\n",
          g_checks - g_fails, g_checks, (g_fails == 0) ? "PASS" : "FAIL");
   return (g_fails == 0) ? 0 : 1;

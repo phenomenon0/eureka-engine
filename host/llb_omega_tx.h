@@ -56,10 +56,14 @@ _Static_assert(sizeof(LlbFrontier)     ==  88, "LlbFrontier ABI must remain 88 B
 _Static_assert(sizeof(LlbExecPlan)     == 408, "LlbExecPlan ABI must remain 408 B");
 #endif
 
-#define LLB_OMEGA_TX_MAX_SLOTS    16u
-#define LLB_OMEGA_TX_MAX_TOKENS   2048u
-#define LLB_OMEGA_TX_MAX_KV_BYTES (LLB_OMEGA_TX_MAX_TOKENS * 64u)
-#define LLB_OMEGA_COMMIT_MAGIC    0x4f4d434d30303032ULL /* "OMCM0002" */
+#define LLB_OMEGA_TX_MAX_SLOTS              16u
+#define LLB_OMEGA_TX_DEFAULT_BRANCH_TOKENS  16384u
+#define LLB_OMEGA_TX_DEFAULT_HISTORY_TOKENS 65536u
+#define LLB_OMEGA_TX_MAX_TOKENS             LLB_OMEGA_TX_DEFAULT_BRANCH_TOKENS
+#define LLB_OMEGA_TX_MAX_HISTORY_TOKENS     262144u
+#define LLB_OMEGA_TX_MAX_KV_ROW_STRIDE      64u
+#define LLB_OMEGA_TX_MAX_KV_BYTES           (LLB_OMEGA_TX_MAX_TOKENS * LLB_OMEGA_TX_MAX_KV_ROW_STRIDE)
+#define LLB_OMEGA_COMMIT_MAGIC              0x4f4d434d30303032ULL /* "OMCM0002" */
 #define LLB_OMEGA_PREP_MAGIC      0x4f4d505230303033ULL /* "OMPR0003" */
 #define LLB_OMEGA_REDO_MAGIC      0x4f4d524430303031ULL /* "OMRD0001" */
 #define LLB_OMEGA_REG_MAGIC       0x4f4d524730303031ULL /* "OMRG0001" */
@@ -250,6 +254,19 @@ typedef struct {
   LlbCid   record_cid;
 } LlbOmegaCommitRecord;
 
+#if !defined(__cplusplus) && defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(LlbOmegaCommitRecord) == 1360, "OMCM0002 ABI");
+_Static_assert(offsetof(LlbOmegaCommitRecord, lane)               ==  156, "OMCM0002 lane offset");
+_Static_assert(offsetof(LlbOmegaCommitRecord, accepted_prefix)    ==  268, "OMCM0002 accepted_prefix offset");
+_Static_assert(offsetof(LlbOmegaCommitRecord, prev_pos)           ==  272, "OMCM0002 prev_pos offset");
+_Static_assert(offsetof(LlbOmegaCommitRecord, next_pos)           ==  280, "OMCM0002 next_pos offset");
+_Static_assert(offsetof(LlbOmegaCommitRecord, winning_next_token) ==  288, "OMCM0002 winning_next_token offset");
+_Static_assert(offsetof(LlbOmegaCommitRecord, rng_counter)        ==  296, "OMCM0002 rng_counter offset");
+_Static_assert(offsetof(LlbOmegaCommitRecord, tape_cid)           ==  304, "OMCM0002 tape_cid offset");
+_Static_assert(offsetof(LlbOmegaCommitRecord, manifest_wire)      ==  920, "OMCM0002 manifest_wire offset");
+_Static_assert(offsetof(LlbOmegaCommitRecord, record_cid)         == 1328, "OMCM0002 record_cid offset");
+#endif
+
 typedef struct {
   uint64_t magic;
   uint64_t prev_epoch;
@@ -354,17 +371,17 @@ typedef struct LlbOmegaTx {
   LlbOmegaGoalUpdate staged_goal_updates[8];
   uint32_t           n_staged_goal_updates;
 
-  uint64_t premise_mask, batch_gen, rng_counter;
-  uint32_t backend, recorded, capacity, recorded_steps;
-  int32_t  boundary_next_token;
-  int32_t  tokens[LLB_OMEGA_TX_MAX_TOKENS];
-  int32_t  step_pred_next[LLB_OMEGA_TX_MAX_TOKENS];
-  uint64_t step_rng[LLB_OMEGA_TX_MAX_TOKENS];
-  LlbCid   step_plan_trace[LLB_OMEGA_TX_MAX_TOKENS];
-  uint8_t  kv_rows[LLB_OMEGA_TX_MAX_KV_BYTES];
-  uint32_t kv_row_stride;
-  uint64_t durable_recovery_bytes;
-  int      kv_fd, log_fd, branch_fd;
+  uint64_t  premise_mask, batch_gen, rng_counter;
+  uint32_t  backend, recorded, capacity, recorded_steps;
+  int32_t   boundary_next_token;
+  int32_t*  tokens;
+  int32_t*  step_pred_next;
+  uint64_t* step_rng;
+  LlbCid*   step_plan_trace;
+  uint8_t*  kv_rows;
+  uint32_t  kv_row_stride;
+  uint64_t  durable_recovery_bytes;
+  int       kv_fd, log_fd, branch_fd;
 } LlbOmegaTx;
 
 typedef struct {
@@ -381,6 +398,9 @@ typedef struct {
   LlbGdnDeferredConfig gdn_cfg;
   const float*         initial_gdn_S0;
   uint64_t             gdn_seed;
+  uint32_t             branch_token_cap;
+  uint32_t             history_token_cap;
+  int                  allow_zero_kv_stride;
 } LlbOmegaCoordConfig;
 
 typedef struct {
@@ -403,6 +423,8 @@ typedef struct {
 
   uint32_t             backend;
   uint32_t             kv_row_stride;
+  uint32_t             branch_token_cap;
+  uint32_t             history_token_cap;
   LlbCid               numeric_contract_cid;
   uint64_t             commit_fast_count;
   uint64_t             commit_merged_count;
@@ -421,8 +443,9 @@ typedef struct {
   LlbCid               gdn_base_obj_cid;
 
   uint32_t             kv_len;
-  int32_t              kv_tokens[LLB_OMEGA_TX_MAX_TOKENS];
-  uint8_t              kv_bytes[LLB_OMEGA_TX_MAX_KV_BYTES];
+  uint32_t             kv_alloc_cap;
+  int32_t*             kv_tokens;
+  uint8_t*             kv_bytes;
   LlbCid               kv_obj_cid;
   LlbCid               ev_obj_cid;
   LlbCid               registry_obj_cid;
@@ -1226,12 +1249,148 @@ static inline void llb_tx_release_gdn_mem(LlbOmegaTx* tx) {
   tx->gdn_shm_sealed = 0;
 }
 
+static inline void llb_tx_free_slot_buffers(LlbOmegaTx* tx) {
+  if (!tx) return;
+  free(tx->tokens);          tx->tokens = NULL;
+  free(tx->step_pred_next);  tx->step_pred_next = NULL;
+  free(tx->step_rng);        tx->step_rng = NULL;
+  free(tx->step_plan_trace); tx->step_plan_trace = NULL;
+  free(tx->kv_rows);         tx->kv_rows = NULL;
+  tx->capacity = 0u;
+}
+
+static inline int llb_tx_alloc_slot_buffers(
+    LlbOmegaTx* tx, uint32_t cap, uint32_t row_stride) {
+  if (!tx || cap == 0u || row_stride > LLB_OMEGA_TX_MAX_KV_ROW_STRIDE) return LLB_TX_ERR_ARG;
+  llb_tx_free_slot_buffers(tx);
+  tx->tokens          = (int32_t*)calloc((size_t)cap, sizeof(int32_t));
+  tx->step_pred_next  = (int32_t*)calloc((size_t)cap, sizeof(int32_t));
+  tx->step_rng        = (uint64_t*)calloc((size_t)cap, sizeof(uint64_t));
+  tx->step_plan_trace = (LlbCid*)calloc((size_t)cap, sizeof(LlbCid));
+  if (!tx->tokens || !tx->step_pred_next || !tx->step_rng || !tx->step_plan_trace) {
+    llb_tx_free_slot_buffers(tx);
+    return LLB_TX_ERR_OOM;
+  }
+  if (row_stride > 0u) {
+    tx->kv_rows = (uint8_t*)calloc((size_t)cap, (size_t)row_stride);
+    if (!tx->kv_rows) {
+      llb_tx_free_slot_buffers(tx);
+      return LLB_TX_ERR_OOM;
+    }
+  }
+  tx->capacity = cap;
+  return LLB_TX_OK;
+}
+
+static inline int llb_tx_kv_snapshot_wire_bytes(
+    uint32_t len, uint32_t row_stride,
+    size_t* out_tok_bytes, size_t* out_kv_bytes, size_t* out_total_bytes) {
+  if (row_stride > LLB_OMEGA_TX_MAX_KV_ROW_STRIDE) return LLB_TX_ERR_ARG;
+  size_t per_tok = sizeof(int32_t) + (size_t)row_stride;
+  if ((size_t)len > (SIZE_MAX - 8u) / per_tok) return LLB_TX_ERR_CAPACITY;
+  size_t tok_sz = (size_t)len * sizeof(int32_t);
+  size_t pay_sz = (size_t)len * (size_t)row_stride;
+  size_t tot_sz = 8u + (size_t)len * per_tok;
+  if (out_tok_bytes)   *out_tok_bytes   = tok_sz;
+  if (out_kv_bytes)    *out_kv_bytes    = pay_sz;
+  if (out_total_bytes) *out_total_bytes = tot_sz;
+  return LLB_TX_OK;
+}
+
+static inline int llb_tx_reserve_coord_kv(LlbOmegaCoordinator* c, uint32_t needed_len) {
+  if (!c) return LLB_TX_ERR_ARG;
+  if (c->history_token_cap == 0u) {
+    c->history_token_cap = LLB_OMEGA_TX_DEFAULT_HISTORY_TOKENS;
+  }
+  if (needed_len > c->history_token_cap) return LLB_TX_ERR_CAPACITY;
+  if (needed_len == 0u || needed_len <= c->kv_alloc_cap) return LLB_TX_OK;
+
+  size_t dummy_tok = 0u, dummy_pay = 0u, dummy_tot = 0u;
+  uint32_t new_cap = (c->kv_alloc_cap >= 256u) ? c->kv_alloc_cap : 256u;
+  while (new_cap < needed_len) {
+    if (new_cap > c->history_token_cap / 2u) {
+      new_cap = c->history_token_cap;
+      break;
+    }
+    new_cap *= 2u;
+  }
+  if (new_cap > c->history_token_cap) new_cap = c->history_token_cap;
+  if (llb_tx_kv_snapshot_wire_bytes(new_cap, c->kv_row_stride,
+                                    &dummy_tok, &dummy_pay, &dummy_tot) != LLB_TX_OK) {
+    return LLB_TX_ERR_CAPACITY;
+  }
+
+  int32_t* new_tok = (int32_t*)calloc((size_t)new_cap, sizeof(int32_t));
+  if (!new_tok) return LLB_TX_ERR_OOM;
+  uint8_t* new_kv = NULL;
+  if (c->kv_row_stride > 0u) {
+    new_kv = (uint8_t*)calloc((size_t)new_cap, (size_t)c->kv_row_stride);
+    if (!new_kv) {
+      free(new_tok);
+      return LLB_TX_ERR_OOM;
+    }
+  }
+  if (c->kv_len > 0u && c->kv_tokens) {
+    memcpy(new_tok, c->kv_tokens, (size_t)c->kv_len * sizeof(int32_t));
+  }
+  if (c->kv_len > 0u && c->kv_row_stride > 0u && c->kv_bytes) {
+    memcpy(new_kv, c->kv_bytes, (size_t)c->kv_len * (size_t)c->kv_row_stride);
+  }
+  free(c->kv_tokens);
+  free(c->kv_bytes);
+  c->kv_tokens    = new_tok;
+  c->kv_bytes     = new_kv;
+  c->kv_alloc_cap = new_cap;
+  return LLB_TX_OK;
+}
+
+static inline int llb_tx_alloc_combined_kv(
+    const LlbOmegaCoordinator* c, const LlbOmegaTx* tx, uint32_t accepted_r,
+    uint32_t* out_new_len, int32_t** out_tok, uint8_t** out_kv) {
+  if (!c || !tx || !out_new_len || !out_tok || !out_kv) return LLB_TX_ERR_ARG;
+  *out_new_len = 0u;
+  *out_tok     = NULL;
+  *out_kv      = NULL;
+  uint32_t hcap = c->history_token_cap ? c->history_token_cap : LLB_OMEGA_TX_DEFAULT_HISTORY_TOKENS;
+  if (c->kv_len > hcap || accepted_r > hcap - c->kv_len) return LLB_TX_ERR_CAPACITY;
+  uint32_t new_kv_len = c->kv_len + accepted_r;
+  size_t tok_sz = 0u, pay_sz = 0u, tot_sz = 0u;
+  int wrc = llb_tx_kv_snapshot_wire_bytes(new_kv_len, c->kv_row_stride, &tok_sz, &pay_sz, &tot_sz);
+  if (wrc != LLB_TX_OK) return wrc;
+
+  int32_t* full_tok = (tok_sz > 0u) ? (int32_t*)calloc((size_t)new_kv_len, sizeof(int32_t)) : NULL;
+  if (tok_sz > 0u && !full_tok) return LLB_TX_ERR_OOM;
+  uint8_t* full_kv = (pay_sz > 0u) ? (uint8_t*)calloc((size_t)new_kv_len, (size_t)c->kv_row_stride) : NULL;
+  if (pay_sz > 0u && !full_kv) {
+    free(full_tok);
+    return LLB_TX_ERR_OOM;
+  }
+  if (c->kv_len > 0u) {
+    memcpy(full_tok, c->kv_tokens, (size_t)c->kv_len * sizeof(int32_t));
+    if (c->kv_row_stride > 0u) {
+      memcpy(full_kv, c->kv_bytes, (size_t)c->kv_len * (size_t)c->kv_row_stride);
+    }
+  }
+  if (accepted_r > 0u) {
+    memcpy(full_tok + c->kv_len, tx->tokens, (size_t)accepted_r * sizeof(int32_t));
+    if (c->kv_row_stride > 0u) {
+      memcpy(full_kv + (size_t)c->kv_len * (size_t)c->kv_row_stride, tx->kv_rows,
+             (size_t)accepted_r * (size_t)c->kv_row_stride);
+    }
+  }
+  *out_new_len = new_kv_len;
+  *out_tok     = full_tok;
+  *out_kv      = full_kv;
+  return LLB_TX_OK;
+}
+
 static inline void llb_tx_slot_cleanup(LlbOmegaCoordinator* c, LlbOmegaTx* tx) {
   if (!tx) return;
   int had_shm = (tx->gdn_shm_mapped || tx->gdn_shm_name[0] != '\0');
   llb_tx_release_prep_lock(tx);
   llb_wstm_prepared_release(&tx->wstm_prep);
   llb_tx_release_gdn_mem(tx);
+  llb_tx_free_slot_buffers(tx);
   if (tx->world.active) llb_wstm_abort(&tx->world);
   if (c && tx->write.active) (void)llb_cont_abort(&c->cont_pool, &tx->write);
   if (c && !llb_ref_is_nil(tx->child)) (void)llb_cont_drop(&c->cont_pool, tx->child);
@@ -1263,16 +1422,15 @@ static inline LlbOmegaTx* llb_tx_resolve(
 static inline int llb_tx_persist_kv_snapshot(
     const LlbOmegaCoordinator* c, uint32_t len, const int32_t* tokens,
     const uint8_t* kv_bytes, LlbCid* out_obj_cid, uint64_t* io_bytes) {
-  size_t hdr_sz = 8u;
-  size_t tok_sz = (size_t)len * sizeof(int32_t);
-  size_t pay_sz = (size_t)len * c->kv_row_stride;
-  size_t tot = hdr_sz + tok_sz + pay_sz;
+  size_t tok_sz = 0u, pay_sz = 0u, tot = 0u;
+  int wrc = llb_tx_kv_snapshot_wire_bytes(len, c->kv_row_stride, &tok_sz, &pay_sz, &tot);
+  if (wrc != LLB_TX_OK) return wrc;
   uint8_t* buf = (uint8_t*)malloc(tot);
   if (!buf) return LLB_TX_ERR_OOM;
   oecp2_put_u32_le(buf + 0u, len);
   oecp2_put_u32_le(buf + 4u, c->kv_row_stride);
-  if (tok_sz) memcpy(buf + hdr_sz, tokens, tok_sz);
-  if (pay_sz) memcpy(buf + hdr_sz + tok_sz, kv_bytes, pay_sz);
+  if (tok_sz > 0u) memcpy(buf + 8u, tokens, tok_sz);
+  if (pay_sz > 0u) memcpy(buf + 8u + tok_sz, kv_bytes, pay_sz);
   int rc = llb_tx_obj_put(c, buf, tot, out_obj_cid, io_bytes);
   free(buf);
   return rc;
@@ -1288,26 +1446,40 @@ static inline int llb_tx_restore_kv_snapshot(
   const uint8_t* b = (const uint8_t*)raw;
   uint32_t len = oecp2_get_u32_le(b + 0u);
   uint32_t st  = oecp2_get_u32_le(b + 4u);
-  size_t expect_sz = 8u + (size_t)len * sizeof(int32_t) + (size_t)len * st;
-  if (len > LLB_OMEGA_TX_MAX_TOKENS || st != c->kv_row_stride || sz != expect_sz) {
+  uint32_t hcap = c->history_token_cap ? c->history_token_cap : LLB_OMEGA_TX_DEFAULT_HISTORY_TOKENS;
+  size_t tok_sz = 0u, pay_sz = 0u, expect_sz = 0u;
+  if (len > hcap || st != c->kv_row_stride ||
+      llb_tx_kv_snapshot_wire_bytes(len, st, &tok_sz, &pay_sz, &expect_sz) != LLB_TX_OK ||
+      sz != expect_sz) {
     free(raw);
     return LLB_TX_ERR_SEAL;
   }
-  int32_t tmp_tok[LLB_OMEGA_TX_MAX_TOKENS];
-  uint8_t tmp_kv[LLB_OMEGA_TX_MAX_KV_BYTES];
-  if (len) {
-    memcpy(tmp_tok, b + 8u, (size_t)len * sizeof(int32_t));
-    memcpy(tmp_kv, b + 8u + (size_t)len * sizeof(int32_t), (size_t)len * st);
-  }
+  int32_t* tmp_tok = (tok_sz > 0u) ? (int32_t*)calloc((size_t)len, sizeof(int32_t)) : NULL;
+  if (tok_sz > 0u && !tmp_tok) { free(raw); return LLB_TX_ERR_OOM; }
+  uint8_t* tmp_kv = (pay_sz > 0u) ? (uint8_t*)calloc((size_t)len, (size_t)st) : NULL;
+  if (pay_sz > 0u && !tmp_kv) { free(tmp_tok); free(raw); return LLB_TX_ERR_OOM; }
+  if (tok_sz > 0u) memcpy(tmp_tok, b + 8u, tok_sz);
+  if (pay_sz > 0u) memcpy(tmp_kv, b + 8u + tok_sz, pay_sz);
   free(raw);
+
   LlbCid check;
   llb_tx_compute_kv_state_cid(len, st, tmp_tok, tmp_kv, &check);
-  if (!llb_cid_eq(&check, exp_kv_root)) return LLB_TX_ERR_SEAL;
-  c->kv_len = len;
-  if (len) {
-    memcpy(c->kv_tokens, tmp_tok, (size_t)len * sizeof(int32_t));
-    memcpy(c->kv_bytes,  tmp_kv,  (size_t)len * st);
+  if (!llb_cid_eq(&check, exp_kv_root)) {
+    free(tmp_tok);
+    free(tmp_kv);
+    return LLB_TX_ERR_SEAL;
   }
+  rc = llb_tx_reserve_coord_kv(c, len);
+  if (rc != LLB_TX_OK) {
+    free(tmp_tok);
+    free(tmp_kv);
+    return rc;
+  }
+  c->kv_len = len;
+  if (tok_sz > 0u) memcpy(c->kv_tokens, tmp_tok, tok_sz);
+  if (pay_sz > 0u) memcpy(c->kv_bytes, tmp_kv, pay_sz);
+  free(tmp_tok);
+  free(tmp_kv);
   c->kv_obj_cid = *obj_cid;
   return LLB_TX_OK;
 }
@@ -1734,10 +1906,13 @@ static inline int llb_omega_tx_recover(LlbOmegaCoordinator* c) {
   return rc;
 }
 
+static inline void llb_omega_coord_close(LlbOmegaCoordinator* c);
+
 static inline int llb_omega_coord_open_or_init(
     LlbOmegaCoordinator* c, const LlbOmegaCoordConfig* cfg) {
   if (!c || !cfg || !cfg->base_dir || !cfg->meta_dir) return LLB_TX_ERR_ARG;
   memset(c, 0, sizeof *c);
+  c->shm_track_fd = -1;
   if (pthread_mutex_init(&c->mu, NULL) != 0) return LLB_TX_ERR_IO;
   c->mu_init = 1;
 
@@ -1754,29 +1929,45 @@ static inline int llb_omega_coord_open_or_init(
     llb_tx_sha_u64(&ctx, ++s_boot_seq);
     llb_sha256_final(&ctx, c->boot_id.bytes);
   }
-  c->next_gen      = 1ULL;
-  c->backend       = cfg->backend ? cfg->backend : LLB_TX_BACKEND_HYBRID_W4;
-  c->kv_row_stride = cfg->kv_row_stride ? cfg->kv_row_stride : 16u;
-  if (c->kv_row_stride > 64u) return LLB_TX_ERR_ARG;
+  c->next_gen = 1ULL;
+  c->backend  = cfg->backend ? cfg->backend : LLB_TX_BACKEND_HYBRID_W4;
+  c->branch_token_cap = cfg->branch_token_cap ? cfg->branch_token_cap : LLB_OMEGA_TX_DEFAULT_BRANCH_TOKENS;
+  c->history_token_cap = cfg->history_token_cap ? cfg->history_token_cap : LLB_OMEGA_TX_DEFAULT_HISTORY_TOKENS;
+  if (c->branch_token_cap == 0u || c->history_token_cap < c->branch_token_cap ||
+      c->history_token_cap > LLB_OMEGA_TX_MAX_HISTORY_TOKENS ||
+      cfg->initial_pos > c->history_token_cap ||
+      cfg->kv_row_stride > LLB_OMEGA_TX_MAX_KV_ROW_STRIDE) {
+    llb_omega_coord_close(c);
+    return LLB_TX_ERR_ARG;
+  }
+  if (cfg->kv_row_stride > 0u) {
+    c->kv_row_stride = cfg->kv_row_stride;
+  } else if (c->backend == LLB_TX_BACKEND_GEMMA_KV || cfg->allow_zero_kv_stride) {
+    c->kv_row_stride = 0u;
+  } else {
+    c->kv_row_stride = 16u;
+  }
   llb_cid_from_domain("omega.numeric.v1", &c->backend, sizeof c->backend, &c->numeric_contract_cid);
 
   if (llb_wstm_bind_paths(&c->world_stm, cfg->base_dir, cfg->meta_dir, cfg->preferred_cow_mode) != 0) {
+    llb_omega_coord_close(c);
     return LLB_TX_ERR_IO;
   }
   c->world_stm.coordinated_mode = 1;
 
-  c->shm_track_fd = -1;
   if (llb_wstm_cat_path(c->objects_dir,    sizeof c->objects_dir,    cfg->meta_dir, "/objects") != 0 ||
       llb_wstm_cat_path(c->commits_dir,    sizeof c->commits_dir,    cfg->meta_dir, "/commits") != 0 ||
       llb_wstm_cat_path(c->prepared_dir,   sizeof c->prepared_dir,   cfg->meta_dir, "/prepared") != 0 ||
       llb_wstm_cat_path(c->prep_path,      sizeof c->prep_path,      cfg->meta_dir, "/prepared/active.prepare") != 0 ||
       llb_wstm_cat_path(c->prep_lock_path, sizeof c->prep_lock_path, cfg->meta_dir, "/prepared/active.prepare.lock") != 0 ||
       llb_wstm_cat_path(c->work_path,      sizeof c->work_path,      cfg->meta_dir, "/work_meter.bin") != 0) {
+    llb_omega_coord_close(c);
     return LLB_TX_ERR_IO;
   }
   if (llb_wstm_mkdir_p(c->objects_dir) != 0 ||
       llb_wstm_mkdir_p(c->commits_dir) != 0 ||
       llb_wstm_mkdir_p(c->prepared_dir) != 0) {
+    llb_omega_coord_close(c);
     return LLB_TX_ERR_IO;
   }
   if (snprintf(c->shm_lock_path, sizeof c->shm_lock_path, "%s/shm_%ld_%02x%02x%02x%02x.lock",
@@ -1787,22 +1978,27 @@ static inline int llb_omega_coord_open_or_init(
                c->prepared_dir, (long)getpid(),
                c->boot_id.bytes[0], c->boot_id.bytes[1],
                c->boot_id.bytes[2], c->boot_id.bytes[3]) >= (int)sizeof c->open_shm_path) {
+    llb_omega_coord_close(c);
     return LLB_TX_ERR_IO;
   }
 
   if (llb_cont_pool_init(&c->cont_pool, cfg->cont_capacity ? cfg->cont_capacity : 64u) != LLB_CONT_OK) {
+    llb_omega_coord_close(c);
     return LLB_TX_ERR_OOM;
   }
   llb_work_meter_init(&c->work_meter, 0ULL, 0ULL, 0ULL);
   llb_ev_store_init(&c->evidence_store);
   c->proof_dag = (LlbProofDag*)calloc(1u, sizeof(LlbProofDag));
-  if (!c->proof_dag) return LLB_TX_ERR_OOM;
+  if (!c->proof_dag) { llb_omega_coord_close(c); return LLB_TX_ERR_OOM; }
   llb_pdag_init(c->proof_dag);
 
-  if (llb_hogwild_init(&c->hogwild, (int32_t)cfg->initial_pos,
-                       (int32_t)(cfg->hogwild_n_workers ? cfg->hogwild_n_workers : 4u),
-                       64, 2047) != 0) {
-    return LLB_TX_ERR_ARG;
+  {
+    int32_t hw_workers = (int32_t)(cfg->hogwild_n_workers ? cfg->hogwild_n_workers : 4u);
+    int32_t hw_mask    = (c->backend == LLB_TX_BACKEND_GEMMA_KV) ? 0 : 2047;
+    if (llb_hogwild_init(&c->hogwild, (int32_t)cfg->initial_pos, hw_workers, 64, hw_mask) != 0) {
+      llb_omega_coord_close(c);
+      return LLB_TX_ERR_ARG;
+    }
   }
 
   c->gdn_enabled = cfg->gdn_enabled ? 1 : 0;
@@ -1875,10 +2071,17 @@ static inline int llb_omega_coord_open_or_init(
   }
   gen.base_world_cid = gen.target_world_cid;
 
-  c->kv_len = (cfg->initial_pos <= LLB_OMEGA_TX_MAX_TOKENS) ? cfg->initial_pos : 0u;
-  for (uint32_t i = 0u; i < c->kv_len; i++) {
-    c->kv_tokens[i] = (int32_t)(100u + i);
-    memset(c->kv_bytes + (size_t)i * c->kv_row_stride, (int)((i + 1u) & 0xffu), c->kv_row_stride);
+  c->kv_len = (cfg->initial_pos <= c->history_token_cap) ? cfg->initial_pos : 0u;
+  if (c->kv_len > 0u) {
+    irc = llb_tx_reserve_coord_kv(c, c->kv_len);
+    if (irc != LLB_TX_OK) goto fail_genesis;
+    for (uint32_t i = 0u; i < c->kv_len; i++) {
+      c->kv_tokens[i] = (int32_t)(100u + i);
+      if (c->kv_row_stride > 0u) {
+        memset(c->kv_bytes + (size_t)i * (size_t)c->kv_row_stride,
+               (int)((i + 1u) & 0xffu), c->kv_row_stride);
+      }
+    }
   }
   llb_tx_compute_kv_state_cid(c->kv_len, c->kv_row_stride, c->kv_tokens, c->kv_bytes, &gen.next_kv_root);
   gen.prev_kv_root = gen.next_kv_root;
@@ -1949,6 +2152,10 @@ static inline void llb_omega_coord_close(LlbOmegaCoordinator* c) {
     }
   }
   llb_tx_release_shm_lock(c);
+  free(c->kv_tokens);  c->kv_tokens = NULL;
+  free(c->kv_bytes);   c->kv_bytes = NULL;
+  c->kv_alloc_cap = 0u;
+  c->kv_len       = 0u;
   free(c->gdn_S0);     c->gdn_S0 = NULL;
   free(c->proof_dag);  c->proof_dag = NULL;
   llb_cont_pool_free(&c->cont_pool);
@@ -1961,11 +2168,15 @@ static inline void llb_omega_coord_close(LlbOmegaCoordinator* c) {
 
 static inline int llb_omega_tx_begin(
     LlbOmegaCoordinator* c, const LlbOmegaBranchSpec* spec, TxHandle* out) {
-  if (!c || !spec || !out || spec->reserved_tokens == 0u ||
-      spec->reserved_tokens > LLB_OMEGA_TX_MAX_TOKENS) return LLB_TX_ERR_ARG;
+  if (!c || !spec || !out || spec->reserved_tokens == 0u) return LLB_TX_ERR_ARG;
 
   pthread_mutex_lock(&c->mu);
   if (c->in_doubt) { pthread_mutex_unlock(&c->mu); return LLB_TX_ERR_IN_DOUBT; }
+  uint32_t bcap = c->branch_token_cap ? c->branch_token_cap : LLB_OMEGA_TX_DEFAULT_BRANCH_TOKENS;
+  if (spec->reserved_tokens > bcap) {
+    pthread_mutex_unlock(&c->mu);
+    return LLB_TX_ERR_ARG;
+  }
 
   uint32_t slot = c->n_slots;
   for (uint32_t i = 0u; i < c->n_slots; i++) {
@@ -1974,10 +2185,15 @@ static inline int llb_omega_tx_begin(
   if (slot >= c->n_slots) { pthread_mutex_unlock(&c->mu); return LLB_TX_ERR_CAPACITY; }
 
   LlbOmegaTx* tx = c->slots[slot];
+  llb_tx_free_slot_buffers(tx);
   memset(tx, 0, sizeof *tx);
   tx->log_fd = tx->kv_fd = tx->branch_fd = -1;
   tx->prep_owner_lock_fd = -1;
   llb_wstm_prepared_init(&tx->wstm_prep);
+  if (llb_tx_alloc_slot_buffers(tx, spec->reserved_tokens, c->kv_row_stride) != LLB_TX_OK) {
+    pthread_mutex_unlock(&c->mu);
+    return LLB_TX_ERR_OOM;
+  }
 
   uint64_t seq = ++c->next_seq;
   uint64_t gen = ++c->next_gen;
@@ -2013,11 +2229,19 @@ static inline int llb_omega_tx_begin(
   tx->expected_ticket           = tx->write.ticket;
   tx->write.staged_premise_mask = spec->premise_mask;
 
-  if (llb_kv_view_init_suffix_lane(&tx->plan.view, (int32_t)c->auth.logical_pos,
-                                   (int32_t)spec->reserved_tokens, (int32_t)spec->lane, 0, 2047) != 0) {
-    llb_tx_slot_cleanup(c, tx);
-    pthread_mutex_unlock(&c->mu);
-    return LLB_TX_ERR_ARG;
+  {
+    uint64_t max_phys = c->auth.logical_pos +
+                        (uint64_t)spec->lane * (uint64_t)spec->reserved_tokens +
+                        (uint64_t)spec->reserved_tokens;
+    int32_t plan_mask = (tx->backend == LLB_TX_BACKEND_GEMMA_KV) ? 0 : 2047;
+    if (c->auth.logical_pos > (uint64_t)INT32_MAX || max_phys > (uint64_t)INT32_MAX ||
+        llb_kv_view_init_suffix_lane(&tx->plan.view, (int32_t)c->auth.logical_pos,
+                                     (int32_t)spec->reserved_tokens, (int32_t)spec->lane,
+                                     0, plan_mask) != 0) {
+      llb_tx_slot_cleanup(c, tx);
+      pthread_mutex_unlock(&c->mu);
+      return LLB_TX_ERR_ARG;
+    }
   }
   llb_cid_from_domain("omega.plan_trace.v1", tx->key.owner.branch_id.bytes, 32u, &tx->plan_trace);
 
@@ -2173,8 +2397,9 @@ static inline int llb_omega_tx_record_step_ex(
   LlbOmegaTx* tx = llb_tx_resolve(c, h, TX_OPEN, &err);
   if (!tx) { pthread_mutex_unlock(&c->mu); return err; }
   if (tx->recorded_steps >= tx->write.reserved_tokens ||
-      tx->recorded_steps >= LLB_OMEGA_TX_MAX_TOKENS ||
-      (kv_row && kv_row_len != tx->kv_row_stride)) {
+      tx->recorded_steps >= tx->capacity ||
+      (kv_row != NULL && kv_row_len != tx->kv_row_stride) ||
+      (kv_row == NULL && kv_row_len != 0u)) {
     pthread_mutex_unlock(&c->mu);
     return LLB_TX_ERR_ARG;
   }
@@ -2182,24 +2407,34 @@ static inline int llb_omega_tx_record_step_ex(
   tx->tokens[s]         = input_token_id;
   tx->step_pred_next[s] = predicted_next_token;
   tx->step_rng[s]       = rng_counter;
-  if (kv_row) {
-    memcpy(tx->kv_rows + (size_t)s * tx->kv_row_stride, kv_row, tx->kv_row_stride);
-  } else {
-    memset(tx->kv_rows + (size_t)s * tx->kv_row_stride, (int)((input_token_id ^ (int32_t)s) & 0xff), tx->kv_row_stride);
+  if (tx->kv_row_stride > 0u) {
+    if (kv_row) {
+      memcpy(tx->kv_rows + (size_t)s * (size_t)tx->kv_row_stride, kv_row, tx->kv_row_stride);
+    } else {
+      memset(tx->kv_rows + (size_t)s * (size_t)tx->kv_row_stride,
+             (int)((input_token_id ^ (int32_t)s) & 0xff), tx->kv_row_stride);
+    }
   }
   tx->recorded_steps++;
   (void)llb_work_charge_tokens(&c->work_meter, 0ULL, 1ULL, 0ULL);
 
-  if (llb_kv_view_init_suffix_lane(&tx->plan.view, (int32_t)c->auth.logical_pos,
+  int is_gemma_kv   = (tx->backend == LLB_TX_BACKEND_GEMMA_KV);
+  int32_t plan_mask = is_gemma_kv ? 0 : 2047;
+  uint64_t cur_log  = c->auth.logical_pos + (uint64_t)s;
+  if (cur_log > (uint64_t)INT32_MAX ||
+      llb_kv_view_init_suffix_lane(&tx->plan.view, (int32_t)c->auth.logical_pos,
                                    (int32_t)tx->write.reserved_tokens, (int32_t)tx->key.owner.lane,
-                                   (int32_t)tx->recorded_steps, 2047) != 0) {
+                                   (int32_t)tx->recorded_steps, plan_mask) != 0) {
     pthread_mutex_unlock(&c->mu);
     return LLB_TX_ERR_ARG;
   }
-  tx->plan.frontier.nrows = 1u;
-  tx->plan.frontier.logical_pos[0]   = (int32_t)(c->auth.logical_pos + s);
-  tx->plan.frontier.physical_slot[0] = (int32_t)((c->auth.logical_pos +
-      (uint64_t)tx->key.owner.lane * tx->write.reserved_tokens + s) & 2047ULL);
+  tx->plan.frontier.nrows            = 1u;
+  tx->plan.frontier.logical_pos[0]   = (int32_t)cur_log;
+  tx->plan.frontier.physical_slot[0] = is_gemma_kv
+      ? (int32_t)cur_log
+      : (int32_t)((c->auth.logical_pos +
+                   (uint64_t)tx->key.owner.lane * (uint64_t)tx->write.reserved_tokens +
+                   (uint64_t)s) & 2047ULL);
   tx->plan.frontier.visible_rows[0]  = 1u;
   tx->plan.frontier.lane_id[0]       = (uint8_t)(tx->key.owner.lane & 7u);
   if (llb_exec_plan_validate(&tx->plan) != 0) {
@@ -2497,23 +2732,21 @@ static inline int llb_omega_tx_freeze(
   llb_tx_compute_plan_payload_cid(tx, &plan_p);
   llb_tx_compute_seal(&tx->key, LLB_TX_RES_PLAN, accepted_prefix, &plan_p, &tx->plan_s);
 
-  uint32_t new_kv_len = c->kv_len + accepted_prefix;
-  if (new_kv_len > LLB_OMEGA_TX_MAX_TOKENS) {
-    pthread_mutex_unlock(&c->mu);
-    return LLB_TX_ERR_CAPACITY;
+  {
+    uint32_t new_kv_len = 0u;
+    int32_t* full_tok   = NULL;
+    uint8_t* full_kv    = NULL;
+    int krc = llb_tx_alloc_combined_kv(c, tx, accepted_prefix, &new_kv_len, &full_tok, &full_kv);
+    if (krc != LLB_TX_OK) {
+      pthread_mutex_unlock(&c->mu);
+      return krc;
+    }
+    llb_tx_compute_kv_state_cid(new_kv_len, c->kv_row_stride, full_tok, full_kv, &tx->kv_root);
+    free(full_tok);
+    free(full_kv);
+    llb_tx_compute_seal(&tx->key, LLB_TX_RES_KV, (uint64_t)new_kv_len * (uint64_t)c->kv_row_stride,
+                        &tx->kv_root, &tx->kv_s);
   }
-  int32_t full_tok[LLB_OMEGA_TX_MAX_TOKENS];
-  uint8_t full_kv[LLB_OMEGA_TX_MAX_KV_BYTES];
-  if (c->kv_len) {
-    memcpy(full_tok, c->kv_tokens, (size_t)c->kv_len * sizeof(int32_t));
-    memcpy(full_kv,  c->kv_bytes,  (size_t)c->kv_len * c->kv_row_stride);
-  }
-  memcpy(full_tok + c->kv_len, tx->tokens, (size_t)accepted_prefix * sizeof(int32_t));
-  memcpy(full_kv + (size_t)c->kv_len * c->kv_row_stride, tx->kv_rows,
-         (size_t)accepted_prefix * c->kv_row_stride);
-  llb_tx_compute_kv_state_cid(new_kv_len, c->kv_row_stride, full_tok, full_kv, &tx->kv_root);
-  llb_tx_compute_seal(&tx->key, LLB_TX_RES_KV, (uint64_t)new_kv_len * c->kv_row_stride,
-                      &tx->kv_root, &tx->kv_s);
 
   llb_tx_compute_gdn_log_prefix_cid(c->gdn_enabled, &tx->cfg, &tx->log, accepted_prefix, &tx->log_prefix);
   llb_tx_compute_seal(&tx->key, LLB_TX_RES_GDN,
@@ -2651,22 +2884,22 @@ static inline int llb_tx_verify_all_six_seals(
   if (!llb_tx_seal_matches(&re_plan, &tx->plan_s)) return LLB_TX_ERR_SEAL;
 
   // 3. KV seal
-  uint32_t new_kv_len = c->kv_len + r;
-  if (new_kv_len > LLB_OMEGA_TX_MAX_TOKENS) return LLB_TX_ERR_CAPACITY;
-  int32_t full_tok[LLB_OMEGA_TX_MAX_TOKENS];
-  uint8_t full_kv[LLB_OMEGA_TX_MAX_KV_BYTES];
-  if (c->kv_len) {
-    memcpy(full_tok, c->kv_tokens, (size_t)c->kv_len * sizeof(int32_t));
-    memcpy(full_kv,  c->kv_bytes,  (size_t)c->kv_len * c->kv_row_stride);
-  }
-  memcpy(full_tok + c->kv_len, tx->tokens, (size_t)r * sizeof(int32_t));
-  memcpy(full_kv + (size_t)c->kv_len * c->kv_row_stride, tx->kv_rows, (size_t)r * c->kv_row_stride);
-  LlbCid re_kv_root;
-  TxSeal re_kv;
-  llb_tx_compute_kv_state_cid(new_kv_len, c->kv_row_stride, full_tok, full_kv, &re_kv_root);
-  llb_tx_compute_seal(&tx->key, LLB_TX_RES_KV, (uint64_t)new_kv_len * c->kv_row_stride, &re_kv_root, &re_kv);
-  if (!llb_tx_seal_matches(&re_kv, &tx->kv_s) || !llb_cid_eq(&re_kv_root, &tx->kv_root)) {
-    return LLB_TX_ERR_SEAL;
+  {
+    uint32_t new_kv_len = 0u;
+    int32_t* full_tok   = NULL;
+    uint8_t* full_kv    = NULL;
+    int krc = llb_tx_alloc_combined_kv(c, tx, r, &new_kv_len, &full_tok, &full_kv);
+    if (krc != LLB_TX_OK) return krc;
+    LlbCid re_kv_root;
+    TxSeal re_kv;
+    llb_tx_compute_kv_state_cid(new_kv_len, c->kv_row_stride, full_tok, full_kv, &re_kv_root);
+    free(full_tok);
+    free(full_kv);
+    llb_tx_compute_seal(&tx->key, LLB_TX_RES_KV, (uint64_t)new_kv_len * (uint64_t)c->kv_row_stride,
+                        &re_kv_root, &re_kv);
+    if (!llb_tx_seal_matches(&re_kv, &tx->kv_s) || !llb_cid_eq(&re_kv_root, &tx->kv_root)) {
+      return LLB_TX_ERR_SEAL;
+    }
   }
 
   // 4. GDN prefix seal (verify BOTH seal AND cached `tx->log_prefix`!)
@@ -2830,18 +3063,15 @@ static inline int llb_omega_tx_prepare(LlbOmegaCoordinator* c, TxHandle h) {
 
   // 5. Persist validated immutable KV snapshot object (publish installs from this immutable object!)
   {
-    uint32_t new_kv_len = c->kv_len + tx->key.accepted_prefix;
-    int32_t full_tok[LLB_OMEGA_TX_MAX_TOKENS];
-    uint8_t full_kv[LLB_OMEGA_TX_MAX_KV_BYTES];
-    if (c->kv_len) {
-      memcpy(full_tok, c->kv_tokens, (size_t)c->kv_len * sizeof(int32_t));
-      memcpy(full_kv,  c->kv_bytes,  (size_t)c->kv_len * c->kv_row_stride);
-    }
-    memcpy(full_tok + c->kv_len, tx->tokens, (size_t)tx->key.accepted_prefix * sizeof(int32_t));
-    memcpy(full_kv + (size_t)c->kv_len * c->kv_row_stride, tx->kv_rows,
-           (size_t)tx->key.accepted_prefix * c->kv_row_stride);
+    uint32_t new_kv_len = 0u;
+    int32_t* full_tok   = NULL;
+    uint8_t* full_kv    = NULL;
+    rc = llb_tx_alloc_combined_kv(c, tx, tx->key.accepted_prefix, &new_kv_len, &full_tok, &full_kv);
+    if (rc != LLB_TX_OK) goto out_unlock;
     rc = llb_tx_persist_kv_snapshot(c, new_kv_len, full_tok, full_kv,
                                     &tx->kv_obj_cid, &tx->durable_recovery_bytes);
+    free(full_tok);
+    free(full_kv);
     if (rc != LLB_TX_OK) goto out_unlock;
   }
 
@@ -3211,7 +3441,8 @@ static inline int llb_omega_tx_publish(
 
   // Step 6: Install KV exclusively from validated immutable object `rec.kv_obj_cid`!
   if (c->fault_point == LLB_TX_FAULT_MID_KV_PROMOTION && !c->fault_fired) {
-    if (c->kv_len < LLB_OMEGA_TX_MAX_TOKENS) c->kv_tokens[c->kv_len] = tx->tokens[0];
+    (void)llb_tx_reserve_coord_kv(c, c->kv_len + 1u);
+    if (c->kv_tokens && c->kv_len < c->kv_alloc_cap) c->kv_tokens[c->kv_len] = tx->tokens[0];
     if ((rc = llb_tx_check_fault(c, LLB_TX_FAULT_MID_KV_PROMOTION)) != LLB_TX_OK) goto fail_post_decision;
   }
   if ((rc = llb_tx_restore_kv_snapshot(c, &rec.kv_obj_cid, &rec.next_kv_root)) != LLB_TX_OK) {
