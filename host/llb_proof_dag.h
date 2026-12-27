@@ -389,7 +389,9 @@ typedef enum {
   LLB_CHK_NONE                   = 0u,
   LLB_CHK_RECURRENCE_CERT        = 1u,
   LLB_CHK_PATCH_BUILD_TEST       = 2u,
-  LLB_CHK_COUNTEREXAMPLE_REFUTE  = 3u
+  LLB_CHK_COUNTEREXAMPLE_REFUTE  = 3u,
+  LLB_CHK_NETWORK_CORRECT        = 4u,
+  LLB_CHK_NETWORK_COUNTEREXAMPLE = 5u
 } LlbCheckerKind;
 
 typedef enum {
@@ -426,9 +428,11 @@ static inline void llb_checker_compute_cid(uint32_t checker_kind, uint32_t schem
                                            LlbCid* out_cid) {
   const char* tag = "unknown";
   switch ((LlbCheckerKind)checker_kind) {
-    case LLB_CHK_RECURRENCE_CERT:       tag = "llb.chk.recurrence_cert.v1";       break;
-    case LLB_CHK_PATCH_BUILD_TEST:      tag = "llb.chk.patch_build_test.v1";      break;
-    case LLB_CHK_COUNTEREXAMPLE_REFUTE: tag = "llb.chk.counterexample_refute.v1"; break;
+    case LLB_CHK_RECURRENCE_CERT:        tag = "llb.chk.recurrence_cert.v1";        break;
+    case LLB_CHK_PATCH_BUILD_TEST:       tag = "llb.chk.patch_build_test.v1";       break;
+    case LLB_CHK_COUNTEREXAMPLE_REFUTE:  tag = "llb.chk.counterexample_refute.v1";  break;
+    case LLB_CHK_NETWORK_CORRECT:        tag = "llb.chk.network_correct.v1";        break;
+    case LLB_CHK_NETWORK_COUNTEREXAMPLE: tag = "llb.chk.network_counterexample.v1"; break;
     default: break;
   }
   size_t tlen = strlen(tag);
@@ -1273,6 +1277,162 @@ static inline int llb_check_counterexample_refute(const LlbCounterexampleGoalSpe
   return (p != q) ? (int)LLB_CHK_OK : (int)LLB_CHK_REJECT;
 }
 
+// 4b. Comparator-Network 0-1 Checkers (4u = CORRECT, 5u = COUNTEREXAMPLE)
+#define LLB_NET_MAX_WIDTH 12u
+#define LLB_NET_MAX_COMPS 96u
+
+typedef struct {
+  LlbCid   problem_cid;
+  uint16_t width, req_rank_mask, target_comps, max_comps;
+  uint32_t family_id;
+  uint16_t n_comps, reserved;
+  uint8_t  comps_ij[LLB_NET_MAX_COMPS * 2u];
+} LlbNetworkGoalSpec;
+
+static inline int llb_network_candidate_compute_cid(
+    uint16_t width, const uint8_t* comps_ij, uint16_t n_comps, LlbCid* out_cid) {
+  static const char HEX[17] = "0123456789abcdef";
+  if (!out_cid || width < 2u || width > LLB_NET_MAX_WIDTH || n_comps > LLB_NET_MAX_COMPS)
+    return LLB_PDAG_ERR_ARG;
+  if (n_comps > 0u && !comps_ij) return LLB_PDAG_ERR_ARG;
+  char buf[8u + LLB_NET_MAX_COMPS * 2u];
+  int hdr_len = snprintf(buf, 8u, "%u|", (unsigned)width);
+  if (hdr_len <= 0 || hdr_len >= 8) return LLB_PDAG_ERR_ARG;
+  size_t pos = (size_t)hdr_len;
+  for (uint16_t k = 0u; k < n_comps; k++) {
+    uint8_t i = comps_ij[(size_t)k * 2u], j = comps_ij[(size_t)k * 2u + 1u];
+    if (i >= j || j >= width) return LLB_PDAG_ERR_ARG;
+    buf[pos++] = HEX[i & 0x0fu];
+    buf[pos++] = HEX[j & 0x0fu];
+  }
+  llb_cid_from_domain("llb.c6_arena.net.v1", buf, pos, out_cid);
+  return LLB_PDAG_OK;
+}
+
+static inline void llb_network_goal_compute_cid(const LlbNetworkGoalSpec* s, LlbCid* out_goal_cid) {
+  uint8_t buf[46u + LLB_NET_MAX_COMPS * 2u];
+  uint16_t nc = (s->n_comps <= LLB_NET_MAX_COMPS) ? s->n_comps : (uint16_t)LLB_NET_MAX_COMPS;
+  memcpy(buf, s->problem_cid.bytes, 32u);
+  oecp2_put_u16_le(buf + 32u, s->width);
+  oecp2_put_u16_le(buf + 34u, s->req_rank_mask);
+  oecp2_put_u16_le(buf + 36u, s->target_comps);
+  oecp2_put_u16_le(buf + 38u, s->max_comps);
+  oecp2_put_u32_le(buf + 40u, s->family_id);
+  oecp2_put_u16_le(buf + 44u, nc);
+  if (nc > 0u) memcpy(buf + 46u, s->comps_ij, (size_t)nc * 2u);
+  llb_cid_from_domain("oecp2.proof_goal.network.v2", buf, 46u + (size_t)nc * 2u, out_goal_cid);
+}
+
+static inline uint16_t llb_network_depth_c11(uint16_t width, const uint8_t* comps_ij, uint16_t n_comps) {
+  uint16_t wd[LLB_NET_MAX_WIDTH] = {0}, max_d = 0u;
+  (void)width;
+  for (uint16_t k = 0u; k < n_comps; k++) {
+    uint8_t i = comps_ij[(size_t)k * 2u], j = comps_ij[(size_t)k * 2u + 1u];
+    uint16_t d = (uint16_t)((wd[i] >= wd[j] ? wd[i] : wd[j]) + 1u);
+    wd[i] = wd[j] = d;
+    if (d > max_d) max_d = d;
+  }
+  return max_d;
+}
+
+static inline void llb_network_eval_single_c11(
+    uint16_t width, uint16_t req_rank_mask, const uint8_t* comps_ij, uint16_t n_comps,
+    uint16_t input_mask, uint16_t* out_exp_mask, uint16_t* out_obs_mask) {
+  uint16_t st = input_mask;
+  for (uint16_t k = 0u; k < n_comps; k++) {
+    uint8_t i = comps_ij[(size_t)k * 2u], j = comps_ij[(size_t)k * 2u + 1u];
+    if (((st >> i) & 1u) > ((st >> j) & 1u)) st ^= (uint16_t)((1u << i) | (1u << j));
+  }
+  unsigned ones = 0u;
+  for (uint16_t w = 0u; w < width; w++) ones += (unsigned)((input_mask >> w) & 1u);
+  uint16_t exp_m = 0u, obs_m = 0u;
+  for (uint16_t r = 0u; r < width; r++) {
+    if (((req_rank_mask >> r) & 1u) == 0u) continue;
+    if (r >= (uint16_t)(width - ones)) exp_m |= (uint16_t)(1u << r);
+    if ((st >> r) & 1u) obs_m |= (uint16_t)(1u << r);
+  }
+  *out_exp_mask = exp_m;
+  *out_obs_mask = obs_m;
+}
+
+static inline int llb_network_eval_bitparallel_c11(
+    uint16_t width, uint16_t req_rank_mask, const uint8_t* comps_ij, uint16_t n_comps) {
+  uint32_t total = 1u << width, n_words = (total + 63u) >> 6;
+  uint64_t wires[LLB_NET_MAX_WIDTH][64], ref_r[LLB_NET_MAX_WIDTH][64];
+  memset(wires, 0, sizeof(wires));
+  memset(ref_r, 0, sizeof(ref_r));
+  for (uint32_t m = 0u; m < total; m++) {
+    uint32_t widx = m >> 6;
+    uint64_t bit = 1ULL << (m & 63u);
+    unsigned ones = 0u;
+    for (uint16_t w = 0u; w < width; w++)
+      if ((m >> w) & 1u) { wires[w][widx] |= bit; ones++; }
+    for (uint16_t r = (uint16_t)(width - ones); r < width; r++) ref_r[r][widx] |= bit;
+  }
+  for (uint16_t k = 0u; k < n_comps; k++) {
+    uint8_t i = comps_ij[(size_t)k * 2u], j = comps_ij[(size_t)k * 2u + 1u];
+    for (uint32_t widx = 0u; widx < n_words; widx++) {
+      uint64_t a = wires[i][widx], b = wires[j][widx];
+      wires[i][widx] = a & b;
+      wires[j][widx] = a | b;
+    }
+  }
+  for (uint32_t widx = 0u; widx < n_words; widx++)
+    for (uint16_t r = 0u; r < width; r++)
+      if (((req_rank_mask >> r) & 1u) != 0u && (wires[r][widx] ^ ref_r[r][widx]) != 0ULL) return 0;
+  return 1;
+}
+
+static inline void llb_network_pack_witness_body(
+    const LlbCid* cand_cid, uint16_t inp_m, uint16_t exp_m, uint16_t obs_m,
+    uint16_t req_m, uint16_t n_comps, uint16_t depth, uint32_t flags,
+    uint8_t out_body[LLB_PWIT_BODY_WIRE_BYTES]) {
+  memcpy(out_body, cand_cid->bytes, 32u);
+  oecp2_put_u16_le(out_body + 32u, inp_m);
+  oecp2_put_u16_le(out_body + 34u, exp_m);
+  oecp2_put_u16_le(out_body + 36u, obs_m);
+  oecp2_put_u16_le(out_body + 38u, req_m);
+  oecp2_put_u16_le(out_body + 40u, n_comps);
+  oecp2_put_u16_le(out_body + 42u, depth);
+  oecp2_put_u32_le(out_body + 44u, flags);
+}
+
+static inline int llb_check_network_witness(
+    const LlbNetworkGoalSpec* s, uint32_t checker_kind, uint64_t claimed_id,
+    uint32_t ev_kind, const uint8_t* w, uint32_t payload_len) {
+  if (!s || !w || payload_len != LLB_PWIT_CERT_WIRE_BYTES) return (int)LLB_CHK_REJECT;
+  uint16_t max_c = (s->max_comps == 0u || s->max_comps > LLB_NET_MAX_COMPS) ? LLB_NET_MAX_COMPS : s->max_comps;
+  if (s->width < 2u || s->width > LLB_NET_MAX_WIDTH || s->n_comps > max_c) return (int)LLB_CHK_REJECT;
+  LlbCid cand_cid;
+  if (llb_network_candidate_compute_cid(s->width, s->comps_ij, s->n_comps, &cand_cid) != LLB_PDAG_OK)
+    return (int)LLB_CHK_REJECT;
+  if (memcmp(w, cand_cid.bytes, 32u) != 0 || claimed_id != oecp2_get_u64_le(cand_cid.bytes))
+    return (int)LLB_CHK_REJECT;
+  uint16_t inp_m = oecp2_get_u16_le(w + 32u), exp_m = oecp2_get_u16_le(w + 34u),
+           obs_m = oecp2_get_u16_le(w + 36u), req_m = oecp2_get_u16_le(w + 38u),
+           n_c   = oecp2_get_u16_le(w + 40u), dep   = oecp2_get_u16_le(w + 42u);
+  uint32_t flags = oecp2_get_u32_le(w + 44u);
+  if (req_m != s->req_rank_mask || n_c != s->n_comps ||
+      dep != llb_network_depth_c11(s->width, s->comps_ij, s->n_comps) ||
+      flags != ((s->family_id << 8) | (uint32_t)s->width))
+    return (int)LLB_CHK_REJECT;
+  if (checker_kind == (uint32_t)LLB_CHK_NETWORK_CORRECT) {
+    if (ev_kind != (uint32_t)LLB_EV_VERIFIED_SUPPORT || inp_m || exp_m || obs_m) return (int)LLB_CHK_REJECT;
+    return llb_network_eval_bitparallel_c11(s->width, s->req_rank_mask, s->comps_ij, s->n_comps)
+             ? (int)LLB_CHK_OK : (int)LLB_CHK_REJECT;
+  }
+  if (checker_kind == (uint32_t)LLB_CHK_NETWORK_COUNTEREXAMPLE) {
+    if (ev_kind != (uint32_t)LLB_EV_MATH_REFUTATION || (uint32_t)inp_m >= (1u << s->width))
+      return (int)LLB_CHK_REJECT;
+    uint16_t true_exp = 0u, true_obs = 0u;
+    llb_network_eval_single_c11(s->width, s->req_rank_mask, s->comps_ij, s->n_comps,
+                                inp_m, &true_exp, &true_obs);
+    return (true_exp != true_obs && exp_m == true_exp && obs_m == true_obs)
+             ? (int)LLB_CHK_OK : (int)LLB_CHK_REJECT;
+  }
+  return (int)LLB_CHK_REJECT;
+}
+
 // ============================================================================
 // 5. Backward Proof Obligation DAG & O(|V|+|E|) Ready-Queue Propagator
 // ============================================================================
@@ -1300,6 +1460,7 @@ typedef struct {
   LlbRecurrenceGoalSpec     rec_spec;
   LlbPatchBuildGoalSpec     patch_spec;
   LlbCounterexampleGoalSpec cex_spec;
+  LlbNetworkGoalSpec        net_spec;
   LlbEvidenceStore          evidence;          // Strictly partitioned by (goal_cid, world_cid)!
 } LlbProofGoal;
 
@@ -1706,6 +1867,28 @@ static inline int llb_pdag_add_counterexample_goal(LlbProofDag* dag,
   return LLB_PDAG_OK;
 }
 
+static inline int llb_pdag_add_network_goal(LlbProofDag* dag,
+                                            const LlbNetworkGoalSpec* spec,
+                                            uint32_t checker_kind,
+                                            const LlbCid* world_cid,
+                                            uint64_t expected_world_id,
+                                            uint32_t* out_goal_id) {
+  if (!spec) return LLB_PDAG_ERR_ARG;
+  if (checker_kind != (uint32_t)LLB_CHK_NETWORK_CORRECT &&
+      checker_kind != (uint32_t)LLB_CHK_NETWORK_COUNTEREXAMPLE) {
+    return LLB_PDAG_ERR_ARG;
+  }
+  LlbCid gcid;
+  llb_network_goal_compute_cid(spec, &gcid);
+  uint32_t gid = 0u;
+  int rc = llb_pdag_register_goal_common(dag, &gcid, world_cid, expected_world_id,
+                                         checker_kind, &gid);
+  if (rc != LLB_PDAG_OK) return rc;
+  dag->goals[gid].net_spec = *spec;
+  if (out_goal_id) *out_goal_id = gid;
+  return LLB_PDAG_OK;
+}
+
 static inline int llb_pdag_add_composite_goal(LlbProofDag* dag,
                                               const char* goal_name,
                                               const LlbCid* world_cid,
@@ -1864,6 +2047,11 @@ static inline int llb_pdag_check_goal_witness(const LlbProofGoal* g,
     case LLB_CHK_COUNTEREXAMPLE_REFUTE:
       return llb_check_counterexample_refute(&g->cex_spec, env->ev.claim_id, env->ev.kind,
                                              env->witness_payload, env->payload_len);
+    case LLB_CHK_NETWORK_CORRECT:
+    case LLB_CHK_NETWORK_COUNTEREXAMPLE:
+      return llb_check_network_witness(&g->net_spec, g->checker_kind,
+                                       env->ev.claim_id, env->ev.kind,
+                                       env->witness_payload, env->payload_len);
     default:
       return 0;
   }

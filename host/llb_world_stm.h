@@ -53,6 +53,8 @@ extern "C" {
 #define LLB_WSTM_MAX_WRITES    256
 #define LLB_WSTM_MAX_NEWDIRS   512
 #define LLB_WSTM_JOURNAL_MAGIC 0x5753544d4a4e4c31ULL /* "WSTMJNL1" */
+#define LLB_WSTM_STATE_MAGIC   0x5753544d53543032ULL /* "WSTMST02" */
+#define LLB_WSTM_STATE_VERSION 2u
 
 enum {
   LLB_WSTM_COW_AUTO     = 0,
@@ -264,6 +266,33 @@ static inline int llb_wstm_join_path(char* dst, size_t cap, const char* base, co
   return 0;
 }
 
+static inline int llb_wstm_fsync_dir(const char* dir_path) {
+  if (!dir_path) { errno = EINVAL; return -1; }
+  int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (dfd < 0) return -1;
+  int rc = fsync(dfd);
+  int sv_err = errno;
+  close(dfd);
+  errno = sv_err;
+  return rc;
+}
+
+static inline int llb_wstm_fsync_parent_of(const char* fullpath) {
+  const char* slash = strrchr(fullpath, '/');
+  char pdir[LLB_WSTM_MAX_FULLPATH];
+  if (!slash) {
+    memcpy(pdir, ".", 2u);
+  } else if (slash == fullpath) {
+    memcpy(pdir, "/", 2u);
+  } else {
+    size_t plen = (size_t)(slash - fullpath);
+    if (plen >= sizeof pdir) return -1;
+    memcpy(pdir, fullpath, plen);
+    pdir[plen] = '\0';
+  }
+  return llb_wstm_fsync_dir(pdir);
+}
+
 static inline int llb_wstm_mkdir_p(const char* dir) {
   char tmp[LLB_WSTM_MAX_FULLPATH];
   size_t len = strlen(dir);
@@ -272,11 +301,19 @@ static inline int llb_wstm_mkdir_p(const char* dir) {
   for (size_t i = 1; i < len; i++) {
     if (tmp[i] == '/') {
       tmp[i] = '\0';
-      if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+      if (mkdir(tmp, 0755) == 0) {
+        if (llb_wstm_fsync_parent_of(tmp) != 0) return -1;
+      } else if (errno != EEXIST) {
+        return -1;
+      }
       tmp[i] = '/';
     }
   }
-  if (mkdir(tmp, 0755) != 0 && errno != EEXIST) return -1;
+  if (mkdir(tmp, 0755) == 0) {
+    if (llb_wstm_fsync_parent_of(tmp) != 0) return -1;
+  } else if (errno != EEXIST) {
+    return -1;
+  }
   return 0;
 }
 
@@ -338,7 +375,16 @@ static inline int llb_wstm_resolve_parent_at(
 
     int next_dfd = openat(cur_dfd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (next_dfd < 0 && create_dirs && errno == ENOENT) {
-      if (mkdirat(cur_dfd, comp, 0755) == 0 || errno == EEXIST) {
+      int mrc = mkdirat(cur_dfd, comp, 0755);
+      if (mrc == 0) {
+        if (fsync(cur_dfd) != 0) {
+          int sv = errno;
+          close(cur_dfd);
+          errno = sv;
+          return -1;
+        }
+        next_dfd = openat(cur_dfd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      } else if (errno == EEXIST) {
         next_dfd = openat(cur_dfd, comp, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
       }
     }
@@ -581,25 +627,20 @@ static inline int llb_wstm_rm_rf(const char* path) {
   return rc;
 }
 
-static inline int llb_wstm_fsync_parent_of(const char* fullpath) {
-  const char* slash = strrchr(fullpath, '/');
-  char pdir[LLB_WSTM_MAX_FULLPATH];
-  if (!slash) {
-    memcpy(pdir, ".", 2u);
-  } else if (slash == fullpath) {
-    memcpy(pdir, "/", 2u);
-  } else {
-    size_t plen = (size_t)(slash - fullpath);
-    if (plen >= sizeof pdir) return -1;
-    memcpy(pdir, fullpath, plen);
-    pdir[plen] = '\0';
+static inline int llb_wstm_retire_dir_durable(const char* meta_dir, const char* dir_path) {
+  struct stat st;
+  if (lstat(dir_path, &st) != 0) return (errno == ENOENT) ? 0 : -1;
+  char detached[LLB_WSTM_MAX_FULLPATH];
+  int n = snprintf(detached, sizeof detached, "%s/.wstm.retire.%ld.%llu",
+                   meta_dir, (long)getpid(), (unsigned long long)llb_wstm_next_seq());
+  if (n <= 0 || (size_t)n >= sizeof detached) return -1;
+  if (rename(dir_path, detached) != 0) {
+    if (errno == ENOENT) return 0;
+    return -1;
   }
-  int dfd = open(pdir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-  if (dfd < 0) return -1;
-  int rc = fsync(dfd);
-  int sv_err = errno;
-  close(dfd);
-  errno = sv_err;
+  if (llb_wstm_fsync_dir(meta_dir) != 0) return -1;
+  int rc = llb_wstm_rm_rf(detached);
+  if (llb_wstm_fsync_dir(meta_dir) != 0) rc = -1;
   return rc;
 }
 
@@ -778,10 +819,11 @@ static inline int llb_wstm_copy_file_cow(
     }
     if (err) break;
   }
-  if (fchmod(dfd, (mode_t)eff_mode) != 0) err = 1;
+  if (fchmod(dfd, (mode_t)eff_mode) != 0 || fsync(dfd) != 0) err = 1;
   if (close(dfd) != 0) err = 1;
   close(sfd);
   if (r < 0 || err) { unlink(dst_path); return -1; }
+  if (llb_wstm_fsync_parent_of(dst_path) != 0) return -1;
   return 0;
 }
 
@@ -964,12 +1006,16 @@ static inline int llb_wstm_inspect_entry_at(
 }
 
 typedef struct {
+  uint64_t magic;
+  uint32_t version;
+  uint32_t reserved;
   uint64_t world_epoch;
   uint8_t  world_cid[32];
   uint64_t txn_counter;
   uint64_t commit_fast_count;
   uint64_t commit_merged_count;
   uint64_t abort_count;
+  uint8_t  record_sha256[32];
 } LlbWorldStateDisk;
 
 typedef struct {
@@ -980,9 +1026,12 @@ typedef struct {
   char branches_dir[LLB_WSTM_MAX_FULLPATH];
   char journal_dir[LLB_WSTM_MAX_FULLPATH];
   char journal_path[LLB_WSTM_MAX_FULLPATH];
-  int  preferred_cow_mode;      // LLB_WSTM_COW_AUTO / FICLONE / HARDLINK
-  int  fail_at_publish_step;    // 0 = off; 1..K = after write i; K+1 = Merkle; K+2 = state-write
-  int  sigkill_at_publish_step; // 0 = off; 1..K+1 = raise(SIGKILL) mid-publication for crash test
+  char commits_dir[LLB_WSTM_MAX_FULLPATH];
+  int  preferred_cow_mode;             // LLB_WSTM_COW_AUTO / FICLONE / HARDLINK
+  int  coordinated_mode;               // 1 = yield journal recovery to LlbOmegaTx coordinator
+  int  fail_at_publish_step;           // 0 = off; 1..K = after write i; K+1 = Merkle; K+2 = state-write
+  int  sigkill_at_publish_step;        // 0 = off; 1..K+1 = raise(SIGKILL) mid-publication for crash test
+  int  sigkill_during_undo_after_step; // 0 = off; N = raise(SIGKILL) after rolling back N entries
 } LlbWorldStm;
 
 typedef struct {
@@ -1040,16 +1089,72 @@ typedef struct {
   char                created_dirs[LLB_WSTM_MAX_NEWDIRS][LLB_WSTM_MAX_PATH];
 } LlbWstmJournalDisk;
 
-static inline int llb_wstm_state_read(const LlbWorldStm* w, LlbWorldStateDisk* out) {
+static inline void llb_wstm_put_u64_le(uint8_t dst[8], uint64_t v) {
+  for (int i = 0; i < 8; i++) dst[i] = (uint8_t)((v >> (i * 8)) & 0xffu);
+}
+
+static inline void llb_wstm_put_u32_le(uint8_t dst[4], uint32_t v) {
+  for (int i = 0; i < 4; i++) dst[i] = (uint8_t)((v >> (i * 8)) & 0xffu);
+}
+
+static inline void llb_wstm_state_compute_hash(const LlbWorldStateDisk* st, uint8_t out[32]) {
+  LlbWstmSha256 ctx;
+  llb_wstm_sha256_init(&ctx);
+  uint8_t b8[8], b4[4];
+  llb_wstm_sha256_update(&ctx, "WSTM-STATE-v2", 13u);
+  llb_wstm_put_u64_le(b8, st->magic);               llb_wstm_sha256_update(&ctx, b8, 8u);
+  llb_wstm_put_u32_le(b4, st->version);             llb_wstm_sha256_update(&ctx, b4, 4u);
+  llb_wstm_put_u32_le(b4, st->reserved);            llb_wstm_sha256_update(&ctx, b4, 4u);
+  llb_wstm_put_u64_le(b8, st->world_epoch);         llb_wstm_sha256_update(&ctx, b8, 8u);
+  llb_wstm_sha256_update(&ctx, st->world_cid, 32u);
+  llb_wstm_put_u64_le(b8, st->txn_counter);         llb_wstm_sha256_update(&ctx, b8, 8u);
+  llb_wstm_put_u64_le(b8, st->commit_fast_count);   llb_wstm_sha256_update(&ctx, b8, 8u);
+  llb_wstm_put_u64_le(b8, st->commit_merged_count); llb_wstm_sha256_update(&ctx, b8, 8u);
+  llb_wstm_put_u64_le(b8, st->abort_count);         llb_wstm_sha256_update(&ctx, b8, 8u);
+  llb_wstm_sha256_final(&ctx, out);
+}
+
+// Returns 0 on valid checksummed state, 1 if ENOENT (absent), -1 if corrupt/unreadable.
+static inline int llb_wstm_state_read_ex(const LlbWorldStm* w, LlbWorldStateDisk* out) {
+  if (!w || !out) return -1;
   int fd = open(w->state_path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-  if (fd < 0) return -1;
-  ssize_t r = read(fd, out, sizeof *out);
+  if (fd < 0) return (errno == ENOENT) ? 1 : -1;
+  struct stat fst;
+  if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size != (off_t)sizeof(*out)) {
+    close(fd);
+    return -1;
+  }
+  size_t need = sizeof(*out), got = 0u;
+  uint8_t* dst = (uint8_t*)out;
+  while (got < need) {
+    ssize_t r = read(fd, dst + got, need - got);
+    if (r < 0) { if (errno == EINTR) continue; close(fd); return -1; }
+    if (r == 0) break;
+    got += (size_t)r;
+  }
   close(fd);
-  return (r == (ssize_t)sizeof *out) ? 0 : -1;
+  if (got != need || out->magic != LLB_WSTM_STATE_MAGIC ||
+      out->version != LLB_WSTM_STATE_VERSION || out->world_epoch == 0ULL) {
+    return -1;
+  }
+  uint8_t exp_hash[32];
+  llb_wstm_state_compute_hash(out, exp_hash);
+  if (memcmp(exp_hash, out->record_sha256, 32u) != 0) return -1;
+  return 0;
+}
+
+static inline int llb_wstm_state_read(const LlbWorldStm* w, LlbWorldStateDisk* out) {
+  return (llb_wstm_state_read_ex(w, out) == 0) ? 0 : -1;
 }
 
 static inline int llb_wstm_state_write(const LlbWorldStm* w, const LlbWorldStateDisk* st) {
-  return llb_wstm_write_file_atomic(w->state_path, st, sizeof *st, 0644u);
+  if (!w || !st || st->world_epoch == 0ULL) return -1;
+  LlbWorldStateDisk sealed = *st;
+  sealed.magic    = LLB_WSTM_STATE_MAGIC;
+  sealed.version  = LLB_WSTM_STATE_VERSION;
+  sealed.reserved = 0u;
+  llb_wstm_state_compute_hash(&sealed, sealed.record_sha256);
+  return llb_wstm_write_file_atomic(w->state_path, &sealed, sizeof sealed, 0644u);
 }
 
 // Replay undo journal in reverse order (`n_entries - 1 .. 0`, then `created_dirs` `n_created_dirs - 1 .. 0`)!
@@ -1059,14 +1164,21 @@ static inline int llb_wstm_journal_rollback_locked(
   if (base_dfd < 0) return -1;
   int rc = 0;
 
+  int rolled = 0;
   for (int i = (int)jnl->n_entries - 1; i >= 0; i--) {
     const LlbWstmJournalEntry* je = &jnl->entries[i];
     if (!je->had_preimage) {
       int pfd = -1;
       char leaf[LLB_WSTM_MAX_PATH];
       if (llb_wstm_resolve_parent_at(base_dfd, je->rel_path, 0, &pfd, leaf) == 0) {
-        if (unlinkat(pfd, leaf, 0) != 0 && errno != ENOENT) rc = -1;
+        if (unlinkat(pfd, leaf, 0) == 0) {
+          if (fsync(pfd) != 0) rc = -1;
+        } else if (errno != ENOENT) {
+          rc = -1;
+        }
         close(pfd);
+      } else if (errno != ENOENT) {
+        rc = -1;
       }
     } else {
       char undo_path[LLB_WSTM_MAX_FULLPATH];
@@ -1126,6 +1238,11 @@ static inline int llb_wstm_journal_rollback_locked(
         }
       }
     }
+    rolled++;
+    // Astra Round 2 §2.6: True mid-UNDO SIGKILL hook fires *after* N entries have actually rolled back!
+    if (w->sigkill_during_undo_after_step > 0 && rolled == w->sigkill_during_undo_after_step) {
+      raise(SIGKILL);
+    }
   }
 
   // Remove any parent directories newly created during the aborted publication (deepest-first!)
@@ -1133,10 +1250,14 @@ static inline int llb_wstm_journal_rollback_locked(
     int pfd = -1;
     char leaf[LLB_WSTM_MAX_PATH];
     if (llb_wstm_resolve_parent_at(base_dfd, jnl->created_dirs[d], 0, &pfd, leaf) == 0) {
-      if (unlinkat(pfd, leaf, AT_REMOVEDIR) != 0 && errno != ENOENT && errno != ENOTEMPTY) {
+      if (unlinkat(pfd, leaf, AT_REMOVEDIR) == 0) {
+        if (fsync(pfd) != 0) rc = -1;
+      } else if (errno != ENOENT && errno != ENOTEMPTY) {
         rc = -1;
       }
       close(pfd);
+    } else if (errno != ENOENT) {
+      rc = -1;
     }
   }
 
@@ -1144,12 +1265,35 @@ static inline int llb_wstm_journal_rollback_locked(
   return rc;
 }
 
+static inline int llb_wstm_has_commit_records(const LlbWorldStm* w) {
+  if (!w || !w->commits_dir[0]) return 0;
+  DIR* d = opendir(w->commits_dir);
+  if (!d) return (errno == ENOENT) ? 0 : -1;
+  struct dirent* de;
+  int found = 0;
+  while ((de = readdir(d)) != NULL) {
+    size_t nl = strlen(de->d_name);
+    if (nl > 7u && strcmp(de->d_name + nl - 7u, ".commit") == 0) {
+      found = 1;
+      break;
+    }
+  }
+  closedir(d);
+  return found;
+}
+
 // Check for & recover any interrupted mid-publication undo journal while holding `world.lock`!
 static inline int llb_wstm_recover_locked(const LlbWorldStm* w) {
+  if (!w) return -1;
+  // Astra Ceiling 6.0 §5.1 / Round 2 §2.6: Coordinated recovery takes strict priority!
+  // Never let standalone recovery independently undo a coordinator-managed workspace.
+  if (w->coordinated_mode) return 0;
+  if (llb_wstm_has_commit_records(w) != 0) return -1;
+
   struct stat jst;
   if (lstat(w->journal_path, &jst) != 0) {
     if (errno == ENOENT) {
-      (void)llb_wstm_rm_rf(w->journal_dir);
+      (void)llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir);
       return 0;
     }
     return -1;
@@ -1177,7 +1321,7 @@ static inline int llb_wstm_recover_locked(const LlbWorldStm* w) {
   }
 
   LlbWorldStateDisk cur_st;
-  int have_st = (llb_wstm_state_read(w, &cur_st) == 0);
+  int have_st = (llb_wstm_state_read_ex(w, &cur_st) == 0);
   int rc = 0;
 
   // `world_state.bin` atomic rename (`epoch -> epoch + 1`) is the linearizable commit point:
@@ -1199,7 +1343,7 @@ static inline int llb_wstm_recover_locked(const LlbWorldStm* w) {
 
   free(jnl);
   if (rc == 0) {
-    (void)llb_wstm_rm_rf(w->journal_dir);
+    if (llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir) != 0) rc = -1;
   }
   return rc;
 }
@@ -1238,7 +1382,7 @@ static inline int llb_wstm_recover(const LlbWorldStm* w) {
   return 0;
 }
 
-static inline int llb_wstm_init(
+static inline int llb_wstm_bind_paths(
     LlbWorldStm* w, const char* base_dir, const char* meta_dir, int preferred_cow_mode) {
   if (!w || !base_dir || !meta_dir) return -1;
   memset(w, 0, sizeof *w);
@@ -1249,22 +1393,56 @@ static inline int llb_wstm_init(
       llb_wstm_cat_path(w->state_path,   sizeof w->state_path,   meta_dir, "/world_state.bin") != 0 ||
       llb_wstm_cat_path(w->branches_dir, sizeof w->branches_dir, meta_dir, "/branches") != 0 ||
       llb_wstm_cat_path(w->journal_dir,  sizeof w->journal_dir,  meta_dir, "/journal") != 0 ||
-      llb_wstm_cat_path(w->journal_path, sizeof w->journal_path, meta_dir, "/journal/journal.bin") != 0) {
+      llb_wstm_cat_path(w->journal_path, sizeof w->journal_path, meta_dir, "/journal/journal.bin") != 0 ||
+      llb_wstm_cat_path(w->commits_dir,  sizeof w->commits_dir,  meta_dir, "/commits") != 0) {
     return -1;
   }
   if (llb_wstm_mkdir_p(w->base_dir) != 0 ||
       llb_wstm_mkdir_p(w->meta_dir) != 0 ||
       llb_wstm_mkdir_p(w->branches_dir) != 0) return -1;
+  return 0;
+}
+
+// Monotonic open-or-genesis initialization (Astra Ceiling 6.0 §5.2):
+//   - Existing validated `world_state.bin` -> replays pending journal, verifies `base_dir` Merkle
+//     CID, and PRESERVES persisted `world_epoch` + counters (never rewinds epoch to 1!).
+//   - Absent `world_state.bin` -> refuses if coordinator commits exist; otherwise creates genesis
+//     at `world_epoch = 1ULL`.
+//   - Corrupt/unreadable `world_state.bin` -> fails closed (`-1`).
+static inline int llb_wstm_open_or_init(
+    LlbWorldStm* w, const char* base_dir, const char* meta_dir, int preferred_cow_mode) {
+  if (llb_wstm_bind_paths(w, base_dir, meta_dir, preferred_cow_mode) != 0) return -1;
 
   int lfd = llb_wstm_lock_raw(w);
   if (lfd < 0) return -1;
-  // Astra Round 3B §6: Replay & restore any pre-existing uncommitted journal BEFORE re-initializing
-  // (never unlink an active undo journal blindly)!
   if (llb_wstm_recover_locked(w) != 0) {
     llb_wstm_unlock(lfd);
     return -1;
   }
+
   LlbWorldStateDisk st;
+  int src = llb_wstm_state_read_ex(w, &st);
+  if (src == 0) {
+    uint8_t actual_cid[32];
+    if (llb_wstm_merkle_dir(w->base_dir, actual_cid) != 0 ||
+        memcmp(actual_cid, st.world_cid, 32u) != 0) {
+      llb_wstm_unlock(lfd);
+      return -1;
+    }
+    llb_wstm_unlock(lfd);
+    return 0;
+  }
+  if (src < 0) {
+    llb_wstm_unlock(lfd);
+    return -1;
+  }
+
+  // `world_state.bin` is genuinely absent (`ENOENT`): refuse if coordinator commits already exist!
+  if (llb_wstm_has_commit_records(w) != 0) {
+    llb_wstm_unlock(lfd);
+    return -1;
+  }
+
   memset(&st, 0, sizeof st);
   if (llb_wstm_merkle_dir(w->base_dir, st.world_cid) != 0) {
     llb_wstm_unlock(lfd);
@@ -1274,6 +1452,11 @@ static inline int llb_wstm_init(
   int rc = llb_wstm_state_write(w, &st);
   llb_wstm_unlock(lfd);
   return rc;
+}
+
+static inline int llb_wstm_init(
+    LlbWorldStm* w, const char* base_dir, const char* meta_dir, int preferred_cow_mode) {
+  return llb_wstm_open_or_init(w, base_dir, meta_dir, preferred_cow_mode);
 }
 
 static inline int llb_wstm_fork(
@@ -1680,53 +1863,88 @@ static inline int llb_wstm_journal_plan_new_dirs(
   return 0;
 }
 
-// Validate R_set + W_set + Staging Integrity under cross-process flock, journal pre-images, & publish!
-static inline int llb_wstm_validate_and_commit(
-    const LlbWorldStm* w, LlbWorldTxn* txn, LlbWorldConflict* out_res) {
-  if (!w || !txn || !txn->active) return LLB_WSTM_ABORT_IO_ERROR;
+// ============================================================================
+// Two-Phase Locked WorldSTM Operations (Astra Ceiling 6.0 §§5.1-5.7)
+//   Separates validation + durable undo-journal staging (`llb_wstm_prepare_locked`),
+//   anchored filesystem application (`llb_wstm_apply_prepared_locked`),
+//   state-install & durable journal retirement (`llb_wstm_commit_prepared_locked`),
+//   and non-destructive undo rollback (`llb_wstm_rollback_prepared_locked`),
+//   allowing `LlbOmegaTx` to place the single global commit decision record
+//   between `apply` and `commit_prepared` while keeping standalone
+//   `llb_wstm_validate_and_commit()` 100% compatible!
+// ============================================================================
+
+typedef struct {
+  int                 base_dfd;
+  int                 branch_dfd;
+  int                 is_fast;
+  int                 journal_activated;
+  LlbWorldStateDisk   prev_state;
+  uint8_t             applied_world_cid[32];
+  LlbWstmJournalDisk* jnl;
+} LlbWstmPrepared;
+
+static inline void llb_wstm_prepared_init(LlbWstmPrepared* p) {
+  if (!p) return;
+  memset(p, 0, sizeof *p);
+  p->base_dfd   = -1;
+  p->branch_dfd = -1;
+}
+
+static inline void llb_wstm_prepared_release(LlbWstmPrepared* p) {
+  if (!p) return;
+  free(p->jnl);
+  p->jnl = NULL;
+  if (p->branch_dfd >= 0) { close(p->branch_dfd); p->branch_dfd = -1; }
+  if (p->base_dfd >= 0)   { close(p->base_dfd);   p->base_dfd   = -1; }
+}
+
+// Phase 1 (caller holds `world.lock`): validate staging, R_set/W_set (with ABA-safe epoch+CID
+// `is_fast`), stage durable non-destructive `undo_*` preimages + `fsync(journal_dir)`, and
+// atomically activate `journal.bin` BEFORE any mutation of `base_dir`!
+static inline int llb_wstm_prepare_locked(
+    const LlbWorldStm* w, const LlbWorldTxn* txn, const LlbWorldStateDisk* st,
+    LlbWstmPrepared* p, LlbWorldConflict* out_res) {
+  if (!w || !txn || !txn->active || !st || !p) return LLB_WSTM_ABORT_IO_ERROR;
+  llb_wstm_prepared_init(p);
+  p->prev_state = *st;
+
   LlbWorldConflict res;
   memset(&res, 0, sizeof res);
+  res.committed_epoch = st->world_epoch;
+  memcpy(res.committed_world_cid, st->world_cid, 32u);
+  res.nogood_premise_mask = txn->premise_mask;
 
-  int lfd = llb_wstm_lock(w);
-  if (lfd < 0) return LLB_WSTM_ABORT_IO_ERROR;
-
-  LlbWorldStateDisk st;
-  if (llb_wstm_state_read(w, &st) != 0) {
-    llb_wstm_unlock(lfd);
-    return LLB_WSTM_ABORT_IO_ERROR;
-  }
-  res.committed_epoch = st.world_epoch;
-  memcpy(res.committed_world_cid, st.world_cid, 32);
-
-  int branch_dfd = llb_wstm_open_root_dir(txn->branch_dir);
-  int base_dfd   = llb_wstm_open_root_dir(w->base_dir);
-  LlbWstmJournalDisk* jnl = NULL;
-  int is_fast = 0;
-  int journal_activated = 0;
-  int rollback_ok = 1;
-  LlbWorldStateDisk new_st = st;
-  if (branch_dfd < 0 || base_dfd < 0) {
+  if (st->world_epoch == 0ULL || st->world_epoch == UINT64_MAX) {
     res.status = LLB_WSTM_ABORT_IO_ERROR;
-    goto fail_abort;
+    if (out_res) *out_res = res;
+    return res.status;
+  }
+
+  p->branch_dfd = llb_wstm_open_root_dir(txn->branch_dir);
+  p->base_dfd   = llb_wstm_open_root_dir(w->base_dir);
+  if (p->branch_dfd < 0 || p->base_dfd < 0) {
+    res.status = LLB_WSTM_ABORT_IO_ERROR;
+    goto fail_prepare;
   }
 
   // 1. Comprehensively re-establish staging integrity (type, mode, size, digest, & expected absence!)
   for (int i = 0; i < txn->n_writes; i++) {
     const LlbWstmWriteEntry* we = &txn->writes[i];
     LlbWstmEntryId staged_actual;
-    if (llb_wstm_inspect_entry_at(branch_dfd, we->rel_path, &staged_actual) != 0 ||
+    if (llb_wstm_inspect_entry_at(p->branch_dfd, we->rel_path, &staged_actual) != 0 ||
         !llb_wstm_entry_id_eq(&staged_actual, &we->new_id)) {
       res.status = LLB_WSTM_ABORT_CORRUPT_STAGING;
       snprintf(res.conflict_path, sizeof res.conflict_path, "%s", we->rel_path);
-      goto fail_abort;
+      goto fail_prepare;
     }
     if (we->op == LLB_WSTM_OP_SYMLINK) {
       int spfd = -1;
       char sleaf[LLB_WSTM_MAX_PATH], lbuf[LLB_WSTM_MAX_FULLPATH];
-      if (llb_wstm_resolve_parent_at(branch_dfd, we->rel_path, 0, &spfd, sleaf) != 0) {
+      if (llb_wstm_resolve_parent_at(p->branch_dfd, we->rel_path, 0, &spfd, sleaf) != 0) {
         res.status = LLB_WSTM_ABORT_CORRUPT_STAGING;
         snprintf(res.conflict_path, sizeof res.conflict_path, "%s", we->rel_path);
-        goto fail_abort;
+        goto fail_prepare;
       }
       ssize_t ll = readlinkat(spfd, sleaf, lbuf, sizeof lbuf - 1u);
       close(spfd);
@@ -1734,106 +1952,106 @@ static inline int llb_wstm_validate_and_commit(
           memcmp(lbuf, we->link_target, (size_t)ll) != 0) {
         res.status = LLB_WSTM_ABORT_CORRUPT_STAGING;
         snprintf(res.conflict_path, sizeof res.conflict_path, "%s", we->rel_path);
-        goto fail_abort;
+        goto fail_prepare;
       }
     }
   }
 
-  // 2. Check Fast Path vs Concurrent Commutative Merge Validation!
-  is_fast = (memcmp(st.world_cid, txn->base_world_cid, 32) == 0);
-  if (!is_fast) {
-    // 2a. Validate ALL R_set entries (full typed identity for files/symlinks/absent & directory listings!)
+  // 2. ABA-safe Fast Path check (requires BOTH `world_epoch` AND `world_cid` match!)
+  p->is_fast = (st->world_epoch == txn->base_epoch &&
+                memcmp(st->world_cid, txn->base_world_cid, 32u) == 0);
+  if (!p->is_fast) {
+    // 2a. Validate ALL R_set entries
     for (int i = 0; i < txn->n_reads; i++) {
       const LlbWstmReadEntry* re = &txn->reads[i];
       LlbWstmEntryId cur_id;
-      int irc = llb_wstm_inspect_entry_at(base_dfd, re->rel_path, &cur_id);
+      int irc = llb_wstm_inspect_entry_at(p->base_dfd, re->rel_path, &cur_id);
       if (irc != 0) {
         if (errno == ELOOP || errno == ENOTDIR) {
           res.status = re->is_dir_listing ? LLB_WSTM_ABORT_PHANTOM_DIR : LLB_WSTM_ABORT_RW_CONFLICT;
           snprintf(res.conflict_path, sizeof res.conflict_path, "%s", re->rel_path);
-          goto fail_abort;
+          goto fail_prepare;
         }
         res.status = LLB_WSTM_ABORT_IO_ERROR;
-        goto fail_abort;
+        goto fail_prepare;
       }
       if (re->is_dir_listing) {
-        // Directory listing tracks membership digest & existence (ignoring unrelated parent chmod)
         int was_dir = (re->expected_id.entry_type == LLB_WSTM_ENTRY_DIR);
         int now_dir = (cur_id.entry_type == LLB_WSTM_ENTRY_DIR);
         if (was_dir != now_dir ||
             (now_dir && memcmp(cur_id.digest, re->expected_id.digest, 32u) != 0)) {
           res.status = LLB_WSTM_ABORT_PHANTOM_DIR;
           snprintf(res.conflict_path, sizeof res.conflict_path, "%s", re->rel_path);
-          goto fail_abort;
+          goto fail_prepare;
         }
       } else {
         if (!llb_wstm_entry_id_eq(&cur_id, &re->expected_id)) {
           res.status = LLB_WSTM_ABORT_RW_CONFLICT;
           snprintf(res.conflict_path, sizeof res.conflict_path, "%s", re->rel_path);
-          goto fail_abort;
+          goto fail_prepare;
         }
       }
     }
 
-    // 2b. Validate ALL W_set entries against concurrent Write-Write races (including mode & symlink!)
+    // 2b. Validate ALL W_set entries against concurrent Write-Write races
     for (int i = 0; i < txn->n_writes; i++) {
       const LlbWstmWriteEntry* we = &txn->writes[i];
       LlbWstmEntryId cur_id;
-      int irc = llb_wstm_inspect_entry_at(base_dfd, we->rel_path, &cur_id);
+      int irc = llb_wstm_inspect_entry_at(p->base_dfd, we->rel_path, &cur_id);
       if (irc != 0) {
         if (errno == ELOOP || errno == ENOTDIR) {
           res.status = LLB_WSTM_ABORT_WW_CONFLICT;
           snprintf(res.conflict_path, sizeof res.conflict_path, "%s", we->rel_path);
-          goto fail_abort;
+          goto fail_prepare;
         }
         res.status = LLB_WSTM_ABORT_IO_ERROR;
-        goto fail_abort;
+        goto fail_prepare;
       }
       if (!llb_wstm_entry_id_eq(&cur_id, &we->base_id)) {
         res.status = LLB_WSTM_ABORT_WW_CONFLICT;
         snprintf(res.conflict_path, sizeof res.conflict_path, "%s", we->rel_path);
-        goto fail_abort;
+        goto fail_prepare;
       }
     }
   }
 
   // 3. Stage Durable Pre-Image Undo Journal BEFORE touching a single entry in `base_dir`!
-  jnl = (LlbWstmJournalDisk*)calloc(1u, sizeof(LlbWstmJournalDisk));
-  if (!jnl) {
+  p->jnl = (LlbWstmJournalDisk*)calloc(1u, sizeof(LlbWstmJournalDisk));
+  if (!p->jnl) {
     res.status = LLB_WSTM_ABORT_IO_ERROR;
-    goto fail_abort;
+    goto fail_prepare;
   }
-  jnl->magic      = LLB_WSTM_JOURNAL_MAGIC;
-  jnl->prev_state = st;
-  jnl->n_entries  = (uint32_t)txn->n_writes;
+  p->jnl->magic      = LLB_WSTM_JOURNAL_MAGIC;
+  p->jnl->prev_state = *st;
+  p->jnl->n_entries  = (uint32_t)txn->n_writes;
 
-  (void)llb_wstm_rm_rf(w->journal_dir);
-  if (llb_wstm_mkdir_p(w->journal_dir) != 0) {
+  if (llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir) != 0 ||
+      llb_wstm_mkdir_p(w->journal_dir) != 0) {
     res.status = LLB_WSTM_ABORT_IO_ERROR;
-    goto fail_abort;
+    goto fail_prepare;
   }
 
   for (int i = 0; i < txn->n_writes; i++) {
     const LlbWstmWriteEntry* we = &txn->writes[i];
-    LlbWstmJournalEntry* je = &jnl->entries[i];
+    LlbWstmJournalEntry* je = &p->jnl->entries[i];
     snprintf(je->rel_path, sizeof je->rel_path, "%s", we->rel_path);
 
     if (we->op != LLB_WSTM_OP_DELETE_FILE) {
-      if (llb_wstm_journal_plan_new_dirs(base_dfd, we->rel_path, jnl) != 0) {
+      if (llb_wstm_journal_plan_new_dirs(p->base_dfd, we->rel_path, p->jnl) != 0) {
         res.status = (errno == ENOTDIR || errno == ELOOP) ? LLB_WSTM_ABORT_WW_CONFLICT : LLB_WSTM_ABORT_IO_ERROR;
         if (res.status == LLB_WSTM_ABORT_WW_CONFLICT) {
           snprintf(res.conflict_path, sizeof res.conflict_path, "%s", we->rel_path);
         }
-        goto fail_abort;
+        goto fail_prepare;
       }
     }
 
     LlbWstmEntryId base_cur;
-    if (llb_wstm_inspect_entry_at(base_dfd, we->rel_path, &base_cur) != 0 ||
+    if (llb_wstm_inspect_entry_at(p->base_dfd, we->rel_path, &base_cur) != 0 ||
         !llb_wstm_entry_id_eq(&base_cur, &we->base_id)) {
       res.status = LLB_WSTM_ABORT_WW_CONFLICT;
       snprintf(res.conflict_path, sizeof res.conflict_path, "%s", we->rel_path);
-      goto fail_abort;
+      goto fail_prepare;
     }
 
     if (base_cur.entry_type == LLB_WSTM_ENTRY_ABSENT) {
@@ -1847,18 +2065,18 @@ static inline int llb_wstm_validate_and_commit(
       int un = snprintf(undo_path, sizeof undo_path, "%s/undo_%d", w->journal_dir, i);
       if (un <= 0 || (size_t)un >= sizeof undo_path) {
         res.status = LLB_WSTM_ABORT_IO_ERROR;
-        goto fail_abort;
+        goto fail_prepare;
       }
 
       int bpfd = -1;
       char bleaf[LLB_WSTM_MAX_PATH];
-      if (llb_wstm_resolve_parent_at(base_dfd, we->rel_path, 0, &bpfd, bleaf) != 0) {
+      if (llb_wstm_resolve_parent_at(p->base_dfd, we->rel_path, 0, &bpfd, bleaf) != 0) {
         res.status = LLB_WSTM_ABORT_IO_ERROR;
-        goto fail_abort;
+        goto fail_prepare;
       }
 
       if (base_cur.entry_type == LLB_WSTM_ENTRY_REGULAR) {
-        // Zero-copy hardlink backup when meta_dir & base_dir share filesystem; fallback to copy
+        // Hardlink backup when on same filesystem; else copy + fsync fallback
         if (linkat(bpfd, bleaf, AT_FDCWD, undo_path, 0) != 0) {
           char bp_full[LLB_WSTM_MAX_FULLPATH];
           close(bpfd);
@@ -1866,7 +2084,7 @@ static inline int llb_wstm_validate_and_commit(
           if (llb_wstm_join_path(bp_full, sizeof bp_full, w->base_dir, we->rel_path) != 0 ||
               llb_wstm_copy_file_cow(bp_full, undo_path, base_cur.mode, LLB_WSTM_COW_AUTO, NULL) != 0) {
             res.status = LLB_WSTM_ABORT_IO_ERROR;
-            goto fail_abort;
+            goto fail_prepare;
           }
         }
       } else if (base_cur.entry_type == LLB_WSTM_ENTRY_SYMLINK) {
@@ -1874,51 +2092,66 @@ static inline int llb_wstm_validate_and_commit(
         ssize_t ll = readlinkat(bpfd, bleaf, lbuf, sizeof lbuf - 1u);
         close(bpfd);
         bpfd = -1;
-        if (ll < 0) { res.status = LLB_WSTM_ABORT_IO_ERROR; goto fail_abort; }
+        if (ll < 0) { res.status = LLB_WSTM_ABORT_IO_ERROR; goto fail_prepare; }
         lbuf[ll] = '\0';
-        if (symlink(lbuf, undo_path) != 0) { res.status = LLB_WSTM_ABORT_IO_ERROR; goto fail_abort; }
+        if (symlink(lbuf, undo_path) != 0) { res.status = LLB_WSTM_ABORT_IO_ERROR; goto fail_prepare; }
       } else {
         close(bpfd);
         res.status = LLB_WSTM_ABORT_IO_ERROR;
-        goto fail_abort;
+        goto fail_prepare;
       }
       if (bpfd >= 0) close(bpfd);
     }
   }
 
-  // Activate durable undo journal atomically BEFORE mutating `base_dir`!
-  if (llb_wstm_write_file_atomic(w->journal_path, jnl, sizeof(*jnl), 0600u) != 0) {
+  // Astra Ceiling 6.0 §5.7: fsync `journal_dir` (all preimages durable) BEFORE activating `journal.bin`!
+  if (llb_wstm_fsync_dir(w->journal_dir) != 0 ||
+      llb_wstm_write_file_atomic(w->journal_path, p->jnl, sizeof(*p->jnl), 0600u) != 0) {
     res.status = LLB_WSTM_ABORT_IO_ERROR;
-    goto fail_abort;
+    goto fail_prepare;
   }
-  journal_activated = 1;
+  p->journal_activated = 1;
+  res.status = p->is_fast ? LLB_WSTM_COMMIT_FAST : LLB_WSTM_COMMIT_MERGED;
+  if (out_res) *out_res = res;
+  return 0;
 
-  // 4. Publish W_set into `base_dir` via anchored O_NOFOLLOW (with step-by-step rollback protection!)
+fail_prepare:
+  (void)llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir);
+  llb_wstm_prepared_release(p);
+  if (out_res) *out_res = res;
+  return res.status;
+}
+
+// Phase 2a (caller holds `world.lock`): apply staged `W_set` into `base_dir` via anchored O_NOFOLLOW
+// and recompute `p->applied_world_cid`. Does NOT bump `world_state.bin` or retire `journal_dir`!
+static inline int llb_wstm_apply_prepared_locked(
+    const LlbWorldStm* w, const LlbWorldTxn* txn, LlbWstmPrepared* p) {
+  if (!w || !txn || !p || !p->journal_activated || p->base_dfd < 0 || p->branch_dfd < 0) {
+    return LLB_WSTM_ABORT_IO_ERROR;
+  }
+
   for (int i = 0; i < txn->n_writes; i++) {
     const LlbWstmWriteEntry* we = &txn->writes[i];
     if (we->op == LLB_WSTM_OP_WRITE_FILE) {
       int spfd = -1, bpfd = -1;
       char sleaf[LLB_WSTM_MAX_PATH], bleaf[LLB_WSTM_MAX_PATH];
-      if (llb_wstm_resolve_parent_at(branch_dfd, we->rel_path, 0, &spfd, sleaf) != 0 ||
-          llb_wstm_resolve_parent_at(base_dfd,   we->rel_path, 1, &bpfd, bleaf) != 0) {
+      if (llb_wstm_resolve_parent_at(p->branch_dfd, we->rel_path, 0, &spfd, sleaf) != 0 ||
+          llb_wstm_resolve_parent_at(p->base_dfd,   we->rel_path, 1, &bpfd, bleaf) != 0) {
         if (spfd >= 0) close(spfd);
         if (bpfd >= 0) close(bpfd);
-        res.status = LLB_WSTM_ABORT_IO_ERROR;
-        goto fail_rollback_journal;
+        return LLB_WSTM_ABORT_IO_ERROR;
       }
       if (renameat(spfd, sleaf, bpfd, bleaf) != 0) {
         int sfd = openat(spfd, sleaf, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
         if (sfd < 0) {
           close(spfd); close(bpfd);
-          res.status = LLB_WSTM_ABORT_IO_ERROR;
-          goto fail_rollback_journal;
+          return LLB_WSTM_ABORT_IO_ERROR;
         }
         size_t fsz = (size_t)we->new_id.size;
         uint8_t* fbuf = (uint8_t*)malloc(fsz > 0u ? fsz : 1u);
         if (!fbuf) {
           close(sfd); close(spfd); close(bpfd);
-          res.status = LLB_WSTM_ABORT_IO_ERROR;
-          goto fail_rollback_journal;
+          return LLB_WSTM_ABORT_IO_ERROR;
         }
         size_t got = 0u;
         while (got < fsz) {
@@ -1934,33 +2167,31 @@ static inline int llb_wstm_validate_and_commit(
         free(fbuf);
         if (wrc != 0) {
           close(spfd); close(bpfd);
-          res.status = LLB_WSTM_ABORT_IO_ERROR;
-          goto fail_rollback_journal;
+          return LLB_WSTM_ABORT_IO_ERROR;
         }
       } else if (fsync(bpfd) != 0) {
         close(spfd); close(bpfd);
-        res.status = LLB_WSTM_ABORT_IO_ERROR;
-        goto fail_rollback_journal;
+        return LLB_WSTM_ABORT_IO_ERROR;
       }
       close(spfd);
       close(bpfd);
     } else if (we->op == LLB_WSTM_OP_SYMLINK) {
-      if (llb_wstm_symlink_atomic_at(base_dfd, we->rel_path, we->link_target) != 0) {
-        res.status = LLB_WSTM_ABORT_IO_ERROR;
-        goto fail_rollback_journal;
+      if (llb_wstm_symlink_atomic_at(p->base_dfd, we->rel_path, we->link_target) != 0) {
+        return LLB_WSTM_ABORT_IO_ERROR;
       }
     } else if (we->op == LLB_WSTM_OP_DELETE_FILE) {
       int bpfd = -1;
       char bleaf[LLB_WSTM_MAX_PATH];
-      if (llb_wstm_resolve_parent_at(base_dfd, we->rel_path, 0, &bpfd, bleaf) == 0) {
+      if (llb_wstm_resolve_parent_at(p->base_dfd, we->rel_path, 0, &bpfd, bleaf) == 0) {
         int urc = unlinkat(bpfd, bleaf, 0);
         int sv_err = errno;
         int sync_rc = (urc == 0) ? fsync(bpfd) : 0;
         close(bpfd);
         if ((urc != 0 && sv_err != ENOENT) || sync_rc != 0) {
-          res.status = LLB_WSTM_ABORT_IO_ERROR;
-          goto fail_rollback_journal;
+          return LLB_WSTM_ABORT_IO_ERROR;
         }
+      } else if (errno != ENOENT) {
+        return LLB_WSTM_ABORT_IO_ERROR;
       }
     }
 
@@ -1970,70 +2201,129 @@ static inline int llb_wstm_validate_and_commit(
     }
     if (w->fail_at_publish_step == i + 1) {
       errno = EIO;
-      res.status = LLB_WSTM_ABORT_IO_ERROR;
-      goto fail_rollback_journal;
+      return LLB_WSTM_ABORT_IO_ERROR;
     }
   }
 
-  // 5. Recompute authoritative Merkle root & atomically persist new world epoch (commit point!)
   if (w->sigkill_at_publish_step == txn->n_writes + 1) {
     raise(SIGKILL);
   }
-  new_st = st;
   if (w->fail_at_publish_step == txn->n_writes + 1 ||
-      llb_wstm_merkle_dir_fd(base_dfd, new_st.world_cid) != 0) {
+      llb_wstm_merkle_dir_fd(p->base_dfd, p->applied_world_cid) != 0) {
     errno = EIO;
-    res.status = LLB_WSTM_ABORT_IO_ERROR;
-    goto fail_rollback_journal;
+    return LLB_WSTM_ABORT_IO_ERROR;
   }
-  new_st.world_epoch++;
-  if (is_fast) new_st.commit_fast_count++;
-  else         new_st.commit_merged_count++;
-  if (w->fail_at_publish_step == txn->n_writes + 2 ||
-      llb_wstm_state_write(w, &new_st) != 0) {
-    errno = EIO;
-    res.status = LLB_WSTM_ABORT_IO_ERROR;
-    goto fail_rollback_journal;
+  return 0;
+}
+
+// Phase 2b (caller holds `world.lock`): persist `world_state.bin` and retire journal durably.
+static inline int llb_wstm_commit_prepared_locked(
+    const LlbWorldStm* w, LlbWstmPrepared* p, const LlbWorldStateDisk* new_st) {
+  if (!w || !p || !new_st) return LLB_WSTM_ABORT_IO_ERROR;
+  if (w->fail_at_publish_step == (p->jnl ? (int)p->jnl->n_entries + 2 : 2) ||
+      llb_wstm_state_write(w, new_st) != 0) {
+    return LLB_WSTM_ABORT_IO_ERROR;
+  }
+  if (llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir) != 0) {
+    return LLB_WSTM_ABORT_IO_ERROR;
+  }
+  p->journal_activated = 0;
+  llb_wstm_prepared_release(p);
+  return 0;
+}
+
+// Rollback an activated prepared journal cleanly; retains `journal_dir` if verification fails!
+// Returns 0 if rollback verified bit-exact against `prev_state.world_cid`, -1 otherwise.
+static inline int llb_wstm_abort_prepared_locked(
+    const LlbWorldStm* w, LlbWstmPrepared* p, int update_abort_state) {
+  if (!w || !p) return -1;
+  int rollback_ok = 1;
+  if (p->journal_activated) {
+    rollback_ok = 0;
+    if (p->jnl && llb_wstm_journal_rollback_locked(w, p->jnl) == 0) {
+      uint8_t verify_cid[32];
+      if (p->base_dfd >= 0 && llb_wstm_merkle_dir_fd(p->base_dfd, verify_cid) == 0 &&
+          memcmp(verify_cid, p->prev_state.world_cid, 32u) == 0) {
+        rollback_ok = 1;
+      }
+    }
+  }
+  int retire_ok = 1;
+  if (!p->journal_activated || rollback_ok) {
+    if (llb_wstm_retire_dir_durable(w->meta_dir, w->journal_dir) != 0) {
+      retire_ok = 0;
+    } else {
+      p->journal_activated = 0;
+      if (update_abort_state) {
+        LlbWorldStateDisk st_ab = p->prev_state;
+        st_ab.abort_count++;
+        if (llb_wstm_state_write(w, &st_ab) != 0) retire_ok = 0;
+      }
+    }
+  }
+  llb_wstm_prepared_release(p);
+  return (rollback_ok && retire_ok) ? 0 : -1;
+}
+
+// Standalone single-resource wrapper: validates R_set + W_set, journals pre-images, & publishes!
+static inline int llb_wstm_validate_and_commit(
+    const LlbWorldStm* w, LlbWorldTxn* txn, LlbWorldConflict* out_res) {
+  if (!w || !txn || !txn->active) return LLB_WSTM_ABORT_IO_ERROR;
+  LlbWorldConflict res;
+  memset(&res, 0, sizeof res);
+
+  int lfd = llb_wstm_lock(w);
+  if (lfd < 0) return LLB_WSTM_ABORT_IO_ERROR;
+
+  LlbWorldStateDisk st;
+  if (llb_wstm_state_read(w, &st) != 0) {
+    llb_wstm_unlock(lfd);
+    return LLB_WSTM_ABORT_IO_ERROR;
   }
 
-  // Commit succeeded! Retire undo journal, release lock, and remove branch dir.
-  (void)llb_wstm_rm_rf(w->journal_dir);
-  free(jnl);
-  close(branch_dfd);
-  close(base_dfd);
+  LlbWstmPrepared prep;
+  llb_wstm_prepared_init(&prep);
+  int prc = llb_wstm_prepare_locked(w, txn, &st, &prep, &res);
+  if (prc != 0) {
+    st.abort_count++;
+    (void)llb_wstm_state_write(w, &st);
+    llb_wstm_unlock(lfd);
+    llb_wstm_abort(txn);
+    if (out_res) *out_res = res;
+    return res.status;
+  }
+
+  if (llb_wstm_apply_prepared_locked(w, txn, &prep) != 0) {
+    res.status = LLB_WSTM_ABORT_IO_ERROR;
+    (void)llb_wstm_abort_prepared_locked(w, &prep, 1);
+    llb_wstm_unlock(lfd);
+    llb_wstm_abort(txn);
+    if (out_res) *out_res = res;
+    return res.status;
+  }
+
+  LlbWorldStateDisk new_st = st;
+  memcpy(new_st.world_cid, prep.applied_world_cid, 32u);
+  new_st.world_epoch++;
+  if (prep.is_fast) new_st.commit_fast_count++;
+  else              new_st.commit_merged_count++;
+
+  int is_fast = prep.is_fast;
+  if (llb_wstm_commit_prepared_locked(w, &prep, &new_st) != 0) {
+    res.status = LLB_WSTM_ABORT_IO_ERROR;
+    (void)llb_wstm_abort_prepared_locked(w, &prep, 1);
+    llb_wstm_unlock(lfd);
+    llb_wstm_abort(txn);
+    if (out_res) *out_res = res;
+    return res.status;
+  }
+
   llb_wstm_unlock(lfd);
   llb_wstm_abort(txn);
 
   res.status = is_fast ? LLB_WSTM_COMMIT_FAST : LLB_WSTM_COMMIT_MERGED;
   res.committed_epoch = new_st.world_epoch;
-  memcpy(res.committed_world_cid, new_st.world_cid, 32);
-  if (out_res) *out_res = res;
-  return res.status;
-
-fail_rollback_journal:
-  rollback_ok = 0;
-  if (jnl && llb_wstm_journal_rollback_locked(w, jnl) == 0) {
-    uint8_t verify_cid[32];
-    if (base_dfd >= 0 && llb_wstm_merkle_dir_fd(base_dfd, verify_cid) == 0 &&
-        memcmp(verify_cid, st.world_cid, 32u) == 0) {
-      rollback_ok = 1;
-    }
-  }
-
-fail_abort:
-  // Astra Round 3B §6: Retain `w->journal_dir` (`journal.bin` + intact `undo_*` preimages)
-  // if rollback of an activated journal did NOT verify cleanly!
-  if (!journal_activated || rollback_ok) {
-    (void)llb_wstm_rm_rf(w->journal_dir);
-    st.abort_count++;
-    (void)llb_wstm_state_write(w, &st);
-  }
-  free(jnl);
-  if (branch_dfd >= 0) close(branch_dfd);
-  if (base_dfd >= 0) close(base_dfd);
-  res.nogood_premise_mask = txn->premise_mask;
-  llb_wstm_unlock(lfd);
-  llb_wstm_abort(txn);
+  memcpy(res.committed_world_cid, new_st.world_cid, 32u);
   if (out_res) *out_res = res;
   return res.status;
 }

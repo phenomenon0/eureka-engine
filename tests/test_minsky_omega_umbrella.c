@@ -24,7 +24,8 @@ static int g_fails  = 0;
 } while (0)
 
 int main(void) {
-  U_CHECK(strcmp(llb_minsky_omega_version_tag(), "minsky-omega-v1.0-unified") == 0);
+  U_CHECK(strcmp(llb_minsky_omega_version_tag(), "minsky-omega-v1.1-c6-tx") == 0);
+  U_CHECK(LLB_MINSKY_OMEGA_HEADERS_COUNT == 14u);
   U_CHECK(sizeof(LlbContinuation) == 128u);
   U_CHECK(sizeof(Oecp2Header) == 32u);
   U_CHECK(sizeof(LlbKvView) == 320u);
@@ -181,7 +182,45 @@ int main(void) {
     U_CHECK(g4_agency_band_weight(15, 6, 24, 15.0f, 4.0f) == 1.0f);
   }
 
-  printf("PASS test_minsky_omega_umbrella (13 co-compiled headers: %d/%d checks, %d failures)\n",
+  // 7. Ceiling 6.0 LlbOmegaTx Zero-Pointer 2PC Smoke (Gemma KV-only profile)
+  {
+    char tx_root[128], tx_base[160], tx_meta[160];
+    snprintf(tx_root, sizeof tx_root, "/tmp/minsky-omega-build/c6-tx/umb_tx_%ld", (long)getpid());
+    snprintf(tx_base, sizeof tx_base, "%s/repo", tx_root);
+    snprintf(tx_meta, sizeof tx_meta, "%s/meta", tx_root);
+    llb_wstm_rm_rf(tx_root);
+    U_CHECK(llb_wstm_mkdir_p(tx_base) == 0);
+    LlbOmegaCoordConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    cfg.base_dir           = tx_base;
+    cfg.meta_dir           = tx_meta;
+    cfg.preferred_cow_mode = LLB_WSTM_COW_HARDLINK;
+    cfg.backend            = LLB_TX_BACKEND_GEMMA_KV;
+    cfg.initial_pos        = 16u;
+    cfg.initial_next_token = 42;
+    LlbOmegaCoordinator* coord = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    U_CHECK(coord != NULL);
+    if (coord) {
+      U_CHECK(llb_omega_coord_open_or_init(coord, &cfg) == LLB_TX_OK);
+      LlbOmegaBranchSpec sp;
+      memset(&sp, 0, sizeof sp);
+      sp.worker = 1u; sp.lane = 0u; sp.reserved_tokens = 8u; sp.premise_mask = 1ULL;
+      TxHandle h;
+      U_CHECK(llb_omega_tx_begin(coord, &sp, &h) == LLB_TX_OK);
+      U_CHECK(llb_omega_tx_write_file(coord, h, "ok.txt", "c6\n", 3u, 0644u) == LLB_TX_OK);
+      U_CHECK(llb_omega_tx_record_step(coord, h, 77, NULL, 0u, 2ULL) == LLB_TX_OK);
+      U_CHECK(llb_omega_tx_freeze(coord, h, 1u) == LLB_TX_OK);
+      U_CHECK(llb_omega_tx_prepare(coord, h) == LLB_TX_OK);
+      LlbOmegaReceipt rec;
+      U_CHECK(llb_omega_tx_publish(coord, h, &rec) == LLB_TX_OK);
+      U_CHECK(rec.authority.world_epoch == 2ULL && rec.authority.logical_pos == 17ULL);
+      llb_omega_coord_close(coord);
+      free(coord);
+    }
+    llb_wstm_rm_rf(tx_root);
+  }
+
+  printf("PASS test_minsky_omega_umbrella (14 co-compiled headers: %d/%d checks, %d failures)\n",
          g_checks - g_fails, g_checks, g_fails);
   return (g_fails == 0) ? 0 : 1;
 }
