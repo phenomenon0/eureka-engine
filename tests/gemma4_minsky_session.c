@@ -1149,6 +1149,7 @@ static int ses_handle_set_agency_bank(G4SuffixRuntime* sbr, G4Runtime* rt, Sessi
                                       const SessionBufs* bufs, const jv* req) {
   if (st->batch_open) { ses_error("SET_AGENCY_BANK", "open batch must be promoted or aborted first"); return -1; }
   const char* mode = g4_req_str(req, "mode", "hadamard");
+  if (!mode || !*mode) { ses_error("SET_AGENCY_BANK", "invalid mode"); return -1; }
   int B = g4_req_count(req, "B", 8);
   const jv* ja = json_get(req, "alpha");
   float alpha = (ja && ja->type == J_NUM && isfinite(ja->num)) ? (float)ja->num : 0.35f;
@@ -1184,6 +1185,7 @@ static int ses_handle_set_agency_bank(G4SuffixRuntime* sbr, G4Runtime* rt, Sessi
       int32_t pols[G4_SUFFIX_MAX_LANES];
       for (size_t i = 0; i < jlp->n; i++) {
         if (!jlp->items[i] || jlp->items[i]->type != J_NUM || !isfinite(jlp->items[i]->num) ||
+            jlp->items[i]->num < -2147483648.0 || jlp->items[i]->num > 2147483647.0 ||
             (double)(int32_t)jlp->items[i]->num != jlp->items[i]->num) { rc = -1; break; }
         pols[i] = (int32_t)jlp->items[i]->num;
       }
@@ -1210,9 +1212,14 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
   if (rt->minsky_depth != 0 || rt->paged.enabled) { ses_error("GENERATE_BATCH", "requires flat KV and depth==0"); return -1; }
   int B = g4_req_count(req, "B", 8), D = g4_req_count(req, "D", 128);
   int return_ids = g4_req_bool(req, "return_ids", 1), cap_step = -1;
+  if (B < 1 || B > G4_SUFFIX_MAX_LANES || D < 1 || D > G4_SESSION_MAX_BATCH_D || return_ids < 0 ||
+      (size_t)D > (SIZE_MAX / sizeof(int32_t)) / (size_t)B) {
+    ses_error("GENERATE_BATCH", "invalid B/D or batch horizon");
+    return -1;
+  }
   const jv* jcap = json_get(req, "capture_rlog_step");
   if (jcap) {
-    if (jcap->type != J_NUM || !isfinite(jcap->num) || jcap->num < 0.0 ||
+    if (jcap->type != J_NUM || !isfinite(jcap->num) || jcap->num < 0.0 || jcap->num >= (double)D ||
         (double)(int)jcap->num != jcap->num) {
       ses_error("GENERATE_BATCH", "invalid capture_rlog_step");
       return -1;
@@ -1222,11 +1229,6 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
   const char* bid = g4_req_str(req, "batch_id", NULL);
   if (!bid || !*bid || strlen(bid) >= sizeof(st->batch_id)) {
     ses_error("GENERATE_BATCH", "missing, empty, or oversized batch_id");
-    return -1;
-  }
-  if (B < 1 || B > G4_SUFFIX_MAX_LANES || D < 1 || D > G4_SESSION_MAX_BATCH_D || return_ids < 0 ||
-      (size_t)D > (SIZE_MAX / sizeof(int32_t)) / (size_t)B || cap_step >= D) {
-    ses_error("GENERATE_BATCH", "invalid B/D, capture_rlog_step, or batch horizon");
     return -1;
   }
   if ((int64_t)rt->pos + (int64_t)B * (int64_t)D > (int64_t)rt->ctx_cap) {
@@ -1372,9 +1374,14 @@ static int ses_handle_generate_batch(G4SuffixRuntime* sbr, G4Runtime* rt, Sessio
   if (!ok) {
     bufs->last_rlog_valid = 0; bufs->last_rlog_lanes = 0; bufs->last_rlog_step = 0;
     bufs->last_rlog_batch_steps = 0; bufs->last_rlog_active_mask = 0u; bufs->last_rlog_batch_id[0] = 0;
-    (void)g4_suffix_abort(sbr, rt);
+    int ab_rc = g4_suffix_abort(sbr, rt);
     free(lids); for (int l = 0; l < B; l++) free(ltxt[l].p);
-    ses_error("GENERATE_BATCH", "batch step failed");
+    if (ab_rc != 0) {
+      sbr->promotion_poisoned = 1;
+      ses_error("GENERATE_BATCH", "ERROR_REQUIRES_RECOVERY: batch step and rollback failed; call RESET");
+    } else {
+      ses_error("GENERATE_BATCH", "batch step failed");
+    }
     return -1;
   }
   if (bufs->last_rlog_valid) bufs->last_rlog_batch_steps = steps_exec;
@@ -1509,7 +1516,12 @@ static int ses_handle_abort_batch(G4SuffixRuntime* sbr, G4Runtime* rt, SessionSt
   const char* bid = g4_req_str(req, "batch_id", NULL);
   if (bid && strcmp(bid, st->batch_id) != 0) { ses_error("ABORT_BATCH", "batch_id mismatch"); return -1; }
   double t0 = g4_now_ms();
-  if (g4_suffix_abort(sbr, rt) != 0) { ses_error("ABORT_BATCH", "g4_suffix_abort failed"); return -1; }
+  if (g4_suffix_abort(sbr, rt) != 0) {
+    sbr->promotion_poisoned = 1;
+    st->batch_open = 0;
+    ses_error("ABORT_BATCH", "ERROR_REQUIRES_RECOVERY: g4_suffix_abort failed; call RESET");
+    return -1;
+  }
   double el_us = (g4_now_ms() - t0) * 1000.0;
   if (bufs) {
     free(bufs->batch_lane_ids);
@@ -1798,8 +1810,8 @@ static int ses_dispatch_line(G4Runtime* rt, G4SuffixRuntime* sbr, SessionState* 
 
   if (sbr && sbr->promotion_poisoned &&
       strcasecmp(cmd, "RESET") != 0 && strcasecmp(cmd, "QUIT") != 0) {
-    json_free(req);
     ses_error(cmd, "ERROR_REQUIRES_RECOVERY: mid-promotion failure poisoned canonical SWA; call RESET");
+    json_free(req);
     return -1;
   }
 

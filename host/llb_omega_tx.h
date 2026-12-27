@@ -2007,7 +2007,7 @@ static inline int llb_omega_coord_open_or_init(
     c->gdn_S0_bytes = (size_t)c->gdn_cfg.n_layers * c->gdn_cfg.n_v_heads *
                       c->gdn_cfg.head_dim * c->gdn_cfg.head_dim * sizeof(float);
     c->gdn_S0 = (float*)calloc(1u, c->gdn_S0_bytes);
-    if (!c->gdn_S0) return LLB_TX_ERR_OOM;
+    if (!c->gdn_S0) { llb_omega_coord_close(c); return LLB_TX_ERR_OOM; }
     if (cfg->initial_gdn_S0) {
       memcpy(c->gdn_S0, cfg->initial_gdn_S0, c->gdn_S0_bytes);
     } else {
@@ -2023,7 +2023,7 @@ static inline int llb_omega_coord_open_or_init(
   c->n_slots = LLB_OMEGA_TX_MAX_SLOTS;
   for (uint32_t i = 0u; i < c->n_slots; i++) {
     c->slots[i] = (LlbOmegaTx*)calloc(1u, sizeof(LlbOmegaTx));
-    if (!c->slots[i]) return LLB_TX_ERR_OOM;
+    if (!c->slots[i]) { llb_omega_coord_close(c); return LLB_TX_ERR_OOM; }
     c->slots[i]->log_fd = c->slots[i]->kv_fd = c->slots[i]->branch_fd = -1;
     c->slots[i]->prep_owner_lock_fd = -1;
     llb_wstm_prepared_init(&c->slots[i]->wstm_prep);
@@ -2032,24 +2032,25 @@ static inline int llb_omega_coord_open_or_init(
   // Astra Round 2 §2.6 + Round 2D P0.2: Acquire raw `world.lock` BEFORE creating `shm_*.lock`
   // or discovering authority, serializing lock creation against concurrent orphan-shm recovery!
   int lfd = llb_wstm_lock_raw(&c->world_stm);
-  if (lfd < 0) return LLB_TX_ERR_IO;
+  if (lfd < 0) { llb_omega_coord_close(c); return LLB_TX_ERR_IO; }
 
   if (llb_tx_acquire_shm_lock_locked(c) != LLB_TX_OK) {
     llb_wstm_unlock(lfd);
+    llb_omega_coord_close(c);
     return LLB_TX_ERR_IO;
   }
 
   LlbOmegaCommitRecord existing;
   int have_commit = 0;
   if (llb_tx_find_latest_commit(c, &existing, &have_commit) != 0) {
-    llb_tx_release_shm_lock(c);
     llb_wstm_unlock(lfd);
+    llb_omega_coord_close(c);
     return LLB_TX_ERR_IO;
   }
   if (have_commit) {
     int rrc = llb_omega_tx_recover_locked(c);
-    if (rrc != LLB_TX_OK) llb_tx_release_shm_lock(c);
     llb_wstm_unlock(lfd);
+    if (rrc != LLB_TX_OK) llb_omega_coord_close(c);
     return rrc;
   }
 
@@ -2137,8 +2138,8 @@ static inline int llb_omega_coord_open_or_init(
   irc = llb_tx_install_from_commit(c, &gen);
   if (irc == LLB_TX_OK) irc = llb_tx_persist_work_meter_locked(c);
 fail_genesis:
-  if (irc != LLB_TX_OK) llb_tx_release_shm_lock(c);
   llb_wstm_unlock(lfd);
+  if (irc != LLB_TX_OK) llb_omega_coord_close(c);
   return irc;
 }
 

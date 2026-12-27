@@ -703,10 +703,11 @@ static inline int g4_suffix_enable_unbounded_swa(
       return -1;
     }
   }
-  if (rt->gc.stream && cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
-  if (sb->unbounded_swa_max_lanes != b_max) {
-    g4_suffix_free_graphs_counted(sb, 1);
+  if (sb->unbounded_swa_max_lanes == b_max && sb->d_unb_swa_k && sb->d_unb_swa_v) {
+    return 0;
   }
+  if (rt->gc.stream && cuStreamSynchronize(rt->gc.stream) != CUDA_SUCCESS) return -1;
+  g4_suffix_free_graphs_counted(sb, 1);
   g4_dfree(&sb->d_unb_swa_k);
   g4_dfree(&sb->d_unb_swa_v);
   sb->unbounded_swa_max_lanes = 0;
@@ -714,10 +715,9 @@ static inline int g4_suffix_enable_unbounded_swa(
 
   uint64_t layer_stride = (uint64_t)b_max * (uint64_t)W * (uint64_t)rt->swa_row_bytes;
   uint64_t slab_bytes   = (uint64_t)rt->n_swa_layers * layer_stride;
+  // g4_dalloc() already zero-initializes and synchronizes each allocation cleanly.
   if (g4_dalloc(&sb->d_unb_swa_k, (size_t)slab_bytes) != 0 ||
-      g4_dalloc(&sb->d_unb_swa_v, (size_t)slab_bytes) != 0 ||
-      cuMemsetD8(sb->d_unb_swa_k, 0, (size_t)slab_bytes) != CUDA_SUCCESS ||
-      cuMemsetD8(sb->d_unb_swa_v, 0, (size_t)slab_bytes) != CUDA_SUCCESS) {
+      g4_dalloc(&sb->d_unb_swa_v, (size_t)slab_bytes) != 0) {
     g4_dfree(&sb->d_unb_swa_k);
     g4_dfree(&sb->d_unb_swa_v);
     if (err && err_cap) snprintf(err, err_cap, "OOM allocating unbounded SWA slabs (%.2f MiB)", (double)(2ull * slab_bytes) / 1048576.0);
@@ -945,9 +945,8 @@ static inline int g4_suffix_set_live_mask(G4SuffixRuntime* sb, const G4Runtime* 
   new_mask &= valid_bits;
   if ((new_mask & ~sb->live_mask) != 0u) return -1; // retired lanes cannot un-retire mid-batch
   if (new_mask != sb->live_mask) {
-    int32_t iv = (int32_t)new_mask;
-    if (cuMemcpyHtoDAsync(sb->d_step_meta + (uint64_t)G4S_META_ACTIVE * sizeof(int32_t),
-                          &iv, sizeof iv, rt->gc.stream) != CUDA_SUCCESS) return -1;
+    if (cuMemsetD32Async(sb->d_step_meta + (uint64_t)G4S_META_ACTIVE * sizeof(int32_t),
+                         new_mask, 1u, rt->gc.stream) != CUDA_SUCCESS) return -1;
     sb->live_mask = new_mask;
   }
   return 0;
@@ -1498,6 +1497,8 @@ static inline int g4_suffix_capture_lane_terminal(
     memcpy(out_term->h_x, sb->h_parent_x, hb);
     memcpy(out_term->h_x_norm, sb->h_parent_x_norm, hb);
   } else {
+    // Reject late capture after lane retired (padding steps overwrite d_x/d_x_norm!).
+    if (acc != sb->batch.step) return -1;
     CUstream st = rt->gc.stream;
     uint64_t off = (uint64_t)lane * (uint64_t)hb;
     if (cuMemcpyDtoHAsync(out_term->h_x, rt->d_x + off, hb, st) != CUDA_SUCCESS ||
@@ -1533,9 +1534,10 @@ static inline int g4_suffix_promote_prefix(
   CUstream st = rt->gc.stream;
   size_t h_bytes = (size_t)H * sizeof(float);
 
-  // Enter destructive canonical promotion region: fail-closed to ERROR_REQUIRES_RECOVERY on mid-flight error!
+  // Enter destructive canonical promotion region: poison EVERY path (incl. accepted==0 & flat)
+  // and clear exclusively after successful device-state installation and stream sync!
   sb->batch.active = 0;
-  if (unb_on && accepted > 0) sb->promotion_poisoned = 1;
+  sb->promotion_poisoned = 1;
 
   if (unb_on) {
     if (accepted > 0 && rt->n_swa_layers > 0) {
