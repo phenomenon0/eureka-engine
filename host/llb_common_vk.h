@@ -940,6 +940,11 @@ static inline int llb_vk_linear(LlbVkRuntime* rt, const LlbVkTensor* W,
   if (W->ty == LLB_TY_Q4_K) pid = LLB_VKP_LINEAR_Q4_K;
   else if (W->ty == LLB_TY_Q6_K) pid = LLB_VKP_LINEAR_Q6_K;
   else if (W->ty == LLB_TY_Q8_0) pid = LLB_VKP_LINEAR_Q8_0;
+  if (rt->spec.is_mobile && pid == LLB_VKP_LINEAR_Q4_K) {
+    uint32_t tgx = (N + 63u) / 64u;
+    uint32_t tgy = (M + 15u) / 16u;
+    return llb_vk_dispatch(rt, pid, bufs, 3u, &pc, tgx, tgy, 1u, err, cap);
+  }
   return llb_vk_dispatch(rt, pid, bufs, 3u, &pc, gx, M, 1u, err, cap);
 }
 

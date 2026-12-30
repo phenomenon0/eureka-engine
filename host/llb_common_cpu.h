@@ -68,6 +68,17 @@ typedef struct {
   int          kv_cap;
   int          is_swa;
   int          use_rope;
+  // Heterogeneous attention + Gemma-4 shared KV / K=V / PLE / layer scale
+  int          head_dim;
+  int          n_head_kv;
+  int          kv_donor_layer;
+  int          k_eq_v;
+  int          v_unweighted_norm;
+  int          use_top_rope_freqs;
+  float        attn_scale;
+  LlbCpuTensor layer_output_scale;
+  int          has_ple;
+  LlbCpuTensor ple_inp_gate, ple_proj, ple_post_norm;
 } LlbCpuLayer;
 
 typedef struct {
@@ -141,6 +152,22 @@ typedef struct {
   LlbCpuTensor    output_norm;
   LlbCpuTensor    output;
   LlbCpuLayer     layers[LLB_CG_MAX_LAYERS];
+
+  // Heterogeneous / Gemma-4 global tensors & scratch
+  int             max_hd;
+  int             max_nq;
+  int             max_nkv;
+  int             has_ple_vram;
+  int             ple_dim;
+  float*          rope_inv_freq;
+  int             rope_inv_freq_n;
+  LlbCpuTensor    ple_tok_embd;
+  LlbCpuTensor    ple_model_proj;
+  LlbCpuTensor    ple_proj_norm;
+  float*          ple_inp;
+  float*          ple_tok_buf;
+  float*          ple_gate;
+  float*          ple_out;
 
   // Resolved runtime MoE dimensions
   int             n_experts;
@@ -948,8 +975,12 @@ static void llb_cpu_tile_linear_chunk(void* vctx, int r0, int r1) {
 static inline void llb_cpu_linear_raw(LlbCpuRuntime* rt, const uint8_t* w, uint32_t ty,
                                       const float* x, float* y, int M, int N, int K) {
 #ifdef EE_CPU_TILE_IR_H
+  int q6k_ok = (ty == LLB_TY_Q6_K) && ((K & 255) == 0);
+#if defined(__AVX2__) && !defined(__ARM_NEON)
+  if (M == 1) q6k_ok = 0; // AVX2 FMA beats M=1 Q6_K scalar unpack; BM=4 wins for M>=2
+#endif
   int can_tile = ee_cpu_tile_ir_enabled() && (
-      ((ty == LLB_TY_Q4_K || ty == LLB_TY_Q6_K) && ((K & 255) == 0)) ||
+      (ty == LLB_TY_Q4_K && ((K & 255) == 0)) || q6k_ok ||
       (ty == LLB_TY_Q8_0 && ((K & 31) == 0)));
   if (can_tile && M > 0 && N > 0 && K > 0) {
     size_t xq_stride = (ty == LLB_TY_Q8_0) ? (size_t)(K >> 5) : (size_t)(K >> 8);
@@ -1106,11 +1137,14 @@ static inline void llb_cpu_rmsnorm(const float* x, const float* w, float* y, int
   }
 }
 
-static inline void llb_cpu_apply_rope_vec(float* v, int head_dim, int pos, int rope_style, float rope_theta) {
+static inline void llb_cpu_apply_rope_vec(float* v, int head_dim, int pos, int rope_style,
+                                          float rope_theta, const float* inv_freq, int inv_freq_n) {
   int half = head_dim >> 1;
   double log_theta = log((double)rope_theta);
   for (int i = 0; i < half; i++) {
-    double freq = exp(-2.0 * (double)i * log_theta / (double)head_dim);
+    double freq = (inv_freq && i < inv_freq_n)
+                      ? (double)inv_freq[i]
+                      : exp(-2.0 * (double)i * log_theta / (double)head_dim);
     double ang = (double)pos * freq;
     float c = (float)cos(ang), s = (float)sin(ang);
     if (rope_style == 0) {
@@ -1132,14 +1166,16 @@ typedef struct {
   const float*    gate;
   float*          out;
   int             M, pos0, H, n_kv, head_dim, swa, kv_cap, is_swa;
+  float           scale;
+  float           softcap;
 } LlbCpuAttnJob;
 
 static void llb_cpu_attn_chunk(void* vctx, int i0, int i1) {
   const LlbCpuAttnJob* j = (const LlbCpuAttnJob*)vctx;
   int grp = j->H / j->n_kv;
   if (grp < 1) grp = 1;
-  float scale = 1.0f / sqrtf((float)j->head_dim);
-  float ov[256];
+  float scale = (j->scale > 0.0f) ? j->scale : (1.0f / sqrtf((float)j->head_dim));
+  float ov[512];
   for (int idx = i0; idx < i1; idx++) {
     int m = idx / j->H;
     int h = idx % j->H;
@@ -1158,6 +1194,7 @@ static void llb_cpu_attn_chunk(void* vctx, int i0, int i1) {
       float dot = 0.0f;
       for (int d = 0; d < j->head_dim; d++) dot += qp[d] * llb_cpu_f16_to_f32(kp[d]);
       dot *= scale;
+      if (j->softcap > 0.0f) dot = j->softcap * llb_cpu_tanh_safe(dot / j->softcap);
       float nm = dot > mx ? dot : mx;
       float al = (lsum > 0.0f) ? expf(mx - nm) : 0.0f;
       float pv = expf(dot - nm);
@@ -1239,6 +1276,8 @@ static inline void llb_cpu_free(LlbCpuRuntime* rt) {
   free(rt->moe_g); free(rt->moe_u); free(rt->moe_h); free(rt->moe_tmp_d);
   free(rt->shexp_g); free(rt->shexp_u); free(rt->shexp_h); free(rt->shexp_out);
   free(rt->logits); free(rt->tile_xq_buf);
+  free(rt->rope_inv_freq); free(rt->ple_inp); free(rt->ple_tok_buf);
+  free(rt->ple_gate); free(rt->ple_out);
   if (rt->map_base && rt->map_base != MAP_FAILED) {
     munmap((void*)rt->map_base, rt->map_size);
   }
@@ -1384,7 +1423,8 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
   for (size_t i = 0; i < rt->meta.n_tensors; i++) {
     const char* tn = rt->meta.tensors[i].name;
     if (strstr(tn, "ssm_") || strstr(tn, "shortconv") || strstr(tn, "conv1d") ||
-        strstr(tn, "rope_freqs") || strstr(tn, "exp_probs_b") || strstr(tn, "ffn_gate_up_exps")) {
+        (strstr(tn, "rope_freqs") && strcmp(tn, "rope_freqs.weight") != 0) ||
+        strstr(tn, "exp_probs_b") || strstr(tn, "ffn_gate_up_exps")) {
       snprintf(err, err_cap, "unsupported tensor in CPU arch runtime: %s", tn); return -1;
     }
     if (strstr(tn, "ffn_gate_inp.bias") || strstr(tn, "_exps.bias") || strstr(tn, "_shexp.bias")) {
@@ -1402,8 +1442,8 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
     snprintf(err, err_cap, "MoE CPU binary (spec.n_experts=%d) cannot load dense GGUF", spec->n_experts);
     return -1;
   }
-  if (hp->head_dim <= 0 || hp->head_dim > 128 || (hp->head_dim & 31) != 0) {
-    snprintf(err, err_cap, "unsupported head_dim=%d (supported: 32..128, mult 32)", hp->head_dim); return -1;
+  if (hp->head_dim <= 0 || hp->head_dim > 512 || (hp->head_dim & 31) != 0) {
+    snprintf(err, err_cap, "unsupported head_dim=%d (supported: 32..512, mult 32)", hp->head_dim); return -1;
   }
   if (hp->value_head_dim != hp->head_dim) {
     snprintf(err, err_cap, "unsupported value_head_dim=%d != head_dim=%d", hp->value_head_dim, hp->head_dim); return -1;
@@ -1412,7 +1452,6 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
     snprintf(err, err_cap, "unsupported partial RoPE (%d != %d)", hp->rope_dim, hp->head_dim); return -1;
   }
   if (hp->has_rope_scaling) { snprintf(err, err_cap, "unsupported RoPE scaling"); return -1; }
-  if (hp->attn_logit_softcapping > 0.0f) { snprintf(err, err_cap, "unsupported attention.logit_softcapping"); return -1; }
   if (hp->unsupported_moe_gating_func) {
     snprintf(err, err_cap, "unsupported MoE expert_gating_func=%d", hp->unsupported_moe_gating_func); return -1;
   }
@@ -1475,8 +1514,6 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
 
   uint64_t D_u = (uint64_t)hp->n_embd;
   uint64_t V_u = (uint64_t)hp->n_vocab;
-  uint64_t NQ_u = (uint64_t)hp->n_head * (uint64_t)hp->head_dim;
-  uint64_t NKV_u = (uint64_t)hp->n_head_kv * (uint64_t)hp->head_dim;
 
   if (llb_cpu_bind_2d(rt, "token_embd.weight", &rt->tok_embd, D_u, V_u, 0, err, err_cap) != 0) return -1;
   if (llb_cpu_bind_1d(rt, "output_norm.weight", &rt->output_norm, D_u, 0, err, err_cap) != 0) return -1;
@@ -1488,23 +1525,110 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
     snprintf(err, err_cap, "missing output.weight (and tied_embeddings=0)"); return -1;
   }
 
+  // Optional top-level proportional RoPE frequency divisor table (`rope_freqs.weight`, Gemma-4)
+  {
+    const LlbCgTensor* trf = llb_cg_find(&rt->meta, "rope_freqs.weight");
+    if (trf && trf->ne[0] > 0u && trf->ty == LLB_TY_F32) {
+      int nf = (int)trf->ne[0];
+      rt->rope_inv_freq = (float*)malloc((size_t)nf * sizeof(float));
+      if (!rt->rope_inv_freq) { snprintf(err, err_cap, "oom rope_inv_freq"); return -1; }
+      const float* rf = (const float*)(rt->map_base + trf->abs_off);
+      double theta = (hp->rope_theta > 0.0f) ? (double)hp->rope_theta : 1000000.0;
+      double rdim_rf = 2.0 * (double)nf;
+      for (int p = 0; p < nf; p++) {
+        float div = rf[p];
+        rt->rope_inv_freq[p] = (div >= 1e20f || !isfinite(div) || div <= 0.0f)
+                                   ? 0.0f
+                                   : (float)(pow(theta, -2.0 * (double)p / rdim_rf) / (double)div);
+      }
+      rt->rope_inv_freq_n = nf;
+    }
+  }
+
+  // Optional Gemma-4 VRAM Per-Layer Embeddings (PLE)
+  if (llb_cg_find(&rt->meta, "per_layer_model_proj.weight") &&
+      llb_cg_find(&rt->meta, "per_layer_token_embd.weight")) {
+    const LlbCgTensor* tpn = llb_cg_find(&rt->meta, "per_layer_proj_norm.weight");
+    const LlbCgTensor* tpe = llb_cg_find(&rt->meta, "per_layer_token_embd.weight");
+    int pdim = (hp->ple_dim > 0) ? hp->ple_dim
+             : (tpn ? (int)tpn->ne[0] : (hp->n_layer > 0 ? (int)(tpe->ne[0] / (uint64_t)hp->n_layer) : 256));
+    uint64_t nlp = (uint64_t)hp->n_layer * (uint64_t)pdim;
+    if (llb_cpu_bind_2d(rt, "per_layer_model_proj.weight", &rt->ple_model_proj, D_u, nlp, 0, err, err_cap) != 0) return -1;
+    if (llb_cpu_bind_2d(rt, "per_layer_token_embd.weight", &rt->ple_tok_embd, nlp, V_u, 0, err, err_cap) != 0) return -1;
+    if (llb_cpu_bind_1d(rt, "per_layer_proj_norm.weight", &rt->ple_proj_norm, (uint64_t)pdim, 1, err, err_cap) != 0) return -1;
+    rt->has_ple_vram = 1;
+    rt->ple_dim = pdim;
+  }
+
   int skip_kv = (ctx_cap < 0);
   int req_ctx = (ctx_cap == -1) ? 4096 : (ctx_cap < -1 ? -ctx_cap : ctx_cap);
   rt->ctx_cap = req_ctx > 0 ? req_ctx : 4096;
   if (hp->n_ctx > 0 && rt->ctx_cap > hp->n_ctx) rt->ctx_cap = hp->n_ctx;
 
+  int last_swa = -1, last_glob = -1;
+  rt->max_hd = 0; rt->max_nq = 0; rt->max_nkv = 0;
   for (int il = 0; il < hp->n_layer; il++) {
     char nm[128];
     LlbCpuLayer* L = &rt->layers[il];
     L->is_swa = (hp->sliding_window > 0) ? (hp->has_swa_pattern ? (int)hp->is_swa[il] : 1) : 0;
     L->use_rope = (spec->rope_style == 2) ? 0 : (spec->rope_swa_only ? L->is_swa : 1);
+    L->kv_donor_layer = -1;
+
+    snprintf(nm, sizeof nm, "blk.%d.attn_q_norm.weight", il);
+    const LlbCgTensor* t_qn = llb_cg_find(&rt->meta, nm);
+    snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", il);
+    const LlbCgTensor* t_ak = llb_cg_find(&rt->meta, nm);
+    snprintf(nm, sizeof nm, "blk.%d.attn_v.weight", il);
+    const LlbCgTensor* t_av = llb_cg_find(&rt->meta, nm);
+
+    int l_hd = (t_qn && t_qn->ne[0] > 0) ? (int)t_qn->ne[0]
+             : ((L->is_swa && hp->hd_swa > 0) ? hp->hd_swa : hp->head_dim);
+    int l_nkv = (t_ak && t_ak->nd == 2 && l_hd > 0 && (t_ak->ne[1] % (uint64_t)l_hd) == 0u)
+                    ? (int)(t_ak->ne[1] / (uint64_t)l_hd)
+                    : (hp->n_head_kv_per_layer[il] > 0 ? hp->n_head_kv_per_layer[il] : hp->n_head_kv);
+    if (!t_ak) {
+      int donor = L->is_swa ? last_swa : last_glob;
+      if (donor < 0) { snprintf(err, err_cap, "missing blk.%d.attn_k.weight with no KV donor", il); return -1; }
+      L->kv_donor_layer = donor;
+      l_hd = rt->layers[donor].head_dim;
+      l_nkv = rt->layers[donor].n_head_kv;
+    } else {
+      if (L->is_swa) last_swa = il; else last_glob = il;
+    }
+    if (l_hd <= 0 || l_hd > 512 || (l_hd & 31) != 0) {
+      snprintf(err, err_cap, "unsupported layer %d head_dim=%d (max 512, mult 32)", il, l_hd); return -1;
+    }
+    if (l_nkv <= 0 || (hp->n_head % l_nkv) != 0) {
+      snprintf(err, err_cap, "invalid layer %d GQA H=%d n_kv=%d", il, hp->n_head, l_nkv); return -1;
+    }
+    L->head_dim = l_hd;
+    L->n_head_kv = l_nkv;
+    L->k_eq_v = (L->kv_donor_layer < 0 && !t_av) ? 1 : 0;
+
+    uint64_t NQ_u = (uint64_t)hp->n_head * (uint64_t)l_hd;
+    uint64_t NKV_u = (uint64_t)l_nkv * (uint64_t)l_hd;
+    if (l_hd > rt->max_hd) rt->max_hd = l_hd;
+    if ((int)NQ_u > rt->max_nq) rt->max_nq = (int)NQ_u;
+    if ((int)NKV_u > rt->max_nkv) rt->max_nkv = (int)NKV_u;
 
     snprintf(nm, sizeof nm, "blk.%d.attn_norm.weight", il);   if (llb_cpu_bind_1d(rt, nm, &L->attn_norm, D_u, 0, err, err_cap) != 0) return -1;
     snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", il);      if (llb_cpu_bind_2d(rt, nm, &L->wq, D_u, NQ_u, 0, err, err_cap) != 0) return -1;
-    snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", il);      if (llb_cpu_bind_2d(rt, nm, &L->wk, D_u, NKV_u, 0, err, err_cap) != 0) return -1;
-    snprintf(nm, sizeof nm, "blk.%d.attn_v.weight", il);      if (llb_cpu_bind_2d(rt, nm, &L->wv, D_u, NKV_u, 0, err, err_cap) != 0) return -1;
+    if (L->kv_donor_layer < 0) {
+      snprintf(nm, sizeof nm, "blk.%d.attn_k.weight", il);    if (llb_cpu_bind_2d(rt, nm, &L->wk, D_u, NKV_u, 0, err, err_cap) != 0) return -1;
+      if (!L->k_eq_v) {
+        snprintf(nm, sizeof nm, "blk.%d.attn_v.weight", il);  if (llb_cpu_bind_2d(rt, nm, &L->wv, D_u, NKV_u, 0, err, err_cap) != 0) return -1;
+      }
+    }
     snprintf(nm, sizeof nm, "blk.%d.attn_output.weight", il); if (llb_cpu_bind_2d(rt, nm, &L->wo, NQ_u, D_u, 0, err, err_cap) != 0) return -1;
     snprintf(nm, sizeof nm, "blk.%d.ffn_norm.weight", il);    if (llb_cpu_bind_1d(rt, nm, &L->ffn_norm, D_u, 0, err, err_cap) != 0) return -1;
+    snprintf(nm, sizeof nm, "blk.%d.layer_output_scale.weight", il);
+    if (llb_cpu_bind_1d(rt, nm, &L->layer_output_scale, 1u, 1, err, err_cap) != 0) return -1;
+
+    int is_post3 = (L->layer_output_scale.ptr != NULL);
+    L->v_unweighted_norm = (is_post3 || L->k_eq_v) ? 1 : 0;
+    L->attn_scale = (hp->attn_scale > 0.0f) ? hp->attn_scale
+                  : ((is_post3 && spec->qk_norm) ? 1.0f : (1.0f / sqrtf((float)l_hd)));
+    L->use_top_rope_freqs = (rt->rope_inv_freq != NULL && (!L->is_swa || rt->rope_inv_freq_n * 2 == l_hd)) ? 1 : 0;
 
     if (spec->sandwich_norm) {
       snprintf(nm, sizeof nm, "blk.%d.post_attention_norm.weight", il); if (llb_cpu_bind_1d(rt, nm, &L->attn_post_norm, D_u, 0, err, err_cap) != 0) return -1;
@@ -1516,11 +1640,23 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
       snprintf(nm, sizeof nm, "blk.%d.attn_v.bias", il); if (llb_cpu_bind_1d(rt, nm, &L->bv, NKV_u, 1, err, err_cap) != 0) return -1;
     }
     if (spec->qk_norm) {
-      snprintf(nm, sizeof nm, "blk.%d.attn_q_norm.weight", il); if (llb_cpu_bind_1d(rt, nm, &L->attn_q_norm, (uint64_t)hp->head_dim, 0, err, err_cap) != 0) return -1;
-      snprintf(nm, sizeof nm, "blk.%d.attn_k_norm.weight", il); if (llb_cpu_bind_1d(rt, nm, &L->attn_k_norm, (uint64_t)hp->head_dim, 0, err, err_cap) != 0) return -1;
+      snprintf(nm, sizeof nm, "blk.%d.attn_q_norm.weight", il); if (llb_cpu_bind_1d(rt, nm, &L->attn_q_norm, (uint64_t)l_hd, 0, err, err_cap) != 0) return -1;
+      if (L->kv_donor_layer < 0) {
+        snprintf(nm, sizeof nm, "blk.%d.attn_k_norm.weight", il); if (llb_cpu_bind_1d(rt, nm, &L->attn_k_norm, (uint64_t)l_hd, 0, err, err_cap) != 0) return -1;
+      }
     }
     if (spec->attn_out_gate) {
       snprintf(nm, sizeof nm, "blk.%d.attn_gate.weight", il); if (llb_cpu_bind_2d(rt, nm, &L->wgate, D_u, NQ_u, 0, err, err_cap) != 0) return -1;
+    }
+    if (rt->has_ple_vram) {
+      snprintf(nm, sizeof nm, "blk.%d.inp_gate.weight", il);
+      if (llb_cg_find(&rt->meta, nm)) {
+        uint64_t P_u = (uint64_t)rt->ple_dim;
+        L->has_ple = 1;
+        if (llb_cpu_bind_2d(rt, nm, &L->ple_inp_gate, D_u, P_u, 0, err, err_cap) != 0) return -1;
+        snprintf(nm, sizeof nm, "blk.%d.proj.weight", il);      if (llb_cpu_bind_2d(rt, nm, &L->ple_proj, P_u, D_u, 0, err, err_cap) != 0) return -1;
+        snprintf(nm, sizeof nm, "blk.%d.post_norm.weight", il); if (llb_cpu_bind_1d(rt, nm, &L->ple_post_norm, D_u, 0, err, err_cap) != 0) return -1;
+      }
     }
 
     if (rt->n_experts > 0) {
@@ -1547,10 +1683,10 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
       snprintf(nm, sizeof nm, "blk.%d.ffn_down.weight", il); if (llb_cpu_bind_2d(rt, nm, &L->ffn_down, FF_u, D_u, 0, err, err_cap) != 0) return -1;
     }
 
-    if (!skip_kv) {
+    if (!skip_kv && L->kv_donor_layer < 0) {
       int swa_cap = L->is_swa ? llb_cpu_next_pow2(hp->sliding_window + LLB_CPU_M_MAX) : rt->ctx_cap;
       L->kv_cap = (L->is_swa && swa_cap < rt->ctx_cap) ? swa_cap : rt->ctx_cap;
-      size_t kv_el = (size_t)L->kv_cap * (size_t)hp->n_head_kv * (size_t)hp->head_dim;
+      size_t kv_el = (size_t)L->kv_cap * (size_t)l_nkv * (size_t)l_hd;
       L->kv_k = (uint16_t*)calloc(kv_el, sizeof(uint16_t));
       L->kv_v = (uint16_t*)calloc(kv_el, sizeof(uint16_t));
       if (!L->kv_k || !L->kv_v) { snprintf(err, err_cap, "oom kv cache"); return -1; }
@@ -1558,8 +1694,8 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
   }
 
   size_t D = (size_t)hp->n_embd, V = (size_t)hp->n_vocab;
-  size_t NQ = (size_t)hp->n_head * (size_t)hp->head_dim;
-  size_t NKV = (size_t)hp->n_head_kv * (size_t)hp->head_dim;
+  size_t NQ = (size_t)(rt->max_nq > 0 ? rt->max_nq : hp->n_head * hp->head_dim);
+  size_t NKV = (size_t)(rt->max_nkv > 0 ? rt->max_nkv : hp->n_head_kv * hp->head_dim);
   size_t FF = (size_t)(hp->n_ff > 0 ? hp->n_ff : rt->expert_ffn_dim);
   #define CPU_CALLOC(ptr, cnt, sz) do { (ptr) = calloc((cnt) ? (cnt) : 1, (sz)); if (!(ptr)) { snprintf(err, err_cap, "oom scratch"); return -1; } } while (0)
   CPU_CALLOC(rt->emb_tmp,  LLB_CPU_M_MAX * D,   sizeof(float));
@@ -1571,6 +1707,13 @@ static inline int llb_cpu_init(LlbCpuRuntime* rt, const LlbCpuArchSpec* spec,
   CPU_CALLOC(rt->gate_buf, spec->attn_out_gate ? (LLB_CPU_M_MAX * NQ) : 1, sizeof(float));
   CPU_CALLOC(rt->attn_out, LLB_CPU_M_MAX * NQ,  sizeof(float));
   CPU_CALLOC(rt->sub_out,  LLB_CPU_M_MAX * D,   sizeof(float));
+  if (rt->has_ple_vram) {
+    size_t nL_P = (size_t)hp->n_layer * (size_t)rt->ple_dim;
+    CPU_CALLOC(rt->ple_inp,     LLB_CPU_M_MAX * nL_P,           sizeof(float));
+    CPU_CALLOC(rt->ple_tok_buf, LLB_CPU_M_MAX * nL_P,           sizeof(float));
+    CPU_CALLOC(rt->ple_gate,    LLB_CPU_M_MAX * (size_t)rt->ple_dim, sizeof(float));
+    CPU_CALLOC(rt->ple_out,     LLB_CPU_M_MAX * D,              sizeof(float));
+  }
   if (rt->n_experts > 0) {
     size_t E = (size_t)rt->n_experts, KU = (size_t)rt->n_experts_used, EF = (size_t)rt->expert_ffn_dim;
     CPU_CALLOC(rt->router_logits, LLB_CPU_M_MAX * E,  sizeof(float));
@@ -1613,8 +1756,7 @@ static inline int llb_cpu_forward_chunk(LlbCpuRuntime* rt, const int32_t* toks, 
   if (rt->pos + M > rt->ctx_cap) { snprintf(err, cap, "ctx overflow pos=%d M=%d cap=%d", rt->pos, M, rt->ctx_cap); return -1; }
   const LlbCpuArchSpec* sp = &rt->spec;
   const LlbCgHParams* hp = &rt->meta.hp;
-  int D = hp->n_embd, FF = hp->n_ff, H = hp->n_head, NKV_H = hp->n_head_kv, HD = hp->head_dim;
-  int NQ = H * HD, NKV = NKV_H * HD, V = hp->n_vocab;
+  int D = hp->n_embd, FF = hp->n_ff, H = hp->n_head, V = hp->n_vocab;
   float eps = hp->rms_eps, post_eps = hp->post_norm_eps;
   int pos0 = rt->pos;
   LlbCpuStages* stg = rt->profile_enabled ? (is_decode_prof ? &rt->prof_decode : &rt->prof_prefill) : NULL;
@@ -1630,6 +1772,23 @@ static inline int llb_cpu_forward_chunk(LlbCpuRuntime* rt, const int32_t* toks, 
   float escale = sp->embed_scale_sqrtd ? sqrtf((float)D) : 1.0f;
   llb_cpu_embed_lookup(&rt->tok_embd, toks, sp->embed_norm ? rt->emb_tmp : rt->res, M, D, V, escale);
   if (sp->embed_norm) llb_cpu_rmsnorm(rt->emb_tmp, NULL, rt->res, M, D, eps);
+  if (rt->has_ple_vram) {
+    int nL = hp->n_layer, P = rt->ple_dim;
+    float inv_es = (escale > 0.0f) ? (1.0f / escale) : 1.0f;
+    for (size_t i = 0; i < (size_t)M * (size_t)D; i++) rt->emb_tmp[i] = rt->res[i] * inv_es;
+    llb_cpu_linear(rt, &rt->ple_model_proj, rt->emb_tmp, rt->ple_inp, M, nL * P, D);
+    llb_cpu_embed_lookup(&rt->ple_tok_embd, toks, rt->ple_tok_buf, M, nL * P, V, sqrtf((float)P));
+    const float* pnw = (const float*)rt->ple_proj_norm.ptr;
+    for (int m = 0; m < M; m++) {
+      for (int il = 0; il < nL; il++) {
+        size_t off = ((size_t)m * (size_t)nL + (size_t)il) * (size_t)P;
+        float* pr = rt->ple_inp + off;
+        const float* tk = rt->ple_tok_buf + off;
+        llb_cpu_rmsnorm(pr, pnw, pr, 1, P, eps);
+        for (int j = 0; j < P; j++) pr[j] = (pr[j] + tk[j]) * 0.7071067811865475f;
+      }
+    }
+  }
   if (stg) stg->embed += llb_cpu_now_ms() - t0;
 
   t0 = stg ? llb_cpu_now_ms() : 0.0;
@@ -1638,67 +1797,83 @@ static inline int llb_cpu_forward_chunk(LlbCpuRuntime* rt, const int32_t* toks, 
 
   for (int il = 0; il < hp->n_layer; il++) {
     LlbCpuLayer* L = &rt->layers[il];
+    int l_hd = L->head_dim, l_nkv = L->n_head_kv;
+    int l_nq = H * l_hd, l_nkv_d = l_nkv * l_hd;
+    float peps = L->layer_output_scale.ptr ? eps : post_eps;
 
-    // Q, K, V (+ optional Gate + QKV bias)
+    // Q, K, V (+ optional Gate + QKV bias; shared-KV layers skip K/V projection)
     t0 = stg ? llb_cpu_now_ms() : 0.0;
-    llb_cpu_linear(rt, &L->wq, rt->x_buf, rt->q_buf, M, NQ, D);
-    llb_cpu_linear(rt, &L->wk, rt->x_buf, rt->k_buf, M, NKV, D);
-    llb_cpu_linear(rt, &L->wv, rt->x_buf, rt->v_buf, M, NKV, D);
-    if (sp->attn_out_gate) llb_cpu_linear(rt, &L->wgate, rt->x_buf, rt->gate_buf, M, NQ, D);
+    llb_cpu_linear(rt, &L->wq, rt->x_buf, rt->q_buf, M, l_nq, D);
+    if (L->kv_donor_layer < 0) {
+      llb_cpu_linear(rt, &L->wk, rt->x_buf, rt->k_buf, M, l_nkv_d, D);
+      if (L->k_eq_v) {
+        memcpy(rt->v_buf, rt->k_buf, (size_t)M * (size_t)l_nkv_d * sizeof(float));
+      } else {
+        llb_cpu_linear(rt, &L->wv, rt->x_buf, rt->v_buf, M, l_nkv_d, D);
+      }
+    }
+    if (sp->attn_out_gate) llb_cpu_linear(rt, &L->wgate, rt->x_buf, rt->gate_buf, M, l_nq, D);
     if (sp->qkv_bias) {
       if (L->bq.ptr) {
         const float* b = (const float*)L->bq.ptr;
-        for (int m = 0; m < M; m++) for (int d = 0; d < NQ; d++) rt->q_buf[(size_t)m * (size_t)NQ + (size_t)d] += b[d];
+        for (int m = 0; m < M; m++) for (int d = 0; d < l_nq; d++) rt->q_buf[(size_t)m * (size_t)l_nq + (size_t)d] += b[d];
       }
-      if (L->bk.ptr) {
+      if (L->kv_donor_layer < 0 && L->bk.ptr) {
         const float* b = (const float*)L->bk.ptr;
-        for (int m = 0; m < M; m++) for (int d = 0; d < NKV; d++) rt->k_buf[(size_t)m * (size_t)NKV + (size_t)d] += b[d];
+        for (int m = 0; m < M; m++) for (int d = 0; d < l_nkv_d; d++) rt->k_buf[(size_t)m * (size_t)l_nkv_d + (size_t)d] += b[d];
       }
-      if (L->bv.ptr) {
+      if (L->kv_donor_layer < 0 && !L->k_eq_v && L->bv.ptr) {
         const float* b = (const float*)L->bv.ptr;
-        for (int m = 0; m < M; m++) for (int d = 0; d < NKV; d++) rt->v_buf[(size_t)m * (size_t)NKV + (size_t)d] += b[d];
+        for (int m = 0; m < M; m++) for (int d = 0; d < l_nkv_d; d++) rt->v_buf[(size_t)m * (size_t)l_nkv_d + (size_t)d] += b[d];
       }
     }
     if (stg) stg->qkv += llb_cpu_now_ms() - t0;
 
-    // QK-Norm + RoPE + FP16 KV Cache Write
+    // QK-Norm + optional unweighted V-Norm + RoPE + FP16 KV Cache Write
     t0 = stg ? llb_cpu_now_ms() : 0.0;
     float l_theta = (L->is_swa && hp->rope_theta_swa > 0.0f) ? hp->rope_theta_swa : hp->rope_theta;
+    const float* rf_ptr = L->use_top_rope_freqs ? rt->rope_inv_freq : NULL;
+    int rf_n = L->use_top_rope_freqs ? rt->rope_inv_freq_n : 0;
     const float* qnw = sp->qk_norm ? (const float*)L->attn_q_norm.ptr : NULL;
-    const float* knw = sp->qk_norm ? (const float*)L->attn_k_norm.ptr : NULL;
+    const float* knw = (sp->qk_norm && L->kv_donor_layer < 0) ? (const float*)L->attn_k_norm.ptr : NULL;
     for (int m = 0; m < M; m++) {
       int pos = pos0 + m;
       for (int h = 0; h < H; h++) {
-        float* qh = rt->q_buf + ((size_t)m * (size_t)H + (size_t)h) * (size_t)HD;
-        if (sp->qk_norm) llb_cpu_rmsnorm(qh, qnw, qh, 1, HD, eps);
-        if (L->use_rope && sp->rope_style != 2 && l_theta > 0.0f) {
-          llb_cpu_apply_rope_vec(qh, HD, pos, sp->rope_style, l_theta);
+        float* qh = rt->q_buf + ((size_t)m * (size_t)H + (size_t)h) * (size_t)l_hd;
+        if (sp->qk_norm) llb_cpu_rmsnorm(qh, qnw, qh, 1, l_hd, eps);
+        if (L->use_rope && sp->rope_style != 2 && (rf_ptr || l_theta > 0.0f)) {
+          llb_cpu_apply_rope_vec(qh, l_hd, pos, sp->rope_style, l_theta, rf_ptr, rf_n);
         }
       }
-      int slot = L->is_swa ? (pos % L->kv_cap) : pos;
-      for (int kh = 0; kh < NKV_H; kh++) {
-        float* k_in = rt->k_buf + ((size_t)m * (size_t)NKV_H + (size_t)kh) * (size_t)HD;
-        const float* v_in = rt->v_buf + ((size_t)m * (size_t)NKV_H + (size_t)kh) * (size_t)HD;
-        if (sp->qk_norm) llb_cpu_rmsnorm(k_in, knw, k_in, 1, HD, eps);
-        if (L->use_rope && sp->rope_style != 2 && l_theta > 0.0f) {
-          llb_cpu_apply_rope_vec(k_in, HD, pos, sp->rope_style, l_theta);
-        }
-        size_t dst_b = ((size_t)slot * (size_t)NKV_H + (size_t)kh) * (size_t)HD;
-        for (int d = 0; d < HD; d++) {
-          L->kv_k[dst_b + (size_t)d] = llb_cpu_f32_to_f16(k_in[d]);
-          L->kv_v[dst_b + (size_t)d] = llb_cpu_f32_to_f16(v_in[d]);
+      if (L->kv_donor_layer < 0) {
+        int slot = L->is_swa ? (pos % L->kv_cap) : pos;
+        for (int kh = 0; kh < l_nkv; kh++) {
+          float* k_in = rt->k_buf + ((size_t)m * (size_t)l_nkv + (size_t)kh) * (size_t)l_hd;
+          float* v_in = rt->v_buf + ((size_t)m * (size_t)l_nkv + (size_t)kh) * (size_t)l_hd;
+          if (sp->qk_norm) llb_cpu_rmsnorm(k_in, knw, k_in, 1, l_hd, eps);
+          if (L->use_rope && sp->rope_style != 2 && (rf_ptr || l_theta > 0.0f)) {
+            llb_cpu_apply_rope_vec(k_in, l_hd, pos, sp->rope_style, l_theta, rf_ptr, rf_n);
+          }
+          if (L->v_unweighted_norm) llb_cpu_rmsnorm(v_in, NULL, v_in, 1, l_hd, eps);
+          size_t dst_b = ((size_t)slot * (size_t)l_nkv + (size_t)kh) * (size_t)l_hd;
+          for (int d = 0; d < l_hd; d++) {
+            L->kv_k[dst_b + (size_t)d] = llb_cpu_f32_to_f16(k_in[d]);
+            L->kv_v[dst_b + (size_t)d] = llb_cpu_f32_to_f16(v_in[d]);
+          }
         }
       }
     }
     if (stg) stg->qk_rope += llb_cpu_now_ms() - t0;
 
-    // Causal + Optional SWA GQA Attention + Optional Sigmoid Gate
+    // Causal + Optional SWA GQA Attention + Optional Sigmoid Gate / Softcap
     t0 = stg ? llb_cpu_now_ms() : 0.0;
     {
+      const LlbCpuLayer* KV = (L->kv_donor_layer >= 0) ? &rt->layers[L->kv_donor_layer] : L;
       LlbCpuAttnJob aj = {
-        rt->q_buf, L->kv_k, L->kv_v,
+        rt->q_buf, KV->kv_k, KV->kv_v,
         sp->attn_out_gate ? rt->gate_buf : NULL,
-        rt->attn_out, M, pos0, H, NKV_H, HD, hp->sliding_window, L->kv_cap, L->is_swa
+        rt->attn_out, M, pos0, H, l_nkv, l_hd, hp->sliding_window, KV->kv_cap, L->is_swa,
+        L->attn_scale, hp->attn_logit_softcapping
       };
       llb_cpu_parallel_for(&rt->pool, M * H, 1, llb_cpu_attn_chunk, &aj);
     }
@@ -1706,13 +1881,13 @@ static inline int llb_cpu_forward_chunk(LlbCpuRuntime* rt, const int32_t* toks, 
 
     // O projection
     t0 = stg ? llb_cpu_now_ms() : 0.0;
-    llb_cpu_linear(rt, &L->wo, rt->attn_out, rt->sub_out, M, D, NQ);
+    llb_cpu_linear(rt, &L->wo, rt->attn_out, rt->sub_out, M, D, l_nq);
     if (stg) stg->wo += llb_cpu_now_ms() - t0;
 
     // Residual Add (+ optional post_attention_norm) + Pre-FFN Norm
     t0 = stg ? llb_cpu_now_ms() : 0.0;
     if (sp->sandwich_norm) {
-      llb_cpu_rmsnorm(rt->sub_out, (const float*)L->attn_post_norm.ptr, rt->emb_tmp, M, D, post_eps);
+      llb_cpu_rmsnorm(rt->sub_out, (const float*)L->attn_post_norm.ptr, rt->emb_tmp, M, D, peps);
       for (size_t i = 0; i < (size_t)M * (size_t)D; i++) rt->res[i] += rt->emb_tmp[i];
     } else {
       for (size_t i = 0; i < (size_t)M * (size_t)D; i++) rt->res[i] += rt->sub_out[i];
@@ -1778,13 +1953,29 @@ static inline int llb_cpu_forward_chunk(LlbCpuRuntime* rt, const int32_t* toks, 
     }
     if (stg) stg->ffn_or_moe += llb_cpu_now_ms() - t0;
 
-    // Residual Add (+ optional post_ffw_norm) + Next Layer Pre-Attn Norm (or output_norm)
+    // Residual Add (+ optional post_ffw_norm) + Optional Gemma-4 PLE & layer_output_scale + Next Norm
     t0 = stg ? llb_cpu_now_ms() : 0.0;
     if (sp->sandwich_norm) {
-      llb_cpu_rmsnorm(rt->sub_out, (const float*)L->ffn_post_norm.ptr, rt->emb_tmp, M, D, post_eps);
+      llb_cpu_rmsnorm(rt->sub_out, (const float*)L->ffn_post_norm.ptr, rt->emb_tmp, M, D, peps);
       for (size_t i = 0; i < (size_t)M * (size_t)D; i++) rt->res[i] += rt->emb_tmp[i];
     } else {
       for (size_t i = 0; i < (size_t)M * (size_t)D; i++) rt->res[i] += rt->sub_out[i];
+    }
+    if (L->has_ple) {
+      int P = rt->ple_dim, nL = hp->n_layer;
+      llb_cpu_linear(rt, &L->ple_inp_gate, rt->res, rt->ple_gate, M, P, D);
+      for (int m = 0; m < M; m++) {
+        float* pg = rt->ple_gate + (size_t)m * (size_t)P;
+        const float* pi = rt->ple_inp + ((size_t)m * (size_t)nL + (size_t)il) * (size_t)P;
+        for (int j = 0; j < P; j++) pg[j] = llb_cpu_gelu_tanh(pg[j]) * pi[j];
+      }
+      llb_cpu_linear(rt, &L->ple_proj, rt->ple_gate, rt->ple_out, M, D, P);
+      llb_cpu_rmsnorm(rt->ple_out, (const float*)L->ple_post_norm.ptr, rt->emb_tmp, M, D, eps);
+      for (size_t i = 0; i < (size_t)M * (size_t)D; i++) rt->res[i] += rt->emb_tmp[i];
+    }
+    if (L->layer_output_scale.ptr) {
+      float ls = ((const float*)L->layer_output_scale.ptr)[0];
+      for (size_t i = 0; i < (size_t)M * (size_t)D; i++) rt->res[i] *= ls;
     }
     const float* next_w = (il + 1 < hp->n_layer)
                               ? (const float*)rt->layers[il + 1].attn_norm.ptr
