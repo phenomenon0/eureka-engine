@@ -341,8 +341,23 @@ int main(void) {
       h_canon_orig_v[i] = (u16)((i * 257u + 19u) & 0x7bffu);
     }
     for (size_t i = 0; i < unb1_elems; i++) {
-      h_unb_k[i] = (u16)(((i * 521u + 3u) & 0x3fffu) | 0x4000u);
-      h_unb_v[i] = (u16)(((i * 733u + 11u) & 0x3fffu) | 0x4000u);
+      // Full 64-bit SplitMix hash so all 8 lanes carry completely distinct non-aliasing payloads (Astra P0-01)
+      uint64_t hk = ((uint64_t)i + 1ULL) * 0x9e3779b97f4a7c15ULL;
+      hk = (hk ^ (hk >> 30)) * 0xbf58476d1ce4e5b9ULL;
+      uint64_t hv = ((uint64_t)i + 0x517cc1b727220a95ULL) * 0x94d049bb133111ebULL;
+      hv = (hv ^ (hv >> 27)) * 0xbf58476d1ce4e5b9ULL;
+      h_unb_k[i] = (u16)(((hk >> 32) & 0x3fffu) | 0x4000u);
+      h_unb_v[i] = (u16)(((hv >> 32) & 0x3fffu) | 0x4000u);
+    }
+    // Fail-closed self-check: prove all 8 winner lanes have distinct payloads before launching promote!
+    const size_t lane_stride = (size_t)swa_win * row_elems;
+    for (int a = 0; a < b_max; a++) {
+      for (int b = a + 1; b < b_max; b++) {
+        if (memcmp(h_unb_k + (size_t)a * lane_stride, h_unb_k + (size_t)b * lane_stride, row_elems * sizeof(u16)) == 0) {
+          fprintf(stderr, "FAIL non-distinct lane payloads a=%d b=%d\n", a, b);
+          return 1;
+        }
+      }
     }
     CK(cudaMemcpy(d_unb_k, h_unb_k, unb1_elems * sizeof(u16), cudaMemcpyHostToDevice));
     CK(cudaMemcpy(d_unb_v, h_unb_v, unb1_elems * sizeof(u16), cudaMemcpyHostToDevice));
