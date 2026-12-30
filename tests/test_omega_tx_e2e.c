@@ -54,6 +54,7 @@ typedef struct {
   int    gemma_profile_passed;
   int    trace_replay_passed;
   int    v21_long_horizon_passed;
+  int    v22_deadline_publish_passed;
   size_t full_gdn_bytes_hashed;
   size_t shm_gdn_bytes;
   size_t socket_descriptor_bytes;
@@ -225,11 +226,12 @@ static void run_shm_worker_process(
 
 static void suite1_w4_v2_multiprocess_full_gdn(C6TxReport* rep, const char* root_dir) {
   int f0 = g_fails;
-  char base_d[LLB_WSTM_MAX_FULLPATH], meta_d[LLB_WSTM_MAX_FULLPATH], init_f[LLB_WSTM_MAX_FULLPATH];
-  TX_CHECK(llb_wstm_cat_path(base_d, sizeof base_d, root_dir, "/w4_base") == 0 &&
-           llb_wstm_cat_path(meta_d, sizeof meta_d, root_dir, "/w4_meta") == 0 &&
-           llb_wstm_cat_path(init_f, sizeof init_f, base_d, "/src/solver.c") == 0,
-           "W4v2: construct paths");
+  char base_d[LLB_WSTM_MAX_FULLPATH] = {0}, meta_d[LLB_WSTM_MAX_FULLPATH] = {0}, init_f[LLB_WSTM_MAX_FULLPATH] = {0};
+  int paths_ok = (llb_wstm_cat_path(base_d, sizeof base_d, root_dir, "/w4_base") == 0 &&
+                  llb_wstm_cat_path(meta_d, sizeof meta_d, root_dir, "/w4_meta") == 0 &&
+                  llb_wstm_cat_path(init_f, sizeof init_f, base_d, "/src/solver.c") == 0);
+  TX_CHECK(paths_ok, "W4v2: construct paths");
+  if (!paths_ok) { rep->w4_v2_passed = 0; return; }
   llb_wstm_rm_rf(base_d);
   llb_wstm_rm_rf(meta_d);
   TX_CHECK(llb_wstm_write_file_atomic(init_f, "int solve(void) { return 0; }\n", 30u, 0644u) == 0,
@@ -2012,10 +2014,11 @@ static void run_22_boundary_sigkill_crash_matrix(
 
 static void suite3_gemma_kv_only_profile(C6TxReport* rep, const char* root_dir) {
   int f0 = g_fails;
-  char base_d[LLB_WSTM_MAX_FULLPATH], meta_d[LLB_WSTM_MAX_FULLPATH];
-  TX_CHECK(llb_wstm_cat_path(base_d, sizeof base_d, root_dir, "/gemma_base") == 0 &&
-           llb_wstm_cat_path(meta_d, sizeof meta_d, root_dir, "/gemma_meta") == 0,
-           "gemma: paths");
+  char base_d[LLB_WSTM_MAX_FULLPATH] = {0}, meta_d[LLB_WSTM_MAX_FULLPATH] = {0};
+  int paths_ok = (llb_wstm_cat_path(base_d, sizeof base_d, root_dir, "/gemma_base") == 0 &&
+                  llb_wstm_cat_path(meta_d, sizeof meta_d, root_dir, "/gemma_meta") == 0);
+  TX_CHECK(paths_ok, "gemma: paths");
+  if (!paths_ok) { rep->gemma_profile_passed = 0; return; }
   llb_wstm_rm_rf(base_d); llb_wstm_rm_rf(meta_d);
   TX_CHECK(llb_wstm_mkdir_p(base_d) == 0, "gemma: mkdir base");
 
@@ -2282,10 +2285,11 @@ static void suite5_v21_long_horizon_heap_commits(C6TxReport* rep, const char* ro
   // 2. 16,384-token single commit in Gemma-4 token-tape mode (initial_pos = 4096 > 2048,
   //    8 workers, kv_row_stride == 0 -> 0 B KV buffers, unmasked logical step_plan_trace!)
   {
-    char b1[LLB_WSTM_MAX_FULLPATH], m1[LLB_WSTM_MAX_FULLPATH];
-    TX_CHECK(llb_wstm_cat_path(b1, sizeof b1, root_dir, "/v21_16k_base") == 0 &&
-             llb_wstm_cat_path(m1, sizeof m1, root_dir, "/v21_16k_meta") == 0,
-             "v21-16k: paths");
+    char b1[LLB_WSTM_MAX_FULLPATH] = {0}, m1[LLB_WSTM_MAX_FULLPATH] = {0};
+    int p1_ok = (llb_wstm_cat_path(b1, sizeof b1, root_dir, "/v21_16k_base") == 0 &&
+                 llb_wstm_cat_path(m1, sizeof m1, root_dir, "/v21_16k_meta") == 0);
+    TX_CHECK(p1_ok, "v21-16k: paths");
+    if (!p1_ok) { rep->v21_long_horizon_passed = 0; return; }
     llb_wstm_rm_rf(b1); llb_wstm_rm_rf(m1);
     TX_CHECK(llb_wstm_mkdir_p(b1) == 0, "v21-16k: mkdir base");
 
@@ -2397,10 +2401,11 @@ static void suite5_v21_long_horizon_heap_commits(C6TxReport* rep, const char* ro
   // 3. 65,536-token multi-round cumulative history (4 x 16,384) + post-decision crash recovery
   //    at full 65,536-token capacity (with kv_row_stride = 16 B/row = 1.00 MiB KV + 256 KiB tape)!
   {
-    char b2[LLB_WSTM_MAX_FULLPATH], m2[LLB_WSTM_MAX_FULLPATH];
-    TX_CHECK(llb_wstm_cat_path(b2, sizeof b2, root_dir, "/v21_64k_base") == 0 &&
-             llb_wstm_cat_path(m2, sizeof m2, root_dir, "/v21_64k_meta") == 0,
-             "v21-64k: paths");
+    char b2[LLB_WSTM_MAX_FULLPATH] = {0}, m2[LLB_WSTM_MAX_FULLPATH] = {0};
+    int p2_ok = (llb_wstm_cat_path(b2, sizeof b2, root_dir, "/v21_64k_base") == 0 &&
+                 llb_wstm_cat_path(m2, sizeof m2, root_dir, "/v21_64k_meta") == 0);
+    TX_CHECK(p2_ok, "v21-64k: paths");
+    if (!p2_ok) { rep->v21_long_horizon_passed = 0; return; }
     llb_wstm_rm_rf(b2); llb_wstm_rm_rf(m2);
     TX_CHECK(llb_wstm_mkdir_p(b2) == 0, "v21-64k: mkdir base");
 
@@ -2521,26 +2526,225 @@ static void suite5_v21_long_horizon_heap_commits(C6TxReport* rep, const char* ro
   rep->v21_long_horizon_passed = (g_fails == f0) ? 1 : 0;
 }
 
+// ============================================================================
+// Suite 6: V2.2 Deadline-Aware Durable Publication (Astra Pass 2 §2.5)
+//   - Valid future deadline: commits cleanly with publish_mono_ns <= dir_fsync_mono_ns
+//   - Pre-apply expired deadline: LLB_TX_ERR_DEADLINE, zero commit file, zero auth change
+//   - Post-apply pre-link expired deadline: LLB_TX_ERR_DEADLINE, full UNDO rollback of base_dir,
+//     zero commit file, zero in_doubt, follow-on fresh tx commits cleanly!
+// ============================================================================
+static void suite6_v22_deadline_publish(C6TxReport* rep, const char* root_dir) {
+  int f0 = g_fails;
+  char bd[LLB_WSTM_MAX_FULLPATH], md[LLB_WSTM_MAX_FULLPATH], fpath[LLB_WSTM_MAX_FULLPATH];
+  int paths_ok = (llb_wstm_cat_path(bd, sizeof bd, root_dir, "/v22_dl_base") == 0 &&
+                  llb_wstm_cat_path(md, sizeof md, root_dir, "/v22_dl_meta") == 0 &&
+                  llb_wstm_cat_path(fpath, sizeof fpath, bd, "/src.c") == 0);
+  TX_CHECK(paths_ok, "v22-dl: paths");
+  if (!paths_ok) { rep->v22_deadline_publish_passed = 0; return; }
+  llb_wstm_rm_rf(bd); llb_wstm_rm_rf(md);
+  TX_CHECK(llb_wstm_write_file_atomic(fpath, "int v = 0;\n", 11u, 0644u) == 0, "v22-dl: seed src.c");
+
+  LlbOmegaCoordConfig cfg;
+  memset(&cfg, 0, sizeof cfg);
+  cfg.base_dir           = bd;
+  cfg.meta_dir           = md;
+  cfg.preferred_cow_mode = LLB_WSTM_COW_HARDLINK;
+  cfg.backend            = LLB_TX_BACKEND_GEMMA_KV;
+  cfg.initial_pos        = 64u;
+  cfg.initial_next_token = 42;
+  cfg.hogwild_n_workers  = 4u;
+  cfg.kv_row_stride      = 0u;
+  cfg.gdn_enabled        = 0;
+
+  LlbOmegaCoordinator* c = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+  TX_CHECK(c && llb_omega_coord_open_or_init(c, &cfg) == LLB_TX_OK, "v22-dl: open coord");
+  if (!c) return;
+
+  // (A) Future deadline succeeds and populates monotonic publish + dir_fsync timestamps
+  {
+    LlbOmegaBranchSpec sp = { 1u, 0u, 8u, 1ULL, llb_cid_zero(), 0u };
+    TxHandle h;
+    LlbOmegaReceipt rec;
+    memset(&h, 0, sizeof h); memset(&rec, 0, sizeof rec);
+    uint64_t t_before = llb_tx_mono_ns();
+    uint64_t deadline = t_before + UINT64_C(60000000000);
+    TX_CHECK(llb_omega_tx_begin(c, &sp, &h) == LLB_TX_OK &&
+             llb_omega_tx_record_step_ex(c, h, 100, 101, NULL, 0u, 1ULL) == LLB_TX_OK &&
+             llb_omega_tx_write_file(c, h, "src.c", "int v = 1;\n", 11u, 0644u) == LLB_TX_OK &&
+             llb_omega_tx_freeze(c, h, 1u) == LLB_TX_OK &&
+             llb_omega_tx_prepare(c, h) == LLB_TX_OK &&
+             llb_omega_tx_publish_with_deadline(c, h, deadline, &rec) == LLB_TX_OK,
+             "v22-dl[A]: publish within future deadline succeeds");
+    TX_CHECK(rec.publish_mono_ns >= t_before &&
+             rec.publish_mono_ns <= deadline &&
+             rec.dir_fsync_mono_ns >= rec.publish_mono_ns &&
+             rec.dir_fsync_mono_ns <= deadline &&
+             rec.committed_after_deadline == 0u &&
+             c->auth.world_epoch == 2ULL && !c->in_doubt,
+             "v22-dl[A]: monotonic publish_mono_ns <= dir_fsync_mono_ns <= deadline and not late");
+  }
+
+  // (B) Pre-apply expired deadline -> LLB_TX_ERR_DEADLINE, zero commit file, src.c inode UNTOUCHED!
+  {
+    struct stat st_before, st_after;
+    TX_CHECK(lstat(fpath, &st_before) == 0, "v22-dl[B]: stat src.c before pre-apply expiry");
+    LlbOmegaAuthorityTuple auth_save = c->auth;
+    uint64_t rb_before = c->work_meter.rollbacks_recorded;
+    LlbOmegaBranchSpec sp = { 2u, 0u, 8u, 2ULL, llb_cid_zero(), 0u };
+    TxHandle h;
+    LlbOmegaReceipt rec;
+    memset(&h, 0, sizeof h); memset(&rec, 0, sizeof rec);
+    TX_CHECK(llb_omega_tx_begin(c, &sp, &h) == LLB_TX_OK &&
+             llb_omega_tx_record_step_ex(c, h, 200, 201, NULL, 0u, 2ULL) == LLB_TX_OK &&
+             llb_omega_tx_write_file(c, h, "src.c", "int v = 2;\n", 11u, 0644u) == LLB_TX_OK &&
+             llb_omega_tx_freeze(c, h, 1u) == LLB_TX_OK &&
+             llb_omega_tx_prepare(c, h) == LLB_TX_OK &&
+             llb_omega_tx_publish_with_deadline(c, h, 1ULL, &rec) == LLB_TX_ERR_DEADLINE,
+             "v22-dl[B]: pre-apply expired deadline returns LLB_TX_ERR_DEADLINE");
+    char cpath[LLB_WSTM_MAX_FULLPATH], buf[32] = {0};
+    struct stat st;
+    int fd = open(fpath, O_RDONLY);
+    ssize_t nr = (fd >= 0) ? read(fd, buf, sizeof(buf) - 1u) : -1;
+    if (fd >= 0) close(fd);
+    TX_CHECK(llb_tx_commit_path(c, 3ULL, cpath, sizeof cpath) == 0 &&
+             lstat(cpath, &st) != 0 && errno == ENOENT &&
+             lstat(fpath, &st_after) == 0 && st_after.st_ino == st_before.st_ino &&
+             rec.status == LLB_TX_ERR_DEADLINE &&
+             rec.publish_mono_ns == 0ULL && rec.dir_fsync_mono_ns == 0ULL &&
+             rec.committed_after_deadline == 0u &&
+             llb_omega_authority_eq(&c->auth, &auth_save) && !c->in_doubt &&
+             c->work_meter.rollbacks_recorded == rb_before + 1ULL &&
+             nr == 11 && strcmp(buf, "int v = 1;\n") == 0,
+             "v22-dl[B]: zero epoch-3 commit file, untouched base_dir inode, rollback recorded, clean state");
+  }
+
+  // (C) Post-apply pre-link expired deadline -> full UNDO rollback of base_dir + zero commit file!
+  {
+    LlbOmegaAuthorityTuple auth_save = c->auth;
+    uint64_t rb_before = c->work_meter.rollbacks_recorded;
+    LlbOmegaBranchSpec sp = { 3u, 1u, 8u, 4ULL, llb_cid_zero(), 0u };
+    TxHandle h;
+    LlbOmegaReceipt rec;
+    memset(&h, 0, sizeof h); memset(&rec, 0, sizeof rec);
+    uint64_t future_dl = llb_tx_mono_ns() + UINT64_C(60000000000);
+    TX_CHECK(llb_omega_tx_begin(c, &sp, &h) == LLB_TX_OK &&
+             llb_omega_tx_record_step_ex(c, h, 300, 301, NULL, 0u, 3ULL) == LLB_TX_OK &&
+             llb_omega_tx_write_file(c, h, "src.c", "int v = 3;\n", 11u, 0644u) == LLB_TX_OK &&
+             llb_omega_tx_write_file(c, h, "extra.c", "int e = 9;\n", 11u, 0644u) == LLB_TX_OK &&
+             llb_omega_tx_freeze(c, h, 1u) == LLB_TX_OK &&
+             llb_omega_tx_prepare(c, h) == LLB_TX_OK,
+             "v22-dl[C]: stage & prepare multi-file tx before post-apply deadline check");
+    c->fault_point = LLB_TX_FAULT_DEADLINE_BEFORE_LINK;
+    c->fault_fired = 0;
+    int prc = llb_omega_tx_publish_with_deadline(c, h, future_dl, &rec);
+    c->fault_point = LLB_TX_FAULT_NONE;
+    c->fault_fired = 0;
+
+    char cpath[LLB_WSTM_MAX_FULLPATH], epath[LLB_WSTM_MAX_FULLPATH], buf[32] = {0};
+    struct stat st;
+    int fd = open(fpath, O_RDONLY);
+    ssize_t nr = (fd >= 0) ? read(fd, buf, sizeof(buf) - 1u) : -1;
+    if (fd >= 0) close(fd);
+    TX_CHECK(prc == LLB_TX_ERR_DEADLINE &&
+             rec.status == LLB_TX_ERR_DEADLINE &&
+             rec.publish_mono_ns == 0ULL && rec.dir_fsync_mono_ns == 0ULL &&
+             llb_tx_commit_path(c, 3ULL, cpath, sizeof cpath) == 0 &&
+             lstat(cpath, &st) != 0 && errno == ENOENT &&
+             llb_wstm_cat_path(epath, sizeof epath, bd, "/extra.c") == 0 &&
+             lstat(epath, &st) != 0 && errno == ENOENT &&
+             llb_omega_authority_eq(&c->auth, &auth_save) && !c->in_doubt &&
+             c->work_meter.rollbacks_recorded == rb_before + 1ULL &&
+             nr == 11 && strcmp(buf, "int v = 1;\n") == 0,
+             "v22-dl[C]: post-apply pre-link expiry UNDO-restores src.c, removes extra.c, creates zero commit file");
+  }
+
+  // (D) Delayed link/fsync after pre-link admission: commit stands durably with committed_after_deadline=1!
+  {
+    LlbOmegaBranchSpec sp = { 4u, 2u, 8u, 8ULL, llb_cid_zero(), 0u };
+    TxHandle h;
+    LlbOmegaReceipt rec;
+    memset(&h, 0, sizeof h); memset(&rec, 0, sizeof rec);
+    uint64_t dl = llb_tx_mono_ns() + UINT64_C(60000000000);
+    TX_CHECK(llb_omega_tx_begin(c, &sp, &h) == LLB_TX_OK &&
+             llb_omega_tx_record_step_ex(c, h, 400, 401, NULL, 0u, 4ULL) == LLB_TX_OK &&
+             llb_omega_tx_write_file(c, h, "src.c", "int v = 4;\n", 11u, 0644u) == LLB_TX_OK &&
+             llb_omega_tx_freeze(c, h, 1u) == LLB_TX_OK &&
+             llb_omega_tx_prepare(c, h) == LLB_TX_OK,
+             "v22-dl[D]: stage & prepare late-after-link tx");
+    c->fault_point = LLB_TX_FAULT_LATE_AFTER_LINK;
+    c->fault_fired = 0;
+    int prc = llb_omega_tx_publish_with_deadline(c, h, dl, &rec);
+    c->fault_point = LLB_TX_FAULT_NONE;
+    c->fault_fired = 0;
+    TX_CHECK(prc == LLB_TX_OK &&
+             c->auth.world_epoch == 3ULL && !c->in_doubt &&
+             rec.publish_mono_ns > 0ULL &&
+             rec.dir_fsync_mono_ns >= rec.publish_mono_ns &&
+             rec.committed_after_deadline == 1u,
+             "v22-dl[D]: late link/fsync stands durably with committed_after_deadline=1 and monotonic timestamps");
+  }
+
+  // (E) Post-decision failure preserves already-observed publish_mono_ns & dir_fsync_mono_ns!
+  {
+    LlbOmegaBranchSpec sp = { 5u, 3u, 8u, 16ULL, llb_cid_zero(), 0u };
+    TxHandle h;
+    LlbOmegaReceipt rec;
+    memset(&h, 0, sizeof h); memset(&rec, 0, sizeof rec);
+    uint64_t dl = llb_tx_mono_ns() + UINT64_C(60000000000);
+    TX_CHECK(llb_omega_tx_begin(c, &sp, &h) == LLB_TX_OK &&
+             llb_omega_tx_record_step_ex(c, h, 500, 501, NULL, 0u, 5ULL) == LLB_TX_OK &&
+             llb_omega_tx_write_file(c, h, "src.c", "int v = 5;\n", 11u, 0644u) == LLB_TX_OK &&
+             llb_omega_tx_freeze(c, h, 1u) == LLB_TX_OK &&
+             llb_omega_tx_prepare(c, h) == LLB_TX_OK,
+             "v22-dl[E]: stage & prepare post-decision fault tx");
+    c->fault_point = LLB_TX_FAULT_AFTER_COMMIT_DIR_FSYNC;
+    c->fault_sigkill = 0;
+    c->fault_fired = 0;
+    int prc = llb_omega_tx_publish_with_deadline(c, h, dl, &rec);
+    TX_CHECK(prc == LLB_TX_ERR_FAULT_INJECTED && c->in_doubt &&
+             rec.publish_mono_ns > 0ULL &&
+             rec.dir_fsync_mono_ns >= rec.publish_mono_ns &&
+             rec.committed_after_deadline == 0u,
+             "v22-dl[E]: post-decision fault preserves observed publish_mono_ns & dir_fsync_mono_ns");
+  }
+
+  llb_omega_coord_close(c);
+  free(c);
+  // Verify clean REDO recovery after Case E post-decision fault!
+  {
+    LlbOmegaCoordinator* c_rec = (LlbOmegaCoordinator*)calloc(1u, sizeof(LlbOmegaCoordinator));
+    TX_CHECK(c_rec && llb_omega_coord_open_or_init(c_rec, &cfg) == LLB_TX_OK &&
+             c_rec->auth.world_epoch == 4ULL && !c_rec->in_doubt,
+             "v22-dl[E]: clean reopen REDO recovers epoch 4 after post-decision fault");
+    if (c_rec) { llb_omega_coord_close(c_rec); free(c_rec); }
+  }
+  llb_wstm_rm_rf(bd); llb_wstm_rm_rf(md);
+  rep->v22_deadline_publish_passed = (g_fails == f0) ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
   const char* trace_in  = NULL;
   const char* trace_out = NULL;
+  const char* tmp_base  = "/tmp/minsky-omega-build/c6-tx";
   const char* btrfs_dir = "/var/tmp/minsky-omega-c6-tx-btrfs";
   int skip_btrfs = 0;
 
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--trace-replay") && i + 1 < argc) trace_in = argv[++i];
     else if (!strcmp(argv[i], "--trace-out") && i + 1 < argc) trace_out = argv[++i];
+    else if (!strcmp(argv[i], "--tmp-root") && i + 1 < argc) tmp_base = argv[++i];
     else if (!strcmp(argv[i], "--skip-btrfs")) skip_btrfs = 1;
     else {
-      fprintf(stderr, "Usage: %s [--trace-replay FILE [--trace-out FILE]] [--skip-btrfs]\n", argv[0]);
+      fprintf(stderr, "Usage: %s [--trace-replay FILE [--trace-out FILE]] [--tmp-root DIR] [--skip-btrfs]\n", argv[0]);
       return 2;
     }
   }
 
+  if (!tmp_base || !*tmp_base || strlen(tmp_base) > (size_t)LLB_WSTM_MAX_FULLPATH - 160u ||
+      llb_wstm_mkdir_p(tmp_base) != 0) return 1;
   char tmp_root[LLB_WSTM_MAX_FULLPATH];
-  snprintf(tmp_root, sizeof tmp_root, "/tmp/minsky-omega-build/c6-tx/e2e_%ld", (long)getpid());
-  llb_wstm_rm_rf(tmp_root);
-  if (llb_wstm_mkdir_p(tmp_root) != 0) return 1;
+  int tn = snprintf(tmp_root, sizeof tmp_root, "%s/e2e_XXXXXX", tmp_base);
+  if (tn < 0 || (size_t)tn >= sizeof tmp_root || !mkdtemp(tmp_root)) return 1;
 
   if (trace_in) {
     FILE* fi = strcmp(trace_in, "-") == 0 ? stdin : fopen(trace_in, "r");
@@ -2582,6 +2786,7 @@ int main(int argc, char** argv) {
   suite3_gemma_kv_only_profile(&rep, tmp_root);
   suite4_trace_replay_selftest(&rep, tmp_root);
   suite5_v21_long_horizon_heap_commits(&rep, tmp_root);
+  suite6_v22_deadline_publish(&rep, tmp_root);
   llb_wstm_rm_rf(tmp_root);
 
   printf("=== C6-TX Master Single-Branch Transactional Neural Computer (Astra Round 2 Hardened) ===\n");
@@ -2602,6 +2807,8 @@ int main(int argc, char** argv) {
          rep.trace_replay_passed ? "PASS" : "FAIL");
   printf("  [6] V2.1 Long-Horizon Heap Tx : %s (16,384 single + 65,536 4-round + crash recovery + 0 B stride=0 + 1,360 B OMCM0002)\n",
          rep.v21_long_horizon_passed ? "PASS" : "FAIL");
+  printf("  [7] V2.2 Deadline Publish     : %s (future OK + mono timestamps + pre-apply & post-apply pre-link UNDO rollback)\n",
+         rep.v22_deadline_publish_passed ? "PASS" : "FAIL");
   printf("  TOTAL: %d/%d checks PASSED (%s)\n",
          g_checks - g_fails, g_checks, (g_fails == 0) ? "PASS" : "FAIL");
   return (g_fails == 0) ? 0 : 1;

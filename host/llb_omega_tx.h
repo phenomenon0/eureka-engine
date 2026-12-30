@@ -83,7 +83,8 @@ enum {
   LLB_TX_ERR_OOM            = -10,
   LLB_TX_ERR_FAULT_INJECTED = -11,
   LLB_TX_ERR_IN_DOUBT       = -12,
-  LLB_TX_ERR_CAPACITY       = -13
+  LLB_TX_ERR_CAPACITY       = -13,
+  LLB_TX_ERR_DEADLINE       = -14
 };
 
 enum {
@@ -127,7 +128,9 @@ typedef enum {
   LLB_TX_FAULT_MID_JOURNAL_CLEANUP,
   LLB_TX_FAULT_AFTER_READY_BEFORE_ACK,
   LLB_TX_FAULT_SIGKILL_DURING_UNDO,
-  LLB_TX_FAULT_SIGKILL_DURING_REDO
+  LLB_TX_FAULT_SIGKILL_DURING_REDO,
+  LLB_TX_FAULT_DEADLINE_BEFORE_LINK,
+  LLB_TX_FAULT_LATE_AFTER_LINK
 } LlbOmegaFaultPoint;
 
 typedef struct {
@@ -202,6 +205,9 @@ typedef struct {
   LlbRef                 committed_cont;
   uint64_t               durable_recovery_bytes;
   uint64_t               shm_payload_bytes;
+  uint64_t               publish_mono_ns;
+  uint64_t               dir_fsync_mono_ns;
+  uint32_t               committed_after_deadline;
   char                   conflict_path[LLB_WSTM_MAX_PATH];
 } LlbOmegaReceipt;
 
@@ -3189,9 +3195,15 @@ out_unlock:
   return rc;
 }
 
+static inline uint64_t llb_tx_mono_ns(void) {
+  struct timespec ts;
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return UINT64_MAX;
+  return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;
+}
+
 // ZERO-POINTER SINGLE-DECISION 2PC PUBLICATION (Astra Ceiling 6.0 Round 2 Hardened)
-static inline int llb_omega_tx_publish(
-    LlbOmegaCoordinator* c, TxHandle h, LlbOmegaReceipt* out) {
+static inline int llb_omega_tx_publish_with_deadline(
+    LlbOmegaCoordinator* c, TxHandle h, uint64_t deadline_mono_ns, LlbOmegaReceipt* out) {
   if (!c || !out) return LLB_TX_ERR_ARG;
   memset(out, 0, sizeof *out);
 
@@ -3205,6 +3217,10 @@ static inline int llb_omega_tx_publish(
 
   int rc = LLB_TX_OK;
   int arc = 0;
+  int world_applied = 0;
+  int tmp_created = 0;
+  uint64_t pub_mono_ns = 0ULL;
+  uint64_t fsync_mono_ns = 0ULL;
   LlbRef sealed_child = llb_ref_nil();
   LlbOmegaCommitRecord rec;
   memset(&rec, 0, sizeof rec);
@@ -3262,6 +3278,10 @@ static inline int llb_omega_tx_publish(
     }
     rc = llb_tx_verify_all_six_seals(c, tx);
     if (rc != LLB_TX_OK) goto fail_pre_decision;
+    if (deadline_mono_ns > 0ULL && llb_tx_mono_ns() > deadline_mono_ns) {
+      rc = LLB_TX_ERR_DEADLINE;
+      goto fail_pre_decision;
+    }
   }
 
   tx->state = TX_APPLYING;
@@ -3274,6 +3294,7 @@ static inline int llb_omega_tx_publish(
     else                  c->world_stm.fail_at_publish_step    = step;
     c->fault_fired = 1;
   }
+  world_applied = 1;
   arc = llb_wstm_apply_prepared_locked(&c->world_stm, &tx->world, &tx->wstm_prep);
   c->world_stm.sigkill_at_publish_step = 0;
   c->world_stm.fail_at_publish_step    = 0;
@@ -3360,27 +3381,53 @@ static inline int llb_omega_tx_publish(
   {
     int cfd = open(tmp_cpath, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (cfd < 0) { rc = LLB_TX_ERR_IO; goto fail_pre_decision; }
+    tmp_created = 1;
     const uint8_t* p = (const uint8_t*)&rec;
     size_t left = sizeof rec;
     while (left > 0u) {
       ssize_t w = write(cfd, p, left);
-      if (w < 0) { if (errno == EINTR) continue; close(cfd); unlink(tmp_cpath); rc = LLB_TX_ERR_IO; goto fail_pre_decision; }
+      if (w < 0) {
+        if (errno == EINTR) continue;
+        (void)close(cfd);
+        rc = LLB_TX_ERR_IO;
+        goto fail_pre_decision;
+      }
       p += (size_t)w; left -= (size_t)w;
     }
-    if (fsync(cfd) != 0 || close(cfd) != 0) {
-      (void)close(cfd); unlink(tmp_cpath); rc = LLB_TX_ERR_IO; goto fail_pre_decision;
+    int fs_rc = fsync(cfd);
+    int cl_rc = close(cfd);
+    if (fs_rc != 0 || cl_rc != 0) {
+      rc = LLB_TX_ERR_IO;
+      goto fail_pre_decision;
     }
   }
   if ((rc = llb_tx_check_fault(c, LLB_TX_FAULT_AFTER_COMMIT_FILE_FSYNC_BEFORE_RENAME)) != LLB_TX_OK) {
     goto fail_injected_crash;
   }
 
-  // === NO-REPLACE SINGLE LINEARIZABLE COMMIT POINT (Astra Round 2 §2.4) ===
+  // === NO-REPLACE SINGLE LINEARIZABLE COMMIT POINT (Astra Round 2 §2.4 + Pass 2 §2.5) ===
+  if (deadline_mono_ns > 0ULL && c->fault_point == LLB_TX_FAULT_DEADLINE_BEFORE_LINK && !c->fault_fired) {
+    c->fault_fired = 1;
+    deadline_mono_ns = 1ULL;
+  }
+  if (deadline_mono_ns > 0ULL && llb_tx_mono_ns() > deadline_mono_ns) {
+    rc = LLB_TX_ERR_DEADLINE;
+    goto fail_pre_decision;
+  }
   if (link(tmp_cpath, final_cpath) != 0) {
     int lerr = errno;
-    (void)unlink(tmp_cpath);
     rc = (lerr == EEXIST) ? LLB_TX_ERR_CONFLICT : LLB_TX_ERR_IO;
     goto fail_pre_decision;
+  }
+  tmp_created = 0;
+  if (deadline_mono_ns > 0ULL && c->fault_point == LLB_TX_FAULT_LATE_AFTER_LINK && !c->fault_fired) {
+    c->fault_fired = 1;
+    deadline_mono_ns = 1ULL;
+  }
+  pub_mono_ns = llb_tx_mono_ns();
+  out->publish_mono_ns = pub_mono_ns;
+  if (deadline_mono_ns > 0ULL && pub_mono_ns > deadline_mono_ns) {
+    out->committed_after_deadline = 1u;
   }
   (void)unlink(tmp_cpath);
   tx->state = TX_DECIDED;
@@ -3394,6 +3441,11 @@ static inline int llb_omega_tx_publish(
     c->in_doubt = 1;
     rc = LLB_TX_ERR_IN_DOUBT;
     goto fail_post_decision;
+  }
+  fsync_mono_ns = llb_tx_mono_ns();
+  out->dir_fsync_mono_ns = fsync_mono_ns;
+  if (deadline_mono_ns > 0ULL && fsync_mono_ns > deadline_mono_ns) {
+    out->committed_after_deadline = 1u;
   }
   if ((rc = llb_tx_check_fault(c, LLB_TX_FAULT_AFTER_COMMIT_DIR_FSYNC)) != LLB_TX_OK) {
     goto fail_post_decision;
@@ -3538,6 +3590,8 @@ static inline int llb_omega_tx_publish(
   out->committed_cont         = sealed_child;
   out->durable_recovery_bytes = tx->durable_recovery_bytes + (uint64_t)sizeof rec;
   out->shm_payload_bytes      = (uint64_t)tx->gdn_shm_bytes;
+  out->publish_mono_ns        = pub_mono_ns;
+  out->dir_fsync_mono_ns      = fsync_mono_ns;
 
   tx->child = llb_ref_nil();
   llb_tx_slot_cleanup(c, tx);
@@ -3561,16 +3615,35 @@ fail_injected_crash:
   return rc;
 
 fail_pre_decision:
-  if (llb_wstm_abort_prepared_locked(&c->world_stm, &tx->wstm_prep, 0) != 0) {
+  if (tmp_created && unlink(tmp_cpath) != 0 && errno != ENOENT) {
     c->in_doubt = 1;
     rc = LLB_TX_ERR_IO;
-  } else {
-    if ((unlink(c->prep_path) != 0 && errno != ENOENT) ||
-        llb_wstm_fsync_dir(c->prepared_dir) != 0) {
+  }
+  {
+    int abort_wstm_rc = 0;
+    if (world_applied) {
+      abort_wstm_rc = llb_wstm_abort_prepared_locked(&c->world_stm, &tx->wstm_prep, 0);
+    } else {
+      if (tx->wstm_prep.journal_activated) {
+        if (llb_wstm_retire_dir_durable(c->world_stm.meta_dir, c->world_stm.journal_dir) != 0) {
+          abort_wstm_rc = -1;
+        } else {
+          tx->wstm_prep.journal_activated = 0;
+        }
+      }
+      llb_wstm_prepared_release(&tx->wstm_prep);
+    }
+    if (abort_wstm_rc != 0) {
       c->in_doubt = 1;
       rc = LLB_TX_ERR_IO;
     } else {
-      llb_tx_release_prep_lock(tx);
+      if ((unlink(c->prep_path) != 0 && errno != ENOENT) ||
+          llb_wstm_fsync_dir(c->prepared_dir) != 0) {
+        c->in_doubt = 1;
+        rc = LLB_TX_ERR_IO;
+      } else {
+        llb_tx_release_prep_lock(tx);
+      }
     }
   }
   if (llb_tx_persist_abort_locked(c) != LLB_TX_OK) rc = LLB_TX_ERR_IO;
@@ -3596,6 +3669,11 @@ fail_post_decision:
   llb_wstm_unlock(lfd);
   pthread_mutex_unlock(&c->mu);
   return rc;
+}
+
+static inline int llb_omega_tx_publish(
+    LlbOmegaCoordinator* c, TxHandle h, LlbOmegaReceipt* out) {
+  return llb_omega_tx_publish_with_deadline(c, h, 0ULL, out);
 }
 
 static inline int llb_omega_tx_abort(LlbOmegaCoordinator* c, TxHandle h) {
