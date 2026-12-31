@@ -430,6 +430,39 @@ static inline int g4_launch(CUfunction fn, CUstream st,
 }
 
 // ---- Lazy NVRTC Compile & Module Load ---------------------------------------
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static int g4_cuda_try_ee_overlay(char** out_buf, size_t* out_len) {
+  const char* ee_dt = getenv(LLB_EE_D2_ENV_VAR);
+  if (!ee_dt || !*ee_dt) return 0;
+  LlbEeDispatchV2* ee_d2 = (LlbEeDispatchV2*)calloc(1, sizeof(*ee_d2));
+  if (!ee_d2) return 0;
+  int active = 0;
+  if (llb_ee_d2_load(ee_d2, ee_dt) == EE_D2_OK && ee_d2->active_is_candidate) {
+    const char* exp_lean = getenv("EC_EE_EXPECTED_LEAN_HASH");
+    int lean_ok = (!exp_lean || !*exp_lean) ||
+                  (llb_ee_is_lower_hex64(exp_lean) &&
+                   llb_ee_ct_eq_hex64(ee_d2->lean_proof_hash, exp_lean));
+    if (lean_ok) {
+      uint8_t* ee_bytes = NULL;
+      size_t ee_len = 0u;
+      if (llb_ee_d2_read_verified_slot(ee_d2, "gemma4_cuda_overlay", 1, &ee_bytes, &ee_len)) {
+        if (ee_len > 0u && memchr(ee_bytes, '\0', ee_len) == NULL) {
+          *out_buf = (char*)ee_bytes;
+          *out_len = ee_len;
+          active = 1;
+        } else {
+          free(ee_bytes);
+        }
+      }
+    }
+  }
+  llb_ee_d2_destroy(ee_d2);
+  free(ee_d2);
+  return active;
+}
+
 static inline int g4_cuda_load_module(G4Cuda* gc, int fast_math, char* err, size_t err_cap) {
   int want_fm = fast_math ? 1 : 0;
   const char* src = NULL;
@@ -437,32 +470,9 @@ static inline int g4_cuda_load_module(G4Cuda* gc, int fast_math, char* err, size
   char* ext_buf = NULL;
   int ee_overlay_active = 0;
   const char* cuh_env = getenv("LLB_G4_CUH_PATH");
-  if (!cuh_env || !*cuh_env) {
-    const char* ee_dt = getenv(LLB_EE_D2_ENV_VAR);
-    if (ee_dt && *ee_dt) {
-      LlbEeDispatchV2 ee_d2;
-      if (llb_ee_d2_load(&ee_d2, ee_dt) == EE_D2_OK && ee_d2.active_is_candidate) {
-        const char* exp_lean = getenv("EC_EE_EXPECTED_LEAN_HASH");
-        int lean_ok = (!exp_lean || !*exp_lean) ||
-                      (llb_ee_is_lower_hex64(exp_lean) &&
-                       llb_ee_ct_eq_hex64(ee_d2.lean_proof_hash, exp_lean));
-        if (lean_ok) {
-          uint8_t* ee_bytes = NULL;
-          size_t ee_len = 0u;
-          if (llb_ee_d2_read_verified_slot(&ee_d2, "gemma4_cuda_overlay", 1, &ee_bytes, &ee_len)) {
-            if (ee_len > 0u && memchr(ee_bytes, '\0', ee_len) == NULL) {
-              ext_buf = (char*)ee_bytes;
-              src = ext_buf;
-              src_len = ee_len;
-              ee_overlay_active = 1;
-            } else {
-              free(ee_bytes);
-            }
-          }
-        }
-      }
-      llb_ee_d2_destroy(&ee_d2);
-    }
+  if ((!cuh_env || !*cuh_env) && g4_cuda_try_ee_overlay(&ext_buf, &src_len)) {
+    src = ext_buf;
+    ee_overlay_active = 1;
   }
 #ifdef LLB_G4_DEV_EXTERNAL_CUH
   if (!src && (!cuh_env || !*cuh_env)) cuh_env = LLB_G4_DEV_EXTERNAL_CUH;
@@ -1208,6 +1218,14 @@ static inline int g4_rt_init_opts(G4Runtime* rt, const char* gguf_path, int ctx_
       int64_t want = (int64_t)ctx_cap;
       if (hp->sliding_window > 0) {
         int64_t swa_need = (int64_t)hp->sliding_window - 1ll + (int64_t)rt->m_max;
+        const char* env_swa = getenv("LLB_G4_SWA_MIN_CAP");
+        if (env_swa && *env_swa) {
+          char* send = NULL;
+          long long req_swa = strtoll(env_swa, &send, 10);
+          if (send && *send == '\0' && req_swa > swa_need) {
+            swa_need = (int64_t)req_swa;
+          }
+        }
         if (swa_need < want) want = swa_need;
       }
       int cap = 0;

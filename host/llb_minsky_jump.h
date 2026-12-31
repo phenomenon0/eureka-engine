@@ -371,9 +371,10 @@ static inline int llb_mj_collect_forced(const LlbMinskyJump* prog, LlbMinskyVM* 
   uint32_t steps = 0;
   int n_emit = 0;
 
-  // Transactional snapshot: roll back vm->R[], vm->ops_executed, and *ex on ANY error (e.g. OVERFLOW)
+  // Transactional snapshot: roll back vm->R[], vm->R_taint_mask, vm->ops_executed, and *ex on ANY error (e.g. OVERFLOW)
   int64_t   saved_R[LLB_MINSKY_NUM_REGS];
   memcpy(saved_R, vm->R, sizeof(saved_R));
+  uint32_t  saved_taint  = vm->R_taint_mask;
   uint64_t  saved_vm_ops = vm->ops_executed;
   LlbMjExec saved_ex     = *ex;
 
@@ -499,6 +500,7 @@ static inline int llb_mj_collect_forced(const LlbMinskyJump* prog, LlbMinskyVM* 
   if (sbuf != stack_str) free(sbuf);
   if (status != LLB_MJ_OK) {
     memcpy(vm->R, saved_R, sizeof(saved_R));
+    vm->R_taint_mask = saved_taint;
     vm->ops_executed = saved_vm_ops;
     *ex = saved_ex;
     return status;

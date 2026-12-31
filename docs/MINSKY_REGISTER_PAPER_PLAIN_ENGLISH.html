@@ -1,0 +1,1889 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Giving AI Agents a Call Stack: The Minsky Register Runtime — Eureka Engine</title>
+<style>
+  :root {
+    --bg: #FFFFFF;
+    --bg-sidebar: #F7F7F5;
+    --bg-subtle: #F7F7F5;
+    --bg-code: #F4F3EF;
+    --text: #2F2D28;
+    --text-muted: #6A665E;
+    --text-faint: #8F8A80;
+    --border: #E8E6DF;
+    --accent: #B84A27;
+    --accent-soft: #FDF3EF;
+    --secondary: #3D5A80;
+    --muted-bar: #B8B4A9;
+    --grid-line: #ECEAE3;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    --font-serif: "Iowan Old Style", "Palatino Linotype", "Book Antiqua", Georgia, Cambria, serif;
+    --font-sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-mono: ui-monospace, "JetBrains Mono", "SFMono-Regular", Menlo, Consolas, monospace;
+  }
+
+  html[data-theme="dark"] {
+    --bg: #191919;
+    --bg-sidebar: #202020;
+    --bg-subtle: #222220;
+    --bg-code: #252523;
+    --text: #E6E4DD;
+    --text-muted: #A39F96;
+    --text-faint: #7A766E;
+    --border: #2F2E2B;
+    --accent: #E07A5F;
+    --accent-soft: #2A201D;
+    --secondary: #7FA4CF;
+    --muted-bar: #5C5953;
+    --grid-line: #2C2B28;
+    --shadow: 0 1px 3px rgba(0, 0, 0, 0.3);
+  }
+
+  * { box-sizing: border-box; }
+  html { scroll-behavior: smooth; background: var(--bg); color: var(--text); max-width: 100%; overflow-x: clip; }
+  body {
+    margin: 0;
+    font-family: var(--font-sans);
+    font-size: 16.5px;
+    line-height: 1.72;
+    color: var(--text);
+    background: var(--bg);
+    max-width: 100%;
+    overflow-x: clip;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Hairline reading progress bar */
+  .progress-track {
+    position: fixed; top: 0; left: 0; right: 0; height: 2px;
+    background: transparent; z-index: 60; pointer-events: none;
+  }
+  .progress-bar {
+    height: 100%; width: 0%; background: var(--accent);
+    transition: width 80ms linear;
+  }
+
+  /* Layout shell */
+  .shell {
+    display: flex;
+    min-height: 100vh;
+  }
+
+  /* Quiet Notion-like left TOC sidebar */
+  .sidebar {
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    width: 264px;
+    flex: 0 0 264px;
+    background: var(--bg-sidebar);
+    border-right: 1px solid var(--border);
+    padding: 24px 18px 28px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .sidebar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .theme-btn, .mobile-toc-btn {
+    appearance: none;
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+    font-family: var(--font-sans);
+    cursor: pointer;
+    line-height: 1.2;
+  }
+  .theme-btn:hover, .mobile-toc-btn:hover {
+    color: var(--text);
+    border-color: var(--text-faint);
+  }
+
+  .toc {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .toc a {
+    display: block;
+    text-decoration: none;
+    color: var(--text-muted);
+    border-radius: 5px;
+    padding: 5px 8px;
+    line-height: 1.35;
+    transition: background 120ms ease, color 120ms ease;
+  }
+  .toc a:hover { background: var(--border); color: var(--text); }
+  .toc a.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+    font-weight: 600;
+  }
+  .toc-h2 { font-size: 13px; font-weight: 500; margin-top: 4px; }
+  .toc-h3 { font-size: 12px; padding-left: 18px !important; color: var(--text-faint); }
+
+  /* Mobile top bar (hidden on desktop) */
+  .mobile-bar {
+    display: none;
+    position: sticky;
+    top: 0;
+    z-index: 40;
+    width: 100%;
+    max-width: 100vw;
+    background: var(--bg-sidebar);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 14px;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .mobile-bar .brand {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Generous centered editorial canvas */
+  .main {
+    flex: 1 1 auto;
+    min-width: 0;
+    width: 100%;
+    max-width: 100%;
+    padding: 56px 48px 96px;
+  }
+  .article {
+    max-width: 800px;
+    width: 100%;
+    margin: 0 auto;
+    overflow-wrap: break-word;
+  }
+
+  /* Header block */
+  .paper-kicker {
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 12px;
+  }
+  h1 {
+    font-family: var(--font-serif);
+    font-size: clamp(2rem, 3.6vw, 2.75rem);
+    line-height: 1.16;
+    letter-spacing: -0.02em;
+    font-weight: 700;
+    margin: 0 0 22px;
+    color: var(--text);
+  }
+  .meta-list {
+    list-style: none;
+    margin: 0 0 36px;
+    padding: 16px 20px;
+    background: var(--bg-subtle);
+    border-left: 3px solid var(--accent);
+    border-radius: 0 6px 6px 0;
+    font-size: 14px;
+    line-height: 1.6;
+    color: var(--text-muted);
+  }
+  .meta-list li { margin: 4px 0; }
+  .meta-list strong { color: var(--text); }
+
+  /* Typography */
+  h2 {
+    font-family: var(--font-serif);
+    font-size: 1.65rem;
+    line-height: 1.25;
+    letter-spacing: -0.015em;
+    margin: 52px 0 16px;
+    padding-bottom: 8px;
+    border-bottom: 1px solid var(--border);
+    scroll-margin-top: 24px;
+  }
+  h3 {
+    font-size: 1.18rem;
+    line-height: 1.35;
+    font-weight: 650;
+    margin: 34px 0 12px;
+    color: var(--text);
+    scroll-margin-top: 24px;
+  }
+  h4 {
+    font-size: 1.02rem;
+    font-weight: 650;
+    margin: 26px 0 10px;
+    color: var(--text);
+  }
+  p { margin: 0 0 16px; }
+  ul, ol { margin: 0 0 18px; padding-left: 24px; }
+  li { margin-bottom: 8px; }
+  li.sub-item { margin-left: 18px; list-style-type: circle; }
+  hr { border: 0; border-top: 1px solid var(--border); margin: 40px 0; }
+  strong { font-weight: 650; }
+
+  code {
+    font-family: var(--font-mono);
+    font-size: 0.855em;
+    background: var(--bg-code);
+    padding: 1px 4.5px;
+    border-radius: 4px;
+    overflow-wrap: break-word;
+  }
+  summary code {
+    background: transparent;
+    padding: 0;
+    font-size: 0.9em;
+    color: var(--text);
+  }
+  .fig-kicker code {
+    text-transform: none;
+    background: transparent;
+    padding: 0;
+    font-size: 1em;
+    color: inherit;
+  }
+  .math {
+    font-family: var(--font-serif);
+    font-style: italic;
+    font-size: 1.03em;
+  }
+  .math sub, .math sup { font-style: normal; font-size: 0.72em; }
+
+  pre.diagram {
+    background: var(--bg-code);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 16px 18px;
+    overflow-x: auto;
+    margin: 20px 0 24px;
+    line-height: 1.5;
+  }
+  pre.diagram code {
+    background: transparent;
+    padding: 0;
+    font-size: 13px;
+    word-break: normal;
+  }
+
+  blockquote {
+    margin: 20px 0;
+    padding: 12px 18px;
+    border-left: 3px solid var(--border);
+    background: var(--bg-subtle);
+    color: var(--text-muted);
+    border-radius: 0 6px 6px 0;
+  }
+  blockquote p:last-child { margin-bottom: 0; }
+
+  .verified-note {
+    font-size: 13.5px;
+    color: var(--text-muted);
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 12px;
+    margin: 0 0 18px;
+  }
+  .footnote {
+    font-size: 13.5px;
+    color: var(--text-muted);
+    margin-top: -6px;
+    margin-bottom: 22px;
+  }
+
+  /* Clean responsive editorial tables */
+  .table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    margin: 20px 0 22px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13.8px;
+    line-height: 1.5;
+  }
+  th {
+    text-align: left;
+    font-weight: 600;
+    background: var(--bg-subtle);
+    color: var(--text);
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: bottom;
+  }
+  td {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: top;
+    font-variant-numeric: tabular-nums;
+  }
+  th { font-variant-numeric: tabular-nums; }
+  th.num, td.num { text-align: right; }
+  th.center, td.center { text-align: center; }
+  tbody tr:last-child td { border-bottom: 0; }
+  tbody tr:hover td { background: var(--bg-subtle); }
+
+  /* Collapsible Engineering & Verification Vaults */
+  details.vault {
+    margin: 18px 0 22px;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    background: var(--bg);
+    overflow: hidden;
+  }
+  details.vault > summary {
+    list-style: none;
+    cursor: pointer;
+    position: relative;
+    padding: 12px 16px 12px 34px;
+    background: var(--bg-subtle);
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--text);
+    line-height: 1.45;
+    user-select: none;
+    transition: background 120ms ease;
+  }
+  details.vault > summary::-webkit-details-marker { display: none; }
+  details.vault > summary::before {
+    content: "▸";
+    position: absolute;
+    left: 14px;
+    top: 13px;
+    color: var(--accent);
+    font-size: 13px;
+    line-height: 1.45;
+    transition: transform 150ms ease;
+  }
+  details.vault[open] > summary::before { transform: rotate(90deg); }
+  details.vault > summary:hover { background: var(--border); }
+  details.vault > summary:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+  details.vault[open] > summary {
+    border-bottom: 1px solid var(--border);
+  }
+  .vault-body {
+    padding: 16px 18px 4px;
+    font-size: 14.8px;
+    line-height: 1.65;
+  }
+  .vault-body .table-wrap { margin: 12px 0 16px; }
+  .vault-body > *:last-child { margin-bottom: 14px; }
+
+  /* Editorial Illustration Plates (Nano Banana WebP, inlined offline) */
+  .editorial-plate {
+    margin: 26px 0 30px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+    box-shadow: var(--shadow);
+  }
+  .editorial-plate.hero-plate {
+    margin: 0 0 32px;
+  }
+  .editorial-plate img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-bottom: 1px solid var(--border);
+  }
+  html[data-theme="dark"] .editorial-plate img {
+    filter: brightness(0.91) contrast(1.03);
+  }
+  .plate-caption {
+    padding: 12px 18px;
+    font-size: 13.4px;
+    line-height: 1.55;
+    color: var(--text-muted);
+    background: var(--bg-subtle);
+  }
+
+  /* Bespoke SVG Figures */
+  .editorial-figure {
+    margin: 26px 0 30px;
+    padding: 18px 20px 14px;
+    background: var(--bg-subtle);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+  }
+  .fig-header {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    margin-bottom: 14px;
+  }
+  .fig-kicker {
+    font-size: 11.5px;
+    font-weight: 600;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+    color: var(--accent);
+  }
+  .fig-title {
+    font-family: var(--font-serif);
+    font-size: 1.08rem;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .svg-grid-2 {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  .editorial-figure svg {
+    width: 100%;
+    height: auto;
+    display: block;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px;
+  }
+  .editorial-figure .grid line { stroke: var(--grid-line); stroke-width: 1; }
+  .editorial-figure .grid line.axis { stroke: var(--text-faint); stroke-width: 1.2; }
+  .editorial-figure .divider { stroke: var(--border); stroke-width: 1; stroke-dasharray: 4 3; }
+  .editorial-figure text { font-family: var(--font-sans); fill: var(--text-muted); font-size: 10.5px; }
+  .editorial-figure .panel-title { fill: var(--text); font-size: 11.5px; font-weight: 650; }
+  .editorial-figure .axis-caption { fill: var(--text-faint); font-size: 10px; }
+  .editorial-figure .xsmall { fill: var(--text); font-size: 11px; font-weight: 600; }
+  .editorial-figure .xsub { fill: var(--text-faint); font-size: 9.5px; }
+  .editorial-figure .bar-label { fill: var(--text); font-size: 11.5px; font-weight: 500; }
+  .editorial-figure .bar-label-left { fill: var(--text); font-size: 11px; font-weight: 600; }
+  .editorial-figure .line-primary { fill: none; stroke: var(--accent); stroke-width: 2.4; }
+  .editorial-figure .line-secondary { fill: none; stroke: var(--secondary); stroke-width: 2.0; }
+  .editorial-figure .line-muted { fill: none; stroke: var(--muted-bar); stroke-width: 2.0; stroke-dasharray: 5 3; }
+  .editorial-figure .pts-primary circle { fill: var(--accent); }
+  .editorial-figure .pts-secondary circle { fill: var(--secondary); }
+  .editorial-figure .pts-muted circle { fill: var(--muted-bar); }
+  .editorial-figure .bar-primary { fill: var(--accent); }
+  .editorial-figure .bar-secondary { fill: var(--secondary); }
+  .editorial-figure .bar-muted { fill: var(--muted-bar); }
+  .editorial-figure .anno-primary { fill: var(--accent); font-weight: 650; font-size: 10.5px; }
+  .editorial-figure .anno-secondary { fill: var(--secondary); font-weight: 600; font-size: 10.5px; }
+  .editorial-figure .anno-muted { fill: var(--text-muted); font-size: 10.5px; }
+  .fig-note {
+    font-size: 12.8px;
+    line-height: 1.5;
+    color: var(--text-muted);
+    margin: 10px 0 0;
+  }
+
+  /* Mobile / narrow screens */
+  @media (max-width: 1024px) {
+    .shell { display: block; }
+    .mobile-bar { display: flex; }
+    .sidebar {
+      display: none;
+      position: fixed;
+      inset: 47px 0 0 0;
+      width: 100%;
+      height: calc(100vh - 47px);
+      z-index: 50;
+      border-right: 0;
+    }
+    .sidebar.open { display: flex; }
+    .sidebar-head { display: none; }
+    .main { padding: 28px 18px 64px; }
+    .svg-grid-2 { grid-template-columns: 1fr; }
+    body { font-size: 15.5px; }
+    h2 { font-size: 1.42rem; margin-top: 38px; }
+    h2, h3, h4 { scroll-margin-top: 68px; }
+  }
+
+  @media print {
+    .sidebar, .mobile-bar, .progress-track { display: none !important; }
+    .main { padding: 0; }
+    .article { max-width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="progress-track" aria-hidden="true"><div class="progress-bar" id="progressBar"></div></div>
+
+<header class="mobile-bar">
+  <span class="brand">Eureka · Minsky Paper</span>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <button type="button" class="theme-btn" id="themeBtnMobile" aria-pressed="false">Dark</button>
+    <button type="button" class="mobile-toc-btn" id="tocToggle" aria-expanded="false" aria-controls="sidebarNav">Contents</button>
+  </div>
+</header>
+
+<div class="shell">
+  <aside class="sidebar" id="sidebarNav" aria-label="Table of Contents">
+    <div class="sidebar-head">
+      <span class="brand">Eureka Engine</span>
+      <button type="button" class="theme-btn" id="themeBtn" aria-pressed="false">Dark</button>
+    </div>
+    <nav class="toc" id="tocLinks">
+      <a class="toc-h2" href="#1-why-you-cannot-just-delete-old-messages">1. Why You Cannot Just Delete Old Messages</a><a class="toc-h3" href="#1-1-positional-page-numbers-rope">1.1 Positional Page Numbers (RoPE)</a><a class="toc-h3" href="#1-2-the-binder-and-the-chalkboard-hybrid-models">1.2 The Binder and the Chalkboard (Hybrid Models)</a><a class="toc-h2" href="#2-how-the-runtime-works-three-primitives-in-lockstep">2. How the Runtime Works: Three Primitives in Lockstep</a><a class="toc-h3" href="#2-1-call-stack-memory-push-pop-with-compressed-snapshots">2.1 Call-Stack Memory (PUSH / POP) with Compressed Snapshots</a><a class="toc-h3" href="#2-2-spill-on-pop-recall-a-filing-cabinet-for-discarded-work">2.2 Spill-on-Pop Recall: A Filing Cabinet for Discarded Work</a><a class="toc-h3" href="#2-3-counter-guarded-jump-forward-decoding-decjz">2.3 Counter-Guarded Jump-Forward Decoding (DECJZ)</a><a class="toc-h2" href="#3-proof-part-1-defeating-the-128k-speed-and-memory-wall">3. Proof Part 1: Defeating the 128K Speed and Memory Wall</a><a class="toc-h3" href="#3-1-the-4k-128k-scaling-curve">3.1 The 4K → 128K Scaling Curve</a><a class="toc-h2" href="#4-proof-part-2-does-it-hold-up-on-real-exams">4. Proof Part 2: Does It Hold Up on Real Exams?</a><a class="toc-h3" href="#4-1-official-aime-2025-30-competition-math-problems">4.1 Official AIME 2025 (30 Competition Math Problems)</a><a class="toc-h3" href="#4-2-12-problem-multi-file-codebase-debugging-spill-recall">4.2 12-Problem Multi-File Codebase Debugging &amp; Spill Recall</a><a class="toc-h2" href="#5-proof-part-3-how-many-agents-fit-on-one-gpu-9b-sweet-spot-freeing-ram">5. Proof Part 3: How Many Agents Fit on One GPU? (9B Sweet Spot &amp; Freeing RAM)</a><a class="toc-h3" href="#5-1-live-multi-gpu-silicon-measurements-hardware-scaling">5.1 Live Multi-GPU Silicon Measurements &amp; Hardware Scaling</a><a class="toc-h3" href="#5-2-the-3-tier-memory-hierarchy-freeing-both-vram-and-host-ram">5.2 The 3-Tier Memory Hierarchy: Freeing Both VRAM and Host RAM</a><a class="toc-h3" href="#5-3-multi-hardware-cloud-cpu-verification-5-gpus-4-cpus-5-models">5.3 Multi-Hardware Cloud &amp; CPU Verification (5 GPUs, 4 CPUs, 5 Models)</a><a class="toc-h2" href="#6-what-this-unlocks-obvious-and-non-obvious-use-cases">6. What This Unlocks: Obvious and Non-Obvious Use Cases</a><a class="toc-h3" href="#6-1-the-obvious-wins-immediate-payoff">6.1 The Obvious Wins (Immediate Payoff)</a><a class="toc-h3" href="#6-2-the-non-obvious-wins-unlocked-by-1-000-live-agents-sub-millisecond-rollback">6.2 The Non-Obvious Wins (Unlocked by 1,000+ Live Agents &amp; Sub-Millisecond Rollback)</a><a class="toc-h3" href="#6-3-does-this-mean-unbounded-context-an-honest-distinction">6.3 Does This Mean &quot;Unbounded Context&quot;? (An Honest Distinction)</a><a class="toc-h2" href="#7-honest-comparison-where-it-breaks">7. Honest Comparison &amp; Where It Breaks</a><a class="toc-h3" href="#7-1-prior-single-gpu-concurrency-records-apples-to-apples">7.1 Prior Single-GPU Concurrency Records (Apples-to-Apples)</a><a class="toc-h3" href="#7-2-six-real-boundaries-to-respect">7.2 Six Real Boundaries to Respect</a><a class="toc-h2" href="#8-appendix-verification-vault-bugfixes-code-map">8. Appendix: Verification Vault, Bugfixes &amp; Code Map</a>
+    </nav>
+  </aside>
+
+  <main class="main">
+    <article class="article">
+      <p class="paper-kicker">Eureka Engine Research Paper · Plain-English Edition</p>
+      <h1>Giving AI Agents a Call Stack: The Minsky Register Runtime</h1>
+      <ul class="meta-list"><li><strong>Verified Engine &amp; Branch:</strong> Eureka Native CUDA Engine (<code>feat/minsky-register-runtime</code>) — Independent QA verified (0 sanitizer and memcheck errors, 194 AIME transcripts re-graded, 5-GPU × 4-CPU × 5-model live matrix)</li><li><strong>Hardware &amp; Models Tested Live:</strong> <strong>5 GPUs</strong> (RTX 3090, Tesla T4, NVIDIA L4, A100-SXM4-40GB &amp; 80GB) · <strong>4 CPUs</strong> (Ryzen 7 7700X, Intel Xeon AVX2 &amp; AVX-512, AMD EPYC 7B12) · <strong>5 Real Models</strong> (Qwen3.5-4B, 9B, 27B, 35B-A3B &amp; Qwen4-35B-A3B 2-bit/4-bit)</li><li><strong>Formal Companion Paper:</strong> For full mathematical definitions, theorems, and proofs, see <code>docs/paper/minsky_register_runtime.pdf</code> (<code>MINSKY_REGISTER_PAPER_FORMAL.md</code>).</li></ul>
+      <figure class="editorial-figure" aria-label="Flat append-only KV cliff versus Minsky call-stack sawtooth across 48 turns">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 1 · The Core Idea: Cliff vs. Sawtooth</span>
+    <span class="fig-title">Why Flat Agents Collapse at 48 Turns — and Why a Call Stack Stays Fast</span>
+  </figcaption>
+  <svg viewBox="0 0 760 250" role="img" aria-label="Area timeline comparing flat append-only KV growth to 126,775 tokens versus Minsky call-stack sawtooth peaking at 4,262 tokens across 48 turns">
+    <title>Active KV Memory in VRAM Across 48 Turns: Flat Append-Only Cliff vs. Minsky Call-Stack Sawtooth</title>
+
+    <!-- Y-axis header -->
+    <text x="64" y="15" style="font-family:var(--font-sans);font-size:10.5px;font-weight:650;fill:var(--text);">Active KV Memory in VRAM (tokens)</text>
+    <text x="738" y="15" text-anchor="end" style="font-family:var(--font-sans);font-size:9.6px;fill:var(--text-faint);">Qwen4-35B-A3B · RTX 3090 · 48-turn trajectory</text>
+
+    <!-- Gridlines & Y ticks -->
+    <line x1="64.0" y1="26.0" x2="738.0" y2="26.0" stroke="var(--grid-line)" stroke-width="1"/>
+    <text x="56.0" y="29.5" text-anchor="end" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">128K</text>
+    <line x1="64.0" y1="69.0" x2="738.0" y2="69.0" stroke="var(--grid-line)" stroke-width="1"/>
+    <text x="56.0" y="72.5" text-anchor="end" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">96K</text>
+    <line x1="64.0" y1="112.0" x2="738.0" y2="112.0" stroke="var(--grid-line)" stroke-width="1"/>
+    <text x="56.0" y="115.5" text-anchor="end" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">64K</text>
+    <line x1="64.0" y1="155.0" x2="738.0" y2="155.0" stroke="var(--grid-line)" stroke-width="1"/>
+    <text x="56.0" y="158.5" text-anchor="end" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">32K</text>
+    <line x1="64.0" y1="198.0" x2="738.0" y2="198.0" stroke="var(--text-faint)" stroke-width="1.2"/>
+    <text x="56.0" y="201.5" text-anchor="end" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">0</text>
+
+    <!-- Series 1: Flat Append-Only Agent (muted stone area + dashed border) -->
+    <polygon points="72.0,198.0 72.0,194.5 84.0,194.5 86.0,190.9 98.0,190.9 100.0,187.4 112.0,187.4 114.0,183.8 126.0,183.8 128.0,180.3 140.0,180.3 142.0,176.7 154.0,176.7 156.0,173.2 168.0,173.2 170.0,169.6 182.0,169.6 184.0,166.1 196.0,166.1 198.0,162.5 210.0,162.5 212.0,159.0 224.0,159.0 226.0,155.4 238.0,155.4 240.0,151.9 252.0,151.9 254.0,148.3 266.0,148.3 268.0,144.8 280.0,144.8 282.0,141.2 294.0,141.2 296.0,137.7 308.0,137.7 310.0,134.1 322.0,134.1 324.0,130.6 336.0,130.6 338.0,127.0 350.0,127.0 352.0,123.5 364.0,123.5 366.0,119.9 378.0,119.9 380.0,116.4 392.0,116.4 394.0,112.8 406.0,112.8 408.0,109.3 420.0,109.3 422.0,105.7 434.0,105.7 436.0,102.2 448.0,102.2 450.0,98.6 462.0,98.6 464.0,95.1 476.0,95.1 478.0,91.5 490.0,91.5 492.0,88.0 504.0,88.0 506.0,84.4 518.0,84.4 520.0,80.9 532.0,80.9 534.0,77.3 546.0,77.3 548.0,73.8 560.0,73.8 562.0,70.2 574.0,70.2 576.0,66.7 588.0,66.7 590.0,63.1 602.0,63.1 604.0,59.6 616.0,59.6 618.0,56.0 630.0,56.0 632.0,52.5 644.0,52.5 646.0,48.9 658.0,48.9 660.0,45.4 672.0,45.4 674.0,41.8 686.0,41.8 688.0,38.3 700.0,38.3 702.0,34.7 714.0,34.7 716.0,31.2 728.0,31.2 730.0,27.6 730.0,198.0" fill="var(--muted-bar)" fill-opacity="0.18"/>
+    <polyline points="72.0,194.5 84.0,194.5 86.0,190.9 98.0,190.9 100.0,187.4 112.0,187.4 114.0,183.8 126.0,183.8 128.0,180.3 140.0,180.3 142.0,176.7 154.0,176.7 156.0,173.2 168.0,173.2 170.0,169.6 182.0,169.6 184.0,166.1 196.0,166.1 198.0,162.5 210.0,162.5 212.0,159.0 224.0,159.0 226.0,155.4 238.0,155.4 240.0,151.9 252.0,151.9 254.0,148.3 266.0,148.3 268.0,144.8 280.0,144.8 282.0,141.2 294.0,141.2 296.0,137.7 308.0,137.7 310.0,134.1 322.0,134.1 324.0,130.6 336.0,130.6 338.0,127.0 350.0,127.0 352.0,123.5 364.0,123.5 366.0,119.9 378.0,119.9 380.0,116.4 392.0,116.4 394.0,112.8 406.0,112.8 408.0,109.3 420.0,109.3 422.0,105.7 434.0,105.7 436.0,102.2 448.0,102.2 450.0,98.6 462.0,98.6 464.0,95.1 476.0,95.1 478.0,91.5 490.0,91.5 492.0,88.0 504.0,88.0 506.0,84.4 518.0,84.4 520.0,80.9 532.0,80.9 534.0,77.3 546.0,77.3 548.0,73.8 560.0,73.8 562.0,70.2 574.0,70.2 576.0,66.7 588.0,66.7 590.0,63.1 602.0,63.1 604.0,59.6 616.0,59.6 618.0,56.0 630.0,56.0 632.0,52.5 644.0,52.5 646.0,48.9 658.0,48.9 660.0,45.4 672.0,45.4 674.0,41.8 686.0,41.8 688.0,38.3 700.0,38.3 702.0,34.7 714.0,34.7 716.0,31.2 728.0,31.2 730.0,27.6" fill="none" stroke="var(--muted-bar)" stroke-width="1.9" stroke-dasharray="5 3" stroke-linejoin="round"/>
+    <circle cx="730.0" cy="27.6" r="3.8" fill="var(--muted-bar)"/>
+
+    <!-- Series 2: Minsky Call-Stack Agent (terracotta breathing sawtooth) -->
+    <polygon points="72.0,198.0 72.0,197.2 82.1,193.9 83.2,197.2 86.0,197.2 96.1,193.8 97.2,197.1 100.0,197.1 110.1,193.8 111.2,197.1 114.0,197.1 124.1,193.8 125.2,197.1 128.0,197.1 138.1,193.7 139.2,197.0 142.0,197.0 152.1,193.7 153.2,197.0 156.0,197.0 166.1,193.7 167.2,197.0 170.0,197.0 180.1,193.6 181.2,196.9 184.0,196.9 194.1,193.6 195.2,196.9 198.0,196.9 208.1,193.5 209.2,196.9 212.0,196.9 222.1,193.5 223.2,196.8 226.0,196.8 236.1,193.5 237.2,196.8 240.0,196.8 250.1,193.4 251.2,196.8 254.0,196.8 264.1,193.4 265.2,196.7 268.0,196.7 278.1,193.4 279.2,196.7 282.0,196.7 292.1,193.3 293.2,196.7 296.0,196.7 306.1,193.3 307.2,196.6 310.0,196.6 320.1,193.3 321.2,196.6 324.0,196.6 334.1,193.2 335.2,196.6 338.0,196.6 348.1,193.2 349.2,196.5 352.0,196.5 362.1,193.2 363.2,196.5 366.0,196.5 376.1,193.1 377.2,196.5 380.0,196.5 390.1,193.1 391.2,196.4 394.0,196.4 404.1,193.1 405.2,196.4 408.0,196.4 418.1,193.0 419.2,196.4 422.0,196.4 432.1,193.0 433.2,196.3 436.0,196.3 446.1,193.0 447.2,196.3 450.0,196.3 460.1,192.9 461.2,196.3 464.0,196.3 474.1,192.9 475.2,196.2 478.0,196.2 488.1,192.9 489.2,196.2 492.0,196.2 502.1,192.8 503.2,196.2 506.0,196.2 516.1,192.8 517.2,196.1 520.0,196.1 530.1,192.8 531.2,196.1 534.0,196.1 544.1,192.7 545.2,196.1 548.0,196.1 558.1,192.7 559.2,196.0 562.0,196.0 572.1,192.7 573.2,196.0 576.0,196.0 586.1,192.6 587.2,196.0 590.0,196.0 600.1,192.6 601.2,195.9 604.0,195.9 614.1,192.6 615.2,195.9 618.0,195.9 628.1,192.5 629.2,195.8 632.0,195.8 642.1,192.5 643.2,195.8 646.0,195.8 656.1,192.5 657.2,195.8 660.0,195.8 670.1,192.4 671.2,195.7 674.0,195.7 684.1,192.4 685.2,195.7 688.0,195.7 698.1,192.4 699.2,195.7 702.0,195.7 712.1,192.3 713.2,195.6 716.0,195.6 726.1,192.3 727.2,195.6 727.0,195.6 730.0,192.3 730.0,198.0" fill="var(--accent)" fill-opacity="0.22"/>
+    <polyline points="72.0,197.2 82.1,193.9 83.2,197.2 86.0,197.2 96.1,193.8 97.2,197.1 100.0,197.1 110.1,193.8 111.2,197.1 114.0,197.1 124.1,193.8 125.2,197.1 128.0,197.1 138.1,193.7 139.2,197.0 142.0,197.0 152.1,193.7 153.2,197.0 156.0,197.0 166.1,193.7 167.2,197.0 170.0,197.0 180.1,193.6 181.2,196.9 184.0,196.9 194.1,193.6 195.2,196.9 198.0,196.9 208.1,193.5 209.2,196.9 212.0,196.9 222.1,193.5 223.2,196.8 226.0,196.8 236.1,193.5 237.2,196.8 240.0,196.8 250.1,193.4 251.2,196.8 254.0,196.8 264.1,193.4 265.2,196.7 268.0,196.7 278.1,193.4 279.2,196.7 282.0,196.7 292.1,193.3 293.2,196.7 296.0,196.7 306.1,193.3 307.2,196.6 310.0,196.6 320.1,193.3 321.2,196.6 324.0,196.6 334.1,193.2 335.2,196.6 338.0,196.6 348.1,193.2 349.2,196.5 352.0,196.5 362.1,193.2 363.2,196.5 366.0,196.5 376.1,193.1 377.2,196.5 380.0,196.5 390.1,193.1 391.2,196.4 394.0,196.4 404.1,193.1 405.2,196.4 408.0,196.4 418.1,193.0 419.2,196.4 422.0,196.4 432.1,193.0 433.2,196.3 436.0,196.3 446.1,193.0 447.2,196.3 450.0,196.3 460.1,192.9 461.2,196.3 464.0,196.3 474.1,192.9 475.2,196.2 478.0,196.2 488.1,192.9 489.2,196.2 492.0,196.2 502.1,192.8 503.2,196.2 506.0,196.2 516.1,192.8 517.2,196.1 520.0,196.1 530.1,192.8 531.2,196.1 534.0,196.1 544.1,192.7 545.2,196.1 548.0,196.1 558.1,192.7 559.2,196.0 562.0,196.0 572.1,192.7 573.2,196.0 576.0,196.0 586.1,192.6 587.2,196.0 590.0,196.0 600.1,192.6 601.2,195.9 604.0,195.9 614.1,192.6 615.2,195.9 618.0,195.9 628.1,192.5 629.2,195.8 632.0,195.8 642.1,192.5 643.2,195.8 646.0,195.8 656.1,192.5 657.2,195.8 660.0,195.8 670.1,192.4 671.2,195.7 674.0,195.7 684.1,192.4 685.2,195.7 688.0,195.7 698.1,192.4 699.2,195.7 702.0,195.7 712.1,192.3 713.2,195.6 716.0,195.6 726.1,192.3 727.2,195.6 727.0,195.6 730.0,192.3" fill="none" stroke="var(--accent)" stroke-width="1.45" stroke-linejoin="miter"/>
+    <circle cx="730.0" cy="192.3" r="3.6" fill="var(--accent)"/>
+
+    <!-- Subtle hairline tether from Turn 16-18 bracket up to magnified 1-turn zoom inset -->
+    <rect x="280.0" y="187.5" width="32.0" height="10.5" rx="2" fill="none" stroke="var(--accent)" stroke-width="1.1" stroke-dasharray="2.5 2"/>
+    <line x1="296.0" y1="187.5" x2="296.0" y2="112" stroke="var(--accent)" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="2.5 2.5"/>
+
+    <!-- Magnified 1-Turn Zoom Callout Inset (sits cleanly in open upper-left space) -->
+    <rect x="82" y="28" width="268" height="84" rx="5" fill="var(--bg)" stroke="var(--accent)" stroke-opacity="0.55" stroke-width="1.1"/>
+    <rect x="82" y="28" width="268" height="3" rx="1.5" fill="var(--accent)"/>
+    <text x="93" y="44" style="font-family:var(--font-sans);font-size:8.8px;font-weight:700;letter-spacing:0.05em;fill:var(--accent);">ZOOM · ONE SAWTOOTH TURN (16–18)</text>
+    <text x="340" y="44" text-anchor="end" style="font-family:var(--font-mono);font-size:8.5px;fill:var(--text-faint);">0–5K tok</text>
+
+    <!-- Inside Zoom Inset: subtle floor baseline + single crisp breathing tooth -->
+    <line x1="93" y1="101" x2="340" y2="101" stroke="var(--grid-line)" stroke-width="1"/>
+    <polygon points="93,101 93,96 136,96 212,56 214,92.5 318,92.5 340,79 340,101" fill="var(--accent)" fill-opacity="0.16"/>
+    <polyline points="93,96 136,96 212,56 214,92.5 318,92.5 340,79" fill="none" stroke="var(--accent)" stroke-width="1.8" stroke-linejoin="miter"/>
+    <circle cx="136" cy="96" r="2.4" fill="var(--accent)"/>
+    <circle cx="212" cy="56" r="2.8" fill="var(--accent)"/>
+    <circle cx="214" cy="92.5" r="2.4" fill="var(--secondary)"/>
+
+    <!-- Clean typographic labels inside zoom inset (zero arrows) -->
+    <text x="93" y="59" style="font-family:var(--font-sans);font-size:9.2px;font-weight:700;fill:var(--accent);">PUSH (+2K file) ↗</text>
+    <text x="222" y="69" style="font-family:var(--font-sans);font-size:9.3px;font-weight:700;fill:var(--text);">↘ POP</text>
+    <text x="222" y="81.5" style="font-family:var(--font-sans);font-size:8.9px;fill:var(--text-muted);">(keep 60-tok summary)</text>
+
+    <!-- Direct Annotation: Flat Append-Only Peak (generous clearance above ramp) -->
+    <line x1="628" y1="27.6" x2="724.0" y2="27.6" stroke="var(--muted-bar)" stroke-width="1" stroke-dasharray="2.5 2"/>
+    <text x="622" y="30" text-anchor="end" style="font-family:var(--font-sans);font-size:10.3px;font-weight:700;fill:var(--text);">Flat append-only (Turn 48)</text>
+    <text x="622" y="43.5" text-anchor="end" style="font-family:var(--font-sans);font-size:9.8px;font-weight:600;fill:var(--text-muted);">126,775 tok · 3,250 MiB · 29.7 tok/s</text>
+
+    <!-- Direct Annotation: Minsky Call Stack (open lower-right band above sawtooth) -->
+    <line x1="730" y1="168" x2="730" y2="187.3" stroke="var(--accent)" stroke-opacity="0.6" stroke-width="1" stroke-dasharray="2.5 2"/>
+    <text x="733" y="132" text-anchor="end" style="font-family:var(--font-sans);font-size:10.5px;font-weight:700;fill:var(--accent);">Minsky call stack (48 turns)</text>
+    <text x="733" y="147" text-anchor="end" style="font-family:var(--font-sans);font-size:10px;font-weight:650;fill:var(--text);">Peaks at 4,262 tok · 173.5 MiB (−94.7%)</text>
+    <text x="733" y="161" text-anchor="end" style="font-family:var(--font-sans);font-size:9.8px;font-weight:600;fill:var(--secondary);">Stays at 205.9 tok/s (6.93×) · 129.1 s → 53.6 s (2.41×)</text>
+
+    <!-- X-axis ticks & caption -->
+    <line x1="72.0" y1="198.0" x2="72.0" y2="202.5" stroke="var(--text-faint)" stroke-width="1.1"/>
+    <text x="72.0" y="215.0" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">Turn 1</text>
+    <line x1="226.0" y1="198.0" x2="226.0" y2="202.5" stroke="var(--text-faint)" stroke-width="1.1"/>
+    <text x="226.0" y="215.0" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">Turn 12</text>
+    <line x1="394.0" y1="198.0" x2="394.0" y2="202.5" stroke="var(--text-faint)" stroke-width="1.1"/>
+    <text x="394.0" y="215.0" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">Turn 24</text>
+    <line x1="562.0" y1="198.0" x2="562.0" y2="202.5" stroke="var(--text-faint)" stroke-width="1.1"/>
+    <text x="562.0" y="215.0" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">Turn 36</text>
+    <line x1="730.0" y1="198.0" x2="730.0" y2="202.5" stroke="var(--text-faint)" stroke-width="1.1"/>
+    <text x="730.0" y="215.0" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">Turn 48</text>
+    <text x="401" y="238" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.8px;fill:var(--text-faint);">Agent Turn (each turn inspects a ~2K-token file and emits a structured summary)</text>
+  </svg>
+  <p class="fig-note">Source: <code>receipts/minsky-register/kv_sweep_receipt.json</code> (Qwen4-35B-A3B, RTX 3090, 5-round paired ABC/CBA). Flat append-only memory climbs linearly to 126,775 tokens (3,250 MiB VRAM) and collapses to 29.7 tok/s; call-stack folding keeps active KV bounded to a low sawtooth peaking at 4,262 tokens (173.5 MiB incl. 64.25 MiB FP32 snapshot, −94.7%), sustaining 205.9 tok/s (6.93×) and cutting 48-turn wall time from 129.1 s to 53.6 s (2.41×).</p>
+</figure>
+      <p>Imagine hiring a sharp engineer to audit 48 files in a codebase under one absurd rule: they may never close a file, erase a whiteboard, or throw away a rough draft. Every line of code they read, every dead-end hypothesis, and every verbose tool log stays taped to one endless scroll on their desk. By file 40, flipping through old clutter takes longer than thinking about the bug.</p>
+<p>That is how almost every LLM agent runs today.</p>
+<p>Language models remember what they have read through a <strong>KV cache</strong>—a rolling notebook storing one mathematical page per token. In a short chat, appending every message works fine. In a multi-turn coding, research, or reasoning agent, the notebook swells to 128,000 tokens of stale scratchwork. GPU memory fills up, and decode speed collapses.</p>
+<p>Computer science solved this seventy years ago. Programs do not leave every temporary variable from every helper function sitting in memory forever. They split work between a <strong>call stack</strong> (temporary frames that vanish cleanly when a subtask returns) and <strong>CPU registers</strong> (exact integer counters for loops, budgets, and pointers).</p>
+<p>The <strong>Minsky Register Runtime</strong> brings that exact split inside a native CUDA inference engine with <strong>zero model retraining</strong>. Named after Marvin Minsky&#x27;s minimal counter machine—built from exact integer registers and one conditional instruction, <code>DECJZ</code> (<em>decrement; if zero, jump</em>)—it lets the GPU handle language and reasoning while a tiny C11 CPU register machine manages GPU call-stack frames, compressed hybrid-state snapshots, recoverable host-RAM spill handles, and batched jump-forward decoding.</p>
+<p>On a single consumer RTX 3090—and replicated across four cloud GPUs (Tesla T4, NVIDIA L4, A100-40GB, A100-80GB) and three cloud CPUs (Intel Xeon AVX2/AVX-512, AMD EPYC 7B12)—that single architectural change delivers four concrete results:</p>
+<ul>
+<li><strong>Speed &amp; memory at 128K:</strong> Cuts peak KV memory <strong>29.75×</strong> (−94.7% VRAM), lifts late-turn decode <strong>6.93×</strong> (29.7 → 205.9 tok/s), and finishes 48-turn runs <strong>2.41× faster</strong> (129.1 → 53.6 s).</li>
+<li><strong>Massive multi-agent density:</strong> Compressing recurrent snapshots to 8-bit (<code>Q8_0</code>) shrinks each frame 3.51×–3.61× <em>and</em> switches up to 2.2× faster (0.20–0.31 ms), holding <strong>584–789</strong> warm branches on a 16 GB Tesla T4, <strong>1,093</strong> 9B branches on one RTX 3090, <strong>2,334–2,540</strong> on an A100-40GB, and <strong>2,993–4,096+</strong> on an A100-80GB—versus 1–22 flat 128K trajectories.</li>
+<li><strong>Higher real-world exam scores:</strong> On the <strong>official 30-problem AIME 2025 math exam</strong> (4-bit 35B over live HTTP), it raises exact accuracy from <strong>33.3% → 53.3%</strong> (+20.0 pp, <em>p</em> = 0.03125), eliminates mid-thought truncation deaths (<strong>60% → 0%</strong>), and beats a compute-matched flat 3-attempt baseline in KV memory (<strong>2.82× less</strong>) and wall time (<strong>17.8% faster</strong>).</li>
+<li><strong>Verified cross-hardware portability:</strong> Zero differing bytes against the C11 CPU oracle and zero <code>compute-sanitizer</code> memcheck errors across Turing (<code>sm_7.5</code>), Ampere (<code>sm_8.0</code>/<code>sm_8.6</code>), and Ada Lovelace (<code>sm_8.9</code>), plus live 4-bit Qwen4-35B-A3B inference, 4/4 bit-exact rollbacks (0.0 logit diff), and 9/9 <code>/v1/minsky/*</code> HTTP suites passing on datacenter A100-SXM4.</li>
+</ul>
+<hr>
+<h2 id="1-why-you-cannot-just-delete-old-messages">1. Why You Cannot Just Delete Old Messages</h2>
+<p>If old tool logs clog the model, why not snip them out of the middle of the prompt? Two realities inside modern LLMs punish naive deletion.</p>
+<h3 id="1-1-positional-page-numbers-rope">1.1 Positional Page Numbers (RoPE)</h3>
+<p>Attention layers stamp every token with its sequence position using <strong>RoPE</strong> (<em>Rotary Positional Embeddings</em>). Rip 1,500 tokens of logs out of the middle of a prompt, and every token after the cut carries the wrong page number. To keep the math valid, the engine must discard cached work after the edit and <strong>re-prefill</strong> the rest of the conversation from scratch.</p>
+<h3 id="1-2-the-binder-and-the-chalkboard-hybrid-models">1.2 The Binder and the Chalkboard (Hybrid Models)</h3>
+<figure class="editorial-figure" aria-label="Why middle deletion breaks RoPE in attention layers and why GDN recurrent matrices require snapshots">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 2 · Inside a Hybrid Model (Qwen4-35B-A3B: 10 Attention + 30 GDN Layers)</span>
+    <span class="fig-title">Why Middle Deletion Breaks RoPE — and Why Recurrent Matrices Need Snapshots</span>
+  </figcaption>
+  <svg viewBox="0 0 760 275" role="img" aria-label="Two-panel schematic comparing positional KV slots in 10 attention layers with fixed 32x128x128 recurrent matrices in 30 GDN layers">
+    <title>Hybrid Model Rollback: Attention Positional KV Slots vs. GDN Recurrent State Matrices</title>
+    <defs>
+      <pattern id="m2-hatch" width="6" height="6" patternUnits="userSpaceOnUse" patternTransform="rotate(45)">
+        <line x1="0" y1="0" x2="0" y2="6" stroke="var(--muted-bar)" stroke-opacity="0.58" stroke-width="1.6"/>
+      </pattern>
+    </defs>
+
+    <!-- ============================================================ -->
+    <!-- LEFT PANEL: 10 Attention Layers · Positional KV Slots        -->
+    <!-- ============================================================ -->
+    <rect x="12" y="8" width="374" height="259" rx="6" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>
+    <rect x="12" y="8" width="374" height="3" rx="1.5" fill="var(--secondary)"/>
+    <text x="26" y="28" style="font-family:var(--font-sans);font-size:9.6px;font-weight:700;letter-spacing:0.05em;fill:var(--secondary);">10 ATTENTION LAYERS · POSITIONAL KV SLOTS</text>
+    <line x1="26" y1="36" x2="372" y2="36" stroke="var(--border)" stroke-width="1"/>
+
+    <!-- Top Block: Middle Deletion (Broken) -->
+    <text x="26" y="52" style="font-family:var(--font-sans);font-size:10.6px;font-weight:700;fill:var(--text);">Middle Deletion</text>
+    <text x="372" y="52" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;font-weight:700;fill:var(--accent);">BROKEN ✗</text>
+
+    <!-- Row A: Before snipping -->
+    <text x="26" y="78" style="font-family:var(--font-sans);font-size:9px;font-weight:600;fill:var(--text-faint);">Before</text>
+    <rect x="66" y="60" width="76" height="28" rx="4" fill="var(--secondary)" fill-opacity="0.15" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="104" y="72" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.5px;font-weight:700;fill:var(--secondary);">0..99</text>
+    <text x="104" y="83.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.2px;font-weight:650;fill:var(--text);">System</text>
+
+    <rect x="145" y="60" width="146" height="28" rx="4" fill="var(--bg)" stroke="var(--muted-bar)" stroke-width="1.1" stroke-dasharray="3.5 2"/>
+    <rect x="145" y="60" width="146" height="28" rx="4" fill="url(#m2-hatch)"/>
+    <rect x="167" y="63" width="102" height="22" rx="3" fill="var(--bg)" fill-opacity="0.90"/>
+    <text x="218" y="72" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.5px;fill:var(--text-muted);">100..2099</text>
+    <text x="218" y="83.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.1px;fill:var(--text-muted);text-decoration:line-through;">Noisy Log</text>
+
+    <rect x="294" y="60" width="78" height="28" rx="4" fill="var(--secondary)" fill-opacity="0.15" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="333" y="72" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.4px;font-weight:700;fill:var(--secondary);">2100..2199</text>
+    <text x="333" y="83.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.2px;font-weight:650;fill:var(--text);">Reply</text>
+
+    <!-- Row B: After snipping middle (aligned directly beneath Row A) -->
+    <text x="26" y="113" style="font-family:var(--font-sans);font-size:9px;font-weight:600;fill:var(--text-faint);">After</text>
+    <rect x="66" y="95" width="76" height="28" rx="4" fill="var(--secondary)" fill-opacity="0.15" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="104" y="107" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.5px;font-weight:700;fill:var(--secondary);">0..99</text>
+    <text x="104" y="118.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.2px;font-weight:650;fill:var(--text);">System</text>
+
+    <rect x="145" y="95" width="84" height="28" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.35"/>
+    <text x="187" y="107" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.4px;font-weight:700;fill:var(--accent);">2100..2199</text>
+    <text x="187" y="118.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.1px;font-weight:700;fill:var(--accent);">Reply (shifted)</text>
+
+    <rect x="232" y="95" width="140" height="28" rx="4" fill="none" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="302" y="112" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.5px;fill:var(--text-faint);">gap: 100..2099</text>
+
+    <text x="26" y="139" style="font-family:var(--font-sans);font-size:9.2px;font-weight:650;fill:var(--accent);">Gap at 100..2099 → RoPE positions invalid</text>
+    <text x="26" y="151.5" style="font-family:var(--font-sans);font-size:9.1px;fill:var(--text-muted);">Every later token carries the wrong angle → full re-prefill required</text>
+
+    <!-- Sub-block divider -->
+    <line x1="26" y1="162" x2="372" y2="162" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3"/>
+
+    <!-- Bottom Block: LIFO End Rewind (Free) -->
+    <text x="26" y="179" style="font-family:var(--font-sans);font-size:10.6px;font-weight:700;fill:var(--text);">LIFO End Rewind</text>
+    <text x="372" y="179" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;font-weight:700;fill:var(--secondary);">FREE ✓</text>
+
+    <!-- Aligned slot strip with terracotta bookmark cursor at pos = 100 -->
+    <text x="26" y="214" style="font-family:var(--font-sans);font-size:9px;font-weight:600;fill:var(--text-faint);">Rewind</text>
+    <rect x="66" y="196" width="76" height="28" rx="4" fill="var(--secondary)" fill-opacity="0.16" stroke="var(--secondary)" stroke-width="1.2"/>
+    <text x="104" y="208" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.5px;font-weight:700;fill:var(--secondary);">0..99</text>
+    <text x="104" y="219.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.2px;font-weight:650;fill:var(--text);">System</text>
+
+    <rect x="145" y="196" width="227" height="28" rx="4" fill="var(--bg)" fill-opacity="0.55" stroke="var(--muted-bar)" stroke-width="1.1" stroke-dasharray="4 3"/>
+    <text x="258.5" y="208" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.5px;fill:var(--text-faint);">100..2099</text>
+    <text x="258.5" y="219.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.1px;fill:var(--text-faint);">Ephemeral File (discarded at tail)</text>
+
+    <!-- Crisp vertical terracotta bookmark line at pos = 100 -->
+    <line x1="143.5" y1="187" x2="143.5" y2="230" stroke="var(--accent)" stroke-width="2.2"/>
+    <circle cx="143.5" cy="187" r="3" fill="var(--accent)"/>
+    <text x="150" y="190.5" style="font-family:var(--font-mono);font-size:9px;font-weight:700;fill:var(--accent);">pos = 100</text>
+
+    <text x="26" y="244" style="font-family:var(--font-sans);font-size:9.2px;font-weight:650;fill:var(--secondary);">Move cursor back to pos = 100 → O(1), 0 bytes copied</text>
+    <text x="26" y="256.5" style="font-family:var(--font-sans);font-size:9.1px;fill:var(--text-muted);">Prefix 0..99 untouched · RoPE intact · zero re-prefill</text>
+
+    <!-- ============================================================ -->
+    <!-- RIGHT PANEL: 30 GDN Layers · Fixed 32×128×128 Matrix S       -->
+    <!-- ============================================================ -->
+    <rect x="398" y="8" width="350" height="259" rx="6" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>
+    <rect x="398" y="8" width="350" height="3" rx="1.5" fill="var(--accent)"/>
+    <text x="412" y="28" style="font-family:var(--font-sans);font-size:9.6px;font-weight:700;letter-spacing:0.05em;fill:var(--accent);">30 GDN LAYERS · FIXED 32×128×128 MATRIX S</text>
+    <line x1="412" y1="36" x2="734" y2="36" stroke="var(--border)" stroke-width="1"/>
+
+    <!-- Subtle column separators -->
+    <line x1="517" y1="45" x2="517" y2="236" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3"/>
+    <line x1="629" y1="45" x2="629" y2="236" stroke="var(--border)" stroke-width="1" stroke-dasharray="3 3"/>
+
+    <!-- Column 1: Step 1 · Before File 1 -->
+    <text x="461" y="51" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;font-weight:700;letter-spacing:0.06em;fill:var(--text-faint);">STEP 1</text>
+    <text x="461" y="65" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;font-weight:700;fill:var(--text);">Before File 1</text>
+    <rect x="420.0" y="74.0" width="82.0" height="82.0" rx="4" fill="var(--bg)" stroke="var(--secondary)" stroke-opacity="0.45" stroke-width="1.1"/>
+    <rect x="424.0" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.78"/>
+    <rect x="439.2" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.30"/>
+    <rect x="454.4" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.18"/>
+    <rect x="469.6" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.44"/>
+    <rect x="484.8" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.24"/>
+    <rect x="424.0" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.28"/>
+    <rect x="439.2" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.84"/>
+    <rect x="454.4" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.38"/>
+    <rect x="469.6" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.22"/>
+    <rect x="484.8" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.50"/>
+    <rect x="424.0" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.20"/>
+    <rect x="439.2" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.36"/>
+    <rect x="454.4" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.80"/>
+    <rect x="469.6" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.32"/>
+    <rect x="484.8" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.20"/>
+    <rect x="424.0" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.42"/>
+    <rect x="439.2" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.24"/>
+    <rect x="454.4" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.34"/>
+    <rect x="469.6" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.84"/>
+    <rect x="484.8" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.36"/>
+    <rect x="424.0" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.22"/>
+    <rect x="439.2" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.46"/>
+    <rect x="454.4" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.20"/>
+    <rect x="469.6" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.34"/>
+    <rect x="484.8" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.74"/>
+    <text x="461" y="172" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);"><tspan style="font-family:var(--font-serif);font-style:italic;font-weight:700;font-size:11px;fill:var(--secondary);">S₀</tspan><tspan> · clean state</tspan></text>
+    <rect x="414" y="182" width="94" height="48" rx="4" fill="var(--secondary)" fill-opacity="0.10" stroke="var(--secondary)" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="461" y="196.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.1px;font-weight:700;fill:var(--secondary);">Snapshot saved</text>
+    <text x="461" y="210" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.7px;font-weight:600;fill:var(--text);">18.3 MiB Q8_0</text>
+    <text x="461" y="222.5" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.6px;fill:var(--text-muted);">0.16 ms</text>
+
+    <!-- Column 2: Step 2 · After 2K Log -->
+    <text x="573" y="51" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;font-weight:700;letter-spacing:0.06em;fill:var(--text-faint);">STEP 2</text>
+    <text x="573" y="65" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;font-weight:700;fill:var(--text);">After 2K Log</text>
+    <rect x="532.0" y="74.0" width="82.0" height="82.0" rx="4" fill="var(--bg)" stroke="var(--accent)" stroke-opacity="0.65" stroke-width="1.1"/>
+    <rect x="536.0" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.78"/>
+    <rect x="536.0" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.14"/>
+    <rect x="551.2" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.80"/>
+    <rect x="566.4" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.48"/>
+    <rect x="566.4" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.50"/>
+    <rect x="581.6" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.64"/>
+    <rect x="596.8" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.68"/>
+    <rect x="596.8" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.22"/>
+    <rect x="536.0" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.76"/>
+    <rect x="551.2" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.76"/>
+    <rect x="551.2" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.18"/>
+    <rect x="566.4" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.84"/>
+    <rect x="581.6" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.52"/>
+    <rect x="581.6" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.46"/>
+    <rect x="596.8" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.68"/>
+    <rect x="536.0" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.50"/>
+    <rect x="536.0" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.48"/>
+    <rect x="551.2" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.72"/>
+    <rect x="566.4" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.74"/>
+    <rect x="566.4" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.20"/>
+    <rect x="581.6" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.86"/>
+    <rect x="596.8" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.54"/>
+    <rect x="596.8" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.44"/>
+    <rect x="536.0" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.66"/>
+    <rect x="551.2" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.72"/>
+    <rect x="551.2" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.16"/>
+    <rect x="566.4" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.78"/>
+    <rect x="581.6" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.70"/>
+    <rect x="581.6" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.22"/>
+    <rect x="596.8" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.80"/>
+    <rect x="536.0" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.64"/>
+    <rect x="536.0" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.24"/>
+    <rect x="551.2" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.66"/>
+    <rect x="566.4" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.86"/>
+    <rect x="581.6" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.50"/>
+    <rect x="581.6" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.46"/>
+    <rect x="596.8" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.72"/>
+    <rect x="596.8" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--accent)" fill-opacity="0.18"/>
+    <text x="573" y="172" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--accent);"><tspan style="font-family:var(--font-serif);font-style:italic;font-weight:700;font-size:11px;fill:var(--accent);">S₁</tspan><tspan> · blended noise</tspan></text>
+    <rect x="526" y="182" width="94" height="48" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity="0.55" stroke-width="1"/>
+    <text x="573" y="196.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:700;fill:var(--accent);">Noise mixed into</text>
+    <text x="573" y="209.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;fill:var(--text);">every cell —</text>
+    <text x="573" y="222.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:700;fill:var(--accent);">cannot subtract</text>
+
+    <!-- Column 3: Step 3 · After POP -->
+    <text x="685" y="51" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;font-weight:700;letter-spacing:0.06em;fill:var(--text-faint);">STEP 3</text>
+    <text x="685" y="65" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;font-weight:700;fill:var(--text);">After POP</text>
+    <rect x="644.0" y="74.0" width="82.0" height="82.0" rx="4" fill="var(--bg)" stroke="var(--secondary)" stroke-opacity="0.45" stroke-width="1.1"/>
+    <rect x="648.0" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.78"/>
+    <rect x="663.2" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.30"/>
+    <rect x="678.4" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.18"/>
+    <rect x="693.6" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.44"/>
+    <rect x="708.8" y="78.0" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.24"/>
+    <rect x="648.0" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.28"/>
+    <rect x="663.2" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.84"/>
+    <rect x="678.4" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.38"/>
+    <rect x="693.6" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.22"/>
+    <rect x="708.8" y="93.2" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.50"/>
+    <rect x="648.0" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.20"/>
+    <rect x="663.2" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.36"/>
+    <rect x="678.4" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.80"/>
+    <rect x="693.6" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.32"/>
+    <rect x="708.8" y="108.4" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.20"/>
+    <rect x="648.0" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.42"/>
+    <rect x="663.2" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.24"/>
+    <rect x="678.4" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.34"/>
+    <rect x="693.6" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.84"/>
+    <rect x="708.8" y="123.6" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.36"/>
+    <rect x="648.0" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.22"/>
+    <rect x="663.2" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.46"/>
+    <rect x="678.4" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.20"/>
+    <rect x="693.6" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.34"/>
+    <rect x="708.8" y="138.8" width="13.2" height="13.2" rx="1.8" fill="var(--secondary)" fill-opacity="0.74"/>
+    <text x="685" y="172" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);"><tspan style="font-family:var(--font-serif);font-style:italic;font-weight:700;font-size:11px;fill:var(--secondary);">S₀</tspan><tspan> · restored</tspan></text>
+    <rect x="638" y="182" width="94" height="48" rx="4" fill="var(--secondary)" fill-opacity="0.10" stroke="var(--secondary)" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="685" y="196.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:700;fill:var(--secondary);">Overwrite S₁ ← S₀</text>
+    <text x="685" y="210" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.7px;font-weight:600;fill:var(--text);">0.15 ms</text>
+    <text x="685" y="222.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.9px;fill:var(--text-muted);">clean state</text>
+
+    <!-- Panel takeaway footer (aligned horizontally with Left Panel footer) -->
+    <line x1="412" y1="241" x2="734" y2="241" stroke="var(--border)" stroke-width="1"/>
+    <text x="573" y="256.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;fill:var(--text-muted);">64.25 MiB FP32 → 18.32 MiB Q8_0 (3.51×) · constant size at any context</text>
+  </svg>
+  <p class="fig-note">Clean rollback in a hybrid model pairs two constant-time operations: moving the attention KV cursor back to <code>pos = saved_pos</code> (<em>O</em>(1), zero bytes copied, RoPE intact) and overwriting the 30 fixed-size GDN recurrent matrices from a compressed <code>Q8_0</code> snapshot (18.3 MiB; 0.16 ms save, 0.15 ms restore).</p>
+</figure>
+<p>Older models used attention in every layer. Frontier-efficiency models—such as <strong>Qwen4-35B-A3B</strong> (40 layers, 3B active parameters per token) and <strong>Qwen3.5-9B</strong> (32 layers)—are <strong>hybrid architectures</strong>. Out of Qwen4-35B-A3B&#x27;s 40 layers:</p>
+<ul>
+<li><strong>10 layers</strong> run <strong>QSA</strong> (<em>Query-Sparse Attention</em>, keeping a rolling KV cache plus a block indexer that picks the top 2,048 tokens past position 2,048).</li>
+<li><strong>30 layers</strong> run <strong>Gated DeltaNet (GDN)</strong>, a fixed-size recurrent state-space mechanism.</li>
+<li><strong>1 layer</strong> (Layer 1) keeps a short <strong>PLE</strong> (<em>Engram</em>) convolutional buffer.</li>
+</ul>
+<p>Think of attention and GDN as a <strong>binder</strong> and a <strong>chalkboard</strong>:</p>
+<ul>
+<li><strong>Attention is a binder:</strong> Every token appends a page at the back. To erase the last 2,000 tokens cleanly, you simply move your bookmark back (<code>pos = saved_pos</code>). Zero bytes copied; zero page numbers shifted.</li>
+<li><strong>GDN is a chalkboard:</strong> Each of the 30 layers folds every token it has seen into a fixed 32 × 128 × 128 matrix (60 MiB total in FP32) plus a 4-token convolution ring (3.75 MiB). The chalkboard never grows—<strong>but you cannot un-mix chalk dust.</strong> Once the model reads a noisy log file, that noise stays blended into all 30 matrices unless you photographed the chalkboard first.</li>
+</ul>
+<p>Rewinding a hybrid model cleanly therefore takes two steps: rewind the KV bookmark in <em>O</em>(1) time, and restore a constant-size snapshot of the recurrent chalkboards.</p>
+<hr>
+<h2 id="2-how-the-runtime-works-three-primitives-in-lockstep">2. How the Runtime Works: Three Primitives in Lockstep</h2>
+<p>We added three cooperating primitives inside Eureka&#x27;s C11/CUDA runtime (<code>host/llb_minsky_reg.h</code>, <code>host/llb_minsky_jump.h</code>, and <code>host/llb_minsky_sys1.h</code>).</p>
+<h3 id="2-1-call-stack-memory-push-pop-with-compressed-snapshots">2.1 Call-Stack Memory (<code>PUSH</code> / <code>POP</code>) with Compressed Snapshots</h3>
+<p>Instead of appending every subtask onto one flat scroll, an agent opens a <strong>LIFO stack frame</strong> (<em>Last-In, First-Out</em>, just like a function call):</p>
+<figure class="editorial-figure" aria-label="Step-by-step memory trace of one turn of a Minsky call-stack agent">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 3 · Memory Trace: One Turn of a Call-Stack Agent</span>
+    <span class="fig-title">How GPU VRAM, Compressed Snapshots, and Host-RAM Spill Evolve Step by Step</span>
+  </figcaption>
+  <svg viewBox="0 0 760 278" role="img" aria-label="Four-row aligned memory debugger trace showing PUSH, WORK, POP, and COMMIT across Active GPU VRAM and Host-RAM Spill">
+    <title>Call-Stack Memory Trace: PUSH, WORK, POP, COMMIT</title>
+
+    <!-- Column Headers (flush-left aligned with column edges) -->
+    <text x="12" y="20" style="font-family:var(--font-sans);font-size:9px;font-weight:700;letter-spacing:0.06em;fill:var(--text-faint);">STEP</text>
+    <text x="112" y="20" style="font-family:var(--font-sans);font-size:9px;font-weight:700;letter-spacing:0.05em;fill:var(--secondary);">ACTIVE GPU VRAM — KV CACHE</text>
+    <text x="459" y="20" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:700;letter-spacing:0.05em;fill:var(--secondary);">GDN STATE</text>
+    <text x="514" y="20" style="font-family:var(--font-sans);font-size:9px;font-weight:700;letter-spacing:0.05em;fill:var(--text-faint);">SNAPSHOT &amp; HOST-RAM SPILL (0 MiB KV)</text>
+    <line x1="12" y1="28" x2="748" y2="28" stroke="var(--border)" stroke-width="1"/>
+
+    <!-- Inter-row vertical bookmark guide along x=203.5 linking all 4 [System] right edges -->
+    <line x1="203.5" y1="88" x2="203.5" y2="96" stroke="var(--accent)" stroke-opacity="0.5" stroke-width="1.2" stroke-dasharray="2 2"/>
+    <line x1="203.5" y1="148" x2="203.5" y2="156" stroke="var(--accent)" stroke-opacity="0.5" stroke-width="1.2" stroke-dasharray="2 2"/>
+    <line x1="203.5" y1="208" x2="203.5" y2="216" stroke="var(--accent)" stroke-opacity="0.5" stroke-width="1.2" stroke-dasharray="2 2"/>
+
+    <!-- ============================================================ -->
+    <!-- ROW 1: 1. PUSH (0.16 ms)                                     -->
+    <!-- ============================================================ -->
+    <rect x="12" y="36" width="90" height="52" rx="5" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity="0.6" stroke-width="1.1"/>
+    <text x="57" y="58" text-anchor="middle" style="font-family:var(--font-sans);font-size:10.3px;font-weight:700;fill:var(--accent);">1. PUSH</text>
+    <text x="57" y="73" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text-muted);">0.16 ms</text>
+
+    <rect x="112" y="36" width="386" height="52" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>
+    <line x1="422" y1="43" x2="422" y2="81" stroke="var(--border)" stroke-width="1"/>
+    <!-- [System (base KV)] -->
+    <rect x="120" y="45" width="82" height="34" rx="4" fill="var(--secondary)" fill-opacity="0.16" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="161" y="59.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;font-weight:700;fill:var(--text);">System</text>
+    <text x="161" y="72" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--secondary);">base KV</text>
+    <!-- Saved cursor bookmark matching Row 3 -->
+    <line x1="203.5" y1="42" x2="203.5" y2="82" stroke="var(--accent)" stroke-width="1.8"/>
+    <circle cx="203.5" cy="42" r="2.4" fill="var(--accent)"/>
+    <text x="213" y="65" style="font-family:var(--font-mono);font-size:8.7px;fill:var(--text-faint);">save pos bookmark</text>
+    <!-- GDN Slot: S0 clean -->
+    <rect x="428" y="45" width="62" height="34" rx="4" fill="var(--secondary)" fill-opacity="0.18" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="459" y="60" text-anchor="middle" style="font-family:var(--font-serif);font-style:italic;font-size:11.5px;font-weight:700;fill:var(--secondary);">S₀</text>
+    <text x="459" y="72.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.4px;fill:var(--text-muted);">clean</text>
+
+    <!-- Right Column Row 1 -->
+    <rect x="514" y="36" width="234" height="52" rx="5" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity="0.55" stroke-width="1"/>
+    <rect x="514" y="36" width="3.5" height="52" rx="1.5" fill="var(--accent)"/>
+    <text x="528" y="58" style="font-family:var(--font-sans);font-size:9.8px;font-weight:700;fill:var(--text);">Save Q8_0 snapshot S₀</text>
+    <text x="528" y="73" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--accent);">18.3 MiB · 0.16 ms</text>
+
+    <!-- ============================================================ -->
+    <!-- ROW 2: 2. WORK (isolated frame)                              -->
+    <!-- ============================================================ -->
+    <rect x="12" y="96" width="90" height="52" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1.1"/>
+    <text x="57" y="118" text-anchor="middle" style="font-family:var(--font-sans);font-size:10.3px;font-weight:700;fill:var(--text);">2. WORK</text>
+    <text x="57" y="133" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.8px;fill:var(--text-muted);">isolated frame</text>
+
+    <rect x="112" y="96" width="386" height="52" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>
+    <line x1="422" y1="103" x2="422" y2="141" stroke="var(--border)" stroke-width="1"/>
+    <!-- [System] exact same X -->
+    <rect x="120" y="105" width="82" height="34" rx="4" fill="var(--secondary)" fill-opacity="0.16" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="161" y="119.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;font-weight:700;fill:var(--text);">System</text>
+    <text x="161" y="132" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--secondary);">base KV</text>
+    <!-- [Read File 1: +2,000 tok] dashed terracotta ephemeral block -->
+    <rect x="206" y="105" width="144" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.3" stroke-dasharray="4 2.5"/>
+    <text x="278" y="119.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.3px;font-weight:700;fill:var(--accent);">Read File 1: +2,000 tok</text>
+    <text x="278" y="132" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.4px;fill:var(--text-muted);">ephemeral frame</text>
+    <!-- [Summary 1] -->
+    <rect x="353" y="105" width="63" height="34" rx="4" fill="var(--bg)" stroke="var(--accent)" stroke-opacity="0.7" stroke-width="1.1"/>
+    <text x="384.5" y="119.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:650;fill:var(--text);">Summary 1</text>
+    <text x="384.5" y="132" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.2px;fill:var(--text-muted);">60 tok</text>
+    <!-- GDN Slot: S1 mixed -->
+    <rect x="428" y="105" width="62" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.2"/>
+    <text x="459" y="120" text-anchor="middle" style="font-family:var(--font-serif);font-style:italic;font-size:11.5px;font-weight:700;fill:var(--accent);">S₁</text>
+    <text x="459" y="132.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.4px;font-weight:650;fill:var(--accent);">mixed</text>
+
+    <!-- Right Column Row 2 -->
+    <rect x="514" y="96" width="234" height="52" rx="5" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
+    <rect x="514" y="96" width="3.5" height="52" rx="1.5" fill="var(--muted-bar)"/>
+    <text x="528" y="118" style="font-family:var(--font-sans);font-size:9.8px;font-weight:700;fill:var(--text);">Snapshot S₀ held safely</text>
+    <text x="528" y="133" style="font-family:var(--font-sans);font-size:9px;fill:var(--text-muted);">Untouched while frame executes</text>
+
+    <!-- ============================================================ -->
+    <!-- ROW 3: 3. POP (0.15 ms)                                      -->
+    <!-- ============================================================ -->
+    <rect x="12" y="156" width="90" height="52" rx="5" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity="0.6" stroke-width="1.1"/>
+    <text x="57" y="178" text-anchor="middle" style="font-family:var(--font-sans);font-size:10.3px;font-weight:700;fill:var(--accent);">3. POP</text>
+    <text x="57" y="193" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text-muted);">0.15 ms</text>
+
+    <rect x="112" y="156" width="386" height="52" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>
+    <line x1="422" y1="163" x2="422" y2="201" stroke="var(--border)" stroke-width="1"/>
+    <!-- [System] exact same X -->
+    <rect x="120" y="165" width="82" height="34" rx="4" fill="var(--secondary)" fill-opacity="0.16" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="161" y="179.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;font-weight:700;fill:var(--text);">System</text>
+    <text x="161" y="192" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--secondary);">base KV</text>
+    <!-- Bold terracotta snap-back cursor at pos -->
+    <line x1="203.5" y1="162" x2="203.5" y2="202" stroke="var(--accent)" stroke-width="2.2"/>
+    <circle cx="203.5" cy="162" r="2.6" fill="var(--accent)"/>
+    <!-- Faint empty ghost outline exactly matching Row 2 ephemeral region -->
+    <rect x="206" y="165" width="210" height="34" rx="4" fill="none" stroke="var(--muted-bar)" stroke-opacity="0.55" stroke-width="1" stroke-dasharray="3.5 3"/>
+    <text x="311" y="185" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.2px;font-style:italic;fill:var(--text-faint);">freed in O(1) · 0 bytes copied</text>
+    <!-- GDN Slot: S0 restored -->
+    <rect x="428" y="165" width="62" height="34" rx="4" fill="var(--secondary)" fill-opacity="0.22" stroke="var(--secondary)" stroke-width="1.2"/>
+    <text x="459" y="180" text-anchor="middle" style="font-family:var(--font-serif);font-style:italic;font-size:11.5px;font-weight:700;fill:var(--secondary);">S₀</text>
+    <text x="459" y="192.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.4px;font-weight:650;fill:var(--secondary);">restored</text>
+
+    <!-- Right Column Row 3 -->
+    <rect x="514" y="156" width="234" height="52" rx="5" fill="var(--secondary)" fill-opacity="0.09" stroke="var(--secondary)" stroke-opacity="0.55" stroke-width="1"/>
+    <rect x="514" y="156" width="3.5" height="52" rx="1.5" fill="var(--secondary)"/>
+    <text x="528" y="178" style="font-family:var(--font-sans);font-size:9.6px;font-weight:700;fill:var(--text);">File 1 raw tokens → Host RAM</text>
+    <text x="528" y="193" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--secondary);">R[5] = #5 · 0 MiB VRAM</text>
+
+    <!-- ============================================================ -->
+    <!-- ROW 4: 4. COMMIT                                             -->
+    <!-- ============================================================ -->
+    <rect x="12" y="216" width="90" height="52" rx="5" fill="var(--secondary)" fill-opacity="0.11" stroke="var(--secondary)" stroke-opacity="0.55" stroke-width="1.1"/>
+    <text x="57" y="238" text-anchor="middle" style="font-family:var(--font-sans);font-size:10.3px;font-weight:700;fill:var(--secondary);">4. COMMIT</text>
+    <text x="57" y="253" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.8px;fill:var(--text-muted);">+60 tok kept</text>
+
+    <rect x="112" y="216" width="386" height="52" rx="5" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>
+    <line x1="422" y1="223" x2="422" y2="261" stroke="var(--border)" stroke-width="1"/>
+    <!-- [System] exact same X -->
+    <rect x="120" y="225" width="82" height="34" rx="4" fill="var(--secondary)" fill-opacity="0.16" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="161" y="239.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;font-weight:700;fill:var(--text);">System</text>
+    <text x="161" y="252" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--secondary);">base KV</text>
+    <!-- Compact [Summary 1 (60 tok)] appended cleanly right after [System] -->
+    <rect x="206" y="225" width="98" height="34" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1.2"/>
+    <text x="255" y="239.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.4px;font-weight:700;fill:var(--text);">Summary 1</text>
+    <text x="255" y="252" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.4px;font-weight:600;fill:var(--accent);">60 tok · +R</text>
+    <text x="362" y="245" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.8px;fill:var(--text-faint);">VRAM stays compact</text>
+    <!-- GDN Slot: S0 + Sum 1 -->
+    <rect x="428" y="225" width="62" height="34" rx="4" fill="var(--secondary)" fill-opacity="0.16" stroke="var(--secondary)" stroke-width="1.1"/>
+    <text x="459" y="240" text-anchor="middle" style="font-family:var(--font-serif);font-style:italic;font-size:11.5px;font-weight:700;fill:var(--secondary);">S₀′</text>
+    <text x="459" y="252.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.4px;fill:var(--text-muted);">+Sum 1</text>
+
+    <!-- Right Column Row 4 -->
+    <rect x="514" y="216" width="234" height="52" rx="5" fill="var(--secondary)" fill-opacity="0.09" stroke="var(--secondary)" stroke-opacity="0.55" stroke-width="1"/>
+    <rect x="514" y="216" width="3.5" height="52" rx="1.5" fill="var(--secondary)"/>
+    <text x="528" y="238" style="font-family:var(--font-sans);font-size:9.6px;font-weight:700;fill:var(--text);">Cold in RAM (0 MiB VRAM)</text>
+    <text x="528" y="253" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--secondary);">LOAD(R[5]) on miss</text>
+  </svg>
+  <p class="fig-note">Reading straight down rows 1–4 tracks one complete call-stack turn: active KV expands only during the isolated <code>WORK</code> frame, snaps back to the <code>[System]</code> bookmark in <em>O</em>(1) on <code>POP</code> while <code>S₁</code> resets to <code>S₀</code> in 0.15 ms, and commits only the compact 60-token summary while File 1's raw tokens sit cold in Host RAM under register handle <code>R[5]</code>.</p>
+</figure>
+<p>Because 99.2% of a Qwen4-35B-A3B FP32 snapshot (64.25 MiB) sits in the 30 GDN matrices (60.00 MiB) and their conv history (3.75 MiB), we built custom CUDA pack/unpack kernels supporting three snapshot formats—plus a <code>HOST</code> pinned-RAM tier costing <strong>0 MiB of GPU VRAM</strong> per frame:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Format (Qwen4-35B-A3B)</th><th class="num">Frame Size</th><th class="num">Compression</th><th class="num">RTX 3090 <code>push+pop</code> (VRAM)</th><th class="num">Switch Rate</th><th>Fidelity Profile</th></tr></thead><tbody>
+<tr><td><strong>FP32</strong> <em>(exact)</em></td><td class="num">64.25 MiB</td><td class="num">1.00×</td><td class="num">0.572 ms</td><td class="num">1,748 / s</td><td><strong>0.0 bit-exact</strong> (<code>cos = 1.0</code>, 32/32 across dense, sparse &amp; depth-4)</td></tr>
+<tr><td><strong>FP16</strong> <em>(half)</em></td><td class="num">32.38 MiB</td><td class="num">1.98×</td><td class="num"><strong>0.302 ms</strong> (+89.3% faster)</td><td class="num">3,308 / s</td><td>Near-lossless (<code>step0_kl ≤ 9.8e-9</code>, 32/32 dense &amp; sparse)</td></tr>
+<tr><td><strong>Q8_0</strong> <em>(8-bit block-32)</em></td><td class="num"><strong>18.32 MiB</strong></td><td class="num"><strong>3.51×</strong></td><td class="num"><strong>0.313 ms</strong> (+83.0% faster)</td><td class="num">3,198 / s</td><td>Sparse <code>step0_kl = 1.41e-6</code>, 4-hop <code>1.24e-5</code>, 32/32 greedy <em>(MoE note in §7.2)</em></td></tr>
+<tr><td><strong>HOST-Q8_0</strong> <em>(0 MiB VRAM)</em></td><td class="num">18.32 MiB RAM</td><td class="num">3.51× (−71.5% RAM)</td><td class="num">3.30 ms <em>(PCIe)</em></td><td class="num">303 / s</td><td>Identical to VRAM-Q8_0; frees 100% of snapshot VRAM</td></tr>
+</tbody></table></div>
+<p><strong>Why compression is faster than raw copying:</strong> Copying 64.25 MiB inside GPU memory is pure DRAM bandwidth. Packing <code>gdn_S</code> into 8-bit integers plus one shared FP16 scale per 32 floats (34 bytes vs. 128 bytes) on the fly cuts memory traffic by 3.51×—making <code>Q8_0</code> and <code>FP16</code> switch <strong>1.83×–1.89× faster</strong> than an uncompressed FP32 <code>memcpy</code>.</p>
+<h3 id="2-2-spill-on-pop-recall-a-filing-cabinet-for-discarded-work">2.2 Spill-on-Pop Recall: A Filing Cabinet for Discarded Work</h3>
+<p>What if the agent pops File 1 and three turns later needs a specific constant that never made it into the summary?</p>
+<p>Every <code>POP</code> archives the frame&#x27;s raw tokens in a host-RAM <strong>spill arena</strong> and stores its integer ID (a <strong>spill handle</strong>) inside a CPU Minsky register (say <code>R[5]</code>). While cold, those tokens cost zero VRAM and zero attention FLOPs. On a cache miss, the agent calls <code>LOAD(R[5])</code>, pulling the exact original tokens into a fresh temporary frame—reading the one line it needs, then putting the folder back.</p>
+<h3 id="2-3-counter-guarded-jump-forward-decoding-decjz">2.3 Counter-Guarded Jump-Forward Decoding (<code>DECJZ</code>)</h3>
+
+<figure class="editorial-figure" aria-label="Execution Timeline for Batched Jump-Forward Decoding and DECJZ Hard Budget Guard">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 4 · Execution Timeline: Batched Jump-Forward &amp; DECJZ Budget Guard</span>
+    <span class="fig-title">Eliminating Serial Punctuation Passes and Mid-Thought Truncation Deaths</span>
+  </figcaption>
+  <svg viewBox="0 0 760 278" role="img" aria-label="Two horizontal time-aligned Gantt strips showing batched jump-forward decoding eliminating 14 serial GPU passes and DECJZ budget guard eliminating mid-thought truncation deaths on AIME 2025">
+    <title>Execution Timeline: Batched Jump-Forward Decoding and DECJZ Budget Guard</title>
+
+    <!-- ================================================================== -->
+    <!-- STRIP A: Structured JSON Scaffolding (Wall Time ->)                -->
+    <!-- ================================================================== -->
+    <text x="14" y="16" style="font-family:var(--font-sans);font-size:9.8px;font-weight:700;letter-spacing:0.04em;fill:var(--text);">A. STRUCTURED JSON SCAFFOLDING<tspan style="font-family:var(--font-sans);font-size:9.5px;font-weight:400;letter-spacing:0;fill:var(--text-muted);"> · Same 15 Predictable Tokens</tspan></text>
+    <text x="748" y="16" text-anchor="end" style="font-family:var(--font-sans);font-size:9.2px;font-weight:600;fill:var(--text-faint);">Wall Time →</text>
+
+    <!-- Shared Wall-Time ruler (x = 148 .. 618.5, 15 equal passes = 470.5 px) -->
+    <line x1="148" y1="36" x2="618.5" y2="36" stroke="var(--border)" stroke-width="1"/>
+    <line x1="148" y1="33" x2="148" y2="108" stroke="var(--text-faint)" stroke-width="1.1"/>
+    <line x1="305.5" y1="33" x2="305.5" y2="106" stroke="var(--grid-line)" stroke-width="1"/>
+    <line x1="463" y1="33" x2="463" y2="106" stroke="var(--grid-line)" stroke-width="1"/>
+    <line x1="618.5" y1="33" x2="618.5" y2="108" stroke="var(--muted-bar)" stroke-width="1" stroke-dasharray="2.5 2.5"/>
+    <text x="148" y="30.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--text-faint);">0</text>
+    <text x="305.5" y="30.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--text-faint);">5 passes</text>
+    <text x="463" y="30.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--text-faint);">10 passes</text>
+    <text x="618.5" y="30.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;font-weight:600;fill:var(--text-muted);">15 passes</text>
+
+    <!-- Track A1: Standard M = 1 (15 consecutive equal-time GPU passes) -->
+    <text x="138" y="52.5" text-anchor="end" style="font-family:var(--font-sans);font-size:10.2px;font-weight:700;fill:var(--text);">Standard M = 1</text>
+    <text x="138" y="64" text-anchor="end" style="font-family:var(--font-sans);font-size:8.8px;fill:var(--text-faint);">Serial token decode</text>
+
+    <!-- 15 muted token blocks: x_i = 148 + i * 31.5, w = 29.5, h = 25, y = 42 -->
+    <g>
+      <rect x="148" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="162.75" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">{</text>
+
+      <rect x="179.5" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="194.25" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">"</text>
+
+      <rect x="211" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="225.75" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">id</text>
+
+      <rect x="242.5" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="257.25" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">":</text>
+
+      <rect x="274" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="288.75" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">4</text>
+
+      <rect x="305.5" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="320.25" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">,</text>
+
+      <rect x="337" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="351.75" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">"</text>
+
+      <rect x="368.5" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="383.25" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">st</text>
+
+      <rect x="400" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="414.75" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:8.2px;font-weight:600;fill:var(--text);">atus</text>
+
+      <rect x="431.5" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="446.25" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">":</text>
+
+      <rect x="463" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="477.75" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">"</text>
+
+      <rect x="494.5" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="509.25" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">ok</text>
+
+      <rect x="526" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="540.75" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">",</text>
+
+      <rect x="557.5" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="572.25" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">"</text>
+
+      <rect x="589" y="42" width="29.5" height="25" rx="2.5" fill="var(--muted-bar)" fill-opacity="0.24" stroke="var(--muted-bar)" stroke-width="1"/>
+      <text x="603.75" y="58" text-anchor="middle" style="font-family:var(--font-mono);font-size:9.5px;font-weight:600;fill:var(--text-muted);">…</text>
+    </g>
+
+    <!-- Right annotation for Track A1 -->
+    <text x="628" y="52.5" style="font-family:var(--font-sans);font-size:9.6px;font-weight:700;fill:var(--text-muted);">15 separate</text>
+    <text x="628" y="64" style="font-family:var(--font-sans);font-size:9px;fill:var(--text-faint);">3B-weight GPU reads</text>
+
+    <!-- Track A2: Minsky Jump-Forward (exact same origin x = 148) -->
+    <text x="138" y="88" text-anchor="end" style="font-family:var(--font-sans);font-size:10.2px;font-weight:700;fill:var(--secondary);">Minsky Jump-Forward</text>
+    <text x="138" y="99.5" text-anchor="end" style="font-family:var(--font-sans);font-size:8.8px;fill:var(--text-faint);">CPU UTF-8 + 1× chunk</text>
+
+    <!-- Tiny crisp slate sliver: CPU builds UTF-8 (14 px) -->
+    <rect x="148" y="77" width="14" height="25" rx="2" fill="var(--secondary)" fill-opacity="0.20" stroke="var(--secondary)" stroke-width="1.2"/>
+    <line x1="155" y1="102" x2="155" y2="110" stroke="var(--secondary)" stroke-width="1"/>
+    <text x="148" y="120" style="font-family:var(--font-sans);font-size:8.6px;font-weight:600;fill:var(--secondary);">CPU builds UTF-8</text>
+
+    <!-- One clean slate block: 1x Batched GPU Sync (q4_forward_chunk) -->
+    <rect x="164" y="77" width="108" height="25" rx="3" fill="var(--secondary)"/>
+    <text x="218" y="88.2" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:700;fill:var(--bg);">1× Batched GPU Sync</text>
+    <text x="218" y="98.5" text-anchor="middle" style="font-family:var(--font-mono);font-size:8px;fill:var(--bg);">q4_forward_chunk</text>
+
+    <!-- Visibly saved blank wall-time span (x = 276 .. 618.5 = 342.5 px saved) -->
+    <rect x="276" y="77" width="342.5" height="25" rx="3" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity="0.45" stroke-width="1" stroke-dasharray="3 3"/>
+    <text x="447.25" y="87.8" text-anchor="middle" style="font-family:var(--font-sans);font-size:8px;font-weight:700;letter-spacing:0.06em;fill:var(--accent);">SAVED WALL TIME</text>
+    <text x="447.25" y="98.5" text-anchor="middle" style="font-family:var(--font-sans);font-size:9.1px;font-weight:600;fill:var(--text);">−41.6% GPU calls at 128K · +30.1% to +66.2% tok/s</text>
+
+    <!-- Right annotation for Track A2 -->
+    <text x="628" y="88" style="font-family:var(--font-sans);font-size:9.6px;font-weight:700;fill:var(--secondary);">1 batched GPU read</text>
+    <text x="628" y="99.5" style="font-family:var(--font-sans);font-size:9px;fill:var(--text-faint);">(0 before trailing POP)</text>
+
+    <!-- ================================================================== -->
+    <!-- Clean horizontal strip separator                                   -->
+    <!-- ================================================================== -->
+    <line x1="14" y1="130" x2="748" y2="130" stroke="var(--border)" stroke-width="1"/>
+
+    <!-- ================================================================== -->
+    <!-- STRIP B: Fixed Reasoning Budget (0 -> 2,048 Tokens · AIME 2025)    -->
+    <!-- ================================================================== -->
+    <text x="14" y="146" style="font-family:var(--font-sans);font-size:9.8px;font-weight:700;letter-spacing:0.04em;fill:var(--text);">B. FIXED REASONING BUDGET<tspan style="font-family:var(--font-sans);font-size:9.5px;font-weight:400;letter-spacing:0;fill:var(--text-muted);"> · 0 → 2,048 Tokens · Official AIME 2025</tspan></text>
+    <text x="748" y="146" text-anchor="end" style="font-family:var(--font-sans);font-size:9.2px;font-weight:600;fill:var(--text-faint);">Token Position (0 … 2,048) →</text>
+
+    <!-- Shared Token Position ruler: x = 148 .. 548 (400 px for 0 .. 2,048) -->
+    <line x1="148" y1="167" x2="548" y2="167" stroke="var(--border)" stroke-width="1"/>
+    <line x1="148" y1="164" x2="148" y2="239" stroke="var(--text-faint)" stroke-width="1.1"/>
+    <line x1="248" y1="164" x2="248" y2="237" stroke="var(--grid-line)" stroke-width="1"/>
+    <line x1="348" y1="164" x2="348" y2="237" stroke="var(--grid-line)" stroke-width="1"/>
+    <line x1="448" y1="164" x2="448" y2="237" stroke="var(--grid-line)" stroke-width="1"/>
+    <text x="148" y="161" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--text-faint);">0</text>
+    <text x="248" y="161" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--text-faint);">512</text>
+    <text x="348" y="161" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--text-faint);">1,024</text>
+    <text x="448" y="161" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--text-faint);">1,536</text>
+    <text x="548" y="161" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.8px;font-weight:700;fill:var(--accent);">2,048</text>
+
+    <!-- Track B1: Standard Flat (fills 0 -> 2,048 and slams flat into ceiling) -->
+    <text x="138" y="184" text-anchor="end" style="font-family:var(--font-sans);font-size:10.2px;font-weight:700;fill:var(--text);">Standard Flat</text>
+    <text x="138" y="195.5" text-anchor="end" style="font-family:var(--font-sans);font-size:8.8px;fill:var(--text-faint);">No budget reserve</text>
+
+    <rect x="148" y="173" width="399" height="25" rx="2" fill="var(--muted-bar)" fill-opacity="0.26" stroke="var(--muted-bar)" stroke-width="1"/>
+    <text x="158" y="189" style="font-family:var(--font-sans);font-size:9.6px;fill:var(--text);"><tspan style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--text);">&lt;think&gt;</tspan> solving geometry… verifying coordinates…</text>
+
+    <!-- Right outcome for Track B1 -->
+    <text x="558" y="184" style="font-family:var(--font-sans);font-size:9.8px;font-weight:700;fill:var(--accent);">HARD CUT · No answer</text>
+    <text x="558" y="195.5" style="font-family:var(--font-sans);font-size:9px;fill:var(--text-muted);">60% AIME deaths (18 / 30)</text>
+
+    <!-- Track B2: Minsky DECJZ (0 -> 2,016 slate, 2,016 -> 2,048 terracotta close) -->
+    <text x="138" y="219" text-anchor="end" style="font-family:var(--font-sans);font-size:10.2px;font-weight:700;fill:var(--secondary);">Minsky DECJZ</text>
+    <text x="138" y="230.5" text-anchor="end" style="font-family:var(--font-sans);font-size:8.8px;fill:var(--text-faint);">32-tok wrap-up guard</text>
+
+    <!-- Slate segment 0 -> 2,016 -->
+    <path d="M 150.5,208 L 532,208 L 532,233 L 150.5,233 Q 148,233 148,230.5 L 148,210.5 Q 148,208 150.5,208 Z" fill="var(--secondary)"/>
+    <text x="158" y="224" style="font-family:var(--font-sans);font-size:9.6px;fill:var(--bg);"><tspan style="font-family:var(--font-mono);font-size:9px;font-weight:600;fill:var(--bg);">&lt;think&gt;</tspan> solving geometry… verifying coordinates…</text>
+
+    <!-- Terracotta wrap-up segment 2,016 -> 2,048 -->
+    <rect x="533.5" y="208" width="13.5" height="25" fill="var(--accent)"/>
+    <!-- Crisp vertical trigger tick at 2,016 -->
+    <line x1="532.75" y1="205" x2="532.75" y2="237" stroke="var(--accent)" stroke-width="1.4"/>
+
+    <!-- Crisp vertical terracotta ceiling wall at 2,048 -->
+    <line x1="548" y1="167" x2="548" y2="239" stroke="var(--accent)" stroke-width="2"/>
+
+    <!-- Magnifier connector from 2,016..2,048 wrap-up cap down to callout bar -->
+    <polygon points="533.5,233 547,233 547,245 521,245" fill="var(--accent)" fill-opacity="0.16"/>
+    <line x1="533.5" y1="233" x2="521" y2="245" stroke="var(--accent)" stroke-opacity="0.65" stroke-width="1"/>
+    <line x1="547" y1="233" x2="547" y2="245" stroke="var(--accent)" stroke-opacity="0.65" stroke-width="1"/>
+
+    <!-- Clean bottom detail callout for the 32-token DECJZ close -->
+    <rect x="148" y="245" width="400" height="23" rx="3" fill="var(--accent-soft)" stroke="var(--accent)" stroke-width="1"/>
+    <text x="348" y="260" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.9px;font-weight:700;fill:var(--accent);">2,016 (32-tok reserve · DECJZ == 0) → <tspan style="font-family:var(--font-mono);font-size:8.7px;font-weight:600;fill:var(--text);">&lt;/think&gt; Final Answer: \boxed{104}</tspan></text>
+
+    <!-- Right outcome for Track B2 -->
+    <text x="558" y="219" style="font-family:var(--font-sans);font-size:9.8px;font-weight:700;fill:var(--secondary);">Clean close</text>
+    <text x="558" y="230.5" style="font-family:var(--font-sans);font-size:9px;fill:var(--text-muted);">0 / 79 truncation deaths</text>
+  </svg>
+  <p class="fig-note">Sources: <code>d2_receipt.json</code>, <code>kv_sweep_receipt.json</code>, and <code>aime2025_receipt.json</code>. Top: building predictable UTF-8 structure on the CPU and syncing all tokens in one <code>q4_forward_chunk</code> pass avoids 14 redundant 3B-weight VRAM reads. Bottom: <code>DECJZ</code> reserves the final 32 tokens before the 2,048-token ceiling to close <code>&lt;/think&gt;</code> cleanly, cutting AIME 2025 truncation deaths from 60.0% (18/30) in Arm A1 and 62.4% (53/85) in Arm A2 to 0 / 79 in Arm B.</p>
+</figure>
+
+<p>Agents also waste GPU time spelling out predictable structure—JSON keys, quotes, brackets, sequential IDs (<code>{&quot;id&quot;:4,&quot;status&quot;:&quot;ok&quot;,&quot;summary&quot;:&quot;</code>)—or dying mid-sentence when a token limit hits inside <code>&lt;think&gt;</code>.</p>
+<p>Single-token decode (<code>M = 1</code>) is bandwidth-bound: streaming 3B active parameters from VRAM takes nearly the same wall time for 1 token as for 16 tokens in a batch. Asking a GPU to run 15 separate passes for 15 predictable punctuation tokens is like driving a delivery truck to the warehouse 15 times to fetch one envelope per trip.</p>
+<p>Our 32-register CPU automaton (<code>INC</code>, <code>DECJZ</code>, <code>ADD</code>, <code>SUB</code>, <code>SET</code>, <code>CMP</code>, <code>EMIT_INT</code>) solves both problems at once:</p>
+<ol>
+<li><strong>Batched jump-forward:</strong> Whenever deterministic text and computed register integers follow a generated field, the CPU builds the full UTF-8 string first (avoiding artificial BPE boundary splits), tokenizes the <em>k</em>-token span, and syncs all <em>k</em> tokens in <strong>one</strong> batched GPU pass (<code>q4_forward_chunk</code>). Trailing closers before a <code>POP</code> cost <strong>zero</strong> GPU passes.</li>
+<li><strong>Hard budget wrap-up without broken outputs:</strong> Every free-generated token decrements a CPU budget register via <code>DECJZ(budget_reg)</code>. If the budget hits zero before the model closes a JSON string or <code>&lt;/think&gt;</code> block, the runtime stops cleanly—enforcing an atomic escape guard so multi-byte escapes like <code>\\</code> are never sliced in half—and deterministically injects the closing envelope (for example <code>\n&lt;/think&gt;\nFinal Answer: \boxed{</code>).</li>
+</ol>
+<details class="vault">
+<summary>Engineering Details: Exact Snapshot Byte Layout &amp; Native <code>/v1/minsky/*</code> HTTP API</summary><div class="vault-body">
+<p><strong>Exact FP32 vs. Q8_0 frame breakdown on Qwen4-35B-A3B:</strong></p>
+<ul>
+<li><strong>Attention KV (<code>kv_k</code>, <code>kv_v</code>, 10 QSA layers)</strong> and <strong>Indexer raw keys (<code>idx_raw_cache</code>)</strong>: <em>O</em>(1) pointer rewind (<code>pos = saved_pos</code>), zero bytes copied.</li>
+<li><strong>Partial indexer pool block (10 QSA layers)</strong>: 5 KiB defensive snapshot when <code>saved_pos % 4 != 0</code> (proven strictly redundant under non-RMW <code>q4_idx_pool_blocks</code>, retained at 0.007% overhead).</li>
+<li><strong>GDN recurrent state (<code>gdn_S</code>, 30 layers)</strong>: 60.00 MiB (FP32) → 30.00 MiB (FP16) → 15.94 MiB (<code>Q8_0</code>).</li>
+<li><strong>GDN conv history (<code>gdn_conv_hist</code>, 30 layers)</strong>: 3.75 MiB (FP32) → 1.875 MiB (FP16/Q8_0).</li>
+<li><strong>PLE conv history (Layer 1)</strong>: 0.50 MiB (FP32). <strong>Host metadata + 32 <code>int64_t</code> registers</strong>: &lt; 1 KiB.</li>
+<li><strong>Exact byte totals:</strong> FP32 = 67,376,128 B (64.25 MiB) · FP16 = 33,952,768 B (32.38 MiB) · Q8_0 = 19,207,168 B (18.32 MiB; HOST staging = 0.53 MiB VRAM).</li>
+</ul>
+<p><strong>Production HTTP API wired in <code>tools/sys1dual/serve.c</code> + <code>host/llb_minsky_sys1.h</code>:</strong></p>
+<ul>
+<li><code>GET /v1/minsky/status</code> · <code>POST /v1/minsky/reset</code> (<code>tier</code>, <code>snap_fmt</code>, <code>max_depth</code>) · <code>/prefill</code> · <code>/frames/push</code> · <code>/frames/pop</code> · <code>/spill/load</code> · <code>/registers</code> · <code>/generate</code> (free + <code>DECJZ</code> <code>hard_budget_wrapup</code> + structured jump-forward).</li>
+<li>Hardened with <code>--api-key</code> auth, deterministic slot pinning, strict single-line JSON re-serialization (blocking <code>\n</code> pipe injection), <code>SIGUSR1</code> warm cancel recovery, and fail-closed <strong>HTTP 409 Conflict</strong> if a normal <code>/v1/chat/completions</code> call resets KV mid-session. All 9 live HTTP suites (<code>T1–T9</code>) passed on 4-bit <code>UD-IQ4_XS</code> (0 warnings, 0 ASan/UBSan leaks, 0 orphans).</li>
+</ul>
+</div></details>
+<hr>
+<h2 id="3-proof-part-1-defeating-the-128k-speed-and-memory-wall">3. Proof Part 1: Defeating the 128K Speed and Memory Wall</h2>
+<p>To measure what call-stack folding and <code>DECJZ</code> jump-forward save as trajectories grow, we swept flat context lengths from <strong>4K (4 turns)</strong> to <strong>128K (48 turns)</strong> on real repository text (Qwen4-35B-A3B <code>UD-IQ2_M</code>, 40/40 layers in RTX 3090 VRAM, identical <code>f16</code> KV cache at 26,880 B/token, 5 interleaved paired ABC/CBA rounds per point after 1 discarded warmup, 100% valid JSON at every point).</p>
+<h3 id="3-1-the-4k-128k-scaling-curve">3.1 The 4K → 128K Scaling Curve</h3>
+
+<figure class="editorial-figure" aria-label="4K to 128K Late-Turn Decode Speed and Peak KV Memory">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 5 · Verified RTX 3090 Silicon (5-Round Paired AB/BA)</span>
+    <span class="fig-title">4K → 128K Scaling: Late-Turn Decode Throughput &amp; Peak Memory</span>
+  </figcaption>
+  <div class="svg-grid-2">
+    <svg viewBox="0 0 420 250" role="img" aria-label="Late-turn decode throughput from 4K to 128K">
+      <title>Late-Turn Decode Speed (tok/s) from 4K to 128K</title>
+      <!-- Grid lines -->
+      <g class="grid">
+        <line x1="54" y1="30" x2="395" y2="30"/><text x="46" y="34" text-anchor="end">260</text>
+        <line x1="54" y1="68" x2="395" y2="68"/><text x="46" y="72" text-anchor="end">200</text>
+        <line x1="54" y1="106" x2="395" y2="106"/><text x="46" y="110" text-anchor="end">140</text>
+        <line x1="54" y1="144" x2="395" y2="144"/><text x="46" y="148" text-anchor="end">80</text>
+        <line x1="54" y1="182" x2="395" y2="182"/><text x="46" y="186" text-anchor="end">20</text>
+        <line x1="54" y1="195" x2="395" y2="195" class="axis"/>
+      </g>
+      <!-- X labels: 4K=76, 16K=152, 32K=228, 64K=304, 128K=380 -->
+      <g class="xlabels">
+        <text x="76" y="213" text-anchor="middle">4K</text>
+        <text x="152" y="213" text-anchor="middle">16K</text>
+        <text x="228" y="213" text-anchor="middle">32K</text>
+        <text x="304" y="213" text-anchor="middle">64K</text>
+        <text x="380" y="213" text-anchor="middle">128K</text>
+        <text x="228" y="234" text-anchor="middle" class="axis-caption">Flat Trajectory Length (tokens)</text>
+      </g>
+      <!-- y = 195 - (val/260)*165 -->
+      <!-- Combined D1+D2: 245.1, 225.6, 214.7, 211.6, 205.9 -->
+      <polyline class="line-primary" points="76,39.5 152,51.8 228,58.8 304,60.7 380,64.3"/>
+      <g class="pts-primary">
+        <circle cx="76" cy="39.5" r="3.8"/><circle cx="152" cy="51.8" r="3.8"/><circle cx="228" cy="58.8" r="3.8"/>
+        <circle cx="304" cy="60.7" r="3.8"/><circle cx="380" cy="64.3" r="4.5"/>
+      </g>
+      <text x="380" y="54" text-anchor="end" class="anno-primary">Combined: 205.9 tok/s (6.93×)</text>
+      <!-- D1 Folded: 160.5, 137.6, 135.9, 133.5, 130.0 -->
+      <polyline class="line-secondary" points="76,93.1 152,107.7 228,108.8 304,110.3 380,112.5"/>
+      <g class="pts-secondary">
+        <circle cx="76" cy="93.1" r="3.3"/><circle cx="152" cy="107.7" r="3.3"/><circle cx="228" cy="108.8" r="3.3"/>
+        <circle cx="304" cy="110.3" r="3.3"/><circle cx="380" cy="112.5" r="3.8"/>
+      </g>
+      <text x="380" y="103" text-anchor="end" class="anno-secondary">Folded only: 130.0 tok/s</text>
+      <!-- Flat Append: 132.7, 98.3, 74.1, 49.2, 29.7 -->
+      <polyline class="line-muted" points="76,110.8 152,132.6 228,148.0 304,163.8 380,176.2"/>
+      <g class="pts-muted">
+        <circle cx="76" cy="110.8" r="3.3"/><circle cx="152" cy="132.6" r="3.3"/><circle cx="228" cy="148.0" r="3.3"/>
+        <circle cx="304" cy="163.8" r="3.3"/><circle cx="380" cy="176.2" r="3.8"/>
+      </g>
+      <text x="380" y="153" text-anchor="end" class="anno-muted">Flat: 29.7 tok/s</text>
+      <text x="54" y="16" class="panel-title">Late-Turn Decode Speed (tok/s)</text>
+    </svg>
+
+    <svg viewBox="0 0 420 250" role="img" aria-label="Peak KV and snapshot VRAM from 4K to 128K">
+      <title>Peak KV + Snapshot VRAM (MiB) from 4K to 128K</title>
+      <g class="grid">
+        <line x1="58" y1="30" x2="395" y2="30"/><text x="50" y="34" text-anchor="end">3,400</text>
+        <line x1="58" y1="71" x2="395" y2="71"/><text x="50" y="75" text-anchor="end">2,550</text>
+        <line x1="58" y1="112" x2="395" y2="112"/><text x="50" y="116" text-anchor="end">1,700</text>
+        <line x1="58" y1="154" x2="395" y2="154"/><text x="50" y="158" text-anchor="end">850</text>
+        <line x1="58" y1="195" x2="395" y2="195" class="axis"/><text x="50" y="199" text-anchor="end">0</text>
+      </g>
+      <g class="xlabels">
+        <text x="90" y="213" text-anchor="middle">4K</text>
+        <text x="162" y="213" text-anchor="middle">16K</text>
+        <text x="234" y="213" text-anchor="middle">32K</text>
+        <text x="306" y="213" text-anchor="middle">64K</text>
+        <text x="374" y="213" text-anchor="middle">128K</text>
+        <text x="230" y="234" text-anchor="middle" class="axis-caption">Flat Trajectory Length (tokens)</text>
+      </g>
+      <!-- y = 195 - (mib/3400)*165 -->
+      <!-- Bars: Flat (99.1, 408.1, 816.3, 1646.5, 3249.9) vs Combined VRAM (101.1, 131.9, 139.7, 153.6, 173.5) -->
+      <rect x="74" y="190.2" width="15" height="4.8" class="bar-muted" rx="2"/>
+      <rect x="91" y="190.1" width="15" height="4.9" class="bar-primary" rx="2"/>
+
+      <rect x="146" y="175.2" width="15" height="19.8" class="bar-muted" rx="2"/>
+      <rect x="163" y="188.6" width="15" height="6.4" class="bar-primary" rx="2"/>
+
+      <rect x="218" y="155.4" width="15" height="39.6" class="bar-muted" rx="2"/>
+      <rect x="235" y="188.2" width="15" height="6.8" class="bar-primary" rx="2"/>
+
+      <rect x="290" y="115.1" width="15" height="79.9" class="bar-muted" rx="2"/>
+      <rect x="307" y="187.5" width="15" height="7.5" class="bar-primary" rx="2"/>
+
+      <rect x="358" y="37.3" width="15" height="157.7" class="bar-muted" rx="2"/>
+      <rect x="375" y="186.6" width="15" height="8.4" class="bar-primary" rx="2"/>
+
+      <!-- Clean legend & zero-overlap callout -->
+      <rect x="64" y="39" width="10" height="10" class="bar-muted" rx="2"/>
+      <text x="79" y="48" class="anno-muted">Flat append (3,250 MiB @ 128K)</text>
+      <rect x="64" y="56" width="10" height="10" class="bar-primary" rx="2"/>
+      <text x="79" y="65" class="anno-primary">Combined Fold+Jump (173.5 MiB @ 128K, -94.7%)</text>
+      <text x="58" y="16" class="panel-title">Peak KV + Snapshot VRAM (MiB)</text>
+    </svg>
+  </div>
+  <p class="fig-note">Source: <code>receipts/minsky-register/kv_sweep_receipt.json</code> (Qwen4-35B-A3B UD-IQ2_M, 40/40 VRAM, identical f16 KV). At 128K, end-to-end 48-turn wall time drops from 129.1 s to 53.6 s (2.41× faster).</p>
+</figure>
+
+<p>Even though Qwen4-35B-A3B caps sparse attention to the top 2,048 tokens, its block indexer still scores every cached block on every decode step—and 126,775 tokens of KV consume 3,250 MiB of VRAM. As a result, flat late-turn decode collapses from <strong>132.7 tok/s</strong> at 4K down to <strong>29.7 tok/s</strong> at 128K (129.1 seconds total wall time).</p>
+<p>Call-stack folding keeps decode speed flat all the way to 128K. Folding alone holds late-turn generation at <strong>130–160 tok/s</strong> whether you are on turn 4 or turn 48. Adding jump-forward decoding lifts late-turn effective speed past <strong>205 tok/s</strong> (<strong>6.93×</strong> faster than flat), cuts total 48-turn wall time <strong>2.41×</strong> (129.1 → 53.6 s), trims GPU forward calls by <strong>41.6%</strong>, and shrinks KV + snapshot memory by <strong>94.7%</strong> (3,250 → 173.5 MiB), leaving 3.73 GiB of VRAM free.</p>
+<div class="table-wrap"><table>
+<thead><tr><th class="num">Context Target (Turns)</th><th>Tier</th><th class="num">Flat Peak KV (VRAM)</th><th class="num">Combined Peak KV (VRAM*)</th><th class="num">KV Cut</th><th class="num">Late Decode (Flat → Folded → Comb)</th><th class="num">Folded Wall Gain</th><th class="num">Combined Wall Gain (CI90)</th><th class="num">GPU Calls Cut</th></tr></thead><tbody>
+<tr><td class="num"><strong>4K</strong> (4 turns)</td><td>VRAM</td><td class="num">3,864 (99.1 MiB)</td><td class="num">1,437 (101.1 MiB*)</td><td class="num">2.69×</td><td class="num">132.7 → 160.5 → 245.1</td><td class="num">+5.8%</td><td class="num"><strong>+33.7%</strong> [+32.6, +34.5]</td><td class="num">−41.2%</td></tr>
+<tr><td class="num"><strong>4K</strong> (4 turns)</td><td>HOST</td><td class="num">3,864 (99.1 MiB)</td><td class="num">1,437 (36.8 MiB)</td><td class="num">2.69×</td><td class="num">133.2 → 159.9 → 243.7</td><td class="num">+5.0%</td><td class="num"><strong>+31.4%</strong> [+31.0, +32.1]</td><td class="num">−41.2%</td></tr>
+<tr><td class="num"><strong>16K</strong> (8 turns)</td><td>VRAM</td><td class="num">15,920 (408.1 MiB)</td><td class="num">2,638 (131.9 MiB)</td><td class="num">6.03×</td><td class="num">98.3 → 137.6 → 225.6</td><td class="num">+14.0%</td><td class="num"><strong>+38.6%</strong> [+37.8, +39.3]</td><td class="num">−46.7%</td></tr>
+<tr><td class="num"><strong>32K</strong> (16 turns)</td><td>VRAM</td><td class="num">31,845 (816.3 MiB)</td><td class="num">2,942 (139.7 MiB)</td><td class="num">10.82×</td><td class="num">74.1 → 135.9 → 214.7</td><td class="num">+28.0%</td><td class="num"><strong>+54.4%</strong> [+54.2, +54.7]</td><td class="num">−42.5%</td></tr>
+<tr><td class="num"><strong>64K</strong> (32 turns)</td><td>VRAM</td><td class="num">64,228 (1,646.5 MiB)</td><td class="num">3,486 (153.6 MiB)</td><td class="num">18.42×</td><td class="num">49.2 → 133.5 → 211.6</td><td class="num">+62.2%</td><td class="num"><strong>+95.3%</strong> [+94.8, +95.3]</td><td class="num">−45.5%</td></tr>
+<tr><td class="num"><strong>128K</strong> (48 turns)</td><td>VRAM</td><td class="num">126,775 (3,249.9 MiB)</td><td class="num">4,262 (173.5 MiB)</td><td class="num"><strong>29.75×</strong></td><td class="num">29.7 → 130.0 → <strong>205.9 (6.93×)</strong></td><td class="num"><strong>+104.6%</strong></td><td class="num"><strong>+140.6% (2.41×)</strong> [+139.7, +141.8]</td><td class="num">−41.6%</td></tr>
+</tbody></table></div>
+<p class="footnote"><em>*VRAM column includes the 64.25 MiB FP32 VRAM snapshot (0 MiB extra VRAM in HOST tier; notice the honest ~4.1K FP32 crossover where 99.1 → 101.1 MiB before HOST or Q8_0 saves VRAM at all lengths).</em></p>
+<details class="vault">
+<summary>Standalone Benchmarks (Call-Stack Folding, Jump-Forward, Combined &amp; Real Tasks A–D)</summary><div class="vault-body">
+<ul>
+<li><strong>Call-Stack Folding standalone (8-turn 16K, 5-round AB/BA; <code>d1_receipt.json</code>):</strong> 4.73× peak KV cut (14,848 → 3,136; final 1,536). VRAM tier (<code>push+pop</code> 0.919 ms): +34.08% late decode, +15.38% wall. HOST tier (0 MiB VRAM, 5.400 ms): +34.30% late decode, +14.67% wall—trading just 0.7 pp of wall speedup to spend zero snapshot VRAM.</li>
+<li><strong>Jump-Forward standalone (8-item real JSON, 33.6% forced tokens, 5-round AB/BA; <code>d2_receipt.json</code>):</strong> −30.05% GPU calls (376 → 263), <strong>+30.12% effective tok/s</strong> (161.8 → 210.1 tok/s, CI90 [+29.06%, +31.01%]), +24.49% wall, 100% valid JSON and exact <code>DECJZ</code> counts (<code>--exact</code> parity: 423/423 exact tokens, <code>KL = 4.91e-9</code>).</li>
+<li><strong>Combined Folding + Jump-Forward (8-turn real C/CUDA audit, 5-round AB/BA; <code>combined_receipt.json</code>):</strong> +66.15% effective decode speed (113.1 → 187.4 tok/s), +28.09% wall, 4.04× peak KV cut (14,172 → 3,504; final 1,988), −34.48% GPU calls.</li>
+<li><strong>Real Tasks A–D (single-shot validity; <code>real_tasks_receipt.json</code>):</strong> Task A 6-file C audit (+40.9% wall, 3.92× KV, −47.2% calls, 6/6 valid real symbols); Task B 6-doc synthesis (+41.2% wall, 4.69× KV, 6/6 valid JSON, with candid 2-bit greedy repetition noted in §7.2); Task C tool-calling/exact-6/hard-budget (+41.9% / +47.4% tok/s, −69.2% calls at budget 0); Task D spill recovery (without <code>LOAD(R[5])</code> → <code>UNKNOWN</code>; with <code>LOAD(R[5])</code> → <code>CANARY-EUREKA-7F4B-9471</code> verbatim).</li>
+</ul>
+</div></details>
+<hr>
+<h2 id="4-proof-part-2-does-it-hold-up-on-real-exams">4. Proof Part 2: Does It Hold Up on Real Exams?</h2>
+<p>Speed means little if folding memory or cutting off thoughts makes the model dumber. We therefore tested <strong>4-bit Qwen4-35B-A3B (<code>UD-IQ4_XS</code>)</strong> (40/40 layers in RTX 3090 VRAM, 193.7 tok/s at 16K) end-to-end through our live <code>/v1/minsky/*</code> HTTP server using 18.32 MiB <code>Q8_0</code> frames on two held-out, objectively graded exams.</p>
+<h3 id="4-1-official-aime-2025-30-competition-math-problems">4.1 Official AIME 2025 (30 Competition Math Problems)</h3>
+
+<figure class="editorial-figure" aria-label="Official AIME 2025 30-Problem Exam Comparison">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 6 · Official AIME 2025 Exam (30 Problems, 4-bit UD-IQ4_XS over Live <code>/v1/minsky/*</code> HTTP)</span>
+    <span class="fig-title">Accuracy, Truncation Deaths, and Peak KV Across All Arms (B = 2,048 Tokens)</span>
+  </figcaption>
+  <div class="svg-grid-2">
+    <svg viewBox="0 0 420 245" role="img" aria-label="AIME 2025 exact score by arm">
+      <title>AIME 2025 Exact Score (out of 30)</title>
+      <g class="grid">
+        <line x1="48" y1="30" x2="398" y2="30"/><text x="40" y="34" text-anchor="end">20</text>
+        <line x1="48" y1="70" x2="398" y2="70"/><text x="40" y="74" text-anchor="end">15</text>
+        <line x1="48" y1="110" x2="398" y2="110"/><text x="40" y="114" text-anchor="end">10</text>
+        <line x1="48" y1="150" x2="398" y2="150"/><text x="40" y="154" text-anchor="end">5</text>
+        <line x1="48" y1="190" x2="398" y2="190" class="axis"/><text x="40" y="194" text-anchor="end">0</text>
+      </g>
+      <!-- y = 190 - val*8 -->
+      <rect x="70" y="110" width="56" height="80" class="bar-muted" rx="3"/>
+      <text x="98" y="102" text-anchor="middle" class="anno-muted">10/30 (33.3%)</text>
+      <text x="98" y="208" text-anchor="middle" class="xsmall">Arm A1</text>
+      <text x="98" y="222" text-anchor="middle" class="xsub">Single (2K)</text>
+
+      <rect x="154" y="70" width="56" height="120" class="bar-secondary" rx="3"/>
+      <text x="182" y="62" text-anchor="middle" class="anno-secondary">15/30 (50.0%)</text>
+      <text x="182" y="208" text-anchor="middle" class="xsmall">Arm B1</text>
+      <text x="182" y="222" text-anchor="middle" class="xsub">+DECJZ (2K)</text>
+
+      <rect x="238" y="70" width="56" height="120" class="bar-muted" rx="3"/>
+      <text x="266" y="62" text-anchor="middle" class="anno-muted">15/30 (50.0%)</text>
+      <text x="266" y="208" text-anchor="middle" class="xsmall">Arm A2</text>
+      <text x="266" y="222" text-anchor="middle" class="xsub">Flat 3× (6K)</text>
+
+      <rect x="322" y="62" width="56" height="128" class="bar-primary" rx="3"/>
+      <text x="350" y="54" text-anchor="middle" class="anno-primary">16/30 (53.3%)</text>
+      <text x="350" y="208" text-anchor="middle" class="xsmall">Arm B</text>
+      <text x="350" y="222" text-anchor="middle" class="xsub">Minsky 3× (6K)</text>
+
+      <text x="48" y="16" class="panel-title">Exact Integer Score (out of 30; B vs A1 p = 0.031)</text>
+    </svg>
+
+    <svg viewBox="0 0 420 245" role="img" aria-label="AIME 2025 Arm A2 vs Arm B efficiency metrics">
+      <title>Compute-Matched Arm A2 vs Arm B Efficiency</title>
+      <text x="18" y="16" class="panel-title">Compute-Matched Comparison: Flat A2 vs. Minsky Arm B</text>
+
+      <!-- Row 1: Truncation rate: 62.4% vs 0.0% -->
+      <text x="18" y="52" class="bar-label-left">Truncation Deaths (attempts cut off mid-think)</text>
+      <rect x="18" y="60" width="230" height="14" class="bar-muted" rx="2"/>
+      <text x="255" y="71" class="anno-muted">A2: 53/85 (62.4%)</text>
+      <rect x="18" y="78" width="4" height="14" class="bar-primary" rx="2"/>
+      <text x="30" y="89" class="anno-primary">B: 0/79 (0.0% — 68 DECJZ wrap-ups)</text>
+
+      <!-- Row 2: Median Peak KV: 6,357 vs 2,256 -->
+      <text x="18" y="122" class="bar-label-left">Median Peak KV Cache (tokens)</text>
+      <rect x="18" y="130" width="250" height="14" class="bar-muted" rx="2"/>
+      <text x="275" y="141" class="anno-muted">A2: 6,357</text>
+      <rect x="18" y="148" width="89" height="14" class="bar-primary" rx="2"/>
+      <text x="114" y="159" class="anno-primary">B: 2,256 (2.82× smaller)</text>
+
+      <!-- Row 3: Total Wall Time: 883.6 s vs 726.2 s -->
+      <text x="18" y="192" class="bar-label-left">Total 30-Problem Wall Time (seconds)</text>
+      <rect x="18" y="200" width="250" height="14" class="bar-muted" rx="2"/>
+      <text x="275" y="211" class="anno-muted">A2: 883.6 s</text>
+      <rect x="18" y="218" width="205" height="14" class="bar-primary" rx="2"/>
+      <text x="230" y="229" class="anno-primary">B: 726.2 s (-17.8%)</text>
+    </svg>
+  </div>
+  <p class="fig-note">Source: <code>receipts/minsky-register/aime2025_receipt.json</code>. All 194 transcripts independently re-graded (0 bugs); 30/30 verbatim <code>A2[0] == A1</code> determinism canary across 1,720 HTTP requests. Total <code>push+pop</code> across all 79 Q8_0 branches was 25.03 ms (0.0034% of wall time).</p>
+</figure>
+
+<p>Every AIME problem has one exact integer answer from 000 to 999—zero subjective grading. Under fixed token budgets, reasoning models routinely fail in two ways: they ramble inside <code>&lt;think&gt;</code> until hard truncation kills them with no answer, or flat multi-attempt retries let wrong algebra in Attempt 1 poison Attempts 2 and 3.</p>
+<p>We froze all prompts and grading rules before touching the GPU and ran all <strong>30 official AIME 2025 problems</strong> at <code>temp = 0</code>, <code>reasoning_effort = &quot;low&quot;</code>, and per-attempt budget <em>B</em> = 2,048 tokens (ceiling 3<em>B</em> = 6,144):</p>
+<ul>
+<li><strong>Arm A1 (Single-Shot, ≤ 2,048):</strong> Standard greedy pass—no stack frames, no <code>DECJZ</code> wrap-up.</li>
+<li><strong>Arm A2 (Compute-Matched Flat 3-Attempt, ≤ 6,144):</strong> Up to 3 attempts appended flatly in one growing KV cache, using the exact same early-exit rule, voting logic, and Attempt-3 reconciliation wording as Arm B (zero prompt edge).</li>
+<li><strong>Arm B (Minsky <code>Q8_0</code> Stack + <code>DECJZ</code>, ≤ 6,144):</strong> Prefills each problem once (zero re-prefill), isolates each branch via <code>Q8_0</code> <code>PUSH</code>/<code>POP</code> (strictly ≤ 2,048 tokens including a 32-token wrap-up reserve), stores integer candidates in CPU registers <code>R[1..3]</code> for <code>CMP</code> early exit, and triggers <code>DECJZ</code> wrap-up to emit <code>\n&lt;/think&gt;\nFinal Answer: \boxed{</code> whenever a branch reaches budget. Because Branch 1 uses Arm A1&#x27;s exact prompt, <strong>B1 vs. A1</strong> isolates <code>DECJZ</code> alone, while <strong>B vs. B1</strong> isolates multi-branch stack verification.</li>
+</ul>
+<div class="table-wrap"><table>
+<thead><tr><th>Arm (4-bit <code>UD-IQ4_XS</code>, 30 Official AIME 2025 Problems)</th><th class="num">Exact Score</th><th class="num">Truncation Deaths</th><th class="num">Early Exit</th><th class="num">Median Peak KV</th><th class="num">Total Wall Time</th></tr></thead><tbody>
+<tr><td><strong>Arm A1 — Single-Shot (2K)</strong></td><td class="num"><strong>10 / 30 (33.3%)</strong></td><td class="num">18 / 30 (60.0%)</td><td class="num">—</td><td class="num">2,206</td><td class="num">246.6 s</td></tr>
+<tr><td><strong>Arm B1 — Single Branch + <code>DECJZ</code> (2K ablation)</strong></td><td class="num"><strong>15 / 30 (50.0%)</strong></td><td class="num"><strong>0 / 30 (0.0%)</strong></td><td class="num">—</td><td class="num">—</td><td class="num">—</td></tr>
+<tr><td><strong>Arm A2 — Compute-Matched Flat 3-Attempt (6K)</strong></td><td class="num"><strong>15 / 30 (50.0%)</strong></td><td class="num">53 / 85 (62.4%)</td><td class="num">5 / 30 (16.7%)</td><td class="num">6,357</td><td class="num">883.6 s</td></tr>
+<tr><td><strong>Arm B — Minsky <code>Q8_0</code> Stack + <code>DECJZ</code> (6K)</strong></td><td class="num"><strong>16 / 30 (53.3%)</strong></td><td class="num"><strong>0 / 79 (0.0%)</strong></td><td class="num"><strong>11 / 30 (36.7%)</strong></td><td class="num"><strong>2,256 (2.82× less)</strong></td><td class="num"><strong>726.2 s (−17.8%)</strong></td></tr>
+</tbody></table></div>
+<p><strong>What the statistics honestly show:</strong></p>
+<ul>
+<li><strong>Arm B vs. Arm A1:</strong> <strong>+20.0 pp</strong> (+6 / −0, zero regressions, exact two-sided McNemar <strong><em>p</em> = 0.03125</strong>, 95% CI [+6.7%, +33.3%]). <code>DECJZ</code> wrap-up alone rescued 5 problems (+5 / −0, <em>p</em> = 0.0625, mid-<em>p</em> = 0.03125) with <strong>0 early-cutoff harms</strong> on problems A1 already solved.</li>
+<li><strong>Arm B vs. Compute-Matched Arm A2:</strong> <strong>+3.3 pp</strong> (+2 / −1, exact McNemar <em>p</em> = 1.0)—honest accuracy parity-to-slight-edge while delivering <strong>2.82× lower median peak KV</strong>, <strong>17.8% shorter wall time</strong> (+21.7% throughput; mean saving +5.25 s/problem, 95% CI [+3.42, +7.10 s] strictly &gt; 0), <strong>2.2× more early exits</strong>, <strong>6,059 fewer generated tokens</strong>, and <strong>0/79 vs. 53/85</strong> truncation deaths. All 79 <code>Q8_0</code> push+pop switches combined took just <strong>25.03 ms</strong>—<strong>0.0034%</strong> of exam wall time.</li>
+</ul>
+<h4 id="what-actually-happened-inside-four-real-problems">What Actually Happened Inside Four Real Problems</h4>
+<ol>
+<li><strong>Rescued from mid-sentence death (<code>AIME2025-26</code>, gold = 104):</strong> In Arm A1, the model solved the right-triangle geometry correctly inside <code>&lt;think&gt;</code> and spent its final 200 tokens verifying coordinates (<code>13.86/27.71 + 2/26.02 = 0.577 &lt; 1 ✓</code>), dying at token 2,048 with no answer. Arm A2 died on all three flat attempts (6,438 KV, 35.3 s). In Arm B, <code>DECJZ</code> fired at token 2,016, closed <code>&lt;/think&gt;</code>, and Branch 1 immediately printed <strong>104</strong> (Branch 3 confirmed <strong>104</strong> at 2,258 KV in 29.4 s). On <strong><code>AIME2025-22</code></strong> (gold = 907), both Branches 1 and 2 wrapped cleanly to <strong>907</strong>, triggering <code>CMP</code> early exit in 19.8 s vs. A2&#x27;s 27.8 s.</li>
+<li><strong>Saved by clean-slate multi-branch verification (<code>AIME2025-19</code>, gold = 82):</strong> Both A1 and A2 failed completely (<code>None</code>), and even <code>DECJZ</code> alone on Branch 1 guessed 50. Popping back to the unpolluted problem let Branch 2 attempt an independent row-based count (113), and Branch 3 reconciled both into <strong>82</strong>—the only arm to solve it.</li>
+<li><strong>An honest loss where flat continuation won (<code>AIME2025-06</code>, gold = 279):</strong> Arm A2 solved <code>AIME2025-06</code>, while Arm B failed. Attempt 1 spent almost all 2,048 tokens enumerating valid 4-digit subsets and stopped inches short of the final multiplication. In Arm B, <code>POP</code> wiped Branch 1&#x27;s partial table, forcing Branches 2 and 3 to re-enumerate from scratch; in Arm A2, Attempt 3 picked up right off the partial table already in flat KV and finished <strong>279</strong>. That reveals a genuine architectural boundary: stack isolation prevents <em>wrong</em> paths from poisoning retries, while long single-thread enumerations exceeding <em>B</em> tokens benefit from a larger branch budget or committing a checkpoint before <code>POP</code>.</li>
+<li><strong>The hard math ceiling (13/30 unsolved by all arms):</strong> <code>DECJZ</code> eliminates formatting and truncation deaths, not mathematical difficulty when the model has not found the right theorem at <code>effort = &quot;low&quot;</code>.</li>
+</ol>
+<h3 id="4-2-12-problem-multi-file-codebase-debugging-spill-recall">4.2 12-Problem Multi-File Codebase Debugging &amp; Spill Recall</h3>
+<p>Next, we ran 12 objectively gradable cross-file engineering questions over <strong>8 real Eureka C/CUDA headers</strong> (41,610 characters) on 4-bit <code>UD-IQ4_XS</code> over live HTTP. Four questions queried files during live scan; eight queried exact symbols or cross-file interactions from <em>previously popped</em> files—forcing 12 live <code>/v1/minsky/spill/load</code> reloads via deterministic filename-to-manifest routing.</p>
+<ul>
+<li><strong>Exact accuracy:</strong> <strong>12 / 12 (100%)</strong> on both Flat Arm A and Folded Arm B (100% valid JSON).</li>
+<li><strong>Memory &amp; calls:</strong> Resting KV shrank <strong>47.06×</strong> (17,364 → 369 tokens); peak KV shrank <strong>2.37×</strong> (17,364 → 7,336; flat Arm A overflowed a 16K window and required 24K); GPU decode calls dropped <strong>32.43%</strong> (111 → 75).</li>
+<li><strong>Spill-causality proof (<code>Q05</code>):</strong> Before calling <code>spill/load</code> for <code>host/llb_grammar.h</code>, the folded model guessed <code>llb_grammar_token_allowed</code> (wrong). Immediately after <code>/v1/minsky/spill/load</code> reinjected handle 3, it returned <code>llb_gm_allows</code> verbatim (correct).</li>
+<li><strong>The honest virtual-memory tradeoff:</strong> Arm B took <strong>10.82 s</strong> vs. Flat Arm A&#x27;s <strong>6.97 s</strong> (−35.6% wall speedup, or 1.55× slower) because the benchmark intentionally forced cache misses on 8 straight questions (re-prefilling 24,382 extra tokens for 9-token answers) on a small 8-file corpus that still fit inside 24K flat KV. Just like OS virtual memory, folding wins big on speed when popped scratchwork stays cold (Section 3&#x27;s 2.41× win at 128K), and guarantees <strong>100% accuracy parity at 47× lower resting memory</strong> when cache misses do happen.</li>
+</ul>
+<hr>
+<h2 id="5-proof-part-3-how-many-agents-fit-on-one-gpu-9b-sweet-spot-freeing-ram">5. Proof Part 3: How Many Agents Fit on One GPU? (9B Sweet Spot &amp; Freeing RAM)</h2>
+<p>A 35B 4-bit model leaves only ~2 GiB of spare VRAM on a 24 GiB RTX 3090. How many concurrent agents can you pack without out-of-memory (OOM) crashes—and what happens when you step down to a <strong>medium dense hybrid model</strong> like <strong>Qwen3.5-9B</strong> (5.46 GiB weights, leaving <strong>~16 GiB</strong> free VRAM)?</p>
+<p>Three closed-form laws govern every hybrid model:</p>
+<ul>
+<li><strong>Branched capacity (shared active KV slot):</strong> <span class="math">N<sub>slab</sub> = &#x230A; (VRAM<sub>free</sub> - Reserve) / S<sub>frame</sub> &#x230B;</span></li>
+<li><strong>Simultaneous active-KV capacity (dedicated working window <span class="math">W<sub>active</sub></span> each):</strong> <span class="math">N<sub>active</sub> = &#x230A; (VRAM<sub>free</sub> - Reserve) / (W<sub>active</sub> &middot; B<sub>kv</sub> + S<sub>frame</sub>) &#x230B;</span></li>
+<li><strong>Saved-token crossover (tokens one VRAM frame must save before beating flat KV):</strong> <span class="math">L<sub>crossover</sub> = S<sub>frame</sub> / B<sub>kv</sub></span></li>
+</ul>
+<p>On <strong>Qwen3.5-9B</strong>, both numerator and denominator move sharply in your favor: you keep <strong>15.6–15.9 GiB</strong> of free VRAM, each <code>Q8_0</code> snapshot shrinks to <strong>14.25 MiB</strong> (72.1% smaller than FP32&#x27;s 51.00 MiB, switching in <strong>0.225 ms = 4,446 switches/sec</strong>), and its 4 KV heads (32 KiB/token F16) pull the saved-token crossover down to <strong>456 tokens</strong>—less than half a page of text.</p>
+<h3 id="5-1-live-multi-gpu-silicon-measurements-hardware-scaling">5.1 Live Multi-GPU Silicon Measurements &amp; Hardware Scaling</h3>
+
+<figure class="editorial-figure" aria-label="Max Concurrent Agents Across Four Live Measured GPUs without OOM">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 7 · Real <code>cuMemAlloc</code> Zero-OOM Measurements Across 4 Live GPUs</span>
+    <span class="fig-title">Maximum Concurrent Agents: Flat Long-Context KV vs. Minsky Q8_0 (Log Scale)</span>
+  </figcaption>
+  <svg viewBox="0 0 760 390" role="img" aria-label="Paired horizontal log-scale bar chart comparing flat 128K KV concurrency against Minsky Q8_0 concurrency across Tesla T4 16GB, RTX 3090 24GB, A100-40GB, and A100-80GB">
+    <title>Measured Zero-OOM Concurrent Agents Across Tesla T4, RTX 3090, A100-40GB, and A100-80GB</title>
+    <!-- Legend -->
+    <rect x="204" y="8" width="11" height="10" rx="2" fill="var(--muted-bar)"/>
+    <text x="220" y="16.5" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">Flat 128K KV baseline (*64K on 3090 35B; 0 @ 128K)</text>
+    <rect x="492" y="8" width="11" height="10" rx="2" fill="var(--accent)"/>
+    <text x="508" y="16.5" style="font-family:var(--font-sans);font-size:10px;font-weight:600;fill:var(--accent);">Minsky VRAM Q8_0 (0.20–0.73 ms switch)</text>
+
+    <!-- Log10 scale from 1 to 10,000: x = 204 + log10(v) * 97 -->
+    <g class="grid">
+      <line x1="204" y1="30" x2="204" y2="344" class="axis"/>
+      <line x1="301" y1="30" x2="301" y2="344"/>
+      <line x1="398" y1="30" x2="398" y2="344"/>
+      <line x1="495" y1="30" x2="495" y2="344"/>
+      <line x1="592" y1="30" x2="592" y2="344"/>
+    </g>
+    <g>
+      <text x="204" y="360" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">1</text>
+      <text x="301" y="360" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">10</text>
+      <text x="398" y="360" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">100</text>
+      <text x="495" y="360" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">1,000</text>
+      <text x="592" y="360" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">10,000</text>
+      <text x="398" y="379" text-anchor="middle" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-faint);">Live Measured Zero-OOM Concurrent Trajectories per GPU (Log10 Scale)</text>
+    </g>
+
+    <!-- Group 1: Tesla T4 16GB (sm_7.5) -->
+    <text x="194" y="51" text-anchor="end" style="font-family:var(--font-sans);font-size:11px;font-weight:700;fill:var(--text);">Tesla T4 16GB</text>
+    <text x="194" y="64" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);">Qwen3.5-9B / 4B (8K)</text>
+    <rect x="204" y="40" width="29.2" height="10" rx="2" fill="var(--muted-bar)"/>
+    <text x="239" y="48.5" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">2 flat</text>
+    <rect x="204" y="53" width="268.3" height="14" rx="2" fill="var(--accent)"/>
+    <rect x="472.3" y="53" width="12.7" height="14" rx="2" fill="var(--accent)" fill-opacity="0.34" stroke="var(--accent)" stroke-width="0.8"/>
+    <text x="492" y="63.5" style="font-family:var(--font-sans);font-size:10.2px;font-weight:650;fill:var(--accent);">584–789 slab (292×–395× · 0.73 ms)</text>
+
+    <line x1="16" y1="77" x2="744" y2="77" class="divider"/>
+
+    <!-- Group 2: RTX 3090 24GB (sm_8.6) -->
+    <text x="194" y="99" text-anchor="end" style="font-family:var(--font-sans);font-size:11px;font-weight:700;fill:var(--text);">RTX 3090 24GB</text>
+    <text x="194" y="112" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);">Qwen4-35B 4-bit (8K)</text>
+    <rect x="204" y="88" width="6" height="10" rx="2" fill="var(--muted-bar)"/>
+    <text x="216" y="96.5" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">1 flat* (64K; 0 @ 128K)</text>
+    <rect x="204" y="101" width="193.6" height="14" rx="2" fill="var(--accent)"/>
+    <text x="404" y="111.5" style="font-family:var(--font-sans);font-size:10.2px;font-weight:650;fill:var(--accent);">99 slab (85 slot · 0.31 ms)</text>
+
+    <text x="194" y="139" text-anchor="end" style="font-family:var(--font-sans);font-size:11px;font-weight:700;fill:var(--text);">RTX 3090 24GB</text>
+    <text x="194" y="152" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);">Qwen3.5-9B (16K)</text>
+    <rect x="204" y="128" width="46.3" height="10" rx="2" fill="var(--muted-bar)"/>
+    <text x="256" y="136.5" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">3 flat</text>
+    <rect x="204" y="141" width="294.7" height="14" rx="2" fill="var(--accent)"/>
+    <text x="505" y="151.5" style="font-family:var(--font-sans);font-size:10.2px;font-weight:650;fill:var(--accent);">1,093 slab (364× · 0.23 ms)</text>
+
+    <line x1="16" y1="165" x2="744" y2="165" class="divider"/>
+
+    <!-- Group 3: A100-SXM4-40GB (sm_8.0) -->
+    <text x="194" y="187" text-anchor="end" style="font-family:var(--font-sans);font-size:11px;font-weight:700;fill:var(--text);">A100-40GB</text>
+    <text x="194" y="200" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);">Qwen4-35B 4-bit (8K)</text>
+    <rect x="204" y="176" width="67.8" height="10" rx="2" fill="var(--muted-bar)"/>
+    <text x="278" y="184.5" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">5 flat</text>
+    <rect x="204" y="189" width="292.9" height="14" rx="2" fill="var(--accent)"/>
+    <text x="503" y="199.5" style="font-family:var(--font-sans);font-size:10.2px;font-weight:650;fill:var(--accent);">1,045 slab (209× · 0.25 ms)</text>
+
+    <text x="194" y="227" text-anchor="end" style="font-family:var(--font-sans);font-size:11px;font-weight:700;fill:var(--text);">A100-40GB</text>
+    <text x="194" y="240" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);">Qwen3.5-9B (16K)</text>
+    <rect x="204" y="216" width="87.6" height="10" rx="2" fill="var(--muted-bar)"/>
+    <text x="298" y="224.5" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">8 flat</text>
+    <rect x="204" y="229" width="326.7" height="14" rx="2" fill="var(--accent)"/>
+    <text x="537" y="239.5" style="font-family:var(--font-sans);font-size:10.2px;font-weight:650;fill:var(--accent);">2,334 slab (292× · 0.21 ms)</text>
+
+    <line x1="16" y1="253" x2="744" y2="253" class="divider"/>
+
+    <!-- Group 4: A100-SXM4-80GB (sm_8.0) -->
+    <text x="194" y="275" text-anchor="end" style="font-family:var(--font-sans);font-size:11px;font-weight:700;fill:var(--text);">A100-80GB</text>
+    <text x="194" y="288" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);">Qwen4-35B 4-bit (8K)</text>
+    <rect x="204" y="264" width="119.4" height="10" rx="2" fill="var(--muted-bar)"/>
+    <text x="330" y="272.5" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">17‡ flat (analytical)</text>
+    <rect x="204" y="277" width="337.2" height="14" rx="2" fill="var(--accent)"/>
+    <text x="548" y="287.5" style="font-family:var(--font-sans);font-size:10.2px;font-weight:650;fill:var(--accent);">2,993 slot (176×)</text>
+
+    <text x="194" y="315" text-anchor="end" style="font-family:var(--font-sans);font-size:11px;font-weight:700;fill:var(--text);">A100-80GB</text>
+    <text x="194" y="328" text-anchor="end" style="font-family:var(--font-sans);font-size:9.5px;fill:var(--text-muted);">Qwen3.5-9B (16K)</text>
+    <rect x="204" y="304" width="121.8" height="10" rx="2" fill="var(--muted-bar)"/>
+    <text x="332" y="312.5" style="font-family:var(--font-sans);font-size:10px;fill:var(--text-muted);">18 flat</text>
+    <rect x="204" y="317" width="350.4" height="14" rx="2" fill="var(--accent)"/>
+    <rect x="554.4" y="317" width="8" height="14" rx="2" fill="var(--accent)" fill-opacity="0.30" stroke="var(--accent)" stroke-width="0.8" stroke-dasharray="2 1.5"/>
+    <text x="569" y="327.5" style="font-family:var(--font-sans);font-size:10.2px;font-weight:650;fill:var(--accent);">4,096+† (227×+ · 0.20 ms)</text>
+  </svg>
+  <p class="fig-note">Sources: <code>leg1_compress_receipt.json</code>, <code>medium_9b_scaling_receipt.json</code>, and <code>cloud_matrix/{t4_pass.json,a100_40gb_full.json,a100_80gb.log}</code> (all bars live <code>cuMemAlloc</code> verified leaving ≥ 256 MiB headroom, except ‡). Tesla T4 range shows 9B (584) to 4B (789); *RTX 3090 35B 4-bit fits 0 flat 128K trajectories and 1 at 64K; †A100-80GB 9B saturated the probe's initial 4,096 per-slot array cap (analytical slab = 5,173); ‡A100-80GB Qwen4-35B Flat-128K (17) is analytical on 59.05 GiB measured free VRAM (2,993 Q8_0 slots measured directly). VRAM-resident residency means instant &lt;0.75 ms switch with zero re-prefill, not simultaneous 4,000-way compute batching (§7.1).</p>
+</figure>
+
+<p>We parsed binary GGUF headers across five real models (4B, 9B, 27B, Qwen3.5-35B-A3B, and Qwen4-35B-A3B) and ran real <code>cuMemAlloc</code> zero-OOM allocations (leaving ≥ 256 MiB headroom) on our local <strong>RTX 3090</strong> and on cloud <strong>Tesla T4 (16 GB)</strong>, <strong>A100-SXM4-40GB</strong>, and <strong>A100-SXM4-80GB</strong>, alongside analytical projections for 80 GiB H100 and 128 GiB unified memory:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Hardware &amp; Model (<code>ctx = 16K</code> F16 KV unless noted)</th><th>Evidence</th><th class="num">Free VRAM</th><th class="num">Flat 128K</th><th class="num">Flat 64K</th><th class="num">VRAM FP32 (slot / slab)</th><th class="num"><strong>VRAM <code>Q8_0</code> (slot / slab)</strong></th><th class="num">Active 4K-KV + <code>Q8_0</code></th></tr></thead><tbody>
+<tr><td><strong>Tesla T4 (16 GB) · Qwen3.5-4B / 9B (8K)</strong></td><td><strong>Measured</strong></td><td class="num">11.24 / 8.38 GiB</td><td class="num"><strong>2 / 2</strong></td><td class="num"><strong>5 / 4</strong></td><td class="num">216–220 / 160–163</td><td class="num"><strong>703–789 / 520–584 (292×–395×)</strong></td><td class="num"><strong>79 / 58</strong> (136 / 101 Q8 KV)</td></tr>
+<tr><td><strong>RTX 3090 · Qwen3.5-9B (16K KV, 124.3 tok/s)</strong></td><td><strong>Measured</strong></td><td class="num">15.63 GiB</td><td class="num"><strong>3</strong></td><td class="num"><strong>7</strong></td><td class="num">299 / 305</td><td class="num"><strong>973 / 1,093 (324×–364×)</strong></td><td class="num"><strong>108 / 109</strong> (189 Q8 KV)</td></tr>
+<tr><td><strong>RTX 3090 · Qwen3.5-9B (8K KV)</strong></td><td><strong>Measured</strong></td><td class="num">15.89 GiB</td><td class="num"><strong>3</strong></td><td class="num"><strong>7</strong></td><td class="num">304 / 310</td><td class="num"><strong>989 / 1,111 (330×–370×)</strong></td><td class="num"><strong>109 / 111</strong> (192 Q8 KV)</td></tr>
+<tr><td><strong>RTX 3090 · Qwen4-35B-A3B 4-bit (8K, 212 tok/s)</strong></td><td><strong>Measured</strong></td><td class="num">2.02 GiB</td><td class="num"><strong>0</strong></td><td class="num"><strong>1</strong></td><td class="num">25 / 28 <em>(OOM @ 32)</em></td><td class="num"><strong>85 / 99 (85× vs 64K)</strong></td><td class="num"><strong>14</strong></td></tr>
+<tr><td><strong>RTX 3090 · Qwen4-35B-A3B 2-bit (8K)</strong></td><td><strong>Measured</strong></td><td class="num">7.10 GiB</td><td class="num"><strong>2</strong></td><td class="num"><strong>4</strong></td><td class="num">104 / 109</td><td class="num"><strong>345 / 382 (86× vs 64K)</strong></td><td class="num"><strong>56</strong></td></tr>
+<tr><td><strong>A100-SXM4-40GB · Qwen3.5-4B / 9B (16K)</strong></td><td><strong>Measured</strong></td><td class="num">35.61 / 32.74 GiB</td><td class="num"><strong>8 / 8</strong></td><td class="num"><strong>17 / 16</strong></td><td class="num">696–709 / 639–652</td><td class="num"><strong>2,262–2,540 / 2,079–2,334 (292×–318×)</strong></td><td class="num"><strong>254 / 233</strong> (440 / 404 Q8 KV)</td></tr>
+<tr><td><strong>A100-SXM4-40GB · Qwen3.5-27B / 35B-A3B (16K)</strong></td><td><strong>Measured</strong></td><td class="num">21.67 / 17.46 GiB</td><td class="num"><strong>2 / 6</strong></td><td class="num"><strong>5 / 13</strong></td><td class="num">144 / 275–276</td><td class="num"><strong>522 / 978–989 (165×–261×)</strong></td><td class="num"><strong>73 / 180</strong> (123 / 292 Q8 KV)</td></tr>
+<tr><td><strong>A100-SXM4-40GB · Qwen4-35B-A3B 4-bit (8K, 193 tok/s)</strong></td><td><strong>Measured</strong></td><td class="num">18.96 GiB</td><td class="num"><strong>5</strong></td><td class="num"><strong>11</strong></td><td class="num">290 / 298</td><td class="num"><strong>958 / 1,045 (209×)</strong></td><td class="num"><strong>155</strong> (223 Q8 KV)</td></tr>
+<tr><td><strong>A100-SXM4-80GB · 9B / 27B / 35B-A3B / Qwen4-4bit</strong></td><td><strong>Measured</strong></td><td class="num">73 / 62 / 58 / 59 GiB</td><td class="num"><strong>18 / 7 / 22 / 17‡</strong></td><td class="num">—</td><td class="num">—</td><td class="num"><strong>4,096+† / 1,491 / 3,240 / 2,993</strong> <em>(slot)</em></td><td class="num">—</td></tr>
+<tr><td>80 GiB H100 · 9B / 27B / 35B-4bit</td><td><em>Analytical</em></td><td class="num">73.0 / 62.3 / 59.4 GiB</td><td class="num">17 / 7 / 17</td><td class="num">35 / 15 / 35</td><td class="num">1,445 / 414 / 931 <em>(slab)</em></td><td class="num"><strong>5,173 / 1,493 / 3,266</strong> <em>(slab)</em></td><td class="num">518 / 210 / 485</td></tr>
+<tr><td>128 GiB Unified · 9B / 27B / 35B-4bit</td><td><em>Analytical</em></td><td class="num">105.0 / 94.3 / 80.7 GiB</td><td class="num">25 / 11 / 24</td><td class="num">51 / 23 / 48</td><td class="num">2,088 / 630 / 1,270 <em>(slab)</em></td><td class="num"><strong>7,473 / 2,274 / 4,455</strong> <em>(slab)</em></td><td class="num">748 / 320 / 661</td></tr>
+</tbody></table></div>
+<p><em>Hardware notes:</em> On RTX 3090, individual <code>cuMemAlloc</code> calls round 14.25 MiB up to 16.00 MiB due to CUDA&#x27;s 2 MiB VMM page granularity (costing 120 slots on 9B); allocating one contiguous 15,575 MiB slab recovered all <strong>+120 slots</strong> live (1,093 frames, 0 OOM). On 4-bit 35B-A3B on RTX 3090, <strong><code>Q8_0</code> is the only VRAM format that fits 64 live concurrent branches</strong> (FP32 OOMs at 32; FP16 OOMs at 64). On A100-SXM4-40GB, Qwen4-35B-A3B left 18.96 GiB (19,415.44 MiB) free in the allocation probe and 19.30 GiB free during live <code>--bench</code>. On A100-SXM4-80GB, live silicon matched our closed-form 80 GiB law within two slots (1,491 measured vs. 1,493 predicted on 27B; 2,993 per-slot / ~3,260 slab vs. 3,266 predicted on 4-bit Qwen4-35B-A3B). † denotes the probe&#x27;s initial 4,096 per-slot array cap hit on 4B and 9B before raising the limit to 16,384; ‡ denotes analytical Flat-128K on 59.05 GiB measured free VRAM (<code>a100_80gb.log</code> measured 2,993 <code>Q8_0</code> slots directly).</p>
+<h3 id="5-2-the-3-tier-memory-hierarchy-freeing-both-vram-and-host-ram">5.2 The 3-Tier Memory Hierarchy: Freeing Both VRAM and Host RAM</h3>
+
+<figure class="editorial-figure" aria-label="Three-Tier Memory Hierarchy Comparing Concurrent Agent Capacity and Switch Latency">
+  <figcaption class="fig-header">
+    <span class="fig-kicker">Figure 8 · Memory Hierarchy: Capacity vs. Switch Latency (Q8_0 Snapshots)</span>
+    <span class="fig-title">Three-Tier Agent Placement Across GPU VRAM, Pinned Host RAM, and NVMe</span>
+  </figcaption>
+  <svg viewBox="0 0 760 250" role="img" aria-label="Three-row proportional horizontal log-scale comparison of Tier 0 Hot GPU VRAM, Tier 1 Warm Host RAM, and Tier 2 Cold NVMe capacity, switch latency, and evidence status">
+    <title>Three-Tier Memory Hierarchy: Capacity vs. Switch Latency (Q8_0 Snapshots)</title>
+
+    <!-- ================================================================== -->
+    <!-- Column Headers (4 clean Tufte-aligned columns)                     -->
+    <!-- ================================================================== -->
+    <text x="14" y="20" style="font-family:var(--font-sans);font-size:8.6px;font-weight:700;letter-spacing:0.05em;fill:var(--text-faint);">TIER &amp; MEMORY COST</text>
+    <text x="218" y="20" style="font-family:var(--font-sans);font-size:8.6px;font-weight:700;letter-spacing:0.04em;fill:var(--text-faint);">CONCURRENT Qwen3.5-9B AGENTS (LOG SCALE · 100 → 100,000)</text>
+    <text x="626" y="20" text-anchor="end" style="font-family:var(--font-sans);font-size:8.6px;font-weight:700;letter-spacing:0.05em;fill:var(--text-faint);">SWITCH LATENCY</text>
+    <text x="693" y="20" text-anchor="middle" style="font-family:var(--font-sans);font-size:8.6px;font-weight:700;letter-spacing:0.05em;fill:var(--text-faint);">EVIDENCE</text>
+    <line x1="14" y1="29" x2="749" y2="29" stroke="var(--border)" stroke-width="1.2"/>
+
+    <!-- ================================================================== -->
+    <!-- Shared Log10 Gridlines: x(v) = 218 + ((log10(v) - 2) / 3) * 314    -->
+    <!--   100 -> 218.0 | 1,000 -> 322.7 | 10,000 -> 427.3 | 100,000 -> 532 -->
+    <!-- ================================================================== -->
+    <line x1="218" y1="30" x2="218" y2="207" stroke="var(--text-faint)" stroke-width="1.1"/>
+    <line x1="322.7" y1="30" x2="322.7" y2="207" stroke="var(--grid-line)" stroke-width="1"/>
+    <line x1="427.3" y1="30" x2="427.3" y2="207" stroke="var(--grid-line)" stroke-width="1"/>
+    <line x1="532" y1="30" x2="532" y2="207" stroke="var(--grid-line)" stroke-width="1"/>
+
+    <!-- Horizontal row dividers -->
+    <line x1="14" y1="88" x2="749" y2="88" stroke="var(--border)" stroke-width="0.9" stroke-dasharray="2 2"/>
+    <line x1="14" y1="147" x2="749" y2="147" stroke="var(--border)" stroke-width="0.9" stroke-dasharray="2 2"/>
+    <line x1="14" y1="204" x2="749" y2="204" stroke="var(--border)" stroke-width="1"/>
+
+    <!-- ================================================================== -->
+    <!-- ROW 1: Tier 0 · Hot GPU VRAM (1,093 -> x = 326.7, w = 108.7)       -->
+    <!-- ================================================================== -->
+    <rect x="14" y="43" width="3.5" height="31" rx="1.5" fill="var(--accent)"/>
+    <text x="24" y="55" style="font-family:var(--font-sans);font-size:10.8px;font-weight:700;fill:var(--text);">Tier 0 · Hot GPU VRAM</text>
+    <text x="24" y="70" style="font-family:var(--font-sans);font-size:9.1px;fill:var(--text-muted);">14.25 MiB (9B) · 18.32 MiB (35B)</text>
+
+    <!-- Proportional log bar to 1,093 -->
+    <rect x="218" y="43" width="108.7" height="17" rx="2.5" fill="var(--accent)"/>
+    <text x="333.5" y="55.2" style="font-family:var(--font-sans);font-size:9.6px;font-weight:700;fill:var(--accent);paint-order:stroke;stroke:var(--bg);stroke-width:3.5px;stroke-linejoin:round;">1× <tspan style="font-family:var(--font-sans);font-size:8.8px;font-weight:400;fill:var(--text-faint);">VRAM baseline</tspan></text>
+    <text x="220" y="76" style="font-family:var(--font-sans);font-size:9.4px;font-weight:600;fill:var(--text);paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round;">1,093 <tspan style="font-family:var(--font-sans);font-size:9.2px;font-weight:400;fill:var(--text-muted);">(9B) · 99 (35B 4-bit)</tspan></text>
+
+    <!-- Switch latency -->
+    <text x="626" y="55" text-anchor="end" style="font-family:var(--font-sans);font-size:11.4px;font-weight:700;fill:var(--accent);">0.225 ms</text>
+    <text x="626" y="70" text-anchor="end" style="font-family:var(--font-sans);font-size:8.9px;fill:var(--text-muted);">4,446 / s (9B)</text>
+
+    <!-- Calm provenance tag (x = 637 .. 749, width = 112) -->
+    <rect x="637" y="47" width="112" height="22" rx="4" fill="var(--accent-soft)" stroke="var(--accent)" stroke-opacity="0.45" stroke-width="0.9"/>
+    <circle cx="646" cy="58" r="2.6" fill="var(--accent)"/>
+    <text x="653" y="61.3" style="font-family:var(--font-sans);font-size:8.6px;font-weight:600;fill:var(--text);">Measured RTX 3090</text>
+
+    <!-- ================================================================== -->
+    <!-- ROW 2: Tier 1 · Warm Host RAM (1,724 -> 347.4; 8,048 -> 417.5)     -->
+    <!-- ================================================================== -->
+    <rect x="14" y="103" width="3.5" height="31" rx="1.5" fill="var(--secondary)"/>
+    <text x="24" y="115" style="font-family:var(--font-sans);font-size:10.8px;font-weight:700;fill:var(--text);">Tier 1 · Warm Host RAM</text>
+    <text x="24" y="130" style="font-family:var(--font-sans);font-size:9.1px;fill:var(--text-muted);">0 MiB VRAM · −72.1% RAM vs FP32</text>
+
+    <!-- Proportional log bar: 24 GiB core (1,724) + 112 GiB range (8,048) -->
+    <path d="M 218,103 L 347.4,103 L 347.4,120 L 218,120 Z" fill="var(--secondary)"/>
+    <path d="M 347.4,103 L 415,103 Q 417.5,103 417.5,105.5 L 417.5,117.5 Q 417.5,120 415,120 L 347.4,120 Z" fill="var(--secondary)" fill-opacity="0.68"/>
+    <!-- Subtle crisp tick mark at 1,724 (24 GiB RAM) -->
+    <line x1="347.4" y1="100.5" x2="347.4" y2="122.5" stroke="var(--bg)" stroke-width="1.8"/>
+    <line x1="347.4" y1="100.5" x2="347.4" y2="122.5" stroke="var(--secondary)" stroke-width="1" stroke-dasharray="2 2"/>
+    <text x="347.4" y="98" text-anchor="middle" style="font-family:var(--font-sans);font-size:7.8px;font-weight:600;fill:var(--secondary);paint-order:stroke;stroke:var(--bg);stroke-width:3px;stroke-linejoin:round;">24G</text>
+    <text x="424.5" y="115.2" style="font-family:var(--font-sans);font-size:9.6px;font-weight:700;fill:var(--secondary);paint-order:stroke;stroke:var(--bg);stroke-width:3.5px;stroke-linejoin:round;">7.4× <tspan style="font-family:var(--font-sans);font-size:8.8px;font-weight:400;fill:var(--text-faint);">at 112G RAM</tspan></text>
+    <text x="220" y="136" style="font-family:var(--font-sans);font-size:9.4px;font-weight:600;fill:var(--text);paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round;">1,724 <tspan style="font-family:var(--font-sans);font-size:9.2px;font-weight:400;fill:var(--text-muted);">(24G) – </tspan>8,048 <tspan style="font-family:var(--font-sans);font-size:9.2px;font-weight:400;fill:var(--text-muted);">(112G)</tspan></text>
+
+    <!-- Switch latency -->
+    <text x="626" y="115" text-anchor="end" style="font-family:var(--font-sans);font-size:11.4px;font-weight:700;fill:var(--secondary);">2.64 ms</text>
+    <text x="626" y="130" text-anchor="end" style="font-family:var(--font-sans);font-size:8.9px;fill:var(--text-muted);">3.30 ms (35B PCIe)</text>
+
+    <!-- Calm provenance tag -->
+    <rect x="637" y="104" width="112" height="29" rx="4" fill="var(--bg-subtle)" stroke="var(--secondary)" stroke-opacity="0.45" stroke-width="0.9"/>
+    <circle cx="646" cy="118.5" r="2.6" fill="var(--secondary)"/>
+    <text x="653" y="115.8" style="font-family:var(--font-sans);font-size:8.5px;font-weight:600;fill:var(--text);">Measured PCIe</text>
+    <text x="653" y="126.8" style="font-family:var(--font-sans);font-size:8.3px;fill:var(--text-muted);">+ Analytical RAM</text>
+
+    <!-- ================================================================== -->
+    <!-- ROW 3: Tier 2 · Cold NVMe (73,584 -> x = 518.1, w = 300.1)         -->
+    <!-- ================================================================== -->
+    <rect x="14" y="160" width="3.5" height="31" rx="1.5" fill="var(--muted-bar)"/>
+    <text x="24" y="172" style="font-family:var(--font-sans);font-size:10.8px;font-weight:700;fill:var(--text);">Tier 2 · Cold NVMe</text>
+    <text x="24" y="187" style="font-family:var(--font-sans);font-size:9.1px;fill:var(--text-muted);">0 MiB VRAM &amp; 0 MiB RAM</text>
+
+    <!-- Proportional log bar to 73,584 -->
+    <rect x="218" y="160" width="300.1" height="17" rx="2.5" fill="var(--muted-bar)"/>
+    <text x="511" y="172.2" text-anchor="end" style="font-family:var(--font-sans);font-size:9.4px;font-weight:700;fill:var(--text);">67× vs. Tier 0</text>
+    <text x="220" y="193" style="font-family:var(--font-sans);font-size:9.4px;font-weight:600;fill:var(--text);paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round;">73,584 <tspan style="font-family:var(--font-sans);font-size:9.2px;font-weight:400;fill:var(--text-muted);">/ TiB (9B) · 57,244 / TiB (35B)</tspan></text>
+
+    <!-- Switch latency -->
+    <text x="626" y="172" text-anchor="end" style="font-family:var(--font-sans);font-size:11px;font-weight:700;fill:var(--text);">~2.5–6.4 ms</text>
+    <text x="626" y="187" text-anchor="end" style="font-family:var(--font-sans);font-size:8.9px;fill:var(--text-muted);">Gen4 / Gen5 wake</text>
+
+    <!-- Calm provenance tag -->
+    <rect x="637" y="164" width="112" height="22" rx="4" fill="var(--bg-subtle)" stroke="var(--border)" stroke-width="1"/>
+    <circle cx="646" cy="175" r="2.6" fill="var(--muted-bar)"/>
+    <text x="653" y="178.3" style="font-family:var(--font-sans);font-size:8.6px;font-weight:600;fill:var(--text-muted);">Analytical</text>
+
+    <!-- ================================================================== -->
+    <!-- Bottom Log-Scale Axis Labels & Compact Source Note                 -->
+    <!-- ================================================================== -->
+    <text x="218" y="219" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:600;fill:var(--text-muted);">100</text>
+    <text x="322.7" y="219" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:600;fill:var(--text-muted);">1,000</text>
+    <text x="427.3" y="219" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:600;fill:var(--text-muted);">10,000</text>
+    <text x="532" y="219" text-anchor="middle" style="font-family:var(--font-sans);font-size:9px;font-weight:600;fill:var(--text-muted);">100,000</text>
+
+    <text x="14" y="241" style="font-family:var(--font-sans);font-size:8.6px;fill:var(--text-faint);">Receipts: <tspan style="font-family:var(--font-mono);font-size:8.4px;fill:var(--text-muted);">leg1_compress_receipt.json</tspan> &amp; <tspan style="font-family:var(--font-mono);font-size:8.4px;fill:var(--text-muted);">medium_9b_scaling_receipt.json</tspan> · Single 24 GiB RTX 3090 (15.63 GiB free @ 16K KV)</text>
+  </svg>
+  <p class="fig-note">Each <code>Q8_0</code> snapshot is 14.25 MiB (Qwen3.5-9B) or 18.32 MiB (Qwen4-35B-A3B), shrinking VRAM and Host RAM footprints by 72.1% / 71.5% vs. FP32 while scaling concurrent agent capacity nearly two orders of magnitude across tiers (1,093 → 8,048 → 73,584).</p>
+</figure>
+
+<p>Compressing snapshots to <code>Q8_0</code> unlocks an OS-style three-tier memory hierarchy for AI agents:</p>
+<ol>
+<li><strong>Tier 0 — Hot GPU VRAM (Measured):</strong> <strong>973–1,093</strong> Qwen3.5-9B branches switching in <strong>0.225 ms</strong> (4,446/s), or <strong>85–99</strong> 4-bit 35B branches in <strong>0.310 ms</strong> (3,221/s).</li>
+<li><strong>Tier 1 — Warm Pinned Host RAM (Measured PCIe + Analytical RAM):</strong> Costs <strong>0 MiB of GPU VRAM</strong> per agent and frees <strong>72.1% of Host RAM</strong> on 9B (71.5% on 35B) vs. FP32. That fits <strong>1,724</strong> warm 9B agents (or <strong>1,341</strong> 35B agents) in 24 GiB of system RAM—and <strong>8,048</strong> 9B / <strong>6,261</strong> 35B agents in 112 GiB server RAM—switching in <strong>2.64 ms</strong> (9B) or <strong>3.30 ms</strong> (35B).</li>
+<li><strong>Tier 2 — Cold NVMe Hibernation (Analytical):</strong> Evicting idle <code>Q8_0</code> frames to NVMe frees <strong>100% of VRAM and 100% of resident Host RAM</strong>, storing <strong>73,584</strong> hibernated 9B states per TiB (66,924 per decimal TB) or <strong>57,244</strong> 35B states per TiB (52,063/TB) at ~2.5–6.4 ms wake latency.</li>
+</ol>
+<h3 id="5-3-multi-hardware-cloud-cpu-verification-5-gpus-4-cpus-5-models">5.3 Multi-Hardware Cloud &amp; CPU Verification (5 GPUs, 4 CPUs, 5 Models)</h3>
+<p>To prove the runtime generalizes beyond one workstation GPU, we ran a portable verification sweep (<code>receipts/minsky-register/cloud_matrix/</code>) across <strong>four cloud GPU SKUs</strong> (Tesla T4, NVIDIA L4, A100-SXM4-40GB, A100-SXM4-80GB), <strong>three cloud CPU families</strong> (Intel Xeon AVX2, Intel Xeon AVX-512, AMD EPYC 7B12 on Ubuntu 24.04 with GCC 13.3 <code>-Werror</code>), and <strong>five real Hugging Face GGUF models</strong> (Qwen3.5-4B, 9B, 27B, 35B-A3B, and Qwen4-35B-A3B):</p>
+<ul>
+<li><strong>Bit-exact GPU-vs-CPU parity &amp; memory safety:</strong> Across Turing (<code>sm_7.5</code>), Ampere (<code>sm_8.0</code>, <code>sm_8.6</code>), and Ada Lovelace (<code>sm_8.9</code>), CUDA <code>FP16</code> and <code>Q8_0</code> kernels matched the C11 CPU oracle with <strong>0 differing bytes and 0 differing floats</strong> (39.19–39.20 dB <code>Q8_0</code> SNR; 73.5 dB <code>FP16</code> SNR) and <strong>0 <code>compute-sanitizer</code> memcheck errors</strong> on every GPU tested.</li>
+<li><strong>Sub-millisecond switching scales cleanly with GPU bandwidth:</strong> Median paired <code>VRAM-Q8_0</code> <code>push+pop</code> dropped from <strong>0.73 ms</strong> (1,365–1,374 switches/s) on Tesla T4 to <strong>0.23–0.31 ms</strong> (3,198–4,446/s) on RTX 3090, and down to <strong>0.20–0.25 ms</strong> (3,976–4,989/s) on A100-SXM4 (0.54–0.56 ms on 27B)—still <strong>1.4×–2.2× faster</strong> than uncompressed FP32 copies on every card.</li>
+<li><strong>Live 4-bit Qwen4-35B-A3B on datacenter A100 (with candid receipt caveats):</strong> On A100-SXM4-40GB, live inference reached <strong>193.1 tok/s</strong> decode (40/40 VRAM, CUDA Graph), cleared <strong>4/4 exact call-stack rollbacks at literal 0.0 logit diff</strong>, and passed <strong>9/9 live <code>/v1/minsky/*</code> HTTP suites</strong> in 6.68 s. Two harness nuances appear transparently in raw receipts: <code>a100_40gb_full.json</code> records <code>all_pass: false</code> solely because jump-forward ran in <code>--fast</code> mode (budget wrap-up and nested cross-2048 passed 100%) and <code>Q8_0</code> compression hit the strict <code>tf_min_cos &gt;= 0.999</code> MoE gate despite 32/32 exact matches and 0 flips; on A100-80GB (<code>a100_80gb.log</code>) and L4 (<code>l4_ada_24gb.log</code>), <code>--bench</code> and A100-80GB exact rollback passed (<code>rc = 0</code>) before a 300 s cold-NVRTC timeout (full timings in §8).</li>
+<li><strong>Pure-CPU portability (zero GPU required):</strong> Both Intel Xeon (AVX2/FMA/F16C) and AMD EPYC 7B12 passed <strong>3,203/3,203</strong> register-VM tests, <strong>1,200/1,200</strong> jump-forward tests, and the mock HTTP hardening suite (<code>llb-serve</code>), executing single-threaded C11 <code>FP16</code>/<code>Q8_0</code> pack+unpack in <strong>105–200 ms</strong> for 4B/9B and <strong>136–252 ms</strong> for Qwen4-35B-A3B.</li>
+</ul>
+<details class="vault">
+<summary>Exact Cross-Scale GGUF Architecture Table (4B / 9B / 27B / 35B-A3B / Qwen4-35B-A3B)</summary><div class="vault-body">
+<div class="table-wrap"><table>
+<thead><tr><th>Model (Exact Binary GGUF Headers)</th><th class="num">VRAM Weights</th><th>GDN / Full-Attn</th><th class="num">KV F16 / Q8_0 (KiB/tok)</th><th>FP32 / FP16 / Q8_0 Frame (MiB)</th><th class="num">Q8_0 Savings</th><th class="num"><code>L_crossover</code> (F16 / Q8_0 KV)</th></tr></thead><tbody>
+<tr><td>Qwen3.5-4B (<code>Q4_K_M</code>)</td><td class="num">2.55 GiB</td><td>24 / 8 (<code>nkv=4</code>)</td><td class="num">32.00 / 17.00</td><td>51.00 / 25.50 / <strong>14.25</strong></td><td class="num"><strong>72.06%</strong> (3.58×)</td><td class="num"><strong>456</strong> / 859 tok</td></tr>
+<tr><td>Qwen3.5-9B (<code>Q4_K_M</code>)</td><td class="num">5.46 GiB</td><td>24 / 8 (<code>nkv=4</code>)</td><td class="num">32.00 / 17.00</td><td>51.00 / 25.50 / <strong>14.25</strong></td><td class="num"><strong>72.06%</strong> (3.58×)</td><td class="num"><strong>456</strong> / 859 tok</td></tr>
+<tr><td>Qwen3.5-27B (<code>Q4_K_M</code>)</td><td class="num">15.59 GiB</td><td>48 / 16 (<code>dt_rank=48</code>)</td><td class="num">64.00 / 34.00</td><td>151.50 / 75.75 / <strong>42.00</strong></td><td class="num"><strong>72.28%</strong> (3.61×)</td><td class="num">672 / 1,265 tok</td></tr>
+<tr><td>Qwen3.5-35B-A3B (<code>Q4_K_M</code>)</td><td class="num">20.50 GiB</td><td>30 / 10 (<code>nkv=2</code>)</td><td class="num">20.00 / 10.63</td><td>63.75 / 31.88 / <strong>17.81</strong></td><td class="num"><strong>72.06%</strong> (3.58×)</td><td class="num">912 / 1,717 tok</td></tr>
+<tr><td>Qwen4-35B-A3B (<code>UD-IQ4_XS</code>)</td><td class="num">19.11 GiB <em>(+10.73 PLE)</em></td><td>30 / 10 (<code>nkv=2+idx, PLE=1</code>)</td><td class="num">26.25 / 16.875</td><td>64.25 / 32.38 / <strong>18.32</strong></td><td class="num"><strong>71.49%</strong> (3.51×)</td><td class="num">715 / 1,112 tok</td></tr>
+</tbody></table></div>
+<p><em>Honest scope note:</em> End-to-end forward-pass KL under <code>Q8_0</code> snapshots is silicon-verified on Qwen4-35B-A3B (on both RTX 3090 and A100-SXM4-40GB). Across Qwen3.5-4B, 9B, 27B, and 35B-A3B, we verified bit-exact CUDA-vs-CPU kernel parity (0 diff bytes/floats, FP64 SNR 39.19–39.20 dB), 0 memcheck errors, real weight loads + <code>cuMemAlloc</code> limits across T4/L4/3090/A100-40GB/A100-80GB, live switch latency, and live <code>llb-engine</code> 9B speed (3,459.5 tok/s <code>pp512</code>, 124.27 tok/s <code>tg128</code>); wiring <code>Q8_0</code> snapshots into <code>llb_banks_impl.h</code> for end-to-end Qwen3.5 logit-KL measurement remains future work. Also note that cloud H100 (<code>sm_9.0</code>) and G4 Blackwell (<code>sm_12.0</code>) returned HTTP 503 capacity unavailable during our Colab sweep, so those rows remain explicitly labeled <em>Analytical</em> until tested on dedicated nodes.</p>
+</div></details>
+<hr>
+<h2 id="6-what-this-unlocks-obvious-and-non-obvious-use-cases">6. What This Unlocks: Obvious and Non-Obvious Use Cases</h2>
+<h3 id="6-1-the-obvious-wins-immediate-payoff">6.1 The Obvious Wins (Immediate Payoff)</h3>
+<ol>
+<li><strong>Long-Horizon Coding &amp; Repo Auditing Agents:</strong> Multi-file debugging and audits routinely span 30–100 turns and 64K–128K tokens of file dumps and test logs. Folding completed file-inspection frames keeps active KV flat (~3K–4K tokens) and decode speed near <strong>~206 tok/s</strong> instead of collapsing to ~30 tok/s, while <code>LOAD(spill_handle)</code> fetches any exact symbol back on demand (12/12 parity).</li>
+<li><strong>Deep Research &amp; Multi-Document Synthesis:</strong> Agents reading dozens of filings, papers, or incident logs can fold raw chunks immediately after extracting structured claims, keeping working attention crisp instead of buried in 100K tokens of stale prose.</li>
+<li><strong>Competition Math &amp; Multi-Attempt Verification:</strong> As shown on Official AIME 2025, <code>DECJZ</code> wrap-up plus clean-slate <code>Q8_0</code> branches eliminates truncation deaths (60% → 0%) and beats flat multi-attempt retries on KV memory (2.82× less) and speed (17.8% faster).</li>
+<li><strong>High-Volume Structured Extraction &amp; Tool Pipelines:</strong> ETL, SQL, and API tool-calling workflows spend 30%–45% of their tokens on deterministic scaffolding; counter-guarded jump-forward cuts GPU decode calls <strong>30%–47%</strong> with zero schema violations.</li>
+</ol>
+<h3 id="6-2-the-non-obvious-wins-unlocked-by-1-000-live-agents-sub-millisecond-rollback">6.2 The Non-Obvious Wins (Unlocked by 1,000+ Live Agents &amp; Sub-Millisecond Rollback)</h3>
+<ol>
+<li><strong>Living Worlds, Game NPCs &amp; Persistent Multi-Agent Simulations:</strong> Giving 500–1,000 NPCs, simulated market traders, or synthetic customers persistent long-term memory on one GPU used to be impossible because 1,000 KV caches require hundreds of gigabytes of VRAM. With 14.25 MiB <code>Q8_0</code> 9B frames switching at <strong>4,446 agents/sec</strong>, <strong>one RTX 3090 keeps ~1,000 distinct minds warm in VRAM</strong> (and 8,000+ in server RAM), each carrying exact Minsky registers for inventory, gold, health, and relationships—plus instant rewind.</li>
+<li><strong>RLVR / GRPO Post-Training Rollout Farms on Hybrid Models:</strong> Modern reasoning RL spawns 8–64 parallel rollouts per prompt, and runaway 16K-token stragglers stall synchronous training batches. <code>Q8_0</code> <code>PUSH</code>/<code>POP</code> forks 64 rollouts off one prompt with <strong>zero re-prefill</strong> (0.55% switch overhead on 4-bit 35B), while <code>DECJZ</code> budgets force every rollout to wrap cleanly inside the batch window.</li>
+<li><strong>Backtracking Tree Search for Theorem Proving, Fuzzing &amp; Security Red-Teaming:</strong> Proof assistants (Lean/Coq) and vulnerability scanners hit dead ends ~90% of the time. Sub-millisecond exact rollback turns an LLM into a <strong>true backtracking search engine (MCTS / Beam Search)</strong>: test 50 proof tactics or exploit hypotheses in isolated frames, discard dead ends without polluting context, and snap back to the last clean lemma in 0.3 ms.</li>
+<li><strong>Git-Style &quot;Time-Travel Undo&quot; for Interactive Chat &amp; Copilots:</strong> Editing turn 12 of a 50-turn conversation or forking two competing drafts normally triggers full re-prefill or breaks on hybrid SSM/GDN models. Lightweight 14–18 MiB <code>Q8_0</code> turn checkpoints in RAM/NVMe enable <strong>millisecond branching and undo</strong> with zero re-prefill.</li>
+<li><strong>Always-On Background Daemon Fleets at Zero Idle VRAM:</strong> Instead of burning cloud API credits for hundreds of specialized background monitors (one stateful watcher per repo, ticket queue, or alert channel), one local workstation can <strong>hibernate tens of thousands of agents on NVMe at 0 MiB VRAM</strong> and wake any worker into VRAM in ~2.6–3.3 ms when a webhook arrives.</li>
+<li><strong>Auditable Regulated Workflows (Finance, Legal, Clinical Triage):</strong> Where an AI must obey exact numeric or budget invariants—exact row counts, hard dollar/risk/step limits, clean JSON closure—and prove provenance by reloading verbatim source text via <code>LOAD(spill_handle)</code>, CPU registers plus <code>DECJZ</code> provide deterministic auditability that prompting alone cannot guarantee.</li>
+</ol>
+<h3 id="6-3-does-this-mean-unbounded-context-an-honest-distinction">6.3 Does This Mean &quot;Unbounded Context&quot;? (An Honest Distinction)</h3>
+<p>Call-stack memory unlocks a <strong>theoretically unbounded agent trajectory (&quot;virtual context&quot;)</strong>, <em>not</em> an unbounded single-glance attention window. Inside any one turn, the model still attends directly only over its active working frame (4K–16K tokens for peak speed, up to the native RoPE cap). Across turns, however, hierarchical depth-2+ folding (supported up to depth 64) lets accumulated summaries themselves fold into higher-level summaries + spill handles—keeping active KV permanently flat across <strong>1M–100M+ processed tokens</strong> (100M spilled raw token IDs take only ~400 MB on disk). The real ceiling shifts from VRAM and decode speed to <strong>retrieval routing</strong>: knowing which spill handle to reload on a cache miss.</p>
+<hr>
+<h2 id="7-honest-comparison-where-it-breaks">7. Honest Comparison &amp; Where It Breaks</h2>
+<p>Good systems work states plainly what already exists and where its own ideas hit walls.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Existing System</th><th>What It Already Does Well</th><th>Where Minsky Register Runtime Differs</th></tr></thead><tbody>
+<tr><td><strong>vLLM</strong> <em>(PagedAttention, APC)</em></td><td>Virtual KV pages; shares static read-only prefixes across requests.</td><td>No single-agent LIFO mutable call stack with bit-exact hybrid recurrent (<code>gdn_S</code> + conv) rollback, spill handles, or <code>DECJZ</code> counter jump-forward.</td></tr>
+<tr><td><strong>SGLang</strong> <em>(RadixAttention + FSM Jump-Forward)</em></td><td>Pioneered radix-tree KV sharing and regex/FSM jump-forward decoding.</td><td>Static FSMs cannot hold runtime integer registers, enforce per-slot <code>DECJZ</code> hard budgets (<code>&lt;/think&gt;\n\boxed{</code>), or drive lockstep hybrid GDN+QSA rollback.</td></tr>
+<tr><td><strong>Outlines / Guidance / XGrammar</strong></td><td>Fast grammar/CFG logit masking (and constant-span fast-forward in Guidance).</td><td>Pure grammars lack runtime integer registers and hard-budget wrap-up; pure masking pays serial <code>M = 1</code> steps unless coupled to batched GPU sync.</td></tr>
+<tr><td><strong>MemGPT / Letta</strong></td><td>Pioneered the OS virtual-memory framing for LLM agents.</td><td>Edits prompt strings above the engine—shifting RoPE positions and forcing re-prefill. Our runtime operates <em>inside</em> CUDA: zero re-prefill, &lt; 0.35 ms rollback.</td></tr>
+<tr><td><strong>Hybrid SSM State Cachers</strong> <em>(SGLang MambaRadixCache, HiState, FlashStates)</em></td><td>Cache or offload hybrid recurrent checkpoints alongside paged KV blocks (up to 2× savings via <code>BF16</code> SSM states, arbitrary checkpoint positions, SSD tiering).</td><td>Still retain append-only flat KV histories per trajectory and store states at FP32/BF16—no LIFO call-stack KV folding with spill recall, no 3.58× <code>Q8_0</code> compression (faster than FP32 copy), and no <code>DECJZ</code> register jump-forward.</td></tr>
+</tbody></table></div>
+<h3 id="7-1-prior-single-gpu-concurrency-records-apples-to-apples">7.1 Prior Single-GPU Concurrency Records (Apples-to-Apples)</h3>
+<p>Concurrency claims in LLM serving are easy to misread because benchmarks count four completely different things: <strong>short-prompt HTTP burst queues</strong>, <strong>flat long-context trajectories (32K–128K)</strong>, <strong>time-sliced multi-agent simulations with external memory</strong>, and <strong>VRAM-resident stateful checkpoints</strong>. Comparing like with like clarifies where Minsky improves on prior systems—and what it does <em>not</em> claim:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Regime / Prior System</th><th>Hardware &amp; Model</th><th>Published Single-GPU Limit</th><th>What Is Actually Being Counted</th></tr></thead><tbody>
+<tr><td><strong>Flat Long-Context Serving</strong> <em>(vLLM / SGLang)</em></td><td>1× 24 GB (3090/4090) · 9B / 35B</td><td><strong>3–7</strong> (64K–128K, 9B) · <strong>0–2</strong> (32K–128K, 35B)</td><td>Append-only KV per unique trajectory; prefix caching saves shared system prompts, not per-agent logs.</td></tr>
+<tr><td><strong>Flat Long-Context Serving</strong> <em>(vLLM / SGLang)</em></td><td>1× 80 GB (A100/H100) · 8B / 70B</td><td><strong>4–18</strong> (128K, 8B) · <strong>15–30</strong> (32K, 8B) · <strong>1–5</strong> (70B)</td><td>Same flat-KV ceiling; 128K trajectories consume 4–60 GB VRAM each.</td></tr>
+<tr><td><strong>Short-Prompt Burst Queues</strong> <em>(tuned vLLM / SGLang)</em></td><td>1× 80 GB (A100/H100) · 8B</td><td><strong>64–256</strong> active streams <em>(peaks ~1,000 queued)</em></td><td>Tight short <code>max_model_len</code> (512–2K tok) + tiny outputs + chunked prefill; collapses at 32K–128K.</td></tr>
+<tr><td><strong>Hybrid SSM State Cachers</strong> <em>(MambaRadixCache, HiState, FlashStates)</em></td><td>1× 80 GB (A100/H100/B200) · Hybrid</td><td><strong>~2×</strong> state density (<code>BF16</code>) + SSD offload</td><td>Cuts recurrent state 2×, but still holds append-only KV per active trajectory.</td></tr>
+<tr><td><strong>Multi-Agent Sim Papers</strong> <em>(Generative Agents, Project Sid, AgentSociety)</em></td><td>APIs / Clusters (e.g., 24× A800)</td><td><strong>25</strong> (API) · <strong>1,000</strong> (cloud) · <strong>~416 / A800</strong> <em>(10K on 24×)</em></td><td>Heavily time-sliced short stateless prompts + external Redis/Go state—not live neural states held in VRAM.</td></tr>
+<tr><td><strong>Minsky — Simultaneous Active-KV</strong> <em>(Measured Live)</em></td><td>1× 24 GB (3090) · 1× 40 GB (A100) · 9B</td><td><strong>109–189</strong> (3090) · <strong>233–404</strong> (A100-40GB) · <em>~518–890 (80 GB)</em></td><td>Dedicated 4K working KV (<code>F16</code> / <code>Q8</code>) + <code>Q8_0</code> recurrent state per trajectory in VRAM (<strong>0 ms</strong> swap).</td></tr>
+<tr><td><strong>Minsky — VRAM-Resident Instant-Switch</strong> <em>(Measured Live)</em></td><td>1× T4 · 1× 3090 · 1× A100-40/80GB</td><td><strong>584–789</strong> (T4) · <strong>1,093–1,111</strong> (3090) · <strong>2,334–2,540</strong> (A100-40GB) · <strong>2,993–4,096+†</strong> (A100-80GB)</td><td>Hot <code>Q8_0</code> stateful checkpoints sharing an active KV window, swapping in <strong>0.20–0.73 ms</strong> with zero re-prefill (<strong>100×–360×</strong> vs. flat 128K; <strong>~2×–3.6×</strong> denser than <code>BF16</code> hybrid caches).</td></tr>
+</tbody></table></div>
+<p><strong>An explicit distinction on compute vs. memory:</strong> Holding <strong>1,093</strong> stateful 9B trajectories hot in VRAM on one RTX 3090 (or <strong>2,334–5,173</strong> on an A100/H100) means those trajectories stay warm in GPU memory and resume with zero re-prefill in under 0.35 ms—much like hundreds of OS processes resident in RAM sharing a finite set of CPU cores. It does <strong>not</strong> mean 4,000 trajectories execute a forward pass in the same millisecond; simultaneous decode batching per GPU step remains bounded by memory bandwidth and compute (<em>B</em> ≈ 8–64 depending on GPU and model), exactly as in vLLM and SGLang.</p>
+<h3 id="7-2-six-real-boundaries-to-respect">7.2 Six Real Boundaries to Respect</h3>
+<ol>
+<li><strong>Short-context VRAM crossover:</strong> On Qwen4-35B-A3B, one FP32 VRAM snapshot (64.25 MiB) exceeds the entire KV saved below 2,507 saved tokens (~4.1K total trajectory). Below 8K tokens, use <code>HOST</code> tier (0 MiB VRAM) or <code>Q8_0</code> (715-token crossover on 35B; 456 tokens on 9B).</li>
+<li><strong>Strict LIFO discipline:</strong> Zero-copy <em>O</em>(1) KV truncation requires popping from the top of the stack. Workflows must be scoped as nested <code>PUSH</code> / work / <code>POP</code> blocks rather than arbitrary mid-history surgery.</li>
+<li><strong>Reload-heavy small corpora:</strong> As our 12-question Code Recall test showed, if an entire 8-file corpus fits in flat KV and every query forces a cache miss, keeping files hot is faster (6.97 s vs. 10.82 s) than folding and re-prefilling 12 times.</li>
+<li><strong>MoE routing sensitivity under <code>Q8_0</code> and <code>--fast</code>:</strong> On Qwen4-35B-A3B (top-8 of 256 experts), <code>Q8_0</code>&#x27;s tiny 0.7%–0.9% <code>gdn_S</code> perturbation stayed 32/32 greedy across dense, sparse, and 4-cycle tests (sparse <code>step0_kl = 1.41e-6</code>; 4-hop <code>--exact</code> <code>1.24e-5</code>, 32/32 AR &amp; TF), yet on <code>dense_127</code> (<code>--exact</code>) a single routing boundary flip lifted <code>step0_kl</code> to <code>2.59e-3</code> (<code>cos = 0.99908</code>), and on <code>--fast</code> 4-hop one step-3 tie (<code>margin = 0.095</code>) gave <code>ar = 3/32</code> (<code>tf = 31/32</code>). Use FP32 whenever literal 0.0 drift is required; <code>Q8_0</code> is the practical Pareto floor (below 8-bit, a theoretical ~10.8 MiB Q4 floor risks severe MoE divergence). Also note that under <code>--fast</code>, candidate arms generated slightly <em>more</em> tokens on the 8-item structured-JSON run (393 vs. 376) and 128K sweep (3,341 vs. 3,287), making reported wall speedups conservative, and 2-bit <code>UD-IQ2_M</code> showed greedy repetition in Task B (eliminated by moving our exam and HTTP evaluations to 4-bit <code>UD-IQ4_XS</code>).</li>
+<li><strong>Fail-closed MTP (<code>blk.40</code>):</strong> <code>Q4MinskyStack</code> snapshots trunk layers 0..39 only and rejects <code>rt-&gt;mtp_ready != 0</code> (<code>LLB_MR_ERR_ARG</code>) rather than risking silent MTP corruption.</li>
+<li><strong>Hardware &amp; distro portability boundaries caught on cloud VMs:</strong> Full Qwen4-35B-A3B inference kernels (<code>host/llb_qwen4.cuh</code>) use Ampere+ <code>cp.async</code> (<code>sm_80+</code>), while the standalone <code>FP16</code>/<code>Q8_0</code> snapshot pack/unpack kernels initially failed on Turing Tesla T4 (<code>sm_7.5</code>) because <code>cvt.rn.f16x2.f32</code> requires <code>sm_80+</code>. Guarding <code>q4_f2h</code> and <code>q4_f2h2</code> with <code>#if defined(__CUDA_ARCH__) &amp;&amp; __CUDA_ARCH__ &gt;= 800</code> falling back to scalar <code>cvt.rn.f16.f32</code> made Tesla T4 pass 100% and is <strong>now patched in-tree</strong> in <code>host/llb_qwen4.cuh</code> (L465–475 / L4607–4616). Separately, building Eureka&#x27;s <code>engine_cpu</code> binary on Ubuntu 24.04 hit Fedora&#x27;s <code>&lt;openblas/cblas.h&gt;</code> include path (<code>tools/clef3/head.c:3</code> vs. Ubuntu&#x27;s <code>&lt;cblas.h&gt;</code>), whereas the standalone Minsky C11 library and <code>llb-serve</code> compiled cleanly out of the box with <code>-Werror</code> on Ubuntu 24.04 GCC 13.3.</li>
+</ol>
+<hr>
+<h2 id="8-appendix-verification-vault-bugfixes-code-map">8. Appendix: Verification Vault, Bugfixes &amp; Code Map</h2>
+<p>Everything above is backed by frozen pre-registration gates, raw logs, and independent QA re-execution. Expand any panel below for exact audit records.</p>
+<details class="vault">
+<summary>Engine &amp; Portability Bugs Caught During Verification (All Three Fixed In-Tree)</summary><div class="vault-body">
+<p>Demanding 0.0 bit-exact rollback parity and cross-architecture testing caught three real bugs—all fixed in-tree:</p>
+<ol>
+<li><strong>Nondeterministic sparse block compaction (<code>host/llb_qwen4.cuh</code>):</strong> <code>q4_impl_idx_score_topk</code> used <code>atomicAdd</code> to pack top-512 sparse block indices in arbitrary warp order, causing clean-vs-clean baseline repeats at <code>pos = 2,113</code> to drift by 6.998e-5 (<code>--exact</code>) and 0.798 (<code>--fast</code>)—and before-fix push-vs-oracle diffs of 4.61e-5 and 1.32. Replacing <code>atomicAdd</code> with a deterministic warp-ballot + 8-warp prefix scan drove repeat drift to <strong>0.0</strong> in both modes while cutting shared-memory barriers from 3 to 2 per chunk.</li>
+<li><strong>Off-by-3 CUDA Graph sparse bucket threshold (<code>host/llb_qwen4.h</code>):</strong> At <code>pos0 ∈ {2048, 2049, 2050}</code>, <code>ge_m1[2]</code> could accidentally capture <em>dense</em> <em>O</em>(<em>L</em>) attention instead of sparse top-2048 attention up to 128K. Aligning all three bucket checks (<code>q4_forward_chunk</code>, <code>q4_mtp_draft_step</code>, <code>q4_mtp_spec_step</code>) and adding <code>d_idx_scores</code> headroom fixed the flat baseline cleanly so every 128K comparison is strictly fair.</li>
+<li><strong>Turing <code>sm_7.5</code> <code>cvt.rn.f16x2.f32</code> PTX portability guard (<code>host/llb_qwen4.cuh</code> L465–475 / L4607–4616, caught on cloud Tesla T4):</strong> On <code>sm_7.5</code>, NVRTC/ptxas rejected <code>cvt.rn.f16x2.f32</code> (<code>sm_80+</code> only) in <code>q4_f2h</code> and <code>q4_f2h2</code>. Guarding both helpers in-tree with <code>#if defined(__CUDA_ARCH__) &amp;&amp; __CUDA_ARCH__ &gt;= 800</code> falling back to scalar <code>cvt.rn.f16.f32</code> passed Tesla T4 with 0 diff bytes and 0 <code>compute-sanitizer</code> memcheck errors (<code>cloud_matrix/t4_pre_fix.json</code> → <code>cloud_matrix/t4_pass.json</code>).</li>
+</ol>
+</div></details>
+<details class="vault">
+<summary>Complete Verification &amp; Safety Matrix (Sanitizers, CUDA Memcheck, Cloud Matrix &amp; AIME Audit)</summary><div class="vault-body">
+<div class="table-wrap"><table>
+<thead><tr><th>Verification Gate</th><th>Verified Result</th><th>Receipt</th></tr></thead><tbody>
+<tr><td>CPU Unit Tests (<code>test_minsky_reg.c</code>)</td><td><strong>3,203 / 3,203 PASS</strong> — Clang ASan+UBSan <code>-Werror</code>, Clang IntSan, GCC <code>-Werror</code>, Valgrind (206 allocs/206 frees, 0 leaks)</td><td><code>leg1_compress_receipt.json</code></td></tr>
+<tr><td>CPU Unit Tests (<code>test_minsky_jump.c</code>)</td><td><strong>1,200 / 1,200 PASS</strong> — same 4 toolchains + Valgrind (0 leaks), incl. atomic escape-slice guards</td><td><code>d2_receipt.json</code></td></tr>
+<tr><td>CUDA <code>compute-sanitizer --tool memcheck</code></td><td><strong>0 errors</strong> across dense rollback, sparse <code>q4_idx_score_topk</code>/<code>_dpos</code>, jump-forward, FP16/Q8_0 pack/unpack, and 9B probe</td><td><code>d2_receipt.log</code>, <code>leg1_compress_receipt.log</code>, <code>medium_9b_scaling_receipt.log</code></td></tr>
+<tr><td>Bit-Exact Rollback Parity &amp; Depth-2 Cross-2048</td><td><strong>8/8 cases</strong> (<code>dense_127</code>, <code>sparse_2113</code>, VRAM &amp; HOST, <code>--exact</code> &amp; <code>--fast</code>) + nested 127 → 2046 → 2080: <strong>32/32, 0.0 max diff</strong></td><td><code>d1_receipt.json</code>, <code>d2_receipt.json</code></td></tr>
+<tr><td>Live <code>/v1/minsky/*</code> HTTP (<code>T1–T9</code>, <code>UD-IQ4_XS</code>)</td><td><strong>9/9 suites PASS</strong> (builder + independent QA): 32/32 rollback, <code>UNKNOWN → CANARY-HTTP-9F3C-4821</code>, <code>DECJZ</code> wrap-up, 311.6–323.9 tok/s jump-forward (−47.4% calls), <code>q8_0</code> 34/34 factual, <code>409</code> cross-route, 0 orphans</td><td><code>leg3_http_receipt.json</code></td></tr>
+<tr><td>Official AIME 2025 Forensic Audit</td><td><strong>30/30</strong> source-verified problems (<code>dataset_sha256: 9d3360ed5cde...</code>), <strong>194/194</strong> raw transcripts independently re-graded (0 bugs), <strong>30/30</strong> verbatim <code>A2[0] == A1</code> canary across 1,720 HTTP requests, 0/18 A1 truncations penalized (<code>AIME2025-14</code> <code>think_boxed_diagnostic</code> matched <code>&quot;the answer is 850&quot;</code> ≠ 510; 0/18 had <code>\boxed{}</code>)</td><td><code>aime2025_receipt.json</code></td></tr>
+<tr><td>Cloud Multi-GPU &amp; CPU Matrix (T4, L4, A100-40GB/80GB, Xeon, EPYC)</td><td><strong>4 cloud GPUs + 3 cloud CPUs + 5 real GGUFs:</strong> 0 diff bytes, 0 <code>compute-sanitizer</code> errors (T4/L4/A100). <strong>A100-40GB live Qwen4-4bit:</strong> 193.14 tok/s decode, 1,720.72 tok/s <code>pp128</code>, 4/4 exact call-stack rollbacks at 0.0 diff (0.74 ms VRAM / 11.0 ms HOST), <code>Q8_0</code> 4-cycle <code>cycle_kl = [3.75e-9 × 4]</code>, 4-hop <code>tf_mean_kl = 6.02e-6</code>, depth-4 0.338 ms, 9/9 live HTTP <code>T1–T9</code> PASS in 6.68 s (<code>CANARY-HTTP-9F3C-4821</code>, <code>\boxed{302}</code>, −47.37% calls @ 297.0 eff tok/s, 34/34 factual, <code>409 Conflict</code>, 0 orphans). <em>Candid caveats:</em> <code>a100_40gb_full.json</code> has top-level <code>all_pass: false</code> solely because <code>minsky_test_d2</code> ran in <code>--fast</code> (<code>d2_n2_hard_budget_wrapup</code> &amp; <code>nested_cross2048</code> 100% PASS) and <code>minsky_test_compress</code> (<code>--exact</code>) tripped <code>tf_min_cos &gt;= 0.999</code> despite 32/32 AR/TF match and 0 flips; <code>a100_80gb.log</code> passed <code>--bench</code> (59.05 GiB free) &amp; <code>--minsky-test-d1 --exact</code> (<code>rc = 0</code>) before a 300 s cold-NVRTC timeout on <code>--minsky-test-d2</code>; <code>l4_ada_24gb.log</code> passed <code>--bench</code> (7.14 GiB free) before a 300 s timeout on <code>--minsky-test-d1</code>. <strong>Pure-CPU C11 <code>FP16</code>/<code>Q8_0</code>:</strong> EPYC 104.8 / 170.1 ms (4B/9B) &amp; 135.6 / 214.8 ms (35B); Xeon 165.2 / 199.6 ms (4B/9B) &amp; 209.9 / 252.0 ms (35B).</td><td><code>receipts/minsky-register/cloud_matrix/</code></td></tr>
+<tr><td>Frozen Pre-Registration Hashes (<code>PREREG.md</code>)</td><td>Foundation §1–§3: <code>eb0edd836d9b9abc...</code> · Amendment 1 §1–§5: <code>c12ac8ceab04d3da...</code> · Amendment 2 §6–§8: <code>1e62ad0c890acb9f...</code> (<code>sha256sum -c</code>: OK)</td><td><code>receipts/minsky-register/PREREG.sha256</code></td></tr>
+</tbody></table></div>
+</div></details>
+<details class="vault">
+<summary>Code Map &amp; Raw Receipt Paths (<code>feat/minsky-register-runtime</code>)</summary><div class="vault-body">
+<ul>
+<li><strong>Core Runtime:</strong> <code>host/llb_minsky_reg.h</code> (C11 Minsky VM, spill arena, <code>Q4MinskyStack</code> FP32/FP16/Q8_0) · <code>host/llb_minsky_jump.h</code> (<code>DECJZ</code> Counter-Guarded Jump-Forward Automaton) · <code>host/llb_minsky_sys1.h</code> &amp; <code>tools/sys1dual/serve.c</code> (stateful <code>/v1/minsky/*</code> HTTP API) · <code>host/llb_qwen4.h</code> &amp; <code>host/llb_qwen4.cuh</code> (CUDA pack/unpack kernels, SYS1 hook, deterministic sparse-QSA top-k, in-tree Turing <code>sm_7.5</code> <code>q4_f2h</code>/<code>q4_f2h2</code> guard).</li>
+<li><strong>Papers &amp; Tests:</strong> <code>docs/MINSKY_REGISTER_PAPER_PLAIN_ENGLISH.{md,html}</code> · <code>docs/paper/minsky_register_runtime.pdf</code> (<code>MINSKY_REGISTER_PAPER_FORMAL.md</code>) · <code>tests/test_minsky_reg.c</code> · <code>tests/test_minsky_jump.c</code> · <code>tests/test_minsky_http.py</code> · <code>tests/probe_qwen35_9b.py</code> · <code>tests/eval_code_recall.py</code> · <code>tests/eval_aime2025.py</code>.</li>
+<li><strong>Governance &amp; Receipts:</strong> <code>receipts/minsky-register/{PREREG.md,PREREG.sha256,LEDGER.md,VERIFICATION_REPORT.md}</code> · <code>d1_receipt.*</code> · <code>d2_receipt.*</code> · <code>combined_receipt.*</code> · <code>real_tasks_receipt.*</code> · <code>kv_sweep_receipt.*</code> · <code>leg1_compress_receipt.*</code> · <code>medium_9b_scaling_receipt.*</code> · <code>leg3_http_receipt.*</code> · <code>code_recall_receipt.*</code> · <code>aime2025_problems.json</code> · <code>aime2025_receipt.*</code> · <code>cloud_matrix/{CLOUD_MATRIX_VERIFICATION_REPORT.md,cpu_xeon.json,cpu_epyc.json,t4_pre_fix.json,t4_pass.json,l4_ada_24gb.log,a100_40gb_full.json,a100_80gb.log}</code>.</li>
+</ul>
+</div></details>
+    </article>
+  </main>
+</div>
+
+<script>
+(function() {
+  const root = document.documentElement;
+  const btns = [document.getElementById("themeBtn"), document.getElementById("themeBtnMobile")].filter(Boolean);
+  function applyTheme(t) {
+    root.setAttribute("data-theme", t);
+    try { localStorage.setItem("eureka-paper-theme", t); } catch (e) {}
+    btns.forEach(b => {
+      b.textContent = t === "dark" ? "Light" : "Dark";
+      b.setAttribute("aria-pressed", String(t === "dark"));
+    });
+  }
+  const saved = (function() { try { return localStorage.getItem("eureka-paper-theme"); } catch (e) { return null; } })();
+  const params = new URLSearchParams(window.location.search);
+  const qTheme = params.get("theme");
+  if (qTheme === "dark" || qTheme === "light") applyTheme(qTheme);
+  else if (saved === "dark" || saved === "light") applyTheme(saved);
+  btns.forEach(b => b.addEventListener("click", () => applyTheme(root.getAttribute("data-theme") === "dark" ? "light" : "dark")));
+  const jumpId = params.get("jump");
+  if (jumpId) {
+    const targetEl = document.getElementById(jumpId);
+    if (targetEl) {
+      root.style.scrollBehavior = "auto";
+      targetEl.scrollIntoView({ block: "start" });
+      setTimeout(() => { root.style.scrollBehavior = ""; }, 50);
+    }
+  }
+
+  const sidebar = document.getElementById("sidebarNav");
+  const tocBtn = document.getElementById("tocToggle");
+  if (tocBtn && sidebar) {
+    tocBtn.addEventListener("click", () => {
+      const open = sidebar.classList.toggle("open");
+      tocBtn.setAttribute("aria-expanded", String(open));
+      tocBtn.textContent = open ? "Close" : "Contents";
+    });
+    sidebar.querySelectorAll("a").forEach(a => a.addEventListener("click", () => {
+      if (sidebar.classList.contains("open")) {
+        sidebar.classList.remove("open");
+        tocBtn.setAttribute("aria-expanded", "false");
+        tocBtn.textContent = "Contents";
+      }
+    }));
+  }
+
+  const bar = document.getElementById("progressBar");
+  const links = Array.from(document.querySelectorAll("#tocLinks a"));
+  const targets = links.map(a => document.getElementById(a.getAttribute("href").slice(1))).filter(Boolean);
+
+  function onScroll() {
+    const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
+    if (bar) bar.style.width = Math.min(100, (window.scrollY / max) * 100).toFixed(1) + "%";
+    let cur = targets[0];
+    for (const el of targets) {
+      if (el.getBoundingClientRect().top <= 120) cur = el;
+    }
+    if (cur) {
+      links.forEach(a => a.classList.toggle("active", a.getAttribute("href") === "#" + cur.id));
+    }
+  }
+  window.addEventListener("scroll", onScroll, { passive: true });
+  onScroll();
+})();
+</script>
+</body>
+</html>

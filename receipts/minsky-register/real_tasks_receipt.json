@@ -1,0 +1,217 @@
+{
+  "schema": "eureka-minsky-real-tasks-receipt-v1",
+  "generated_utc": "2026-12-14T07:27:10Z",
+  "branch": "feat/minsky-register-runtime",
+  "base_commit": "be9e4c920b04722d7753c90700281749b740594a",
+  "prereg_sha256": "c12ac8ceab04d3da516f1017097d05c2bdc8b103ba2d6194a013129150649721  receipts/minsky-register/PREREG.md",
+  "hardware": "NVIDIA GeForce RTX 3090 (sm_86, 24 GiB VRAM, co-resident desktop)",
+  "model": {
+    "weights": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
+    "ple": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf",
+    "residency": "40/40 VRAM layers (0 overflow), PLE NVMe+LRU (0 VRAM)"
+  },
+  "task_a_code_audit": {
+    "summary": {
+      "task": "A_code_audit",
+      "turns": 6,
+      "flat_wall_ms": 7355.363,
+      "combined_wall_ms": 5221.15,
+      "wall_speedup_pct": 40.876,
+      "flat_decode_ms": 3906.587,
+      "combined_decode_ms": 1958.97,
+      "flat_peak_kv": 11097,
+      "combined_peak_kv": 2831,
+      "combined_final_kv": 553,
+      "peak_kv_reduction_x": 3.9198,
+      "flat_gpu_calls": 468,
+      "combined_gpu_calls": 247,
+      "gpu_call_reduction_pct": 47.22,
+      "flat_tokens": 468,
+      "combined_tokens": 469,
+      "valid_a": 6,
+      "valid_b": 6
+    },
+    "outputs": [
+      {
+        "turn": 1,
+        "file": "host/llb_grammar.h",
+        "valid": 1,
+        "tokens": 78,
+        "gpu_calls": 42,
+        "output": "{\"turn\":1,\"file\":\"host/llb_grammar.h\",\"prev_spill_handle\":0,\"finding\":{\"symbol\":\"llb_gm_mask\",\"risk\":\"The caller must supply a `bits` buffer of exactly `(n_logits + 31\",\"action\":\"Add a contract assertion or debug-mode guard in `llb_gm_mask` that verifies\"},\"verified\":true}"
+      },
+      {
+        "turn": 2,
+        "file": "host/llb_kv_impl.h",
+        "valid": 1,
+        "tokens": 78,
+        "gpu_calls": 43,
+        "output": "{\"turn\":2,\"file\":\"host/llb_kv_impl.h\",\"prev_spill_handle\":1,\"finding\":{\"symbol\":\"llb_attn4_run\",\"risk\":\"The `static int on = -1` guard caches the result of `getenv\",\"action\":\"Replace the `static int on` with a `pthread_once`-gated initializer or\"},\"verified\":true}"
+      },
+      {
+        "turn": 3,
+        "file": "host/llb_banks_impl.h",
+        "valid": 1,
+        "tokens": 79,
+        "gpu_calls": 42,
+        "output": "{\"turn\":3,\"file\":\"host/llb_banks_impl.h\",\"prev_spill_handle\":2,\"finding\":{\"symbol\":\"llb_pfx_begin\",\"risk\":\"The `static u32* pfx_q` and `static u32 p\",\"action\":\"Replace the function-local `static u32* pfx_q` with a file-s\"},\"verified\":true}"
+      },
+      {
+        "turn": 4,
+        "file": "host/llb_minsky_reg.h",
+        "valid": 1,
+        "tokens": 80,
+        "gpu_calls": 43,
+        "output": "{\"turn\":4,\"file\":\"host/llb_minsky_reg.h\",\"prev_spill_handle\":3,\"finding\":{\"symbol\":\"llb_minsky_vm_reset\",\"risk\":\"`llb_minsky_vm_reset` zeroes `spill_tok_len` and `spill_entry\",\"action\":\"Either free and re-allocate the spill buffers inside `llb_minsky_vm_reset`\"},\"verified\":true}"
+      },
+      {
+        "turn": 5,
+        "file": "host/llb_qwen4_fmt.h",
+        "valid": 1,
+        "tokens": 79,
+        "gpu_calls": 41,
+        "output": "{\"turn\":5,\"file\":\"host/llb_qwen4_fmt.h\",\"prev_spill_handle\":4,\"finding\":{\"symbol\":\"q4_row_bytes\",\"risk\":\"For non-SPLIT types the function computes `(ne0 / el) * bb`, silently\",\"action\":\"Add a guard that returns 0 (or asserts) when `ne0 % el !=\"},\"verified\":true}"
+      },
+      {
+        "turn": 6,
+        "file": "tools/sys1dual/serve_structured.h",
+        "valid": 1,
+        "tokens": 75,
+        "gpu_calls": 36,
+        "output": "{\"turn\":6,\"file\":\"tools/sys1dual/serve_structured.h\",\"prev_spill_handle\":5,\"finding\":{\"symbol\":\"st_request\",\"risk\":\"`st_request` returns a `const char*` error message on failure, but the\",\"action\":\"Document the ownership contract in the header comment: on non-NULL return,\"},\"verified\":true}"
+      }
+    ]
+  },
+  "task_b_long_doc_synthesis": {
+    "summary": {
+      "task": "B_long_doc_synthesis",
+      "turns": 6,
+      "flat_wall_ms": 9690.488,
+      "combined_wall_ms": 6864.987,
+      "wall_speedup_pct": 41.158,
+      "flat_decode_ms": 5329.645,
+      "combined_decode_ms": 2917.634,
+      "flat_peak_kv": 13632,
+      "combined_peak_kv": 2906,
+      "combined_final_kv": 694,
+      "peak_kv_reduction_x": 4.691,
+      "flat_gpu_calls": 598,
+      "combined_gpu_calls": 360,
+      "gpu_call_reduction_pct": 39.8,
+      "flat_tokens": 598,
+      "combined_tokens": 626,
+      "valid_a": 6,
+      "valid_b": 6
+    },
+    "outputs": [
+      {
+        "chunk": 1,
+        "source": "receipts/CAMPAIGN_CHRONICLE.md",
+        "valid": 1,
+        "tokens": 105,
+        "gpu_calls": 60,
+        "output": "{\"chunk\":1,\"source\":\"receipts/CAMPAIGN_CHRONICLE.md\",\"claims\":[{\"id\":1,\"topic\":\"eureka-platform experimental branch commit count and\",\"claim\":\"The eureka-platform experimental branch at commit a83b9cd contains 52 atomic signed-off commits\"},{\"id\":2,\"topic\":\"eureka-platform experimental branch commit count and\",\"claim\":\"The eureka-platform experimental branch at commit a83b9cd contains 52 atomic signed-off commits\"}],\"count\":2}"
+      },
+      {
+        "chunk": 2,
+        "source": "receipts/CAMPAIGN_CHRONICLE.md",
+        "valid": 1,
+        "tokens": 105,
+        "gpu_calls": 60,
+        "output": "{\"chunk\":2,\"source\":\"receipts/CAMPAIGN_CHRONICLE.md\",\"claims\":[{\"id\":1,\"topic\":\"eureka-platform experimental branch commit count and\",\"claim\":\"The eureka-platform experimental branch at commit a83b9cd contains 52 atomic signed-off commits\"},{\"id\":2,\"topic\":\"eureka-platform experimental branch commit count and\",\"claim\":\"The eureka-platform experimental branch at commit a83b9cd contains 52 atomic signed-off commits\"}],\"count\":2}"
+      },
+      {
+        "chunk": 3,
+        "source": "receipts/CAMPAIGN_CHRONICLE.md",
+        "valid": 1,
+        "tokens": 105,
+        "gpu_calls": 60,
+        "output": "{\"chunk\":3,\"source\":\"receipts/CAMPAIGN_CHRONICLE.md\",\"claims\":[{\"id\":1,\"topic\":\"eureka-platform experimental branch commit count and\",\"claim\":\"The eureka-platform experimental branch at commit a83b9cd contains 52 atomic signed-off commits\"},{\"id\":2,\"topic\":\"eureka-platform experimental branch commit count and\",\"claim\":\"The eureka-platform experimental branch at commit a83b9cd contains 52 atomic signed-off commits\"}],\"count\":2}"
+      },
+      {
+        "chunk": 4,
+        "source": "docs/ARCHITECTURE.md",
+        "valid": 1,
+        "tokens": 102,
+        "gpu_calls": 60,
+        "output": "{\"chunk\":4,\"source\":\"docs/ARCHITECTURE.md\",\"claims\":[{\"id\":1,\"topic\":\"Eureka Engine repository structure and build policy\",\"claim\":\"Eureka Engine unifies two native local-AI stacks in one repository with zero Python runtime dependency, zero cu\"},{\"id\":2,\"topic\":\"Eureka Engine repository structure and build policy\",\"claim\":\"All builds are scratch-only, with artifacts going to /tmp or LLB_OUT/OUT and never inside source\"}],\"count\":2}"
+      },
+      {
+        "chunk": 5,
+        "source": "docs/backends.md",
+        "valid": 1,
+        "tokens": 97,
+        "gpu_calls": 60,
+        "output": "{\"chunk\":5,\"source\":\"docs/backends.md\",\"claims\":[{\"id\":1,\"topic\":\"Eureka Engine backend parity and performance\",\"claim\":\"All 25 backend-parity cells passed on 2026-10-21,\"},{\"id\":2,\"topic\":\"Eureka Engine backend parity and performance\",\"claim\":\"All 25 backend-parity cells passed on 2026-10-21,\"}],\"count\":2}"
+      },
+      {
+        "chunk": 6,
+        "source": "receipts/qwen4-35b-a3b/PREREG.md",
+        "valid": 1,
+        "tokens": 112,
+        "gpu_calls": 60,
+        "output": "{\"chunk\":6,\"source\":\"receipts/qwen4-35b-a3b/PREREG.md\",\"claims\":[{\"id\":1,\"topic\":\"Qwen4-35B-A\",\"claim\":\"Qwen4-35B-A3B uses 4-branch hyper-connections with hc_count=\"},{\"id\":2,\"topic\":\"Qwen4-35B-A\",\"claim\":\"Qwen4-35B-A3B uses 4-branch hyper-connections with hc_count=\"}],\"count\":2}"
+      }
+    ]
+  },
+  "task_c_structured_and_budget": [
+    {
+      "subtask": "C1_multi_tool_call",
+      "valid": 1,
+      "serial_wall_ms": 798.44,
+      "batched_wall_ms": 562.552,
+      "tps_speedup_pct": 41.93,
+      "serial_calls": 129,
+      "batched_calls": 78,
+      "call_reduction_pct": 39.53,
+      "tokens": 129,
+      "filtered": 0,
+      "output": "{\"tool_calls\":[{\"id\":1,\"name\":\"grep\",\"arguments\":{\"path\":\"host/llb_qwen4.cuh\",\"query\":\"top_k|topk|block_select|sparse_qsa|Q\"}},{\"id\":2,\"name\":\"read_file\",\"arguments\":{\"path\":\"host/llb_qwen4.cuh\",\"query\":\"top_k|topk|block_select|sparse_qsa|Q\"}},{\"id\":3,\"name\":\"run_test\",\"arguments\":{\"path\":\"tests/test_sparse_qsa_parity\",\"query\":\"--pos 2048 --bit-exact --repeat \"}}],\"total_calls\":3}"
+    },
+    {
+      "subtask": "C2_exact6_extraction",
+      "valid": 1,
+      "serial_wall_ms": 1457.536,
+      "batched_wall_ms": 963.184,
+      "tps_speedup_pct": 47.44,
+      "serial_calls": 234,
+      "batched_calls": 128,
+      "call_reduction_pct": 45.3,
+      "tokens": 228,
+      "filtered": 0,
+      "output": "{\"items\":[{\"id\":1,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The repository unifies two native local-AI stacks \u2014 an LLM + Multimodal Runtime and the Eureka\"},{\"id\":2,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"All builds are scratch-only, with artifacts directed to /tmp or LLB_OUT/OUT and never written inside\"},{\"id\":3,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The host/ directory contains a C/CUDA LLM runtime host with modularized domain headers, including\"},{\"id\":4,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The backends/ directory provides cross-platform GPU backends including Vulkan 1.2+ (with hand-written\"},{\"id\":5,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The vision/ directory houses a native Qwen3.5 vision encoder with components vpre, vmm,\"},{\"id\":6,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The tools/ directory contains build infrastructure including build_gpu.sh (Bend compiler patch stack +\"}],\"count\":6,\"status\":\"complete\"}"
+    },
+    {
+      "subtask": "C3_hard_budget_wrapup",
+      "valid": 1,
+      "budget_per_slot": 8,
+      "budget_wrapups": 4,
+      "final_budget_reg": 0,
+      "serial_wall_ms": 631.949,
+      "batched_wall_ms": 303.716,
+      "serial_calls": 104,
+      "batched_calls": 32,
+      "call_reduction_pct": 69.23,
+      "tokens": 104,
+      "filtered": 0,
+      "output": "{\"items\":[{\"id\":1,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The user is asking about a highly specific\"},{\"id\":2,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The user is asking about a highly specific\"},{\"id\":3,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The user is asking about a highly specific\"},{\"id\":4,\"status\":\"ok\",\"tool\":\"inspect\",\"summary\":\"The user is asking about a highly specific\"}],\"count\":4,\"status\":\"complete\"}"
+    }
+  ],
+  "task_d_spill_recovery": {
+    "canary": "CANARY-EUREKA-7F4B-9471",
+    "spill_handle": 1,
+    "spill_tokens": 64,
+    "load_ok": 1,
+    "evicted_without_load": 1,
+    "recovered_with_load": 1,
+    "pass": 1,
+    "without_load_output": "UNKNOWN",
+    "with_load_output": "CANARY-EUREKA-7F4B-9471"
+  },
+  "done": {
+    "tier": "vram",
+    "mode": "fast",
+    "all_pass": 1
+  },
+  "raw_log": "receipts/minsky-register/real_tasks_receipt.log"
+}

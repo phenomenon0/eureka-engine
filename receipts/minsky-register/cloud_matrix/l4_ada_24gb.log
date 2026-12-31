@@ -1,0 +1,119 @@
+[colab] Creating session 'minsky-l4'...
+[colab] Session READY.
+[colab] Uploaded '/tmp/eureka-cloud-verify/bundle.tar.gz' to '/tmp/bundle.tar.gz'
+=== HARDWARE === {
+  "hostname": "050c44990ce7",
+  "os": "Linux-6.6.159+-x86_64-with-glibc2.39",
+  "arch": "x86_64",
+  "cpu_count": 12,
+  "cpu_model": "Intel(R) Xeon(R) CPU @ 2.20GHz",
+  "cpu_simd": [
+    "sse4_2",
+    "avx",
+    "avx2",
+    "fma",
+    "f16c",
+    "avx512f"
+  ],
+  "ram_total_gib": 52.96,
+  "ram_avail_gib": 51.37,
+  "disk_free_gib": 235.57,
+  "gcc": "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0",
+  "clang": null,
+  "compute_sanitizer": "/usr/local/cuda/bin/compute-sanitizer",
+  "gpu": {
+    "name": "NVIDIA L4",
+    "vram_total_mib": 23034,
+    "vram_free_mib": 22564,
+    "driver": "580.82.07",
+    "compute_cap": "8.9"
+  },
+  "cuda_toolkit": "Cuda compilation tools, release 13.0, V13.0.88 | Build cuda_13.0.r13.0/compiler.36424714_0"
+}
+
+=== STAGE 1: CPU C11 Minsky Gates & Multi-Model Snap Bench ===
+/tmp/ipykernel_482/582246394.py:210: DeprecationWarning: Python 3.14 will, by default, filter extracted tar archives and reject files or modify their metadata. Use the filter argument to control this behavior.
+  tf.extractall(WORK)
+  test_minsky_reg: PASS test_minsky_reg (3203 checks, 0 failures)
+  test_minsky_jump: test_minsky_jump: 1200 checks, 0 failures
+  llb-serve HTTP --mock: True
+  CPU Qwen3.5-4B: {'n_gdn': 24, 'fp32_mib': 51.0, 'q8_0_mib': 14.25, 'fp16_roundtrip_ms': 142.294, 'q8_0_roundtrip_ms': 181.359, 'q8_0_switches_per_s': 5.5, 'pass': 1}
+  CPU Qwen3.5-9B: {'n_gdn': 24, 'fp32_mib': 51.0, 'q8_0_mib': 14.25, 'fp16_roundtrip_ms': 142.669, 'q8_0_roundtrip_ms': 181.386, 'q8_0_switches_per_s': 5.5, 'pass': 1}
+  CPU Qwen3.5-27B: {'n_gdn': 48, 'fp32_mib': 151.5, 'q8_0_mib': 42.0, 'fp16_roundtrip_ms': 421.449, 'q8_0_roundtrip_ms': 539.731, 'q8_0_switches_per_s': 1.9, 'pass': 1}
+  CPU Qwen4-35B-A3B: {'n_gdn': 30, 'fp32_mib': 64.25, 'q8_0_mib': 18.32, 'fp16_roundtrip_ms': 177.015, 'q8_0_roundtrip_ms': 226.382, 'q8_0_switches_per_s': 4.4, 'pass': 1}
+
+=== STAGE 2: GPU Multi-Model Minsky CUDA Verification (NVIDIA L4, sm_8.9, 23034 MiB) ===
+  Running compute-sanitizer --tool memcheck smoke...
+  compute-sanitizer memcheck: PASS (0 errors)
+
+--- Probing real model: Qwen3.5-4B-Q4_K_M (ctx=16384) ---
+[DL] unsloth/Qwen3.5-4B-GGUF/Qwen3.5-4B-Q4_K_M.gguf -> /tmp/minsky_models/Qwen3.5-4B-Q4_K_M.gguf
+[DL OK] Qwen3.5-4B-Q4_K_M.gguf: 2.74 GB in 19.6s (140 MB/s)
+  [Qwen3.5-4B-Q4_K_M] rc=0 oracle_diff_bytes=0 Flat128K=None VRAM-Q8_0=None(slot)/None(slab) switch=Nonems (None/s)
+
+--- Probing real model: Qwen3.5-9B-Q4_K_M (ctx=16384) ---
+[DL] unsloth/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf -> /tmp/minsky_models/Qwen3.5-9B-Q4_K_M.gguf
+[DL OK] Qwen3.5-9B-Q4_K_M.gguf: 5.68 GB in 61.9s (92 MB/s)
+  [Qwen3.5-9B-Q4_K_M] rc=0 oracle_diff_bytes=0 Flat128K=None VRAM-Q8_0=None(slot)/None(slab) switch=Nonems (None/s)
+
+--- Probing real model: Qwen3.5-27B-Q4_K_M (ctx=8192) ---
+[DL] unsloth/Qwen3.5-27B-GGUF/Qwen3.5-27B-Q4_K_M.gguf -> /tmp/minsky_models/Qwen3.5-27B-Q4_K_M.gguf
+[DL OK] Qwen3.5-27B-Q4_K_M.gguf: 16.74 GB in 92.9s (180 MB/s)
+  [Qwen3.5-27B-Q4_K_M] rc=0 oracle_diff_bytes=0 Flat128K=None VRAM-Q8_0=None(slot)/None(slab) switch=Nonems (None/s)
+
+=== STAGE 3: Full Live Qwen4-35B-A3B Minsky Runtime (NVIDIA L4, sm_8.9) ===
+[DL] unsloth/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf -> /tmp/minsky_models/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf
+[DL OK] Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf: 15.09 GB in 81.9s (184 MB/s)
+[DL] unsloth/Qwen4-35B-A3B-GGUF/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf -> /tmp/minsky_models/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf
+[DL OK] Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf: 11.52 GB in 58.9s (195 MB/s)
+  [Qwen4-UD-IQ2_M probe] VRAM-Q8_0=None(slot)/None(slab)
+  Running live Qwen4 --bench (--ctx 8192 --fast)...
+  bench rc= 0 out: .2s | mode=fast (dp4a=1 hc_q8=0 kv=f16) | layers=40 (40 VRAM + 0 overflow) | gpu_lru=0 slots (0.00 GiB) | ple=NVMe+LRU (32768 sets RAM LRU, 0 VRAM) | mtp=off | vram_free=7.14 GiB
+shape d_model 2048 kv_cap 8192 kv=f16
+qwen4: captured zero-update d_pos CUDA Graph (M=1 bucket=1, 0 param updates/step!)
+
+  Running live Qwen4 --minsky-test-d1 (--exact)...
+---------------------------------------------------------------------------TimeoutExpired                            Traceback (most recent call last)/tmp/ipykernel_482/582246394.py in <cell line: 0>()
+    589 
+    590 if __name__ == "__main__":
+--> 591     main()
+/tmp/ipykernel_482/582246394.py in main()
+    518             # 3.2 Direction 1 Bit-Exact FP32 Rollback (--exact --minsky-test-d1)
+    519             print("  Running live Qwen4 --minsky-test-d1 (--exact)...", flush=True)
+--> 520             rd1 = sh(f"{WORK}/qwen4_minsky --model {p1} --ple {p2} --ctx 8192 --exact --minsky-test-d1", cwd=WORK, env=env_q4, timeout=300)
+    521             result["stage3_qwen4_live_e2e"]["minsky_test_d1_exact"] = {
+    522                 "rc": rd1["rc"],
+/tmp/ipykernel_482/582246394.py in sh(cmd, cwd, env, timeout, check)
+     24 def sh(cmd, cwd=None, env=None, timeout=900, check=False):
+     25     t0 = time.monotonic()
+---> 26     p = subprocess.run(
+     27         cmd,
+     28         cwd=str(cwd) if cwd else None,
+/usr/lib/python3.13/subprocess.py in run(input, capture_output, timeout, check, *popenargs, **kwargs)
+    555     with Popen(*popenargs, **kwargs) as process:
+    556         try:
+--> 557             stdout, stderr = process.communicate(input, timeout=timeout)
+    558         except TimeoutExpired as exc:
+    559             process.kill()
+/usr/lib/python3.13/subprocess.py in communicate(self, input, timeout)
+   1221 
+   1222             try:
+-> 1223                 stdout, stderr = self._communicate(input, endtime, timeout)
+   1224             except KeyboardInterrupt:
+   1225                 # https://bugs.python.org/issue25942
+/usr/lib/python3.13/subprocess.py in _communicate(self, input, endtime, orig_timeout)
+   2154 
+   2155                     ready = selector.select(timeout)
+-> 2156                     self._check_timeout(endtime, orig_timeout, stdout, stderr)
+   2157 
+   2158                     # XXX Rewrite these to use non-blocking I/O on the file
+/usr/lib/python3.13/subprocess.py in _check_timeout(self, endtime, orig_timeout, stdout_seq, stderr_seq, skip_check_and_raise)
+   1268             return
+   1269         if skip_check_and_raise or _time() > endtime:
+-> 1270             raise TimeoutExpired(
+   1271                     self.args, orig_timeout,
+   1272                     output=b''.join(stdout_seq) if stdout_seq else None,
+TimeoutExpired: Command '/tmp/minsky_work/qwen4_minsky --model /tmp/minsky_models/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf --ple /tmp/minsky_models/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf --ctx 8192 --exact --minsky-test-d1' timed out after 300 seconds
+=== Stopping session minsky-l4 ===
+[colab] Stopping session 'minsky-l4'...
+[colab] Session terminated.

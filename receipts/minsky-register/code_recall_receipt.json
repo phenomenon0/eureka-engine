@@ -1,0 +1,594 @@
+{
+  "protocol_version": "code-recall-minsky-eval.v1",
+  "protocol_sha256": "f727689210133a24a9228e45e8c1fea79fa099bf9b5d5974c4aa2dfd43eae90f",
+  "config": {
+    "url": "http://127.0.0.1:18945",
+    "model_label": "Qwen4-35B-A3B-UD-IQ4_XS (40/40 VRAM, ctx=24576, --fast)",
+    "residency_note": "40/40 layers VRAM, 0 overflow, PLE NVMe+LRU 0 VRAM, f16 KV (ctx=24576), Q8_0 GDN stack frames (18.32 MiB/frame)",
+    "snap_fmt": "q8_0",
+    "tier": "vram",
+    "use_d2_structured": true,
+    "spill_router_type": "deterministic_filename_manifest_dispatch",
+    "max_answer_tokens": 64,
+    "temperature": 0.0,
+    "reasoning_effort": "off",
+    "server_status_init": {
+      "ok": true,
+      "initialized": false,
+      "invalidated": false,
+      "pos": 0,
+      "synced_pos": 0,
+      "ctx_cap": 24576,
+      "depth": 0,
+      "max_depth": 0,
+      "tier": "vram",
+      "snap_fmt": "fp32",
+      "bytes_per_frame": 0,
+      "spill_entries": 0,
+      "spill_tokens": 0,
+      "spill_bytes": 0,
+      "push_count": 0,
+      "pop_count": 0,
+      "total_push_ms": 0.0,
+      "total_pop_ms": 0.0,
+      "registers": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ]
+    }
+  },
+  "corpus": [
+    {
+      "fid": "F1",
+      "reg": 1,
+      "relpath": "tools/sys1dual/serve_structured.h",
+      "chars": 2282,
+      "sha256": "fccd4c041a989c3ed0bd3f32cdcd73a0505c840d001421928662a70a15d98be4"
+    },
+    {
+      "fid": "F2",
+      "reg": 2,
+      "relpath": "host/llb_grammar.h",
+      "chars": 4868,
+      "sha256": "b01423a3c89d082831b01aeb17a556415ddcd11638d1efd1868562e81e6996a2"
+    },
+    {
+      "fid": "F3",
+      "reg": 3,
+      "relpath": "host/llb_kv_impl.h",
+      "chars": 7188,
+      "sha256": "416fe0a92b844cb5efd912a0a7c57ba63f9d8925983a8bddded8d78a59628f18"
+    },
+    {
+      "fid": "F4",
+      "reg": 4,
+      "relpath": "host/llb_banks_impl.h",
+      "chars": 9931,
+      "sha256": "586754214b57544ef4b7cadae6c3758b4d8bea8c3b9d3ffbd839fb1580ff6679"
+    },
+    {
+      "fid": "F5",
+      "reg": 5,
+      "relpath": "host/llb_minsky_reg.h",
+      "chars": 4955,
+      "sha256": "4d0405dccda3f4601b2d7efeb9f662182c49a625e8470653758b249e884b9c1a"
+    },
+    {
+      "fid": "F6",
+      "reg": 6,
+      "relpath": "host/llb_minsky_jump.h",
+      "chars": 4817,
+      "sha256": "add7749a1c9d0ccf98881c6c9202d9a5a14a1165bf013f9c98e69d43d5f0ebda"
+    },
+    {
+      "fid": "F7",
+      "reg": 7,
+      "relpath": "host/llb_qwen4.h",
+      "chars": 3115,
+      "sha256": "6afde0f31e430534d662ff5cae97129920449f90d5bb9d49e9e92a06b3360e3a"
+    },
+    {
+      "fid": "F8",
+      "reg": 8,
+      "relpath": "host/llb_qwen4.cuh",
+      "chars": 4454,
+      "sha256": "de44ae3e9ef6752e3bfd2df60e875412aa175d6f8439fb4ac23efc7659405d1c"
+    }
+  ],
+  "summary": {
+    "arm_a_correct": 12,
+    "arm_b_correct": 12,
+    "total_questions": 12,
+    "arm_a_peak_kv_tokens": 17364,
+    "arm_b_peak_kv_tokens": 7336,
+    "arm_b_post_fold_kv_tokens": 369,
+    "peak_kv_reduction_x": 2.367,
+    "post_fold_kv_reduction_x": 47.057,
+    "arm_a_wall_ms": 6965.85,
+    "arm_b_wall_ms": 10821.72,
+    "wall_speedup_pct": -35.63,
+    "arm_a_gpu_calls": 111,
+    "arm_b_gpu_calls": 75,
+    "gpu_call_reduction_pct": 32.43,
+    "spill_loads_executed": 12,
+    "mcnemar": {
+      "n": 12,
+      "n11_both_right": 12,
+      "n00_both_wrong": 0,
+      "n10_base_only": 0,
+      "n01_treat_only": 0,
+      "discordant": 0,
+      "delta_correct": 0,
+      "delta_acc": 0.0,
+      "p_exact_two_sided": 1.0,
+      "p_mid_two_sided": 1.0
+    }
+  },
+  "ArmA": {
+    "arm": "A_flat_full_context",
+    "correct": 12,
+    "total": 12,
+    "valid_json_count": 12,
+    "peak_kv_tokens": 17364,
+    "total_prefill_tokens": 17253,
+    "total_gen_tokens": 111,
+    "total_gpu_calls": 111,
+    "total_wall_ms": 6965.85,
+    "vram_used_mib": 22143,
+    "questions": [
+      {
+        "qid": "Q01",
+        "phase": "live_scan",
+        "raw_text": "{\"answer\":\"248046\"}",
+        "extracted": "248046",
+        "valid_json": true,
+        "gold": "248046",
+        "correct": true,
+        "tokens": 10,
+        "gpu_calls": 10,
+        "pos_end": 821,
+        "wall_ms": 114.24
+      },
+      {
+        "qid": "Q02",
+        "phase": "live_scan",
+        "raw_text": "{\"answer\":\"262144\"}",
+        "extracted": "262144",
+        "valid_json": true,
+        "gold": "262144",
+        "correct": true,
+        "tokens": 10,
+        "gpu_calls": 10,
+        "pos_end": 5419,
+        "wall_ms": 141.92
+      },
+      {
+        "qid": "Q03",
+        "phase": "live_scan",
+        "raw_text": "{\"answer\":\"int64_t\"}",
+        "extracted": "int64_t",
+        "valid_json": true,
+        "gold": "int64_t",
+        "correct": true,
+        "tokens": 8,
+        "gpu_calls": 8,
+        "pos_end": 11058,
+        "wall_ms": 143.3
+      },
+      {
+        "qid": "Q04",
+        "phase": "live_scan",
+        "raw_text": "{\"answer\":\"111\"}",
+        "extracted": "111",
+        "valid_json": true,
+        "gold": "111",
+        "correct": true,
+        "tokens": 7,
+        "gpu_calls": 7,
+        "pos_end": 16646,
+        "wall_ms": 151.19
+      },
+      {
+        "qid": "Q05",
+        "phase": "spill_single",
+        "raw_text": "{\"answer\":\"llb_gm_allows\"}",
+        "extracted": "llb_gm_allows",
+        "valid_json": true,
+        "gold": "llb_gm_allows",
+        "correct": true,
+        "tokens": 10,
+        "gpu_calls": 10,
+        "pos_end": 16718,
+        "wall_ms": 183.44
+      },
+      {
+        "qid": "Q06",
+        "phase": "spill_single",
+        "raw_text": "{\"answer\":\"128\"}",
+        "extracted": "128",
+        "valid_json": true,
+        "gold": "128",
+        "correct": true,
+        "tokens": 7,
+        "gpu_calls": 7,
+        "pos_end": 16786,
+        "wall_ms": 153.81
+      },
+      {
+        "qid": "Q07",
+        "phase": "spill_single",
+        "raw_text": "{\"answer\":\"-4\"}",
+        "extracted": "-4",
+        "valid_json": true,
+        "gold": "-4",
+        "correct": true,
+        "tokens": 6,
+        "gpu_calls": 6,
+        "pos_end": 16852,
+        "wall_ms": 143.66
+      },
+      {
+        "qid": "Q08",
+        "phase": "spill_single",
+        "raw_text": "{\"answer\":\"LLB_Q4_CUH_PATH\"}",
+        "extracted": "LLB_Q4_CUH_PATH",
+        "valid_json": true,
+        "gold": "LLB_Q4_CUH_PATH",
+        "correct": true,
+        "tokens": 11,
+        "gpu_calls": 11,
+        "pos_end": 16919,
+        "wall_ms": 189.86
+      },
+      {
+        "qid": "Q09",
+        "phase": "spill_cross_file",
+        "raw_text": "{\"answer\":\"llb_gv_set_eog\"}",
+        "extracted": "llb_gv_set_eog",
+        "valid_json": true,
+        "gold": "llb_gv_set_eog",
+        "correct": true,
+        "tokens": 11,
+        "gpu_calls": 11,
+        "pos_end": 17023,
+        "wall_ms": 202.84
+      },
+      {
+        "qid": "Q10",
+        "phase": "spill_cross_file",
+        "raw_text": "{\"answer\":\"272\"}",
+        "extracted": "272",
+        "valid_json": true,
+        "gold": "272",
+        "correct": true,
+        "tokens": 7,
+        "gpu_calls": 7,
+        "pos_end": 17129,
+        "wall_ms": 168.47
+      },
+      {
+        "qid": "Q11",
+        "phase": "spill_cross_file",
+        "raw_text": "{\"answer\":\"LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG\"}",
+        "extracted": "LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG",
+        "valid_json": true,
+        "gold": "LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG",
+        "correct": true,
+        "tokens": 17,
+        "gpu_calls": 17,
+        "pos_end": 17249,
+        "wall_ms": 263.3
+      },
+      {
+        "qid": "Q12",
+        "phase": "spill_cross_file",
+        "raw_text": "{\"answer\":\"640\"}",
+        "extracted": "640",
+        "valid_json": true,
+        "gold": "640",
+        "correct": true,
+        "tokens": 7,
+        "gpu_calls": 7,
+        "pos_end": 17362,
+        "wall_ms": 170.28
+      }
+    ]
+  },
+  "ArmB": {
+    "arm": "B_minsky_folded_spill_d2",
+    "correct": 12,
+    "total": 12,
+    "valid_json_count": 12,
+    "post_fold_kv_tokens": 369,
+    "peak_kv_tokens": 7336,
+    "bytes_per_frame": 19207168,
+    "spill_loads_executed": 12,
+    "spill_handles": {
+      "tools/sys1dual/serve_structured.h": 2,
+      "host/llb_grammar.h": 3,
+      "host/llb_kv_impl.h": 5,
+      "host/llb_banks_impl.h": 6,
+      "host/llb_minsky_reg.h": 8,
+      "host/llb_minsky_jump.h": 9,
+      "host/llb_qwen4.h": 10,
+      "host/llb_qwen4.cuh": 12
+    },
+    "total_prefill_tokens": 41635,
+    "total_gen_tokens": 111,
+    "total_forced_tokens": 48,
+    "total_gpu_calls": 75,
+    "total_push_ms": 3.25,
+    "total_pop_ms": 2.97,
+    "total_wall_ms": 10821.72,
+    "vram_used_mib": 22224,
+    "spill_causality_proof": {
+      "qid": "Q05",
+      "gold": "llb_gm_allows",
+      "pre_spill_load_raw": "{\"answer\":\"llb_grammar_token_allowed\"}",
+      "pre_spill_load_extracted": "llb_grammar_token_allowed",
+      "pre_spill_load_correct": false,
+      "post_spill_load_extracted": "llb_gm_allows",
+      "post_spill_load_correct": true
+    },
+    "questions": [
+      {
+        "qid": "Q01",
+        "phase": "live_scan",
+        "raw_text": "{\"answer\":\"248046\"}",
+        "extracted": "248046",
+        "valid_json": true,
+        "gold": "248046",
+        "correct": true,
+        "tokens": 10,
+        "forced_tokens": 4,
+        "gpu_calls": 7,
+        "spill_handles_loaded": [],
+        "pos_end": 799,
+        "wall_ms": 94.0
+      },
+      {
+        "qid": "Q02",
+        "phase": "live_scan",
+        "raw_text": "{\"answer\":\"262144\"}",
+        "extracted": "262144",
+        "valid_json": true,
+        "gold": "262144",
+        "correct": true,
+        "tokens": 10,
+        "forced_tokens": 4,
+        "gpu_calls": 7,
+        "spill_handles_loaded": [],
+        "pos_end": 3241,
+        "wall_ms": 110.83
+      },
+      {
+        "qid": "Q03",
+        "phase": "live_scan",
+        "raw_text": "{\"answer\":\"int64_t\"}",
+        "extracted": "int64_t",
+        "valid_json": true,
+        "gold": "int64_t",
+        "correct": true,
+        "tokens": 8,
+        "forced_tokens": 4,
+        "gpu_calls": 5,
+        "spill_handles_loaded": [],
+        "pos_end": 1980,
+        "wall_ms": 88.12
+      },
+      {
+        "qid": "Q04",
+        "phase": "live_scan",
+        "raw_text": "{\"answer\":\"111\"}",
+        "extracted": "111",
+        "valid_json": true,
+        "gold": "111",
+        "correct": true,
+        "tokens": 7,
+        "forced_tokens": 4,
+        "gpu_calls": 4,
+        "spill_handles_loaded": [],
+        "pos_end": 3046,
+        "wall_ms": 91.4
+      },
+      {
+        "qid": "Q05",
+        "phase": "spill_single",
+        "raw_text": "{\"answer\":\"llb_gm_allows\"}",
+        "extracted": "llb_gm_allows",
+        "valid_json": true,
+        "gold": "llb_gm_allows",
+        "correct": true,
+        "tokens": 10,
+        "forced_tokens": 4,
+        "gpu_calls": 7,
+        "spill_handles_loaded": [
+          3
+        ],
+        "routed_files": [
+          "host/llb_grammar.h"
+        ],
+        "pos_end": 1903,
+        "wall_ms": 415.26
+      },
+      {
+        "qid": "Q06",
+        "phase": "spill_single",
+        "raw_text": "{\"answer\":\"128\"}",
+        "extracted": "128",
+        "valid_json": true,
+        "gold": "128",
+        "correct": true,
+        "tokens": 7,
+        "forced_tokens": 4,
+        "gpu_calls": 4,
+        "spill_handles_loaded": [
+          6
+        ],
+        "routed_files": [
+          "host/llb_banks_impl.h"
+        ],
+        "pos_end": 4272,
+        "wall_ms": 921.51
+      },
+      {
+        "qid": "Q07",
+        "phase": "spill_single",
+        "raw_text": "{\"answer\":\"-4\"}",
+        "extracted": "-4",
+        "valid_json": true,
+        "gold": "-4",
+        "correct": true,
+        "tokens": 6,
+        "forced_tokens": 4,
+        "gpu_calls": 3,
+        "spill_handles_loaded": [
+          9
+        ],
+        "routed_files": [
+          "host/llb_minsky_jump.h"
+        ],
+        "pos_end": 1992,
+        "wall_ms": 410.75
+      },
+      {
+        "qid": "Q08",
+        "phase": "spill_single",
+        "raw_text": "{\"answer\":\"LLB_Q4_CUH_PATH\"}",
+        "extracted": "LLB_Q4_CUH_PATH",
+        "valid_json": true,
+        "gold": "LLB_Q4_CUH_PATH",
+        "correct": true,
+        "tokens": 11,
+        "forced_tokens": 4,
+        "gpu_calls": 8,
+        "spill_handles_loaded": [
+          10
+        ],
+        "routed_files": [
+          "host/llb_qwen4.h"
+        ],
+        "pos_end": 1685,
+        "wall_ms": 383.49
+      },
+      {
+        "qid": "Q09",
+        "phase": "spill_cross_file",
+        "raw_text": "{\"answer\":\"llb_gv_set_eog\"}",
+        "extracted": "llb_gv_set_eog",
+        "valid_json": true,
+        "gold": "llb_gv_set_eog",
+        "correct": true,
+        "tokens": 11,
+        "forced_tokens": 4,
+        "gpu_calls": 8,
+        "spill_handles_loaded": [
+          2,
+          3
+        ],
+        "routed_files": [
+          "tools/sys1dual/serve_structured.h",
+          "host/llb_grammar.h"
+        ],
+        "pos_end": 2604,
+        "wall_ms": 611.23
+      },
+      {
+        "qid": "Q10",
+        "phase": "spill_cross_file",
+        "raw_text": "{\"answer\":\"272\"}",
+        "extracted": "272",
+        "valid_json": true,
+        "gold": "272",
+        "correct": true,
+        "tokens": 7,
+        "forced_tokens": 4,
+        "gpu_calls": 4,
+        "spill_handles_loaded": [
+          5,
+          6
+        ],
+        "routed_files": [
+          "host/llb_kv_impl.h",
+          "host/llb_banks_impl.h"
+        ],
+        "pos_end": 7336,
+        "wall_ms": 1627.12
+      },
+      {
+        "qid": "Q11",
+        "phase": "spill_cross_file",
+        "raw_text": "{\"answer\":\"LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG\"}",
+        "extracted": "LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG",
+        "valid_json": true,
+        "gold": "LLB_MR_ERR_BAD_REG / LLB_MJ_ERR_REG",
+        "correct": true,
+        "tokens": 17,
+        "forced_tokens": 4,
+        "gpu_calls": 14,
+        "spill_handles_loaded": [
+          8,
+          9
+        ],
+        "routed_files": [
+          "host/llb_minsky_reg.h",
+          "host/llb_minsky_jump.h"
+        ],
+        "pos_end": 3744,
+        "wall_ms": 894.4
+      },
+      {
+        "qid": "Q12",
+        "phase": "spill_cross_file",
+        "raw_text": "{\"answer\":\"640\"}",
+        "extracted": "640",
+        "valid_json": true,
+        "gold": "640",
+        "correct": true,
+        "tokens": 7,
+        "forced_tokens": 4,
+        "gpu_calls": 4,
+        "spill_handles_loaded": [
+          10,
+          12
+        ],
+        "routed_files": [
+          "host/llb_qwen4.h",
+          "host/llb_qwen4.cuh"
+        ],
+        "pos_end": 4386,
+        "wall_ms": 989.61
+      }
+    ]
+  }
+}

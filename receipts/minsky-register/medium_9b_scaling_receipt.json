@@ -1,0 +1,2929 @@
+{
+  "schema_version": "eureka-minsky-medium-9b-scaling-v1",
+  "generated_utc": "2026-12-14T16:57:53Z",
+  "owner_agent": "medium-9b-probe",
+  "hardware": "NVIDIA GeForce RTX 3090 (sm_86, 24,576 MiB VRAM, 24,121.19 MiB CUDA usable, co-resident desktop) + AMD Ryzen 7 7700X (32 GiB DDR5)",
+  "script_path": "tests/probe_qwen35_9b.py",
+  "log_path": "receipts/minsky-register/medium_9b_scaling_receipt.log",
+  "closed_form_laws": {
+    "N_branched_slab": "floor((VRAM_free - Reserve) / S_frame)",
+    "N_branched_perslot_vmm": "floor((VRAM_free - Reserve) / ceil_2MiB(S_frame))",
+    "N_active_dedicated_kv": "floor((VRAM_free - Reserve) / (W_active * B_kv + S_frame))",
+    "L_crossover_tokens": "S_frame / B_kv  (context length above which 1 VRAM stack frame beats 1 Flat KV cache)",
+    "Host_RAM_savings_pct": "(1 - S_frame_Q8_0 / S_frame_FP32) * 100",
+    "sweet_spot_mechanism": "Medium dense hybrids (Qwen3.5-9B) enjoy multiplicative leverage on 24 GiB consumer GPUs: both the numerator (VRAM_free = 15.6-15.9 GiB vs 2.0 GiB on 35B-IQ4_XS and 5.3 GiB on 27B) AND denominator (S_frame = 14.25 MiB vs 18.32 MiB on 35B and 42.00 MiB on 27B) move in its favor, unlocking 973 per-slot / 1,093 contiguous-slab VRAM-Q8_0 branches (~11-12x more than 35B-IQ4_XS) at 4,446 switches/sec while hitting an L_crossover of just 456 tokens (F16 KV) because Qwen3.5's 4 KV heads pay 32 KiB/tok vs Qwen4's 2 KV heads + indexer (26.25 KiB/tok).",
+    "honest_boundaries_and_caveats": [
+      "End-to-end LLM forward-pass KL divergence under Q8_0 snapshots is silicon-verified on Qwen4-35B-A3B (Leg 1 receipt: step0_kl=1.41e-6, 32/32 greedy). On Qwen3.5-9B, we verified bit-exact CUDA-vs-CPU Q8_0 pack/unpack parity (0 diff bytes/floats), FP64 tensor SNR 39.20 dB (cos=0.999940), compute-sanitizer 0 errors, real 5.45 GiB weight load + cuMemAlloc capacity, 4,446 switches/s kernel throughput, and live llb-engine pp/tg speeds; wiring Q8_0 snapshots directly into engine_qwen35_gpu.bend/host/llb_banks_impl.h for end-to-end 9B logit-KL verification remains future work (dense 9B lacks 256-expert MoE routing cliffs, so stability is expected to be at least as smooth as 35B-A3B).",
+      "Per-slot cuMemAlloc on RTX 3090 enforces 2 MiB CUDA VMM page granularity: 14.25 MiB rounds to 16.00 MiB (+12.28% page tax), reducing max frames from 1,093 (real contiguous-slab cuMemAlloc) to 973 (per-slot cuMemAlloc). A contiguous slab pool recovers all +120 slots with zero OOM.",
+      "80 GiB H100, 128 GiB Unified Memory, 4B/27B RTX 3090 rows, Q4 compression floor, and Tier-2 NVMe hibernation numbers are explicitly labeled ANALYTICAL extrapolations from exact GGUF byte geometry \u2014 never conflated with measured RTX 3090 silicon counts.",
+      "HOST-Q8_0 (2.64 ms vs 4.18 ms HOST-FP32 = 1.58x faster) uses single-layer 0.53 MiB VRAM staging (48 small PCIe DMA ops/push matching host/llb_minsky_reg.h); a 1-frame (14.25 MiB) staging buffer would approach raw PCIe Gen4x16 bandwidth (~1.2 ms)."
+    ]
+  },
+  "gguf_architecture_audit": {
+    "qwen35_4b_q4_k_m": {
+      "id": "qwen35_4b_q4_k_m",
+      "label": "Qwen3.5-4B (Q4_K_M)",
+      "scale_group": "4B",
+      "topology": "dense_hybrid",
+      "gguf_path": "/mnt/storage/Models/eureka/Qwen3.5-4B-Q4_K_M.gguf",
+      "gguf_realpath": "/mnt/storage/Models/eureka/Qwen3.5-4B-Q4_K_M.gguf",
+      "ple_shard_realpath": null,
+      "gguf_version": 3,
+      "n_tensors_shard1": 426,
+      "data_offset_bytes": 10968224,
+      "vram_weight_file_bytes": 2740937888,
+      "vram_weight_file_gib": 2.5527,
+      "vram_weight_payload_bytes": 2729969664,
+      "vram_weight_payload_mib": 2603.5,
+      "ple_nvme_shard_bytes": 0,
+      "ple_nvme_shard_gib": 0.0,
+      "total_disk_bytes": 2740937888,
+      "total_disk_gib": 2.5527,
+      "architecture": "qwen35",
+      "context_length_native": 262144,
+      "n_layer_total": 32,
+      "n_layer_trunk": 32,
+      "n_gdn_layers": 24,
+      "n_full_attn_layers": 8,
+      "full_attention_interval": 4,
+      "n_ple_layers": 0,
+      "n_indexer_layers": 0,
+      "n_embd": 2560,
+      "n_ff": 9216,
+      "n_head": 16,
+      "n_head_kv": 4,
+      "head_dim": 256,
+      "ssm_d_state": 128,
+      "ssm_dt_rank": 32,
+      "ssm_n_group": 16,
+      "ssm_d_inner": 4096,
+      "ssm_d_conv": 4,
+      "conv_dim": 8192,
+      "conv1d_weight_verified_shape": [
+        4,
+        8192
+      ],
+      "gdn_S_elems_per_layer": 524288,
+      "gdn_S_elems_total": 12582912,
+      "gdn_conv_elems_per_layer": 32768,
+      "gdn_conv_elems_total": 786432,
+      "kv_cache": {
+        "f16_pure_bytes_per_tok": 32768,
+        "q8_0_pure_bytes_per_tok": 17408,
+        "indexer_bytes_per_tok": 0,
+        "f16_total_bytes_per_tok": 32768,
+        "f16_total_kib_per_tok": 32.0,
+        "q8_0_total_bytes_per_tok": 17408,
+        "q8_0_total_kib_per_tok": 17.0,
+        "f16": {
+          "flat_4k_mib": 128.0,
+          "flat_16k_mib": 512.0,
+          "flat_32k_mib": 1024.0,
+          "flat_64k_mib": 2048.0,
+          "flat_128k_mib": 4096.0
+        },
+        "q8_0": {
+          "flat_4k_mib": 68.0,
+          "flat_16k_mib": 272.0,
+          "flat_32k_mib": 544.0,
+          "flat_64k_mib": 1088.0,
+          "flat_128k_mib": 2176.0
+        }
+      },
+      "snapshot_frame": {
+        "fp32_bytes": 53477376,
+        "fp32_mib": 51.0,
+        "fp16_bytes": 26738688,
+        "fp16_mib": 25.5,
+        "fp16_compression_x": 2.0,
+        "fp16_savings_pct": 50.0,
+        "q8_0_bytes": 14942208,
+        "q8_0_mib": 14.25,
+        "q8_0_gdn_S_mib": 12.75,
+        "q8_0_gdn_conv_fp16_mib": 1.5,
+        "q8_0_ple_plus_idx_mib": 0.0,
+        "q8_0_compression_x": 3.5789,
+        "q8_0_savings_pct": 72.06,
+        "q4_theoretical_floor_bytes": 8650752,
+        "q4_theoretical_floor_mib": 8.25,
+        "q4_theoretical_floor_note": "Theoretical Q4_0 block-32 (18B/32) floor on gdn_S + FP16 conv; NOT KL-validated.",
+        "cuda_vmm_2mib_rounded_mib": {
+          "fp32": 52.0,
+          "fp16": 26.0,
+          "q8_0": 16.0,
+          "q8_0_perslot_vmm_tax_pct": 12.28
+        }
+      },
+      "crossover_tokens": {
+        "f16_kv": {
+          "fp32_frame": 1632.0,
+          "fp16_frame": 816.0,
+          "q8_0_frame": 456.0,
+          "q4_floor_theoretical": 264.0
+        },
+        "q8_0_kv": {
+          "fp32_frame": 3072.0,
+          "fp16_frame": 1536.0,
+          "q8_0_frame": 858.35,
+          "q4_floor_theoretical": 496.94
+        }
+      }
+    },
+    "qwen35_9b_q4_k_m": {
+      "id": "qwen35_9b_q4_k_m",
+      "label": "Qwen3.5-9B (Q4_K_M)",
+      "scale_group": "9B",
+      "topology": "dense_hybrid",
+      "gguf_path": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+      "gguf_realpath": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+      "ple_shard_realpath": null,
+      "gguf_version": 3,
+      "n_tensors_shard1": 427,
+      "data_offset_bytes": 10968160,
+      "vram_weight_file_bytes": 5866120288,
+      "vram_weight_file_gib": 5.4633,
+      "vram_weight_payload_bytes": 5855152128,
+      "vram_weight_payload_mib": 5583.91,
+      "ple_nvme_shard_bytes": 0,
+      "ple_nvme_shard_gib": 0.0,
+      "total_disk_bytes": 5866120288,
+      "total_disk_gib": 5.4633,
+      "architecture": "qwen35",
+      "context_length_native": 262144,
+      "n_layer_total": 32,
+      "n_layer_trunk": 32,
+      "n_gdn_layers": 24,
+      "n_full_attn_layers": 8,
+      "full_attention_interval": 4,
+      "n_ple_layers": 0,
+      "n_indexer_layers": 0,
+      "n_embd": 4096,
+      "n_ff": 12288,
+      "n_head": 16,
+      "n_head_kv": 4,
+      "head_dim": 256,
+      "ssm_d_state": 128,
+      "ssm_dt_rank": 32,
+      "ssm_n_group": 16,
+      "ssm_d_inner": 4096,
+      "ssm_d_conv": 4,
+      "conv_dim": 8192,
+      "conv1d_weight_verified_shape": [
+        4,
+        8192
+      ],
+      "gdn_S_elems_per_layer": 524288,
+      "gdn_S_elems_total": 12582912,
+      "gdn_conv_elems_per_layer": 32768,
+      "gdn_conv_elems_total": 786432,
+      "kv_cache": {
+        "f16_pure_bytes_per_tok": 32768,
+        "q8_0_pure_bytes_per_tok": 17408,
+        "indexer_bytes_per_tok": 0,
+        "f16_total_bytes_per_tok": 32768,
+        "f16_total_kib_per_tok": 32.0,
+        "q8_0_total_bytes_per_tok": 17408,
+        "q8_0_total_kib_per_tok": 17.0,
+        "f16": {
+          "flat_4k_mib": 128.0,
+          "flat_16k_mib": 512.0,
+          "flat_32k_mib": 1024.0,
+          "flat_64k_mib": 2048.0,
+          "flat_128k_mib": 4096.0
+        },
+        "q8_0": {
+          "flat_4k_mib": 68.0,
+          "flat_16k_mib": 272.0,
+          "flat_32k_mib": 544.0,
+          "flat_64k_mib": 1088.0,
+          "flat_128k_mib": 2176.0
+        }
+      },
+      "snapshot_frame": {
+        "fp32_bytes": 53477376,
+        "fp32_mib": 51.0,
+        "fp16_bytes": 26738688,
+        "fp16_mib": 25.5,
+        "fp16_compression_x": 2.0,
+        "fp16_savings_pct": 50.0,
+        "q8_0_bytes": 14942208,
+        "q8_0_mib": 14.25,
+        "q8_0_gdn_S_mib": 12.75,
+        "q8_0_gdn_conv_fp16_mib": 1.5,
+        "q8_0_ple_plus_idx_mib": 0.0,
+        "q8_0_compression_x": 3.5789,
+        "q8_0_savings_pct": 72.06,
+        "q4_theoretical_floor_bytes": 8650752,
+        "q4_theoretical_floor_mib": 8.25,
+        "q4_theoretical_floor_note": "Theoretical Q4_0 block-32 (18B/32) floor on gdn_S + FP16 conv; NOT KL-validated.",
+        "cuda_vmm_2mib_rounded_mib": {
+          "fp32": 52.0,
+          "fp16": 26.0,
+          "q8_0": 16.0,
+          "q8_0_perslot_vmm_tax_pct": 12.28
+        }
+      },
+      "crossover_tokens": {
+        "f16_kv": {
+          "fp32_frame": 1632.0,
+          "fp16_frame": 816.0,
+          "q8_0_frame": 456.0,
+          "q4_floor_theoretical": 264.0
+        },
+        "q8_0_kv": {
+          "fp32_frame": 3072.0,
+          "fp16_frame": 1536.0,
+          "q8_0_frame": 858.35,
+          "q4_floor_theoretical": 496.94
+        }
+      }
+    },
+    "qwen35_27b_q4_k_m": {
+      "id": "qwen35_27b_q4_k_m",
+      "label": "Qwen3.5-27B (Q4_K_M)",
+      "scale_group": "27B",
+      "topology": "dense_hybrid",
+      "gguf_path": "/home/omen/hf-models/qwen35-27b/Qwen3.5-27B-Q4_K_M.gguf",
+      "gguf_realpath": "/mnt/storage/Models/big/Qwen3.5-27B-Q4_K_M.gguf",
+      "ple_shard_realpath": null,
+      "gguf_version": 3,
+      "n_tensors_shard1": 851,
+      "data_offset_bytes": 10993568,
+      "vram_weight_file_bytes": 16740812704,
+      "vram_weight_file_gib": 15.5911,
+      "vram_weight_payload_bytes": 16729819136,
+      "vram_weight_payload_mib": 15954.8,
+      "ple_nvme_shard_bytes": 0,
+      "ple_nvme_shard_gib": 0.0,
+      "total_disk_bytes": 16740812704,
+      "total_disk_gib": 15.5911,
+      "architecture": "qwen35",
+      "context_length_native": 262144,
+      "n_layer_total": 64,
+      "n_layer_trunk": 64,
+      "n_gdn_layers": 48,
+      "n_full_attn_layers": 16,
+      "full_attention_interval": 4,
+      "n_ple_layers": 0,
+      "n_indexer_layers": 0,
+      "n_embd": 5120,
+      "n_ff": 17408,
+      "n_head": 24,
+      "n_head_kv": 4,
+      "head_dim": 256,
+      "ssm_d_state": 128,
+      "ssm_dt_rank": 48,
+      "ssm_n_group": 16,
+      "ssm_d_inner": 6144,
+      "ssm_d_conv": 4,
+      "conv_dim": 10240,
+      "conv1d_weight_verified_shape": [
+        4,
+        10240
+      ],
+      "gdn_S_elems_per_layer": 786432,
+      "gdn_S_elems_total": 37748736,
+      "gdn_conv_elems_per_layer": 40960,
+      "gdn_conv_elems_total": 1966080,
+      "kv_cache": {
+        "f16_pure_bytes_per_tok": 65536,
+        "q8_0_pure_bytes_per_tok": 34816,
+        "indexer_bytes_per_tok": 0,
+        "f16_total_bytes_per_tok": 65536,
+        "f16_total_kib_per_tok": 64.0,
+        "q8_0_total_bytes_per_tok": 34816,
+        "q8_0_total_kib_per_tok": 34.0,
+        "f16": {
+          "flat_4k_mib": 256.0,
+          "flat_16k_mib": 1024.0,
+          "flat_32k_mib": 2048.0,
+          "flat_64k_mib": 4096.0,
+          "flat_128k_mib": 8192.0
+        },
+        "q8_0": {
+          "flat_4k_mib": 136.0,
+          "flat_16k_mib": 544.0,
+          "flat_32k_mib": 1088.0,
+          "flat_64k_mib": 2176.0,
+          "flat_128k_mib": 4352.0
+        }
+      },
+      "snapshot_frame": {
+        "fp32_bytes": 158859264,
+        "fp32_mib": 151.5,
+        "fp16_bytes": 79429632,
+        "fp16_mib": 75.75,
+        "fp16_compression_x": 2.0,
+        "fp16_savings_pct": 50.0,
+        "q8_0_bytes": 44040192,
+        "q8_0_mib": 42.0,
+        "q8_0_gdn_S_mib": 38.25,
+        "q8_0_gdn_conv_fp16_mib": 3.75,
+        "q8_0_ple_plus_idx_mib": 0.0,
+        "q8_0_compression_x": 3.6071,
+        "q8_0_savings_pct": 72.28,
+        "q4_theoretical_floor_bytes": 25165824,
+        "q4_theoretical_floor_mib": 24.0,
+        "q4_theoretical_floor_note": "Theoretical Q4_0 block-32 (18B/32) floor on gdn_S + FP16 conv; NOT KL-validated.",
+        "cuda_vmm_2mib_rounded_mib": {
+          "fp32": 152.0,
+          "fp16": 76.0,
+          "q8_0": 42.0,
+          "q8_0_perslot_vmm_tax_pct": 0.0
+        }
+      },
+      "crossover_tokens": {
+        "f16_kv": {
+          "fp32_frame": 2424.0,
+          "fp16_frame": 1212.0,
+          "q8_0_frame": 672.0,
+          "q4_floor_theoretical": 384.0
+        },
+        "q8_0_kv": {
+          "fp32_frame": 4562.82,
+          "fp16_frame": 2281.41,
+          "q8_0_frame": 1264.94,
+          "q4_floor_theoretical": 722.82
+        }
+      }
+    },
+    "qwen4_35b_a3b_ud_iq4_xs": {
+      "id": "qwen4_35b_a3b_ud_iq4_xs",
+      "label": "Qwen4-35B-A3B (UD-IQ4_XS)",
+      "scale_group": "35B-A3B",
+      "topology": "moe_hybrid_ple_qsa",
+      "gguf_path": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "gguf_realpath": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf",
+      "ple_shard_realpath": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf",
+      "gguf_version": 3,
+      "n_tensors_shard1": 911,
+      "data_offset_bytes": 11006560,
+      "vram_weight_file_bytes": 20516282464,
+      "vram_weight_file_gib": 19.1073,
+      "vram_weight_payload_bytes": 20505275904,
+      "vram_weight_payload_mib": 19555.35,
+      "ple_nvme_shard_bytes": 11520258240,
+      "ple_nvme_shard_gib": 10.7291,
+      "total_disk_bytes": 32036540704,
+      "total_disk_gib": 29.8364,
+      "architecture": "qwen4exp",
+      "context_length_native": 1048576,
+      "n_layer_total": 41,
+      "n_layer_trunk": 40,
+      "n_gdn_layers": 30,
+      "n_full_attn_layers": 10,
+      "full_attention_interval": 4,
+      "n_ple_layers": 1,
+      "n_indexer_layers": 10,
+      "n_embd": 2048,
+      "n_ff": 512,
+      "n_head": 16,
+      "n_head_kv": 2,
+      "head_dim": 256,
+      "ssm_d_state": 128,
+      "ssm_dt_rank": 32,
+      "ssm_n_group": 16,
+      "ssm_d_inner": 4096,
+      "ssm_d_conv": 4,
+      "conv_dim": 8192,
+      "conv1d_weight_verified_shape": [
+        4,
+        8192
+      ],
+      "gdn_S_elems_per_layer": 524288,
+      "gdn_S_elems_total": 15728640,
+      "gdn_conv_elems_per_layer": 32768,
+      "gdn_conv_elems_total": 983040,
+      "kv_cache": {
+        "f16_pure_bytes_per_tok": 20480,
+        "q8_0_pure_bytes_per_tok": 10880,
+        "indexer_bytes_per_tok": 6400,
+        "f16_total_bytes_per_tok": 26880,
+        "f16_total_kib_per_tok": 26.25,
+        "q8_0_total_bytes_per_tok": 17280,
+        "q8_0_total_kib_per_tok": 16.875,
+        "f16": {
+          "flat_4k_mib": 105.0,
+          "flat_16k_mib": 420.0,
+          "flat_32k_mib": 840.0,
+          "flat_64k_mib": 1680.0,
+          "flat_128k_mib": 3360.0
+        },
+        "q8_0": {
+          "flat_4k_mib": 67.5,
+          "flat_16k_mib": 270.0,
+          "flat_32k_mib": 540.0,
+          "flat_64k_mib": 1080.0,
+          "flat_128k_mib": 2160.0
+        }
+      },
+      "snapshot_frame": {
+        "fp32_bytes": 67376128,
+        "fp32_mib": 64.2549,
+        "fp16_bytes": 33952768,
+        "fp16_mib": 32.3799,
+        "fp16_compression_x": 1.9844,
+        "fp16_savings_pct": 49.61,
+        "q8_0_bytes": 19207168,
+        "q8_0_mib": 18.3174,
+        "q8_0_gdn_S_mib": 15.9375,
+        "q8_0_gdn_conv_fp16_mib": 1.875,
+        "q8_0_ple_plus_idx_mib": 0.5049,
+        "q8_0_compression_x": 3.5079,
+        "q8_0_savings_pct": 71.49,
+        "q4_theoretical_floor_bytes": 11342848,
+        "q4_theoretical_floor_mib": 10.8174,
+        "q4_theoretical_floor_note": "Theoretical Q4_0 block-32 (18B/32) floor on gdn_S + FP16 conv; NOT KL-validated.",
+        "cuda_vmm_2mib_rounded_mib": {
+          "fp32": 66.0,
+          "fp16": 34.0,
+          "q8_0": 20.0,
+          "q8_0_perslot_vmm_tax_pct": 9.19
+        }
+      },
+      "crossover_tokens": {
+        "f16_kv": {
+          "fp32_frame": 2506.55,
+          "fp16_frame": 1263.12,
+          "q8_0_frame": 714.55,
+          "q4_floor_theoretical": 421.98
+        },
+        "q8_0_kv": {
+          "fp32_frame": 3899.08,
+          "fp16_frame": 1964.86,
+          "q8_0_frame": 1111.53,
+          "q4_floor_theoretical": 656.41
+        }
+      }
+    },
+    "qwen4_35b_a3b_ud_iq2_m": {
+      "id": "qwen4_35b_a3b_ud_iq2_m",
+      "label": "Qwen4-35B-A3B (UD-IQ2_M)",
+      "scale_group": "35B-A3B",
+      "topology": "moe_hybrid_ple_qsa",
+      "gguf_path": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
+      "gguf_realpath": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf",
+      "ple_shard_realpath": "/home/omen/hf-models/qwen4-35b-a3b/UD-IQ2_M/Qwen4-35B-A3B-UD-IQ2_M-00002-of-00002.gguf",
+      "gguf_version": 3,
+      "n_tensors_shard1": 911,
+      "data_offset_bytes": 11006560,
+      "vram_weight_file_bytes": 15092736096,
+      "vram_weight_file_gib": 14.0562,
+      "vram_weight_payload_bytes": 15081729536,
+      "vram_weight_payload_mib": 14383.06,
+      "ple_nvme_shard_bytes": 11520258240,
+      "ple_nvme_shard_gib": 10.7291,
+      "total_disk_bytes": 26612994336,
+      "total_disk_gib": 24.7853,
+      "architecture": "qwen4exp",
+      "context_length_native": 1048576,
+      "n_layer_total": 41,
+      "n_layer_trunk": 40,
+      "n_gdn_layers": 30,
+      "n_full_attn_layers": 10,
+      "full_attention_interval": 4,
+      "n_ple_layers": 1,
+      "n_indexer_layers": 10,
+      "n_embd": 2048,
+      "n_ff": 512,
+      "n_head": 16,
+      "n_head_kv": 2,
+      "head_dim": 256,
+      "ssm_d_state": 128,
+      "ssm_dt_rank": 32,
+      "ssm_n_group": 16,
+      "ssm_d_inner": 4096,
+      "ssm_d_conv": 4,
+      "conv_dim": 8192,
+      "conv1d_weight_verified_shape": [
+        4,
+        8192
+      ],
+      "gdn_S_elems_per_layer": 524288,
+      "gdn_S_elems_total": 15728640,
+      "gdn_conv_elems_per_layer": 32768,
+      "gdn_conv_elems_total": 983040,
+      "kv_cache": {
+        "f16_pure_bytes_per_tok": 20480,
+        "q8_0_pure_bytes_per_tok": 10880,
+        "indexer_bytes_per_tok": 6400,
+        "f16_total_bytes_per_tok": 26880,
+        "f16_total_kib_per_tok": 26.25,
+        "q8_0_total_bytes_per_tok": 17280,
+        "q8_0_total_kib_per_tok": 16.875,
+        "f16": {
+          "flat_4k_mib": 105.0,
+          "flat_16k_mib": 420.0,
+          "flat_32k_mib": 840.0,
+          "flat_64k_mib": 1680.0,
+          "flat_128k_mib": 3360.0
+        },
+        "q8_0": {
+          "flat_4k_mib": 67.5,
+          "flat_16k_mib": 270.0,
+          "flat_32k_mib": 540.0,
+          "flat_64k_mib": 1080.0,
+          "flat_128k_mib": 2160.0
+        }
+      },
+      "snapshot_frame": {
+        "fp32_bytes": 67376128,
+        "fp32_mib": 64.2549,
+        "fp16_bytes": 33952768,
+        "fp16_mib": 32.3799,
+        "fp16_compression_x": 1.9844,
+        "fp16_savings_pct": 49.61,
+        "q8_0_bytes": 19207168,
+        "q8_0_mib": 18.3174,
+        "q8_0_gdn_S_mib": 15.9375,
+        "q8_0_gdn_conv_fp16_mib": 1.875,
+        "q8_0_ple_plus_idx_mib": 0.5049,
+        "q8_0_compression_x": 3.5079,
+        "q8_0_savings_pct": 71.49,
+        "q4_theoretical_floor_bytes": 11342848,
+        "q4_theoretical_floor_mib": 10.8174,
+        "q4_theoretical_floor_note": "Theoretical Q4_0 block-32 (18B/32) floor on gdn_S + FP16 conv; NOT KL-validated.",
+        "cuda_vmm_2mib_rounded_mib": {
+          "fp32": 66.0,
+          "fp16": 34.0,
+          "q8_0": 20.0,
+          "q8_0_perslot_vmm_tax_pct": 9.19
+        }
+      },
+      "crossover_tokens": {
+        "f16_kv": {
+          "fp32_frame": 2506.55,
+          "fp16_frame": 1263.12,
+          "q8_0_frame": 714.55,
+          "q4_floor_theoretical": 421.98
+        },
+        "q8_0_kv": {
+          "fp32_frame": 3899.08,
+          "fp16_frame": 1964.86,
+          "q8_0_frame": 1111.53,
+          "q4_floor_theoretical": 656.41
+        }
+      }
+    }
+  },
+  "measured_rtx3090_silicon": {
+    "cpu_sanitizers_clang_asan_ubsan": {
+      "command": "clang -O2 -std=gnu11 -Wall -Wextra -Werror -DM9B_CPU_ONLY -fsanitize=address,undefined -fno-sanitize-recover=all",
+      "warnings": 0,
+      "errors": 0,
+      "leaks": 0,
+      "oracle_pass": true
+    },
+    "cuda_memcheck": {
+      "log_path": "/tmp/eureka-minsky-build/m9b/m9b_memcheck.log",
+      "errors": 0,
+      "smoke_pass": true,
+      "pass": true
+    },
+    "qwen35_9b_live_llb_engine": {
+      "binary": "/var/tmp/eureka-rel-out/gpu/llb-engine",
+      "model": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+      "kv_type": "f16",
+      "speculative_decoding": "LLB_SPEC=0 (pure 1-tok/step autoregressive decode)",
+      "desktop_idle_used_mib": 1160,
+      "peak_total_gpu_used_mib": 7406,
+      "peak_total_gpu_free_mib": 16716,
+      "engine_delta_over_desktop_mib": 6246,
+      "pp256_tg64": {
+        "prompt_tokens": 256,
+        "decode_steps_requested": 64,
+        "decode_tokens_timed": 63,
+        "load_ms": 2646,
+        "shape_line": "d_model 4096 d_ff 12288 heads 16 kv 4 layers 32 lin 16/32 sd 128 eps 1e-06 rope 1e+07/64 kv_cap 319 (dT 9) kv=f16(2048B) yarn=1.00(ms=1.0000) mode=fast turbo=on spec=6",
+        "pp_total_ms": 87,
+        "pp_total_tps": 2942.53,
+        "pp_batch_tokens": 254,
+        "pp_batch_ms": 84,
+        "pp_batch_tps": 3023.81,
+        "tg_ms": 507,
+        "tg_ms_per_tok": 8.048,
+        "tg_tps": 124.26,
+        "turbo_graph_replays": 62,
+        "wall_ms": 3242,
+        "effective_weight_bw_gbps": 727.56
+      },
+      "pp512_tg128": {
+        "prompt_tokens": 512,
+        "decode_steps_requested": 128,
+        "decode_tokens_timed": 127,
+        "load_ms": 2227,
+        "shape_line": "d_model 4096 d_ff 12288 heads 16 kv 4 layers 32 lin 16/32 sd 128 eps 1e-06 rope 1e+07/64 kv_cap 639 (dT 10) kv=f16(2048B) yarn=1.00(ms=1.0000) mode=fast turbo=on spec=6",
+        "pp_total_ms": 148,
+        "pp_total_tps": 3459.46,
+        "pp_batch_tokens": 510,
+        "pp_batch_ms": 145,
+        "pp_batch_tps": 3517.24,
+        "tg_ms": 1022,
+        "tg_ms_per_tok": 8.047,
+        "tg_tps": 124.27,
+        "turbo_graph_replays": 126,
+        "wall_ms": 3401,
+        "effective_weight_bw_gbps": 727.6
+      },
+      "pp256_tg512": {
+        "prompt_tokens": 256,
+        "decode_steps_requested": 512,
+        "decode_tokens_timed": 511,
+        "load_ms": 2409,
+        "shape_line": "d_model 4096 d_ff 12288 heads 16 kv 4 layers 32 lin 16/32 sd 128 eps 1e-06 rope 1e+07/64 kv_cap 767 (dT 10) kv=f16(2048B) yarn=1.00(ms=1.0000) mode=fast turbo=on spec=6",
+        "pp_total_ms": 88,
+        "pp_total_tps": 2909.09,
+        "pp_batch_tokens": 254,
+        "pp_batch_ms": 84,
+        "pp_batch_tps": 3023.81,
+        "tg_ms": 4128,
+        "tg_ms_per_tok": 8.078,
+        "tg_tps": 123.79,
+        "turbo_graph_replays": 510,
+        "wall_ms": 6627,
+        "effective_weight_bw_gbps": 724.8
+      },
+      "llb_banks_impl_snapshot_equivalence_note": "host/llb_banks_impl.h pfx_take/pfx_restore snapshots FP32 (pass_S + pass_b) via cuMemcpyDtoDAsync = 51.00 MiB on Qwen3.5-9B, matching our measured vram_fp32 D2D push=0.2063 ms / pop=0.2060 ms (0.4119 ms round-trip). Compressing those snapshots to Q8_0 (14.25 MiB) cuts memory 3.58x AND cuts round-trip latency 1.83x to 0.2249 ms."
+    },
+    "qwen35_9b_cuda_probe_ctx16384": {
+      "cpu_oracle": {
+        "gdn_S_elems": 524288,
+        "gdn_conv_elems": 32768,
+        "f16_rel_l2": 0.0002098493,
+        "f16_snr_db": 73.56,
+        "f16_cos": 0.999999978,
+        "q8_0_rel_l2": 0.01099517,
+        "q8_0_snr_db": 39.18,
+        "q8_0_cos": 0.9999395567,
+        "conv_f16_rel_l2": 0.0002142821,
+        "conv_f16_cos": 0.999999977,
+        "edge_nonfinite_f16": 0,
+        "edge_nonfinite_q8": 0,
+        "pass": 1
+      },
+      "gpu_oracle": {
+        "n_gdn_layers": 24,
+        "gdn_S_elems_per_layer": 524288,
+        "gdn_conv_elems_per_layer": 32768,
+        "f16_pack_diff_bytes": 0,
+        "f16_unpack_diff_elems": 0,
+        "q8_0_pack_diff_bytes": 0,
+        "q8_0_unpack_diff_elems": 0,
+        "conv_f16_pack_diff_bytes": 0,
+        "f16_rel_l2": 0.0002112948,
+        "f16_snr_db": 73.5,
+        "f16_cos": 0.9999999777,
+        "q8_0_rel_l2": 0.01096958,
+        "q8_0_snr_db": 39.2,
+        "q8_0_cos": 0.9999398418,
+        "conv_f16_rel_l2": 0.0002039105,
+        "conv_f16_cos": 0.9999999792,
+        "edge_layer_tested": 1,
+        "pass": 1
+      },
+      "env": {
+        "device": "NVIDIA GeForce RTX 3090",
+        "sm": "sm_86",
+        "gguf": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+        "weight_payload_bytes": 5855152128,
+        "weight_payload_mib": 5583.91,
+        "weight_load_ms": 1291.02,
+        "weight_fnv64": "0x55f58b41dd0d91d4",
+        "ctx_cap": 16384,
+        "active_kv_f16_mib": 512.0,
+        "workspace_mib": 640.0,
+        "gdn_live_state_mib": 51.0,
+        "vram_total_mib": 24121.19,
+        "vram_free_before_load_mib": 22790.75,
+        "vram_used_after_load_mib": 8118.44,
+        "vram_free_after_load_mib": 16002.75,
+        "kv_f16_bytes_per_tok": 32768,
+        "kv_q8_0_bytes_per_tok": 17408,
+        "fp32_frame_bytes": 53477376,
+        "fp16_frame_bytes": 26738688,
+        "q8_0_frame_bytes": 14942208
+      },
+      "perslot": {
+        "flat_128k_kv_f16": {
+          "kind": "flat_128k_kv_f16",
+          "unit_bytes": 4294967296,
+          "unit_mib": 4096.0,
+          "real_max_frames": 3,
+          "total_alloc_mib": 12288.0,
+          "measured_vram_delta_mib": 12288.0,
+          "effective_mib_per_slot": 4096.0,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 3714.75,
+          "vram_free_restored_mib": 16002.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_64k_kv_f16": {
+          "kind": "flat_64k_kv_f16",
+          "unit_bytes": 2147483648,
+          "unit_mib": 2048.0,
+          "real_max_frames": 7,
+          "total_alloc_mib": 14336.0,
+          "measured_vram_delta_mib": 14336.0,
+          "effective_mib_per_slot": 2048.0,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 1666.75,
+          "vram_free_restored_mib": 16002.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_32k_kv_f16": {
+          "kind": "flat_32k_kv_f16",
+          "unit_bytes": 1073741824,
+          "unit_mib": 1024.0,
+          "real_max_frames": 15,
+          "total_alloc_mib": 15360.0,
+          "measured_vram_delta_mib": 15360.0,
+          "effective_mib_per_slot": 1024.0,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 642.75,
+          "vram_free_restored_mib": 16002.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_16k_kv_f16": {
+          "kind": "flat_16k_kv_f16",
+          "unit_bytes": 536870912,
+          "unit_mib": 512.0,
+          "real_max_frames": 30,
+          "total_alloc_mib": 15360.0,
+          "measured_vram_delta_mib": 15360.0,
+          "effective_mib_per_slot": 512.0,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 642.75,
+          "vram_free_restored_mib": 16002.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_128k_kv_q8": {
+          "kind": "flat_128k_kv_q8",
+          "unit_bytes": 2281701376,
+          "unit_mib": 2176.0,
+          "real_max_frames": 7,
+          "total_alloc_mib": 15232.0,
+          "measured_vram_delta_mib": 15232.0,
+          "effective_mib_per_slot": 2176.0,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 770.75,
+          "vram_free_restored_mib": 16002.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_64k_kv_q8": {
+          "kind": "flat_64k_kv_q8",
+          "unit_bytes": 1140850688,
+          "unit_mib": 1088.0,
+          "real_max_frames": 14,
+          "total_alloc_mib": 15232.0,
+          "measured_vram_delta_mib": 15232.0,
+          "effective_mib_per_slot": 1088.0,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 770.75,
+          "vram_free_restored_mib": 16002.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_32k_kv_q8": {
+          "kind": "flat_32k_kv_q8",
+          "unit_bytes": 570425344,
+          "unit_mib": 544.0,
+          "real_max_frames": 28,
+          "total_alloc_mib": 15232.0,
+          "measured_vram_delta_mib": 15232.0,
+          "effective_mib_per_slot": 544.0,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 770.75,
+          "vram_free_restored_mib": 16002.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_16k_kv_q8": {
+          "kind": "flat_16k_kv_q8",
+          "unit_bytes": 285212672,
+          "unit_mib": 272.0,
+          "real_max_frames": 57,
+          "total_alloc_mib": 15504.0,
+          "measured_vram_delta_mib": 15504.0,
+          "effective_mib_per_slot": 272.0,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 498.75,
+          "vram_free_restored_mib": 16002.75,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_fp32": {
+          "kind": "vram_fp32",
+          "unit_bytes": 53477376,
+          "unit_mib": 51.0,
+          "real_max_frames": 299,
+          "total_alloc_mib": 15249.0,
+          "measured_vram_delta_mib": 15538.0,
+          "effective_mib_per_slot": 51.9666,
+          "vram_free_before_mib": 16002.75,
+          "vram_free_after_mib": 464.75,
+          "vram_free_restored_mib": 16012.75,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_fp16": {
+          "kind": "vram_fp16",
+          "unit_bytes": 26738688,
+          "unit_mib": 25.5,
+          "real_max_frames": 599,
+          "total_alloc_mib": 15274.5,
+          "measured_vram_delta_mib": 15574.0,
+          "effective_mib_per_slot": 26.0,
+          "vram_free_before_mib": 16012.75,
+          "vram_free_after_mib": 438.75,
+          "vram_free_restored_mib": 16011.19,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_q8_0": {
+          "kind": "vram_q8_0",
+          "unit_bytes": 14942208,
+          "unit_mib": 14.25,
+          "real_max_frames": 973,
+          "total_alloc_mib": 13865.25,
+          "measured_vram_delta_mib": 15568.0,
+          "effective_mib_per_slot": 16.0,
+          "vram_free_before_mib": 16011.19,
+          "vram_free_after_mib": 443.19,
+          "vram_free_restored_mib": 16011.19,
+          "safety_headroom_mib": 256.0
+        },
+        "dedicated_4k_kv_f16_plus_q8_0": {
+          "kind": "dedicated_4k_kv_f16_plus_q8_0",
+          "unit_bytes": 149159936,
+          "unit_mib": 142.25,
+          "real_max_frames": 108,
+          "total_alloc_mib": 15363.0,
+          "measured_vram_delta_mib": 15552.0,
+          "effective_mib_per_slot": 144.0,
+          "vram_free_before_mib": 16011.19,
+          "vram_free_after_mib": 459.19,
+          "vram_free_restored_mib": 16011.19,
+          "safety_headroom_mib": 256.0
+        },
+        "dedicated_4k_kv_q8_plus_q8_0": {
+          "kind": "dedicated_4k_kv_q8_plus_q8_0",
+          "unit_bytes": 86245376,
+          "unit_mib": 82.25,
+          "real_max_frames": 185,
+          "total_alloc_mib": 15216.25,
+          "measured_vram_delta_mib": 15540.0,
+          "effective_mib_per_slot": 84.0,
+          "vram_free_before_mib": 16011.19,
+          "vram_free_after_mib": 471.19,
+          "vram_free_restored_mib": 16011.81,
+          "safety_headroom_mib": 256.0
+        }
+      },
+      "slab": {
+        "vram_fp32_slab": {
+          "kind": "vram_fp32_slab",
+          "unit_bytes": 53477376,
+          "unit_mib": 51.0,
+          "real_slab_max_frames": 305,
+          "slab_alloc_mib": 15555.0,
+          "measured_vram_delta_mib": 15556.0,
+          "vram_free_before_mib": 16011.81,
+          "vram_free_after_mib": 455.81,
+          "vram_free_restored_mib": 16011.81,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_fp16_slab": {
+          "kind": "vram_fp16_slab",
+          "unit_bytes": 26738688,
+          "unit_mib": 25.5,
+          "real_slab_max_frames": 610,
+          "slab_alloc_mib": 15555.0,
+          "measured_vram_delta_mib": 15556.0,
+          "vram_free_before_mib": 16011.81,
+          "vram_free_after_mib": 455.81,
+          "vram_free_restored_mib": 16011.81,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_q8_0_slab": {
+          "kind": "vram_q8_0_slab",
+          "unit_bytes": 14942208,
+          "unit_mib": 14.25,
+          "real_slab_max_frames": 1093,
+          "slab_alloc_mib": 15575.25,
+          "measured_vram_delta_mib": 15576.0,
+          "vram_free_before_mib": 16011.81,
+          "vram_free_after_mib": 435.81,
+          "vram_free_restored_mib": 16011.81,
+          "safety_headroom_mib": 256.0
+        },
+        "dedicated_4k_kv_f16_plus_q8_0_slab": {
+          "kind": "dedicated_4k_kv_f16_plus_q8_0_slab",
+          "unit_bytes": 149159936,
+          "unit_mib": 142.25,
+          "real_slab_max_frames": 109,
+          "slab_alloc_mib": 15505.25,
+          "measured_vram_delta_mib": 15506.0,
+          "vram_free_before_mib": 16011.81,
+          "vram_free_after_mib": 505.81,
+          "vram_free_restored_mib": 16011.81,
+          "safety_headroom_mib": 256.0
+        },
+        "dedicated_4k_kv_q8_plus_q8_0_slab": {
+          "kind": "dedicated_4k_kv_q8_plus_q8_0_slab",
+          "unit_bytes": 86245376,
+          "unit_mib": 82.25,
+          "real_slab_max_frames": 189,
+          "slab_alloc_mib": 15545.25,
+          "measured_vram_delta_mib": 15546.0,
+          "vram_free_before_mib": 16011.81,
+          "vram_free_after_mib": 465.81,
+          "vram_free_restored_mib": 16011.81,
+          "safety_headroom_mib": 256.0
+        }
+      },
+      "host_pinned": {
+        "kind": "host_q8_0",
+        "n_frames": 64,
+        "unit_mib": 14.25,
+        "pinned_host_q8_0_mib": 912.0,
+        "equivalent_host_fp32_mib": 3264.0,
+        "host_ram_saved_mib": 2352.0,
+        "host_ram_saved_pct": 72.06,
+        "stage_vram_mib": 0.5312,
+        "measured_vram_delta_mib": 2.0,
+        "ok": 1
+      },
+      "latency_rounds": [
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2068,
+          "pop_ms": 0.2051,
+          "push_pop_ms": 0.4119,
+          "switches_per_sec": 2428.03
+        },
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1034,
+          "pop_ms": 0.1037,
+          "push_pop_ms": 0.207,
+          "switches_per_sec": 4830.3
+        },
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.1252,
+          "pop_ms": 0.1018,
+          "push_pop_ms": 0.227,
+          "switches_per_sec": 4404.44
+        },
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1029,
+          "pop_ms": 2.0749,
+          "push_pop_ms": 4.1778,
+          "switches_per_sec": 239.36
+        },
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.3094,
+          "pop_ms": 1.334,
+          "push_pop_ms": 2.6435,
+          "switches_per_sec": 378.29
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.2937,
+          "pop_ms": 1.3368,
+          "push_pop_ms": 2.6305,
+          "switches_per_sec": 380.15
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1006,
+          "pop_ms": 2.0755,
+          "push_pop_ms": 4.1761,
+          "switches_per_sec": 239.46
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.126,
+          "pop_ms": 0.1027,
+          "push_pop_ms": 0.2287,
+          "switches_per_sec": 4372.82
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1036,
+          "pop_ms": 0.1036,
+          "push_pop_ms": 0.2071,
+          "switches_per_sec": 4827.63
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2065,
+          "pop_ms": 0.206,
+          "push_pop_ms": 0.4125,
+          "switches_per_sec": 2424.12
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2063,
+          "pop_ms": 0.2064,
+          "push_pop_ms": 0.4128,
+          "switches_per_sec": 2422.59
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1039,
+          "pop_ms": 0.1037,
+          "push_pop_ms": 0.2076,
+          "switches_per_sec": 4816.55
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.1259,
+          "pop_ms": 0.0991,
+          "push_pop_ms": 0.2249,
+          "switches_per_sec": 4445.8
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1012,
+          "pop_ms": 2.077,
+          "push_pop_ms": 4.1782,
+          "switches_per_sec": 239.34
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.3284,
+          "pop_ms": 1.3203,
+          "push_pop_ms": 2.6487,
+          "switches_per_sec": 377.54
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.3169,
+          "pop_ms": 1.3207,
+          "push_pop_ms": 2.6377,
+          "switches_per_sec": 379.13
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.0999,
+          "pop_ms": 2.0765,
+          "push_pop_ms": 4.1764,
+          "switches_per_sec": 239.44
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.1257,
+          "pop_ms": 0.0986,
+          "push_pop_ms": 0.2243,
+          "switches_per_sec": 4459.06
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1036,
+          "pop_ms": 0.1035,
+          "push_pop_ms": 0.2072,
+          "switches_per_sec": 4826.71
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2047,
+          "pop_ms": 0.2062,
+          "push_pop_ms": 0.4109,
+          "switches_per_sec": 2433.77
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.205,
+          "pop_ms": 0.2058,
+          "push_pop_ms": 0.4108,
+          "switches_per_sec": 2434.27
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1068,
+          "pop_ms": 0.1035,
+          "push_pop_ms": 0.2103,
+          "switches_per_sec": 4755.22
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.1249,
+          "pop_ms": 0.0986,
+          "push_pop_ms": 0.2235,
+          "switches_per_sec": 4475.06
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1012,
+          "pop_ms": 2.0767,
+          "push_pop_ms": 4.1779,
+          "switches_per_sec": 239.36
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.307,
+          "pop_ms": 1.3252,
+          "push_pop_ms": 2.6322,
+          "switches_per_sec": 379.91
+        }
+      ],
+      "latency_summary": {
+        "vram_fp32": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "vram_fp32",
+          "frame_bytes": 53477376,
+          "frame_mib": 51.0,
+          "push_ms_med": 0.2063,
+          "pop_ms_med": 0.206,
+          "push_pop_ms_med": 0.4119,
+          "switches_per_sec_med": 2428.03,
+          "effective_bw_gbps": 519.38
+        },
+        "vram_fp16": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "vram_fp16",
+          "frame_bytes": 26738688,
+          "frame_mib": 25.5,
+          "push_ms_med": 0.1036,
+          "pop_ms_med": 0.1036,
+          "push_pop_ms_med": 0.2072,
+          "switches_per_sec_med": 4826.71,
+          "effective_bw_gbps": 774.36
+        },
+        "vram_q8_0": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "vram_q8_0",
+          "frame_bytes": 14942208,
+          "frame_mib": 14.25,
+          "push_ms_med": 0.1257,
+          "pop_ms_med": 0.0991,
+          "push_pop_ms_med": 0.2249,
+          "switches_per_sec_med": 4445.8,
+          "effective_bw_gbps": 608.36
+        },
+        "host_fp32": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "host_fp32",
+          "frame_bytes": 53477376,
+          "frame_mib": 51.0,
+          "push_ms_med": 2.1012,
+          "pop_ms_med": 2.0765,
+          "push_pop_ms_med": 4.1778,
+          "switches_per_sec_med": 239.36,
+          "effective_bw_gbps": 51.2
+        },
+        "host_q8_0": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "host_q8_0",
+          "frame_bytes": 14942208,
+          "frame_mib": 14.25,
+          "push_ms_med": 1.3094,
+          "pop_ms_med": 1.3252,
+          "push_pop_ms_med": 2.6377,
+          "switches_per_sec_med": 379.13,
+          "effective_bw_gbps": 51.88
+        }
+      }
+    },
+    "qwen35_9b_cuda_probe_ctx8192": {
+      "cpu_oracle": {
+        "gdn_S_elems": 524288,
+        "gdn_conv_elems": 32768,
+        "f16_rel_l2": 0.0002098493,
+        "f16_snr_db": 73.56,
+        "f16_cos": 0.999999978,
+        "q8_0_rel_l2": 0.01099517,
+        "q8_0_snr_db": 39.18,
+        "q8_0_cos": 0.9999395567,
+        "conv_f16_rel_l2": 0.0002142821,
+        "conv_f16_cos": 0.999999977,
+        "edge_nonfinite_f16": 0,
+        "edge_nonfinite_q8": 0,
+        "pass": 1
+      },
+      "gpu_oracle": {
+        "n_gdn_layers": 24,
+        "gdn_S_elems_per_layer": 524288,
+        "gdn_conv_elems_per_layer": 32768,
+        "f16_pack_diff_bytes": 0,
+        "f16_unpack_diff_elems": 0,
+        "q8_0_pack_diff_bytes": 0,
+        "q8_0_unpack_diff_elems": 0,
+        "conv_f16_pack_diff_bytes": 0,
+        "f16_rel_l2": 0.0002112948,
+        "f16_snr_db": 73.5,
+        "f16_cos": 0.9999999777,
+        "q8_0_rel_l2": 0.01096958,
+        "q8_0_snr_db": 39.2,
+        "q8_0_cos": 0.9999398418,
+        "conv_f16_rel_l2": 0.0002039105,
+        "conv_f16_cos": 0.9999999792,
+        "edge_layer_tested": 1,
+        "pass": 1
+      },
+      "env": {
+        "device": "NVIDIA GeForce RTX 3090",
+        "sm": "sm_86",
+        "gguf": "/home/omen/.local/share/models/Qwen3.5-9B-Q4_K_M.gguf",
+        "weight_payload_bytes": 5855152128,
+        "weight_payload_mib": 5583.91,
+        "weight_load_ms": 1506.56,
+        "weight_fnv64": "0x55f58b41dd0d91d4",
+        "ctx_cap": 8192,
+        "active_kv_f16_mib": 256.0,
+        "workspace_mib": 640.0,
+        "gdn_live_state_mib": 51.0,
+        "vram_total_mib": 24121.19,
+        "vram_free_before_load_mib": 22799.81,
+        "vram_used_after_load_mib": 7852.44,
+        "vram_free_after_load_mib": 16268.75,
+        "kv_f16_bytes_per_tok": 32768,
+        "kv_q8_0_bytes_per_tok": 17408,
+        "fp32_frame_bytes": 53477376,
+        "fp16_frame_bytes": 26738688,
+        "q8_0_frame_bytes": 14942208
+      },
+      "perslot": {
+        "flat_128k_kv_f16": {
+          "kind": "flat_128k_kv_f16",
+          "unit_bytes": 4294967296,
+          "unit_mib": 4096.0,
+          "real_max_frames": 3,
+          "total_alloc_mib": 12288.0,
+          "measured_vram_delta_mib": 12288.0,
+          "effective_mib_per_slot": 4096.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 3980.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_64k_kv_f16": {
+          "kind": "flat_64k_kv_f16",
+          "unit_bytes": 2147483648,
+          "unit_mib": 2048.0,
+          "real_max_frames": 7,
+          "total_alloc_mib": 14336.0,
+          "measured_vram_delta_mib": 14336.0,
+          "effective_mib_per_slot": 2048.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 1932.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_32k_kv_f16": {
+          "kind": "flat_32k_kv_f16",
+          "unit_bytes": 1073741824,
+          "unit_mib": 1024.0,
+          "real_max_frames": 15,
+          "total_alloc_mib": 15360.0,
+          "measured_vram_delta_mib": 15360.0,
+          "effective_mib_per_slot": 1024.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 908.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_16k_kv_f16": {
+          "kind": "flat_16k_kv_f16",
+          "unit_bytes": 536870912,
+          "unit_mib": 512.0,
+          "real_max_frames": 30,
+          "total_alloc_mib": 15360.0,
+          "measured_vram_delta_mib": 15360.0,
+          "effective_mib_per_slot": 512.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 908.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_128k_kv_q8": {
+          "kind": "flat_128k_kv_q8",
+          "unit_bytes": 2281701376,
+          "unit_mib": 2176.0,
+          "real_max_frames": 7,
+          "total_alloc_mib": 15232.0,
+          "measured_vram_delta_mib": 15232.0,
+          "effective_mib_per_slot": 2176.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 1036.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_64k_kv_q8": {
+          "kind": "flat_64k_kv_q8",
+          "unit_bytes": 1140850688,
+          "unit_mib": 1088.0,
+          "real_max_frames": 14,
+          "total_alloc_mib": 15232.0,
+          "measured_vram_delta_mib": 15232.0,
+          "effective_mib_per_slot": 1088.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 1036.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_32k_kv_q8": {
+          "kind": "flat_32k_kv_q8",
+          "unit_bytes": 570425344,
+          "unit_mib": 544.0,
+          "real_max_frames": 29,
+          "total_alloc_mib": 15776.0,
+          "measured_vram_delta_mib": 15776.0,
+          "effective_mib_per_slot": 544.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 492.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "flat_16k_kv_q8": {
+          "kind": "flat_16k_kv_q8",
+          "unit_bytes": 285212672,
+          "unit_mib": 272.0,
+          "real_max_frames": 58,
+          "total_alloc_mib": 15776.0,
+          "measured_vram_delta_mib": 15776.0,
+          "effective_mib_per_slot": 272.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 492.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_fp32": {
+          "kind": "vram_fp32",
+          "unit_bytes": 53477376,
+          "unit_mib": 51.0,
+          "real_max_frames": 304,
+          "total_alloc_mib": 15504.0,
+          "measured_vram_delta_mib": 15808.0,
+          "effective_mib_per_slot": 52.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 460.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_fp16": {
+          "kind": "vram_fp16",
+          "unit_bytes": 26738688,
+          "unit_mib": 25.5,
+          "real_max_frames": 609,
+          "total_alloc_mib": 15529.5,
+          "measured_vram_delta_mib": 15834.0,
+          "effective_mib_per_slot": 26.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 434.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_q8_0": {
+          "kind": "vram_q8_0",
+          "unit_bytes": 14942208,
+          "unit_mib": 14.25,
+          "real_max_frames": 989,
+          "total_alloc_mib": 14093.25,
+          "measured_vram_delta_mib": 15824.0,
+          "effective_mib_per_slot": 16.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 444.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "dedicated_4k_kv_f16_plus_q8_0": {
+          "kind": "dedicated_4k_kv_f16_plus_q8_0",
+          "unit_bytes": 149159936,
+          "unit_mib": 142.25,
+          "real_max_frames": 109,
+          "total_alloc_mib": 15505.25,
+          "measured_vram_delta_mib": 15696.0,
+          "effective_mib_per_slot": 144.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 572.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "dedicated_4k_kv_q8_plus_q8_0": {
+          "kind": "dedicated_4k_kv_q8_plus_q8_0",
+          "unit_bytes": 86245376,
+          "unit_mib": 82.25,
+          "real_max_frames": 188,
+          "total_alloc_mib": 15463.0,
+          "measured_vram_delta_mib": 15792.0,
+          "effective_mib_per_slot": 84.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 476.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        }
+      },
+      "slab": {
+        "vram_fp32_slab": {
+          "kind": "vram_fp32_slab",
+          "unit_bytes": 53477376,
+          "unit_mib": 51.0,
+          "real_slab_max_frames": 310,
+          "slab_alloc_mib": 15810.0,
+          "measured_vram_delta_mib": 15810.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 458.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_fp16_slab": {
+          "kind": "vram_fp16_slab",
+          "unit_bytes": 26738688,
+          "unit_mib": 25.5,
+          "real_slab_max_frames": 620,
+          "slab_alloc_mib": 15810.0,
+          "measured_vram_delta_mib": 15810.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 458.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "vram_q8_0_slab": {
+          "kind": "vram_q8_0_slab",
+          "unit_bytes": 14942208,
+          "unit_mib": 14.25,
+          "real_slab_max_frames": 1111,
+          "slab_alloc_mib": 15831.75,
+          "measured_vram_delta_mib": 15832.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 436.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "dedicated_4k_kv_f16_plus_q8_0_slab": {
+          "kind": "dedicated_4k_kv_f16_plus_q8_0_slab",
+          "unit_bytes": 149159936,
+          "unit_mib": 142.25,
+          "real_slab_max_frames": 111,
+          "slab_alloc_mib": 15789.75,
+          "measured_vram_delta_mib": 15790.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 478.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        },
+        "dedicated_4k_kv_q8_plus_q8_0_slab": {
+          "kind": "dedicated_4k_kv_q8_plus_q8_0_slab",
+          "unit_bytes": 86245376,
+          "unit_mib": 82.25,
+          "real_slab_max_frames": 192,
+          "slab_alloc_mib": 15792.0,
+          "measured_vram_delta_mib": 15792.0,
+          "vram_free_before_mib": 16268.75,
+          "vram_free_after_mib": 476.75,
+          "vram_free_restored_mib": 16268.75,
+          "safety_headroom_mib": 256.0
+        }
+      },
+      "host_pinned": {
+        "kind": "host_q8_0",
+        "n_frames": 64,
+        "unit_mib": 14.25,
+        "pinned_host_q8_0_mib": 912.0,
+        "equivalent_host_fp32_mib": 3264.0,
+        "host_ram_saved_mib": 2352.0,
+        "host_ram_saved_pct": 72.06,
+        "stage_vram_mib": 0.5312,
+        "measured_vram_delta_mib": 2.0,
+        "ok": 1
+      },
+      "latency_rounds": [
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2066,
+          "pop_ms": 0.2046,
+          "push_pop_ms": 0.4112,
+          "switches_per_sec": 2432.07
+        },
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1047,
+          "pop_ms": 0.1038,
+          "push_pop_ms": 0.2085,
+          "switches_per_sec": 4797.0
+        },
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.1251,
+          "pop_ms": 0.1012,
+          "push_pop_ms": 0.2262,
+          "switches_per_sec": 4420.17
+        },
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1018,
+          "pop_ms": 2.0769,
+          "push_pop_ms": 4.1787,
+          "switches_per_sec": 239.31
+        },
+        {
+          "round": 1,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.3157,
+          "pop_ms": 1.3445,
+          "push_pop_ms": 2.6602,
+          "switches_per_sec": 375.91
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.3177,
+          "pop_ms": 1.3149,
+          "push_pop_ms": 2.6326,
+          "switches_per_sec": 379.85
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1001,
+          "pop_ms": 2.0772,
+          "push_pop_ms": 4.1773,
+          "switches_per_sec": 239.39
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.1255,
+          "pop_ms": 0.1008,
+          "push_pop_ms": 0.2262,
+          "switches_per_sec": 4419.97
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.105,
+          "pop_ms": 0.1038,
+          "push_pop_ms": 0.2088,
+          "switches_per_sec": 4788.5
+        },
+        {
+          "round": 2,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2067,
+          "pop_ms": 0.2045,
+          "push_pop_ms": 0.4111,
+          "switches_per_sec": 2432.31
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2062,
+          "pop_ms": 0.2051,
+          "push_pop_ms": 0.4112,
+          "switches_per_sec": 2431.62
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1032,
+          "pop_ms": 0.1034,
+          "push_pop_ms": 0.2066,
+          "switches_per_sec": 4840.07
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.1253,
+          "pop_ms": 0.0987,
+          "push_pop_ms": 0.2239,
+          "switches_per_sec": 4465.41
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1008,
+          "pop_ms": 2.0791,
+          "push_pop_ms": 4.1799,
+          "switches_per_sec": 239.24
+        },
+        {
+          "round": 3,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.3568,
+          "pop_ms": 1.2943,
+          "push_pop_ms": 2.651,
+          "switches_per_sec": 377.21
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.2978,
+          "pop_ms": 1.3434,
+          "push_pop_ms": 2.6412,
+          "switches_per_sec": 378.61
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1006,
+          "pop_ms": 2.0763,
+          "push_pop_ms": 4.1769,
+          "switches_per_sec": 239.41
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.1263,
+          "pop_ms": 0.099,
+          "push_pop_ms": 0.2253,
+          "switches_per_sec": 4438.04
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1038,
+          "pop_ms": 0.1036,
+          "push_pop_ms": 0.2074,
+          "switches_per_sec": 4822.2
+        },
+        {
+          "round": 4,
+          "order": "REV",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2058,
+          "pop_ms": 0.2069,
+          "push_pop_ms": 0.4127,
+          "switches_per_sec": 2422.96
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 0.2055,
+          "pop_ms": 0.2065,
+          "push_pop_ms": 0.4121,
+          "switches_per_sec": 2426.69
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_fp16",
+          "frame_mib": 25.5,
+          "push_ms": 0.1037,
+          "pop_ms": 0.1091,
+          "push_pop_ms": 0.2127,
+          "switches_per_sec": 4700.97
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "vram_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 0.126,
+          "pop_ms": 0.0991,
+          "push_pop_ms": 0.2251,
+          "switches_per_sec": 4441.63
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_fp32",
+          "frame_mib": 51.0,
+          "push_ms": 2.1007,
+          "pop_ms": 2.0747,
+          "push_pop_ms": 4.1754,
+          "switches_per_sec": 239.5
+        },
+        {
+          "round": 5,
+          "order": "FWD",
+          "k": 16,
+          "cfg": "host_q8_0",
+          "frame_mib": 14.25,
+          "push_ms": 1.3269,
+          "pop_ms": 1.3059,
+          "push_pop_ms": 2.6328,
+          "switches_per_sec": 379.82
+        }
+      ],
+      "latency_summary": {
+        "vram_fp32": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "vram_fp32",
+          "frame_bytes": 53477376,
+          "frame_mib": 51.0,
+          "push_ms_med": 0.2062,
+          "pop_ms_med": 0.2051,
+          "push_pop_ms_med": 0.4112,
+          "switches_per_sec_med": 2431.62,
+          "effective_bw_gbps": 520.15
+        },
+        "vram_fp16": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "vram_fp16",
+          "frame_bytes": 26738688,
+          "frame_mib": 25.5,
+          "push_ms_med": 0.1038,
+          "pop_ms_med": 0.1038,
+          "push_pop_ms_med": 0.2085,
+          "switches_per_sec_med": 4797.0,
+          "effective_bw_gbps": 769.59
+        },
+        "vram_q8_0": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "vram_q8_0",
+          "frame_bytes": 14942208,
+          "frame_mib": 14.25,
+          "push_ms_med": 0.1255,
+          "pop_ms_med": 0.0991,
+          "push_pop_ms_med": 0.2253,
+          "switches_per_sec_med": 4438.04,
+          "effective_bw_gbps": 607.3
+        },
+        "host_fp32": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "host_fp32",
+          "frame_bytes": 53477376,
+          "frame_mib": 51.0,
+          "push_ms_med": 2.1007,
+          "pop_ms_med": 2.0769,
+          "push_pop_ms_med": 4.1773,
+          "switches_per_sec_med": 239.39,
+          "effective_bw_gbps": 51.21
+        },
+        "host_q8_0": {
+          "k": 16,
+          "rounds": 5,
+          "cfg": "host_q8_0",
+          "frame_bytes": 14942208,
+          "frame_mib": 14.25,
+          "push_ms_med": 1.3177,
+          "pop_ms_med": 1.3149,
+          "push_pop_ms_med": 2.6412,
+          "switches_per_sec_med": 378.61,
+          "effective_bw_gbps": 51.81
+        }
+      }
+    },
+    "qwen35_9b_speedup_ratios": {
+      "vram_q8_0_vs_fp32_latency_speedup_x": 1.83,
+      "vram_fp16_vs_fp32_latency_speedup_x": 1.99,
+      "host_q8_0_vs_fp32_latency_speedup_x": 1.58,
+      "vram_q8_0_perslot_vs_flat_128k_f16_x": 324.3,
+      "vram_q8_0_slab_vs_flat_128k_f16_x": 364.3,
+      "vram_q8_0_perslot_vs_flat_64k_f16_x": 139.0,
+      "vram_q8_0_slab_vs_flat_64k_f16_x": 156.1,
+      "vram_q8_0_slab_vs_flat_32k_f16_x": 72.9,
+      "dedicated_4k_f16_q8_slab_vs_flat_128k_f16_x": 36.3
+    }
+  },
+  "cross_scale_capacity_matrix": {
+    "rtx_3090_24gib": {
+      "hardware_label": "Consumer 24 GiB RTX 3090 (co-resident desktop, >=256 MiB reserve)",
+      "evidence_class": "MEASURED RTX 3090 SILICON (9B & 35B-A3B) + ANALYTICAL (4B & 27B)",
+      "models": {
+        "qwen35_4b_q4_k_m": {
+          "label": "Qwen3.5-4B (Q4_K_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 19154.69,
+          "vram_free_gib": 18.71,
+          "flat_128k_f16": 4,
+          "flat_64k_f16": 9,
+          "flat_32k_f16": 18,
+          "flat_16k_f16": 36,
+          "vram_fp32_perslot": 363,
+          "vram_fp32_slab": 370,
+          "vram_fp16_perslot": 726,
+          "vram_fp16_slab": 741,
+          "vram_q8_0_perslot": 1181,
+          "vram_q8_0_slab": 1326,
+          "vram_q4_floor_theoretical": 2290,
+          "dedicated_4k_f16_plus_q8_0_slab": 132,
+          "dedicated_4k_q8_plus_q8_0_slab": 229,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 22961.19,
+              "weights_mib": 2603.5,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 512.0,
+              "live_gdn_state_mib": 51.0,
+              "workspace_and_ctx_mib": 640.0,
+              "safety_reserve_mib": 256.0
+            },
+            "vram_free_after_load_mib": 19154.69,
+            "usable_budget_after_reserve_mib": 18898.69,
+            "flat_kv_f16": {
+              "flat_128k": 4,
+              "flat_64k": 9,
+              "flat_32k": 18,
+              "flat_16k": 36
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 8,
+              "flat_64k": 17,
+              "flat_32k": 34,
+              "flat_16k": 69
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 370,
+              "vram_fp16": 741,
+              "vram_q8_0": 1326,
+              "vram_q4_theoretical_floor": 2290
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 363,
+              "vram_fp16": 726,
+              "vram_q8_0": 1181
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 142.25,
+              "max_agents_f16_kv": 132,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 82.25,
+              "max_agents_q8_kv": 229
+            }
+          }
+        },
+        "qwen35_9b_q4_k_m_ctx16384": {
+          "label": "Qwen3.5-9B (Q4_K_M, 16K)",
+          "source_tag": "MEASURED",
+          "vram_free_mib": 16002.75,
+          "vram_free_gib": 15.63,
+          "flat_128k_f16": 3,
+          "flat_64k_f16": 7,
+          "flat_32k_f16": 15,
+          "flat_16k_f16": 30,
+          "vram_fp32_perslot": 299,
+          "vram_fp32_slab": 305,
+          "vram_fp16_perslot": 599,
+          "vram_fp16_slab": 610,
+          "vram_q8_0_perslot": 973,
+          "vram_q8_0_slab": 1093,
+          "vram_q4_floor_theoretical": 1908,
+          "dedicated_4k_f16_plus_q8_0_perslot": 108,
+          "dedicated_4k_f16_plus_q8_0_slab": 109,
+          "dedicated_4k_q8_plus_q8_0_perslot": 185,
+          "dedicated_4k_q8_plus_q8_0_slab": 189
+        },
+        "qwen35_9b_q4_k_m_ctx8192": {
+          "label": "Qwen3.5-9B (Q4_K_M, 8K)",
+          "source_tag": "MEASURED",
+          "vram_free_mib": 16268.75,
+          "vram_free_gib": 15.89,
+          "flat_128k_f16": 3,
+          "flat_64k_f16": 7,
+          "flat_32k_f16": 15,
+          "flat_16k_f16": 30,
+          "vram_fp32_perslot": 304,
+          "vram_fp32_slab": 310,
+          "vram_fp16_perslot": 609,
+          "vram_fp16_slab": 620,
+          "vram_q8_0_perslot": 989,
+          "vram_q8_0_slab": 1111,
+          "vram_q4_floor_theoretical": 1940,
+          "dedicated_4k_f16_plus_q8_0_perslot": 109,
+          "dedicated_4k_f16_plus_q8_0_slab": 111,
+          "dedicated_4k_q8_plus_q8_0_perslot": 188,
+          "dedicated_4k_q8_plus_q8_0_slab": 192
+        },
+        "qwen35_27b_q4_k_m": {
+          "label": "Qwen3.5-27B (Q4_K_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 5702.89,
+          "vram_free_gib": 5.57,
+          "flat_128k_f16": 0,
+          "flat_64k_f16": 1,
+          "flat_32k_f16": 2,
+          "flat_16k_f16": 5,
+          "vram_fp32_perslot": 35,
+          "vram_fp32_slab": 35,
+          "vram_fp16_perslot": 71,
+          "vram_fp16_slab": 71,
+          "vram_q8_0_perslot": 129,
+          "vram_q8_0_slab": 129,
+          "vram_q4_floor_theoretical": 226,
+          "dedicated_4k_f16_plus_q8_0_slab": 18,
+          "dedicated_4k_q8_plus_q8_0_slab": 30,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 22961.19,
+              "weights_mib": 15954.8,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 8192,
+              "active_kv_f16_mib": 512.0,
+              "live_gdn_state_mib": 151.5,
+              "workspace_and_ctx_mib": 640.0,
+              "safety_reserve_mib": 256.0
+            },
+            "vram_free_after_load_mib": 5702.89,
+            "usable_budget_after_reserve_mib": 5446.89,
+            "flat_kv_f16": {
+              "flat_128k": 0,
+              "flat_64k": 1,
+              "flat_32k": 2,
+              "flat_16k": 5
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 1,
+              "flat_64k": 2,
+              "flat_32k": 5,
+              "flat_16k": 10
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 35,
+              "vram_fp16": 71,
+              "vram_q8_0": 129,
+              "vram_q4_theoretical_floor": 226
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 35,
+              "vram_fp16": 71,
+              "vram_q8_0": 129
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 298.0,
+              "max_agents_f16_kv": 18,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 178.0,
+              "max_agents_q8_kv": 30
+            }
+          }
+        },
+        "qwen4_35b_a3b_ud_iq4_xs": {
+          "label": "Qwen4-35B-A3B (IQ4_XS, 8K)",
+          "source_tag": "MEASURED*",
+          "source_note": "Measured live on identical RTX 3090 in receipts/minsky-register/leg1_compress_receipt.json (ctx=8192, 40/40 VRAM, PLE NVMe+LRU).",
+          "vram_free_mib": 2073.31,
+          "vram_free_gib": 2.02,
+          "flat_128k_f16": 0,
+          "flat_64k_f16": 1,
+          "flat_32k_f16": 2,
+          "flat_16k_f16": 4,
+          "vram_fp32_perslot": 25,
+          "vram_fp32_slab": 28,
+          "vram_fp16_perslot": 50,
+          "vram_fp16_slab": 56,
+          "vram_q8_0_perslot": 85,
+          "vram_q8_0_slab": 99,
+          "vram_q4_floor_theoretical": 167,
+          "dedicated_4k_f16_plus_q8_0_slab": 14
+        },
+        "qwen4_35b_a3b_ud_iq2_m": {
+          "label": "Qwen4-35B-A3B (IQ2_M, 8K)",
+          "source_tag": "MEASURED*",
+          "source_note": "Measured live on identical RTX 3090 in receipts/minsky-register/leg1_compress_receipt.json (ctx=8192, 40/40 VRAM, PLE NVMe+LRU).",
+          "vram_free_mib": 7271.31,
+          "vram_free_gib": 7.1,
+          "flat_128k_f16": 2,
+          "flat_64k_f16": 4,
+          "flat_32k_f16": 8,
+          "flat_16k_f16": 16,
+          "vram_fp32_perslot": 104,
+          "vram_fp32_slab": 109,
+          "vram_fp16_perslot": 203,
+          "vram_fp16_slab": 216,
+          "vram_q8_0_perslot": 345,
+          "vram_q8_0_slab": 382,
+          "vram_q4_floor_theoretical": 648,
+          "dedicated_4k_f16_plus_q8_0_slab": 56
+        }
+      }
+    },
+    "h100_80gib": {
+      "hardware_label": "Datacenter 80 GiB H100 SXM (dedicated headless, ctx=16K active KV, 1 GiB reserve)",
+      "evidence_class": "ANALYTICAL EXTRAPOLATION FROM EXACT GGUF GEOMETRY",
+      "models": {
+        "qwen35_4b_q4_k_m": {
+          "label": "Qwen3.5-4B (Q4_K_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 77729.5,
+          "vram_free_gib": 75.91,
+          "flat_128k_f16": 18,
+          "flat_64k_f16": 37,
+          "flat_32k_f16": 74,
+          "flat_16k_f16": 149,
+          "vram_fp32_perslot": 1475,
+          "vram_fp32_slab": 1504,
+          "vram_fp16_perslot": 2950,
+          "vram_fp16_slab": 3008,
+          "vram_q8_0_perslot": 4794,
+          "vram_q8_0_slab": 5382,
+          "vram_q4_floor_theoretical": 9297,
+          "dedicated_4k_f16_plus_q8_0_slab": 539,
+          "dedicated_4k_q8_plus_q8_0_slab": 932,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 81920.0,
+              "weights_mib": 2603.5,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 512.0,
+              "live_gdn_state_mib": 51.0,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 77729.5,
+            "usable_budget_after_reserve_mib": 76705.5,
+            "flat_kv_f16": {
+              "flat_128k": 18,
+              "flat_64k": 37,
+              "flat_32k": 74,
+              "flat_16k": 149
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 35,
+              "flat_64k": 70,
+              "flat_32k": 141,
+              "flat_16k": 282
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 1504,
+              "vram_fp16": 3008,
+              "vram_q8_0": 5382,
+              "vram_q4_theoretical_floor": 9297
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 1475,
+              "vram_fp16": 2950,
+              "vram_q8_0": 4794
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 142.25,
+              "max_agents_f16_kv": 539,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 82.25,
+              "max_agents_q8_kv": 932
+            }
+          }
+        },
+        "qwen35_9b_q4_k_m": {
+          "label": "Qwen3.5-9B (Q4_K_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 74749.09,
+          "vram_free_gib": 73.0,
+          "flat_128k_f16": 17,
+          "flat_64k_f16": 35,
+          "flat_32k_f16": 71,
+          "flat_16k_f16": 143,
+          "vram_fp32_perslot": 1417,
+          "vram_fp32_slab": 1445,
+          "vram_fp16_perslot": 2835,
+          "vram_fp16_slab": 2891,
+          "vram_q8_0_perslot": 4607,
+          "vram_q8_0_slab": 5173,
+          "vram_q4_floor_theoretical": 8936,
+          "dedicated_4k_f16_plus_q8_0_slab": 518,
+          "dedicated_4k_q8_plus_q8_0_slab": 896,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 81920.0,
+              "weights_mib": 5583.91,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 512.0,
+              "live_gdn_state_mib": 51.0,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 74749.09,
+            "usable_budget_after_reserve_mib": 73725.09,
+            "flat_kv_f16": {
+              "flat_128k": 17,
+              "flat_64k": 35,
+              "flat_32k": 71,
+              "flat_16k": 143
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 33,
+              "flat_64k": 67,
+              "flat_32k": 135,
+              "flat_16k": 271
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 1445,
+              "vram_fp16": 2891,
+              "vram_q8_0": 5173,
+              "vram_q4_theoretical_floor": 8936
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 1417,
+              "vram_fp16": 2835,
+              "vram_q8_0": 4607
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 142.25,
+              "max_agents_f16_kv": 518,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 82.25,
+              "max_agents_q8_kv": 896
+            }
+          }
+        },
+        "qwen35_27b_q4_k_m": {
+          "label": "Qwen3.5-27B (Q4_K_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 63765.7,
+          "vram_free_gib": 62.27,
+          "flat_128k_f16": 7,
+          "flat_64k_f16": 15,
+          "flat_32k_f16": 30,
+          "flat_16k_f16": 61,
+          "vram_fp32_perslot": 412,
+          "vram_fp32_slab": 414,
+          "vram_fp16_perslot": 825,
+          "vram_fp16_slab": 828,
+          "vram_q8_0_perslot": 1493,
+          "vram_q8_0_slab": 1493,
+          "vram_q4_floor_theoretical": 2614,
+          "dedicated_4k_f16_plus_q8_0_slab": 210,
+          "dedicated_4k_q8_plus_q8_0_slab": 352,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 81920.0,
+              "weights_mib": 15954.8,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 1024.0,
+              "live_gdn_state_mib": 151.5,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 63765.7,
+            "usable_budget_after_reserve_mib": 62741.7,
+            "flat_kv_f16": {
+              "flat_128k": 7,
+              "flat_64k": 15,
+              "flat_32k": 30,
+              "flat_16k": 61
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 14,
+              "flat_64k": 28,
+              "flat_32k": 57,
+              "flat_16k": 115
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 414,
+              "vram_fp16": 828,
+              "vram_q8_0": 1493,
+              "vram_q4_theoretical_floor": 2614
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 412,
+              "vram_fp16": 825,
+              "vram_q8_0": 1493
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 298.0,
+              "max_agents_f16_kv": 210,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 178.0,
+              "max_agents_q8_kv": 352
+            }
+          }
+        },
+        "qwen4_35b_a3b_ud_iq4_xs": {
+          "label": "Qwen4-35B-A3B (UD-IQ4_XS)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 60856.4,
+          "vram_free_gib": 59.43,
+          "flat_128k_f16": 17,
+          "flat_64k_f16": 35,
+          "flat_32k_f16": 71,
+          "flat_16k_f16": 142,
+          "vram_fp32_perslot": 906,
+          "vram_fp32_slab": 931,
+          "vram_fp16_perslot": 1759,
+          "vram_fp16_slab": 1847,
+          "vram_q8_0_perslot": 2991,
+          "vram_q8_0_slab": 3266,
+          "vram_q4_floor_theoretical": 5531,
+          "dedicated_4k_f16_plus_q8_0_slab": 485,
+          "dedicated_4k_q8_plus_q8_0_slab": 697,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 81920.0,
+              "weights_mib": 19555.35,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 420.0,
+              "live_gdn_state_mib": 64.25,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 60856.4,
+            "usable_budget_after_reserve_mib": 59832.4,
+            "flat_kv_f16": {
+              "flat_128k": 17,
+              "flat_64k": 35,
+              "flat_32k": 71,
+              "flat_16k": 142
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 27,
+              "flat_64k": 55,
+              "flat_32k": 110,
+              "flat_16k": 221
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 931,
+              "vram_fp16": 1847,
+              "vram_q8_0": 3266,
+              "vram_q4_theoretical_floor": 5531
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 906,
+              "vram_fp16": 1759,
+              "vram_q8_0": 2991
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 123.3174,
+              "max_agents_f16_kv": 485,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 85.8174,
+              "max_agents_q8_kv": 697
+            }
+          }
+        },
+        "qwen4_35b_a3b_ud_iq2_m": {
+          "label": "Qwen4-35B-A3B (UD-IQ2_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 66028.69,
+          "vram_free_gib": 64.48,
+          "flat_128k_f16": 19,
+          "flat_64k_f16": 38,
+          "flat_32k_f16": 77,
+          "flat_16k_f16": 154,
+          "vram_fp32_perslot": 984,
+          "vram_fp32_slab": 1011,
+          "vram_fp16_perslot": 1911,
+          "vram_fp16_slab": 2007,
+          "vram_q8_0_perslot": 3250,
+          "vram_q8_0_slab": 3548,
+          "vram_q4_floor_theoretical": 6009,
+          "dedicated_4k_f16_plus_q8_0_slab": 527,
+          "dedicated_4k_q8_plus_q8_0_slab": 757,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 81920.0,
+              "weights_mib": 14383.06,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 420.0,
+              "live_gdn_state_mib": 64.25,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 66028.69,
+            "usable_budget_after_reserve_mib": 65004.69,
+            "flat_kv_f16": {
+              "flat_128k": 19,
+              "flat_64k": 38,
+              "flat_32k": 77,
+              "flat_16k": 154
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 30,
+              "flat_64k": 60,
+              "flat_32k": 120,
+              "flat_16k": 240
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 1011,
+              "vram_fp16": 2007,
+              "vram_q8_0": 3548,
+              "vram_q4_theoretical_floor": 6009
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 984,
+              "vram_fp16": 1911,
+              "vram_q8_0": 3250
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 123.3174,
+              "max_agents_f16_kv": 527,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 85.8174,
+              "max_agents_q8_kv": 757
+            }
+          }
+        }
+      }
+    },
+    "unified_128gib": {
+      "hardware_label": "128 GiB Unified Memory (M4 Max / DGX Spark GB10, 112 GiB allocatable, ctx=16K, 1 GiB reserve; Qwen4 PLE in RAM)",
+      "evidence_class": "ANALYTICAL EXTRAPOLATION FROM EXACT GGUF GEOMETRY",
+      "models": {
+        "qwen35_4b_q4_k_m": {
+          "label": "Qwen3.5-4B (Q4_K_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 110497.5,
+          "vram_free_gib": 107.91,
+          "flat_128k_f16": 26,
+          "flat_64k_f16": 53,
+          "flat_32k_f16": 106,
+          "flat_16k_f16": 213,
+          "vram_fp32_perslot": 2105,
+          "vram_fp32_slab": 2146,
+          "vram_fp16_perslot": 4210,
+          "vram_fp16_slab": 4293,
+          "vram_q8_0_perslot": 6842,
+          "vram_q8_0_slab": 7682,
+          "vram_q4_floor_theoretical": 13269,
+          "dedicated_4k_f16_plus_q8_0_slab": 769,
+          "dedicated_4k_q8_plus_q8_0_slab": 1330,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 114688.0,
+              "weights_mib": 2603.5,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 512.0,
+              "live_gdn_state_mib": 51.0,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 110497.5,
+            "usable_budget_after_reserve_mib": 109473.5,
+            "flat_kv_f16": {
+              "flat_128k": 26,
+              "flat_64k": 53,
+              "flat_32k": 106,
+              "flat_16k": 213
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 50,
+              "flat_64k": 100,
+              "flat_32k": 201,
+              "flat_16k": 402
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 2146,
+              "vram_fp16": 4293,
+              "vram_q8_0": 7682,
+              "vram_q4_theoretical_floor": 13269
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 2105,
+              "vram_fp16": 4210,
+              "vram_q8_0": 6842
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 142.25,
+              "max_agents_f16_kv": 769,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 82.25,
+              "max_agents_q8_kv": 1330
+            }
+          }
+        },
+        "qwen35_9b_q4_k_m": {
+          "label": "Qwen3.5-9B (Q4_K_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 107517.09,
+          "vram_free_gib": 105.0,
+          "flat_128k_f16": 25,
+          "flat_64k_f16": 51,
+          "flat_32k_f16": 103,
+          "flat_16k_f16": 207,
+          "vram_fp32_perslot": 2047,
+          "vram_fp32_slab": 2088,
+          "vram_fp16_perslot": 4095,
+          "vram_fp16_slab": 4176,
+          "vram_q8_0_perslot": 6655,
+          "vram_q8_0_slab": 7473,
+          "vram_q4_floor_theoretical": 12908,
+          "dedicated_4k_f16_plus_q8_0_slab": 748,
+          "dedicated_4k_q8_plus_q8_0_slab": 1294,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 114688.0,
+              "weights_mib": 5583.91,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 512.0,
+              "live_gdn_state_mib": 51.0,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 107517.09,
+            "usable_budget_after_reserve_mib": 106493.09,
+            "flat_kv_f16": {
+              "flat_128k": 25,
+              "flat_64k": 51,
+              "flat_32k": 103,
+              "flat_16k": 207
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 48,
+              "flat_64k": 97,
+              "flat_32k": 195,
+              "flat_16k": 391
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 2088,
+              "vram_fp16": 4176,
+              "vram_q8_0": 7473,
+              "vram_q4_theoretical_floor": 12908
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 2047,
+              "vram_fp16": 4095,
+              "vram_q8_0": 6655
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 142.25,
+              "max_agents_f16_kv": 748,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 82.25,
+              "max_agents_q8_kv": 1294
+            }
+          }
+        },
+        "qwen35_27b_q4_k_m": {
+          "label": "Qwen3.5-27B (Q4_K_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 96533.7,
+          "vram_free_gib": 94.27,
+          "flat_128k_f16": 11,
+          "flat_64k_f16": 23,
+          "flat_32k_f16": 46,
+          "flat_16k_f16": 93,
+          "vram_fp32_perslot": 628,
+          "vram_fp32_slab": 630,
+          "vram_fp16_perslot": 1256,
+          "vram_fp16_slab": 1260,
+          "vram_q8_0_perslot": 2274,
+          "vram_q8_0_slab": 2274,
+          "vram_q4_floor_theoretical": 3979,
+          "dedicated_4k_f16_plus_q8_0_slab": 320,
+          "dedicated_4k_q8_plus_q8_0_slab": 536,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 114688.0,
+              "weights_mib": 15954.8,
+              "ple_included_in_mem": false,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 1024.0,
+              "live_gdn_state_mib": 151.5,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 96533.7,
+            "usable_budget_after_reserve_mib": 95509.7,
+            "flat_kv_f16": {
+              "flat_128k": 11,
+              "flat_64k": 23,
+              "flat_32k": 46,
+              "flat_16k": 93
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 21,
+              "flat_64k": 43,
+              "flat_32k": 87,
+              "flat_16k": 175
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 630,
+              "vram_fp16": 1260,
+              "vram_q8_0": 2274,
+              "vram_q4_theoretical_floor": 3979
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 628,
+              "vram_fp16": 1256,
+              "vram_q8_0": 2274
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 298.0,
+              "max_agents_f16_kv": 320,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 178.0,
+              "max_agents_q8_kv": 536
+            }
+          }
+        },
+        "qwen4_35b_a3b_ud_iq4_xs": {
+          "label": "Qwen4-35B-A3B (UD-IQ4_XS)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 82637.82,
+          "vram_free_gib": 80.7,
+          "flat_128k_f16": 24,
+          "flat_64k_f16": 48,
+          "flat_32k_f16": 97,
+          "flat_16k_f16": 194,
+          "vram_fp32_perslot": 1236,
+          "vram_fp32_slab": 1270,
+          "vram_fp16_perslot": 2400,
+          "vram_fp16_slab": 2520,
+          "vram_q8_0_perslot": 4080,
+          "vram_q8_0_slab": 4455,
+          "vram_q4_floor_theoretical": 7544,
+          "dedicated_4k_f16_plus_q8_0_slab": 661,
+          "dedicated_4k_q8_plus_q8_0_slab": 951,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 114688.0,
+              "weights_mib": 30541.92,
+              "ple_included_in_mem": true,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 420.0,
+              "live_gdn_state_mib": 64.25,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 82637.82,
+            "usable_budget_after_reserve_mib": 81613.82,
+            "flat_kv_f16": {
+              "flat_128k": 24,
+              "flat_64k": 48,
+              "flat_32k": 97,
+              "flat_16k": 194
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 37,
+              "flat_64k": 75,
+              "flat_32k": 151,
+              "flat_16k": 302
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 1270,
+              "vram_fp16": 2520,
+              "vram_q8_0": 4455,
+              "vram_q4_theoretical_floor": 7544
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 1236,
+              "vram_fp16": 2400,
+              "vram_q8_0": 4080
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 123.3174,
+              "max_agents_f16_kv": 661,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 85.8174,
+              "max_agents_q8_kv": 951
+            }
+          }
+        },
+        "qwen4_35b_a3b_ud_iq2_m": {
+          "label": "Qwen4-35B-A3B (UD-IQ2_M)",
+          "source_tag": "ANALYTICAL",
+          "vram_free_mib": 87810.11,
+          "vram_free_gib": 85.75,
+          "flat_128k_f16": 25,
+          "flat_64k_f16": 51,
+          "flat_32k_f16": 103,
+          "flat_16k_f16": 206,
+          "vram_fp32_perslot": 1314,
+          "vram_fp32_slab": 1350,
+          "vram_fp16_perslot": 2552,
+          "vram_fp16_slab": 2680,
+          "vram_q8_0_perslot": 4339,
+          "vram_q8_0_slab": 4737,
+          "vram_q4_floor_theoretical": 8022,
+          "dedicated_4k_f16_plus_q8_0_slab": 703,
+          "dedicated_4k_q8_plus_q8_0_slab": 1011,
+          "details": {
+            "fits_in_memory": true,
+            "assumptions": {
+              "hw_usable_vram_mib": 114688.0,
+              "weights_mib": 25369.63,
+              "ple_included_in_mem": true,
+              "active_ctx_f16": 16384,
+              "active_kv_f16_mib": 420.0,
+              "live_gdn_state_mib": 64.25,
+              "workspace_and_ctx_mib": 1024.0,
+              "safety_reserve_mib": 1024.0
+            },
+            "vram_free_after_load_mib": 87810.11,
+            "usable_budget_after_reserve_mib": 86786.11,
+            "flat_kv_f16": {
+              "flat_128k": 25,
+              "flat_64k": 51,
+              "flat_32k": 103,
+              "flat_16k": 206
+            },
+            "flat_kv_q8_0": {
+              "flat_128k": 40,
+              "flat_64k": 80,
+              "flat_32k": 160,
+              "flat_16k": 321
+            },
+            "branched_slab_vram": {
+              "vram_fp32": 1350,
+              "vram_fp16": 2680,
+              "vram_q8_0": 4737,
+              "vram_q4_theoretical_floor": 8022
+            },
+            "branched_perslot_vmm2mib_vram": {
+              "vram_fp32": 1314,
+              "vram_fp16": 2552,
+              "vram_q8_0": 4339
+            },
+            "simultaneous_dedicated_4k_kv_plus_q8_0": {
+              "ded_4k_f16_plus_q8_0_mib_per_agent": 123.3174,
+              "max_agents_f16_kv": 703,
+              "ded_4k_q8_plus_q8_0_mib_per_agent": 85.8174,
+              "max_agents_q8_kv": 1011
+            }
+          }
+        }
+      }
+    }
+  },
+  "three_tier_memory_hierarchy": {
+    "note": "Explicit 3-tier memory hierarchy answering how Q8_0 saves BOTH VRAM and Host RAM, and how cold NVMe hibernation frees 100% of VRAM and Host RAM for idle agents. Tier-0 VRAM & Tier-1 PCIe latencies/allocs are MEASURED LIVE on RTX 3090; Tier-2 NVMe timings & capacities are ANALYTICAL.",
+    "host_ram_measured_snapshot": {
+      "host_ram_total_mib": 31184.29,
+      "host_ram_available_mib": 17490.39
+    },
+    "models": {
+      "qwen35_4b": {
+        "model": "Qwen3.5-4B (Q4_K_M)",
+        "fp32_frame_mib": 51.0,
+        "q8_0_frame_mib": 14.25,
+        "host_ram_saved_pct": 72.06,
+        "host_ram_capacity_multiplier_x": 3.5789,
+        "tier1_host_pinned_q8_0": {
+          "vram_per_slot_mib": 0.0,
+          "measured_pcie_push_pop_ms": null,
+          "measured_pcie_switches_per_sec": null,
+          "agents_live_host_memavail_minus_1gib_os": 1155,
+          "agents_clean_32gib_host_24gib_usable": 1724,
+          "agents_clean_32gib_host_24gib_usable_fp32_baseline": 481,
+          "agents_server_128gib_host_112gib_usable": 8048,
+          "agents_server_128gib_host_112gib_usable_fp32_baseline": 2248,
+          "source": "analytical_host_ram_ceiling"
+        },
+        "tier2_nvme_cold_hibernation_q8_0": {
+          "source": "analytical_nvme_tier2",
+          "vram_per_slot_mib": 0.0,
+          "resident_host_ram_per_slot_mib": 0.0,
+          "nvme_write_or_read_ms_at_6gbps": 2.49,
+          "nvme_write_or_read_ms_at_3gbps": 4.98,
+          "hibernated_agents_per_1tib_nvme": 73584,
+          "hibernated_agents_per_1tb_decimal_nvme": 66924
+        }
+      },
+      "qwen35_9b": {
+        "model": "Qwen3.5-9B (Q4_K_M)",
+        "fp32_frame_mib": 51.0,
+        "q8_0_frame_mib": 14.25,
+        "host_ram_saved_pct": 72.06,
+        "host_ram_capacity_multiplier_x": 3.5789,
+        "tier1_host_pinned_q8_0": {
+          "vram_per_slot_mib": 0.0,
+          "measured_pcie_push_pop_ms": 2.6377,
+          "measured_pcie_switches_per_sec": 379.12,
+          "agents_live_host_memavail_minus_1gib_os": 1155,
+          "agents_clean_32gib_host_24gib_usable": 1724,
+          "agents_clean_32gib_host_24gib_usable_fp32_baseline": 481,
+          "agents_server_128gib_host_112gib_usable": 8048,
+          "agents_server_128gib_host_112gib_usable_fp32_baseline": 2248,
+          "source": "measured_rtx3090_latency_and_pinned_alloc_plus_analytical_host_ram_ceiling"
+        },
+        "tier2_nvme_cold_hibernation_q8_0": {
+          "source": "analytical_nvme_tier2",
+          "vram_per_slot_mib": 0.0,
+          "resident_host_ram_per_slot_mib": 0.0,
+          "nvme_write_or_read_ms_at_6gbps": 2.49,
+          "nvme_write_or_read_ms_at_3gbps": 4.98,
+          "hibernated_agents_per_1tib_nvme": 73584,
+          "hibernated_agents_per_1tb_decimal_nvme": 66924
+        }
+      },
+      "qwen35_27b": {
+        "model": "Qwen3.5-27B (Q4_K_M)",
+        "fp32_frame_mib": 151.5,
+        "q8_0_frame_mib": 42.0,
+        "host_ram_saved_pct": 72.28,
+        "host_ram_capacity_multiplier_x": 3.6071,
+        "tier1_host_pinned_q8_0": {
+          "vram_per_slot_mib": 0.0,
+          "measured_pcie_push_pop_ms": null,
+          "measured_pcie_switches_per_sec": null,
+          "agents_live_host_memavail_minus_1gib_os": 392,
+          "agents_clean_32gib_host_24gib_usable": 585,
+          "agents_clean_32gib_host_24gib_usable_fp32_baseline": 162,
+          "agents_server_128gib_host_112gib_usable": 2730,
+          "agents_server_128gib_host_112gib_usable_fp32_baseline": 757,
+          "source": "analytical_host_ram_ceiling"
+        },
+        "tier2_nvme_cold_hibernation_q8_0": {
+          "source": "analytical_nvme_tier2",
+          "vram_per_slot_mib": 0.0,
+          "resident_host_ram_per_slot_mib": 0.0,
+          "nvme_write_or_read_ms_at_6gbps": 7.34,
+          "nvme_write_or_read_ms_at_3gbps": 14.68,
+          "hibernated_agents_per_1tib_nvme": 24966,
+          "hibernated_agents_per_1tb_decimal_nvme": 22706
+        }
+      },
+      "qwen4_35b_a3b": {
+        "model": "Qwen4-35B-A3B (UD-IQ4_XS)",
+        "fp32_frame_mib": 64.2549,
+        "q8_0_frame_mib": 18.3174,
+        "host_ram_saved_pct": 71.49,
+        "host_ram_capacity_multiplier_x": 3.5079,
+        "tier1_host_pinned_q8_0": {
+          "vram_per_slot_mib": 0.0,
+          "measured_pcie_push_pop_ms": 3.2966,
+          "measured_pcie_switches_per_sec": 303.34,
+          "agents_live_host_memavail_minus_1gib_os": 898,
+          "agents_clean_32gib_host_24gib_usable": 1341,
+          "agents_clean_32gib_host_24gib_usable_fp32_baseline": 382,
+          "agents_server_128gib_host_112gib_usable": 6261,
+          "agents_server_128gib_host_112gib_usable_fp32_baseline": 1784,
+          "source": "measured_rtx3090_latency_and_pinned_alloc_plus_analytical_host_ram_ceiling"
+        },
+        "tier2_nvme_cold_hibernation_q8_0": {
+          "source": "analytical_nvme_tier2",
+          "vram_per_slot_mib": 0.0,
+          "resident_host_ram_per_slot_mib": 0.0,
+          "nvme_write_or_read_ms_at_6gbps": 3.2,
+          "nvme_write_or_read_ms_at_3gbps": 6.4,
+          "hibernated_agents_per_1tib_nvme": 57244,
+          "hibernated_agents_per_1tb_decimal_nvme": 52063
+        }
+      }
+    }
+  },
+  "summary": {
+    "qwen35_9b_exact_frame_sizes": "FP32=51.00 MiB (53,477,376 B) -> FP16=25.50 MiB (2.00x) -> Q8_0=14.25 MiB (14,942,208 B, 3.58x smaller, 72.06% saved); Q4 theoretical floor=8.25 MiB (unvalidated)",
+    "qwen35_9b_crossover_tokens": "456 tokens (F16 KV @ 32.0 KiB/tok) | 859 tokens (Q8_0 KV @ 17.0 KiB/tok) \u2014 beats Flat KV after <0.5 page of text",
+    "qwen35_9b_rtx3090_real_cuMemAlloc_ctx16384": "Flat-128K F16=3, Flat-64K F16=7, Flat-32K F16=15, Flat-16K F16=30 | VRAM-FP32=299(slot)/305(slab), VRAM-FP16=599/610, VRAM-Q8_0=973(slot)/1093(slab) [324x-364x vs Flat-128K!], Dedicated-4K-F16+Q8_0=108(slot)/109(slab) [36x vs Flat-128K!], Dedicated-4K-Q8+Q8_0=185(slot)/189(slab)",
+    "qwen35_9b_rtx3090_real_cuMemAlloc_ctx8192": "VRAM-Q8_0=989(slot)/1,111(slab), Dedicated-4K-F16+Q8_0=109(slot)/111(slab), Dedicated-4K-Q8+Q8_0=188(slot)/192(slab)",
+    "qwen35_9b_rtx3090_live_switch_latency": "VRAM-Q8_0=0.2249 ms push+pop (4445.8 switches/s, 1.83x faster than FP32 0.4119 ms) | VRAM-FP16=0.2072 ms (4,827 switches/s) | HOST-Q8_0=2.6377 ms (379 switches/s, 1.58x faster than HOST-FP32 4.1778 ms + 72.06% Host RAM saved)",
+    "qwen35_9b_live_llb_engine_speed": "pp512=3459.46 tok/s, tg128=124.27 tok/s pure AR (LLB_SPEC=0, 727 GB/s = 77.7% RTX 3090 peak BW), peak total VRAM=7406 MiB (16.32 GiB free)",
+    "three_tier_hierarchy_9b": "Tier-0 VRAM Q8_0: 973-1,093 branches @ 0.225 ms | Tier-1 Host RAM Q8_0: 0 MiB VRAM/slot, 72.06% RAM saved, 1,724 branches on 32 GiB host (24 GiB usable) / 8,048 on 128 GiB host @ 2.64 ms | Tier-2 NVMe Q8_0 (analytical): 0 MiB VRAM & 0 MiB Host RAM, 73,584 hibernated states/TiB @ ~2.5-5.0 ms",
+    "verification_gates": "Clang ASan+UBSan PASS (0 warnings/leaks/UB) | GPU-vs-CPU bit-exact oracle 0 diff bytes/floats | compute-sanitizer memcheck 0 errors | Leg-1 Qwen4 byte-parity assertions PASS"
+  }
+}

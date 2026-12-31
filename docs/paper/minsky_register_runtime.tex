@@ -1,0 +1,1098 @@
+\documentclass[10pt,letterpaper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[margin=0.86in,top=0.90in,bottom=0.90in,headheight=19pt,headsep=12pt]{geometry}
+\usepackage{mathpazo}
+\usepackage[scaled=0.92]{helvet}
+\usepackage[scaled=0.84]{beramono}
+\usepackage{microtype}
+\DisableLigatures[f,-]{encoding = *, family = tt*}
+\usepackage{amsmath,amssymb,amsthm,mathtools}
+\usepackage{booktabs,array,tabularx,colortbl}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,shapes.geometric,fit,backgrounds}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{caption}
+\usepackage{subcaption}
+\usepackage{enumitem}
+\usepackage{fancyhdr}
+\usepackage{titlesec}
+\usepackage{placeins}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=NavyAccent,citecolor=TealAccent,urlcolor=NavyAccent,pdfborder={0 0 0}]{hyperref}
+
+% Palette (restraint: dark slate-navy primary, muted teal secondary, warm gray fills)
+\definecolor{NavyAccent}{HTML}{1B365D}
+\definecolor{TealAccent}{HTML}{0E6B74}
+\definecolor{AmberAccent}{HTML}{B45309}
+\definecolor{RoseAccent}{HTML}{9F1239}
+\definecolor{SlateDark}{HTML}{1E293B}
+\definecolor{SlateMid}{HTML}{475569}
+\definecolor{SlateLight}{HTML}{F8FAFC}
+\definecolor{RuleGray}{HTML}{CBD5E1}
+\definecolor{RowTint}{HTML}{F1F5F9}
+\definecolor{HighlightTint}{HTML}{EBF5F6}
+
+% Typography & spacing
+\linespread{1.04}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{5pt}
+\emergencystretch=1.8em
+\captionsetup{font=small,labelfont={bf,sf},textfont=rm,skip=6pt}
+
+% Section headers
+\titleformat{\section}{\large\bfseries\sffamily\color{NavyAccent}}{\thesection}{0.7em}{}
+\titleformat{\subsection}{\normalsize\bfseries\sffamily\color{SlateDark}}{\thesubsection}{0.6em}{}
+\titleformat{\subsubsection}{\small\bfseries\sffamily\color{SlateMid}}{\thesubsubsection}{0.5em}{}
+\titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{5pt}
+\titlespacing*{\subsection}{0pt}{10pt plus 2pt minus 1pt}{3pt}
+\titlespacing*{\subsubsection}{0pt}{7pt plus 2pt minus 1pt}{2pt}
+
+% Running headers
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\footnotesize\sffamily\color{SlateMid}The Minsky Register Runtime}
+\fancyhead[R]{\footnotesize\sffamily\color{SlateMid}Call-Stack Memory \& Counter-Guarded Decoding for Hybrid LLM Agents}
+\fancyfoot[C]{\footnotesize\sffamily\color{SlateMid}\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{RuleGray}\leaders\hrule height \headrulewidth\hfill}}
+
+% Theorems and propositions
+\theoremstyle{plain}
+\newtheorem{proposition}{Proposition}
+\newtheorem{theorem}{Theorem}
+\newtheorem{corollary}{Corollary}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+\theoremstyle{remark}
+\newtheorem{remark}{Remark}
+
+% Algorithmic style tweaks
+\renewcommand{\algorithmicrequire}{\textbf{Input:}}
+\renewcommand{\algorithmicensure}{\textbf{Output:}}
+\renewcommand{\algorithmiccomment}[1]{\hfill{\footnotesize\color{SlateMid}$\triangleright$ #1}}
+
+% Compact code inline helper
+\newcommand{\code}[1]{\texttt{\footnotesize #1}}
+\newcommand{\mib}{\,\text{MiB}}
+\newcommand{\gib}{\,\text{GiB}}
+\newcommand{\kib}{\,\text{KiB}}
+\newcommand{\tib}{\,\text{TiB}}
+\newcommand{\ms}{\,\text{ms}}
+\newcommand{\tokps}{\,\text{tok/s}}
+\newcommand{\R}{\mathbb{R}}
+
+\begin{document}
+
+% --- Title Block ---
+\thispagestyle{plain}
+\begin{center}
+  {\color{NavyAccent}\rule{\textwidth}{1.5pt}}\\[10pt]
+  {\LARGE\bfseries\sffamily\color{SlateDark}\setlength{\baselineskip}{23pt}%
+  The Minsky Register Runtime:\\
+  Call-Stack Memory, Compressed Recurrent Snapshots, and\\
+  Counter-Guarded Jump-Forward Decoding for Hybrid LLM Agents\par}\vspace{9pt}
+  {\normalsize\sffamily\bfseries Femi Adeniran}\\[2pt]
+  {\small\sffamily\color{SlateMid} OmenWorks $\cdot$ Eureka Engine \quad---\quad \texttt{feat/minsky-register-runtime} (Base \texttt{be9e4c9})}\\[4pt]
+  {\footnotesize\sffamily\color{SlateMid} December 2026 \quad$\cdot$\quad Pre-Registered Silicon \& Cloud Verification Suite (\texttt{PREREG.sha256}: \texttt{1e62ad0c890acb9f})}\\[6pt]
+  {\color{RuleGray}\rule{\textwidth}{0.6pt}}
+\end{center}
+
+\vspace{2pt}
+\begin{abstract}
+\noindent
+Multi-turn LLM agents suffer from three coupled systems pathologies: append-only KV caches that grow linearly across tool traces and collapse decode throughput; irreversible recurrent state mixing in hybrid Transformer--SSM architectures (such as Gated DeltaNet) that prevents naive prompt editing without full re-prefill; and memory-bandwidth-bound single-token ($M{=}1$) decoding wasted on deterministic scaffolding or terminated mid-reasoning by hard token limits. We present the \textbf{Minsky Register Runtime}, an inference-time architecture integrated directly into a native CUDA hybrid engine (\emph{Eureka}, targeting Qwen4-35B-A3B and Qwen3.5 4B--35B) with zero model retraining. Inspired by Marvin Minsky's register-machine abstraction, the runtime decouples neural generation from deterministic control by pairing a 32-register C11 CPU virtual machine (\code{INC}, \code{DECJZ}, \code{ADD}, \code{SUB}, \code{SET}, \code{CMP}) with two GPU mechanisms: (1)~LIFO call-stack frames combining $O(1)$ zero-copy KV suffix truncation with warp-batched \code{FP16}/\code{Q8\_0} recurrent-state snapshots and an integer-addressed host-RAM spill arena; and (2)~counter-guarded jump-forward decoding that coalesces deterministic spans into single batched GPU passes and triggers clean \code{DECJZ} budget wrap-ups before truncation. Across pre-registered experiments on five GPUs (T4, RTX~3090, L4, A100-40GB, A100-80GB), four CPUs, and five models: long-horizon 128K trajectories cut peak KV memory \textbf{29.75$\times$} ($-94.7\%$ VRAM), lift late-turn decode \textbf{6.93$\times$} ($29.7 \to 205.9\tokps$), and reduce wall time \textbf{2.41$\times$}; \code{Q8\_0} snapshots shrink frames \textbf{3.51$\times$--3.61$\times$} while switching \textbf{1.83$\times$--2.25$\times$ faster} than FP32 copies ($0.20\text{--}0.31\ms$), fitting \textbf{973--1,093} warm 9B branches on one RTX~3090 and \textbf{2,993--4,096+} on an A100-80GB; and on the official 30-problem \textbf{AIME~2025} exam over live HTTP, the runtime raises 4-bit 35B accuracy from \textbf{33.3\% to 53.3\%} ($+20.0$\,pp, exact McNemar $p{=}0.03125$), eliminates truncation deaths ($60\% \to 0\%$), and beats a compute-matched flat baseline in peak KV (\textbf{2.82$\times$}) and wall time (\textbf{$-17.8\%$}).
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Long-horizon agentic workloads---repository-wide code auditing, multi-document technical synthesis, competition-math reasoning, and stateful multi-agent simulation---expose a structural mismatch between how modern LLM inference engines manage memory and how programs execute. In standard serving runtimes, every prompt, tool invocation, intermediate scratchpad, and failed hypothesis is appended monotonically to a single flat sequence. Across 32 to 64 agent turns, active context length reaches $64\text{K}\text{--}128\text{K}$ tokens. Even when attention layers use top-$k$ block sparsity or grouped-query attention, storing and indexing tens of thousands of obsolete scratchpad tokens exhausts GPU memory capacity and degrades late-turn decode throughput by an order of magnitude.
+
+A natural remedy---excising obsolete intermediate traces from the middle of a conversation---breaks under two properties of modern neural architectures. First, Rotary Position Embeddings (RoPE)~\citep{su2021roformer} encode absolute sequence positions into cached key vectors; removing an interior span invalidates the relative offsets of every subsequent token, forcing expensive KV recomputation. Second, frontier efficiency models increasingly adopt \emph{hybrid Transformer--SSM} designs---such as Qwen3.5 (4B, 9B, 27B, 35B-A3B) and Qwen4-35B-A3B---in which 75\% of layers are recurrent linear-attention blocks (Gated DeltaNet~\citep{yang2024gated}) interleaved with 25\% attention layers. Because each recurrent layer contracts prior tokens into fixed-size matrix and convolutional hidden states via non-invertible decay updates, deleting tokens from an active sequence cannot recover the pre-scratchpad recurrent state without explicit checkpointing.
+
+At the same time, agentic decoding suffers from two complementary inefficiencies in the control path. First, structured outputs (JSON tool calls, fixed-count extraction schemas, stack return envelopes) devote 30\%--45\% of emitted tokens to deterministic boilerplate and exact integer counters. Decoding these predictable tokens serially at batch size $M{=}1$ repeatedly streams billions of model weights across GPU DRAM for one token per forward pass. Second, reasoning models operating under finite token budgets routinely exhaust their generation ceiling mid-derivation inside \code{<think>} blocks, producing zero extractable answers despite having nearly completed the solution.
+
+\paragraph{Architectural thesis.}
+Attempting to encode exact counters, stack pointers, or loop budgets inside neural weights or activations is fundamentally brittle under low-precision arithmetic (BF16/FP8/INT4). Conversely, decoupling execution along classical register-machine lines~\citep{minsky1967computation}---retaining neural weights solely for language understanding and reasoning, while placing deterministic control, call-stack scoping, and exact integer arithmetic inside a minimal C11 CPU register machine tightly coupled to the CUDA runtime---requires \emph{zero model retraining} and eliminates both memory bloat and control-flow drift.
+
+We realize this architecture in the \textbf{Minsky Register Runtime}, implemented inside the native CUDA \emph{Eureka} inference engine across \code{host/llb\_minsky\_reg.h}, \code{host/llb\_minsky\_jump.h}, \code{host/llb\_minsky\_sys1.h}, \code{host/llb\_qwen4.cuh}, and \code{tools/sys1dual/serve.c}. Specifically, this paper makes four concrete contributions:
+
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Formal hybrid rollback \& LIFO call-stack memory (Sections~\ref{sec:formal}--\ref{sec:runtime}).} We formalize the complete execution state $\Sigma_t$ of hybrid Transformer--SSM models, prove positional validity under LIFO suffix truncation versus interior deletion (Proposition~\ref{prop:rope}) and non-invertibility of Gated DeltaNet updates without checkpointing (Proposition~\ref{prop:gdn}), and implement exact \code{PUSH}/\code{POP} frames combining $O(1)$ zero-copy KV truncation, bit-exact \code{FP32} or warp-batched \code{FP16}/\code{Q8\_0} recurrent snapshots, and an integer-addressed host-RAM spill arena (\code{LOAD(handle)}). Demanding bit-exact ($0.0$ max diff) rollback exposed and resolved two real baseline CUDA bugs in Qwen4's sparse indexer and CUDA Graph bucket dispatch.
+
+  \item \textbf{Counter-guarded jump-forward decoding \& \code{DECJZ} budget wrap-up (Section~\ref{sec:d2}).} We pair a 32-register \code{int64\_t} Minsky VM (\code{INC}, \code{DECJZ}, \code{ADD}, \code{SUB}, \code{SET}, \code{CMP}, \code{EMIT\_INT}) with a UTF-8-coalescing jump-forward automaton that synchronizes deterministic spans in single batched \code{q4\_forward\_chunk} GPU passes, enforces atomic escape-span boundaries, and triggers clean \code{DECJZ} hard-budget closures (\code{</think>\textbackslash nFinal Answer: \textbackslash boxed\{}) at exact budget exhaustion.
+
+  \item \textbf{Closed-form concurrency laws \& compressed multi-tier residency (Sections~\ref{sec:laws} and~\ref{sec:concurrency}).} Because DRAM-bound GPU snapshot transfers scale with moved bytes, block-32 split-plane \code{Q8\_0} compression shrinks frames $3.51\times$--$3.61\times$ \emph{and} switches $1.83\times$--$2.25\times$ faster than raw \code{FP32} copies ($0.20\text{--}0.31\ms$ in VRAM). Across four live GPUs probed with real \code{cuMemAlloc} allocations (zero OOM, $\ge 256\mib$ safety reserve), VRAM-resident instant-switch capacity reaches \textbf{584--789} branches on a 16\,GB Tesla~T4, \textbf{973--1,093} (9B) and \textbf{85--99} (4-bit 35B) on a 24\,GB RTX~3090, \textbf{2,334--2,540} (9B/4B) and \textbf{958--1,045} (4-bit 35B) on an A100-40GB, and \textbf{2,993--4,096+} on an A100-80GB---compared with 1--22 flat 128K trajectories---while explicitly distinguishing memory residency from per-step decode batching.
+
+  \item \textbf{Pre-registered empirical proof from 128K scaling to AIME~2025 (Sections~\ref{sec:method}--\ref{sec:results}).} Under SHA-256 frozen pre-registration gates, independent sanitizer/memcheck audits, and independent transcript re-grading: (a)~48-turn 128K trajectories achieve \textbf{29.75$\times$} peak KV reduction ($-94.7\%$ VRAM), \textbf{6.93$\times$} late-turn decode ($29.7 \to 205.9\tokps$), \textbf{2.41$\times$} wall speedup ($129.05 \to 53.65\,\text{s}$), and $-41.6\%$ GPU calls; (b)~on the official 30-problem \textbf{AIME~2025} exam over our production \code{/v1/minsky/*} HTTP API (4-bit Qwen4-35B-A3B), Minsky \code{Q8\_0} branching + \code{DECJZ} lifts accuracy from \textbf{10/30 (33.3\%) to 16/30 (53.3\%)} ($+20.0$\,pp, exact McNemar $p{=}0.03125$), cuts truncation deaths from $60.0\%/62.4\%$ to \textbf{0/79 (0\%)}, and outperforms a compute-matched flat 3-attempt baseline on peak KV (\textbf{2.82$\times$}) and wall time (\textbf{$-17.8\%$}) with $25.03\ms$ total snapshot overhead ($0.0034\%$); and (c)~on 12 cross-file codebase recall questions, spill-on-pop maintains \textbf{12/12} accuracy parity at \textbf{47.06$\times$} lower resting KV while candidly exposing the reload wall-time tradeoff on small corpora.
+\end{enumerate}
+
+% ============================================================================
+\section{Background and Formal State Model for Hybrid Inference}
+\label{sec:formal}
+
+Modern efficiency-oriented LLMs combine sparse or dense Transformer self-attention layers with sub-quadratic recurrent layers. Our primary experimental target, \textbf{Qwen4-35B-A3B}, is a 40-layer trunk Mixture-of-Experts model ($256$ experts, top-$8$ routing, $3\text{B}$ active parameters per token, $d_{\text{model}}{=}2048$, native context $1{,}048{,}576$) partitioned into three architectural subsystems:
+\begin{itemize}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{Query-Sparse Attention (QSA) layers ($\mathcal{A}$, $|\mathcal{A}|{=}10$):} Each layer maintains a RoPE-encoded key--value cache $K^{(\ell)}_{1:t}, V^{(\ell)}_{1:t} \in \R^{t \times H_{\text{kv}} \times d_h}$ ($H_{\text{kv}}{=}2, d_h{=}256$) plus a lightweight sparse block indexer storing raw indexer keys $I^{(\ell)}_{1:t} \in \R^{t \times d_{\text{idx}}}$ ($d_{\text{idx}}{=}128$) pooled every $k_{\text{pool}}{=}4$ tokens into block descriptors $B^{(\ell)}_{0:\lfloor t/4 \rfloor - 1}$. Beyond $2{,}048$ tokens, each decode step scores all $\lfloor (t{+}1)/4 \rfloor$ blocks and attends to the top $512$ blocks ($2{,}048$ tokens). Total F16 KV + F32 indexer footprint is $B_{\text{kv}} = 26{,}880\text{ B/tok}$ ($20{,}480\text{ B}$ KV $+ 6{,}400\text{ B}$ indexer).
+  \item \textbf{Gated DeltaNet (GDN) recurrent layers ($\mathcal{R}$, $|\mathcal{R}|{=}30$):} Each layer evolves a fixed-size matrix state $S^{(\ell)}_t \in \R^{H_r \times d_s \times d_s}$ ($32 \times 128 \times 128$, $2.0\mib$ in FP32) and a short depthwise causal 1D convolution buffer $C^{(\ell)}_t \in \R^{4 \times d_{\text{conv}}}$ ($4 \times 8{,}192$, $128\kib$ in FP32).
+  \item \textbf{Per-Layer Embedding / Engram (PLE) layer (Layer~1):} Maintains an additional causal convolution ring $P^{\text{conv}}_t \in \R^{16 \times 8{,}192}$ ($512\kib$ in FP32) and a 3-token n-gram history tuple $P^{\text{hist}}_t \in \mathbb{Z}^3$.
+\end{itemize}
+Dense hybrid siblings in the \textbf{Qwen3.5} family share the identical 3:1 GDN-to-attention ratio without PLE or sparse indexers: Qwen3.5-4B and Qwen3.5-9B have $|\mathcal{R}|{=}24$ GDN layers and $|\mathcal{A}|{=}8$ full-attention layers ($H_{\text{kv}}{=}4, d_h{=}256$, $B_{\text{kv}}{=}32{,}768\text{ B/tok}$ in F16); Qwen3.5-27B doubles depth to $|\mathcal{R}|{=}48, |\mathcal{A}|{=}16$ ($B_{\text{kv}}{=}65{,}536\text{ B/tok}$); Qwen3.5-35B-A3B uses $|\mathcal{R}|{=}30, |\mathcal{A}|{=}10$ ($H_{\text{kv}}{=}2$, $B_{\text{kv}}{=}20{,}480\text{ B/tok}$).
+
+\begin{definition}[Complete Hybrid Inference State]
+\label{def:state}
+For a token prefix $x_{1:t} = (x_1, \dots, x_t)$ of length $t$, the exact autoregressive execution state $\Sigma_t$ sufficient to compute the next-token logit distribution $z_{t+1} = f_\theta(x_{t+1} \mid \Sigma_t)$ is the tuple
+\begin{equation}
+  \Sigma_t \;=\; \Bigl(t,\; \bigl\{K^{(\ell)}_{1:t},\, V^{(\ell)}_{1:t},\, I^{(\ell)}_{1:t}\bigr\}_{\ell \in \mathcal{A}},\; \bigl\{S^{(\ell)}_t,\, C^{(\ell)}_t\bigr\}_{\ell \in \mathcal{R}},\; P_t\Bigr),
+  \label{eq:hybrid_state}
+\end{equation}
+where $P_t = (P^{\text{conv}}_t, P^{\text{hist}}_t)$ for PLE-equipped models (empty otherwise). Notice the structural asymmetry: the attention component grows as $\Theta(t \cdot B_{\text{kv}})$, whereas the recurrent component $\Omega_t \triangleq \bigl(\{S^{(\ell)}_t, C^{(\ell)}_t\}_{\ell \in \mathcal{R}}, P_t\bigr)$ has strictly \emph{constant} size $S_{\text{frame}} = O(1)$ independent of $t$.
+\end{definition}
+
+Two elementary properties of $\Sigma_t$ dictate why arbitrary mid-context editing fails while strict LIFO stack frames succeed with zero re-prefill.
+
+\begin{proposition}[RoPE Positional Validity Under Suffix Truncation vs.\ Interior Deletion]
+\label{prop:rope}
+Let $q_i = R_{\Theta, i} \tilde{q}_i$ and $k_j = R_{\Theta, j} \tilde{k}_j$ denote RoPE-rotated query and key projections at absolute indices $i, j \ge 1$, where $R_{\Theta, m} \in \mathrm{SO}(d_h)$ satisfies the block-diagonal rotation homomorphism $R_{\Theta, i}^\top R_{\Theta, j} = R_{\Theta, j - i}$~\citep{su2021roformer}.
+\begin{enumerate}[label=(\alph*),leftmargin=1.6em,itemsep=1pt,topsep=2pt]
+  \item \textbf{Suffix truncation:} Rewinding sequence length $t \mapsto t_0 \le t$ by updating only the scalar cursor $t \leftarrow t_0$ preserves exact dot-product attention scores $q_i^\top k_j = \tilde{q}_i^\top R_{\Theta, j-i} \tilde{k}_j$ for all $1 \le j \le i \le t_0$ and all subsequent continuations $i > t_0$ indexed at $t_0{+}1, t_0{+}2, \dots$, in $O(1)$ time with zero KV bytes moved.
+  \item \textbf{Interior deletion:} Deleting an interior span $(a, b]$ with $1 \le a < b < t$ and compacting tokens $j > b$ to indices $j' = j - (b - a)$ introduces a rotational phase mismatch $R_{\Theta, +(b-a)} \neq I$ in the inner product between unadjusted cached keys $k_j = R_{\Theta, j}\tilde{k}_j$ and compacted queries $q_{i'} = R_{\Theta, i'}\tilde{q}_{i'}$ (requiring corrective re-rotation by $R_{\Theta, -(b-a)}$) and misaligns all pooled indexer blocks $B^{(\ell)}_m$ for $m \ge \lfloor a / k_{\text{pool}} \rfloor$, forcing $O(t - b)$ recomputation plus downstream attention re-evaluation.
+\end{enumerate}
+\end{proposition}
+\begin{proof}
+For (a), every cached key $k_j$ with $j \le t_0$ is written once during the prefix pass $1 \dots t_0$ using $R_{\Theta, j}$ and is never mutated during suffix processing $t_0{+}1 \dots t$. Setting the active cursor to $t_0$ masks all slots $j > t_0$ from subsequent attention and indexer scoring. Any new token appended at position $t_0{+}r$ ($r \ge 1$) receives rotation $R_{\Theta, t_0+r}$, yielding exact relative angle $(t_0{+}r) - j$ against every retained prefix key $k_j$ ($j \le t_0$). For (b), because RoPE is applied prior to KV storage, a retained post-deletion key from original position $j > b$ retains angle $j$ rather than compacted position $j' = j - \Delta$ ($\Delta = b - a > 0$). Against a query at compacted position $i' > j'$, the unadjusted inner product evaluates $\tilde{q}_{i'}^\top R_{\Theta, j - i'} \tilde{k}_j = \tilde{q}_{i'}^\top R_{\Theta, (j' - i') + \Delta} \tilde{k}_j$, distorting relative distance by $+\Delta$; furthermore, because layer $\ell{+}1$ keys at $j > b$ already depend nonlinearly on layer $\ell$ attention over the deleted span $(a, b]$, re-rotating cached keys does not even recover the true causal continuation without re-prefilling $(b, t]$.
+\end{proof}
+
+\begin{proposition}[Non-Invertibility of Decayed Gated DeltaNet Updates Without Checkpointing]
+\label{prop:gdn}
+In each Gated DeltaNet layer $\ell \in \mathcal{R}$~\citep{yang2024gated}, the recurrent state matrix evolves per head according to
+\begin{equation}
+  S^{(\ell)}_t \;=\; \alpha^{(\ell)}_t \, S^{(\ell)}_{t-1} \Bigl(I - \beta^{(\ell)}_t k^{(\ell)}_t (k^{(\ell)}_t)^\top\Bigr) \;+\; \beta^{(\ell)}_t \, v^{(\ell)}_t (k^{(\ell)}_t)^\top,
+  \label{eq:gdn_update}
+\end{equation}
+with scalar decay gate $\alpha^{(\ell)}_t \in (0, 1]$, step size $\beta^{(\ell)}_t \in (0, 1]$ (via sigmoid gating in Qwen4/Qwen3.5, attaining $1$ under FP32 saturation; or $\beta^{(\ell)}_t \in (0, 2)$ in general Gated DeltaNet), and $\ell_2$-normalized key $k^{(\ell)}_t \in \R^{d_s}$ ($\|k^{(\ell)}_t\|_2 = 1$), while the causal convolution buffer $C^{(\ell)}_t$ shifts out its oldest column $c^{(\ell)}_{t-4}$ at every step. Consequently, the transition $\Omega_{t_0} \mapsto \Omega_t$ for $t > t_0$ is non-invertible in general: $\Omega_{t_0}$ cannot be reconstructed from $(\Omega_t, x_{t_0+1:t})$ without an explicit checkpoint at $t_0$.
+\end{proposition}
+\begin{proof}
+Two independent mechanisms destroy information irreversibly even when all intermediate projections $(\alpha^{(\ell)}_u, \beta^{(\ell)}_u, k^{(\ell)}_u, v^{(\ell)}_u)$ are known exactly. First, the shift register $C^{(\ell)}_t$ evicts $c^{(\ell)}_{t_0-3}$ on the very first step ($t = t_0{+}1$) and overwrites all four columns of $C^{(\ell)}_{t_0}$ for $t - t_0 \ge 4$. Second, in Eq.~\eqref{eq:gdn_update}, the linear operator $M_t = \alpha^{(\ell)}_t \bigl(I - \beta^{(\ell)}_t k^{(\ell)}_t (k^{(\ell)}_t)^\top\bigr)$ has eigenvalue $\lambda_1 = \alpha^{(\ell)}_t (1 - \beta^{(\ell)}_t)$ along $k^{(\ell)}_t$ and $\alpha^{(\ell)}_t$ on $(k^{(\ell)}_t)^\perp$. Whenever $\beta^{(\ell)}_t = 1$, $M_t$ is singular ($\ker M_t = \operatorname{span}\{k^{(\ell)}_t\}$), annihilating the component $S^{(\ell)}_{t-1} k^{(\ell)}_t$ identically. Even when $\beta^{(\ell)}_t \neq 1$, across a scratchpad of length $W \gg 1$, repeated contractions $\prod_{u=t_0+1}^{t} \alpha^{(\ell)}_u$ attenuate components exponentially below FP32 machine epsilon ($\approx 1.19 \times 10^{-7}$), rendering inversion numerically ill-conditioned. Hence exact or bounded-error rollback from $t$ to $t_0$ requires snapshotting $\Omega_{t_0}$ before advancing past $t_0$.
+\end{proof}
+
+Propositions~\ref{prop:rope} and~\ref{prop:gdn} yield the core design rule of the Minsky Register Runtime: \emph{scope transient agent work inside strict LIFO frames so the large $O(t)$ KV cache rewinds in $O(1)$ with zero copying, while checkpointing only the constant-size $O(1)$ recurrent state $\Omega_{t_0}$ in compressed form.}
+
+% ============================================================================
+\section{The Minsky Register Runtime}
+\label{sec:runtime}
+
+Figure~\ref{fig:arch} illustrates the two-plane architecture of the Minsky Register Runtime. A deterministic C11 control plane running on the host CPU holds exact integer state, executes LIFO stack management, and drives counter-guarded jump-forward transitions; the GPU data plane executes neural forward passes, maintains the hybrid state $\Sigma_t$, and runs warp-batched snapshot pack/unpack kernels.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  scale=0.89, transform shape,
+  font=\sffamily\footnotesize,
+  box/.style={draw=NavyAccent, rounded corners=3pt, thick, fill=SlateLight, inner sep=6pt, align=left},
+  subbox/.style={draw=RuleGray, rounded corners=2pt, fill=white, inner sep=4.5pt, align=left},
+  tealbox/.style={draw=TealAccent, rounded corners=2pt, fill=HighlightTint, inner sep=4.5pt, align=left},
+  arr/.style={-{Stealth[length=5pt]}, thick, color=NavyAccent},
+  tarr/.style={-{Stealth[length=5pt]}, thick, color=TealAccent},
+  darr/.style={-{Stealth[length=4.5pt]}, dashed, thick, color=SlateMid}
+]
+  % Left: CPU Control Plane (x: 0 .. 6.2, y: 0 .. -5.25)
+  \node[box, minimum width=6.2cm, minimum height=5.25cm, anchor=north west] (cpu) at (0,0) {};
+  \node[anchor=north west, font=\sffamily\bfseries\small, color=NavyAccent] at ($(cpu.north west)+(0.18,-0.14)$) {Host CPU Control Plane (C11, \texttt{int64\_t})};
+
+  \node[subbox, minimum width=5.75cm, anchor=north west] (vm) at ($(cpu.north west)+(0.22,-0.68)$) {%
+    \textbf{32-Register Minsky VM} (\code{LlbMinskyVM})\\
+    \scriptsize \code{R[0..31]} $\cdot$ \code{INC}, \code{DECJZ}, \code{ADD}, \code{SUB}, \code{SET}, \code{CMP}\\
+    \scriptsize Checked overflow $\cdot$ Callee-save mask per frame};
+
+  \node[tealbox, minimum width=5.75cm, anchor=north west] (jf) at ($(vm.south west)+(0,-0.22)$) {%
+    \textbf{Counter-Guarded Jump-Forward Automaton}\\
+    \scriptsize UTF-8 coalescing $\to$ canonical BPE $\to$ 1 GPU sync\\
+    \scriptsize \code{DECJZ(R\_budget)} wrap-up $\cdot$ Atomic escape guard};
+
+  \node[subbox, minimum width=5.75cm, anchor=north west] (spill) at ($(jf.south west)+(0,-0.22)$) {%
+    \textbf{Host-RAM Spill Arena} (\code{spill\_handle} $\in \mathbb{Z}^+$)\\
+    \scriptsize Stores raw evicted token traces on \code{POP}; \code{LOAD(h)}\\
+    \scriptsize Copy-out boundary safety on \code{/v1/minsky/spill/load}};
+
+  % Right: GPU Data Plane (x: 7.95 .. 17.65, width 9.7cm, height 5.25cm)
+  \node[box, minimum width=9.7cm, minimum height=5.25cm, anchor=north west] (gpu) at (7.95,0) {};
+  \node[anchor=north west, font=\sffamily\bfseries\small, color=NavyAccent] at ($(gpu.north west)+(0.18,-0.14)$) {GPU Data Plane (Hybrid CUDA Runtime $\Sigma_t$ + 3-Tier Snapshots)};
+
+  \node[subbox, minimum width=4.05cm, anchor=north west] (qsa) at ($(gpu.north west)+(0.22,-0.68)$) {%
+    \textbf{Attention KV + Indexer} ($\mathcal{A}$)\\
+    \scriptsize $K_{1:t}, V_{1:t}, I_{1:t}$ ($\Theta(t \cdot B_{\text{kv}})$)\\
+    \scriptsize \color{TealAccent}\textbf{\code{POP}: $O(1)$ rewind $t \leftarrow t_0$}\\
+    \scriptsize Zero byte copies $\cdot$ Zero RoPE drift};
+
+  \node[subbox, minimum width=4.05cm, anchor=north west] (gdn) at ($(qsa.south west)+(0,-0.45)$) {%
+    \textbf{Recurrent State $\Omega_t$} ($\mathcal{R}$ + PLE)\\
+    \scriptsize $S_t^{(\ell)}, C_t^{(\ell)}$ ($O(1)$ fixed bytes)\\
+    \scriptsize Qwen4-35B: $64.25\mib$ FP32\\
+    \scriptsize Qwen3.5-9B: $51.00\mib$ FP32};
+
+  \node[tealbox, minimum width=4.15cm, anchor=north west] (tier) at ($(qsa.north east)+(1.05,0)$) {%
+    \textbf{Warp-Batched Pack/Unpack}\\
+    \scriptsize \code{FP32} ($1.0\times$) / \code{FP16} ($2.0\times$)\\
+    \scriptsize \code{Q8\_0} ($3.51\times$--$3.61\times$, split-plane)\\
+    \rule{3.85cm}{0.3pt}\\[2pt]
+    \textbf{3-Tier Snapshot Hierarchy}\\
+    \scriptsize \textbf{T0 VRAM:} $0.20\text{--}0.31\ms$ ($4{,}096+$)\\
+    \scriptsize \textbf{T1 Host:} $2.6\text{--}4.9\ms$ ($0\mib$/slot)\\
+    \scriptsize \textbf{T2 NVMe:} $\sim 2.5\text{--}6.4\ms$ ($57\text{K--}74\text{K}/\tib$)};
+
+  % Clean channel connections (no overlaps)
+  \draw[arr] (vm.east) -- node[above, font=\sffamily\scriptsize, yshift=1pt] {\code{PUSH/POP}} ($(qsa.west)+(0,0.08)$);
+  \draw[tarr] (jf.east) -- node[above, font=\sffamily\scriptsize, yshift=1pt] {\code{chunk(M=k)}} ($(gdn.west)+(0,0.55)$);
+  \draw[darr] (spill.east) -- node[above, font=\sffamily\scriptsize, yshift=1pt] {\code{LOAD(h)}} ($(gdn.west)+(0,-0.55)$);
+  \draw[darr] ($(gdn.east)+(0,0.1)$) -- node[above, font=\sffamily\tiny, align=center, yshift=1pt] {pack /\\unpack} ($(tier.west)+(0,-0.75)$);
+\end{tikzpicture}
+\caption{Two-plane architecture of the Minsky Register Runtime. Exact integer state, LIFO frame orchestration, spill handles, and \code{DECJZ} jump-forward transitions execute on the host CPU in C11; the GPU performs $O(1)$ KV cursor rewind on attention layers $\mathcal{A}$ and warp-batched \code{FP16}/\code{Q8\_0} checkpointing of the fixed-size recurrent state $\Omega_t$ across Tier-0 VRAM, Tier-1 pinned Host RAM, and Tier-2 NVMe.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{LIFO Call-Stack Frames, Compressed Snapshots, and Spill Arena}
+\label{sec:d1}
+
+\paragraph{Call-stack \code{PUSH}/\code{POP} mechanics.}
+An active stack instance \code{Q4MinskyStack} supports up to \code{max\_depth} nested frames (up to 64 in C11, configurable per HTTP session) across either a \code{VRAM} or pinned \code{HOST} tier. Executing \code{PUSH(tag, callee\_mask)} at sequence position $t_0 = \code{rt->pos}$ performs three operations: (1)~records host metadata ($t_0$, \code{saved\_mtp\_pos}, $P^{\text{hist}}_{t_0}$, register snapshot masked by \code{callee\_mask}); (2)~copies or packs $\Omega_{t_0}$ into frame slot \code{depth}; and (3)~saves the single partial sparse-indexer pool block $B^{(\ell)}_{\lfloor t_0 / 4 \rfloor}$ ($10 \times 128$ FP32 = $5\kib$) when $t_0 \bmod 4 \neq 0$. (Static kernel analysis proves \code{q4\_idx\_pool\_blocks} rewrites partial blocks non-destructively from \code{idx\_raw\_cache}, making the $5\kib$ save strictly redundant under current kernels; we retain it at $0.007\%$ overhead for defensive stale-state hygiene.)
+
+During frame execution, the agent freely prefills verbose files, tool logs, or speculative reasoning chains across positions $t_0 \dots t_0 + W_{\text{scratch}}$, then emits a compact structured summary. Executing \code{POP(trace, dst\_reg)} atomically: (1)~archives the raw evicted token IDs $x_{t_0+1:t}$ into the host-RAM spill arena and writes the newly minted positive integer handle $h$ into register \code{R[dst\_reg]}; (2)~restores $\Omega_{t_0}$ (and any callee-saved registers); and (3)~rewinds \code{rt->pos} $\leftarrow t_0$ in $O(1)$. Because the engine rejects \code{rt->mtp\_ready != 0} fail-closed (\code{LLB\_MR\_ERR\_ARG}) whenever multi-token prediction layer \code{blk.40} is active, no unsnapshotted device buffer can silently corrupt rollback.
+
+\paragraph{Split-plane block-32 \code{Q8\_0} and \code{FP16} recurrent snapshot compression.}
+Uncompressed \code{FP32} snapshots occupy $64.25\mib$ ($67{,}376{,}128$\,B) per frame on Qwen4-35B-A3B and $51.00\mib$ ($53{,}477{,}376$\,B) on Qwen3.5-9B. We introduce two GPU-native compressed formats (\code{Q4MinskySnapFmt}) executed by four warp-batched CUDA kernels (\code{q4\_gdn\_snap\_\{pack,unpack\}\_\{f16,q8\_0\}} in \code{host/llb\_qwen4.cuh}):
+\begin{itemize}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{\code{FP16} format ($1.98\times$--$2.00\times$ smaller):} Packs both $S^{(\ell)}_t$ and $C^{(\ell)}_t$ via vectorized \code{float4}/\code{uint2} loads and stores with finite FP16 clamping ($[-65504, 65504]$), shrinking Qwen4-35B-A3B frames to $32.38\mib$ ($33{,}952{,}768$\,B) and Qwen3.5-9B frames to $25.50\mib$ ($26{,}738{,}688$\,B).
+  \item \textbf{\code{Q8\_0} split-plane format ($3.51\times$--$3.61\times$ smaller):} Quantizes $S^{(\ell)}_t$ in warp-aligned blocks $b$ of 32 contiguous FP32 elements using symmetric INT8 mantissas with an FP16 block scale, while keeping $C^{(\ell)}_t$ in FP16 and PLE/indexer buffers in FP32. Every warp (32 lanes) handles one block $b$: first sanitizing non-finite inputs ($\text{NaN} \mapsto 0$, $\pm\infty \mapsto \pm 8{,}319{,}008$), reducing $a_b = \max_{i \in b} |x_i|$ via warp shuffles (\code{q4\_wmax}), and computing
+  \begin{equation}
+    d_b \;=\; \operatorname{fl}_{16}\!\left(\min\!\left(65504,\; \frac{a_b}{127}\right)\right), \qquad
+    q_i \;=\;
+    \begin{cases}
+      \operatorname{round}\!\bigl(\operatorname{clip}(x_i / d_b,\,-127,\,127)\bigr) & \text{if } d_b > 0,\\
+      0 & \text{if } d_b = 0,
+    \end{cases}
+    \qquad
+    \hat{x}_i \;=\; d_b \cdot q_i.
+    \label{eq:q8_0}
+  \end{equation}
+  Crucially, computing $q_i$ with the \emph{re-dequantized} FP16 scale $d_b = \operatorname{fl}_{16}(\cdot)$ eliminates subnormal division-by-zero traps and guarantees bit-exact agreement between our CUDA kernels and C11 CPU reference oracle across all finite and edge inputs. Storing quantized bytes and scales in \emph{split planes}---\code{int8\_t qs[32*nblk]} followed by \code{uint16\_t scales[nblk]}, 256-byte aligned per layer ($34$\,B per $32$ floats $= 3.76\times$ on $S^{(\ell)}_t$)---enables coalesced 32-bit \code{\_\_shfl\_down\_sync} byte-packed stores with zero unaligned accesses. On \code{HOST} tier, a single-layer $557{,}056$\,B ($0.53\mib$) VRAM staging buffer streams packed layers across PCIe so host slots incur $0\mib$ incremental VRAM per frame.
+\end{itemize}
+
+\paragraph{Why compression switches faster than raw \code{FP32} copy.}
+Snapshot \code{PUSH}+\code{POP} on modern GPUs is strictly DRAM-bandwidth-bound. An uncompressed \code{FP32} round-trip transfers $2 S_{\text{FP32}}$ bytes on \code{PUSH} (read live + write slot) and $2 S_{\text{FP32}}$ bytes on \code{POP}, totaling $4 S_{\text{FP32}}$ bytes across $30$ separate per-layer \code{cuMemcpyDtoDAsync} calls. By contrast, a \code{Q8\_0} round-trip transfers $S_{\text{FP32}} + S_{\text{Q8\_0}}$ bytes per direction, totaling $2(S_{\text{FP32}} + S_{\text{Q8\_0}})$ bytes in a single 2D batched kernel launch across all $|\mathcal{R}|$ layers. The resulting DRAM traffic ratio is
+\begin{equation}
+  \frac{\text{Bytes}_{\text{FP32}}}{\text{Bytes}_{\text{Q8\_0}}}
+  \;=\; \frac{4}{2\,(1 + S_{\text{Q8\_0}}/S_{\text{FP32}})}
+  \;=\; \frac{2}{1 + 1/3.51} \;\approx\; 1.56\times,
+  \label{eq:bw_ratio}
+\end{equation}
+and eliminating 29 redundant driver launches lifts measured wall-clock \code{PUSH}+\code{POP} speedup to $1.83\times$--$2.25\times$ across RTX~3090 and A100 GPUs ($0.57\ms \to 0.31\ms$ on RTX~3090; $0.57\ms \to 0.25\ms$ on A100-40GB).
+
+\subsection{32-Register Control Plane and Counter-Guarded Jump-Forward Decoding}
+\label{sec:d2}
+
+Static finite-state machines and context-free grammars~\citep{willard2023efficient,dong2024xgrammar} constrain token syntax but cannot hold dynamic runtime integers (remaining item counts, exact per-slot token budgets, retry tallies, or spill handles). Our standalone C11 automaton (\code{host/llb\_minsky\_jump.h}) couples \code{LlbMinskyVM} (32 signed \code{int64\_t} registers with overflow-checked \code{INC}, \code{DECJZ}, \code{ADD}, \code{SUB}, \code{SET}, \code{CMP}) to seven graph opcodes: \code{MJ\_OP\_LITERAL}, register arithmetic ops, \code{MJ\_OP\_DECJZ(r, nz, z)}, \code{MJ\_OP\_EMIT\_INT(r)}, \code{MJ\_OP\_GEN\_UNTIL(stop, r\_bud)}, and \code{MJ\_OP\_HALT}.
+
+Whenever execution traverses consecutive deterministic nodes (\code{LITERAL}, \code{INC}/\code{DECJZ}, \code{EMIT\_INT}), the CPU accumulates all forced output into a single contiguous UTF-8 string before invoking canonical BPE tokenization once---avoiding artificial subword boundary splits across literals and emitted integers. The resulting $k$-token span (coalesced with any pending free token from the preceding \code{GEN\_UNTIL}) is synchronized into the GPU in \emph{one} batched pass \code{q4\_forward\_chunk(M=k)}. Because $M{=}1$ autoregressive decoding streams all 3B active MoE weights from VRAM per token while chunked forward passes amortize those weight reads across $k$ tokens, skipping $k$ forced tokens replaces $k$ memory-bound decode steps with one batched step; when \code{HALT} fires with \code{sync\_on\_halt=0} (prior to a \code{POP} or terminal reply), trailing closing tokens cost \emph{zero} GPU passes.
+
+Two safety invariants were hardened during Socratic code review and unit-tested across 1,200 assertions:
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{Transactional VM rollback and atomic escape-span guard:} Speculative automaton steps snapshot the register bank before advancing; buffer overflow or cycle-limit traps revert registers atomically. Inside JSON string generation, \code{llb\_mj\_atomic\_tok\_span\_fits} enforces all-or-nothing budget admission for multi-character escape sequences (such as \code{\textbackslash\textbackslash} or \code{\textbackslash"}), preventing a budget boundary from slicing an escape in half and emitting malformed JSON.
+  \item \textbf{\code{DECJZ} hard-budget wrap-up:} During free reasoning, each generated token decrements \code{R[budget]} via \code{DECJZ}. Setting the free budget to $B - B_{\text{wrap}}$ (e.g., $2048 - 32 = 2016$ tokens on AIME~2025) guarantees that if the model has not naturally emitted \code{</think>}, hitting zero deterministically halts free reasoning, batch-syncs the closing delimiter \code{\textbackslash n</think>\textbackslash nFinal Answer: \textbackslash boxed\{}, and allocates the reserved $B_{\text{wrap}}$ tokens to extract a complete integer answer rather than dying mid-thought.
+\end{enumerate}
+
+Algorithms~\ref{alg:stack} and~\ref{alg:jump} summarize both control loops.
+
+\begin{algorithm}[t]
+\caption{LIFO Call-Stack Frame Execution with Compressed Checkpointing and Spill Recall}
+\label{alg:stack}
+\begin{algorithmic}[1]
+\REQUIRE Hybrid state $\Sigma_{t_0}$, Minsky VM $R[0..31]$, frame task $T$, snapshot format $F \in \{\text{FP32},\text{FP16},\text{Q8\_0}\}$, tier $\tau \in \{\text{VRAM},\text{HOST}\}$, register index $r_{\text{spill}}$
+\ENSURE Compact committed state $\Sigma_{t_0 + |\text{commit}|}$, archived spill handle $h = R[r_{\text{spill}}]$
+\STATE \textbf{assert} $\code{rt->mtp\_ready} = 0$ \COMMENT{fail-closed MTP guard}
+\STATE $\code{slot} \leftarrow \code{stack.slots}[\code{stack.depth}]$; \quad save $(t_0, P^{\text{hist}}_{t_0}, R_{\text{callee}})$ in $\code{slot}$
+\STATE \textbf{pack\_snapshot}$(\Omega_{t_0} \to \code{slot.buf},\; F,\; \tau)$ \COMMENT{batched CUDA kernel; $0.20\text{--}0.31\ms$ VRAM}
+\STATE $\code{stack.depth} \leftarrow \code{stack.depth} + 1$
+\STATE Execute scratchpad prefill + generation for task $T$: $\Sigma_{t_0} \mapsto \Sigma_t$ ($t = t_0 + W_{\text{scratch}}$)
+\STATE Emit compact structured summary $y_{\text{commit}}$ via Algorithm~\ref{alg:jump} (\code{sync\_on\_halt=0})
+\STATE $h \leftarrow \code{spill\_arena.append}(x_{t_0+1:t})$; \quad $R[r_{\text{spill}}] \leftarrow h$ \COMMENT{exact integer handle in VM}
+\STATE $\code{stack.depth} \leftarrow \code{stack.depth} - 1$
+\STATE \textbf{unpack\_snapshot}$(\code{slot.buf} \to \Omega_{t_0},\; F,\; \tau)$ \COMMENT{restores GDN $S, C$ + PLE + partial pool block}
+\STATE $\code{rt->pos} \leftarrow t_0$ \COMMENT{$O(1)$ zero-copy KV truncation; zero RoPE drift (Prop.~\ref{prop:rope})}
+\STATE Prefill compact $(y_{\text{commit}}, \Delta R)$ from $t_0$ into $\Sigma_{t_0 + |\text{commit}|}$
+\IF{subsequent turn requests evicted detail $h' = R[r_k]$}
+  \STATE $x_{\text{raw}} \leftarrow \code{spill\_arena.copy\_out}(h')$;\; run nested \code{PUSH} $\to$ prefill $x_{\text{raw}}$ $\to$ answer $\to$ \code{POP}
+\ENDIF
+\end{algorithmic}
+\end{algorithm}
+
+\begin{algorithm}[t]
+\caption{Counter-Guarded Jump-Forward Decoding and \code{DECJZ} Hard-Budget Wrap-Up}
+\label{alg:jump}
+\begin{algorithmic}[1]
+\REQUIRE Automaton graph $G$, Minsky VM $R[0..31]$, hybrid runtime $\Sigma_t$, flag \code{sync\_on\_halt}
+\ENSURE Emitted token sequence $Y$ satisfying exact register and budget invariants
+\STATE $s \leftarrow G.\text{start}$;\quad $u \leftarrow \text{""}$ (UTF-8 jump buffer);\quad $\text{pending} \leftarrow \emptyset$
+\WHILE{$s \neq \code{HALT}$}
+  \IF{$s$ is deterministic (\code{LITERAL}, \code{INC}, \code{ADD}, \code{SUB}, \code{SET}, \code{DECJZ}, \code{EMIT\_INT})}
+    \STATE Snapshot $R_{\text{save}} \leftarrow R$; execute transition $s \to s'$ transactionally; append UTF-8 text to $u$
+  \ELSIF{$s$ is \code{GEN\_UNTIL}$(\text{stop}, r_{\text{bud}}, s_{\text{stop}}, s_{\text{bud}})$}
+    \IF{$u \neq \text{""}$ or $\text{pending} \neq \emptyset$}
+      \STATE $\tau_{1:k} \leftarrow \text{pending} \,\|\, \text{BPE\_encode}(u)$;\quad $u \leftarrow \text{""}$;\quad $\text{pending} \leftarrow \emptyset$
+      \STATE $\text{tok} \leftarrow \code{q4\_forward\_chunk}(\Sigma_t, \tau_{1:k})$ \COMMENT{1 batched GPU pass for all $k$ tokens}
+    \ENDIF
+    \LOOP
+      \IF{$\text{tok}$ matches $\text{stop}$ (incl.\ BPE merged closing quote)}
+        \STATE $s \leftarrow s_{\text{stop}}$;\quad \textbf{break}
+      \ENDIF
+      \IF{$\code{DECJZ}(R[r_{\text{bud}}]) = 0$ \textbf{or} $\neg\code{atomic\_escape\_fits}(\text{tok}, R[r_{\text{bud}}])$}
+        \STATE $s \leftarrow s_{\text{bud}}$ \COMMENT{clean hard-budget wrap-up (e.g.\ \code{</think>\textbackslash nFinal Answer: \textbackslash boxed\{})}
+        \STATE \textbf{break}
+      \ENDIF
+      \STATE Emit $\text{tok}$;\quad $\text{tok} \leftarrow \code{q4\_forward\_m1}(\Sigma_t, \text{tok})$ \COMMENT{CUDA-Graph $M{=}1$ step}
+    \ENDLOOP
+  \ENDIF
+\ENDWHILE
+\IF{$u \neq \text{""}$ \textbf{and} \code{sync\_on\_halt}}
+  \STATE $\code{q4\_forward\_chunk}(\Sigma_t, \text{BPE\_encode}(u))$ \COMMENT{skipped ($0$ GPU calls) when \code{sync\_on\_halt=0}}
+\ENDIF
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Closed-Form Capacity, Crossover Laws, and the 3-Tier Memory Hierarchy}
+\label{sec:laws}
+
+Let $V_{\text{free}}$ denote free GPU VRAM after loading model weights, active working KV buffer, live recurrent state, and engine workspace; let $V_{\text{res}} = 256\mib$ be a fixed safety reserve; let $S_{\text{frame}}$ be the packed snapshot size; and let $B_{\text{kv}}$ be the KV + indexer bytes per token. Four closed-form laws govern single-GPU capacity and memory crossover:
+\begin{align}
+  N_{\text{slab}} &\;=\; \left\lfloor \frac{V_{\text{free}} - V_{\text{res}}}{S_{\text{frame}}} \right\rfloor,
+  &
+  N_{\text{slot}} &\;=\; \left\lfloor \frac{V_{\text{free}} - V_{\text{res}}}{\lceil S_{\text{frame}} / 2\mib \rceil \cdot 2\mib} \right\rfloor,
+  \label{eq:cap_slab_slot} \\
+  N_{\text{active}} &\;=\; \left\lfloor \frac{V_{\text{free}} - V_{\text{res}}}{W_{\text{active}} B_{\text{kv}} + S_{\text{frame}}} \right\rfloor,
+  &
+  L_{\text{crossover}} &\;=\; \frac{S_{\text{frame}}}{B_{\text{kv}}}.
+  \label{eq:cap_active_cross}
+\end{align}
+Three subtle physical effects appear immediately in Eqs.~\eqref{eq:cap_slab_slot}--\eqref{eq:cap_active_cross}:
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{CUDA 2\,MiB VMM page tax ($N_{\text{slot}}$ vs.\ $N_{\text{slab}}$):} Individual \code{cuMemAlloc} calls on NVIDIA GPUs round allocations up to $2\mib$ virtual-memory pages ($14.25 \to 16.0\mib$ on Qwen3.5-9B, a $+12.3\%$ tax; $18.32 \to 20.0\mib$ on Qwen4-35B-A3B, $+9.2\%$). Pre-allocating a contiguous slab pool recovers every lost slot ($+120$ frames on RTX~3090 9B; $+87$ frames on A100-40GB 35B) with zero fragmentation.
+  \item \textbf{Saved-token crossover ($L_{\text{crossover}}$):} Adding one VRAM snapshot saves net GPU memory relative to a flat cache whenever the folded-away token span satisfies $L_{\text{flat}} - L_{\text{folded}} > L_{\text{crossover}}$ (or per additional branched trajectory). On Qwen4-35B-A3B ($B_{\text{kv}}{=}26{,}880$\,B), $L_{\text{crossover}}$ drops from \textbf{2,507 tokens} in FP32 to \textbf{715 tokens} in \code{Q8\_0}. On Qwen3.5-9B ($B_{\text{kv}}{=}32{,}768$\,B, $S_{\text{Q8\_0}}{=}14.25\mib$), $L_{\text{crossover}}$ is just \textbf{456 tokens}---making VRAM snapshotting memory-positive on virtually every non-trivial prompt.
+  \item \textbf{Multiplicative leverage on medium dense hybrids:} On 24--40\,GB GPUs, Qwen3.5-9B ($5.46\gib$ Q4 weights) improves \emph{both} numerator ($V_{\text{free}}{=}15.63\gib$ on RTX~3090 vs.\ $2.02\gib$ for 4-bit 35B) and denominator ($S_{\text{Q8\_0}}{=}14.25\mib$ vs.\ $18.32\mib$ on 35B and $42.00\mib$ on 27B), multiplying live VRAM concurrency by $11\times$ relative to 35B-A3B.
+\end{enumerate}
+
+\paragraph{Three-tier memory hierarchy and residency vs.\ batching.}
+The runtime spans three physical storage tiers: \textbf{Tier-0 VRAM} ($0.20\text{--}0.73\ms$ instant switch for hot reasoning branches and active swarms), \textbf{Tier-1 Pinned Host RAM} ($0\mib$/slot incremental VRAM via a shared $0.53\mib$ staging buffer, $2.64\text{--}4.90\ms$ switch over PCIe, cutting Host RAM $71.5\%\text{--}72.3\%$ vs.\ FP32 to fit $1{,}341\text{--}8{,}048$ idle trajectories in 24--112\,GiB RAM), and \textbf{Tier-2 NVMe Cold Hibernation} ($0\mib$ VRAM and $0\mib$ RAM, analytical $57{,}244\text{--}73{,}584$ checkpoints per $\tib$ waking in $\sim 2.5\text{--}6.4\ms$ on PCIe Gen4 SSDs).
+
+We emphasize a critical systems distinction: \emph{memory residency is not per-step compute batching.} Holding $N_{\text{slab}}{=}1{,}093$ warm 9B trajectories in RTX~3090 VRAM (or $2{,}334\text{--}4{,}096+$ on A100) is directly analogous to keeping hundreds of OS processes resident in RAM sharing a finite set of CPU cores---any resident trajectory can resume in $0.20\text{--}0.31\ms$ with zero re-prefill, while the number of trajectories executing a decode forward pass simultaneously in the same millisecond remains bounded by GPU memory bandwidth and compute ($B \approx 8\text{--}64$, as in vLLM and SGLang). Where zero-swap parallel batching is required, $N_{\text{active}}$ gives the exact dedicated active-KV + \code{Q8\_0} ceiling ($109\text{--}189$ on RTX~3090; $233\text{--}404$ on A100-40GB).
+
+\subsection{Production Stateful \texorpdfstring{\code{/v1/minsky/*}}{/v1/minsky/*} HTTP Runtime and Portability}
+\label{sec:http}
+
+To make call-stack frames directly consumable by external agent frameworks and our AIME~2025 / Code Recall evaluators, we expose eight stateful endpoints inside \code{tools/sys1dual/serve.c} and \code{host/llb\_minsky\_sys1.h}:
+\code{GET /v1/minsky/status} and \code{POST /v1/minsky/\{reset, prefill, frames/push, frames/pop, spill/load, registers, generate\}}. Four production hardening mechanisms protect the stateful engine boundary:
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{Authentication and newline-injection sanitization:} Every \code{/v1/minsky/*} route passes behind the server's \code{--api-key} bearer check and deterministic FIFO slot pinning. Request JSON is parsed into an AST and re-serialized onto a single line tagged with \code{minsky\_op} before writing to the worker pipe, preventing untrusted request strings containing raw \code{\textbackslash n} bytes from injecting spoofed IPC opcodes.
+  \item \textbf{Fail-closed \code{409 Conflict} cross-route isolation:} Standard OpenAI-compatible \code{/v1/chat/completions} and \code{/v1/completions} routes continue sharing the same server binary; however, if a stateless completion request overwrites KV cache on a slot with an active Minsky session, the session is marked invalidated and all subsequent \code{push}/\code{pop}/\code{generate} requests fail closed with HTTP \code{409 Conflict} until an explicit \code{/v1/minsky/reset} re-establishes a clean invariant.
+  \item \textbf{Fast \code{SIGUSR1} cancel recovery and spill copy-out:} Chunked token flushes check \code{SIGUSR1} cancellation flags for $<20\ms$ abort recovery without reloading model weights; \code{/v1/minsky/spill/load} copies raw tokens out of the spill arena before any nested frame mutation, eliminating interior-pointer dangling hazards.
+  \item \textbf{Turing \code{sm\_7.5} PTX portability guard:} Cloud verification on a Tesla~T4 (\code{sm\_7.5}) caught that \code{q4\_f2h}/\code{q4\_f2h2} emitted \code{cvt.rn.f16x2.f32}, which requires \code{.target sm\_80} or higher. Guarding both helpers with \code{\#if defined(\_\_CUDA\_ARCH\_\_) \&\& \_\_CUDA\_ARCH\_\_ >= 800} to fall back to scalar \code{cvt.rn.f16.f32} made our \code{FP16}/\code{Q8\_0} snapshot kernels assemble and pass bit-identically on Turing, Ampere, and Ada Lovelace GPUs (\code{host/llb\_qwen4.cuh}, lines~465--475 and~4607--4616).
+\end{enumerate}
+
+% ============================================================================
+\section{Experimental Methodology and Pre-Registration}
+\label{sec:method}
+
+To prevent post-hoc threshold tuning, metric cherry-picking, or silent grading artifacts, every benchmark phase was governed by a frozen pre-registration specification (\code{receipts/minsky-register/PREREG.md}) whose SHA-256 hash was committed prior to GPU execution:
+\begin{itemize}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{Foundation (\S1--\S3, \texttt{eb0edd836d9b9abc}):} D1 bit-exact rollback, D2 jump-forward equivalence, and standalone/combined 8-turn benchmarks.
+  \item \textbf{Amendment 1 (\S1--\S5, \texttt{c12ac8ceab04d3da}):} Real repository tasks A--D and the $4\text{K} \to 128\text{K}$ long-KV sweep.
+  \item \textbf{Amendment 2 (\S6--\S8, \texttt{1e62ad0c890acb9f}):} Leg~1 \code{FP16}/\code{Q8\_0} compression and real \code{cuMemAlloc} concurrency, Medium-9B silicon probe, Leg~2 official 30-problem AIME~2025 and 12-problem Code Recall exams, and Leg~3 native \code{/v1/minsky/*} HTTP verification.
+\end{itemize}
+
+\paragraph{Hardware, models, and statistical protocol.}
+Local experiments ran on a single NVIDIA GeForce RTX~3090 (\code{sm\_86}, $24.5\gib$ VRAM, co-resident desktop display, dual GPU locks preventing concurrent contention, scratch builds strictly in \code{/tmp}) paired with an AMD Ryzen~7 7700X host ($30.45\gib$ RAM). Cross-hardware portability was independently measured on Google Colab VMs across four additional GPUs---Tesla~T4 (\code{sm\_7.5}, 15\,GB), NVIDIA~L4 (\code{sm\_8.9}, 22.5\,GB), A100-SXM4-40GB, and A100-SXM4-80GB (\code{sm\_8.0})---and three cloud CPU architectures (Intel Xeon AVX2, Intel Xeon AVX-512, AMD EPYC~7B12). All silicon latency and wall-time benchmarks discard 1 warmup round and run \textbf{5 interleaved paired AB/BA (or ABC/CBA) rounds}, reporting paired medians and \textbf{exact exhaustive $5^5 = 3{,}125$ bootstrap 90\% confidence intervals} (\code{CI90}). Gains $\le +1.0\%$ are rejected for noise stability. Binary exam outcomes (AIME~2025 and Code Recall) are evaluated with \textbf{exact two-sided McNemar tests} plus paired bootstrap 95\% CIs.
+
+\paragraph{Independent QA, sanitizer gating, and forensic transcript re-grading.}
+Every C11 unit suite (\code{test\_minsky\_reg.c}: 3,203 checks; \code{test\_minsky\_jump.c}: 1,200 checks) was built and verified across four toolchains: Clang ASan+UBSan (\code{-Wall} \code{-Wextra} \code{-Wshadow} \code{-Wshorten-64-to-32} \code{-Werror}), Clang UBSan+IntSan, GCC \code{-Werror}, and Valgrind \code{--leak-check=full} (0 errors, 0 leaks). Every CUDA kernel path passed \code{compute-sanitizer --tool memcheck} with 0 errors across RTX~3090, T4, L4, A100-40GB, and A100-80GB. On AIME~2025, an independent verifier re-checked all 30 official problems against the source file (\code{dataset\_sha256: 9d3360ed5cde}), confirmed a $30/30$ verbatim \code{A2.attempt1 == A1} determinism canary across 1,720 live HTTP requests, and independently re-graded all 194 raw AIME transcripts and 24 Code Recall transcripts with 0 extraction or voting discrepancies.
+
+% ============================================================================
+\section{Empirical Results}
+\label{sec:results}
+
+\subsection{Bit-Exact Rollback, Jump-Forward Equivalence, and Two Baseline CUDA Bugs}
+\label{sec:res_parity}
+
+Table~\ref{tab:foundation} summarizes our Direction~1 (LIFO stack-frame rollback), Direction~2 (counter-guarded jump-forward), and Combined D1+D2 verification on RTX~3090 (\code{Qwen4-35B-A3B-UD-IQ2\_M}, 40/40 VRAM layers, \code{kv=f16}).
+
+\begin{table}[t]
+\centering
+\caption{Foundation correctness and 5-round interleaved paired AB/BA benchmarks on RTX~3090 (\code{Qwen4-35B-A3B-UD-IQ2\_M}, 40/40 VRAM, \code{kv=f16}, exact $5^5{=}3{,}125$ bootstrap \code{CI90}).}
+\label{tab:foundation}
+\scriptsize
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+\textbf{Experiment / Gate} & \textbf{Regime} & \textbf{Key Metric} & \textbf{Gain / Cut} & \textbf{Exact CI90 / Parity} \\
+\midrule
+D1 Parity (\code{dense\_127}, \code{sparse\_2113}) & VRAM \& HOST, \code{exact}/\code{fast} & 8/8, 32/32 tok & $0.0$ diff & $\cos = 1.000000000000$ \\
+D1+D2 Depth-2 Cross-2048 & $127 \to 2046 \to 2080$ & 32/32 outer/root & $0.0$ diff & \code{callee\_save} L1/L2 OK \\
+\rowcolor{RowTint}
+D1 Standalone (8-turn 16K, VRAM) & $0.92\ms$ \code{push+pop} & KV $14{,}848 \to 3{,}136$ & \textbf{4.73$\times$} KV & Late \code{tg} $+34.1\%$ $[+33.3, +34.3]$ \\
+\rowcolor{RowTint}
+D1 Standalone (8-turn 16K, HOST) & $5.40\ms$, $0\mib$ VRAM & $13.84 \to 12.15\,\text{s}$ & $+14.7\%$ wall & Late \code{tg} $+34.3\%$ $[+30.5, +34.9]$ \\
+D2 Parity (\code{--exact}, 12/12) & $k{=}4\dots 32$ + \code{d2\_n8} & 423/423 match & $\text{KL}{=}4.9{\times}10^{-9}$ & $\cos \ge 0.999999998$ \\
+\rowcolor{RowTint}
+D2 Standalone (8-item, 33.6\% forced) & \code{slot\_budget=38} & Calls $376 \to 263$ & \textbf{$-30.1\%$} calls & Eff.\ \code{tok/s} $+30.1\%$ $[+29.1, +31.0]$ \\
+Combined D1+D2 (8-turn 16K, VRAM) & \code{--fast}, 8/8 valid & KV $14{,}172 \to 3{,}504$ & \textbf{4.04$\times$} KV & Wall $+28.1\%$ $[+27.2, +29.5]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Two baseline CUDA engine bugs discovered via bit-exactness.}
+Enforcing strict $0.0$ max-abs logit difference across dense ($t_0{=}127$) and sparse ($t_0{=}2{,}113 > 2{,}048$) rollbacks uncovered two pre-existing defects in the baseline Qwen4 CUDA engine:
+\begin{enumerate}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{Nondeterministic sparse top-$k$ block compaction (\code{host/llb\_qwen4.cuh}):} \code{q4\_impl\_idx\_score\_topk} packed surviving sparse block indices above the threshold using \code{atomicAdd(\&s\_gt\_cnt, 1u)}. Warp-scheduling nondeterminism scrambled block ordering across runs, causing clean-vs-clean baseline repeats at $t_0{=}2{,}113$ to drift by $6.998\times 10^{-5}$ (\code{--exact}) and $0.798$ (\code{--fast})---and before-fix rollback diffs up to $1.32$. Replacing \code{atomicAdd} with a deterministic warp-ballot (\code{\_\_ballot\_sync}/\code{\_\_popc}) and 8-warp prefix scan emitting strictly ascending block indices drove repeat and rollback drift to \textbf{$0.0$} in both modes while reducing shared-memory barriers from $3$ to $2$ per chunk and adding Pass-1 early exit.
+  \item \textbf{Off-by-3 CUDA Graph sparse bucket threshold (\code{host/llb\_qwen4.h}):} At $t_0 \in \{2048, 2049, 2050\}$, the $M{=}1$ CUDA Graph bucket \code{ge\_m1[2]} misclassified sparse steps and accidentally captured dense $O(L)$ attention up to 128K. Aligning all three bucket predicates (\code{q4\_forward\_chunk}, \code{q4\_mtp\_draft\_step}, \code{q4\_mtp\_spec\_step}) to \code{((pos + 1)/kpool > sparse\_blks)} and accounting for \code{d\_idx\_scores} ($128\mib$ at 128K) in VRAM headroom restored fair baseline scaling through 128K.
+\end{enumerate}
+
+In standalone Direction~2 benchmarks (\code{d2\_n8}, 33.6\% forced tokens), batched jump-forward cuts GPU forward passes by \textbf{$-30.05\%$} ($376 \to 263$), increases effective throughput by \textbf{$+30.12\%$} ($161.76 \to 210.05\tokps$, \code{CI90} $[+29.06\%, +31.01\%]$), and reduces wall time by \textbf{$+24.49\%$} ($2.32 \to 1.87\,\text{s}$), even though \code{--fast} MoE routing generated $+17$ extra tokens ($393$ vs.\ $376$), making wall speedup slightly conservative. Under \code{--exact}, all 423/423 generated tokens match serial $M{=}1$ execution identically ($\text{KL}{=}4.91\times 10^{-9}$).
+
+\subsection{Long-Horizon Scaling (4K \texorpdfstring{$\to$}{->} 128K) and Real Varied Agent Tasks}
+\label{sec:res_sweep}
+
+To measure how call-stack folding and jump-forward decoding scale as agent trajectories lengthen, we swept flat context lengths from 4K (4 turns) to 128K (48 turns) on real repository text (\code{CAMPAIGN\_CHRONICLE.md} + \code{host/*.h}) with identical \code{f16} KV caches ($26{,}880$\,B/tok), 40/40 VRAM layers (0 overflow), 5 interleaved paired ABC/CBA rounds per point, and 100\% valid JSON outputs at every length. Results appear in Table~\ref{tab:sweep} and Figure~\ref{fig:sweep}.
+
+\begin{table}[t]
+\centering
+\caption{Long-horizon scaling sweep ($4\text{K} \to 128\text{K}$) on RTX~3090 (\code{Qwen4-35B-A3B-UD-IQ2\_M}, identical \code{f16} KV, 5 interleaved paired rounds/point, exact $5^5$ \code{CI90}). Starred VRAM values include the $64.25\mib$ FP32 VRAM snapshot ($0\mib$ extra VRAM for HOST tier).}
+\label{tab:sweep}
+\scriptsize
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}rlrrrrrr@{}}
+\toprule
+\textbf{Target} & \textbf{Tier} & \textbf{Flat Peak KV} & \textbf{Comb.\ Peak KV} & \textbf{KV Cut} & \textbf{Late \code{tok/s}} & \textbf{Comb.\ Wall Gain} & \textbf{Calls} \\
+\textbf{(Turns)} & & \textbf{(tok, MiB)} & \textbf{(tok, MiB$^*$)} & & \textbf{(Flat $\to$ D1 $\to$ Comb)} & \textbf{(Med., Exact CI90)} & \textbf{Cut} \\
+\midrule
+4K (4) & VRAM & 3,864 (99.1) & 1,437 (101.1$^*$) & 2.69$\times$ & $132.7 \to 160.5 \to 245.1$ & $+33.72\%$ $[+32.6, +34.5]$ & $-41.2\%$ \\
+\rowcolor{RowTint}
+4K (4) & HOST & 3,864 (99.1) & 1,437 (36.8) & 2.69$\times$ & $133.2 \to 159.9 \to 243.7$ & $+31.35\%$ $[+31.0, +32.1]$ & $-41.2\%$ \\
+16K (8) & VRAM & 15,920 (408.1) & 2,638 (131.9$^*$) & 6.03$\times$ & $98.3 \to 137.6 \to 225.6$ & $+38.63\%$ $[+37.8, +39.3]$ & $-46.7\%$ \\
+\rowcolor{RowTint}
+32K (16) & VRAM & 31,845 (816.3) & 2,942 (139.7$^*$) & 10.82$\times$ & $74.1 \to 135.9 \to 214.7$ & $+54.44\%$ $[+54.2, +54.7]$ & $-42.5\%$ \\
+64K (32) & VRAM & 64,228 (1,646.5) & 3,486 (153.6$^*$) & 18.42$\times$ & $49.2 \to 133.4 \to 211.6$ & $+95.28\%$ $[+94.8, +95.3]$ & $-45.5\%$ \\
+\rowcolor{HighlightTint}
+\textbf{128K (48)} & \textbf{VRAM} & \textbf{126,775 (3,249.9)} & \textbf{4,262 (173.5$^*$)} & \textbf{29.75$\times$} & \textbf{29.7 $\to$ 130.0 $\to$ 205.9} & \textbf{$+140.57\%$ $[+139.7, +141.8]$} & \textbf{$-41.6\%$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}[scale=0.88, font=\sffamily\scriptsize]
+  % Axes: x maps 4K->0, 16K->1.4, 32K->2.8, 64K->4.2, 128K->5.6; y maps 0..260 -> 0..4.0
+  \draw[->, color=SlateMid, thick] (0,0) -- (6.0,0) node[right] {Context};
+  \draw[->, color=SlateMid, thick] (0,0) -- (0,4.25) node[above] {Late Decode (\code{tok/s})};
+  % Grid
+  \foreach \y/\lbl in {0.77/50, 1.54/100, 2.31/150, 3.08/200, 3.85/250} {
+    \draw[color=RuleGray!70, thin] (0,\y) -- (5.8,\y);
+    \node[left, color=SlateMid] at (0,\y) {\lbl};
+  }
+  \foreach \x/\lbl in {0.2/4K, 1.55/16K, 2.9/32K, 4.25/64K, 5.6/128K} {
+    \draw[color=SlateMid] (\x,0) -- (\x,-0.08) node[below] {\lbl};
+  }
+  % Flat: 132.7, 98.3, 74.1, 49.2, 29.7  (y = val / 65)
+  \draw[color=RoseAccent, very thick, dashed] (0.2,2.04) -- (1.55,1.51) -- (2.9,1.14) -- (4.25,0.76) -- (5.6,0.46);
+  \foreach \x/\y in {0.2/2.04, 1.55/1.51, 2.9/1.14, 4.25/0.76, 5.6/0.46}
+    \fill[RoseAccent] (\x,\y) circle (2.2pt);
+  \node[color=RoseAccent, below] at (5.35,0.43) {\textbf{29.7}};
+  \node[color=RoseAccent, right] at (0.3,2.02) {Flat};
+
+  % D1 Folded: 160.5, 137.6, 135.9, 133.4, 130.0
+  \draw[color=NavyAccent, very thick] (0.2,2.47) -- (1.55,2.12) -- (2.9,2.09) -- (4.25,2.05) -- (5.6,2.00);
+  \foreach \x/\y in {0.2/2.47, 1.55/2.12, 2.9/2.09, 4.25/2.05, 5.6/2.00}
+    \fill[NavyAccent] (\x,\y) circle (2.2pt);
+  \node[color=NavyAccent, above] at (5.3,2.04) {\textbf{130.0}};
+  \node[color=NavyAccent, right] at (1.6,2.30) {D1 Folded};
+
+  % Combined D1+D2: 245.1, 225.6, 214.7, 211.6, 205.9
+  \draw[color=TealAccent, very thick] (0.2,3.77) -- (1.55,3.47) -- (2.9,3.30) -- (4.25,3.26) -- (5.6,3.17);
+  \foreach \x/\y in {0.2/3.77, 1.55/3.47, 2.9/3.30, 4.25/3.26, 5.6/3.17}
+    \fill[TealAccent] (\x,\y) circle (2.4pt);
+  \node[color=TealAccent, above] at (5.15,3.26) {\textbf{205.9 (6.93$\times$)}};
+  \node[color=TealAccent, right] at (1.55,3.62) {Combined (D1+D2)};
+\end{tikzpicture}
+\caption{Late-turn decode throughput vs.\ flat context length.}
+\end{subfigure}%
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}[scale=0.88, font=\sffamily\scriptsize]
+  % Axes: x 4K..128K; y maps 0..3400 MiB -> 0..4.0 (y = val / 850)
+  \draw[->, color=SlateMid, thick] (0,0) -- (6.0,0) node[right] {Context};
+  \draw[->, color=SlateMid, thick] (0,0) -- (0,4.25) node[above] {Peak KV + Snap (MiB)};
+  \foreach \y/\lbl in {0.94/800, 1.88/1600, 2.82/2400, 3.76/3200} {
+    \draw[color=RuleGray!70, thin] (0,\y) -- (5.8,\y);
+    \node[left, color=SlateMid] at (0,\y) {\lbl};
+  }
+  \foreach \x/\lbl in {0.2/4K, 1.55/16K, 2.9/32K, 4.25/64K, 5.6/128K} {
+    \draw[color=SlateMid] (\x,0) -- (\x,-0.08) node[below] {\lbl};
+  }
+  % Flat MiB: 99.1, 408.1, 816.3, 1646.5, 3249.9
+  \draw[color=RoseAccent, very thick, dashed] (0.2,0.12) -- (1.55,0.48) -- (2.9,0.96) -- (4.25,1.94) -- (5.6,3.82);
+  \foreach \x/\y in {0.2/0.12, 1.55/0.48, 2.9/0.96, 4.25/1.94, 5.6/3.82}
+    \fill[RoseAccent] (\x,\y) circle (2.2pt);
+  \node[color=RoseAccent, left] at (5.45,3.82) {\textbf{3,249.9 MiB}};
+  \node[color=RoseAccent, left] at (4.15,2.05) {Flat KV};
+
+  % Comb VRAM MiB: 101.1, 131.9, 139.7, 153.6, 173.5
+  \draw[color=TealAccent, very thick] (0.2,0.12) -- (1.55,0.16) -- (2.9,0.16) -- (4.25,0.18) -- (5.6,0.20);
+  \foreach \x/\y in {0.2/0.12, 1.55/0.16, 2.9/0.16, 4.25/0.18, 5.6/0.20}
+    \fill[TealAccent] (\x,\y) circle (2.4pt);
+  \node[color=TealAccent, above] at (4.55,0.30) {\textbf{173.5 MiB ($-94.7\%$)}};
+  % 4K crossover annotation
+  \draw[<-, color=AmberAccent, thick] (0.25,0.20) -- (0.75,1.45) node[right, align=left, color=AmberAccent, font=\sffamily\tiny] {FP32 crossover $\approx$4.1K\\(HOST tier: 36.8 MiB)};
+\end{tikzpicture}
+\caption{Peak KV + snapshot VRAM footprint.}
+\end{subfigure}
+\caption{Long-horizon 4K $\to$ 128K scaling on RTX~3090 (5 paired rounds/point, \code{kv\_sweep\_receipt.json}). Even with sparse top-2048 attention, flat trajectories collapse from $132.7$ to $29.7\tokps$ under $O(L)$ indexer scoring and $3.25\gib$ KV traffic, whereas call-stack folding + jump-forward sustains $205.9\tokps$ (\textbf{6.93$\times$}) and cuts 48-turn wall time \textbf{2.41$\times$} ($129.05 \to 53.65\,\text{s}$).}
+\label{fig:sweep}
+\end{figure}
+
+Even though Qwen4 caps sparse attention at top-2,048 tokens, its block indexer still scores every pooled block on every step, collapsing flat decode from $132.7\tokps$ at 4K to $29.7\tokps$ at 128K ($129.05\,\text{s}$ total wall time). Call-stack folding alone holds late decode flat at $130.0\text{--}160.5\tokps$ ($2.05\times$ wall speedup at 128K, $63.00\,\text{s}$); combining D1+D2 sustains \textbf{$205.9\tokps$} (\textbf{$6.93\times$}), completes 48 turns in \textbf{$53.65\,\text{s}$} (\textbf{$2.41\times$}, $+140.57\%$ \code{CI90} $[+139.74\%, +141.77\%]$), cuts peak KV \textbf{$29.75\times$} ($126{,}775 \to 4{,}262$ tokens; $3{,}249.9 \to 173.5\mib$, $-94.7\%$), and trims GPU calls $-41.59\%$ ($3{,}287 \to 1{,}920$) with $3{,}730.6\mib$ VRAM still free. At 4K, the table honestly exposes the FP32 VRAM crossover ($99.05 \to 101.09\mib$, $+2.0\%$, because $2{,}427$ saved tokens $< 2{,}507$ FP32 $L_{\text{crossover}}$), which switching to \code{HOST} tier ($36.84\mib$, $-62.8\%$) or \code{Q8\_0} ($L_{\text{crossover}}{=}715$ tokens) immediately resolves.
+
+\paragraph{Real varied repository tasks (Tasks A--D).}
+Single-shot validation on real repository text (\code{real\_tasks\_receipt.json}, 100\% valid JSON) confirmed consistent gains: \textbf{Task~A} (6-header C/CUDA code audit) achieved $+40.88\%$ wall speedup, $3.92\times$ KV cut, $-47.22\%$ GPU calls; \textbf{Task~B} (6-chunk document synthesis) achieved $+41.16\%$ wall speedup, $4.69\times$ KV cut, $-39.80\%$ calls (exposing greedy 2-bit repetition on chunks 1--3, motivating our move to 4-bit \code{UD-IQ4\_XS} for exam evaluation); \textbf{Task~C} achieved $+41.93\%$ (multi-tool), $+47.44\%$ (exact-6 extraction), and $-69.23\%$ calls on hard-budget wrap-up; and \textbf{Task~D} proved end-to-end spill causality, replying \code{UNKNOWN} after \code{POP} without \code{LOAD} and recovering \code{CANARY-EUREKA-7F4B-9471} verbatim via \code{LOAD(R[5])}.
+
+\subsection{Held-Out Reasoning and Retrieval: Official AIME~2025 and Codebase Recall}
+\label{sec:res_aime}
+
+\paragraph{Official 30-problem AIME~2025 3-arm controlled exam.}
+We evaluated all 30 unique official AIME~2025 competition math problems (\code{dataset\_sha256: 9d3360ed5cde}, integer answers $000\dots 999$) over our live \code{/v1/minsky/*} HTTP server running 4-bit \code{Qwen4-35B-A3B-UD-IQ4\_XS} (40/40 VRAM, \code{ctx=16384}, $T{=}0$, \code{reasoning\_effort=low}, \code{Q8\_0} $18.32\mib$ stack frames). Three arms share identical model weights, prompt templates, and deterministic post-\code{</think>} \code{\textbackslash boxed\{NNN\}} extraction, with equal maximum token budget ($3 \times B = 6{,}144$ tokens, $B{=}2{,}048$) between Arm~A2 and Arm~B:
+\begin{itemize}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{Arm~A1 (Single-Shot Baseline, budget $B$):} Standard single pass, hard truncation at $2{,}048$ tokens.
+  \item \textbf{Arm~B1 (Single-Branch \code{DECJZ} Ablation, budget $B$):} First branch of Arm~B alone, isolating \code{DECJZ} hard-budget wrap-up ($2048 - 32 = 2016$ free tokens + $32$-token wrap-up reserve).
+  \item \textbf{Arm~A2 (Compute-Matched Flat 3-Attempt, budget $3B$):} Up to 3 sequential attempts appended flatly in one growing KV cache, with early exit if attempts 1 and 2 agree.
+  \item \textbf{Arm~B (Minsky \code{Q8\_0} Stack Tree + \code{DECJZ}, max budget $3B$):} Shared problem prefilled \emph{once}; up to 3 isolated $B$-token branches via \code{Q8\_0} \code{PUSH}/\code{POP} ($19{,}207{,}168$\,B/frame), \code{DECJZ} wrap-up on every branch, and exact Minsky register \code{CMP(R[1], R[2])} early exit.
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Official 30-problem AIME~2025 controlled 3-arm study + \code{B1} ablation (\code{Qwen4-35B-A3B-UD-IQ4\_XS}, live \code{/v1/minsky/*} HTTP, $B{=}2{,}048$, $3B{=}6{,}144$, \code{aime2025\_receipt.json}). All 194 raw transcripts were independently re-graded (0 discrepancies) with a 30/30 verbatim \code{A2.attempt1 == A1} determinism canary.}
+\label{tab:aime}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Arm} & \textbf{Exact Acc.} & \textbf{Trunc.\ Rate} & \textbf{Early Exit} & \textbf{Med.\ KV} & \textbf{Total Wall} & \textbf{Gen.\ Tok} & \textbf{McNemar vs.\ A1} \\
+\midrule
+\textbf{A1} (Single-Shot, $B$) & 10/30 (33.3\%) & 18/30 (60.0\%) & --- & 2,206 & 246.56\,s & 49,750 & Baseline \\
+\rowcolor{RowTint}
+\textbf{B1} (\code{DECJZ} Ablation, $B$) & 15/30 (50.0\%) & \textbf{0/30 (0.0\%)} & --- & 2,187.5 & --- & --- & $+5/-0$, $p{=}0.0625$ \\
+\textbf{A2} (Flat 3-Attempt, $3B$) & 15/30 (50.0\%) & 53/85 (62.4\%) & 5/30 (16.7\%) & 6,357 & 883.57\,s & 154,852 & $+5/-0$, $p{=}0.0625$ \\
+\rowcolor{HighlightTint}
+\textbf{B} (\textbf{Minsky \code{Q8\_0} + \code{DECJZ}}) & \textbf{16/30 (53.3\%)} & \textbf{0/79 (0.0\%)} & \textbf{11/30 (36.7\%)} & \textbf{2,256 (2.82$\times$)} & \textbf{726.21\,s ($-17.8\%$)} & \textbf{148,793} & \textbf{$+6/-0$, $p{=}0.03125$} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}[scale=0.88, font=\sffamily\scriptsize]
+  % Grouped bars: Accuracy (Teal/Navy) vs Truncation (Rose) for A1, B1, A2, B
+  \draw[->, color=SlateMid, thick] (0,0) -- (6.2,0);
+  \draw[->, color=SlateMid, thick] (0,0) -- (0,3.9) node[above] {Rate (\%)};
+  \foreach \y/\lbl in {0.8/20\%, 1.6/40\%, 2.4/60\%, 3.2/80\%} {
+    \draw[color=RuleGray!70, thin] (0,\y) -- (6.0,\y);
+    \node[left, color=SlateMid] at (0,\y) {\lbl};
+  }
+  % Scale: 100% = 4.0 -> y = pct * 0.04
+  % A1: acc 33.3 (1.33), trunc 60.0 (2.40)
+  \fill[NavyAccent!75] (0.35,0) rectangle (0.85,1.33);
+  \node[above, color=NavyAccent] at (0.60,1.33) {33.3};
+  \fill[RoseAccent!75] (0.88,0) rectangle (1.38,2.40);
+  \node[above, color=RoseAccent] at (1.13,2.40) {60.0};
+  \node[below] at (0.87,-0.08) {\textbf{A1}};
+
+  % B1: acc 50.0 (2.00), trunc 0.0
+  \fill[NavyAccent!90] (1.80,0) rectangle (2.30,2.00);
+  \node[above, color=NavyAccent] at (2.05,2.00) {50.0};
+  \fill[RoseAccent!75] (2.33,0) rectangle (2.83,0.03);
+  \node[above, color=TealAccent] at (2.58,0.04) {\textbf{0.0}};
+  \node[below] at (2.32,-0.08) {\textbf{B1}};
+
+  % A2: acc 50.0 (2.00), trunc 62.4 (2.50)
+  \fill[NavyAccent!75] (3.25,0) rectangle (3.75,2.00);
+  \node[above, color=NavyAccent] at (3.50,2.00) {50.0};
+  \fill[RoseAccent!75] (3.78,0) rectangle (4.28,2.50);
+  \node[above, color=RoseAccent] at (4.03,2.50) {62.4};
+  \node[below] at (3.77,-0.08) {\textbf{A2}};
+
+  % B: acc 53.3 (2.13), trunc 0.0
+  \fill[TealAccent] (4.70,0) rectangle (5.20,2.13);
+  \node[above, color=TealAccent] at (4.95,2.13) {\textbf{53.3}};
+  \fill[RoseAccent!75] (5.23,0) rectangle (5.73,0.03);
+  \node[above, color=TealAccent] at (5.48,0.04) {\textbf{0.0}};
+  \node[below] at (5.22,-0.08) {\textbf{B}};
+
+  % Legend
+  \fill[TealAccent] (0.25,3.48) rectangle (0.55,3.68);
+  \node[right] at (0.60,3.58) {Exact Acc.\ ($p{=}0.031$)};
+  \fill[RoseAccent!75] (3.95,3.48) rectangle (4.25,3.68);
+  \node[right] at (4.30,3.58) {Trunc.\ Death};
+\end{tikzpicture}
+\caption{AIME~2025 accuracy and truncation-death rate.}
+\end{subfigure}%
+\hfill
+\begin{subfigure}[t]{0.48\textwidth}
+\centering
+\begin{tikzpicture}[scale=0.88, font=\sffamily\scriptsize]
+  % Horizontal comparison of A2 vs B normalized to A2=100% (width=4.2cm)
+  \node[anchor=west, font=\sffamily\bfseries, color=SlateDark] at (0,3.65) {Compute-Matched Flat (A2) vs.\ Minsky (B)};
+
+  % Metric 1: Median Peak KV (6357 vs 2256 -> 35.5%)
+  \node[anchor=west] at (0,3.05) {\textbf{Med.\ Peak KV}};
+  \fill[RuleGray] (0,2.60) rectangle (4.2,2.85);
+  \node[right, color=SlateMid] at (4.25,2.72) {6,357 tok (A2)};
+  \fill[TealAccent] (0,2.30) rectangle (1.49,2.55);
+  \node[right, color=TealAccent] at (1.55,2.42) {\textbf{2,256 tok (2.82$\times$ less)}};
+
+  % Metric 2: Total Wall Time (883.6 vs 726.2 -> 82.2%)
+  \node[anchor=west] at (0,1.95) {\textbf{Total Wall Time (30 prob.)}};
+  \fill[RuleGray] (0,1.50) rectangle (4.2,1.75);
+  \node[right, color=SlateMid] at (4.25,1.62) {883.6\,s (A2)};
+  \fill[TealAccent] (0,1.20) rectangle (3.45,1.45);
+  \node[right, color=TealAccent] at (3.50,1.32) {\textbf{726.2\,s ($-17.8\%$)}};
+
+  % Metric 3: Early-Exit Rate (16.7% vs 36.7%)
+  \node[anchor=west] at (0,0.85) {\textbf{Early-Exit Rate (\code{CMP} agree)}};
+  \fill[RuleGray] (0,0.40) rectangle (1.15,0.65);
+  \node[right, color=SlateMid] at (1.20,0.52) {5/30 (16.7\%, A2)};
+  \fill[NavyAccent] (0,0.10) rectangle (2.52,0.35);
+  \node[right, color=NavyAccent] at (2.57,0.22) {\textbf{11/30 (36.7\%, 2.2$\times$)}};
+\end{tikzpicture}
+\caption{Resource envelope: A2 vs.\ B ($25.03\ms$ total push+pop).}
+\end{subfigure}
+\caption{Official 30-problem AIME~2025 results on 4-bit \code{Qwen4-35B-A3B-UD-IQ4\_XS} over live \code{/v1/minsky/*} HTTP. \code{DECJZ} wrap-up accounts for $+5/-0$ rescues with $0/12$ early-cutoff harms; isolated \code{Q8\_0} branching adds $+1/-0$ while cutting median peak KV \textbf{2.82$\times$} and total wall time \textbf{$-17.8\%$}.}
+\label{fig:aime}
+\end{figure}
+
+Table~\ref{tab:aime} and Figure~\ref{fig:aime} summarize the exact outcomes:
+\begin{itemize}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{Accuracy \& causal factorization:} Arm~B solves \textbf{16/30 (53.3\%)} versus \textbf{10/30 (33.3\%)} for Arm~A1 ($+20.0$\,pp, $+6/-0$ discordant pairs, exact two-sided McNemar \textbf{$p{=}0.03125$}, bootstrap 95\% CI $[+6.7, +33.3]$\,pp) and \textbf{15/30 (50.0\%)} for Arm~A2 ($+3.3$\,pp, $+2/-1$, $p{=}1.0$, 95\% CI $[-6.7, +13.3]$\,pp). The $2\times 2$ ablation isolates causality cleanly: \code{DECJZ} wrap-up alone (\code{B1} vs.\ \code{A1}) accounts for \textbf{$+5/-0$} ($10 \to 15/30$, $p{=}0.0625$, \textbf{0/12 early-cutoff harms} on problems A1 finished naturally), while isolated multi-branch voting (\code{B} vs.\ \code{B1}) adds $+1/-0$ ($15 \to 16/30$).
+  \item \textbf{Zero truncation deaths and resource dominance over flat multi-attempt:} Arm~A1 suffered 18/30 (60.0\%) truncations and Arm~A2 suffered 53/85 (62.4\%); Arm~B recorded \textbf{0/79 (0.0\%)} truncations (68/79 clean \code{DECJZ} wrap-ups). Crucially, independent inspection confirmed \textbf{0/18} A1 truncations were penalized by post-\code{</think>} extraction (zero contained \code{\textbackslash boxed\{\}}; on \code{AIME2025-14}, \code{think\_boxed\_diagnostic} matched only \emph{``the answer is 850''} vs.\ gold 510). Compared with compute-matched Arm~A2, Arm~B cut median peak KV \textbf{2.82$\times$} ($6{,}357 \to 2{,}256$ tokens; max $6{,}598 \to 2{,}418$), cut total wall time \textbf{$-17.81\%$} ($883.57 \to 726.21\,\text{s}$, $+21.67\%$ throughput, paired per-problem saving $5.25\,\text{s}$ 95\% CI $[+3.42, +7.10]\,\text{s}$), doubled early exits ($16.7\% \to 36.7\%$), generated 6,059 fewer tokens ($154{,}852 \to 148{,}793$), and spent just \textbf{$25.03\ms$} total on all 79 \code{Q8\_0} \code{PUSH}+\code{POP} operations ($13.00\ms$ push $+ 12.03\ms$ pop $= 0.0034\%$ of wall time).
+  \item \textbf{Complete 30-problem error taxonomy:} Every problem falls cleanly into one of six buckets:
+  (1)~\emph{10 solved by all arms} (\code{01, 02, 03, 04, 05, 10, 11, 15, 17, 20});
+  (2)~\emph{4 \code{DECJZ} truncation rescues} (\code{08, 22, 24, 26}; e.g.\ \code{AIME2025-26} gold 104 truncated in all 3 A2 attempts but \code{DECJZ} rescued B1/B3 $[104, 168, 104]$; \code{AIME2025-22} gold 907 exited early in B $[907, 907]$ at $2{,}213$ KV vs.\ A2 $5{,}217$ KV);
+  (3)~\emph{1 post-\code{</think>} wrap-up rescue} (\code{AIME2025-25} gold 19: A1 closed \code{</think>} but exhausted 2,048 tokens writing prose before \code{\textbackslash boxed\{19\}}, whereas B1 wrapped cleanly);
+  (4)~\emph{1 multi-branch rescue} (\code{AIME2025-19} gold 82: A1/A2 failed 3/3 truncations, B1/B2 missed $[50, 113]$, B3 found 82);
+  (5)~\emph{1 honest flat-continuation loss} (\code{AIME2025-06} gold 279: A2 accumulated a continuous 6,035-token derivation across 3 flat attempts and solved 279 at $6{,}308$ KV / $35.16\,\text{s}$, whereas B's isolated 2,048-token branches reset to the root each time and could not finish the combinatorial proof inside $B{=}2{,}048$, outputting $[\text{None}, \text{None}, 0]$);
+  and (6)~\emph{13 hard capability-ceiling problems unsolved by both A2 and B} (\code{07, 09, 12, 13, 14, 16, 18, 21, 23, 27, 28, 29, 30}---notably on \code{AIME2025-16} gold 237, Arm~B branch~2 actually found 237 ($[149, 237, 671]$), but unweighted 3-way tie-breaking selected the final branch 671).
+\end{itemize}
+
+\paragraph{12-problem multi-file codebase recall and spill causality.}
+Across 8 real Eureka C/CUDA headers (\code{code\_recall\_receipt.json}, 12 objective symbol/constant/cross-file questions on \code{UD-IQ4\_XS}, \code{ctx=24576}), \textbf{Arm~B} (fold each header after reading, store handle in $R[1..8]$, reload via \code{/v1/minsky/spill/load} + D2 JSON) matched \textbf{Arm~A} (flat append-only) at \textbf{12/12 vs.\ 12/12} exact accuracy (100\% valid JSON, McNemar $p{=}1.0$), cutting resting post-fold KV \textbf{47.06$\times$} ($17{,}364 \to 369$ tokens), peak KV \textbf{2.37$\times$} ($17{,}364 \to 7{,}336$), and GPU decode calls \textbf{$-32.43\%$} ($111 \to 75$). On \code{Q05} (\code{host/llb\_grammar.h}), querying without \code{LOAD} returned a plausible hallucination (\code{llb\_grammar\_token\_allowed}), whereas invoking \code{LOAD(handle=3)} restored the exact gold symbol (\code{llb\_gm\_allows}), proving causal spill recall. Candidly, because the entire 8-file corpus ($17{,}253$ tokens) fit inside \code{ctx=24576} (after overflowing \code{ctx=16384}) and all 12 queries forced spill reloads ($41{,}635$ total prefill tokens), Arm~B took $+55.4\%$ longer wall time ($10.82\,\text{s}$ vs.\ $6.97\,\text{s}$, $-35.63\%$ wall speedup)---precisely quantifying the reload wall-time tradeoff when a small corpus fits flatly in VRAM.
+
+\subsection{Compression Fidelity, Multi-GPU Live Concurrency, and Cloud Portability}
+\label{sec:concurrency}
+
+\paragraph{Compressed snapshot fidelity (\code{FP32}, \code{FP16}, \code{Q8\_0}).}
+Table~\ref{tab:fidelity} reports \code{--exact} and \code{--fast} fidelity across single-frame dense/sparse rollback, depth-4 nested unwind ($127 \to 255 \to 383 \to 511$), 4-cycle stationary re-quantization at $t_0{=}2{,}113$, and 4-hop sequential advancement crossing the 2,048 sparse boundary ($1920 \to 2176$). \code{FP16} maintains $\text{KL} \le 1.96\times 10^{-5}$ with $32/32$ greedy match across single-frame, 4-cycle, and 4-hop tests. \code{Q8\_0} achieves $32/32$ greedy match on all \code{--exact} single-frame, 4-cycle, and 4-hop tests (sparse $\text{step0\_kl} = 1.41\times 10^{-6}$, 4-hop $\text{step0\_kl} = 1.24\times 10^{-5}$, 4-cycle stationary idempotent), while exposing MoE top-8 routing sensitivity at two edge points: on \code{dense\_127} (\code{--exact}), a single expert boundary flip lifts $\text{step0\_kl}$ to $2.59\times 10^{-3}$ ($\cos{=}0.99908$, still $32/32$ greedy), and on \code{--fast} 4-hop a step-3 tie ($\text{margin}_a{=}0.095$) produces \code{ar}=3/32 (\code{tf}=31/32, vs.\ $32/32$ AR/TF in \code{--exact}). Diagnostic probing of $S^{(\ell)}_t$ measured block-32 peak-to-average ratios up to $27.25\times$ and \code{Q8\_0} relative $L_2$ error $0.71\%\text{--}0.90\%$ (39.2\,dB SNR on Qwen3.5-9B); below 8-bit, 4-bit quantization ($\sim 6\%\text{--}10\%$ $L_2$ error) risks severe MoE routing divergence, making \code{Q8\_0} the practical Pareto floor.
+
+\begin{table}[t]
+\centering
+\caption{Compressed GDN snapshot fidelity and RTX~3090 VRAM latency (\code{leg1\_compress\_receipt.json}, \code{Qwen4-35B-A3B}). Paired 5-round \code{UD-IQ4\_XS} switch speedups vs.\ FP32: \code{FP16} $+89.98\%$ \code{CI90} $[+87.2, +91.8]$; \code{Q8\_0} $+85.08\%$ \code{CI90} $[+82.1, +85.7]$.}
+\label{tab:fidelity}
+\scriptsize
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lllrrrrrl@{}}
+\toprule
+\textbf{Format (MiB)} & \textbf{Test Case} & \textbf{Mode} & \textbf{Push+Pop} & \textbf{AR} & \textbf{TF} & \textbf{Step-0 KL} & \textbf{TF Max KL} & \textbf{Notes} \\
+\midrule
+\code{FP32} (64.25) & \code{dense\_127} / \code{seq4\_hop} & \code{exact} & $0.60\ms$ & 32/32 & 32/32 & $0.0$ & $0.0$ & Bit-exact ($\cos{=}1.0$) \\
+\rowcolor{RowTint}
+\code{FP16} (32.38) & \code{dense\_127} / \code{sparse\_2113} & \code{exact} & $0.32\ms$ & 32/32 & 32/32 & $9.8{\times}10^{-9}$/$3.2{\times}10^{-12}$ & $3.7{\times}10^{-7}$ & $1.98\times$ smaller \\
+\code{FP16} (32.38) & \code{seq4\_hop\_cross2048} & \code{exact} & $0.32\ms$ & 32/32 & 32/32 & $1.96{\times}10^{-5}$ & $7.69{\times}10^{-4}$ & 0 flips \\
+\rowcolor{RowTint}
+\code{Q8\_0} (18.32) & \code{sparse\_2113} & \code{exact} & $0.35\ms$ & 32/32 & 32/32 & $1.41{\times}10^{-6}$ & $7.79{\times}10^{-5}$ & $3.51\times$ smaller \\
+\code{Q8\_0} (18.32) & \code{dense\_127} & \code{exact} & $0.34\ms$ & 32/32 & 32/32 & $2.59{\times}10^{-3}$ & $1.82{\times}10^{-2}$ & MoE cliff; 0 flips \\
+\rowcolor{RowTint}
+\code{Q8\_0} (18.32) & \code{cycles4\_sparse\_2113} & \code{exact} & $0.35\ms$ & 32/32 & 32/32 & $2.23{\times}10^{-6}$ ($\times 4$) & $3.59{\times}10^{-4}$ & Idempotent \\
+\code{Q8\_0} (18.32) & \code{seq4\_hop\_cross2048} & \code{exact} & $0.35\ms$ & 32/32 & 32/32 & $1.24{\times}10^{-5}$ & $7.58{\times}10^{-5}$ & 0 flips \\
+\rowcolor{RowTint}
+\code{Q8\_0} (18.32) & \code{seq4\_hop\_cross2048} & \code{fast} & $0.31\ms$ & 3/32 & 31/32 & $2.94{\times}10^{-5}$ & $7.10{\times}10^{-4}$ & Tie ($\text{margin}_a{=}0.095$) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Real \code{cuMemAlloc} multi-GPU concurrency across four live GPUs.}
+Every VRAM count in Table~\ref{tab:multigpu} and Figure~\ref{fig:multigpu} was measured by loading actual GGUF model weights onto the GPU and executing live \code{cuMemAlloc} loops down to a $256\mib$ safety reserve (0 OOM, exact VRAM restoration verified). On RTX~3090 with 4-bit \code{Qwen4-35B-A3B-UD-IQ4\_XS} ($2.02\gib$ free at \code{ctx=8192}, $193.7\text{--}212.2\tokps$ decode), \code{Q8\_0} is the \emph{only} VRAM format able to hold $K{=}64$ simultaneous live branches ($0.546\%$ total tree switch overhead), achieving \textbf{85 slot / 99 slab} versus 1 Flat-64K trajectory ($85\times$--$99\times$); \code{FP32} OOMs at $K{=}32$ (max 25) and \code{FP16} OOMs at $K{=}64$ (max 50). On \code{Qwen3.5-9B-Q4\_K\_M} ($124.27\tokps$ \code{llb-engine} decode, $0.225\ms$ = 4,446 switches/s), RTX~3090 fits \textbf{973 slot / 1,093 slab} at \code{ctx=16K} (\textbf{324$\times$--364$\times$} vs.\ 3 Flat-128K) and \textbf{989 / 1,111} at \code{ctx=8K}. On datacenter A100-40GB, \code{Qwen4-UD-IQ4\_XS} probes $19{,}415.44\mib$ ($18.96\gib$; live \code{--bench} printed $19.30\gib$) free VRAM and allocates \textbf{290 slot / 298 slab} \code{FP32}, \textbf{563 / 591} \code{FP16}, \textbf{958 slot / 1,045 slab} \code{Q8\_0} ($0.252\ms$ = 3,977 switches/s), and \textbf{154/155} dedicated 4K-F16 KV + \code{Q8\_0} (\textbf{222/223} with Q8 KV); \code{Qwen3.5-4B/9B} reach \textbf{2,540 / 2,334 slab} on A100-40GB and hit the probe's \textbf{4,096+} slot cap on A100-80GB ($0.200\ms$ = 4,989 switches/s, alongside \textbf{2,993} live \code{Qwen4-UD-IQ4\_XS} slots).
+
+\begin{table}[t]
+\centering
+\caption{Live measured single-GPU capacity (real \code{cuMemAlloc}, $\ge 256\mib$ reserve, 0 OOM, 0 diff bytes vs.\ C11 oracle) and switch latency across 4 GPUs and 5 real GGUF models. All figures match raw receipts in \code{receipts/minsky-register/} and \code{cloud\_matrix/} exactly.}
+\label{tab:multigpu}
+\scriptsize
+\setlength{\tabcolsep}{2.6pt}
+\begin{tabular}{@{}llrrrrrrr@{}}
+\toprule
+\textbf{GPU (Arch)} & \textbf{Model (GGUF)} & \textbf{Free} & \textbf{Flat} & \textbf{FP32} & \textbf{VRAM-Q8\_0} & \textbf{vs.\ Flat} & \textbf{Ded.\ 4K+Q8\_0} & \textbf{Q8\_0 Switch} \\
+ & & \textbf{VRAM} & \textbf{128K} & \textbf{(Sl/Sb)} & \textbf{(Slot / Slab)} & \textbf{128K} & \textbf{(F16 / Q8)} & \textbf{(ms, /s)} \\
+\midrule
+T4 (16G, \code{sm\_75}) & Qwen3.5-4B-Q4\_K\_M & $11.24\gib$ & 2 & 216/220 & \textbf{703 / 789} & 394.5$\times$ & 78--79 / 134--136 & $0.728$ (1,374/s) \\
+\rowcolor{RowTint}
+T4 (16G, \code{sm\_75}) & Qwen3.5-9B-Q4\_K\_M & $8.38\gib$ & 2 & 160/163 & \textbf{520 / 584} & 292.0$\times$ & 57--58 / 99--101 & $0.733$ (1,365/s) \\
+3090 (24G, \code{sm\_86}) & Qwen3.5-9B-Q4\_K\_M & $15.63\gib$ & 3 & 299/305 & \textbf{973 / 1,093} & 364.3$\times$ & 108--109 / 185--189 & $0.225$ (4,446/s) \\
+\rowcolor{RowTint}
+3090 (24G, \code{sm\_86}) & Qwen4-35B-IQ4\_XS & $2.02\gib$ & 0 (1@64K) & 25/28 & \textbf{85 / 99} & 99$\times$@64K & 14 / --- & $0.310$ (3,221/s) \\
+3090 (24G, \code{sm\_86}) & Qwen4-35B-IQ2\_M & $7.10\gib$ & 2 & 104/109 & \textbf{345 / 382} & 191.0$\times$ & 56 / --- & $0.313$ (3,198/s) \\
+\rowcolor{RowTint}
+A100-40G (\code{sm\_80}) & Qwen3.5-4B-Q4\_K\_M & $35.61\gib$ & 8 & 696/709 & \textbf{2,262 / 2,540} & 317.5$\times$ & 251--254 / 431--440 & $0.206$ (4,851/s) \\
+A100-40G (\code{sm\_80}) & Qwen3.5-9B-Q4\_K\_M & $32.74\gib$ & 8 & 639/652 & \textbf{2,079 / 2,334} & 291.8$\times$ & 231--233 / 396--404 & $0.206$ (4,845/s) \\
+\rowcolor{RowTint}
+A100-40G (\code{sm\_80}) & Qwen3.5-27B-Q4\_K\_M & $21.67\gib$ & 2 & 144/144 & \textbf{522 / 522} & 261.0$\times$ & 73 / 123 & $0.556$ (1,800/s) \\
+A100-40G (\code{sm\_80}) & Qwen3.5-35B-Q4\_K\_M & $17.46\gib$ & 6 & 275/276 & \textbf{978 / 989} & 164.8$\times$ & 179--180 / 284--292 & $0.252$ (3,976/s) \\
+\rowcolor{HighlightTint}
+A100-40G (\code{sm\_80}) & Qwen4-35B-IQ4\_XS & $18.96\gib^\ddagger$ & 5 & 290/\textbf{298} & \textbf{958 / 1,045} & 209.0$\times$ & 154--155 / 222--223 & $0.252$ (3,977/s) \\
+A100-80G (\code{sm\_80}) & Qwen3.5-4B / 9B & $\sim 73\gib$ & 18 & --- & \textbf{4,096+$^\dagger$} (sl) & 227$\times$+ & --- & $0.200$ (4,989/s) \\
+\rowcolor{RowTint}
+A100-80G (\code{sm\_80}) & 27B / 35B / Qwen4 & $58\text{--}62\gib$ & 7/22/17$^*$ & --- & \textbf{1491/3240/2993} & 147--213$\times$ & --- & $0.245\text{--}0.539$ \\
+\bottomrule
+\multicolumn{9}{@{}p{0.97\textwidth}@{}}{\scriptsize $^\dagger$Hit probe's pre-set 4,096-slot array ceiling on A100-80GB (analytical Eq.~\eqref{eq:cap_slab_slot}: 4,607--5,173 slab on 9B, 4,794--5,382 on 4B). $^\ddagger$Raw probe \code{vram\_free\_after\_load\_mib} $= 19{,}415.44\mib$ ($18.96\gib$); live \code{--bench} reported $19.30\gib$ free. $^*$Analytical Flat-128K on $59.05\gib$ free VRAM (\code{a100\_80gb.log} measured \code{2,993} live \code{Q8\_0} slots directly).}
+\end{tabular}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[font=\sffamily\scriptsize]
+  % Horizontal log10 bar chart: x = 1.65 * log10(val + 1)  (range 1..5000 -> 0..6.1cm)
+  % Actually let's use x = 2.6 * log10(val) for val >= 1, with tick marks at 1, 10, 100, 1000, 4096 (0, 2.6, 5.2, 7.8, 9.40)
+  % Shift plot area to x0 = 3.8
+  \def\xzero{3.8}
+  \def\xscale{2.55}
+  % Grid lines
+  \foreach \v/\lx in {1/0, 10/2.55, 100/5.10, 1000/7.65, 4096/9.21} {
+    \draw[color=RuleGray!75, thin] ({\xzero+\lx}, 0) -- ({\xzero+\lx}, 5.55);
+    \node[below, color=SlateMid] at ({\xzero+\lx}, -0.05) {\v};
+  }
+  \draw[->, thick, color=SlateMid] (\xzero, 0) -- ({\xzero+10.2}, 0) node[right] {Live VRAM Frames (log$_{10}$)};
+
+  % Helper: bar width = 2.55 * log10(val)
+  % Row 1 (y=4.85): A100-80GB 9B: Flat=18 (3.20), Q8_0=4096+ (9.21)
+  \node[anchor=east, align=right] at ({\xzero-0.12}, 5.05) {\textbf{A100-80GB}\\Qwen3.5-9B};
+  \fill[RoseAccent!75] (\xzero, 5.10) rectangle ({\xzero+3.20}, 5.32);
+  \node[right, color=RoseAccent] at ({\xzero+3.25}, 5.21) {18 (Flat-128K)};
+  \fill[TealAccent] (\xzero, 4.82) rectangle ({\xzero+9.21}, 5.05);
+  \node[right, color=TealAccent] at ({\xzero+9.26}, 4.93) {\textbf{4,096+$^\dagger$}};
+
+  % Row 2 (y=3.95): A100-80GB Qwen4-35B: Flat=17* (3.14), Q8_0=2993 (8.86)
+  \node[anchor=east, align=right] at ({\xzero-0.12}, 4.15) {\textbf{A100-80GB}\\Qwen4-35B (4b)};
+  \fill[RoseAccent!75] (\xzero, 4.20) rectangle ({\xzero+3.14}, 4.42);
+  \node[right, color=RoseAccent] at ({\xzero+3.19}, 4.31) {17$^*$};
+  \fill[TealAccent] (\xzero, 3.92) rectangle ({\xzero+8.86}, 4.15);
+  \node[right, color=TealAccent] at ({\xzero+8.91}, 4.03) {\textbf{2,993 (176$\times$)}};
+
+  % Row 3 (y=3.05): A100-40GB 9B: Flat=8 (2.30), Ded4K=233 (6.04), Q8_0=2334 (8.59)
+  \node[anchor=east, align=right] at ({\xzero-0.12}, 3.22) {\textbf{A100-40GB}\\Qwen3.5-9B};
+  \fill[RoseAccent!75] (\xzero, 3.35) rectangle ({\xzero+2.30}, 3.53);
+  \node[right, color=RoseAccent] at ({\xzero+2.35}, 3.44) {8};
+  \fill[NavyAccent!85] (\xzero, 3.13) rectangle ({\xzero+6.04}, 3.31);
+  \node[right, color=NavyAccent] at ({\xzero+6.09}, 3.22) {233 (Ded.\ 4K)};
+  \fill[TealAccent] (\xzero, 2.91) rectangle ({\xzero+8.59}, 3.09);
+  \node[right, color=TealAccent] at ({\xzero+8.64}, 3.00) {\textbf{2,334 (292$\times$)}};
+
+  % Row 4 (y=2.10): A100-40GB Qwen4-35B: Flat=5 (1.78), Ded4K=155 (5.59), Q8_0=1045 (7.70)
+  \node[anchor=east, align=right] at ({\xzero-0.12}, 2.27) {\textbf{A100-40GB}\\Qwen4-35B (4b)};
+  \fill[RoseAccent!75] (\xzero, 2.40) rectangle ({\xzero+1.78}, 2.58);
+  \node[right, color=RoseAccent] at ({\xzero+1.83}, 2.49) {5};
+  \fill[NavyAccent!85] (\xzero, 2.18) rectangle ({\xzero+5.59}, 2.36);
+  \node[right, color=NavyAccent] at ({\xzero+5.64}, 2.27) {155};
+  \fill[TealAccent] (\xzero, 1.96) rectangle ({\xzero+7.70}, 2.14);
+  \node[right, color=TealAccent] at ({\xzero+7.75}, 2.05) {\textbf{1,045 (209$\times$)}};
+
+  % Row 5 (y=1.15): RTX 3090 9B: Flat=3 (1.22), Ded4K=109 (5.20), Q8_0=1093 (7.75)
+  \node[anchor=east, align=right] at ({\xzero-0.12}, 1.32) {\textbf{RTX~3090 (24G)}\\Qwen3.5-9B};
+  \fill[RoseAccent!75] (\xzero, 1.45) rectangle ({\xzero+1.22}, 1.63);
+  \node[right, color=RoseAccent] at ({\xzero+1.27}, 1.54) {3};
+  \fill[NavyAccent!85] (\xzero, 1.23) rectangle ({\xzero+5.20}, 1.41);
+  \node[right, color=NavyAccent] at ({\xzero+5.25}, 1.32) {109};
+  \fill[TealAccent] (\xzero, 1.01) rectangle ({\xzero+7.75}, 1.19);
+  \node[right, color=TealAccent] at ({\xzero+7.80}, 1.10) {\textbf{1,093 (364$\times$)}};
+
+  % Row 6 (y=0.25): Tesla T4 9B: Flat=2 (0.77), Ded4K=58 (4.50), Q8_0=584 (7.05)
+  \node[anchor=east, align=right] at ({\xzero-0.12}, 0.42) {\textbf{Tesla T4 (16G)}\\Qwen3.5-9B};
+  \fill[RoseAccent!75] (\xzero, 0.55) rectangle ({\xzero+0.77}, 0.73);
+  \node[right, color=RoseAccent] at ({\xzero+0.82}, 0.64) {2};
+  \fill[NavyAccent!85] (\xzero, 0.33) rectangle ({\xzero+4.50}, 0.51);
+  \node[right, color=NavyAccent] at ({\xzero+4.55}, 0.42) {58};
+  \fill[TealAccent] (\xzero, 0.11) rectangle ({\xzero+7.05}, 0.29);
+  \node[right, color=TealAccent] at ({\xzero+7.10}, 0.20) {\textbf{584 (292$\times$)}};
+
+  % Legend at top
+  \fill[RoseAccent!75] (\xzero, 5.75) rectangle ({\xzero+0.35}, 5.95);
+  \node[right] at ({\xzero+0.40}, 5.85) {Flat-128K (F16 KV)};
+  \fill[NavyAccent!85] ({\xzero+3.35}, 5.75) rectangle ({\xzero+3.70}, 5.95);
+  \node[right] at ({\xzero+3.75}, 5.85) {Dedicated 4K-F16 KV + \code{Q8\_0}};
+  \fill[TealAccent] ({\xzero+7.45}, 5.75) rectangle ({\xzero+7.80}, 5.95);
+  \node[right] at ({\xzero+7.85}, 5.85) {VRAM-Resident \code{Q8\_0} Slab};
+\end{tikzpicture}
+\caption{Measured live single-GPU capacity across four GPU generations (\code{cuMemAlloc}, $\ge 256\mib$ safety reserve, 0 OOM). Every bar shows physical allocations verified on silicon ($^\dagger$hit 4,096-slot probe cap on A100-80GB; $^*$analytical Flat-128K on $59.05\gib$ free VRAM).}
+\label{fig:multigpu}
+\end{figure}
+
+\paragraph{3-tier memory hierarchy and cross-scale analytical projections.}
+Strictly separating live measurements from analytical extrapolations (\code{medium\_9b\_scaling\_receipt.json}), Table~\ref{tab:threetier} summarizes Tier-0 VRAM, Tier-1 Pinned Host RAM, and Tier-2 NVMe ceilings across model scales. On \textbf{H100-80GB} (analytical Eq.~\eqref{eq:cap_slab_slot}), \code{Q8\_0} slab residency projects to \textbf{5,382} (4B), \textbf{5,173} (9B), \textbf{1,493} (27B), and \textbf{3,266} (4-bit 35B-A3B); on \textbf{128\,GiB Unified Memory} (analytical), it reaches \textbf{7,682} (4B), \textbf{7,473} (9B), \textbf{2,274} (27B), and \textbf{4,455} (35B-A3B).
+
+\begin{table}[t]
+\centering
+\caption{3-tier memory hierarchy ceilings across model scales. Only \code{T1 Host Switch} latencies are \textbf{MEASURED} (RTX~3090 / A100-40GB); Tier-1 RAM capacities (24 / 112\,GiB usable RAM) and Tier-2 NVMe ceilings are \textbf{ANALYTICAL} from exact GGUF byte geometry.}
+\label{tab:threetier}
+\footnotesize
+\setlength{\tabcolsep}{3.6pt}
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+\textbf{Model} & \textbf{Q8\_0} & \textbf{$L_{\text{cross}}$} & \textbf{T1 Host Switch} & \textbf{T1 32\,GiB} & \textbf{T1 128\,GiB} & \textbf{T2 NVMe / TiB} \\
+ & \textbf{Frame} & \textbf{(F16)} & \textbf{(Measured)} & \textbf{(24\,GiB usable)} & \textbf{(112\,GiB usable)} & \textbf{(Decimal TB)} \\
+\midrule
+Qwen3.5-4B / 9B & $14.25\mib$ & 456 tok & $2.64\ms$ (9B meas.) & 1,724 ($-72.1\%$) & 8,048 & 73,584 (66,924) \\
+\rowcolor{RowTint}
+Qwen3.5-27B & $42.00\mib$ & 672 tok & $10.07\ms$ (A100 meas.) & 585 ($-72.3\%$) & 2,730 & 24,966 (22,706) \\
+Qwen4-35B-A3B & $18.32\mib$ & 715 tok & $3.30\ms$ (3090 meas.) & 1,341 ($-71.5\%$) & 6,261 & 57,244 (52,063) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{5-GPU / 4-CPU / 5-model portability matrix.}
+Across four CPU platforms---local Ryzen~7 7700X, Intel Xeon AVX2 (8C, \code{cpu\_xeon.json}: $199\text{--}599\ms$ CPU \code{Q8\_0} round-trip), Intel Xeon AVX-512 (12C), and AMD EPYC~7B12 (8C, \code{cpu\_epyc.json}: $170\text{--}507\ms$)---all $3{,}203$ register tests, $1{,}200$ jump-forward tests, and \code{llb-serve --mock} suites passed with GCC 13.3 \code{-Werror}. Across five GPUs, all four GPU architectures passed \code{compute-sanitizer --tool memcheck} with \textbf{0 errors} and \textbf{0 diff bytes} versus the C11 oracle:
+\begin{itemize}[leftmargin=1.4em,itemsep=1.5pt,topsep=2pt]
+  \item \textbf{A100-SXM4-40GB (\code{cloud\_matrix/a100\_40gb\_full.json}):} Full live 4-bit \code{Qwen4-UD-IQ4\_XS} passed \code{--bench} ($1{,}720.7\tokps$ \code{pp128}, $193.1\tokps$ \code{tg64}), \code{--minsky-test-d1 --exact} (\textbf{4/4 $0.0$ bit-exact} dense/sparse VRAM \& HOST), and all \textbf{9/9 live HTTP suites} \code{T1--T9} in $6.68\,\text{s}$. Candidly, top-level \code{all\_pass} recorded \code{false} solely because (a)~\code{minsky\_test\_d2} ran in \code{--fast} rounding mode (\code{d2\_n2\_hard\_budget\_wrapup} and \code{nested\_cross2048} still passed 100\%), and (b)~\code{minsky\_test\_compress} (\code{--exact}) tripped the strict \code{tf\_min\_cos >= 0.999} MoE gate on \code{Q8\_0} despite achieving \textbf{32/32 AR and 32/32 TF match with 0 flips}.
+  \item \textbf{A100-SXM4-80GB (\code{cloud\_matrix/a100\_80gb.log}):} Passed all 5 model probes (0 diff bytes, \code{memcheck} 0 errors), live \code{Qwen4-UD-IQ4\_XS --bench} ($59.05\gib$ free, 40/40 VRAM), and \code{--minsky-test-d1 --exact} (\code{rc=0}), before \code{--minsky-test-d2 --exact} hit the 300\,s Colab subprocess timeout under cold NVRTC compilation.
+  \item \textbf{NVIDIA~L4 (\code{sm\_8.9}, \code{cloud\_matrix/l4\_ada\_24gb.log}):} Passed \code{memcheck} (0 errors), 4B/9B/27B GPU oracle parity (0 diff bytes), and live \code{Qwen4-UD-IQ2\_M --bench} (40/40 VRAM, $7.14\gib$ free, CUDA Graph), before \code{--minsky-test-d1 --exact} hit the 300\,s cold-NVRTC timeout.
+  \item \textbf{Tesla~T4 (\code{sm\_7.5}, \code{t4\_pre\_fix.json} $\to$ \code{t4\_pass.json}):} Caught the \code{cvt.rn.f16x2.f32} PTX error, verified our 2-line \code{sm\_7.5} fallback with 0 diff bytes and 0 memcheck errors, and measured 789 (4B) / 584 (9B) slab frames; full Stage-3 \code{Qwen4-35B} was appropriately skipped because its GEMM kernels require \code{sm\_80+} \code{cp.async} and $\ge 22\gib$ VRAM.
+\end{itemize}
+
+% ============================================================================
+\section{Related Work and Single-GPU Concurrency Taxonomy}
+\label{sec:related}
+
+\paragraph{KV-cache memory management and prefix sharing.}
+\textbf{vLLM / PagedAttention}~\citep{kwon2023efficient} eliminated KV fragmentation via virtual paging and automatic prefix caching across stateless requests, while \textbf{SGLang / RadixAttention}~\citep{zheng2024sglang} organized shared prefixes in an LRU radix tree and pioneered FSM-based jump-forward decoding. Both systems assume pure attention caches whose prefixes can be freely shared and evicted at block boundaries; neither provides a single-agent LIFO mutable call stack with compressed hybrid GDN rollback, integer-addressed spill recall, or runtime register-driven \code{DECJZ} hard-budget closures.
+
+\paragraph{Constrained structured decoding.}
+\textbf{Outlines}~\citep{willard2023efficient} and \textbf{XGrammar}~\citep{dong2024xgrammar} compile regular expressions and context-free grammars into fast token bitmasks. Pure grammar engines cannot maintain arbitrary dynamic \code{int64\_t} counters (exact row counts, token budgets, spill handles) or trigger clean \code{DECJZ} wrap-ups, and token masking alone still executes serial $M{=}1$ GPU steps unless coupled to batched chunk synchronization.
+
+\paragraph{Agent OS abstractions and hybrid SSM state caching.}
+\textbf{MemGPT}~\citep{packer2023memgpt} introduced the OS virtual-memory framing for LLM agents, but operates via prompt-string editing above the inference engine---triggering RoPE phase invalidation and full re-prefill (Proposition~\ref{prop:rope}). Concurrent serving systems for hybrid Transformer--SSM architectures---including SGLang's \textbf{MambaRadixCache}, \textbf{Marconi}~\citep{pan2024marconi}, \textbf{HiState}~\citep{pan2026histate}, and \textbf{FlashStates}~\citep{li2026flashstates}---cache or offload recurrent checkpoints alongside paged KV blocks (using arbitrary checkpoint boundaries, BF16 state compression up to $2\times$, and host/SSD tiering). Our runtime is complementary and differs in three ways: (1)~it folds transient KV scopes in $O(1)$ via LIFO call-stack frames with explicit spill handles rather than keeping append-only flat KV per trajectory; (2)~it compresses GDN recurrent states to split-plane \code{Q8\_0} ($3.51\times$--$3.61\times$ smaller \emph{and} faster than FP32 copy); and (3)~it unifies state management with a 32-register \code{DECJZ} jump-forward control plane.
+
+\paragraph{Apples-to-apples single-GPU concurrency taxonomy.}
+Concurrency claims across LLM serving literature often conflate four incomparable quantities: short-prompt HTTP burst queues, flat long-context KV caches, external-memory multi-agent simulations (\textbf{Generative Agents}~\citep{park2023generative}, \textbf{Project Sid}~\citep{altera2024sid}, \textbf{AgentSociety}~\citep{piao2025agentsociety}), and VRAM-resident stateful checkpoints. Table~\ref{tab:taxonomy} places prior work and both Minsky residency modes on a single apples-to-apples axis.
+
+\begin{table}[t]
+\centering
+\caption{Apples-to-apples single-GPU concurrency taxonomy, explicitly separating per-step compute batching from memory residency and flat KV caches from folded/checkpointed hybrid state.}
+\label{tab:taxonomy}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.0cm}>{\raggedright\arraybackslash}p{2.4cm}>{\raggedright\arraybackslash}p{3.1cm}>{\raggedright\arraybackslash}p{6.5cm}@{}}
+\toprule
+\textbf{Regime / System} & \textbf{Hardware \& Model} & \textbf{Single-GPU Metric} & \textbf{What Is Actually Being Counted} \\
+\midrule
+Flat Long-Context (vLLM / SGLang) & 1$\times$ 24\,GB (9B / 35B) & 3--7 (9B) $\cdot$ 0--2 (35B) & Append-only 64K--128K KV per unique trajectory; prefix caching saves shared prompts, not per-agent traces. \\
+\rowcolor{RowTint}
+Flat Long-Context (vLLM / SGLang) & 1$\times$ 80\,GB (8B / 70B) & 4--18 (8B) $\cdot$ 1--5 (70B) & Identical flat-KV memory ceiling ($4\text{--}60\gib$ per 128K trajectory). \\
+Short-Prompt Burst Queues & 1$\times$ 80\,GB (8B) & 64--256 active ($\sim$1K queued) & Short \code{max\_model\_len} (512--2K tok) + chunked prefill; collapses at 32K--128K. \\
+\rowcolor{RowTint}
+Hybrid SSM Cachers (MambaRadix / HiState / FlashStates) & 1$\times$ 80\,GB Hybrid & $\sim 2\times$ SSM density (BF16) + SSD offload & Compresses/tiers recurrent states, but retains append-only flat KV per active trajectory. \\
+Multi-Agent Sims (Gen.\ Agents / Sid / AgentSociety) & APIs / 24$\times$ A800 & 25 (API) $\cdot$ 1K (cloud) $\cdot$ $\sim$416/A800 (10K on 24$\times$) & Stateless short prompts time-sliced with external Redis/DB memory; no live neural states held in VRAM. \\
+\rowcolor{HighlightTint}
+\textbf{Minsky: Dedicated Active-KV} (Measured) & 1$\times$ 3090 / A100-40G (9B) & \textbf{109--189} (3090) $\cdot$ \textbf{233--404} (A100-40G) & Dedicated 4K working KV (F16/Q8) + \code{Q8\_0} state per trajectory in VRAM ($0\ms$ swap; active batch still BW-bound). \\
+\rowcolor{HighlightTint}
+\textbf{Minsky: VRAM Instant-Switch} (Measured) & T4 / 3090 / A100-40/80G & \textbf{584--789} (T4) $\cdot$ \textbf{1,093} (3090) $\cdot$ \textbf{2,334--2,540} (40G) $\cdot$ \textbf{2,993--4,096+$^\dagger$} (80G) & Warm \code{Q8\_0} checkpoints sharing an active KV window; $0.20\text{--}0.73\ms$ zero-re-prefill resume (OS-process-style residency; per-step decode batching remains $B \approx 8\text{--}64$). \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ============================================================================
+\section{Limitations, Failure Modes, and Threats to Validity}
+\label{sec:limits}
+
+A rigorous systems evaluation must delineate exact operating boundaries. We identify six concrete limitations observed in our measurements:
+\begin{enumerate}[leftmargin=1.4em,itemsep=2pt,topsep=2pt]
+  \item \textbf{Short-context FP32 VRAM crossover:} Below $L_{\text{crossover}} = 2{,}507$ saved tokens ($\sim 4.1\text{K}$ total trajectory at 4 turns), one $64.25\mib$ FP32 VRAM snapshot exceeds the KV saved ($99.05 \to 101.09\mib$ at 4K). Deployments below 8K tokens should select \code{Q8\_0} ($L_{\text{crossover}}{=}715$ on 35B, $456$ on 9B) or \code{HOST} tier ($0\mib$ VRAM).
+  \item \textbf{Strict LIFO scoping:} Zero-copy $O(1)$ KV truncation relies on suffix rewind (Proposition~\ref{prop:rope}). Agent workflows must be structured as nested \code{PUSH}/work/\code{POP} scopes; arbitrary mid-history deletion still requires re-prefill. Moreover, as \code{AIME2025-06} demonstrated, problems requiring $>B$ tokens of continuous unbroken reasoning lose when forced into isolated $B$-token branches instead of flat sequential continuation.
+  \item \textbf{Reload-heavy small corpora and retrieval routing:} When an entire working corpus fits flatly in VRAM and every query hits a cache miss (as in our 12-question Code Recall test), folding and reloading increases total prefill ($41{,}635$ vs.\ $17{,}253$ tokens) and wall time ($+55.4\%$). Across million-token virtual trajectories enabled by hierarchical depth-$d$ folding, the primary bottleneck shifts from VRAM to \emph{spill retrieval routing} (our Code Recall benchmark used deterministic filename-to-manifest routing, leaving learned neural spill routing for future work).
+  \item \textbf{MoE \code{Q8\_0} routing sensitivity, \code{--fast} variance, and 9B end-to-end KL:} On 256-expert top-8 MoE (\code{Qwen4-35B-A3B}), \code{Q8\_0}'s $0.7\%\text{--}0.9\%$ $S_t$ perturbation can flip a marginal router boundary (\code{dense\_127} $\text{step0\_kl}{=}2.59\times 10^{-3}$ despite 32/32 greedy; \code{--fast} 4-hop step-3 tie $\text{margin}_a{=}0.095$). Workloads requiring literal $0.0$ drift should retain \code{FP32}. On \code{Qwen3.5-9B}, our probe verified bit-exact CUDA-vs-CPU pack/unpack parity (39.20\,dB SNR), 0 memcheck errors, real \code{cuMemAlloc} capacity, and live \code{llb-engine} decode speeds; wiring \code{Q8\_0} directly into the 9B engine loop for end-to-end logit-KL evaluation remains future work.
+  \item \textbf{Fail-closed MTP (\code{blk.40}) exclusion:} Because \code{Q4MinskyStack} snapshots trunk layers $0\dots 39$ only, stack initialization rejects \code{rt->mtp\_ready != 0} (\code{LLB\_MR\_ERR\_ARG}). Supporting speculative MTP alongside call-stack frames requires extending the snapshot buffer to cover \code{blk.40}'s recurrent and indexer state.
+  \item \textbf{Hardware, OS, and cloud capacity boundaries:} Full \code{Qwen4-35B-A3B} inference kernels use Ampere+ \code{cp.async} (\code{sm\_80+}), restricting Turing \code{sm\_7.5} to the standalone \code{FP16}/\code{Q8\_0} snapshot kernels (now guarded in-tree). On Ubuntu~24.04, Eureka's separate \code{engine\_cpu} target expects Fedora's \code{<openblas/cblas.h>} path (\code{tools/clef3/head.c:3}) whereas Ubuntu installs \code{<cblas.h>} (the Minsky C11 library and \code{llb-serve} build cleanly with \code{-Werror} on Ubuntu GCC~13.3). Finally, cloud Hopper (\code{H100}) and Blackwell (\code{G4}) verification was blocked by Colab HTTP~503 capacity unavailability; H100/Unified capacity figures in Section~\ref{sec:concurrency} are therefore labeled strictly \textbf{analytical}.
+\end{enumerate}
+
+% ============================================================================
+\section{Conclusion and Broader Impact}
+\label{sec:conclusion}
+
+The Minsky Register Runtime demonstrates that decades-old systems abstractions---LIFO call stacks, exact CPU registers, and conditional zero-branch control---solve acute inference bottlenecks in frontier hybrid Transformer--SSM agents without modifying a single model weight. By pairing $O(1)$ zero-copy RoPE suffix truncation with warp-batched \code{Q8\_0} recurrent-state compression ($3.51\times$--$3.61\times$ smaller and up to $2.25\times$ faster than FP32 copies) and \code{DECJZ} counter-guarded jump-forward decoding, a single GPU sustains $205.9\tokps$ at 128K context ($6.93\times$ over flat), keeps $584\text{--}4{,}096+$ warm stateful agent branches resident across consumer and datacenter GPUs, eliminates mid-thought truncation deaths on AIME~2025 ($60\% \to 0\%$, lifting accuracy $+20.0$\,pp at $p{=}0.03125$), and exposes crash-isolated stateful primitives over a production HTTP API. Beyond long-horizon coding and reasoning agents, sub-millisecond rollback and thousand-agent single-GPU residency directly unlock synchronous RLVR/GRPO rollout farms without straggler stalls, backtracking tree search for theorem proving and security auditing, and always-on hibernated daemon fleets operating on commodity hardware.
+
+% ============================================================================
+\begin{thebibliography}{12}
+\small
+\setlength{\itemsep}{3pt}
+
+\bibitem[Altera.AL et~al.(2024)]{altera2024sid}
+Altera.AL, A.~Ahn, N.~Becker, S.~Carroll, et~al.
+\newblock Project Sid: Many-agent simulations toward AI civilization.
+\newblock \emph{arXiv preprint}, October 2024.
+
+\bibitem[Dong et~al.(2024)]{dong2024xgrammar}
+Y.~Dong, C.~F.~Ruan, Y.~Cai, R.~Lai, Z.~Xu, Y.~Zhao, and T.~Chen.
+\newblock XGrammar: Flexible and efficient structured generation engine for large language models.
+\newblock \emph{arXiv preprint}, 2024.
+
+\bibitem[Pan et~al.(2024)]{pan2024marconi}
+R.~Pan, Z.~Wang, Z.~Jia, C.~Karakus, L.~Zancato, T.~Dao, Y.~Wang, and R.~Netravali.
+\newblock Marconi: Prefix caching for the era of hybrid LLMs.
+\newblock \emph{arXiv preprint arXiv:2411.19379}, November 2024.
+
+\bibitem[Pan et~al.(2026)]{pan2026histate}
+Z.~Pan, L.~Wang, X.~Qiang, Y.~Zhou, C.~Chen, Z.~Hu, Y.~Guan, and Y.~Ding.
+\newblock HiState: Hierarchical prefix cache management for hybrid LLM serving in agentic workloads.
+\newblock \emph{arXiv preprint arXiv:2610.41508}, October 2026.
+
+\bibitem[Kwon et~al.(2023)]{kwon2023efficient}
+W.~Kwon, Z.~Li, S.~Zhuang, Y.~Sheng, L.~Zheng, C.~H.~Yu, J.~E.~Gonzalez, H.~Zhang, and I.~Stoica.
+\newblock Efficient memory management for large language model serving with PagedAttention.
+\newblock In \emph{Proceedings of the 29th Symposium on Operating Systems Principles (SOSP)}, 2023.
+
+\bibitem[Li et~al.(2026)]{li2026flashstates}
+C.~Li, W.~Xu, T.~Zhang, J.~Wang, Z.~Zhou, and C.~Xu.
+\newblock FlashStates: Unlocking flexible hybrid state management for agentic LLM inference.
+\newblock Preprint, November 2026.
+
+\bibitem[Minsky(1967)]{minsky1967computation}
+M.~L.~Minsky.
+\newblock \emph{Computation: Finite and Infinite Machines}.
+\newblock Prentice-Hall, Englewood Cliffs, NJ, 1967.
+
+\bibitem[Packer et~al.(2023)]{packer2023memgpt}
+C.~Packer, S.~Wooders, K.~Lin, V.~Fang, S.~G.~Patil, I.~Stoica, and J.~E.~Gonzalez.
+\newblock MemGPT: Towards LLMs as operating systems.
+\newblock \emph{arXiv preprint}, 2023.
+
+\bibitem[Park et~al.(2023)]{park2023generative}
+J.~S.~Park, J.~C.~O'Brien, C.~J.~Cai, M.~R.~Morris, P.~Liang, and M.~S.~Bernstein.
+\newblock Generative agents: Interactive simulacra of human behavior.
+\newblock In \emph{Proceedings of the 36th Annual ACM Symposium on User Interface Software and Technology (UIST)}, 2023.
+
+\bibitem[Piao et~al.(2025)]{piao2025agentsociety}
+J.~Piao, Y.~Yan, J.~Zhang, N.~Li, J.~Yan, X.~Lan, Z.~Lu, Z.~Zheng, J.-Y.~Wang, D.~Zhou, C.~Gao, F.~Xu, F.~Zhang, K.~Rong, J.~Su, and Y.~Li.
+\newblock AgentSociety: Large-scale simulation of LLM-driven generative agents advances understanding of human behaviors and society.
+\newblock \emph{arXiv preprint}, February 2025.
+
+\bibitem[Su et~al.(2021)]{su2021roformer}
+J.~Su, Y.~Lu, S.~Pan, A.~Murtadha, B.~Wen, and Y.~Liu.
+\newblock RoFormer: Enhanced transformer with rotary position embedding.
+\newblock \emph{arXiv preprint} (later published in \emph{Neurocomputing}, 2024), 2021.
+
+\bibitem[Willard and Louf(2023)]{willard2023efficient}
+B.~T.~Willard and R.~Louf.
+\newblock Efficient guided generation for large language models (Outlines).
+\newblock \emph{arXiv preprint}, 2023.
+
+\bibitem[Yang et~al.(2025)]{yang2024gated}
+S.~Yang, J.~Kautz, and A.~Hatamizadeh.
+\newblock Gated Delta Networks: Improving Mamba2 with delta rule.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2025.
+
+\bibitem[Zheng et~al.(2024)]{zheng2024sglang}
+L.~Zheng, L.~Yin, Z.~Xie, C.~Sun, J.~Huang, C.~H.~Yu, S.~Cao, C.~Kozyrakis, I.~Stoica, J.~E.~Gonzalez, C.~Barrett, and Y.~Sheng.
+\newblock SGLang: Efficient execution of structured language model programs.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2024.
+\end{thebibliography}
+
+% ============================================================================
+\clearpage
+\appendix
+\setlength{\parskip}{3pt}
+\titlespacing*{\section}{0pt}{7pt}{2.5pt}
+\section{Exact Snapshot Frame Byte Layouts Across All Five Models}
+\label{app:layout}
+
+Every layer plane in \code{Q4MinskyStack} (\code{host/llb\_minsky\_reg.h}) is 256-byte aligned via \code{q4\_minsky\_align256} for coalesced vectorized memory accesses. Table~\ref{tab:layouts} gives the exact GGUF-audited tensor geometry, per-token KV cache footprint, packed frame byte sizes, and saved-token crossover points across all five verified models.
+
+\begin{table}[h!]
+\centering
+\vspace{-4pt}
+\caption{Exact GGUF v3 binary header geometry and snapshot byte layouts across all five verified models (\code{medium\_9b\_scaling\_receipt.json}, \code{a100\_40gb\_full.json}).}
+\label{tab:layouts}
+\scriptsize
+\setlength{\tabcolsep}{2.8pt}
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+\textbf{Model (Quant)} & \textbf{Layers} & \textbf{KV B/tok} & \textbf{FP32 Frame} & \textbf{FP16 Frame} & \textbf{Q8\_0 Frame} & \textbf{Ratio} & \textbf{$L_{\text{cross}}$} \\
+ & \textbf{(GDN/Attn)} & \textbf{(F16 / Q8)} & \textbf{(B / MiB)} & \textbf{(B / MiB)} & \textbf{(B / MiB)} & & \textbf{(F16)} \\
+\midrule
+Qwen3.5-4B (Q4\_K\_M) & 32 (24/8) & 32,768 / 17,408 & 53,477,376 (51.0) & 26,738,688 (25.5) & 14,942,208 (14.25) & 3.58$\times$ & 456 \\
+\rowcolor{RowTint}
+Qwen3.5-9B (Q4\_K\_M) & 32 (24/8) & 32,768 / 17,408 & 53,477,376 (51.0) & 26,738,688 (25.5) & 14,942,208 (14.25) & 3.58$\times$ & 456 \\
+Qwen3.5-27B (Q4\_K\_M) & 64 (48/16) & 65,536 / 34,816 & 158,859,264 (151.5) & 79,429,632 (75.8) & 44,040,192 (42.00) & 3.61$\times$ & 672 \\
+\rowcolor{RowTint}
+Qwen3.5-35B (Q4\_K\_M) & 40 (30/10) & 20,480 / 10,880 & 66,846,720 (63.8) & 33,423,360 (31.9) & 18,677,760 (17.81) & 3.58$\times$ & 912 \\
+Qwen4-35B (IQ4/IQ2) & 40 (30/10+1) & 26,880 / 17,280 & 67,376,128 (64.3) & 33,952,768 (32.4) & 19,207,168 (18.32) & 3.51$\times$ & 715 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+On \code{Qwen4-35B-A3B}, the exact per-component byte decomposition of one \code{Q8\_0} frame ($19{,}207{,}168$\,B $= 18.3174\mib$) is: (1)~$30$ GDN $S^{(\ell)}_t$ matrices ($524{,}288$ floats/layer $= 16{,}384$ blocks $\times$ $34$\,B $= 557{,}056$\,B/layer $\times 30 = 16{,}711{,}680$\,B $= 15.9375\mib$); (2)~$30$ GDN conv histories in FP16 ($32{,}768 \times 2 = 65{,}536$\,B/layer $\times 30 = 1{,}966{,}080$\,B $= 1.875\mib$); (3)~$1$ PLE Layer-1 conv history in FP32 ($524{,}288$\,B $= 0.50\mib$); and (4)~$10$ QSA partial indexer pool blocks in FP32 ($10 \times 512 = 5{,}120$\,B $= 5\kib$). \code{HOST} tier reuses one single-layer $557{,}056$\,B ($0.5312\mib$) VRAM staging buffer (rounding to a single $2.0\mib$ CUDA VMM page total across 64 pinned host frames).
+
+\section{Complete Verification, Sanitizer, and Forensic Audit Matrix}
+\label{app:verify}
+
+Table~\ref{tab:audit} consolidates every independent software-safety, CUDA memory-safety, HTTP integration, and forensic re-grading gate executed across local and cloud hardware.
+
+\begin{table}[h!]
+\centering
+\vspace{-4pt}
+\caption{Independent verification, sanitizer, memcheck, and forensic audit matrix.}
+\label{tab:audit}
+\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}>{\raggedright\arraybackslash}p{3.6cm}>{\raggedright\arraybackslash}p{7.65cm}>{\raggedright\arraybackslash}p{4.05cm}@{}}
+\toprule
+\textbf{Verification Gate} & \textbf{Verified Outcome} & \textbf{Raw Receipt} \\
+\midrule
+CPU Unit Tests (\code{test\_minsky\_reg.c}) & \textbf{3,203 / 3,203 PASS}: Clang ASan+UBSan (\code{-Wshadow} \code{-Wshorten-64-to-32} \code{-Werror}), Clang UBSan+IntSan, GCC \code{-Werror}, Valgrind (206 allocs / 206 frees, 0 leaks) & \code{leg1\_compress\_receipt.json} \\
+\rowcolor{RowTint}
+CPU Unit Tests (\code{test\_minsky\_jump.c}) & \textbf{1,200 / 1,200 PASS}: identical 4 toolchains + Valgrind (28 allocs / 28 frees, 0 leaks), transactional rollback \& atomic escape guards & \code{d2\_receipt.json} \\
+CUDA \code{compute-sanitizer --tool memcheck} & \textbf{0 errors} across dense/sparse rollback, \code{q4\_idx\_score\_topk}, D2 jump-forward, \code{FP16}/\code{Q8\_0} pack/unpack, 9B probe, T4, L4, A100-40G, A100-80G & \code{d2}, \code{leg1}, \code{medium\_9b}, \code{cloud\_matrix/} \\
+\rowcolor{RowTint}
+Live \code{/v1/minsky/*} HTTP (\code{T1--T9}) & \textbf{9/9 PASS} on RTX~3090 (\code{UD-IQ4\_XS}, builder + independent QA re-run, $6.45\text{--}6.49\,\text{s}$) and A100-40GB ($6.68\,\text{s}$); Clang ASan+UBSan \code{--mock} 0 leaks; 0 orphans & \code{leg3\_http\_receipt.json}, \code{a100\_40gb\_full.json} \\
+AIME~2025 Forensic Re-Grading & \textbf{30/30} source-verified problems (\code{source\_sha256: 0ce07eb0...}; \code{dataset\_sha256: 9d3360ed5cde}), \textbf{194/194} transcripts re-graded (0 bugs), \textbf{30/30} \code{A2[0]==A1} canary over 1,720 HTTP calls, 0/18 A1 truncations penalized & \code{aime2025\_receipt.json} \\
+\rowcolor{RowTint}
+Code Recall Forensic Re-Grading & \textbf{24/24} transcripts re-graded (\code{json.loads}): 12/12 vs.\ 12/12, real C headers verified, \code{Q05} causality verified & \code{code\_recall\_receipt.json} \\
+\bottomrule
+\end{tabular}
+\vspace{-6pt}
+\end{table}
+
+\section{Reproducibility, Source Code Map, and Pre-Registration Hashes}
+\label{app:repro}
+
+All code, tests, evaluators, pre-registration specs, and raw receipts reside on branch \code{feat/minsky-register-runtime} (base \code{be9e4c92}):
+\begin{itemize}[leftmargin=1.2em,itemsep=1pt,topsep=1pt]
+  \raggedright
+  \item \textbf{Core runtime \& server:} \code{host/llb\_minsky\_reg.h}, \code{llb\_minsky\_jump.h}, \code{llb\_minsky\_sys1.h}, \code{tools/sys1dual/serve.c}, \code{llb\_qwen4.h}, and \code{llb\_qwen4.cuh} (CUDA pack/unpack, warp-ballot \code{q4\_impl\_idx\_score\_topk}, \code{sm\_7.5} \code{q4\_f2h} guard).
+  \item \textbf{Tests \& evaluators:} \code{tests/test\_minsky\_reg.c}, \code{test\_minsky\_jump.c}, \code{test\_minsky\_http.py}, \code{probe\_qwen35\_9b.py}, \code{eval\_aime2025.py}, and \code{eval\_code\_recall.py}.
+  \item \textbf{Pre-registration SHA-256 chain} (\code{PREREG.sha256}, \code{sha256sum -c}: OK):\\
+  {\scriptsize
+  Foundation (\S1--\S3): \texttt{eb0edd836d9b9abcd16493feb3a01dd3e8f916490c9dc8875b3e8ef59fca6502}\\
+  Amendment~1 (\S1--\S5): \texttt{c12ac8ceab04d3da516f1017097d05c2bdc8b103ba2d6194a013129150649721}\\
+  Amendment~2 (\S6--\S8): \texttt{1e62ad0c890acb9ffc5dc7ef1d17cfc7b92b18cbe6ef24bf57f19a96eb9532aa}}
+\end{itemize}
+
+\end{document}
