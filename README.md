@@ -168,6 +168,7 @@ eureka repack verify gemma4_mm4.eukc --json
 
 ## Documentation & Receipts
 
+- [receipts/MAC_PAIRED_BENCHMARKS.md](receipts/MAC_PAIRED_BENCHMARKS.md) · [receipts/qwen4-35b-a3b/METAL4_LEDGER.md](receipts/qwen4-35b-a3b/METAL4_LEDGER.md) · [bench_metal/m5_probe/M5_PRO_ROOFLINE.md](bench_metal/m5_probe/M5_PRO_ROOFLINE.md) — Consolidated paired Apple Silicon benchmarks (Apple M5 Pro Metal 4 vs. MLX `0.32.5` & `llama.cpp`, M3 Ultra Metal MoE/dense vs. `llama.cpp`, and M3 Ultra WebGPU race vs. `wllama` / `WebLLM` / `Transformers.js`)
 - [receipts/CAMPAIGN_CHRONICLE.md](receipts/CAMPAIGN_CHRONICLE.md) · [receipts/CAMPAIGN_CHRONICLE.html](receipts/CAMPAIGN_CHRONICLE.html) — Complete Edition 3 Campaign Chronicle (Phases A–D receipts, zero-spill matrix, QA rejections, Verdict Gates v2 drops)
 - [receipts/vision-vs-pytorch/eureka_sam_all4.txt](receipts/vision-vs-pytorch/eureka_sam_all4.txt) · [receipts/vision-vs-pytorch/eureka_yolos_both.txt](receipts/vision-vs-pytorch/eureka_yolos_both.txt) · [receipts/vision-vs-pytorch/eureka_vision_results_v2.txt](receipts/vision-vs-pytorch/eureka_vision_results_v2.txt) — Real HF CUDA Vision vs PyTorch 2.11 paired RTX 3090 receipts
 - [receipts/inkling-peak/peak_imix_results.json](receipts/inkling-peak/peak_imix_results.json) · [docs/inkling_peak_explainer.md](docs/inkling_peak_explainer.md) — Inkling 2 Mini `.eukc` EUQ-v2 iMix & Minsky register receipts and explainer
