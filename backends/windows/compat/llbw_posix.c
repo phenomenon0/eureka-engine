@@ -576,6 +576,65 @@ bad:
 }
 int llbw_inet_pton(int af, const char *src, void *dst) { return inet_pton(af, src, dst); }
 const char *llbw_inet_ntop(int af, const void *src, char *dst, int n) { return inet_ntop(af, src, dst, (size_t)n); }
+
+/* XPLAT-WIN: netdb. The POSIX struct addrinfo this TU's callers see is declared
+ * in llbw_posix.h only when LLBW_IMPL is unset (here struct addrinfo is
+ * Winsock's ADDRINFOA, whose ai_canonname/ai_addr order is swapped), so the
+ * POSIX-layout node is defined locally and copied out of the Winsock list. */
+struct llbw_addrinfo {
+  int ai_flags, ai_family, ai_socktype, ai_protocol;
+  int ai_addrlen;
+  struct sockaddr *ai_addr;
+  char *ai_canonname;
+  struct llbw_addrinfo *ai_next;
+};
+int llbw_getaddrinfo(const char *host, const char *port,
+                     const struct llbw_addrinfo *hints,
+                     struct llbw_addrinfo **res) {
+  ADDRINFOA wh = {0}, *wlist = NULL, *w;
+  struct llbw_addrinfo *head = NULL, **tail = &head;
+  if (hints) {
+    wh.ai_flags = hints->ai_flags; wh.ai_family = hints->ai_family;
+    wh.ai_socktype = hints->ai_socktype; wh.ai_protocol = hints->ai_protocol;
+  }
+  if (getaddrinfo(host, port, &wh, &wlist)) return EAI_NONAME;
+  for (w = wlist; w; w = w->ai_next) {
+    struct llbw_addrinfo *n = calloc(1, sizeof *n);
+    if (!n) break;
+    n->ai_flags = w->ai_flags; n->ai_family = w->ai_family;
+    n->ai_socktype = w->ai_socktype; n->ai_protocol = w->ai_protocol;
+    n->ai_addrlen = (int)w->ai_addrlen;
+    if (w->ai_addr && w->ai_addrlen) {
+      n->ai_addr = malloc((size_t)w->ai_addrlen);
+      if (n->ai_addr) memcpy(n->ai_addr, w->ai_addr, (size_t)w->ai_addrlen);
+    }
+    if (w->ai_canonname) n->ai_canonname = _strdup(w->ai_canonname);
+    *tail = n; tail = &n->ai_next;
+  }
+  freeaddrinfo(wlist);
+  if (!head) return EAI_MEMORY;
+  *res = head;
+  return 0;
+}
+void llbw_freeaddrinfo(struct llbw_addrinfo *ai) {
+  while (ai) {
+    struct llbw_addrinfo *nx = ai->ai_next;
+    free(ai->ai_addr); free(ai->ai_canonname); free(ai); ai = nx;
+  }
+}
+const char *llbw_gai_strerror(int err) {
+  switch (err) {
+  case EAI_AGAIN: return "temporary failure in name resolution";
+  case EAI_BADFLAGS: return "invalid flags";
+  case EAI_FAIL: return "non-recoverable failure in name resolution";
+  case EAI_FAMILY: return "address family not supported";
+  case EAI_MEMORY: return "out of memory";
+  case EAI_NONAME: return "name or service not known";
+  case EAI_SERVICE: return "service not supported for socket type";
+  case EAI_SOCKTYPE: return "socket type not supported";
+  default: return "unknown resolution error";
+  }
+}
 unsigned short llbw_htons(unsigned short v) { return htons(v); }
 unsigned short llbw_ntohs(unsigned short v) { return ntohs(v); }
 unsigned int llbw_htonl(unsigned int v) { return htonl(v); }
@@ -731,6 +790,56 @@ pid_t getppid(void) {
 pid_t fork(void) { errno = ENOSYS; return -1; }
 int execv(const char *path, char *const argv[]) { (void)path, (void)argv; errno = ENOSYS; return -1; }
 int execvp(const char *file, char *const argv[]) { (void)file, (void)argv; errno = ENOSYS; return -1; }
+int execl(const char *path, const char *arg0, ...) { (void)path, (void)arg0; errno = ENOSYS; return -1; }
+int execlp(const char *file, const char *arg0, ...) { (void)file, (void)arg0; errno = ENOSYS; return -1; }
+
+/* XPLAT-WIN: CreateProcess for serve.c's engine slots. argv is joined into a quoted
+ * command line; the three caller fd ends (pipe() sockets are O_NOINHERIT) are
+ * DuplicateHandle'd inheritable and handed over as the child's std handles, so the
+ * child's CRT binds fds 0/1/2 to them. The child joins a job with KILL_ON_JOB_CLOSE:
+ * when llb-serve exits — cleanly or not — the engine slots die with it. */
+static void llbw_quote_arg(char **d, const char *a) {
+  *(*d)++ = '"';
+  for (; *a; a++) { if (*a == '"') *(*d)++ = '\\'; *(*d)++ = *a; }
+  *(*d)++ = '"';
+}
+int llbw_spawn_process(const char *path, char *const argv[], int stdin_fd, int stdout_fd, int stderr_fd) {
+  static HANDLE job;
+  char cmd[32768], *d = cmd;
+  for (int i = 0; argv && argv[i]; i++) { if (i) *d++ = ' '; llbw_quote_arg(&d, argv[i]); }
+  *d = 0;
+  HANDLE hstd[3];
+  int fds[3] = { stdin_fd, stdout_fd, stderr_fd };
+  for (int i = 0; i < 3; i++) {
+    HANDLE src = (HANDLE)_get_osfhandle(fds[i]);
+    if (src == INVALID_HANDLE_VALUE ||
+        !DuplicateHandle(GetCurrentProcess(), src, GetCurrentProcess(), &hstd[i], 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+      for (int j = 0; j < i; j++) CloseHandle(hstd[j]);
+      errno = EBADF; return -1;
+    }
+  }
+  STARTUPINFOA si = { sizeof si };
+  si.dwFlags = STARTF_USESTDHANDLES;
+  si.hStdInput = hstd[0]; si.hStdOutput = hstd[1]; si.hStdError = hstd[2];
+  PROCESS_INFORMATION pi;
+  BOOL ok = CreateProcessA(path, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+  for (int i = 0; i < 3; i++) CloseHandle(hstd[i]);
+  if (!ok) return fail_win();
+  CloseHandle(pi.hThread);
+  if (!job) {
+    job = CreateJobObjectA(NULL, NULL);
+    if (job) {
+      JOBOBJECT_EXTENDED_LIMIT_INFORMATION lim = {0};
+      lim.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+      SetInformationJobObject(job, JobObjectExtendedLimitInformation, &lim, sizeof lim);
+    }
+  }
+  /* nested-job hosts can refuse the assignment; the child still runs, it just
+   * would not die with llb-serve — degraded but working. */
+  if (job) AssignProcessToJobObject(job, pi.hProcess);
+  CloseHandle(pi.hProcess);
+  return (int)pi.dwProcessId;
+}
 pid_t waitpid(pid_t pid, int *status, int options) { (void)pid, (void)status, (void)options; errno = ECHILD; return -1; }
 /* /proc/self/exe (the runtime's .gpu cache path) is the module's own path; nothing else is a link here */
 ssize_t readlink(const char *path, char *buf, size_t n) {
@@ -743,6 +852,7 @@ long sysconf(int name) {
   switch (name) {
   case _SC_NPROCESSORS_ONLN: case _SC_NPROCESSORS_CONF: return (long)GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
   case _SC_PAGESIZE: return 4096;
+  case _SC_OPEN_MAX: return CRT_FD_MAX;
   case _SC_PHYS_PAGES: {
     MEMORYSTATUSEX m = { .dwLength = sizeof m };
     return GlobalMemoryStatusEx(&m) ? (long)(m.ullTotalPhys / 4096) : -1;
@@ -1014,6 +1124,15 @@ int llbw_vfprintf(FILE *f, const char *fmt, va_list ap) {
 int llbw_fprintf(FILE *f, const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = llbw_vfprintf(f, fmt, ap); va_end(ap); return r; }
 int llbw_vprintf(const char *fmt, va_list ap) { return llbw_vfprintf(*llbw_stdout_ref(), fmt, ap); }
 int llbw_printf(const char *fmt, ...) { va_list ap; va_start(ap, fmt); int r = llbw_vprintf(fmt, ap); va_end(ap); return r; }
+int llbw_asprintf(char **out, const char *fmt, ...) {
+  va_list ap, aq; va_start(ap, fmt); va_copy(aq, ap);
+  int n = vsnprintf(NULL, 0, fmt, ap); va_end(ap);
+  if (n < 0) { va_end(aq); return -1; }
+  *out = malloc((size_t)n + 1);
+  if (!*out) { va_end(aq); return -1; }
+  int r = vsnprintf(*out, (size_t)n + 1, fmt, aq); va_end(aq);
+  return r < 0 ? -1 : r;
+}
 int llbw_fputs(const char *s, FILE *f) {
   Cookie *k = cookie_of(f);
   if (!k) return fputs(s, f);
@@ -1147,6 +1266,12 @@ void *memmem(const void *h, size_t hn, const void *n, size_t nn) {
   return NULL;
 }
 char *stpcpy(char *d, const char *s) { size_t n = strlen(s); memcpy(d, s, n + 1); return d + n; }
+char *llbw_strcasestr(const char *h, const char *n) {
+  size_t nn = strlen(n);
+  if (!nn) return (char *)h;
+  for (; *h; h++) if (!_strnicmp(h, n, nn)) return (char *)h;
+  return NULL;
+}
 int strerror_r(int e, char *buf, size_t n) { return strerror_s(buf, n, e); }
 
 /* ======================================================================== */

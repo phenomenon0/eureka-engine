@@ -157,6 +157,12 @@ pid_t getppid(void);
 pid_t fork(void);
 int execv(const char *path, char *const argv[]);
 int execvp(const char *file, char *const argv[]);
+int execl(const char *path, const char *arg0, ...);
+int execlp(const char *file, const char *arg0, ...);
+/* XPLAT-WIN: the shim's only working process spawn — CreateProcess with the 3 CRT
+ * fds as the child's stdin/stdout/stderr, inside a KILL_ON_JOB_CLOSE job (the
+ * parent-death contract POSIX gives the fork+exec path). Returns the Windows pid. */
+int llbw_spawn_process(const char *path, char *const argv[], int stdin_fd, int stdout_fd, int stderr_fd);
 ssize_t readlink(const char *path, char *buf, size_t n);
 long sysconf(int name);
 int fcntl(int fd, int cmd, ...);
@@ -174,6 +180,7 @@ int mkstemp(char *tmpl);
 #define _SC_PAGESIZE 30
 #define _SC_PAGE_SIZE _SC_PAGESIZE
 #define _SC_PHYS_PAGES 85
+#define _SC_OPEN_MAX 4
 #define F_GETFD 1
 #define F_SETFD 2
 #define F_GETFL 3
@@ -386,6 +393,24 @@ int getpeername(int fd, struct sockaddr *a, socklen_t *n);
 int llbw_socketpair(int domain, int type, int proto, int fds[2]);
 int inet_pton(int af, const char *src, void *dst);
 const char *inet_ntop(int af, const void *src, char *dst, socklen_t n);
+/* XPLAT-WIN: POSIX addrinfo order (ai_addr before ai_canonname) differs from
+ * Winsock's ADDRINFOA — llbw_getaddrinfo copies node by node in llbw_posix.c. */
+struct addrinfo {
+  int ai_flags, ai_family, ai_socktype, ai_protocol;
+  socklen_t ai_addrlen;
+  struct sockaddr *ai_addr;
+  char *ai_canonname;
+  struct addrinfo *ai_next;
+};
+#define AI_PASSIVE 0x01
+#define AI_CANONNAME 0x02
+#define AI_NUMERICHOST 0x04
+#define getaddrinfo llbw_getaddrinfo
+#define freeaddrinfo llbw_freeaddrinfo
+int getaddrinfo(const char *host, const char *port, const struct addrinfo *hints, struct addrinfo **res);
+void freeaddrinfo(struct addrinfo *ai);
+#define gai_strerror llbw_gai_strerror
+const char *gai_strerror(int err);
 unsigned short htons(unsigned short v);
 unsigned short ntohs(unsigned short v);
 unsigned int htonl(unsigned int v);

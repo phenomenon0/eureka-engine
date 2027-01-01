@@ -28,6 +28,7 @@ int llbw_setvbuf(FILE *f, char *buf, int mode, size_t n);
 void llbw_setbuf(FILE *f, char *buf);
 int llbw_ferror(FILE *f);
 int llbw_fileno(FILE *f);
+int llbw_asprintf(char **out, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 ssize_t getline(char **line, size_t *cap, FILE *f);
 ssize_t getdelim(char **line, size_t *cap, int delim, FILE *f);
 FILE *open_memstream(char **buf, size_t *len);
@@ -56,6 +57,9 @@ FILE *open_memstream(char **buf, size_t *len);
 #define setbuf llbw_setbuf
 #define ferror llbw_ferror
 #define fileno llbw_fileno
+#define flockfile _lock_file
+#define funlockfile _unlock_file
+#define asprintf llbw_asprintf
 #define fdopen _fdopen
 #define fseeko _fseeki64
 #define ftello _ftelli64

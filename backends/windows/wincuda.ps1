@@ -307,6 +307,34 @@ $lines.Insert($i + 6, '  { int is_q4 = 0; for (int iq = 1; iq < argc; iq += 1) {
 $lines.Insert($i + 7, '  { int is_gm4 = 0; for (int ig = 1; ig < argc; ig += 1) { if (strcmp(argv[ig], "--gemma4") == 0) { is_gm4 = 1; break; } if (argv[ig][0] != ''-'' && strstr(argv[ig], ".gguf") != NULL && g4_gguf_is_gemma4(argv[ig])) { is_gm4 = 1; break; } } if (!is_gm4) { const char* gg = getenv("LLB_GGUF"); if (gg && g4_gguf_is_gemma4(gg)) is_gm4 = 1; } if (is_gm4) return llb_gemma4_main(argc, argv); }')
 $lines.Insert($i + 8, '  { int wa = 1; for (int ia = 1; ia < argc; ia += 1) { if (strcmp(argv[ia], "--exact") == 0) { setenv("LLB_EXACT", "1", 1); } else { argv[wa++] = argv[ia]; } } argc = wa; argv[argc] = NULL; }')
 
+# 9. The emitted WinAPI FFI decls vs windows.h. host/eureka_cowrie.h includes the real <windows.h>, so the
+#    runtime's own simplified prototypes (void* params, the MoeMs struct) conflict: same names, different types.
+#    Pull windows.h in before the emitted block, drop the FFI decls, and fix the two call sites whose argument
+#    types don't convert ((void*)gpu_crash is not a function pointer, MoeMs* is not LPMEMORYSTATUSEX — same layout).
+$i = Find-One 'typedef struct _EXCEPTION_POINTERS* llbw_xp;' 'the emitted WinAPI section'
+$lines.InsertRange($i, [string[]]@(
+  '/* XPLAT-WIN (backends/windows/wincuda.ps1): the real WinAPI decls supersede the emitted FFI ones below */',
+  '#ifndef WIN32_LEAN_AND_MEAN',
+  '#define WIN32_LEAN_AND_MEAN',
+  '#endif',
+  '#include <windows.h>'
+))
+foreach ($decl in @(
+  '__declspec(dllimport) void* __stdcall SetUnhandledExceptionFilter(void* f);',
+  '__declspec(dllimport) void* __stdcall CreateEventA(void* sa, int manual, int initial, const char* name);',
+  '__declspec(dllimport) unsigned long __stdcall WaitForSingleObject(void* h, unsigned long ms);',
+  '__declspec(dllimport) void* __stdcall CreateThread(void* sa, size_t stack, unsigned long (__stdcall *fn)(void*), void* arg, unsigned long flags, unsigned long* id);',
+  '__declspec(dllimport) unsigned long __stdcall GetCurrentProcessId(void);',
+  '__declspec(dllimport) int __stdcall GlobalMemoryStatusEx(MoeMs* m);',
+  '__declspec(dllimport) int __stdcall ResetEvent(void* h);')) {
+  $j = Find-One $decl 'emitted WinAPI decl'
+  $lines.RemoveAt($j)
+}
+$i = Find-One '  SetUnhandledExceptionFilter((void*)gpu_crash);' 'gpu_crash install'
+$lines[$i] = '  SetUnhandledExceptionFilter(gpu_crash); /* XPLAT-WIN (wincuda.ps1): real decl takes LPTOP_LEVEL_EXCEPTION_FILTER */'
+$i = Find-One '  return GlobalMemoryStatusEx(&m) ? m.avail : 0;' 'memory probe'
+$lines[$i] = '  return GlobalMemoryStatusEx((LPMEMORYSTATUSEX)&m) ? m.avail : 0; /* XPLAT-WIN (wincuda.ps1): MoeMs is MEMORYSTATUSEX''s layout */'
+
 [IO.File]::WriteAllText($Out, ($lines -join $nl), (New-Object Text.UTF8Encoding($false)))
-Write-Host "wincuda: $In -> $Out (gpu_probe asks for MANAGED_MEMORY; gen_run stops at LLB_GEN_EOG ids; corpus freed at exit; native Inkling + Qwen4 + Gemma4)"
+Write-Host "wincuda: $In -> $Out (gpu_probe asks for MANAGED_MEMORY; gen_run stops at LLB_GEN_EOG ids; corpus freed at exit; native Inkling + Qwen4 + Gemma4; WinAPI decls reconciled)"
 exit 0

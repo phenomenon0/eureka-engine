@@ -2058,13 +2058,13 @@ int llb_inkling_vulkan_main(int argc, char **argv) {
   }
 
   // SYS1 JSON-line stdio mode (`--serve-stdio` / default when launched by `llb-serve`)
-#if defined(SA_RESTART)
+#if !defined(_WIN32) && defined(SA_RESTART)
   struct sigaction sa;
   memset(&sa, 0, sizeof sa);
   sa.sa_handler = ink_cpu_sigusr1;
   sa.sa_flags = SA_RESTART;
   sigaction(SIGUSR1, &sa, NULL);
-#elif defined(SIGUSR1)
+#elif !defined(_WIN32) && defined(SIGUSR1)
   signal(SIGUSR1, ink_cpu_sigusr1);
 #endif
 

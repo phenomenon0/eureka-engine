@@ -11,6 +11,7 @@ size_t strnlen(const char *s, size_t n);
 void *memmem(const void *h, size_t hn, const void *n, size_t nn);
 char *stpcpy(char *d, const char *s);
 int strerror_r(int e, char *buf, size_t n);
+char *llbw_strcasestr(const char *h, const char *n);
 #ifdef __cplusplus
 }
 #endif
@@ -18,4 +19,5 @@ int strerror_r(int e, char *buf, size_t n);
 #define strtok_r strtok_s
 #define strcasecmp _stricmp
 #define strncasecmp _strnicmp
+#define strcasestr llbw_strcasestr
 #endif

@@ -652,39 +652,63 @@ bad:
     return 1;
 }
 
+/* the engine child's env: LLB_SYS1 selects the JSON-line server mode, the EOG ids
+ * end a reply early, the spec/MTP vars must not leak from the caller. */
+static void engine_child_env(Slot *s) {
+#ifdef _WIN32
+    /* XPLAT-WIN: dual.c requires TMPDIR for its hidden-state scratch; Windows only
+     * sets TMP/TEMP. */
+    if (!getenv("TMPDIR") || !*getenv("TMPDIR")) {
+        const char *t = getenv("TEMP");
+        if (!t || !*t) t = getenv("TMP");
+        if (t && *t) setenv("TMPDIR", t, 1);
+    }
+#endif
+    setenv("LLB_SYS1", "1", 1);
+    setenv("LLB_SYS1_STREAM", "1", 1);
+    setenv("LLB_GEN_EOG", inkling_mode ? "200006,199999" : (gemma4_mode ? "106,1" : "248046,248044"), 0);
+    unsetenv("LLB_SPEC"), unsetenv("LLB_MTP"), unsetenv("LLB_DUMP_HIDDEN");
+    if (decide_path > 0) {
+        setenv("LLB_PREFILL", "fast", 1), setenv("LLB_PREFIX_CACHE", "1", 1);
+        setenv("LLB_SAMPLE", "preset=greedy", 0);
+    } else {
+        if (prefill_fast) setenv("LLB_PREFILL", "fast", 1);
+        else unsetenv("LLB_PREFILL");
+        const char *csd = getenv("LLB_COWRIE_STATE_DIR");
+        if (prefix_cache || (csd && *csd && (!getenv("LLB_PREFIX_CACHE") || strcmp(getenv("LLB_PREFIX_CACHE"), "0") != 0)))
+            setenv("LLB_PREFIX_CACHE", "1", 1);
+        else unsetenv("LLB_PREFIX_CACHE");
+    }
+    if (metrics_base) {
+        char mp[16];
+        snprintf(mp, sizeof mp, "%d", metrics_base + s->idx);
+        setenv("LLB_METRICS_PORT", mp, 1);
+    }
+}
+
 static void engine_start(Slot *s, char **argv) {
     int in[2], out[2], err[2];
     if (pipe_cloexec(in) || pipe_cloexec(out) || pipe_cloexec(err)) perror("pipe"), exit(1);
     s->has_sigusr1 = 0;
+#ifdef _WIN32
+    /* XPLAT-WIN: no fork. The child env is applied in the parent — only engine
+     * spawns run this code and each respawn rewrites it — and llbw_spawn_process
+     * does CreateProcess with the pipe ends as the child's std handles. */
+    engine_child_env(s);
+    pid_t engine_pid = s->pid = llbw_spawn_process(argv[0], argv, in[0], out[1], err[1]);
+    if (engine_pid < 0) perror("spawn engine"), exit(1);
+#else
     pid_t engine_pid = s->pid = fork();
     if (engine_pid < 0) perror("fork"), exit(1);
     if (!engine_pid) {
         dup2(in[0], 0), dup2(out[1], 1), dup2(err[1], 2);
         close_extra_fds();
-        setenv("LLB_SYS1", "1", 1);
-        setenv("LLB_SYS1_STREAM", "1", 1);
-        setenv("LLB_GEN_EOG", inkling_mode ? "200006,199999" : (gemma4_mode ? "106,1" : "248046,248044"), 0);
-        unsetenv("LLB_SPEC"), unsetenv("LLB_MTP"), unsetenv("LLB_DUMP_HIDDEN");
-        if (decide_path > 0) {
-            setenv("LLB_PREFILL", "fast", 1), setenv("LLB_PREFIX_CACHE", "1", 1);
-            setenv("LLB_SAMPLE", "preset=greedy", 0);
-        } else {
-            if (prefill_fast) setenv("LLB_PREFILL", "fast", 1);
-            else unsetenv("LLB_PREFILL");
-            const char *csd = getenv("LLB_COWRIE_STATE_DIR");
-            if (prefix_cache || (csd && *csd && (!getenv("LLB_PREFIX_CACHE") || strcmp(getenv("LLB_PREFIX_CACHE"), "0") != 0)))
-                setenv("LLB_PREFIX_CACHE", "1", 1);
-            else unsetenv("LLB_PREFIX_CACHE");
-        }
-        if (metrics_base) {
-            char mp[16];
-            snprintf(mp, sizeof mp, "%d", metrics_base + s->idx);
-            setenv("LLB_METRICS_PORT", mp, 1);
-        }
+        engine_child_env(s);
         execv(argv[0], argv);
         perror("execv engine");
         _exit(127);
     }
+#endif
     close(in[0]), close(out[1]), close(err[1]);
     s->in = fdopen(in[1], "w");
     s->out = fdopen(out[0], "r");
@@ -808,12 +832,22 @@ static jv *vis_daemon_call(const char *cmd_json, const char **err_out) {
 // ---- TTS / Ear / Glue sidecars ----------------------------------------------
 static void self_sibling(const char *name, char *dst, size_t cap, const char *fallback_bin) {
     dst[0] = 0;
-#ifdef __linux__
+#if defined(__linux__) || defined(_WIN32)
     ssize_t n = readlink("/proc/self/exe", dst, cap - 64);
     if (n > 0) {
         dst[n] = 0;
         char *sl = strrchr(dst, '/');
-        if (sl) { snprintf(sl + 1, cap - (size_t)(sl + 1 - dst), "%s", name); if (!access(dst, R_OK)) return; }
+        char *bs = strrchr(dst, '\\');
+        if (bs && (!sl || bs > sl)) sl = bs;
+        if (sl) {
+            snprintf(sl + 1, cap - (size_t)(sl + 1 - dst), "%s", name);
+            if (!access(dst, R_OK)) return;
+#ifdef _WIN32
+            /* XPLAT-WIN: sibling executables carry .exe; script siblings don't. */
+            snprintf(sl + 1, cap - (size_t)(sl + 1 - dst), "%s.exe", name);
+            if (!access(dst, R_OK)) return;
+#endif
+        }
     }
 #endif
     if (fallback_bin) {
@@ -858,25 +892,77 @@ static void spawn_err_reader(int err_fd, const char *pfx, const char *needle, at
     pthread_detach(t);
 }
 
+/* first file in dir whose name starts with prefix and ends with ext, or NULL */
+static const char *dir_match(char *out, size_t outn, const char *dir,
+                             const char *prefix, const char *ext) {
+    DIR *d = opendir(dir ? dir : ".");
+    if (!d) return NULL;
+    struct dirent *e;
+    size_t pl = strlen(prefix), el = strlen(ext);
+    const char *hit = NULL;
+    while ((e = readdir(d))) {
+        size_t nl = strlen(e->d_name);
+        if (nl > pl + el && !strncmp(e->d_name, prefix, pl) &&
+            !strcmp(e->d_name + nl - el, ext)) { hit = e->d_name; break; }
+    }
+    if (hit) snprintf(out, outn, "%s/%s", dir, hit);
+    closedir(d);
+    return hit ? out : NULL;
+}
+
 static void tts_start(int listen_fd) {
     (void)listen_fd;
-    static char script[4096];
-    const char *py = getenv("LLB_TTS_PYTHON") ? getenv("LLB_TTS_PYTHON") : "python3";
+    static char script[4096], bin[4096], model[4096], codec[4096];
+    const char *b  = getenv("LLB_TTS_BIN");
     const char *sc = getenv("LLB_TTS_SCRIPT");
-    if (!sc) self_sibling("kokoro_tts.py", script, sizeof script, engine_argv[0]), sc = script;
-    if (!*sc || access(sc, R_OK)) fprintf(stderr, "serve: --tts: %s: %s (set LLB_TTS_SCRIPT)\n", sc, strerror(errno)), exit(2);
+    if (!b && !sc) self_sibling("llb-speak", bin, sizeof bin, engine_argv[0]),
+                   b = access(bin, R_OK) ? NULL : bin;
+    const char *m = NULL, *co = NULL, *needle = "kokoro: ready";
+    if (b) {
+        needle = "llb-speak] ready";
+        if (!(m = getenv("LLB_TTS_MODEL"))) m = dir_match(model, sizeof model, tts_dir, "qwen-talker-", ".gguf");
+        if (!(co = getenv("LLB_TTS_CODEC"))) co = dir_match(codec, sizeof codec, tts_dir, "qwen-tokenizer-", ".gguf");
+        if (!m || !co)
+            fprintf(stderr, "serve: --tts: no qwen-talker-*.gguf/qwen-tokenizer-*.gguf in %s (set LLB_TTS_MODEL/LLB_TTS_CODEC)\n",
+                    tts_dir), exit(2);
+    } else {
+        if (!sc) self_sibling("kokoro_tts.py", script, sizeof script, engine_argv[0]), sc = script;
+        if (!*sc || access(sc, R_OK)) fprintf(stderr, "serve: --tts: %s: %s (set LLB_TTS_SCRIPT)\n", sc, strerror(errno)), exit(2);
+    }
+    const char *py = getenv("LLB_TTS_PYTHON") ? getenv("LLB_TTS_PYTHON") : "python3";
     int in[2], out[2], err[2];
     if (pipe_cloexec(in) || pipe_cloexec(out) || pipe_cloexec(err)) perror("pipe"), exit(1);
+#ifdef _WIN32
+    /* XPLAT-WIN: no fork — same argv, spawned via CreateProcess. */
+    char *wargv[8];
+    int wi = 0;
+    if (b) {
+        wargv[wi++] = (char *)b;
+        wargv[wi++] = "--model"; wargv[wi++] = (char *)m;
+        wargv[wi++] = "--codec"; wargv[wi++] = (char *)co;
+        wargv[wi++] = "--dir";   wargv[wi++] = (char *)tts_dir;
+    } else {
+        wargv[wi++] = (char *)py;
+        wargv[wi++] = (char *)sc;
+        wargv[wi++] = "worker";
+        wargv[wi++] = "--dir";   wargv[wi++] = (char *)tts_dir;
+    }
+    wargv[wi] = NULL;
+    if ((tts_pid = llbw_spawn_process(wargv[0], wargv, in[0], out[1], err[1])) < 0)
+        perror("spawn tts"), exit(1);
+#else
     if ((tts_pid = fork()) < 0) perror("fork"), exit(1);
     if (!tts_pid) {
         dup2(in[0], 0), dup2(out[1], 1), dup2(err[1], 2);
         close_extra_fds();
-        execlp(py, py, sc, "worker", "--dir", tts_dir, (char *)NULL);
+        if (b) execlp(b, b, "--model", m, "--codec", co, "--dir", tts_dir, (char *)NULL);
+        else   execlp(py, py, sc, "worker", "--dir", tts_dir, (char *)NULL);
         _exit(127);
     }
+#endif
     close(in[0]), close(out[1]), close(err[1]);
     tts_in = fdopen(in[1], "w"), tts_out = fdopen(out[0], "r");
-    spawn_err_reader(err[0], "tts: ", "kokoro: ready", &tts_ready, &tts_dead);
+    spawn_err_reader(err[0], "tts: ", needle, &tts_ready, &tts_dead);
 }
 
 static jv *tts_call(const char *req, char **payload, size_t *n, const char **err) {
@@ -918,6 +1004,18 @@ static void ear_start(int listen_fd) {
         fprintf(stderr, "serve: --ear: missing llb-ear or model files in %s\n", ear_dir), exit(2);
     int in[2], out[2], err[2];
     if (pipe_cloexec(in) || pipe_cloexec(out) || pipe_cloexec(err)) perror("pipe"), exit(1);
+#ifdef _WIN32
+    char *earv[7];
+    int ei = 0;
+    earv[ei++] = (char *)b;
+    earv[ei++] = "worker";
+    earv[ei++] = "--llm";    earv[ei++] = (char *)l;
+    earv[ei++] = "--mmproj"; earv[ei++] = (char *)m;
+    if (ear_llm_cpu) earv[ei++] = "--llm-cpu";
+    earv[ei] = NULL;
+    if ((ear_pid = llbw_spawn_process(earv[0], earv, in[0], out[1], err[1])) < 0)
+        perror("spawn ear"), exit(1);
+#else
     if ((ear_pid = fork()) < 0) perror("fork"), exit(1);
     if (!ear_pid) {
         dup2(in[0], 0), dup2(out[1], 1), dup2(err[1], 2);
@@ -926,6 +1024,7 @@ static void ear_start(int listen_fd) {
         else execl(b, b, "worker", "--llm", l, "--mmproj", m, (char *)NULL);
         _exit(127);
     }
+#endif
     close(in[0]), close(out[1]), close(err[1]);
     ear_in = fdopen(in[1], "w"), ear_out = fdopen(out[0], "r");
     spawn_err_reader(err[0], "ear: ", "ear: ready", &ear_ready, &ear_dead);
@@ -957,6 +1056,12 @@ static jv *ear_call(const char *path, const char *sha, int n, const char **err, 
 static void glue_start(void) {
     int in[2], out[2], err[2];
     if (pipe_cloexec(in) || pipe_cloexec(out) || pipe_cloexec(err)) perror("pipe"), exit(1);
+#ifdef _WIN32
+    char *gv[] = {(char *)glue_py, "-I", (char *)glue_rows, "worker", "--pack", (char *)glue_pack,
+                  "--gguf", getenv("LLB_GGUF"), "--cache", (char *)glue_cache, NULL};
+    if ((glue_pid = llbw_spawn_process(gv[0], gv, in[0], out[1], err[1])) < 0)
+        perror("spawn glue"), exit(1);
+#else
     if ((glue_pid = fork()) < 0) perror("fork"), exit(1);
     if (!glue_pid) {
         dup2(in[0], 0), dup2(out[1], 1), dup2(err[1], 2);
@@ -966,6 +1071,7 @@ static void glue_start(void) {
         execvp(av[0], av);
         _exit(127);
     }
+#endif
     close(in[0]), close(out[1]), close(err[1]);
     glue_in = fdopen(in[1], "w"), glue_out = fdopen(out[0], "r");
     spawn_err_reader(err[0], "glue: ", "glue worker ready", &glue_ready, &glue_dead);
